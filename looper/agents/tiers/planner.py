@@ -112,7 +112,7 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -943,8 +943,9 @@ def _reported_status(plan: TaskPlan) -> str:
         return 'waiting_user' if plan.network_pause['state'] == 'waiting_user' else 'waiting'
     if plan.status not in _LIVE:
         return plan.status
-    if plan.waiting_gates() or any(s.failure_hold and s.failure_hold.get("kind") in ("environment", "breaker")
-                                    for s in plan.steps):
+    if plan.waiting_gates() or any(s.status != "skipped" and s.failure_hold
+                                   and s.failure_hold.get("kind") in ("environment", "breaker")
+                                   for s in plan.steps):
         return WAITING_USER
     if plan.open_waits() and not any(step.status in _IN_FLIGHT for step in plan.steps):
         return waits.WAITING
@@ -1168,6 +1169,7 @@ class PlannerAgent:
         cancelled = False
         try:
             await self._end_consults("the task's Planner stopped")
+            await self._cancel_room_consults()
             if supervise_task:
                 await cancel_and_wait(supervise_task)
             # Stop the Workers this task still runs; otherwise they keep
@@ -1800,6 +1802,35 @@ class PlannerAgent:
                 await advisor.expire(consult.spawn_id, failure="interrupted", detail=reason)
             except Exception:
                 logger.warning("task %s: cannot end consult %s", self._task_id, consult.spawn_id, exc_info=True)
+
+    async def _cancel_step_consults(self, step_ids: Collection[str], reason: str) -> None:
+        """Cancel active advisor consults for ``step_ids`` so dropped or replaced steps cannot dispatch later."""
+        if not step_ids or not self._consults:
+            return
+        from .. import advisor
+
+        targets = set(step_ids)
+        matched = [(sid, consult) for sid, consult in list(self._consults.items())
+                   if consult.step_id in targets]
+        for sid, consult in matched:
+            self._consults.pop(sid, None)
+            if consult.task is not None and not consult.task.done():
+                await cancel_and_wait(consult.task)
+            try:
+                await advisor.expire(consult.spawn_id, failure="withdrawn", detail=reason)
+            except Exception:
+                logger.warning("task %s: cannot cancel consult %s", self._task_id, consult.spawn_id, exc_info=True)
+
+    async def _cancel_room_consults(self) -> None:
+        """Cancel queued and in-flight room consults for this task before freeing worker slots."""
+        room = getattr(self._ops, "room", None)
+        consults = getattr(room, "consults", None)
+        cancel = getattr(consults, "cancel_task", None)
+        if cancel is not None:
+            try:
+                await cancel(self._task_id)
+            except Exception:
+                logger.warning("planner %s could not cancel room consults", self.agent_id, exc_info=True)
 
     async def _consult_event(self, spawn_id: int) -> None:
         """A consult's outcome came: its request back, the advisor's questions, or its end."""
@@ -4110,19 +4141,33 @@ class PlannerAgent:
         if step.wait is not None:
             step.wait.state = WaitState.SKIPPED
 
-    async def _replan(self, plan: TaskPlan, specs: tuple[StepSpec, ...], decided: PlanStep, reason: str, *,
-                      escalate: bool = False) -> None:
-        """Replace every step that has not started with ``specs``; saved with the ``decided`` step and the
-        decision's journal entry at once."""
-        keep = {spec.id for spec in specs}
-        dropped = [s for s in plan.steps if (s.status == "pending" or s.failure_hold is not None)
-                   and not s.reviews and s.label not in keep]
+    async def _prepare_replan_steps(
+        self, plan: TaskPlan, keep: set[str], *, exclude: Collection[PlanStep] = (),
+    ) -> list[PlanStep]:
+        """Clear failure holds and active advisor consults on steps dropped or replaced by a replan."""
+        excluded_ids = {s.step_id for s in exclude}
+        dropped = [
+            s for s in plan.steps
+            if not s.reviews and s.label not in keep and s.step_id not in excluded_ids
+            and (s.status == "pending" or s.failure_hold is not None or (s.status == "consulting" and not s.started))
+        ]
         replaced_holds = [s for s in plan.steps if s.failure_hold is not None and not s.reviews and s.label in keep]
-        held = [s for s in [*dropped, *replaced_holds] if s.failure_hold is not None]
+        replaced_consulting = [
+            s for s in plan.steps
+            if s.status == "consulting" and not s.started and not s.reviews and s.label in keep
+        ]
+        held: list[PlanStep] = []
+        seen_held: set[str] = set()
+        for step in (*exclude, *dropped, *replaced_holds):
+            if step.failure_hold is not None and step.step_id not in seen_held:
+                seen_held.add(step.step_id)
+                held.append(step)
         if held:
             from .. import failure_handling
-            await failure_handling.get_service().cancel_task(self._task_id,
-                step_ids=[s.step_id for s in held], reason="replan replaced execution")
+            service = failure_handling.get_service()
+            if service is not None:
+                await service.cancel_task(
+                    self._task_id, step_ids=[s.step_id for s in held], reason="replan replaced execution")
             for step in held:
                 await self._reset_reviews(plan, step, drop=True)
                 step.failure_hold = step.failure_retry = None
@@ -4131,9 +4176,27 @@ class PlannerAgent:
                     step.worker_id = step.reviewer_id = None
                     step.review_stage = step.review_position = None
                     step.attempt_trigger = attempts.Trigger.REPLANNED
+        consult_step_ids = {
+            s.step_id for s in (*exclude, *dropped, *replaced_consulting)
+            if s.status == "consulting" or any(c.step_id == s.step_id for c in self._consults.values())
+        }
+        await self._cancel_step_consults(consult_step_ids, "replan replaced execution")
+        for step in replaced_consulting:
+            self._checkpointed.discard(step.step_id)
+            step.status = "pending"
+            step.attempt_trigger = attempts.Trigger.REPLANNED
         for step in dropped:
+            self._checkpointed.discard(step.step_id)
             self._skip(step)
             await self._drop_workspace(step)
+        return dropped
+
+    async def _replan(self, plan: TaskPlan, specs: tuple[StepSpec, ...], decided: PlanStep, reason: str, *,
+                      escalate: bool = False) -> None:
+        """Replace every step that has not started with ``specs``; saved with the ``decided`` step and the
+        decision's journal entry at once."""
+        keep = {spec.id for spec in specs}
+        dropped = await self._prepare_replan_steps(plan, keep)
         steps = self._add_steps(plan, specs)
         summary = f"Plan changed: {self._describe(plan, steps) or 'no new steps'}"
         if dropped:
@@ -4698,6 +4761,7 @@ class PlannerAgent:
 
     async def _handle_cancel(self, envelope: MessageEnvelope) -> None:
         logger.info("planner %s received cancel", self.agent_id)
+        await self._cancel_room_consults()
         await self._clear_failure_holds()
         if self._plan:
             self._plan.status = "failed"
@@ -4986,10 +5050,7 @@ class PlannerAgent:
             step.status = "skipped"
             await self._drop_workspace(step)
         keep = {spec.id for spec in reply.steps}
-        dropped = [s for s in plan.steps if s.status == "pending" and not s.reviews and s.label not in keep]
-        for step in dropped:
-            self._skip(step)
-            await self._drop_workspace(step)
+        dropped = await self._prepare_replan_steps(plan, keep, exclude=stopped)
         steps = self._add_steps(plan, reply.steps)
         summary = f"Plan changed: {self._describe(plan, steps) or 'no new steps'}"
         if stopped:
@@ -7283,6 +7344,8 @@ class PlannerAgent:
         plan.status = "stopping"  # no result is taken and nothing starts while it winds down
         await self._save(plan, plan_row=True)
         await self._activity("error", reason, category=db_activity.ActivityCategory.PROGRESS)
+        await self._end_consults("the task reached its spend cap")
+        await self._cancel_room_consults()
         await self._kill_running_workers()
         if self._execution.on_task_budget is TaskBudgetAction.WRAP_UP:
             try:

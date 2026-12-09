@@ -265,6 +265,8 @@ class TaskRouter:
         self._bus: MessageBus | None = None
         self._tasks: dict[str, Task] = {}
         self._handling_message = False
+        self._state_lock = asyncio.Lock()
+        self._pending_ops: dict[str, tuple[Callable[[], Awaitable[None]], asyncio.Future[None]]] = {}
         self._planners: dict[str, PlannerAgent] = {}
         self._loop_task: asyncio.Task[Any] | None = None
         self._running = False
@@ -294,6 +296,10 @@ class TaskRouter:
         self._running = False
         if self._loop_task:
             await cancel_and_wait(self._loop_task)
+        for _, future in list(self._pending_ops.values()):
+            if not future.done():
+                future.set_result(None)
+        self._pending_ops.clear()
         planners = list(self._planners.values())
         # All at once: each waits for its runs and its Claude to end.
         stopped = await asyncio.gather(*(planner.stop() for planner in planners), return_exceptions=True)
@@ -331,7 +337,7 @@ class TaskRouter:
                                   if ((p._turn_lock.locked() or p._handling_message)
                                       and not admission.waiting(p.agent_id))
                                   or (self._bus is not None and self._bus.pending_count(p.agent_id))],
-                "starting": int(self._handling_message or bool(
+                "starting": int(self._handling_message or self._state_lock.locked() or bool(
                     self._bus is not None and self._bus.pending_count(self.agent_id)))}
 
     def has_planner(self, task_id: str) -> bool:
@@ -354,7 +360,8 @@ class TaskRouter:
                     break
                 self._handling_message = True
                 try:
-                    await self._handle(envelope)
+                    async with self._state_lock:
+                        await self._handle(envelope)
                 except Exception:
                     logger.exception("task router error handling %s", envelope.message_id)
                 finally:
@@ -382,56 +389,117 @@ class TaskRouter:
                 await self._handle_stop(envelope)
             case MessageType.TASK_RESTART:
                 await self._handle_restart(envelope)
+            case MessageType.SYSTEM_EVENT if envelope.payload.get("type") == "router_op":
+                await self._handle_router_op(envelope)
+
+    async def _handle_router_op(self, envelope: MessageEnvelope) -> None:
+        entry = self._pending_ops.pop(str(envelope.payload.get("op_id") or ""), None)
+        if entry is None:
+            return
+        op, future = entry
+        if future.done():
+            return
+        try:
+            await op()
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        if not future.done():
+            future.set_result(None)
+
+    async def _run_serialized(self, op: Callable[[], Awaitable[None]]) -> None:
+        """Serialize TaskRouter state mutations through its message loop when running, else ``_state_lock``."""
+        if (self._running and self._bus is not None
+                and self._loop_task is not None and not self._loop_task.done()):
+            op_id = uuid.uuid4().hex
+            future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._pending_ops[op_id] = (op, future)
+            try:
+                await self._bus.publish(MessageEnvelope.create(
+                    source=TASK_ROUTER_ADDRESS,
+                    target=TASK_ROUTER_ADDRESS,
+                    message_type=MessageType.SYSTEM_EVENT,
+                    payload={"type": "router_op", "op_id": op_id},
+                ))
+                await future
+            finally:
+                self._pending_ops.pop(op_id, None)
+            return
+        async with self._state_lock:
+            await op()
 
     async def resume_tasks(self, task_ids: list[str]) -> None:
         """Give each task the previous server was running a new Planner that carries on with its saved plan."""
         for task_id in task_ids:
-            try:
-                row = await db_tasks.get_task(task_id)
-            except Exception:
-                logger.exception("cannot read task %s to resume it", task_id)
-                continue
-            if row is None:
-                continue
-            task = Task.from_row(task_id, row)
-            self._tasks[task_id] = task
-            envelope = MessageEnvelope.create(
-                source=TASK_ROUTER_ADDRESS,
-                target=TASK_ROUTER_ADDRESS,
-                message_type=MessageType.TASK_RESUME,
-                payload={"task_id": task_id},
-                correlation_id=task.correlation_id,
-                metadata={"origin_channel_id": task.origin_channel_id},
-            )
-            await self._start(task, envelope)
+            if self._loop_task is not None and not self._running:
+                break
+            await self._run_serialized(lambda tid=task_id: self._resume_task(tid))
+
+    async def _resume_task(self, task_id: str) -> None:
+        if task_id in self._planners:
+            logger.info("task %s already has a Planner; skipping resume", task_id)
+            return
+        try:
+            row = await db_tasks.get_task(task_id)
+        except Exception:
+            logger.exception("cannot read task %s to resume it", task_id)
+            return
+        if row is None:
+            return
+        if row["status"] not in db_tasks.ACTIVE_STATUSES or row.get("completed_at") is not None:
+            logger.info("task %s status is %s; skipping resume", task_id, row["status"])
+            return
+        task = Task.from_row(task_id, row)
+        self._tasks[task_id] = task
+        envelope = MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS,
+            target=TASK_ROUTER_ADDRESS,
+            message_type=MessageType.TASK_RESUME,
+            payload={"task_id": task_id},
+            correlation_id=task.correlation_id,
+            metadata={"origin_channel_id": task.origin_channel_id},
+        )
+        await self._start(task, envelope)
 
     async def start_tasks(self, task_ids: list[str]) -> None:
         """Start each task a previous server left started without a Planner (``pending``: it waited for room under
         its project's limit before tasks ran without one, or the server ended before its Planner started): one with
         a saved plan carries on with it, as a restart does, and any other is planned."""
         for task_id in task_ids:
-            try:
-                row = await db_tasks.get_task(task_id)
-                saved = await db_plans.load(task_id) if row is not None else None
-            except Exception:
-                logger.exception("cannot read task %s to start it", task_id)
-                continue
+            if self._loop_task is not None and not self._running:
+                break
+            await self._run_serialized(lambda tid=task_id: self._start_task(tid))
+
+    async def _start_task(self, task_id: str) -> None:
+        if task_id in self._planners:
+            logger.info("task %s already has a Planner; skipping startup start", task_id)
+            return
+        try:
+            row = await db_tasks.get_task(task_id)
             if row is None:
-                continue
-            task = Task.from_row(task_id, row)
-            self._tasks[task_id] = task
-            carry_on = bool(saved and saved.get("steps"))
-            await self._start(task, MessageEnvelope.create(
-                source=TASK_ROUTER_ADDRESS,
-                target=TASK_ROUTER_ADDRESS,
-                message_type=MessageType.TASK_REQUEST,
-                payload={"requirement": task.requirement, "goal_id": task.goal_id, "work_dir": task.work_dir,
-                         "project_id": task.project_id,
-                         # Its restart was held back, and the server's end stopped it meanwhile.
-                         **({"restart": RestartMode.CONTINUE.value, "ended": "stopped"} if carry_on else {})},
-                correlation_id=task.correlation_id,
-                metadata={"origin_channel_id": task.origin_channel_id},
-            ))
+                return
+            if row["status"] != "pending" or row.get("completed_at") is not None:
+                logger.info("task %s status is %s; skipping startup start", task_id, row["status"])
+                return
+            saved = await db_plans.load(task_id)
+        except Exception:
+            logger.exception("cannot read task %s to start it", task_id)
+            return
+        task = Task.from_row(task_id, row)
+        self._tasks[task_id] = task
+        carry_on = bool(saved and saved.get("steps"))
+        await self._start(task, MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS,
+            target=TASK_ROUTER_ADDRESS,
+            message_type=MessageType.TASK_REQUEST,
+            payload={"requirement": task.requirement, "goal_id": task.goal_id, "work_dir": task.work_dir,
+                     "project_id": task.project_id,
+                     # Its restart was held back, and the server's end stopped it meanwhile.
+                     **({"restart": RestartMode.CONTINUE.value, "ended": "stopped"} if carry_on else {})},
+            correlation_id=task.correlation_id,
+            metadata={"origin_channel_id": task.origin_channel_id},
+        ))
 
     async def _handle_task_request(self, envelope: MessageEnvelope) -> None:
         """Create the requested task ready, without a Planner; it runs once a user starts it (``TASK_START``)."""
@@ -541,11 +609,19 @@ class TaskRouter:
         task.status = "awaiting_budget" if held_at_budget else "running"
 
         try:
-            await db_tasks.update_task_status(
-                task.task_id, task.status, planner_id=planner.agent_id,
+            applied = await db_tasks.update_task_status(
+                task.task_id, task.status, planner_id=planner.agent_id, keep_ended=True,
             )
         except Exception:
             logger.exception("failed to persist assign for task %s", task.task_id)
+            applied = None
+        if applied is False:
+            row = await db_tasks.get_task(task.task_id)
+            task.status = str(row["status"]) if row else task.status
+            await planner.stop()
+            self._planners.pop(task.task_id, None)
+            logger.info("task %s ended (%s) before assignment persisted; stopped new Planner", task.task_id, task.status)
+            return
 
         await self._bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS,
@@ -793,30 +869,56 @@ class TaskRouter:
     async def _handle_cancel(self, envelope: MessageEnvelope) -> None:
         assert self._bus is not None
         task_id = envelope.payload.get("task_id", "")
-        await self._clear_failure_holds(task_id)
+        run_no = envelope.metadata.get(STOP_RUN_NO)
         task = self._tasks.get(task_id)
-        if not task:
-            return
+        if run_no is not None:
+            row = await db_tasks.get_task(task_id)
+            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES or row.get("run_no") != run_no:
+                return
+        elif task is None:
+            row = await db_tasks.get_task(task_id)
+            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES:
+                return
+        else:
+            if ends_task(task.status) or task.status in ("stopped", "cancelled"):
+                return
+            row = await db_tasks.get_task(task_id)
+            if row is not None and row["status"] not in db_tasks.ACTIVE_STATUSES:
+                task.status = str(row["status"])
+                return
 
         self._end_planner_token(task_id)
-        task.status = "cancelled"
+        await self._stop_step("cancel_consults", task_id, self._cancel_room_consults(task_id))
+        await self._stop_step("clear_failure_holds", task_id, self._clear_failure_holds(task_id))
         from .. import cost_guard
-        await cost_guard.release_queued(task_id)
+        await self._stop_step("release_queued", task_id, cost_guard.release_queued(task_id))
         await attempts.close_attempts(task_id, failure_kind=attempts.FailureKind.STOPPED)
         await attempts.record_outcome(
             task_id, attempts.TaskOutcome.CANCELLED,
             attempts.StopCause.MANAGER_CANCEL if envelope.metadata.get("cancel_by") == CancelBy.MANAGER else
             attempts.StopCause.USER_CANCEL)
+        if not task:
+            try:
+                await db_tasks.update_task_status(task_id, "cancelled")
+            except Exception:
+                logger.exception("failed to mark orphan task %s cancelled", task_id)
+            await self._clear_network_pause(task_id)
+            if self._broadcaster:
+                self._broadcaster.close_task(task_id)
+            await self._task_ended(task_id, "cancelled")
+            return
+
+        task.status = "cancelled"
         planner = self._planners.get(task_id)
         if planner:
-            await self._bus.publish(MessageEnvelope.create(
+            await self._stop_step("cancel_publish", task_id, self._bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS,
                 target=planner.agent_address,
                 message_type=MessageType.TASK_CANCEL,
                 payload={"task_id": task_id},
                 correlation_id=task.correlation_id,
-            ))
-            await self._teardown_task(task_id)
+            )))
+        await self._teardown_task(task_id)
         await self._clear_network_pause(task_id)
 
     async def _handle_stop(self, envelope: MessageEnvelope) -> None:
@@ -825,11 +927,12 @@ class TaskRouter:
         if (run_no := envelope.metadata.get(STOP_RUN_NO)) is not None:
             # The start may have been refused, or another stop may already have ended this run.
             row = await db_tasks.get_task(task_id)
-            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES or row["run_no"] != run_no:
+            if row is None or row["status"] not in db_tasks.ACTIVE_STATUSES or row.get("run_no") != run_no:
                 return
         # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
         # done through it from here on.
         self._end_planner_token(task_id)
+        await self._stop_step("cancel_consults", task_id, self._cancel_room_consults(task_id))
         # Only the task's own Planner stops it at its model-request limit (``PlannerAgent._stop_at_request_cap``).
         at_request_cap = (envelope.payload.get("fail_kind") == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
                           and envelope.source == planner_address(task_id))
@@ -1019,6 +1122,7 @@ class TaskRouter:
         return task, ended, fail_kind
 
     async def _teardown_task(self, task_id: str) -> None:
+        await self._stop_step("cancel_consults", task_id, self._cancel_room_consults(task_id))
         planner = self._planners.get(task_id)
         if planner:
             await planner.stop()
@@ -1047,6 +1151,14 @@ class TaskRouter:
         task as ended, so no request finds it ended with a token that still works."""
         if self.planner_ops is not None:
             self.planner_ops.revoke_task(task_id)
+
+    async def _cancel_room_consults(self, task_id: str) -> None:
+        """Cancel queued and in-flight room consults for ``task_id`` before teardown frees worker slots."""
+        room = getattr(self.planner_ops, "room", None)
+        consults = getattr(room, "consults", None)
+        cancel = getattr(consults, "cancel_task", None)
+        if cancel is not None:
+            await cancel(task_id)
 
     async def _stop_step(self, step: str, task_id: str, step_call: Awaitable[Any]) -> None:
         """Run one cleanup step of a stop; a failure is logged and does not stop the rest."""
