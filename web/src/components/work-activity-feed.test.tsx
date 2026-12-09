@@ -555,19 +555,18 @@ describe("Work activity feed", () => {
     expect(container.querySelector("[data-now-error] p")?.textContent).toBe(long);
   });
 
-  it("collapses the now narrative below 800px and leaves an open gate outside that cap", async () => {
+  it("collapses the now narrative into a compact bar across all widths and leaves open gates uncapped", async () => {
     const open = gate({ agenda: [{ id: "q1", question: "选哪个方向？", options: [], status: "open", answer: "" }] });
     await show(feed(task("A", { status: "waiting_user", group: "needs_you", gates: [open] })));
     const now = container.querySelector("[data-now]")!;
-    expect(now.className).toContain("min-[801px]:max-h-[50dvh]");
-    expect(now.className).toContain("max-[800px]:max-h-none");
-    expect(now.className).not.toContain(" max-h-[50dvh]");
+    expect(now.className).not.toContain("50dvh");
     expect(now.parentElement?.className).toContain("max-[800px]:static");
     const toggle = button("展开");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.className).toContain("min-[801px]:hidden");
+    expect(toggle.className).not.toContain("hidden");
     const extra = container.querySelector("[data-now-extra]")!;
-    expect(extra.className).toContain("max-[800px]:hidden");
+    expect(extra.className).toContain("hidden");
+    expect(container.querySelector("[data-now-state]")?.className).toContain("line-clamp-1");
     const input = container.querySelector("#gate-decision-text")!;
     expect(extra.contains(input)).toBe(false);
     expect(now.contains(input)).toBe(true);
@@ -575,6 +574,21 @@ describe("Work activity feed", () => {
     expect(button("收起").getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector("[data-now-extra]")?.className).not.toContain("hidden");
     expect(container.querySelector("[data-now-state]")?.className).not.toContain("line-clamp-1");
+  });
+
+  it("renders Markdown cleanly in the now conclusion and completed summary", async () => {
+    await show(feed(task("A", {
+      status: "completed",
+      group: "completed",
+      result_summary: "## 交付结果\n\n- **构建通过** `npm run build`",
+    })));
+    await click(button("展开"));
+    const conclusion = container.querySelector("[data-now-conclusion]")!;
+    expect(conclusion.querySelector("h2")?.textContent).toBe("交付结果");
+    expect(conclusion.querySelector("strong")?.textContent).toBe("构建通过");
+    expect(conclusion.querySelector("code")?.textContent).toBe("npm run build");
+    expect(conclusion.textContent).not.toContain("## ");
+    expect(conclusion.textContent).not.toContain("**");
   });
 
   it("states that a new task with no activity has not started", async () => {
