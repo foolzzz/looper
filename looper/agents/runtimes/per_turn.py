@@ -402,19 +402,16 @@ class PerTurnSession(ABC):
             await tree.stop_ticker()
         # Read before the stop is looked at: a stop that lands while it is read still ends the turn.
         errors = ""
-        stderr_timed_out = False
         if failure is None:
             done, _ = await asyncio.wait({stderr}, timeout=STDERR_DRAIN_SEC)  # a grandchild may hold it open
             if done and not stderr.cancelled():
                 errors = stderr.result()
             else:
-                stderr_timed_out = True
                 errors = stderr_bytes.decode("utf-8", errors="replace")
         stderr.cancel()
         await asyncio.gather(stderr, return_exceptions=True)
-        if (self._end_task is not None or pipes_hung or stderr_timed_out
-                or process.returncode is None or len(getattr(tree, "seen", ())) > 1):
-            if process.returncode is not None and (pipes_hung or stderr_timed_out):
+        if self._end_task is not None or pipes_hung or process.returncode is None:
+            if process.returncode is not None and pipes_hung:
                 _close_pipes(process)
             await self._end_tree(process, tree)
             _close_pipes(process)
