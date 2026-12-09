@@ -137,6 +137,8 @@ def _anthropic(events):
         index = event.get('index')
         if kind == 'message_start':
             message = deepcopy(event['message'])
+            if isinstance(message, dict) and isinstance(message.get('usage'), dict):
+                message['usage'] = {k: v for k, v in message['usage'].items() if v is not None}
         elif kind == 'content_block_start':
             blocks[index] = deepcopy(event['content_block'])
         elif kind == 'content_block_delta':
@@ -153,9 +155,14 @@ def _anthropic(events):
             else:
                 raise ValueError('unknown content-block delta')
         elif kind == 'message_delta' and message is not None:
-            message.update(event.get('delta') or {})
-            message.setdefault('usage', {}).update(
-                {k: v for k, v in (event.get('usage') or {}).items() if v is not None})
+            delta = event.get('delta')
+            if isinstance(delta, dict):
+                message.update(delta)
+            usage = event.get('usage')
+            if isinstance(usage, dict):
+                if not isinstance(message.get('usage'), dict):
+                    message['usage'] = {}
+                message['usage'].update({k: v for k, v in usage.items() if v is not None})
         elif kind == 'error':
             error = event.get('error')
     if message is None:
@@ -176,7 +183,7 @@ def _anthropic(events):
 def _chat(events):
     body, choices = {}, {}
     for event in events:
-        for key in ('id', 'object', 'created', 'model', 'usage', 'system_fingerprint'):
+        for key in ('id', 'object', 'created', 'model', 'usage', 'system_fingerprint', 'error'):
             if event.get(key) is not None:
                 body[key] = event[key]
         for choice in (event.get('choices') or []):
@@ -367,6 +374,9 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
     result = assemble(capture.path, (capture.response_headers or {}).get('content-type'), decoded_response)
     capture.response_body, capture.response_raw = result.body, result.raw
     capture.record_gap = capture.record_gap or result.gap
+    if (capture.outcome == 'completed' and isinstance(capture.response_body, dict)
+            and capture.response_body.get('error') is not None):
+        capture.outcome = 'upstream_error'
     (capture.input_tokens, capture.output_tokens, capture.cache_read_tokens, capture.cache_write_tokens,
      capture.usage) = tokens(capture.path, capture.response_body)
     if capture.response_body is not None and len(canonical(capture.response_body)) > 4 * MIB:

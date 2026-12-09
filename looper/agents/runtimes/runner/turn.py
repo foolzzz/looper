@@ -167,7 +167,7 @@ class RunnerTurn:
             timeout = 120
             wait = (arguments.get("wait_seconds")
                     if call.name in {"looper_room_inbox", "looper_agent_spawn", "looper_agent_wait"} else None)
-            if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+            if isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait) and wait > 0:
                 timeout = max(timeout, float(wait) + 20)
             work = asyncio.create_task(self._tools.call(call))
             info = _Call(call.name, call.call_id, asyncio.get_running_loop().create_future())

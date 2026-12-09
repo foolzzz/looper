@@ -24,6 +24,7 @@ class CommitState(StrEnum):
     COMMITTED = "committed"
     UNCHANGED = "unchanged"
     BLOCKED = "blocked"
+    ABORTED = "aborted"
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,14 @@ class CommitResult:
 
 
 class TransactionBlocked(Exception):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+class TransactionAborted(Exception):
+    """Caller-requested clean abort before advancing HEAD; worktree and branch are discarded."""
+
     def __init__(self, reason: str):
         self.reason = reason
         super().__init__(reason)
@@ -188,6 +197,7 @@ def _transaction(config: vault.VaultConfig, paths: list[str], message: str, *,
                 prepare: Callable, runtime_root: Path | None = None, worktree_root: Path | None = None,
                 worktree: Path | None = None, branch: str | None = None, checked_branch: str | None = None,
                 preflight: Callable | None = None, verify: Callable | None = None,
+                before_advance: Callable | None = None,
                 refresh_on_advance: bool = False) -> CommitResult:
     """Synchronous transaction; preparation and caller-specific verification run under the shared locks.
 
@@ -285,6 +295,14 @@ def _transaction(config: vault.VaultConfig, paths: list[str], message: str, *,
                         marker = worktree / marker
                     marker.touch()
                     check()
+                    if before_advance is not None:
+                        try:
+                            before_advance()
+                        except BaseException:
+                            preserve = False
+                            with contextlib.suppress(FileNotFoundError):
+                                marker.unlink()
+                            raise
                     modes = {}
                     for path in expected:
                         try:
@@ -313,6 +331,8 @@ def _transaction(config: vault.VaultConfig, paths: list[str], message: str, *,
                     preserve = False
                     marker.unlink(missing_ok=True)
                     return CommitResult(CommitState.COMMITTED, commit_sha, branch=branch, worktree=worktree)
+                except TransactionAborted as exc:
+                    return CommitResult(CommitState.ABORTED, reason=exc.reason)
                 except TransactionBlocked as exc:
                     return CommitResult(CommitState.BLOCKED, commit_sha, exc.reason, branch if preserve else None,
                                         worktree if preserve else None)
