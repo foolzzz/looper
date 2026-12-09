@@ -43,6 +43,25 @@ def _builtin_launch(**fields: Any) -> Any:
     return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
+def test_a_recorder_requires_its_launch_and_never_silently_defaults_to_claude_code() -> None:
+    from looper.agents.claude_cli import ClaudeRunRecorder
+
+    # A missing launch is refused at construction instead of silently recording as Claude Code.
+    with pytest.raises(TypeError):
+        ClaudeRunRecorder(agent_id="worker-1", task_id=None, command=["claude"], cwd="/tmp", input_text="go")
+
+    launch = _builtin_launch()
+    recorder = ClaudeRunRecorder(agent_id="worker-1", task_id=None, command=["claude"], cwd="/tmp",
+                                 input_text="go", launch=launch)
+    # The runtime and provider always come from the launch; a recorder without one raises rather than guessing.
+    assert recorder._runtime() is launch.runtime
+    recorder._launch = None
+    with pytest.raises(RuntimeError, match="Launch"):
+        recorder._runtime()
+    with pytest.raises(RuntimeError, match="Launch"):
+        recorder._provider()
+
+
 @pytest.mark.parametrize("bypass", [
     {"NO_PROXY": "internal.example,.private.example"},
     {"no_proxy": "internal.example,.private.example"},
@@ -530,7 +549,7 @@ class TestClaudeRunRecorder:
 
         return ClaudeRunRecorder(
             agent_id="worker-1", task_id="task-1", command=["claude", "--print", "go"],
-            cwd="/tmp/proj", input_text="go",
+            cwd="/tmp/proj", input_text="go", launch=_builtin_launch(),
         )
 
     def test_records_command_events_and_outcome(self, agent_db: Any) -> None:
@@ -549,7 +568,9 @@ class TestClaudeRunRecorder:
 
         asyncio.run(_run())
         start = agent_db.start_record.await_args.kwargs
-        assert start["metadata"] == {"command": ["claude", "--print", "go"], "cwd": "/tmp/proj"}
+        launch_record = _builtin_launch().record()
+        assert start["metadata"] == {"command": ["claude", "--print", "go"], "cwd": "/tmp/proj",
+                                     "project_instructions": [], **launch_record}
         assert (start["agent_id"], start["task_id"], start["input_text"]) == ("worker-1", "task-1", "go")
         appended = [call.args[1][0] for call in agent_db.append_events.await_args_list]
         assert [seq for seq, _ in appended] == [1, 2]  # partial deltas are not stored
@@ -655,8 +676,9 @@ class TestClaudeRunRecorder:
         from looper.agents.run_usage import Usage
         from looper.agents.runtimes.pricing import usage_event
 
+        # Unpriced: the built-in launch reports its own runtime bill (price None), as the launchless path did.
         recorder = ClaudeRunRecorder(agent_id="worker-1", task_id="task-1", command=["claude"], cwd="/tmp/proj",
-                                     input_text="go", launch=_priced_launch() if priced else None)
+                                     input_text="go", launch=_priced_launch() if priced else _builtin_launch())
 
         async def _run() -> asyncio.Task[None]:
             requested = asyncio.Event()
@@ -796,6 +818,7 @@ def test_heartbeat_counts_partial_deltas_and_is_throttled(agent_db: Any, monkeyp
     monkeypatch.setattr(claude_cli, "_clock", lambda: next(clock))
     recorder = claude_cli.ClaudeRunRecorder(
         agent_id="worker-1", task_id=None, command=["claude"], cwd="/tmp", input_text="go",
+        launch=_builtin_launch(),
     )
 
     async def _run() -> None:
@@ -817,7 +840,8 @@ def test_thinking_progress_is_one_row_per_thinking_phase(agent_db: Any) -> None:
     def thinking(tokens: int) -> dict[str, Any]:
         return {"type": "system", "subtype": "thinking_tokens", "estimated_tokens": tokens}
 
-    recorder = ClaudeRunRecorder(agent_id="worker-1", task_id=None, command=["claude"], cwd="/tmp", input_text="go")
+    recorder = ClaudeRunRecorder(agent_id="worker-1", task_id=None, command=["claude"], cwd="/tmp",
+                                 input_text="go", launch=_builtin_launch())
 
     async def _run() -> None:
         await recorder.start()
@@ -1414,7 +1438,7 @@ def test_detached_recorder_leaves_its_record_running(agent_db, monkeypatch):
     from looper.db.llm_records import RecordStatus
 
     recorder = ClaudeRunRecorder(agent_id='worker-detach', task_id=None, command=['claude'], cwd='/tmp',
-                                 input_text='work')
+                                 input_text='work', launch=_builtin_launch())
     after_run = AsyncMock()
     monkeypatch.setattr(recorder, '_after_run', after_run)
 

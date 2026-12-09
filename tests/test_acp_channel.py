@@ -15,6 +15,7 @@ from looper.agents.run_usage import reported_totals
 from looper.agents.runtimes.acp import AcpRuntime
 from looper.agents.runtimes.acp_channel import AcpChannel
 from looper.agents.tiers.worker import RunOutcome, judge_result, run_outcome
+from tests.runtime_model_helpers import builtin_launch
 
 
 FAKE = Path(__file__).with_name("fake_acp.py")
@@ -185,7 +186,7 @@ def test_recorder_keeps_missing_usage_as_unknown(tmp_path, monkeypatch):
     async def run():
         events, _ = await _turn(tmp_path, "success")
         recorder = ClaudeRunRecorder(agent_id="reviewer", task_id=None, command=["fake-acp", "stdio"],
-                                     cwd=str(tmp_path), input_text="verify")
+                                     cwd=str(tmp_path), input_text="verify", launch=builtin_launch())
         monkeypatch.setattr(recorder, "_runtime", lambda: AcpRuntime())
         captured = {}
         async def close(status, **values):

@@ -27,6 +27,7 @@ import pytest
 
 from looper.agents.claude_cli import ClaudeRunRecorder, ResidentClaude
 from looper.agents.run_usage import Usage, compaction, reported_totals, request_context, turn_tokens
+from tests.runtime_model_helpers import builtin_launch
 
 FIXTURES = Path(__file__).parent / "fixtures" / "claude_stream"
 
@@ -300,7 +301,7 @@ class TestTotalsReset:
 
         async def _run() -> None:
             recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=["claude"], cwd=".",
-                                         input_text="hi")
+                                         input_text="hi", launch=builtin_launch())
             await recorder.start()
             await recorder.finish(output_text="ok", result_event=result, usage=Usage(cost_usd=0.25))
 
@@ -333,7 +334,7 @@ class TestRecorder:
     def _record(self, agent_db: Any, turn: list[dict[str, Any]], usage: Usage | None = None) -> dict[str, Any]:
         async def _run() -> None:
             recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=["claude"], cwd=".",
-                                         input_text="hi")
+                                         input_text="hi", launch=builtin_launch())
             await recorder.start()
             for event in turn:
                 await recorder.record(event)

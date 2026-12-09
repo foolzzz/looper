@@ -17,6 +17,8 @@ import pytest
 from looper.agents import claude_cli, control_plane as control, output_gate, proc_tree
 from looper.db import connection, llm_records
 from tests.db_support import DSN, run_db
+from tests.pi_runtime_support import launch as pi_launch, provider as pi_provider
+from tests.runtime_model_helpers import builtin_launch
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -50,7 +52,7 @@ def _scenario(monkeypatch, tmp_path, degraded_seconds: float, *, pause: bool = T
 
         monkeypatch.setattr(llm_records, "append_events", append)
         recorder = claude_cli.ClaudeRunRecorder(agent_id="worker-degraded", task_id=None, command=["claude"],
-                                                cwd=str(tmp_path), input_text="synthetic")
+                                                cwd=str(tmp_path), input_text="synthetic", launch=builtin_launch())
         await recorder.start()
 
         # The lease: its lock connection does not answer for ``degraded_seconds``, then answers held=True.
@@ -207,7 +209,8 @@ def test_an_event_being_written_when_the_degraded_state_begins_is_stored_once_in
 
             monkeypatch.setattr(llm_records, "append_events", slow_append)
             recorder = claude_cli.ClaudeRunRecorder(agent_id="worker-inflight", task_id=None, command=["claude"],
-                                                    cwd=str(tmp_path), input_text="synthetic")
+                                                    cwd=str(tmp_path), input_text="synthetic",
+                                                    launch=builtin_launch())
             await recorder.start()
             lease, stalled, slow_until = _stalling_lease(monkeypatch)
             child = await asyncio.create_subprocess_exec(sys.executable, "-c", _CHILD, "3",
@@ -248,7 +251,8 @@ def test_runner_channel_events_during_the_degraded_state_are_all_stored_in_order
         server = await _server_pool(pool, monkeypatch)
         try:
             recorder = claude_cli.ClaudeRunRecorder(agent_id="worker-runner", task_id=None, command=["pi"],
-                                                    cwd=str(tmp_path), input_text="synthetic")
+                                                    cwd=str(tmp_path), input_text="synthetic",
+                                                    launch=pi_launch(pi_provider()))
             await recorder.start()
             lease, stalled, slow_until = _stalling_lease(monkeypatch)
             async with runner_connection() as (bridge, reader, writer, failures):
