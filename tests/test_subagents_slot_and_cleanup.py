@@ -356,3 +356,65 @@ def test_cancelling_race_with_completion_wakes_queued_explorer_promptly(
         assert not service._cancelling_spawns
 
     asyncio.run(scenario())
+
+
+def test_cancel_preserves_active_tracking_when_asking_to_cancelling_fails_or_misses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _FakePool(tmp_path / "repo", max_concurrency=1)
+    _patch_fake_db(monkeypatch, pool)
+
+    async def scenario() -> None:
+        service = subagents.SpawnService(tmp_path / "runtime", pool=pool)
+
+        # 1. DB error during ASKING -> CANCELLING leaves _active_spawns intact.
+        pool.add_spawn(10, state="asking")
+        service._mark_active("t", 10)
+        original_move = agent_spawns.move
+
+        async def failing_move(*args: Any, **kwargs: Any) -> Any:
+            raise TimeoutError("db timeout")
+
+        monkeypatch.setattr(agent_spawns, "move", failing_move)
+        with pytest.raises(TimeoutError, match="db timeout"):
+            await service.cancel(10)
+        assert 10 in service._active_spawns.get("t", set())
+        assert not service._cancelling_spawns
+
+        # 2. Concurrent transition to FINISHING (move returns None) leaves _active_spawns intact.
+        async def race_to_finishing(spawn_id: int, new_state: Any, *, expect: Any = None, pool: Any = None, **kw: Any) -> Any:
+            pool.spawns[spawn_id]["state"] = "finishing"
+            return None
+
+        monkeypatch.setattr(agent_spawns, "move", race_to_finishing)
+        res = await service.cancel(10)
+        assert res["state"] == "finishing"
+        assert 10 in service._active_spawns.get("t", set())
+        assert not service._cancelling_spawns
+
+        # 3. Concurrent transition to CANCELLING (owned by another cancel) also leaves _active_spawns intact.
+        pool.spawns[10]["state"] = "asking"
+
+        async def race_to_cancelling(spawn_id: int, new_state: Any, *, expect: Any = None, pool: Any = None, **kw: Any) -> Any:
+            pool.spawns[spawn_id]["state"] = "cancelling"
+            return None
+
+        monkeypatch.setattr(agent_spawns, "move", race_to_cancelling)
+        res = await service.cancel(10)
+        assert res["state"] == "cancelling"
+        assert 10 in service._active_spawns.get("t", set())
+
+        # 4. Concurrent transition to CANCELLED clears _active_spawns cleanly.
+        pool.spawns[10]["state"] = "asking"
+
+        async def race_to_cancelled(spawn_id: int, new_state: Any, *, expect: Any = None, pool: Any = None, **kw: Any) -> Any:
+            pool.spawns[spawn_id]["state"] = "cancelled"
+            return None
+
+        monkeypatch.setattr(agent_spawns, "move", race_to_cancelled)
+        res = await service.cancel(10)
+        assert res["state"] == "cancelled"
+        assert 10 not in service._active_spawns.get("t", set())
+        monkeypatch.setattr(agent_spawns, "move", original_move)
+
+    asyncio.run(scenario())

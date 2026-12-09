@@ -362,6 +362,30 @@ def test_dsh_registration_does_not_change_other_pairings():
     check_pairing(RuntimeSpec("claude", "claude", "claude-code"), PROVIDER, "other-model", "xhigh")
 
 
+def test_profile_registry_effort_sets_field_on_all_validation_errors(monkeypatch):
+    from types import SimpleNamespace
+    from looper.agents import profile_registry
+
+    # 1. Adapter that takes no effort levels (levels == ()).
+    monkeypatch.setitem(runtimes.ADAPTERS, "no-effort-test", SimpleNamespace(label="NoEffort", effort_levels=()))
+    with pytest.raises(RegistryError, match="takes no effort level") as exc_none:
+        profile_registry._effort("high", RuntimeSpec("rt-none", "NoEffort", "no-effort-test"))
+    assert exc_none.value.field == "effort"
+
+    # 2. Adapter with a constrained set of effort levels (non-empty mismatch).
+    monkeypatch.setitem(
+        runtimes.ADAPTERS, "limited-effort-test", SimpleNamespace(label="Limited", effort_levels=("low", "high")),
+    )
+    with pytest.raises(RegistryError, match="Limited effort must be one of low, high") as exc_limited:
+        profile_registry._effort("medium", RuntimeSpec("rt-lim", "Limited", "limited-effort-test"))
+    assert exc_limited.value.field == "effort"
+
+    # 3. Unknown / invalid effort falling through to agent_settings.effort_level (SettingsError).
+    with pytest.raises(RegistryError) as exc_unknown:
+        profile_registry._effort("bogus-level", None)
+    assert exc_unknown.value.field == "effort"
+
+
 def test_deepseek_messages_preset_still_pairs_without_changing_its_catalog(dsh_policy):
     from looper.agents.provider_presets import PRESETS
 

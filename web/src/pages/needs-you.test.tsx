@@ -616,7 +616,7 @@ describe("Needs you actions", () => {
         })]),
         okSection("cost", [attentionItem({
           key: "cost:55", title: "Task spend cap", href: "#settings/cost", ref: "C-55",
-          facts: { currency: "provider_priced_usd", spent_usd: 5, limit_usd: 5 },
+          facts: { currency: "provider_priced_usd", spent_usd: 3, limit_usd: 5 },
         })]),
         okSection("failure_holds", [attentionItem({
           key: "network_pause:task-net", title: "网络恢复等待已到上限", context: "task-net", href: "#tasks/task-net",
@@ -710,6 +710,76 @@ describe("Needs you actions", () => {
       expect(vi.mocked(fetchAttention).mock.calls.length).toBe(readsBefore);
       // Re-create root so afterEach unmount succeeds cleanly.
       root = createRoot(host);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables continuing at current cap with a hint when spent_usd >= limit_usd", async () => {
+    await showSections([
+      okSection("cost", [
+        attentionItem({
+          key: "cost:80", title: "At cap hold", href: "#settings/cost", ref: "C-80",
+          facts: { currency: "provider_priced_usd", spent_usd: 5, limit_usd: 5 },
+        }),
+        attentionItem({
+          key: "cost:81", title: "Over cap hold", href: "#settings/cost", ref: "C-81",
+          facts: { currency: "provider_priced_usd", spent_usd: 6.25, limit_usd: 5 },
+        }),
+      ]),
+    ]);
+
+    const rows = host.querySelectorAll('section[aria-label="花费等你决定"] li');
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      await act(async () => { buttonNamed(row, "提高上限并继续").click(); });
+      const continueCurrent = buttonNamed(row, "按原上限继续");
+      expect(continueCurrent.disabled).toBe(true);
+      expect(row.textContent).toContain("已达当前上限，需提高上限才能继续");
+      await act(async () => { continueCurrent.click(); });
+    }
+    expect(callV1).not.toHaveBeenCalled();
+  });
+
+  it("completes network-pause restart even when a 15-second poll unmounts the paused card mid-wait", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+      let resolveSecondDetail!: (value: TaskDetail) => void;
+      vi.mocked(fetchTaskDetail)
+        .mockResolvedValueOnce({ task_id: "task-poll-race", status: "running", group: "in_progress" } as unknown as TaskDetail)
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveSecondDetail = resolve; }));
+      vi.mocked(startTask).mockResolvedValueOnce(undefined);
+
+      await showSections([
+        okSection("failure_holds", [attentionItem({
+          key: "network_pause:task-poll-race", title: "网络恢复等待已到上限", context: "task-poll-race",
+          href: "#tasks/task-poll-race", facts: { kind: "network", reason: "Upstream timeout" },
+        })]),
+      ]);
+
+      // Subsequent poll no longer returns the network-pause hold (cleared by stopTask).
+      vi.mocked(fetchAttention).mockResolvedValue({
+        read_at: "2026-11-20T08:00:15Z", total: 0, sections: [okSection("failure_holds", [])],
+      });
+
+      const failureSection = host.querySelector('section[aria-label="运行失败等你处理"]')!;
+      await act(async () => { buttonNamed(failureSection, "重启").click(); });
+      expect(stopTask).toHaveBeenCalledWith("task-poll-race");
+      expect(fetchTaskDetail).toHaveBeenCalledTimes(1);
+      expect(startTask).not.toHaveBeenCalled();
+
+      // Advance 200ms so the second fetchTaskDetail is in flight, then trigger the 15s poll that unmounts the card.
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(fetchTaskDetail).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(host.querySelector('section[aria-label="运行失败等你处理"]')).toBeNull();
+
+      // Resolving the task-inactive check still restarts the task despite the card having unmounted.
+      await act(async () => {
+        resolveSecondDetail({ task_id: "task-poll-race", status: "stopped", group: "attention" } as unknown as TaskDetail);
+      });
+      expect(startTask).toHaveBeenCalledWith("task-poll-race");
     } finally {
       vi.useRealTimers();
     }
