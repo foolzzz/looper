@@ -90,7 +90,11 @@ the Planner and Workers from the script and sends only Reviewers to Claude
 Code. ``real_planner`` sends only the Planner to Claude Code.
 ``scripted_planner`` plays the Planner from the script and sends Workers and
 Reviewers to Claude Code. ``failing_review_findings`` (a string or a list)
-replaces the finding text when that review fails. ``decision_rechecks`` (a
+replaces the finding text when that review fails. ``escalation_replan`` (steps, one a gate) answers the turn
+that says retries are exhausted ("Escalation required") with a replan of those steps. ``attempt_phases``
+(``first_work`` and ``after_gate``, each a list of attempts) scripts a step ``attempts`` does not name:
+``first_work`` until the prompt holds a passed gate's conclusion (``Settled with the user at gate``, the text
+``conclusion_text`` writes), then ``after_gate``. ``decision_rechecks`` (a
 step id to a count) answers
 ``recheck`` while that decision is offered and the step has used fewer
 rechecks than the count, then falls through to retry.
@@ -222,6 +226,10 @@ def _decide(script: dict[str, Any], message: str, retried: dict[str, int],
                    if step and script.get("skill_proposals_step") == step.group(1) else {})}
     if "review" in allowed and "needs a passing review" in message:
         return {"decision": "review", "reason": "the step asks for an independent review"}
+    # The turn that says retries are exhausted allows only replan or fail: hand over to the user when scripted.
+    if script.get("escalation_replan") and "Escalation required" in message and "replan" in allowed:
+        return {"decision": "replan", "reason": "retries are exhausted and only the user can supply what is missing",
+                "steps": script["escalation_replan"]}
     replacement = (script.get("decision_replans") or {}).get(step.group(1) if step else "")
     if replacement and "replan" in allowed:
         return {"decision": "replan", "reason": "verification needs a reviewed repair", "steps": replacement}
@@ -486,6 +494,24 @@ def _room_input(stdin: _Stdin, timeout: float = 0) -> list[dict[str, Any]]:
     return messages
 
 
+# The sentence ``user_gates.conclusion_text`` puts on every later Worker once a gate has passed.
+_GATE_SETTLED = "Settled with the user at gate"
+
+
+def _attempts_for(script: dict[str, Any], label: str, system_prompt: str) -> list[dict[str, Any]]:
+    """The scripted attempts for ``label``: its ``attempts`` entry, else the phase (work before a passed gate, or
+    a step after one), else one successful attempt that writes nothing."""
+    named = (script.get("attempts") or {}).get(label)
+    if named is not None:
+        return named
+    phases = script.get("attempt_phases") or {}
+    phase = "after_gate" if _GATE_SETTLED in system_prompt else "first_work"
+    found = phases.get(phase)
+    if found is not None:
+        return found
+    return [{"status": "completed", "files": {}}]
+
+
 def _worker(script: dict[str, Any], system_prompt: str, stdin: _Stdin, args: list[str]) -> None:
     stdin.readline()  # the start cue
     step = re.search(r"^Your step: (\S+)$", system_prompt, re.MULTILINE)
@@ -514,7 +540,7 @@ def _worker(script: dict[str, Any], system_prompt: str, stdin: _Stdin, args: lis
             inbox.extend(_room_input(stdin))
     retried = re.search(r"being retried \(attempt (\d+)\)", system_prompt)
     attempt_no = int(retried.group(1)) if retried else 1
-    attempts = script.get("attempts", {}).get(label) or [{"status": "completed", "files": {}}]
+    attempts = _attempts_for(script, label, system_prompt)
     attempt = attempts[min(attempt_no, len(attempts)) - 1]
     if expected_diff := attempt.get("pr_diff_contains"):
         pr = script["pr_review"]
