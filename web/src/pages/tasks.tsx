@@ -25,6 +25,7 @@ import {
   fetchSchedule,
   fetchManagers,
   fetchTasks,
+  fetchTaskDetail,
   deleteTask,
   stopTask,
   startTask,
@@ -40,6 +41,7 @@ import {
   type TaskRole,
   type ManagerInfo,
 } from "@/lib/api";
+import { V1Error } from "@/lib/v1";
 import { useProjects } from "@/lib/use-projects";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { ScheduledBadge } from "@/components/scheduled-badge";
@@ -259,6 +261,35 @@ function withOlder(newest: TaskInfo[], current: TaskInfo[]): TaskInfo[] {
   return [...newest, ...current.filter((t) => !shown.has(t.task_id) && isOlder(t, last))];
 }
 
+/** Wait for an active task to finish stopping after `stopTask` only when `deleteTask` reports it is still active. */
+const DELETE_STOP_POLL_MS = 200;
+const DELETE_STOP_MAX_POLLS = 25;
+
+function isTaskStillActiveError(err: unknown): boolean {
+  return err instanceof V1Error && err.status === 400 && /stop the task before deleting/i.test(err.message);
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(false); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(true); }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function waitForTaskInactive(taskId: string, signal: AbortSignal): Promise<boolean> {
+  for (let attempt = 0; attempt < DELETE_STOP_MAX_POLLS; attempt += 1) {
+    if (signal.aborted) return false;
+    const detail = await fetchTaskDetail(taskId, signal);
+    if (!isActiveTask(detail)) return true;
+    if (!(await sleepAbortable(DELETE_STOP_POLL_MS, signal))) return false;
+  }
+  if (signal.aborted) return false;
+  const detail = await fetchTaskDetail(taskId, signal);
+  return !isActiveTask(detail);
+}
+
 export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const params = new URLSearchParams(query || "");
   const projectFilter = params.get("project") || "";
@@ -325,6 +356,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [confirmStartOver, setConfirmStartOver] = useState<string | null>(null);
   const pendingRef = useRef<Set<string>>(new Set());
   const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set());
+  const actionsAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    actionsAbort.current = controller;
+    return () => {
+      controller.abort();
+      actionsAbort.current = null;
+    };
+  }, []);
   const beginTaskAction = (taskId: string): boolean => {
     if (pendingRef.current.has(taskId)) return false;
     pendingRef.current.add(taskId);
@@ -514,17 +554,30 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
     setActionError("");
     try {
       const task = tasks.find((t) => t.task_id === taskId);
-      if (task && isActiveTask(task)) {
+      const stoppedFirst = Boolean(task && isActiveTask(task));
+      if (stoppedFirst) {
         await stopTask(taskId);
       }
-      await deleteTask(taskId);
+      try {
+        await deleteTask(taskId);
+      } catch (err) {
+        if (!stoppedFirst || !isTaskStillActiveError(err)) throw err;
+        const signal = actionsAbort.current?.signal;
+        if (!signal || signal.aborted) return;
+        const settled = await waitForTaskInactive(taskId, signal);
+        if (signal.aborted) return;
+        if (!settled) throw new Error("Task is still stopping; try deleting again in a moment.");
+        await deleteTask(taskId);
+      }
+      if (actionsAbort.current?.signal.aborted) return;
       setConfirmDelete(null);
       setTasks((current) => current.filter((t) => t.task_id !== taskId));
       load();
     } catch (err) {
+      if (actionsAbort.current?.signal.aborted) return;
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      endTaskAction(taskId);
+      if (!actionsAbort.current?.signal.aborted) endTaskAction(taskId);
     }
   };
 
@@ -932,8 +985,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                         disabled={taskPending}
                         onClick={() => handleStart(task, true)}
                         title="Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
+                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                         Start over
                       </button>
                       <button
@@ -987,8 +1041,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                         type="button"
                         disabled={taskPending}
                         onClick={() => handleDelete(task.task_id)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
+                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                         Confirm
                       </button>
                       <button

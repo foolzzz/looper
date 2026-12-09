@@ -4,7 +4,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { postGateMessage, sendChat } from "@/lib/api";
+import { endGateDiscussion, postGateMessage, sendChat, startTask, stopTask } from "@/lib/api";
 import {
   attentionSettingsGet, fetchAttention, isAttentionOff, type AcknowledgedAttentionItem, type AttentionItem,
   type AttentionKind, type AttentionSection, type AttentionSummary,
@@ -88,6 +88,9 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
   const parts = (...values: (string | null | false | undefined)[]) => values.filter(Boolean).join(" · ");
   switch (kind) {
     case "failure_holds":
+      if (facts.kind === "network") {
+        return { line: parts(context, text(facts.reason)), badges: ["网络暂停"] };
+      }
       return { line: parts(context, `连续失败 ${count(facts.streak)} 次`), badges: [text(facts.kind)] };
     case "gates":
       return { line: parts(context, text(facts.step),
@@ -229,6 +232,14 @@ function parseFailureHoldTarget(item: AttentionItem): { taskId: string; stepId: 
   return { taskId, stepId, failureId };
 }
 
+/** Extract `taskId` for a network-pause attention hold (`network_pause:<task_id>`). */
+function parseNetworkPauseTaskId(item: AttentionItem): string {
+  if (!item.key.startsWith("network_pause:") && item.facts.kind !== "network") return "";
+  const fromKey = item.key.startsWith("network_pause:") ? item.key.slice("network_pause:".length).trim() : "";
+  const hrefMatch = /^#tasks\/([^/?#]+)/.exec(item.href ?? "");
+  return fromKey || (hrefMatch ? decodeURIComponent(hrefMatch[1]) : "") || item.context.trim();
+}
+
 interface AckResult { count: number; not_ackable: { use?: string }[] }
 
 function isAckResult(value: unknown): value is AckResult {
@@ -246,6 +257,7 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const costHoldId = kind === "cost" ? parseCostHoldId(item) : 0;
   const costUnanswered = kind === "cost" && item.facts.reason === "unanswered";
   const failureTarget = kind === "failure_holds" ? parseFailureHoldTarget(item) : null;
+  const networkPauseTaskId = kind === "failure_holds" && !failureTarget ? parseNetworkPauseTaskId(item) : "";
   const label = ackLabel(kind, item);
   const [busy, setBusy] = useState(false);
   const [resumeError, setResumeError] = useState("");
@@ -281,6 +293,27 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
       await postGateMessage(gateTarget.taskId, gateTarget.step, { text: answer });
       setGateReply("");
       setGateOpen(false);
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function submitGateEnd() {
+    if (!gateTarget || busy) return;
+    setBusy(true); setResumeError("");
+    try {
+      await endGateDiscussion(gateTarget.taskId, gateTarget.step, gateReply);
+      setGateReply("");
+      setGateOpen(false);
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function handleNetworkPauseAction(action: "restart" | "stop") {
+    if (!networkPauseTaskId || busy) return;
+    setBusy(true); setResumeError("");
+    try {
+      if (action === "restart") await startTask(networkPauseTaskId);
+      else await stopTask(networkPauseTaskId);
       await onChanged();
     } catch (err) { setResumeError(errorText(err)); }
     finally { setBusy(false); }
@@ -396,6 +429,14 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
                 "仍需要确认后才能停止。")}>停止</Button>
           </>
         )}
+        {networkPauseTaskId && (
+          <>
+            <Button type="button" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void handleNetworkPauseAction("restart")}>重启</Button>
+            <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void handleNetworkPauseAction("stop")}>停止</Button>
+          </>
+        )}
         {kind === "intents" && (
           <Button type="button" size="sm" className="shrink-0" disabled={busy}
             onClick={() => void operate("/api/v1/intents/build",
@@ -447,6 +488,10 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
           <Button type="submit" size="sm" disabled={busy || !gateReply.trim()}>
             {busy ? "发送中…" : "发送回复"}
           </Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void submitGateEnd()}>
+            {busy ? "处理中…" : "结束讨论"}
+          </Button>
         </form>
       )}
       {costHoldId > 0 && !costUnanswered && costOpen && (
@@ -464,6 +509,11 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
           />
           <Button type="submit" size="sm" disabled={busy}>
             {busy ? "处理中…" : "确认提高并继续"}
+          </Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void operate("/api/v1/cost_holds/decide",
+              { hold_id: costHoldId, decision: "continue", via: "api" }, "仍需要确认后才能继续。")}>
+            按原上限继续
           </Button>
         </form>
       )}

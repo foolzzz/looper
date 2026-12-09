@@ -4,14 +4,15 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NeedsYouPage } from "@/pages/needs-you";
 import { attentionSettingsGet, fetchAttention, type AttentionItem, type AttentionSection, type AttentionSummary } from "@/lib/api-attention";
-import { postGateMessage, sendChat } from "@/lib/api";
+import { endGateDiscussion, postGateMessage, sendChat, startTask, stopTask } from "@/lib/api";
 import { callV1, confirmV1, V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api-attention", async (original) => ({
   ...await original<typeof import("@/lib/api-attention")>(), attentionSettingsGet: vi.fn(), fetchAttention: vi.fn(),
 }));
 vi.mock("@/lib/api", async (original) => ({
-  ...await original<typeof import("@/lib/api")>(), postGateMessage: vi.fn(), sendChat: vi.fn(),
+  ...await original<typeof import("@/lib/api")>(),
+  endGateDiscussion: vi.fn(), postGateMessage: vi.fn(), sendChat: vi.fn(), startTask: vi.fn(), stopTask: vi.fn(),
 }));
 vi.mock("@/lib/v1", async (original) => ({
   ...await original<typeof import("@/lib/v1")>(), callV1: vi.fn(), confirmV1: vi.fn(),
@@ -595,5 +596,57 @@ describe("Needs you actions", () => {
     const stopButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "停止");
     await act(async () => { stopButtons[stopButtons.length - 1].click(); });
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("hold release failed");
+  });
+
+  it("ends a user gate inline, continues a spend hold at current cap, and resolves network-pause holds", async () => {
+    vi.mocked(endGateDiscussion).mockResolvedValueOnce({} as never);
+    vi.mocked(callV1).mockResolvedValueOnce({} as never);
+    vi.mocked(startTask).mockResolvedValueOnce(undefined);
+    vi.mocked(stopTask).mockRejectedValueOnce(new Error("stop refused"));
+
+    await showSections([
+      okSection("gates", [attentionItem({
+        key: "gate:task-10:step-1", title: "Confirm API shape", href: "#tasks/task-10?gate=step-1",
+        facts: { step: "step-1", questions: 1 },
+      })]),
+      okSection("cost", [attentionItem({
+        key: "cost:55", title: "Task spend cap", href: "#settings/cost", ref: "C-55",
+        facts: { currency: "provider_priced_usd", spent_usd: 5, limit_usd: 5 },
+      })]),
+      okSection("failure_holds", [attentionItem({
+        key: "network_pause:task-net", title: "网络恢复等待已到上限", context: "task-net", href: "#tasks/task-net",
+        facts: { kind: "network", reason: "DNS lookup timed out" },
+      })]),
+    ]);
+
+    // Network pause details show reason and badge instead of "连续失败 0 次"
+    const failureSection = host.querySelector('section[aria-label="运行失败等你处理"]')!;
+    expect(failureSection.textContent).toContain("DNS lookup timed out");
+    expect(failureSection.textContent).toContain("网络暂停");
+    expect(failureSection.textContent).not.toContain("连续失败 0 次");
+
+    // 1. End gate discussion inline (with typed draft text)
+    await act(async () => { buttonNamed(host, "回答关卡").click(); });
+    const gateInput = host.querySelector<HTMLInputElement>('input[aria-label*="回复关卡"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(gateInput, "Proceed with v1");
+      gateInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { buttonNamed(host, "结束讨论").click(); });
+    expect(endGateDiscussion).toHaveBeenCalledWith("task-10", "step-1", "Proceed with v1");
+
+    // 2. Cost hold continue at existing cap
+    await act(async () => { buttonNamed(host, "提高上限并继续").click(); });
+    await act(async () => { buttonNamed(host, "按原上限继续").click(); });
+    expect(callV1).toHaveBeenCalledWith("/api/v1/cost_holds/decide", {
+      hold_id: 55, decision: "continue", via: "api",
+    });
+
+    // 3. Network pause hold inline Restart and Stop error reporting
+    await act(async () => { buttonNamed(failureSection, "重启").click(); });
+    expect(startTask).toHaveBeenCalledWith("task-net");
+    await act(async () => { buttonNamed(failureSection, "停止").click(); });
+    expect(stopTask).toHaveBeenCalledWith("task-net");
+    expect(failureSection.querySelector('[role="alert"]')?.textContent).toContain("stop refused");
   });
 });
