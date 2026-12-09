@@ -4,7 +4,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { postGateMessage, sendChat } from "@/lib/api";
+import { endGateDiscussion, postGateMessage, sendChat, startTask, stopTask } from "@/lib/api";
 import {
   attentionSettingsGet, fetchAttention, isAttentionOff, type AcknowledgedAttentionItem, type AttentionItem,
   type AttentionKind, type AttentionSection, type AttentionSummary,
@@ -13,6 +13,7 @@ import { displayText as text, plainName } from "@/lib/attention-display";
 import { channelLabel } from "@/lib/chat-channels";
 import { sinceText } from "@/lib/gates";
 import { startPolling } from "@/lib/polling";
+import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 import { callV1, confirmV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
@@ -88,6 +89,9 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
   const parts = (...values: (string | null | false | undefined)[]) => values.filter(Boolean).join(" · ");
   switch (kind) {
     case "failure_holds":
+      if (facts.kind === "network") {
+        return { line: parts(context, text(facts.reason)), badges: ["网络暂停"] };
+      }
       return { line: parts(context, `连续失败 ${count(facts.streak)} 次`), badges: [text(facts.kind)] };
     case "gates":
       return { line: parts(context, text(facts.step),
@@ -177,12 +181,20 @@ function namedId(item: AttentionItem, prefix: string, pattern: RegExp): string {
   return item.key.startsWith(prefix) ? item.key.slice(prefix.length) : item.key;
 }
 
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return "";
+  }
+}
+
 /** Extract `(taskId, step)` for a gate attention item from its `#tasks/<id>?gate=<step>` link and facts. */
 function parseGateTarget(item: AttentionItem): { taskId: string; step: string } | null {
   const href = item.href ?? "";
   const match = /^#tasks\/([^/?#]+)(?:\?([^#]*))?/.exec(href);
   if (!match) return null;
-  const taskId = decodeURIComponent(match[1]);
+  const taskId = safeDecodeUriComponent(match[1]);
   const query = new URLSearchParams(match[2] ?? "");
   const step = (typeof item.facts.step === "string" && item.facts.step.trim()) || query.get("gate") || "";
   if (!taskId || !step) return null;
@@ -224,9 +236,17 @@ function parseFailureHoldTarget(item: AttentionItem): { taskId: string; stepId: 
     : Number(item.key.slice("failure:".length));
   const stepId = typeof item.facts.step_id === "string" ? item.facts.step_id.trim() : "";
   const hrefMatch = /^#tasks\/([^/?#]+)/.exec(item.href ?? "");
-  const taskId = (hrefMatch ? decodeURIComponent(hrefMatch[1]) : "") || item.context.trim();
+  const taskId = (hrefMatch ? safeDecodeUriComponent(hrefMatch[1]) : "") || item.context.trim();
   if (!taskId || !stepId || !Number.isInteger(failureId) || failureId <= 0) return null;
   return { taskId, stepId, failureId };
+}
+
+/** Extract `taskId` for a network-pause attention hold (`network_pause:<task_id>`). */
+function parseNetworkPauseTaskId(item: AttentionItem): string {
+  if (!item.key.startsWith("network_pause:") && item.facts.kind !== "network") return "";
+  const fromKey = item.key.startsWith("network_pause:") ? item.key.slice("network_pause:".length).trim() : "";
+  const hrefMatch = /^#tasks\/([^/?#]+)/.exec(item.href ?? "");
+  return fromKey || (hrefMatch ? safeDecodeUriComponent(hrefMatch[1]) : "") || item.context.trim();
 }
 
 interface AckResult { count: number; not_ackable: { use?: string }[] }
@@ -246,6 +266,7 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const costHoldId = kind === "cost" ? parseCostHoldId(item) : 0;
   const costUnanswered = kind === "cost" && item.facts.reason === "unanswered";
   const failureTarget = kind === "failure_holds" ? parseFailureHoldTarget(item) : null;
+  const networkPauseTaskId = kind === "failure_holds" && !failureTarget ? parseNetworkPauseTaskId(item) : "";
   const label = ackLabel(kind, item);
   const [busy, setBusy] = useState(false);
   const [resumeError, setResumeError] = useState("");
@@ -253,6 +274,15 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const [gateReply, setGateReply] = useState("");
   const [costOpen, setCostOpen] = useState(false);
   const [costLimit, setCostLimit] = useState(() => suggestedCostLimit(item.facts));
+  const actionsAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    actionsAbort.current = controller;
+    return () => {
+      controller.abort();
+      actionsAbort.current = null;
+    };
+  }, []);
   async function operate(path: string, body: unknown, stuck: string) {
     if (busy) return;
     setBusy(true); setResumeError("");
@@ -284,6 +314,40 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
       await onChanged();
     } catch (err) { setResumeError(errorText(err)); }
     finally { setBusy(false); }
+  }
+  async function submitGateEnd() {
+    if (!gateTarget || busy) return;
+    setBusy(true); setResumeError("");
+    try {
+      await endGateDiscussion(gateTarget.taskId, gateTarget.step, gateReply);
+      setGateReply("");
+      setGateOpen(false);
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function handleNetworkPauseAction(action: "restart" | "stop") {
+    if (!networkPauseTaskId || busy) return;
+    const signal = actionsAbort.current?.signal;
+    if (!signal || signal.aborted) return;
+    setBusy(true); setResumeError("");
+    try {
+      await stopTask(networkPauseTaskId);
+      if (signal.aborted) return;
+      if (action === "restart") {
+        const settled = await waitForTaskInactive(networkPauseTaskId, signal);
+        if (signal.aborted) return;
+        if (!settled) throw new Error("任务仍在停止中，请稍后再试。");
+        await startTask(networkPauseTaskId);
+        if (signal.aborted) return;
+      }
+      await onChanged();
+    } catch (err) {
+      if (signal.aborted) return;
+      setResumeError(errorText(err));
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
   }
   async function replyConfirmation(choice: "确认" | "取消") {
     if (!confirmChat || busy) return;
@@ -396,6 +460,14 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
                 "仍需要确认后才能停止。")}>停止</Button>
           </>
         )}
+        {networkPauseTaskId && (
+          <>
+            <Button type="button" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void handleNetworkPauseAction("restart")}>重启</Button>
+            <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void handleNetworkPauseAction("stop")}>停止</Button>
+          </>
+        )}
         {kind === "intents" && (
           <Button type="button" size="sm" className="shrink-0" disabled={busy}
             onClick={() => void operate("/api/v1/intents/build",
@@ -447,6 +519,10 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
           <Button type="submit" size="sm" disabled={busy || !gateReply.trim()}>
             {busy ? "发送中…" : "发送回复"}
           </Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void submitGateEnd()}>
+            {busy ? "处理中…" : "结束讨论"}
+          </Button>
         </form>
       )}
       {costHoldId > 0 && !costUnanswered && costOpen && (
@@ -464,6 +540,11 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
           />
           <Button type="submit" size="sm" disabled={busy}>
             {busy ? "处理中…" : "确认提高并继续"}
+          </Button>
+          <Button type="button" variant="outline" size="sm" disabled={busy}
+            onClick={() => void operate("/api/v1/cost_holds/decide",
+              { hold_id: costHoldId, decision: "continue", via: "api" }, "仍需要确认后才能继续。")}>
+            按原上限继续
           </Button>
         </form>
       )}

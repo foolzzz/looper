@@ -329,7 +329,7 @@ def test_settings_read_on_a_fresh_database_without_operator_identity(monkeypatch
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call("attention.settings_get")
             assert status == 200, answer
-            assert answer["result"] == {"enabled": value == "true"}
+            assert answer["result"] == {"enabled": True if value is None else value == "true"}
             status, answer = await call("attention.settings_get", client=True)
             assert status == 403, answer
 
@@ -340,9 +340,7 @@ def test_the_api_is_the_operators_and_answers_conflict_while_off(monkeypatch, tm
     async def check(pool):
         await sup.seed(pool)
         async with v1_api(tmp_path, pool) as call:
-            status, answer = await call("attention.summary")
-            assert status == 409 and "not enabled" in str(answer), answer
-            await setting(pool, attention.ENABLED_KEY)
+            # Enabled by default (absent row): operator gets the summary, API client is forbidden.
             status, answer = await call("attention.summary", client=True)
             assert status == 403, answer
             status, answer = await call("attention.summary")
@@ -350,6 +348,14 @@ def test_the_api_is_the_operators_and_answers_conflict_while_off(monkeypatch, tm
             declared = next(op for op in api_v1.operations() if op.operation_id == "attention.summary")
             api_v1.validate_arguments(declared.result, answer["result"])
             assert answer["result"]["total"] == 1 and titles(answer["result"], "gates") == ["Pick a database"]
+            # Explicitly disabled: answers conflict.
+            await setting(pool, attention.ENABLED_KEY, "false")
+            status, answer = await call("attention.summary")
+            assert status == 409 and "not enabled" in str(answer), answer
+            # Re-enabled explicitly: answers 200 again.
+            await pool.execute("UPDATE system_settings SET value = 'true' WHERE key = $1", attention.ENABLED_KEY)
+            status, answer = await call("attention.summary")
+            assert status == 200, answer
 
     run_db(check, monkeypatch, timeout=60)  # a server start reads the code manifest, slow on a loaded machine
 
