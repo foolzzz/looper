@@ -242,3 +242,31 @@ def test_check_failed_override_applies_to_failing_decisions_and_never_to_accept(
         assert await pool.fetchval('SELECT failure_kind FROM step_attempts WHERE id=$1', attempt) == 'check_failed'
 
     run_db(test, monkeypatch, setup=seed)
+
+
+def test_decide_attempt_never_steals_already_attached_llm_record(monkeypatch):
+    async def test(pool):
+        await pool.execute(
+            "INSERT INTO task_steps (id,task_id,step_index,step_key,instruction,status) "
+            "VALUES ('s2','t',1,'s2','step two','dispatched')"
+        )
+        a_s2 = await attempts.dispatch_attempt('t', 's2', 's2')
+        a_s1 = await attempts.dispatch_attempt('t', 's', 's1')
+        rec_s2 = await llm_records.start_record(agent_id='planner-t', task_id='t')
+        rec_s1 = await llm_records.start_record(agent_id='planner-t', task_id='t')
+
+        # Attaching an unlinked record succeeds on s2's decision.
+        await attempts.decide_attempt(a_s2, Decision.ACCEPT, record_id=rec_s2)
+        assert await pool.fetchval('SELECT attempt_id FROM llm_records WHERE id=$1', rec_s2) == a_s2
+
+        # A later decision on s1 passing rec_s2 must NOT steal it from s2's attempt.
+        await attempts.decide_attempt(a_s1, Decision.RETRY, record_id=rec_s2, failure_kind=FailureKind.CHECK_FAILED)
+        assert await pool.fetchval('SELECT attempt_id FROM llm_records WHERE id=$1', rec_s2) == a_s2
+        assert await pool.fetchval('SELECT decision FROM step_attempts WHERE id=$1', a_s1) == 'retry'
+
+        # Passing None leaves unrelated unlinked records untouched.
+        a_s1_next = await attempts.dispatch_attempt('t', 's', 's1')
+        await attempts.decide_attempt(a_s1_next, Decision.REPLAN, record_id=None, failure_kind=FailureKind.CHECK_FAILED)
+        assert await pool.fetchval('SELECT attempt_id FROM llm_records WHERE id=$1', rec_s1) is None
+
+    run_db(test, monkeypatch, setup=seed)

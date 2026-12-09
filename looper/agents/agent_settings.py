@@ -230,6 +230,7 @@ class Layer(str, Enum):
     SESSION = "session"
     MANAGER = "manager"
     SCHEDULE = "schedule"
+    LADDER_STRONG = "ladder_strong"
 
 
 class SettingsError(ValueError):
@@ -800,8 +801,8 @@ async def load_task_limit(role: AgentType, task_id: str | None) -> int:
 async def load_agent_settings(
     role: AgentType | str, project_id: str | None = None, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
-    *, profile_id: str | None = None, wait: bool = True, schedule_id: str | None = None,
-    static: bool = False, operator_thread: str | None = None,
+    *, profile_id: str | None = None, profile_source: Layer | None = None, wait: bool = True,
+    schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -844,7 +845,13 @@ async def load_agent_settings(
                 f"the run's Agent Profile {profile_id!r} no longer exists",
                 details={"reason": "unknown_profile"},
             )
-        settings = replace(settings, profile=_stored_profile(row), profile_error=None, pricing_catalog=())
+        settings = replace(
+            settings,
+            profile=_stored_profile(row),
+            **({"profile_source": profile_source, "profile_chosen_by": None} if profile_source is not None else {}),
+            profile_error=None,
+            pricing_catalog=(),
+        )
     elif settings.profile_source is Layer.BUILTIN and AgentType(role) in (*SPAWN_ROLES, AgentType.EXPLORER,
                                                                       AgentType.TASK_MANAGER):
         # A spawned role's own built-in profile, seeded with the schema; without it the role does not run (another

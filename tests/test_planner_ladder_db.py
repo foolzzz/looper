@@ -88,8 +88,11 @@ def test_ladder_enabled_escalates_base_evidence_advisor_strong_handoff(
     )))
     monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value="agent-strong-1"))
     monkeypatch.setattr(PlannerAgent, "_validate_ladder_strong_profile", AsyncMock(return_value=True))
-    decide_calls: list[tuple[Any, Any]] = []
-    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock(side_effect=lambda aid, dec, **kw: decide_calls.append((aid, dec))))
+    decide_calls: list[tuple[Any, Any, Any]] = []
+    monkeypatch.setattr(
+        attempts, "decide_attempt",
+        AsyncMock(side_effect=lambda aid, dec, **kw: decide_calls.append((aid, dec, kw.get("record_id")))),
+    )
 
     recorded_levels: list[str | None] = []
 
@@ -145,7 +148,11 @@ def test_ladder_enabled_escalates_base_evidence_advisor_strong_handoff(
     assert h.planner._plan.steps[0].ladder_level is LadderLevel.HANDOFF
     assert h.planner._plan.steps[0].status == "skipped"
     assert h.planner._idle_waiting(h.planner._plan) is True
-    assert decide_calls[-1] == (4, attempts.Decision.REPLAN)
+    assert decide_calls[-1] == (4, attempts.Decision.REPLAN, None)
+    # Deterministic ladder retry (attempt 1 -> EVIDENCE_RETRY, attempt 3 -> STRONG) and handoff (attempt 4)
+    # never run a Planner decision turn and must always pass record_id=None.
+    assert decide_calls[0] == (1, attempts.Decision.RETRY, None)
+    assert decide_calls[2] == (3, attempts.Decision.RETRY, None)
     gates = [s for s in h.planner._plan.steps if s.gate is not None]
     assert len(gates) == 1
     assert gates[0].status == "waiting_user"
@@ -549,3 +556,243 @@ def test_planner_ladder_records_step_attempts_and_persists_across_restart_db(
         assert await pool.fetchval("SELECT ladder_level FROM step_attempts WHERE id = $1", a_off) is None
 
     run_db(run, monkeypatch)
+
+
+@pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
+def test_ladder_retry_and_handoff_preserve_other_step_decision_record_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents.ladder import FailureClass, FailureSignature, LadderTransition
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import llm_records
+
+    async def run(pool):
+        project = await projects.create_project(name="LadderIsolationDB", pool=pool)
+        task_id = "task-ladder-iso-1"
+        await tasks.create_task(task_id=task_id, goal_id="goal-iso", requirement="verify record isolation",
+                                project_id=project["id"], pool=pool)
+        await pool.execute(
+            "INSERT INTO task_steps (id, task_id, step_index, step_key, instruction, status) "
+            "VALUES ('step-s1', $1, 0, 's1', 'step one', 'deciding'), "
+            "       ('step-s2', $1, 1, 's2', 'step two', 'deciding')",
+            task_id,
+        )
+        a_s1 = await attempts.dispatch_attempt(task_id, "step-s1", "s1", ladder_level=LadderLevel.BASE.value)
+        a_s2 = await attempts.dispatch_attempt(task_id, "step-s2", "s2", ladder_level=LadderLevel.BASE.value)
+        rec_s2 = await llm_records.start_record(agent_id=f"planner-{task_id}", task_id=task_id, pool=pool)
+        await attempts.decide_attempt(a_s2, attempts.Decision.ACCEPT, record_id=rec_s2, pool=pool)
+        assert await pool.fetchval("SELECT attempt_id FROM llm_records WHERE id = $1", rec_s2) == a_s2
+
+        planner = PlannerAgent(task_id=task_id, runtime_root=tmp_path)
+        planner._execution = ProjectExecution.from_row({"ladder": "on", "user_gates": "on"})
+        planner._last_record_id = rec_s2  # Last Planner turn belonged to s2!
+        planner._save = AsyncMock()
+        planner._dispatch_step = AsyncMock()
+        planner._report_progress = AsyncMock()
+        planner._open_gate = AsyncMock()
+        planner._activity = AsyncMock()
+
+        step_s1 = PlanStep(step_id="step-s1", index=0, instruction="step one", key="s1", status="deciding",
+                           attempt_id=a_s1, attempt_loaded=True)
+        plan_obj = TaskPlan(plan_id="p-iso", goal_id="goal-iso", requirement="iso", work_dir=str(tmp_path),
+                            project_id=project["id"], steps=[step_s1], status="executing")
+
+        await planner._ladder_retry(
+            plan_obj, step_s1, DecisionContext("s1", ResultKind.WORK, False, False, 0, 3),
+            LadderTransition(LadderLevel.EVIDENCE_RETRY, "required_check_failed_first_time"),
+            level=LadderLevel.EVIDENCE_RETRY,
+        )
+        assert await pool.fetchval("SELECT attempt_id FROM llm_records WHERE id = $1", rec_s2) == a_s2
+        assert await pool.fetchval("SELECT decision FROM step_attempts WHERE id = $1", a_s1) == "retry"
+
+        a_s1_2 = await attempts.dispatch_attempt(task_id, "step-s1", "s1",
+                                                 ladder_level=LadderLevel.EVIDENCE_RETRY.value)
+        step_s1.attempt_id = a_s1_2
+        step_s1.status = "deciding"
+        await planner._ladder_handoff_gate(
+            plan_obj, step_s1, DecisionContext("s1", ResultKind.WORK, False, False, 1, 3),
+            (FailureSignature("c1", FailureClass.EXIT_NONZERO),),
+            LadderTransition(LadderLevel.HANDOFF, "no_strong_profile"),
+        )
+        assert await pool.fetchval("SELECT attempt_id FROM llm_records WHERE id = $1", rec_s2) == a_s2
+        assert await pool.fetchval("SELECT decision FROM step_attempts WHERE id = $1", a_s1_2) == "replan"
+
+    run_db(run, monkeypatch)
+
+
+def test_ladder_handoff_fails_cleanly_when_user_gates_off(
+    planner_claude, agent_db, monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    history: list[dict[str, Any]] = []
+    _install_failing_check(monkeypatch, history)
+    monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(side_effect=[1, 2]))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(side_effect=["base", "base", "evidence_retry", "evidence_retry"]))
+    decide_calls: list[tuple[Any, Any, Any]] = []
+    monkeypatch.setattr(
+        attempts, "decide_attempt",
+        AsyncMock(side_effect=lambda aid, dec, **kw: decide_calls.append((aid, dec, kw.get("record_id")))),
+    )
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+
+    claude = planner_claude(plan(step("s1")))
+    agent_db.get_task_project.return_value = {
+        **_project(), "advisor": "off", "acceptance_checks": "local", "ladder": "on",
+        "ladder_repeat": 2, "user_gates": "off",
+    }
+
+    h = drive(claude, lambda env: WORK_OK)
+    assert h.final().payload["status"] == "failed"
+    assert not any(s.gate is not None for s in h.planner._plan.steps)
+    assert h.planner._plan.steps[0].status == "failed"
+    assert h.planner._plan.steps[0].ladder_level is LadderLevel.HANDOFF
+    assert h.planner._plan.steps[0].result["ladder_handoff_reason"] == "advisor_disabled"
+    assert decide_calls[-1] == (2, attempts.Decision.FAIL, None)
+
+
+def test_ladder_db_lookup_errors_log_warnings(monkeypatch: pytest.MonkeyPatch, tmp_path, caplog):
+    from looper.agents.project_execution import ProjectExecution
+
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(return_value=None))
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(side_effect=RuntimeError("consult db down")))
+
+    planner = PlannerAgent(task_id="t-warn", runtime_root=tmp_path)
+    planner._execution = ProjectExecution.from_row({"ladder": "on"})
+    step_obj = PlanStep(step_id="step-w1", index=0, instruction="x", key="s1")
+
+    with caplog.at_level("WARNING"):
+        level = asyncio.run(planner._current_ladder_level(step_obj))
+        consult_state = asyncio.run(planner._ladder_consult_state(step_obj))
+    assert level is LadderLevel.BASE
+    assert consult_state is None
+    assert "Cannot read latest_ladder_consult for ladder level" in caplog.text
+    assert "Cannot read latest_ladder_consult for ladder consult state" in caplog.text
+    assert "RuntimeError: consult db down" in caplog.text
+
+
+@pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
+def test_ladder_strong_profile_records_profile_source_provenance_db(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    from looper.agents import agent_settings, mode_selection
+    from looper.agents.agent_settings import AgentType, Launch, Layer, load_agent_settings
+    from looper.agents.project_execution import ProjectExecution
+
+    async def run(pool):
+        monkeypatch.setattr(agent_settings, "_check_profile_settings",
+                            AsyncMock(side_effect=lambda s, role, wait=True: s))
+        settings = await load_agent_settings(
+            AgentType.WORKER,
+            profile_id="agent-claude-code-opus",
+            profile_source=Layer.LADDER_STRONG,
+            static=True,
+        )
+        assert settings.profile.id == "agent-claude-code-opus"
+        assert settings.profile_source is Layer.LADDER_STRONG
+        assert settings.profile_chosen_by is None
+        assert mode_selection.source_for(settings) is mode_selection.ChoiceSource.OPERATOR
+        launch_rec = Launch(settings, role=AgentType.WORKER, use_id="worker").record()
+        assert launch_rec["profile"]["source"] == "ladder_strong"
+        assert launch_rec["settings_sources"]["profile"] == "ladder_strong"
+
+        # Planner dispatch activity also records ladder_strong provenance.
+        planner = PlannerAgent(task_id="t-strong-prov", runtime_root=tmp_path)
+        planner._execution = ProjectExecution.from_row({"ladder": "on", "ladder_strong_profile": "Opus Strong"})
+        planner._bus = AsyncMock()
+        planner._save = AsyncMock()
+        planner._activity = AsyncMock()
+        monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(return_value=7))
+        monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(return_value="strong"))
+        monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+        monkeypatch.setattr(PlannerAgent, "_validate_ladder_strong_profile", AsyncMock(return_value=True))
+        step_obj = PlanStep(
+            step_id="step-sp1", index=0, instruction="retry strong", key="s1",
+            status="pending", ladder_level=LadderLevel.STRONG,
+            ladder_strong_profile_id="agent-claude-code-opus",
+            result={"ladder_level": "strong", "ladder_strong_profile_id": "agent-claude-code-opus"},
+        )
+        plan_obj = TaskPlan(plan_id="p-sp", goal_id="g-sp", requirement="req", work_dir=str(tmp_path),
+                            steps=[step_obj], status="executing")
+        await planner._dispatch_step(plan_obj, step_obj, same_attempt=True)
+        activity_msgs = [call.args[1] for call in planner._activity.await_args_list]
+        assert any("ladder_strong=Opus Strong" in msg for msg in activity_msgs)
+
+    run_db(run, monkeypatch)
+
+
+def test_ladder_restart_recovers_answered_consult_before_retry_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents.ladder import ConsultState, FailureClass, FailureSignature
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import advisor_advice
+
+    history = [
+        _failed_run("step-rec1", 1),
+        _failed_run("step-rec1", 2),
+    ]
+    monkeypatch.setattr(step_check_runs, "list_runs", AsyncMock(return_value=history))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(return_value="evidence_retry"))
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+    monkeypatch.setattr(
+        agent_spawns, "latest_ladder_consult",
+        AsyncMock(return_value={"id": 42, "state": SpawnState.ANSWERED.value, "brief": {"attempt": 3, "source": "ladder"}}),
+    )
+    monkeypatch.setattr(
+        advisor_advice, "get",
+        AsyncMock(return_value={
+            "spawn_id": 42, "attempt_id": None,
+            "advice": {"answers": [{"question_id": "q1", "conclusion": "Use exact fixture path"}]},
+        }),
+    )
+
+    planner = PlannerAgent(task_id="t-rec", runtime_root=tmp_path)
+    planner._execution = ProjectExecution.from_row({
+        "ladder": "on", "advisor": "on", "ladder_repeat": 2, "ladder_strong_profile": "strong-worker",
+    })
+    planner._save = AsyncMock()
+    planner._dispatch_step = AsyncMock()
+    planner._report_progress = AsyncMock()
+    planner._activity = AsyncMock()
+    planner._ladder_advise = AsyncMock()
+    planner._ladder_handoff_gate = AsyncMock()
+    planner._resolve_ladder_strong_profile = AsyncMock(return_value="agent-strong-1")
+
+    step_obj = PlanStep(
+        step_id="step-rec1", index=0, instruction="fix", key="s1",
+        status="deciding", retries=1, ladder_level=LadderLevel.ADVISOR,
+        result={"ladder_level": "advisor"},
+        attempt_id=2, attempt_loaded=True,
+    )
+    plan_obj = TaskPlan(plan_id="p-rec", goal_id="g-rec", requirement="req", work_dir=str(tmp_path),
+                        steps=[step_obj], status="executing")
+    ctx = DecisionContext("s1", ResultKind.WORK, False, False, 1, 3)
+
+    # First recovery after restart: advisor answered, but advisor retry has NOT run yet ->
+    # must recover into ADVISOR retry with the saved guidance (not skip to STRONG, not re-ask advisor).
+    handled = asyncio.run(planner._handle_ladder(plan_obj, step_obj, ctx, []))
+    assert handled is True
+    assert step_obj.ladder_level is LadderLevel.ADVISOR
+    assert step_obj.retries == 2
+    assert step_obj.consult == 42
+    assert any("Use exact fixture path" in fb for fb in step_obj.feedback)
+    planner._dispatch_step.assert_awaited_once()
+    planner._ladder_advise.assert_not_awaited()
+    planner._ladder_handoff_gate.assert_not_awaited()
+    assert attempts.decide_attempt.await_args.kwargs["record_id"] is None
+
+    # After that advisor-level retry runs and fails (latest_ladder_level == "advisor"),
+    # the next ladder handling escalates cleanly to STRONG.
+    history.append(_failed_run("step-rec1", 3))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(return_value="advisor"))
+    step_obj.attempt_id = 3
+    handled_next = asyncio.run(planner._handle_ladder(
+        plan_obj, step_obj, DecisionContext("s1", ResultKind.WORK, False, False, 2, 3), [],
+    ))
+    assert handled_next is True
+    assert step_obj.ladder_level is LadderLevel.STRONG
+    assert step_obj.ladder_strong_profile_id == "agent-strong-1"
+
+    # A cancelled ladder consult maps to ConsultState.FAILED instead of None (avoiding infinite advisor loop).
+    monkeypatch.setattr(
+        agent_spawns, "latest_ladder_consult",
+        AsyncMock(return_value={"id": 43, "state": SpawnState.CANCELLED.value}),
+    )
+    assert asyncio.run(planner._ladder_consult_state(step_obj)) is ConsultState.FAILED
