@@ -345,7 +345,9 @@ class MidTurnInputs:
                 or parse_profile_command(text) is not None or gate_commands.is_command(text)
                 or attention.is_command(text)
                 or envelope.payload.get("attachments") or envelope.payload.get("quote_ref")
-                or gate_routing.references(envelope) is not None or intent_routing.is_reply(text)):
+                or gate_routing.references(envelope) is not None
+                or gate_routing.parse_short_id(text) is not None
+                or intent_routing.is_reply(text)):
             return False
         if await intent_routing.is_bound_revoke(text):
             return False

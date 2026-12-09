@@ -4664,8 +4664,9 @@ class ManagerAgent:
             return NOT_A_REPLY
         router = self.ops.platform.task_router
         try:
+            scope = await self._listed() if hasattr(self.ops, "current_scope") else None
             return await route_to_gate(envelope, has_planner=router.has_planner, bus=self._bus,
-                                       source=self.agent_address)
+                                       source=self.agent_address, scope=scope)
         except Exception:
             logger.warning("%s: could not route %s to a gate; answering it", self._log, envelope.message_id, exc_info=True)
             return NOT_A_REPLY

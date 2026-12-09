@@ -25,10 +25,12 @@ say so).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from ..db import tasks as db_tasks
 from ..db import user_gates as db_user_gates
 from .bus import MessageBus
 from .gate_service import HTTP_409, origin_chat, post_message, receipt, sender_is_operator, task_name
@@ -45,6 +47,49 @@ TOO_LONG_REPLY = f"这条回答太长（最多 {MESSAGE_MAX_CHARS} 个字），�
 END_WORDS = ("end", "/end")
 ENDED_REPLY = "这个关卡已经不在等你了，没有结束它：它已被关闭，或任务已完成。"
 REFUSED_REPLY = "这条回答没能交给关卡，请到任务页查看。"
+_MAX_BIGINT = 9223372036854775807
+# Stable short-id addressing: "G-12 <answer>", "G-12: <answer>", "G-12：<answer>", "G-12 end".
+_SHORT_ID = re.compile(r"^[Gg]-([1-9][0-9]{0,18})(?:\s*[:：]\s*|\s+)(.+)$", re.DOTALL)
+
+
+def parse_short_id(text: str) -> tuple[int, str] | None:
+    """Parse ``G-<gate_id> <answer>`` or ``G-<gate_id>: <answer>``; None for any other text."""
+    match = _SHORT_ID.match(text.strip())
+    if match is None:
+        return None
+    gate_id = int(match.group(1))
+    body = match.group(2).strip()
+    if gate_id > _MAX_BIGINT or not body:
+        return None
+    return gate_id, body
+
+
+async def is_private_operator_chat(envelope: MessageEnvelope) -> bool:
+    """Whether ``envelope`` comes from a private operator chat (configured operator DM or web without API client)."""
+    from . import operator_identity
+
+    channel = envelope.source.channel or ""
+    context = envelope.payload.get("channel_context")
+    context = context if isinstance(context, dict) else {}
+    if channel == "web":
+        return not context.get("client")
+    if not (is_lark(channel) or channel == "telegram"):
+        return False
+    if _group(channel, context):
+        return False
+    if is_lark(channel) and context.get("chat_type") not in (None, "p2p"):
+        return False
+    sender = str(context.get("sender_id") or context.get("user_id") or "")
+    if not sender:
+        return False
+    try:
+        operator = await operator_identity.operator_sender_id(envelope.source.agent_id)
+    except Exception:
+        logger.warning("could not read the operator's sender id of %s; private operator shortcut refused",
+                       envelope.source.agent_id, exc_info=True)
+        return False
+    return operator_identity.is_operator(
+        channel=channel, group=False, sender=sender, client_id=None, operator_id=operator)
 
 
 class RouteKind(str, Enum):
@@ -103,36 +148,35 @@ def _refused(text: str) -> Route:
     return Route(RouteKind.REFUSED, reply=REFUSED_REPLY)
 
 
-async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus, source: AgentAddress) -> Route:
-    """Where the user's message goes (module docstring). ``has_planner(task_id)`` says whether the task's Planner
-    runs; ``source`` is who wakes it."""
-    found_refs = references(envelope)
-    if found_refs is None:
-        return NOT_A_REPLY
-    channel, channel_id, chat, ref, context = found_refs
-    try:
-        gate = await db_user_gates.find_reference(channel, chat, [ref], channel_id=channel_id)
-    except Exception:
-        logger.warning("could not look up the gate a %s message replies to", channel, exc_info=True)
-        return NOT_A_REPLY
-    if gate is None:
-        return NOT_A_REPLY
+async def _deliver(
+    gate: dict[str, Any], text: str, *, channel: str, channel_id: str, chat: str, context: dict[str, Any],
+    envelope: MessageEnvelope, has_planner: Any, bus: MessageBus, source: AgentAddress,
+) -> Route:
     task_id, label = gate["task_id"], gate["step_key"]
-    text = str(envelope.payload.get("text") or "").strip()
     end = text.lower() in END_WORDS
     if GateState(gate["state"]).waiting:
-        origin = {"author": _author(channel, context), "channel": channel, "channel_id": channel_id,
-                  "chat": origin_chat(channel, chat, group=_group(channel, context),
-                                      sender=str(context.get("sender_id") or "")),
-                  "external_id": str(context.get("message_id") or "") or None}
+        chat_origin = is_lark(channel) or channel == "telegram"
+        group = _group(channel, context) if chat_origin else False
+        origin = {
+            "author": _author(channel, context) if chat_origin else None,
+            "channel": channel,
+            "channel_id": channel_id,
+            "chat": origin_chat(channel, chat, group=group, sender=str(context.get("sender_id") or ""))
+            if chat_origin else None,
+            "external_id": str(context.get("message_id") or "") or None if chat_origin else None,
+        }
+        from_operator = (
+            await sender_is_operator(
+                channel_id, channel, group=group,
+                sender=str(context.get("sender_id") or context.get("user_id") or ""),
+                principal_kind=context.get("sender_kind"),
+                bound=envelope.explicitly_bound_chat)
+            if chat_origin else not context.get("client")
+        )
         try:
             posted = await post_message(task_id, label, {"text": "" if end else text},
                                         has_planner=has_planner(task_id), bus=bus, source=source, via=channel,
-                                        end=end, origin=origin, from_operator=await sender_is_operator(
-                                            channel_id, channel, group=_group(channel, context),
-                                            sender=str(context.get("sender_id") or context.get("user_id") or ""),
-                                            principal_kind=context.get("sender_kind"),
-                                            bound=envelope.explicitly_bound_chat))
+                                        end=end, origin=origin, from_operator=from_operator)
         except RequestError as exc:
             if exc.status != HTTP_409:
                 logger.info("a %s reply to gate %s of task %s was refused: %s", channel, label, task_id, exc)
@@ -147,6 +191,50 @@ async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus,
     if end:  # nothing to end, and not the Manager's to answer
         return Route(RouteKind.REFUSED, reply=ENDED_REPLY)
     return _closed(task_id, label, f"gate {label} is {gate['state']}")
+
+
+async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus, source: AgentAddress,
+                scope: db_tasks.TaskFilter | None = None) -> Route:
+    """Where the user's message goes (module docstring). ``has_planner(task_id)`` says whether the task's Planner
+    runs; ``source`` is who wakes it."""
+    found_refs = references(envelope)
+    if found_refs is not None:
+        channel, channel_id, chat, ref, context = found_refs
+        try:
+            gate = await db_user_gates.find_reference(channel, chat, [ref], channel_id=channel_id)
+        except Exception:
+            logger.warning("could not look up the gate a %s message replies to", channel, exc_info=True)
+            gate = None
+        if gate is not None:
+            text = str(envelope.payload.get("text") or "").strip()
+            return await _deliver(gate, text, channel=channel, channel_id=channel_id, chat=chat, context=context,
+                                  envelope=envelope, has_planner=has_planner, bus=bus, source=source)
+
+    raw_text = str(envelope.payload.get("text") or "")
+    parsed = parse_short_id(raw_text)
+    if parsed is None:
+        return NOT_A_REPLY
+    if not await is_private_operator_chat(envelope):
+        return NOT_A_REPLY
+    gate_id, body = parsed
+    try:
+        gate = await db_user_gates.get_by_gate_id(gate_id)
+    except Exception:
+        logger.warning("could not look up gate G-%s", gate_id, exc_info=True)
+        return NOT_A_REPLY
+    if gate is None:
+        return NOT_A_REPLY
+    if scope is not None and scope.bounded:
+        task = ({"manager_id": gate.get("task_manager_id"), "project_id": gate.get("project_id")}
+                if "task_manager_id" in gate else await db_tasks.get_task(str(gate["task_id"])))
+        if task is None or not scope.admits(task):
+            return NOT_A_REPLY
+    channel = envelope.source.channel or envelope.source.agent_id
+    context = envelope.payload.get("channel_context")
+    context = context if isinstance(context, dict) else {}
+    chat = str(context.get("chat_id") or context.get("session_id") or "")
+    return await _deliver(gate, body, channel=channel, channel_id=envelope.source.agent_id, chat=chat,
+                          context=context, envelope=envelope, has_planner=has_planner, bus=bus, source=source)
 
 
 def _closed(task_id: str, label: str, why: str) -> Route:

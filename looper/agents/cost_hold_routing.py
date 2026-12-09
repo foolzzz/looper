@@ -103,12 +103,12 @@ async def route(envelope, *, platform):
         number = int(explicit)
         if number > 9223372036854775807:
             return RouteResult(CROSS_CHAT_REPLY if group else '没有这条花费等待。')
-        # In private chat a bare 「继续 C-<id>」 decides only an unanswered hold.
+        # In private chat a bare 「继续 C-<id>」 decides any pending hold (spend or unanswered).
         row = None
         if group or (continuing and continuing.group(2) is None):
             row = await store.get(number)
         if not group and continuing and continuing.group(2) is None:
-            if row is None or row.get('state') != 'pending' or row.get('reason') != 'unanswered':
+            if row is None or row.get('state') != 'pending':
                 return None
         if group:
             if (row is None or row.get('state') != 'pending'
@@ -130,13 +130,20 @@ async def route(envelope, *, platform):
 
     async def execute():
         try:
-            await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via,
-                                    platform=platform, bound_chat=bound_chat)
+            decided = await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via,
+                                              platform=platform, bound_chat=bound_chat)
         except cost_holds.GroupHoldUnavailable:
             return CROSS_CHAT_REPLY
         except ValueError as exc:
             return _GROUP_HOLD if group else str(exc)
-        return f'C-{number} 已继续。' if continuing else f'C-{number} 已停下。'
+        if not continuing:
+            return f'C-{number} 已停下。'
+        applied = decided.get('applied_limit_usd') if isinstance(decided, dict) else None
+        if applied is not None:
+            if amount is None:
+                return f'C-{number} 已继续，上限已自动提高至 ${applied:g}。'
+            return f'C-{number} 已继续，上限已提高至 ${applied:g}。'
+        return f'C-{number} 已继续。'
 
     return RouteResult(action=execute)
 

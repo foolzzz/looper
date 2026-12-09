@@ -31,10 +31,12 @@ TELEGRAM = channel_address("telegram", "channel-telegram")
 
 
 def _gate(task_id: str, label: str, name: str, *, topic: str = "选哪种存储？", chat_id: str = "",
-          origin: str | None = None, hours: int = 3, options: list[str] | None = None) -> dict[str, Any]:
+          origin: str | None = None, hours: int = 3, options: list[str] | None = None,
+          gate_id: int | None = None, state: str = "open") -> dict[str, Any]:
     return {"task_id": task_id, "step_key": label, "step_id": f"{task_id}-{label}", "topic": topic,
             "task_title": name, "task_goal_id": None, "task_requirement": "r", "origin_channel_id": origin,
             "chat_id": chat_id, "chat_kind": "chat", "chat_mention": None, "schedule_id": None,
+            "state": state, **({"gate_id": gate_id} if gate_id is not None else {}),
             "opened_at": datetime.now(timezone.utc) - timedelta(hours=hours),
             "agenda": [{"id": "q1", "question": "用哪个库？", "options": options or [], "status": "open"},
                        {"id": "q2", "question": "done", "options": [], "status": "closed"}]}
@@ -79,7 +81,12 @@ class _World:
         async def persist(manager: Any, envelope: Any, role: str, content: str, message_id: str) -> None:
             self.stored.append(content)
 
+        async def get_by_gate_id(gate_id: int, *, pool: Any = None) -> dict[str, Any] | None:
+            return next((g for g in self.gates if g.get("gate_id") == gate_id), None)
+
         monkeypatch.setattr(gate_commands.db_user_gates, "open_gates", open_gates)
+        monkeypatch.setattr(gate_commands.db_user_gates, "get_by_gate_id", get_by_gate_id)
+        monkeypatch.setattr(gate_routing.db_user_gates, "get_by_gate_id", get_by_gate_id)
         async def get_task(task_id: str) -> dict[str, Any]:
             return {"id": task_id, "manager_id": "manager"}
 
@@ -303,6 +310,176 @@ class TestAnswer:
 
 
 @pytest.mark.usefixtures("agent_db")
+class TestPrivateShorthandAndStableIds:
+    @staticmethod
+    def _set_operator(monkeypatch: pytest.MonkeyPatch, operator_id: str | None) -> None:
+        from looper.agents import operator_identity
+
+        async def operator(channel_id: str) -> str | None:
+            return operator_id
+
+        monkeypatch.setattr(operator_identity, "operator_sender_id", operator)
+
+    def test_single_originating_gate_accepts_bare_gate_command_and_end(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=12),
+            _gate("t2", "g2", "群任务", chat_id="oc_team", origin="channel-lark", gate_id=13),
+        ]
+        # No /gates was ever run: /gate <answer> and /gate end target the 1 gate originating in this private chat.
+        [(text, stored)] = world.send("/gate 用 Redis")
+        assert text == "已交给 登录重构 的 g1" and not stored and world.model == []
+        assert (world.posts[-1]["task_id"], world.posts[-1]["label"], world.posts[-1]["data"], world.posts[-1]["end"]) == (
+            "t1", "g1", {"text": "用 Redis"}, False)
+
+        [(end_text, _)] = world.send("/gate end")
+        assert end_text == "已请规划者按现在的结论结束 登录重构 的 g1"
+        assert world.posts[-1]["end"] is True and world.posts[-1]["data"] == {"text": ""}
+
+    def test_bare_gate_command_refuses_ambiguity_other_chat_only_and_groups(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        # Only a gate from another chat exists: do not silently answer it; show the list.
+        world.gates = [_gate("t2", "g2", "群任务", chat_id="oc_team", origin="channel-lark", gate_id=13)]
+        [(text, _)] = world.send("/gate 用 Redis")
+        assert world.posts == [] and "没有直接发起" in text and "[G-13]" in text
+
+        # Two waiting gates originating in this private chat: do not guess; show the list.
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=12),
+            _gate("t3", "g3", "缓存重构", chat_id="ou_me", origin="channel-lark", gate_id=14),
+        ]
+        [(ambiguous, _)] = world.send("/gate 用 Redis")
+        assert world.posts == [] and "多条等待中" in ambiguous and "[G-12]" in ambiguous and "[G-14]" in ambiguous
+
+        # Group chat never accepts /gate <answer> without an index or G-<id>.
+        world.gates = [_gate("t2", "g2", "群任务", chat_id="oc_team", origin="channel-lark", gate_id=13)]
+        [(group_reply, _)] = world.send("/gate 用 Redis", chat_id="oc_team", chat_type="group")
+        assert world.posts == [] and group_reply == gate_commands.USAGE
+
+    def test_stable_short_id_works_in_gate_command_and_direct_private_routing(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42),
+            _gate("t2", "g2", "报表", chat_id="oc_team", origin="channel-lark", gate_id=43),
+        ]
+        # /gate G-<id> resolves directly without running /gates first.
+        [(cmd_reply, _)] = world.send("/gate G-43 PostgreSQL")
+        assert cmd_reply == "已交给 报表 的 g2" and world.model == []
+        assert (world.posts[-1]["task_id"], world.posts[-1]["data"]) == ("t2", {"text": "PostgreSQL"})
+
+        # Direct G-<id> <answer>, G-<id>: <answer>, and G-<id> end route without quote-reply.
+        [(direct_reply, stored)] = world.send("G-42 Redis")
+        assert direct_reply == "已交给 登录重构 的 g1" and not stored and world.model == []
+        assert (world.posts[-1]["task_id"], world.posts[-1]["data"], world.posts[-1]["end"]) == (
+            "t1", {"text": "Redis"}, False)
+
+        [(colon_reply, _)] = world.send("G-42: 保留 90 天")
+        assert colon_reply == "已交给 登录重构 的 g1" and world.model == []
+        assert world.posts[-1]["data"] == {"text": "保留 90 天"}
+
+        [(end_reply, _)] = world.send("G-42 end")
+        assert end_reply == "已请规划者按现在的结论结束 登录重构 的 g1" and world.model == []
+        assert world.posts[-1]["end"] is True and world.posts[-1]["data"] == {"text": ""}
+
+    def test_unprefixed_private_text_is_never_hijacked_into_waiting_gate(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [_gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42)]
+        for text in ("PostgreSQL", "帮我查一下今天的日志", "end", "G-42", "G-999999 summit notes"):
+            world.send(text)
+        assert world.posts == []
+        assert world.model == ["PostgreSQL", "帮我查一下今天的日志", "end", "G-42", "G-999999 summit notes"]
+
+    def test_private_operator_shortcuts_fail_closed_when_operator_unset_or_lookup_fails(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from looper.agents import operator_identity
+
+        world.gates = [_gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42)]
+
+        # 1. Unset operator_sender_id: direct G-<id> and bare /gate <answer> both fail closed.
+        self._set_operator(monkeypatch, None)
+        world.send("G-42 Redis")
+        assert world.posts == [] and world.model == ["G-42 Redis"]
+        [(unset_cmd, _)] = world.send("/gate Redis")
+        assert world.posts == [] and unset_cmd == gate_commands.USAGE
+
+        # 2. Exception reading operator_sender_id: also fails closed.
+        async def boom(channel_id: str) -> str | None:
+            raise RuntimeError("db unavailable")
+
+        monkeypatch.setattr(operator_identity, "operator_sender_id", boom)
+        world.send("G-42 Redis")
+        assert world.posts == [] and world.model[-1] == "G-42 Redis"
+        [(err_cmd, _)] = world.send("/gate Redis")
+        assert world.posts == [] and err_cmd == gate_commands.USAGE
+
+    def test_group_and_non_operator_cannot_use_private_shorthand_or_cross_chat_short_id(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=42),
+            _gate("t2", "g2", "同事任务", chat_id="ou_other", origin="channel-lark", gate_id=44),
+        ]
+        # Group chat ignores unquoted G-42 (reaches model, never posts to private gate).
+        world.send("G-42 Redis", chat_id="oc_team", chat_type="group")
+        assert world.posts == [] and world.model == ["G-42 Redis"]
+        # Group chat /gate G-42 cannot reach a private gate.
+        [(group_cmd, _)] = world.send("/gate G-42 Redis", chat_id="oc_team", chat_type="group")
+        assert world.posts == [] and "没有 G-42" in group_cmd and "登录重构" not in group_cmd
+        # Non-operator DM cannot use G-42, bare /gate <answer>, or cross-chat /gate G-42.
+        world.send("G-42 Redis", chat_id="ou_other", sender_id="ou_other")
+        assert world.posts == [] and world.model[-1] == "G-42 Redis"
+        [(other_cmd, _)] = world.send("/gate Redis", chat_id="ou_other", sender_id="ou_other")
+        assert world.posts == [] and other_cmd == gate_commands.USAGE
+        [(other_cross, _)] = world.send("/gate G-42 Redis", chat_id="ou_other", sender_id="ou_other")
+        assert world.posts == [] and "没有 G-42" in other_cross
+        # Non-operator DM can still use /gate G-<id> for a gate originating in its own DM.
+        [(other_own, _)] = world.send("/gate G-44 OK", chat_id="ou_other", sender_id="ou_other")
+        assert other_own == "已交给 同事任务 的 g2" and world.posts[-1]["task_id"] == "t2"
+
+    def test_scoped_manager_short_id_does_not_disclose_out_of_scope_task_title(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        gates = [
+            {**_gate("ta", "g1", "公开项目A", chat_id="ou_me", origin="channel-lark", gate_id=51),
+             "project_id": "proj-a", "task_manager_id": "manager"},
+            {**_gate("tb", "g2", "机密项目B", chat_id="ou_me", origin="channel-lark", gate_id=52),
+             "project_id": "proj-b", "task_manager_id": "manager"},
+        ]
+        world.gates = gates
+
+        async def open_gates(limit: int, *, manager_id: Any = None, project_ids: Any = None, **kwargs: Any) -> Any:
+            scope = TaskFilter(manager_id=manager_id, project_ids=project_ids)
+            return [g for g in gates if scope.admits({"manager_id": g["task_manager_id"],
+                                                     "project_id": g["project_id"]})][:limit]
+
+        async def get_task(task_id: str) -> Any:
+            return next({"id": g["task_id"], "manager_id": g["task_manager_id"],
+                         "project_id": g["project_id"]} for g in gates if g["task_id"] == task_id)
+
+        monkeypatch.setattr(gate_commands.db_user_gates, "open_gates", open_gates)
+        monkeypatch.setattr(gate_commands.db_tasks, "get_task", get_task)
+        envelope = MessageEnvelope.create(
+            source=LARK, target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"channel_context": {"chat_id": "ou_me", "chat_type": "p2p", "sender_id": "ou_me"}})
+        reply = asyncio.run(gate_commands.handle(
+            envelope, "/gate G-52 yes", has_planner=lambda _: True, bus=None,
+            source=MANAGER_ADDRESS, manager_id="manager-scoped", scope=TaskFilter(project_ids=("proj-a",))))
+        assert reply is not None and "没有 G-52" in reply
+        assert "机密项目B" not in reply and "g2" not in reply and world.posts == []
+
+
+@pytest.mark.usefixtures("agent_db")
 class TestHelp:
     """/help is answered by Looper on every channel, from the shared list, never by the model."""
 
@@ -396,7 +573,12 @@ def test_project_scope_gate_answer_rechecks_the_task_project(world: _World,
             return next({"id": g["task_id"], "manager_id": g["task_manager_id"],
                          "project_id": g["project_id"]} for g in gates if g["task_id"] == task_id)
 
+        async def get_by_gate_id(gate_id: int, *, pool: Any = None) -> dict[str, Any] | None:
+            return next((g for g in self.gates if g.get("gate_id") == gate_id), None)
+
         monkeypatch.setattr(gate_commands.db_user_gates, "open_gates", open_gates)
+        monkeypatch.setattr(gate_commands.db_user_gates, "get_by_gate_id", get_by_gate_id)
+        monkeypatch.setattr(gate_routing.db_user_gates, "get_by_gate_id", get_by_gate_id)
         monkeypatch.setattr(gate_commands.db_tasks, "get_task", get_task)
         envelope = MessageEnvelope.create(source=LARK, target=MANAGER_ADDRESS,
             message_type=MessageType.USER_MESSAGE,
