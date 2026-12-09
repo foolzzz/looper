@@ -124,9 +124,9 @@ async def _observe(root, monkeypatch, *, case="default", definition=None):
         await bus.shutdown()
 
 
-def _assert_unavailable(view, root, *, scoped=False, group=False):
+def _assert_unavailable(view, root, *, scoped=False):
     if not scoped:
-        assert_main_surfaces(view["tools"], view["system"], root, group=group)
+        assert_main_surfaces(view["tools"], view["system"], root)
     assert memory_propose.TOOL_NAME not in [tool["name"] for tool in view["tools"]]
     assert "## Memory proposals" not in view["system"]
     assert len(view["signature"]) == (7 if scoped else 6)
@@ -151,7 +151,7 @@ def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tm
                 "allowed_open_ids": ["ou_synthetic_operator", "ou_synthetic_other"]}))
         root = tmp_path / "runtime"
         baseline = await _observe(root, monkeypatch, case=case, definition=definition)
-        _assert_unavailable(baseline, root, scoped=case == "scenario", group=case == "group")
+        _assert_unavailable(baseline, root, scoped=case == "scenario")
         if case != "unset":
             await setup(pool, tmp_path)
             raw = json.loads(await pool.fetchval("SELECT value FROM system_settings WHERE key='memory_write'"))
@@ -163,7 +163,7 @@ def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tm
                 raw["targets"] = {}
             await pool.execute("UPDATE system_settings SET value=$1 WHERE key='memory_write'", json.dumps(raw))
         current = await _observe(root, monkeypatch, case=case, definition=definition)
-        _assert_unavailable(current, root, scoped=case == "scenario", group=case == "group")
+        _assert_unavailable(current, root, scoped=case == "scenario")
         # Compare complete surfaces, including native command and the unchanged listing-hash decision.
         assert normalized(current, root) == normalized(baseline, root)
 

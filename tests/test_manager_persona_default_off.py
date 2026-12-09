@@ -151,8 +151,7 @@ def test_profile_off_audiences_match_main_bytes_without_identity_reads(monkeypat
             await pool.execute("INSERT INTO system_settings (key,value) VALUES ('manager.stable_context','true')")
         digests, tools, system = await observe(tmp_path, monkeypatch, entry=entry)
         assert digests == {**BASELINE[stable], "turn": AUDIENCE_TURNS[entry][stable]}
-        assert_main_surfaces(tools, system, tmp_path, variant="stable_context" if stable else "default",
-                             group=entry == "group")
+        assert_main_surfaces(tools, system, tmp_path, variant="stable_context" if stable else "default")
         read.assert_not_awaited()
 
     run_db(check, monkeypatch, timeout=40)

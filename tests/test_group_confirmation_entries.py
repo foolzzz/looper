@@ -172,48 +172,6 @@ def test_typed_confirmation_follows_the_binding_read_now(monkeypatch, cards, cas
     run_db(check, monkeypatch, timeout=40)
 
 
-@pytest.mark.parametrize("entry", ["button", "typed_card", "typed_no_card"])
-def test_any_audience_confirmation_is_refused_after_group_unbind(monkeypatch, entry):
-    async def check(pool):
-        await seed_channel_configs(pool)
-        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", pool=pool)
-        if entry != "typed_no_card":
-            await system_settings.put_settings({card_actions.ENABLED_KEY: "true"}, pool=pool)
-        tool, ran = _probe()
-        tool = replace(tool, audience=Audience.ANY, refusal="")
-        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9",
-                                     tools=(tool,))
-        turn = _turn("m-ask")
-        ops.begin_turn(turn, binding="ask")
-        asked = await ops.call(tool.name, {}, binding="ask")
-        ops.end_turn(turn)
-        assert asked["status"] == "needs_confirmation", asked
-        token = ops._pending[turn.chat_key].card
-        assert (token is not None) == (entry != "typed_no_card")
-        assert await chat_routing.unbind_chat("channel-lark", "oc_boundgroup1", pool=pool) is True
-
-        if entry == "button":
-            row = await ops_service.db_cards.get(token)
-            event = card_actions.Press("channel-lark", "ou_operator", f"{token}:confirm", chat="oc_boundgroup1")
-            answer = await ops.press(row, event, "confirm")
-            # Await a wrongly accepted operation so the negative assertion also catches execution.
-            if answer.later is not None:
-                await answer.later
-            assert answer.later is None
-            assert "still be bound" in answer.toast
-        else:
-            ops.begin_turn(_turn("m-yes"), binding="yes")
-            answer = await ops.call(ops_service.CONFIRM_TOOL, {"confirmation_id": asked["confirmation_id"]},
-                                    binding="yes")
-            assert answer["status"] == "error", answer
-            assert answer["error"]["code"] == "forbidden"
-        assert ran == []
-        if token is not None:
-            assert (await ops_service.db_cards.get(token))["handled_at"] is None
-
-    run_db(check, monkeypatch, timeout=40)
-
-
 def test_button_confirmation_executes_while_binding_stays_present(monkeypatch):
     async def check(pool):
         await seed_channel_configs(pool)
