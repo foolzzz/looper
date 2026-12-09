@@ -87,6 +87,9 @@ def test_ladder_enabled_escalates_base_evidence_advisor_strong_handoff(
         {"id": 1, "state": SpawnState.ANSWERED.value} if consults.rounds >= 1 else None
     )))
     monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value="agent-strong-1"))
+    monkeypatch.setattr(PlannerAgent, "_validate_ladder_strong_profile", AsyncMock(return_value=True))
+    decide_calls: list[tuple[Any, Any]] = []
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock(side_effect=lambda aid, dec, **kw: decide_calls.append((aid, dec))))
 
     recorded_levels: list[str | None] = []
 
@@ -140,6 +143,9 @@ def test_ladder_enabled_escalates_base_evidence_advisor_strong_handoff(
     assert len(consults.opened) == 1
     assert consults.opened[0][0].source is advisor.Source.LADDER
     assert h.planner._plan.steps[0].ladder_level is LadderLevel.HANDOFF
+    assert h.planner._plan.steps[0].status == "skipped"
+    assert h.planner._idle_waiting(h.planner._plan) is True
+    assert decide_calls[-1] == (4, attempts.Decision.REPLAN)
     gates = [s for s in h.planner._plan.steps if s.gate is not None]
     assert len(gates) == 1
     assert gates[0].status == "waiting_user"
@@ -159,6 +165,7 @@ def test_ladder_enabled_unanswered_advisor_skips_directly_to_strong_then_handoff
     consults.install(monkeypatch)
     monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
     monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value="agent-strong-2"))
+    monkeypatch.setattr(PlannerAgent, "_validate_ladder_strong_profile", AsyncMock(return_value=True))
 
     recorded_levels: list[str | None] = []
 
@@ -200,8 +207,212 @@ def test_ladder_enabled_unanswered_advisor_skips_directly_to_strong_then_handoff
     assert recorded_levels == ["base", "evidence_retry", "strong"]
     assert consults.opened[0][0].source is advisor.Source.LADDER
     assert h.planner._plan.steps[0].ladder_level is LadderLevel.HANDOFF
+    assert h.planner._plan.steps[0].status == "skipped"
     assert len(h.work_items) == 3
     assert h.work_items[2].payload.get("ladder_profile_id") == "agent-strong-2"
+
+
+def test_ladder_handoff_gate_close_settles_plan_and_restart_creates_no_duplicate_gate(
+    planner_claude, agent_db, monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents.ladder import FailureClass, FailureSignature, LadderTransition
+    from looper.agents.user_gates import GateState
+
+    history: list[dict[str, Any]] = []
+    _install_failing_check(monkeypatch, history)
+    monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(side_effect=[1, 2]))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(side_effect=["base", "base", "evidence_retry", "evidence_retry"]))
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+
+    claude = planner_claude(plan(step("s1")))
+    agent_db.get_task_project.return_value = {
+        **_project(), "advisor": "off", "acceptance_checks": "local", "ladder": "on", "ladder_repeat": 2,
+    }
+
+    async def run():
+        h = Harness(tmp_path, claude, lambda env: WORK_OK)
+        await h.start("Handoff settle test")
+        try:
+            await h.until(lambda: (
+                h.planner._plan is not None
+                and any(s.gate is not None and s.status == "waiting_user" for s in h.planner._plan.steps)
+            ))
+            plan_obj = h.planner._plan
+            assert plan_obj is not None
+            work_step = plan_obj.steps[0]
+            gate_step = next(s for s in plan_obj.steps if s.gate is not None)
+            # Failed step is skipped (not stuck in "deciding"), so idle-stop is active.
+            assert work_step.status == "skipped"
+            assert h.planner._idle_waiting(plan_obj) is True
+
+            # Closing the handoff gate lets _settle_plan settle the task cleanly without wedging.
+            gate_step.gate.state = GateState.PASSED
+            gate_step.status = "verified"
+            plan_obj.final_summary = "Resolved via handoff gate"
+            await h.planner._settle_plan(plan_obj)
+            assert plan_obj.status == "completed"
+
+            # Re-invoking _ladder_handoff_gate (e.g. after restart) MUST NOT create a duplicate gate.
+            gate_count_before = sum(1 for s in plan_obj.steps if s.gate is not None)
+            await h.planner._ladder_handoff_gate(
+                plan_obj, work_step, DecisionContext("s1", ResultKind.WORK, False, False, 2, 3),
+                (FailureSignature("c1", FailureClass.EXIT_NONZERO),),
+                LadderTransition(LadderLevel.HANDOFF, "already_handed_off"),
+            )
+            assert sum(1 for s in plan_obj.steps if s.gate is not None) == gate_count_before
+        finally:
+            await h.planner.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ineligible_kind", ["deleted", "project_disallowed", "acp", "non_worker", "plugin_room"])
+def test_ladder_ineligible_strong_profile_hands_off_with_no_strong_profile(
+    planner_claude, agent_db, monkeypatch: pytest.MonkeyPatch, tmp_path, ineligible_kind: str,
+):
+    from looper.agents import acp_guards, profile_registry as agent_profiles, projects as agent_projects
+    from looper.agents.profile_registry import RegistryError
+
+    history: list[dict[str, Any]] = []
+    _install_failing_check(monkeypatch, history)
+    consults = FakeConsults(advisor.Ended(SpawnState.BLOCKED, failure="lint"))
+    consults.install(monkeypatch)
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+    monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(side_effect=[1, 2]))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(side_effect=["base", "base", "evidence_retry", "evidence_retry"]))
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+
+    if ineligible_kind == "deleted":
+        monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value=None))
+    else:
+        monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value="agent-bad"))
+        monkeypatch.setattr(
+            profile_registry, "get_profile",
+            AsyncMock(side_effect=lambda pid, **kw: {"id": "agent-bad", "name": "bad"} if pid == "agent-bad" else None),
+        )
+        if ineligible_kind == "acp":
+            monkeypatch.setattr(
+                acp_guards, "refuse_profile",
+                AsyncMock(side_effect=acp_guards.AcpSelectionError("ACP pilot cannot be selected")),
+            )
+        else:
+            monkeypatch.setattr(acp_guards, "refuse_profile", AsyncMock(return_value=None))
+            if ineligible_kind == "project_disallowed":
+                monkeypatch.setattr(agent_projects, "choosable_profiles", AsyncMock(return_value=([{"id": "agent-other"}], True)))
+            else:
+                monkeypatch.setattr(agent_projects, "choosable_profiles", AsyncMock(return_value=([{"id": "agent-bad"}], False)))
+                if ineligible_kind == "non_worker":
+                    monkeypatch.setattr(
+                        agent_profiles, "check_selection",
+                        AsyncMock(side_effect=RegistryError("cannot run worker")),
+                    )
+                else:  # plugin_room
+                    monkeypatch.setattr(agent_profiles, "check_selection", AsyncMock(return_value=None))
+                    real_from_row = agent_profiles.ResolvedAgentProfile.from_row
+                    monkeypatch.setattr(
+                        agent_profiles.ResolvedAgentProfile, "from_row",
+                        classmethod(lambda cls, r: r if r.get("id") == "agent-bad" else real_from_row(r)),
+                    )
+                    from looper.agents import agent_settings as agent_settings_mod
+                    real_problem = agent_settings_mod.profile_problem
+                    monkeypatch.setattr(
+                        agent_settings_mod, "profile_problem",
+                        lambda profile, role: None if isinstance(profile, dict) and profile.get("id") == "agent-bad"
+                        else real_problem(profile, role),
+                    )
+                    monkeypatch.setattr(
+                        agent_profiles, "check_plugin_room",
+                        AsyncMock(side_effect=RegistryError("plugin profile refused with room on")),
+                    )
+
+    claude = planner_claude(
+        plan(step("s1")),
+        reply({"decision": "advise", "advice_request": _request(kind="diagnose")}),
+    )
+    agent_db.get_task_project.return_value = {
+        **_project(), "advisor": "on", "acceptance_checks": "local", "ladder": "on",
+        "ladder_repeat": 2, "ladder_strong_profile": "bad-strong",
+    }
+
+    async def run():
+        h = Harness(tmp_path, claude, lambda env: WORK_OK)
+        await h.start(f"Ineligible strong profile ({ineligible_kind})")
+        try:
+            await h.until(lambda: (
+                h.planner._plan is not None
+                and any(s.gate is not None and s.status == "waiting_user" for s in h.planner._plan.steps)
+            ))
+            return h
+        finally:
+            await h.planner.stop()
+
+    h = asyncio.run(run())
+    gates = [s for s in h.planner._plan.steps if s.gate is not None]
+    assert len(gates) == 1
+    assert "no_strong_profile" in gates[0].gate.findings
+    assert len(h.work_items) == 2
+    assert all("ladder_profile_id" not in item.payload for item in h.work_items)
+
+
+def test_dispatch_step_revalidates_cached_strong_profile_on_restart(
+    planner_claude, agent_db, monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents.project_execution import ProjectExecution
+
+    monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(return_value=9))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(return_value="strong"))
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+    # Cached strong profile was deleted before restart -> must NOT be sent in WORK_ITEM payload.
+    monkeypatch.setattr(profile_registry, "get_profile", AsyncMock(return_value=None))
+    monkeypatch.setattr(profile_registry, "get_profile_id_by_name", AsyncMock(return_value=None))
+
+    claude = planner_claude()
+    h = Harness(tmp_path, claude, lambda env: None)
+
+    async def run():
+        await h.planner.start(h.bus)
+        try:
+            h.planner._execution = ProjectExecution.from_row({
+                "ladder": "on", "ladder_strong_profile": "deleted-profile",
+            })
+            step_obj = PlanStep(
+                step_id="step-r1", index=0, instruction="retry strong", key="s1",
+                status="pending", ladder_level=LadderLevel.STRONG,
+                ladder_strong_profile_id="agent-deleted-1",
+                result={"ladder_level": "strong", "ladder_strong_profile_id": "agent-deleted-1"},
+            )
+            plan_obj = TaskPlan(plan_id="p1", goal_id="g1", requirement="req", work_dir=str(tmp_path),
+                                project_id="proj-1", steps=[step_obj], status="executing")
+            h.planner._plan = plan_obj
+            await h.planner._dispatch_step(plan_obj, step_obj, same_attempt=True)
+            assert len(h.work_items) == 1
+            assert "ladder_profile_id" not in h.work_items[0].payload
+            assert step_obj.ladder_strong_profile_id is None
+        finally:
+            await h.planner.stop()
+
+    asyncio.run(run())
+
+
+def test_ladder_budget_fails_closed_with_warning_on_db_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog,
+):
+    from looper.agents.ladder import BudgetVerdict
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import llm_records
+
+    monkeypatch.setattr(llm_records, "task_costs", AsyncMock(side_effect=RuntimeError("db down")))
+    monkeypatch.setattr(attempts, "last_attempt_cost", AsyncMock(return_value=0.0))
+
+    planner = PlannerAgent(task_id="t-budget", runtime_root=tmp_path)
+    planner._execution = ProjectExecution.from_row({"ladder": "on", "task_budget_usd": 10.0})
+    step_obj = PlanStep(step_id="s1", index=0, instruction="x", key="s1")
+
+    with caplog.at_level("WARNING"):
+        verdict = asyncio.run(planner._ladder_budget(step_obj))
+    assert verdict == BudgetVerdict(advisor_ok=False, strong_ok=False)
+    assert "failing closed" in caplog.text
 
 
 def test_ladder_off_keeps_classic_behavior_and_never_sets_ladder_level(
@@ -315,7 +526,15 @@ def test_planner_ladder_records_step_attempts_and_persists_across_restart_db(
         found = await agent_spawns.latest_ladder_consult(task_id, step_id, pool=pool)
         assert found is not None and found["id"] == spawn["id"] and found["state"] == "answered"
         assert await restarted._ladder_consult_state(step_after_restart) is not None
-        assert await restarted._resolve_ladder_strong_profile() == "agent-claude-code-opus"
+        assert await restarted._resolve_ladder_strong_profile(project_id=project["id"]) == "agent-claude-code-opus"
+
+        # Restricting the project's allowed profiles to a different profile makes the strong profile ineligible.
+        other_profile = await pool.fetchval(
+            "SELECT id FROM agent_profiles WHERE id <> 'agent-claude-code-opus' ORDER BY id LIMIT 1",
+        )
+        assert other_profile
+        await projects.set_allowed_profiles(project["id"], [other_profile], pool=pool)
+        assert await restarted._resolve_ladder_strong_profile(project_id=project["id"]) is None
 
         # Ladder-off attempt leaves step_attempts.ladder_level NULL.
         task_off = "task-ladder-off-1"

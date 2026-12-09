@@ -35,11 +35,6 @@ async def open_attempt(task_id: str, step_id: str | None, step_key: str, run_no:
         task_id, step_id, step_key, run_no, trigger, ladder_level)
 
 
-async def set_ladder_level(attempt_id: int, ladder_level: str, *, pool: Database | None = None) -> None:
-    await (pool or get_pool()).execute(
-        "UPDATE step_attempts SET ladder_level=$2 WHERE id=$1", attempt_id, ladder_level)
-
-
 async def latest_ladder_level(task_id: str, step_id: str, *, pool: Database | None = None) -> str | None:
     return await (pool or get_pool()).fetchval(
         "SELECT ladder_level FROM step_attempts WHERE task_id=$1 AND step_id=$2 "

@@ -126,11 +126,6 @@ async def open_attempt(task_id: str, step_id: str | None, step_key: str, run_no:
     return await _observe(step_attempts.open_attempt, task_id, step_id, step_key, run_no, trigger, **kwargs)
 
 
-async def set_ladder_level(attempt_id: int | None, ladder_level: str, *, pool=None) -> None:
-    if attempt_id is not None:
-        await _observe(step_attempts.set_ladder_level, attempt_id, ladder_level, pool=pool)
-
-
 async def latest_ladder_level(task_id: str, step_id: str, *, pool=None) -> str | None:
     return await _observe(step_attempts.latest_ladder_level, task_id, step_id, pool=pool)
 

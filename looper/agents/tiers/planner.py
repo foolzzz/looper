@@ -2944,9 +2944,14 @@ class PlannerAgent:
             step.ladder_level = current_level
             ladder_level_arg = current_level.value
             if current_level is ladder.LadderLevel.STRONG:
-                strong_profile_id = step.ladder_strong_profile_id or (step.result or {}).get("ladder_strong_profile_id")
-                if not strong_profile_id:
-                    strong_profile_id = await self._resolve_ladder_strong_profile()
+                candidate = step.ladder_strong_profile_id or (step.result or {}).get("ladder_strong_profile_id")
+                if isinstance(candidate, str) and candidate:
+                    if await self._validate_ladder_strong_profile(candidate, project_id=plan.project_id or None):
+                        strong_profile_id = candidate
+                    else:
+                        step.ladder_strong_profile_id = None
+                if strong_profile_id is None:
+                    strong_profile_id = await self._resolve_ladder_strong_profile(project_id=plan.project_id or None)
                     step.ladder_strong_profile_id = strong_profile_id
         dispatch_kwargs: dict[str, Any] = {"trigger": step.attempt_trigger, "same_attempt": same_attempt}
         if ladder_level_arg is not None:
@@ -4255,7 +4260,9 @@ class PlannerAgent:
         try:
             spent = float((await db_llm_records.task_costs([self._task_id]))[self._task_id]["cost_usd"])
         except Exception:
-            spent = 0.0
+            logger.warning("Cannot read task spend for ladder budget on step %s; failing closed",
+                           step.step_id, exc_info=True)
+            spent = cap
         last_cost = await attempts.last_attempt_cost(self._task_id, step.step_id)
         return ladder.BudgetVerdict.evaluate(
             task_cap_usd=cap,
@@ -4264,17 +4271,55 @@ class PlannerAgent:
             last_attempt_cost_usd=last_cost,
         )
 
-    async def _resolve_ladder_strong_profile(self) -> str | None:
+    async def _validate_ladder_strong_profile(self, profile_id: str, *, project_id: str | None) -> bool:
+        from ...db import profile_registry as db_profile_registry
+        from ..acp_guards import AcpSelectionError, refuse_profile
+        from ..agent_settings import AgentType, profile_problem
+        from ..profile_registry import RegistryError, ResolvedAgentProfile, check_plugin_room, check_selection
+        from ..projects import choosable_profiles
+
+        try:
+            row = await db_profile_registry.get_profile(profile_id)
+            if row is None:
+                logger.warning("Ladder strong profile %r no longer exists", profile_id)
+                return False
+            await refuse_profile(profile_id, "escalation ladder")
+            allowed, restricted = await choosable_profiles(project_id)
+            if not any(entry["id"] == profile_id for entry in allowed):
+                reason = "not allowed by project" if restricted else "not choosable for Worker"
+                logger.warning("Ladder strong profile %r is %s", profile_id, reason)
+                return False
+            await check_selection(profile_id, [AgentType.WORKER.value])
+            if problem := profile_problem(ResolvedAgentProfile.from_row(row), AgentType.WORKER):
+                logger.warning("Ladder strong profile %r is ineligible for Worker: %s", profile_id, problem)
+                return False
+            await check_plugin_room(profile_id, self._execution.room_on)
+            return True
+        except (AcpSelectionError, RegistryError, ValueError) as exc:
+            logger.warning("Ladder strong profile %r is ineligible for Worker: %s", profile_id, exc)
+            return False
+        except Exception:
+            logger.warning("Cannot validate ladder strong profile %r", profile_id, exc_info=True)
+            return False
+
+    async def _resolve_ladder_strong_profile(self, *, project_id: str | None = None) -> str | None:
         from ...db import profile_registry as db_profile_registry
 
         name = self._execution.ladder_strong_profile_name
         if not name:
             return None
+        pid = project_id if project_id is not None else (self._plan.project_id if self._plan is not None else None)
         try:
-            return await db_profile_registry.get_profile_id_by_name(name)
+            profile_id = await db_profile_registry.get_profile_id_by_name(name)
         except Exception:
             logger.warning("Cannot resolve ladder strong profile %r", name, exc_info=True)
             return None
+        if not profile_id:
+            logger.warning("Ladder strong profile %r was not found", name)
+            return None
+        if not await self._validate_ladder_strong_profile(profile_id, project_id=pid or None):
+            return None
+        return profile_id
 
     async def _handle_ladder(
         self,
@@ -4301,7 +4346,7 @@ class PlannerAgent:
             consult_state_override if consult_state_override is not None
             else (await self._ladder_consult_state(step) if current is ladder.LadderLevel.ADVISOR else None)
         )
-        strong_profile_id = await self._resolve_ladder_strong_profile()
+        strong_profile_id = await self._resolve_ladder_strong_profile(project_id=plan.project_id or None)
         budget = await self._ladder_budget(step)
         transition = ladder.next_level(
             current=current,
@@ -4337,7 +4382,7 @@ class PlannerAgent:
                 strong_profile_id=strong_profile_id,
             )
             return True
-        await self._ladder_handoff_gate(plan, step, signatures, transition)
+        await self._ladder_handoff_gate(plan, step, context, signatures, transition)
         return True
 
     async def _ladder_retry(
@@ -4445,14 +4490,24 @@ class PlannerAgent:
         self,
         plan: TaskPlan,
         step: PlanStep,
+        context: DecisionContext,
         signatures: Sequence[ladder.FailureSignature],
         transition: ladder.LadderTransition,
     ) -> None:
         step.ladder_level = ladder.LadderLevel.HANDOFF
         existing_gate_id = (step.result or {}).get("ladder_handoff_gate")
         existing_gate = plan.step(existing_gate_id) if isinstance(existing_gate_id, str) else None
-        if existing_gate is not None and existing_gate.gate is not None and not existing_gate.gate.state.closed:
+        if existing_gate is not None:
+            if step.status == "deciding":
+                step.status = "skipped"
+                await self._save(plan, step)
             return
+        await attempts.decide_attempt(
+            await self._attempt(step),
+            attempts.Decision.REPLAN,
+            record_id=self._last_record_id,
+            failure_kind=acceptance_decisions.failure_kind(context) or attempts.FailureKind.CHECK_FAILED,
+        )
         sig_text = ", ".join(f"{sig.check_id} ({sig.failure.value})" for sig in signatures)
         gate = PlanStep(
             step_id=f"step-{uuid.uuid4().hex[:8]}",
@@ -4469,6 +4524,7 @@ class PlannerAgent:
             ),
         )
         plan.steps.append(gate)
+        step.status = "skipped"
         step.result = {
             **(step.result or {}),
             "ladder_level": ladder.LadderLevel.HANDOFF.value,
