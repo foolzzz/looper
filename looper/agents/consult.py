@@ -690,7 +690,9 @@ class ConsultService:
 
     async def stop(self) -> None:
         self._stopping = True
-        self._consult_task.clear()
+        consult_task = getattr(self, "_consult_task", None)
+        if consult_task is not None:
+            consult_task.clear()
         # A consult still ending its process after the reap grace is cancelled again.
         await cancel_tasks(list(self._running), again_after=RECANCEL_SEC)
 
