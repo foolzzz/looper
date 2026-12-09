@@ -466,7 +466,7 @@ def test_deepseek_mode_switch_handles_concurrent_profile_creation_races(monkeypa
 
         race2_done = [False]
 
-        async def insert_profile_with_unique_race(fields, *, pool: Any = None):
+        async def insert_profile_with_unique_race(fields, *, pool=None):
             if not race2_done[0]:
                 race2_done[0] = True
                 # Insert the competing winner on the same connection right before real_insert_profile's savepoint
@@ -491,7 +491,7 @@ def test_deepseek_mode_switch_handles_concurrent_profile_creation_races(monkeypa
             "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'")
         assert before_worker is not None
 
-        async def insert_profile_unique_then_vanished(fields, *, pool: Any = None):
+        async def insert_profile_unique_then_vanished(fields, *, pool=None):
             raise asyncpg.UniqueViolationError("duplicate key value violates unique constraint")
 
         monkeypatch.setattr(db_profiles, "insert_profile", insert_profile_unique_then_vanished)
