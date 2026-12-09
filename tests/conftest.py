@@ -1206,13 +1206,15 @@ def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
 
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
-    turns, the delivery layer and the morning brief off), whatever an earlier one set."""
+    """Every test starts with the chat's settings at their pre-default-on baseline (``chat_settings``: stopping a
+    reply, completion turns, the delivery layer and the morning brief off), whatever an earlier one set."""
     from looper.agents import chat_settings, persona, session_routing
 
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
-    monkeypatch.setattr(chat_settings, "_stop_enabled", chat_settings.DEFAULT_STOP_ENABLED)
+    # Stopping a reply ships on by default; keep the pre-default-on baseline here so legacy unbound
+    # ``ManagerOps.begin_turn`` tests do not trip turn-binding enforcement, and restore via ``shipped_defaults``.
+    monkeypatch.setattr(chat_settings, "_stop_enabled", False)
     # Completion turns ship dm_only. The suite's notice paths assume the earlier off; the real default is pinned in
     # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py. The six Manager-context switches
     # also ship on; this fixture keeps the earlier off, and shipped_defaults restores them.
@@ -1243,17 +1245,18 @@ def _pre_default_on_switches() -> tuple[tuple[Any, str], ...]:
     from looper.agents.tiers import state_view
     from looper.db import ledger
 
-    return ((chat_settings, "DEFAULT_RESEARCH_ORDER"), (chat_settings, "DEFAULT_METRICS_ENABLED"),
+    return ((chat_settings, "DEFAULT_STOP_ENABLED"),
+            (chat_settings, "DEFAULT_RESEARCH_ORDER"), (chat_settings, "DEFAULT_METRICS_ENABLED"),
             (chat_settings, "DEFAULT_DELIVERY_GUARD_ENABLED"), (chat_settings, "DEFAULT_TURN_CONTEXT_ENABLED"),
             (state_view, "DEFAULT_ENABLED"), (ledger, "DEFAULT_ENABLED"))
 
 
 @pytest.fixture(autouse=True)
 def _pre_default_on_world(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[Any, str], bool]:
-    """Six switches (stable context, turn context, research order, delivery guard, ledger, metrics) ship on by
-    default. A test written against the old default (off) sees an empty settings table the way an explicit stored
-    ``false`` made it behave, which the default-on change promises is unchanged. Returns the shipped values; tests
-    of the shipped default use the ``shipped_defaults`` fixture."""
+    """Default-on switches (reply stop, stable context, turn context, research order, delivery guard, ledger, metrics)
+    ship on by default. A test written against the old default (off) sees an empty settings table the way an explicit
+    stored ``false`` made it behave, which the default-on change promises is unchanged. Returns the shipped values;
+    tests of the shipped default use the ``shipped_defaults`` fixture."""
     shipped: dict[tuple[Any, str], bool] = {}
     for module, name in _pre_default_on_switches():
         shipped[(module, name)] = getattr(module, name)
@@ -1264,12 +1267,13 @@ def _pre_default_on_world(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[Any, st
 @pytest.fixture
 def shipped_defaults(monkeypatch: pytest.MonkeyPatch,
                      _pre_default_on_world: dict[tuple[Any, str], bool]) -> None:
-    """The six default-on switches at their shipped values (an empty settings table turns them on)."""
+    """The default-on switches at their shipped values (an empty settings table turns them on)."""
     from looper.agents import chat_settings
 
     for (module, name), value in _pre_default_on_world.items():
         monkeypatch.setattr(module, name, value)
-    for attr, name in (("_metrics_enabled", "DEFAULT_METRICS_ENABLED"), ("_research_order", "DEFAULT_RESEARCH_ORDER"),
+    for attr, name in (("_stop_enabled", "DEFAULT_STOP_ENABLED"),
+                       ("_metrics_enabled", "DEFAULT_METRICS_ENABLED"), ("_research_order", "DEFAULT_RESEARCH_ORDER"),
                        ("_delivery_guard_enabled", "DEFAULT_DELIVERY_GUARD_ENABLED"),
                        ("_turn_context_enabled", "DEFAULT_TURN_CONTEXT_ENABLED")):
         monkeypatch.setattr(chat_settings, attr, getattr(chat_settings, name))

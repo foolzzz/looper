@@ -143,3 +143,33 @@ def test_a_client_cannot_set_ledger_enabled(monkeypatch: pytest.MonkeyPatch, tmp
                                        ledger.ENABLED_KEY) == "true"
 
     run_db(test, monkeypatch, timeout=30)
+
+
+def test_stop_enabled_ships_on_by_default_and_explicit_false_survives_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, shipped_defaults: None,
+) -> None:
+    from looper.agents import api_v1
+    from looper.agents.v1_domains import chat_controls
+
+    async def test(pool: Any) -> None:
+        async with _api(tmp_path, pool, None) as (call, _):
+            assert await chat_settings.load() is True
+            assert (await call("chat_settings.get"))[1]["result"]["stop_enabled"] is True
+            status, answer = await call("chat_settings.update", {"stop_enabled": False})
+            assert status == 200 and answer["result"]["stop_enabled"] is False
+            assert await pool.fetchval("SELECT value FROM system_settings WHERE key = $1",
+                                       chat_settings.STOP_ENABLED_KEY) == "false"
+            chat_settings.set_stop_enabled(True)  # a restart: explicit false stays off
+            assert await chat_settings.load() is False
+            assert await pool.fetchval("SELECT value FROM system_settings WHERE key = $1",
+                                       chat_settings.STOP_ENABLED_KEY) == "false"
+            operation = api_v1.find("POST", "/api/v1/chat_settings/update")
+            impact = await chat_controls.impact(None, operation, {"stop_enabled": None}, api_v1.OPERATOR, {})
+            assert "Set chat.stop_enabled to true (built-in default)" in impact
+            status, answer = await call("chat_settings.update", {"stop_enabled": None})
+            assert status == 200 and answer["result"]["stop_enabled"] is True
+            assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1",
+                                       chat_settings.STOP_ENABLED_KEY) == 0
+            assert await chat_settings.load() is True
+
+    run_db(test, monkeypatch, timeout=30)

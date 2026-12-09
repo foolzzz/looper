@@ -645,7 +645,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   were before. The section is composed per turn, so the prompt preview only notes it
 - **Mid-turn operator input** (`mid_turn_input.py`, `manager.mid_turn_input.enabled`, default off):
   operator-only `mid_turn_input.get/update` operations control the switch (`enabled`; null restores off),
-  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations; no chat
+  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations, and Settings → Chat
+  exposes an operator-only **Mid-turn input** selector (`off`, `on_demand`, `all`) backed by `mid_turn_input.get/update`
+  and `mid_turn_steer.get/update`; no chat
   command or Manager tool changes the switch. On, the default Manager dispatches user messages even without
   session routing. At most three plain-text operator messages join an operator's running user turn, only on a
   runtime declaring `MID_TURN_INPUT` and a resident implementing the native input interface (currently the
@@ -1037,7 +1039,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   Any other text, `/new foo` and `/news` included, is handled as before: a
   message for Claude (in Telegram, an unknown command)
 - Stopping a reply is **behind the system setting `chat.stop_enabled`
-  (Settings → Chat, experimental, off by default)**, and everything about
+  (Settings → Chat, on by default; an explicit stored `false` turns it off)**, and everything about
   `/stop`, `POST /api/chat/stop`, Esc and the Stop button below holds only
   while it is on. A task conversation is the exception: `operator_chat.stop`
   stops its running turn whenever `tasks.conversations.enabled` is on, even
