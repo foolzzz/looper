@@ -11,6 +11,8 @@ from typing import Any
 
 from .sqlite_inbox import SQLiteInbox, serialized
 
+PROCESSED_KEPT = 20_000
+
 
 class TelegramInbox(SQLiteInbox, asyncio.Queue):
     """SQLite commits precede Queue.put; processed ids survive journal compaction and restart.
@@ -109,6 +111,10 @@ class TelegramInbox(SQLiteInbox, asyncio.Queue):
             # Keep only the dedupe key once delivered; no retained message contents.
             self._db.execute("UPDATE updates SET processed = 1, payload = NULL, age_at_stop = NULL WHERE update_id = ?",
                              (update_id,))
+            self._db.execute(
+                "DELETE FROM updates WHERE processed = 1 AND update_id <= ("
+                "SELECT update_id FROM updates WHERE processed = 1 ORDER BY update_id DESC LIMIT 1 OFFSET ?)",
+                (PROCESSED_KEPT,))
 
     async def replay(self, bot: Any) -> None:
         from telegram import Update

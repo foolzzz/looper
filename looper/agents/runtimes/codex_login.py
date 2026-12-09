@@ -32,6 +32,7 @@ Verified against the Codex CLI 0.162.0 source (tag ``rust-v0.162.0``):
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import os
 import shutil
@@ -160,11 +161,15 @@ async def launch_problem() -> str | None:
     return None
 
 
+def _inspect_start_homes(runtime_root: Path) -> list[LinkProblem]:
+    codex_dir = Path(runtime_root).absolute() / ".local" / "codex"
+    return inspect_homes(codex_dir, login_file()) if codex_dir.is_dir() else []
+
+
 async def inspect_at_start(runtime_root: Path) -> str | None:
     """Inspect every home under ``runtime_root`` when the server starts (a run the server did not see end);
     what was recorded, or None."""
-    codex_dir = Path(runtime_root).absolute() / ".local" / "codex"
-    problems = inspect_homes(codex_dir, login_file()) if codex_dir.is_dir() else []
+    problems = await asyncio.to_thread(_inspect_start_homes, runtime_root)
     return await record_problems(problems) if problems else None
 
 
@@ -267,8 +272,6 @@ def forget_probe() -> None:
 async def login_view() -> dict[str, str]:
     """The login as the dashboard shows it, ``{"state", "detail"}``: ``unavailable`` while a problem is recorded,
     else what ``codex login status`` says."""
-    import asyncio
-
     try:
         problem = await recorded_problem()
     except Exception as exc:

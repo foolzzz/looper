@@ -13,6 +13,7 @@ import secrets
 import subprocess
 import sys
 from threading import Thread
+import time
 import urllib.request
 
 import pytest
@@ -22,6 +23,7 @@ from looper.agents.llmrec import ROUTES_DIR, RouteFile
 from looper.agents.llmrec.control import ProxyControl
 from tests.db_support import DSN
 from tests.runner_support import require_disposable_database
+from tests.time_scale_support import time_scale
 
 pytestmark = [pytest.mark.installed, pytest.mark.skipif(not DSN, reason="requires disposable database")]
 
@@ -132,13 +134,14 @@ def test_recorded_requests_viewer_and_jsonl_download(recording_server, tmp_path,
             route.write(route_path)
             request = urllib.request.Request(f"http://127.0.0.1:{port}/r/{route.id}/v1/messages",
                 json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer synthetic"})
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10 * time_scale()) as response:
                 assert response.status == 200
+                response.read()
             body["messages"].append({"role": "assistant" if index % 2 == 0 else "user", "content": "Continue."})
     finally:
         upstream.shutdown()
         upstream.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=5 * time_scale())
         assert not thread.is_alive()
 
     async def finish_run():
@@ -150,12 +153,34 @@ def test_recorded_requests_viewer_and_jsonl_download(recording_server, tmp_path,
         finally:
             await conn.close()
     asyncio.run(finish_run())
+    # Wait for the proxy's asynchronous writer to commit all three requests and confirm
+    # per-row cache attribution through the operator API before loading the dashboard.
+    deadline = time.monotonic() + 15 * time_scale()
+    while True:
+        turn_rows = api.post("/api/v1/llm_requests/list", {"record_id": record_id})["result"]["requests"]
+        after_rows = api.post("/api/v1/llm_requests/list", {"record_id": record_id, "between_turns": True})["result"]["requests"]
+        if len(turn_rows) == 2 and len(after_rows) == 1:
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"timed out waiting for 3 recorded requests (in_turn={len(turn_rows)}, after={len(after_rows)})"
+            )
+        time.sleep(0.1)
+    recorded_rows = [*turn_rows, *after_rows]
+    assert all(
+        row["outcome"] == "completed"
+        and row["input_tokens"] is not None
+        and row["cache_read_tokens"] is not None
+        and row["cache_write_tokens"] is not None
+        for row in recorded_rows
+    ), recorded_rows
     artifacts = Path("output/playwright/llm-requests")
     artifacts.mkdir(parents=True, exist_ok=True)
     errors = []
     with pw.sync_playwright() as driver:
-        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        browser = driver.chromium.launch(headless=True, **({"executable_path": str(chrome)} if chrome.is_file() else {}))
+        if not Path(driver.chromium.executable_path).is_file():
+            pytest.skip("UNTESTED: Chromium missing")
+        browser = driver.chromium.launch(headless=True, timeout=int(15000 * time_scale()))
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 1000}, accept_downloads=True)
             page.on("pageerror", lambda error: errors.append(str(error)))
@@ -164,7 +189,7 @@ def test_recorded_requests_viewer_and_jsonl_download(recording_server, tmp_path,
             page.goto(f"{api.base_url}/#history/{agent_id}")
             section = page.get_by_role("region", name="Model requests", exact=True)
             toggle = section.get_by_role("button", name="Model requests · 3", exact=True)
-            pw.expect(toggle).to_be_visible(timeout=15000)
+            pw.expect(toggle).to_be_visible(timeout=int(15000 * time_scale()))
             toggle.click()
             pw.expect(section.get_by_text("After the turn ended", exact=True)).to_be_visible()
             pw.expect(page.get_by_text("cache hit 40%", exact=True)).to_be_visible()
@@ -189,7 +214,7 @@ def test_recorded_requests_viewer_and_jsonl_download(recording_server, tmp_path,
             event.value.save_as(dashboard_file)
             command = [sys.executable, "-m", "looper.loopercli", "llm-requests", "export", "--record", str(record_id),
                 "--out", str(tmp_path / "run.jsonl"), "--operator-token-file", str(runtime / "operator-token"), "--url", api.base_url]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=15 * time_scale())
             assert result.returncode == 0, result.stderr
             cli_lines = (tmp_path / "run.jsonl").read_text().splitlines()
             web_lines = dashboard_file.read_text().splitlines()

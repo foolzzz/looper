@@ -19,12 +19,14 @@ final status from the Manager as before; the dashboard shows the task.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..db import tasks as db_tasks
 from .acceptance_result import ResultEvidence
@@ -33,8 +35,8 @@ from .message import builtin_channel_id, is_lark, parse_channel_id
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
-# A stored step summary longer than this was not sent with the end notice. The notice says how long it is.
-LONG_RESULT_CHARS = 1000
+# A stored step summary longer than this is not sent inline with the end notice; the notice states its length.
+LONG_RESULT_CHARS = 4000
 # Reading that summary must not hold the completion. Past this, the notice is the one with no stored result.
 LONG_RESULT_READ_SECONDS = 2
 # One completion turn may read several tasks. The whole read, not each task, stops after this.
@@ -291,20 +293,22 @@ def lead(summary: str | None) -> str:
 def notice_text(task_id: str, name: str, status: str, summary: str | None, *, channel: NotifyChannel,
                 dashboard_url: str = "", extra: str | None = None, delivery_summary: str | None = None,
                 group: bool = False, evidence: ResultEvidence | None = None) -> str:
-    """What ended and how, the start of its summary (or closing note), ``extra`` (where a worktree task's work is),
-    and the link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the
-    requirement; the task id when both are empty. In a group chat (``group``) the whole summary, which the people
-    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``)."""
+    """What ended and how, its summary (or closing note), ``extra`` (where a worktree task's work is), and the
+    link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the requirement; the
+    task id when both are empty. Group chats and direct chats at or below ``LONG_RESULT_CHARS`` carry the whole
+    summary; longer direct summaries clip to ``lead(summary)``. Links are omitted for loopback addresses and for
+    non-public dashboards in group chats (``task_link_line``)."""
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
     lines = [f"{head} · {shown}"]
-    if group:
-        # The persisted summary already ends with the delivery summary, which follows once below.
-        whole = (summary or "").strip()
-        if evidence is not None:
-            whole = whole.replace("\n\n" + evidence.section, "")
-        text = whole.removesuffix(delivery_summary).rstrip() if delivery_summary else whole
+    whole = (summary or "").strip()
+    if evidence is not None:
+        whole = whole.replace("\n\n" + evidence.section, "")
+    if delivery_summary:
+        whole = whole.removesuffix(delivery_summary).rstrip()
+    if group or len(whole) <= LONG_RESULT_CHARS:
+        text = whole
     else:
         text = lead(summary)
     if text:
@@ -320,10 +324,31 @@ def notice_text(task_id: str, name: str, status: str, summary: str | None, *, ch
     return "\n".join(lines)
 
 
+def _is_loopback(base: str) -> bool:
+    """Whether ``base`` points at a loopback or local-only address a remote/mobile chat client cannot open."""
+    if not isinstance(base, str) or not base:
+        return False
+    try:
+        host = (urlsplit(base).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "0.0.0.0", "::"} or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+
+
 def task_link_line(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
     """The line linking ``task_id``'s page in a message to ``channel``; None in a group chat when ``base`` is not a
-    public address: the people there cannot open the server's own."""
+    public address, or in any remote chat when ``base`` is a loopback address."""
     if group and not is_public(base):
+        return None
+    if _is_loopback(base):
         return None
     return link_line(task_link(base, task_id), channel)
 

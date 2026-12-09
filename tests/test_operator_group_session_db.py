@@ -138,6 +138,23 @@ def _run(test: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, profile:
     run_db(body, monkeypatch, timeout=120)
 
 
+def test_member_still_gets_a_reply_in_a_default_chat_only_binding(monkeypatch, tmp_path):
+    from looper.agents.channels import chat_routing
+    from looper.agents.serve import seed_channel_configs
+
+    async def test(rig, pool, captured, _ops):
+        await seed_channel_configs(pool)
+        chat = "oc_syntheticgroupa"
+        await chat_routing.bind_chat(LARK.agent_id, chat, "manager", sender_policy="chat", pool=pool)
+        message = _group(rig, "Hello from the group", chat, OTHER)
+        message = replace(message, metadata={**message.metadata, "explicit_chat_binding": True})
+        assert await rig.reply(await _published(rig, message)) == "sess-main 回复 1"
+        assert len(captured.turns) == 1
+        assert captured.turns[0]["tools"] == []
+
+    _run(test, monkeypatch, tmp_path, profile=False)
+
+
 def test_operator_group_turn_runs_in_its_own_session_without_profile_or_main(monkeypatch: pytest.MonkeyPatch,
                                                                               tmp_path: Path) -> None:
     async def test(rig: _Rig, pool: Any, captured: _Captured, ops: ManagerOps) -> None:

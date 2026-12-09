@@ -174,7 +174,7 @@ it("reloads only composer and view state, falls back when an anchor is absent, a
   expect((host.querySelector('[aria-label="对话历史"]') as HTMLElement).scrollTop).toBe(77);
   expect(host.textContent).toContain("queued"); expect(host.textContent).toContain("fresh");
 });
-afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("isolates draft, queue, input history and view through tasks, Manager and reload", () => {
   const store = createWorkConversationStore();
@@ -224,4 +224,66 @@ it("bounds only memory caches, keeps the selected conversation and anchor, and n
   expect(store.read(key).draft).toBe("unsent"); expect(store.read(key).staged).toEqual(["queued"]);
   expect([...Array(sessionStorage.length)].map((_, i) => sessionStorage.getItem(sessionStorage.key(i)!)).join("")).not.toContain("private reply");
   expect(createWorkConversationStore().cached(key)).toBeUndefined();
+});
+
+it("updates view without notifying React listeners and debounces scroll storage with pagehide/unmount flush", async () => {
+  vi.useFakeTimers();
+  const layout = geometry();
+  const store = createWorkConversationStore();
+  const key = workConversationKey(a);
+  const renders = vi.fn();
+  function ObservedPane() {
+    renders();
+    const conv = useWorkConversationState(a);
+    return (
+      <WorkConversation
+        identity={a}
+        canSend
+        messages={["1", "2", "3", "4", "5"].map(message)}
+        history="ready"
+        draft={conv.value.draft}
+        onDraft={conv.setDraft}
+        staged={conv.value.staged}
+        onStaged={conv.setStaged}
+        onSend={() => {}}
+      />
+    );
+  }
+  await act(async () => root.render(<WorkConversationStateProvider store={store}><ObservedPane /></WorkConversationStateProvider>));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  renders.mockClear();
+
+  const setItemSpy = vi.spyOn(sessionStorage, "setItem");
+  const viewport = host.querySelector('[aria-label="对话历史"]') as HTMLElement;
+  viewport.scrollTop = 72;
+  act(() => viewport.dispatchEvent(new Event("scroll")));
+  viewport.scrollTop = 96;
+  act(() => viewport.dispatchEvent(new Event("scroll")));
+
+  // Scrolling must not notify React listeners or synchronously hit sessionStorage on every tick.
+  expect(renders).not.toHaveBeenCalled();
+  expect(setItemSpy).not.toHaveBeenCalled();
+  expect(store.read(key).view.top).toBe(96);
+
+  // After the 200ms debounce, sessionStorage receives the latest scroll view once.
+  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+  expect(setItemSpy).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(sessionStorage.getItem(key)!).view.top).toBe(96);
+
+  // A scroll followed immediately by pagehide flushes synchronously before the 200ms timer fires.
+  setItemSpy.mockClear();
+  viewport.scrollTop = 120;
+  act(() => viewport.dispatchEvent(new Event("scroll")));
+  expect(setItemSpy).not.toHaveBeenCalled();
+  act(() => window.dispatchEvent(new Event("pagehide")));
+  expect(setItemSpy).toHaveBeenCalled();
+  expect(JSON.parse(sessionStorage.getItem(key)!).view.top).toBe(120);
+
+  // Editing draft still notifies listeners and triggers a React render.
+  renders.mockClear();
+  act(() => store.patch(key, { draft: "hello" }));
+  expect(renders).toHaveBeenCalledTimes(1);
+
+  void layout;
+  vi.useRealTimers();
 });

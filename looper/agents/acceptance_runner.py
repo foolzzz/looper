@@ -27,7 +27,8 @@ from .verification_writes import VerificationWrites
 
 logger = logging.getLogger(__name__)
 MAX_CONCURRENT_CHECKS = 2
-STEP_BUDGET_SECONDS = 900
+# Per-attempt checking budget: matches acceptance_checks.MAX_TIMEOUT_SECONDS so a valid single check is not cut short.
+STEP_BUDGET_SECONDS = 1800
 OUTPUT_TAIL_CHARS = 4000
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 _loops: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -335,7 +336,8 @@ async def run_step_checks(*, task_id: str, step_id: str, checks: Sequence[Check]
     async with lock:
         all_runs = await runs.list_runs(task_id, step_id)
         history = [r for r in all_runs if r["attempt"] == attempt]
-        spent = sum((r["duration_ms"] or 0) / 1000 for r in all_runs)
+        # Budget is scoped to the current attempt so a retry gets a fresh budget while rechecks share the attempt's.
+        spent = sum((r["duration_ms"] or 0) / 1000 for r in history)
         latest = {r["check_id"]: r for r in history}
         for check in checks:
             previous = latest.get(check.id)

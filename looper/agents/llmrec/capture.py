@@ -153,8 +153,9 @@ def _anthropic(events):
             else:
                 raise ValueError('unknown content-block delta')
         elif kind == 'message_delta' and message is not None:
-            message.update(event.get('delta', {}))
-            message.setdefault('usage', {}).update(event.get('usage', {}))
+            message.update(event.get('delta') or {})
+            message.setdefault('usage', {}).update(
+                {k: v for k, v in (event.get('usage') or {}).items() if v is not None})
         elif kind == 'error':
             error = event.get('error')
     if message is None:
@@ -176,14 +177,16 @@ def _chat(events):
     body, choices = {}, {}
     for event in events:
         for key in ('id', 'object', 'created', 'model', 'usage', 'system_fingerprint'):
-            if key in event:
+            if event.get(key) is not None:
                 body[key] = event[key]
-        for choice in event.get('choices', []):
+        for choice in (event.get('choices') or []):
             index = choice.get('index', 0)
             output = choices.setdefault(index, {'index': index, 'message': {}, 'finish_reason': None})
             if choice.get('finish_reason') is not None:
                 output['finish_reason'] = choice['finish_reason']
-            for key, value in choice.get('delta', {}).items():
+            for key, value in (choice.get('delta') or {}).items():
+                if value is None:
+                    continue
                 message = output['message']
                 if key == 'tool_calls':
                     calls = message.setdefault('tool_calls', [])
@@ -193,10 +196,11 @@ def _chat(events):
                             calls.append({'type': 'function', 'function': {}})
                         target = calls[at]
                         for field_name in ('id', 'type'):
-                            if field_name in call:
+                            if call.get(field_name) is not None:
                                 target[field_name] = call[field_name]
-                        for field_name, fragment in call.get('function', {}).items():
-                            target['function'][field_name] = target['function'].get(field_name, '') + fragment
+                        for field_name, fragment in (call.get('function') or {}).items():
+                            if isinstance(fragment, str):
+                                target['function'][field_name] = target['function'].get(field_name, '') + fragment
                 elif isinstance(value, str) and key != 'role':
                     message[key] = (message.get(key) or '') + value
                 else:
@@ -257,7 +261,12 @@ def tokens(path, body):
         details = usage.get('input_tokens_details')
         details = details if isinstance(details, dict) else {}
         cached = count(details.get('cached_tokens'))
-        written = count(details.get('cache_write_tokens'))
+        if 'cache_write_tokens' in details:
+            written = count(details.get('cache_write_tokens'))
+        elif cached is not None:
+            written = 0
+        else:
+            written = None
         incoming = count(usage.get('input_tokens'))
         return (max(0, incoming - cached - written) if all(value is not None for value in (incoming, cached, written)) else None,
                 count(usage.get('output_tokens')), cached, written, usage)

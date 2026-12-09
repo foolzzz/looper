@@ -229,7 +229,7 @@ def test_cleanup_timeout_after_merge_is_still_written_and_later_reaped(monkeypat
     run_db(check, monkeypatch, timeout=40)
 
 
-def test_source_deletion_waits_for_write_then_purges_written_metadata(monkeypatch, tmp_path):
+def test_source_deletion_does_not_block_on_git_and_reconciles_cleanly(monkeypatch, tmp_path):
     repo = repo_at(tmp_path)
     entered, release = threading.Event(), threading.Event()
     real_write = writer._write
@@ -246,16 +246,12 @@ def test_source_deletion_waits_for_write_then_purges_written_metadata(monkeypatc
         task = asyncio.create_task(writer.MemoryWriteService(tmp_path / "runtime", db=pool).run_once())
         try:
             assert await asyncio.to_thread(entered.wait, 10)
-            deletion = asyncio.create_task(pool.execute("DELETE FROM manager_actions WHERE id=$1", source))
-            await asyncio.sleep(.05)
-            assert not deletion.done()
+            # Git runs outside any PostgreSQL transaction, so concurrent source deletion completes without blocking.
+            await asyncio.wait_for(pool.execute("DELETE FROM manager_actions WHERE id=$1", source), 5)
         finally:
             release.set()
         assert await task
-        await deletion
-        row = (await store.get(cid, db=pool))["candidate"]
-        assert row["state"] == "written" and row["purged_at"] is not None
-        assert row["statement"] == "" and (repo / sup.NOTE["path"]).exists()
+        assert await store.get(cid, db=pool) is None
     run_db(check, monkeypatch, timeout=40)
 
 

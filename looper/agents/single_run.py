@@ -27,10 +27,28 @@ if TYPE_CHECKING:
     from .claude_cli import ClaudeRunRecorder
 
 TREE_WATCH_SEC = 0.2  # how often a running process's tree is read
+PIPE_DRAIN_SEC = 1.5  # how long a run drains stdout/exit after a final result or process exit
 # What is kept of the result of a turn a prompt hook blocked, whose text echoes the prompt: its typed fields only.
 BLOCKED_RESULT_FIELDS = ("type", "subtype", "is_error", "duration_ms", "duration_api_ms", "num_turns", "session_id",
                          "total_cost_usd", "usage", "modelUsage", "stop_reason", "uuid")
 STDERR_TAIL_CHARS = 2000
+
+
+async def _exited(process: asyncio.subprocess.Process) -> None:
+    """Return once ``process`` has exited, without waiting for inherited pipes to reach EOF."""
+    while process.returncode is None:
+        await asyncio.sleep(0.01)
+
+
+def _close_pipes(process: asyncio.subprocess.Process) -> None:
+    """Release pipe readers when a surviving descendant keeps inherited pipes open past the drain window."""
+    transport = getattr(process, "_transport", None)
+    if transport is None or not hasattr(transport, "get_pipe_transport"):
+        return
+    for fd in (0, 1, 2):
+        pipe = transport.get_pipe_transport(fd)
+        if pipe is not None:
+            pipe.close()
 
 
 class StartFailed(Exception):
@@ -139,31 +157,82 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
 
     watching = asyncio.create_task(watch_tree())
 
+    drain_deadline: float | None = None
+    drain_timed_out = False
+
     async def read() -> None:
-        nonlocal result, started, known, blocked
+        nonlocal result, started, known, blocked, drain_deadline, drain_timed_out
         from .claude_cli import prompt_block
 
-        async for event in runtime.parse_process(process, model=launch.model, launch=launch):
-            if (refused := prompt_block(event, cwd)) is not None:
-                blocked = refused.reason
-            if blocked is not None and event.get("type") == "result":
-                event = {key: event[key] for key in BLOCKED_RESULT_FIELDS if key in event}
-            event = _project_no_tools_event(launch, event)
-            if event.get("type") == "result":
-                # Read before the record is awaited, which a stop may cut short.
-                known.update(await asyncio.to_thread(proc_tree.tree_of, process))
-            await recorder.record(event)
-            if (capped := recorder.cap_stop) is not None:
-                result = capped.result_event
-                await proc_tree.end(process, label=label)
-                return
-            if event.get("type") == "system" and event.get("subtype") == "init":
-                started = True
-            if event.get("type") == "result":
-                result = event
-                known.update(await proc_tree.begin_end(process))
-                if not process.stdin.is_closing():
-                    process.stdin.close()
+        events = aiter(runtime.parse_process(process, model=launch.model, launch=launch))
+        exited = asyncio.create_task(_exited(process))
+        loop = asyncio.get_running_loop()
+        pipes_closed = False
+        try:
+            while True:
+                next_event = asyncio.create_task(anext(events))
+                try:
+                    if drain_deadline is None:
+                        if exited.done():
+                            drain_deadline = loop.time() + PIPE_DRAIN_SEC
+                        else:
+                            done, _ = await asyncio.wait({next_event, exited}, return_when=asyncio.FIRST_COMPLETED)
+                            if next_event not in done:
+                                drain_deadline = loop.time() + PIPE_DRAIN_SEC
+                    if not next_event.done() and drain_deadline is not None:
+                        remaining = max(0.0, drain_deadline - loop.time())
+                        done, _ = await asyncio.wait({next_event}, timeout=remaining)
+                        if not done and process.returncode is not None and not pipes_closed and result is None:
+                            # Main child exited while a descendant holds stdout/stderr open; close pipe readers so
+                            # EOF-synthesizing streams (e.g. DSH) can emit their final result without hanging.
+                            drain_timed_out = True
+                            _close_pipes(process)
+                            pipes_closed = True
+                            done, _ = await asyncio.wait({next_event}, timeout=min(0.2, PIPE_DRAIN_SEC))
+                        if not done:
+                            drain_timed_out = True
+                            next_event.cancel()
+                            await asyncio.gather(next_event, return_exceptions=True)
+                            break
+                    try:
+                        event = next_event.result()
+                    except StopAsyncIteration:
+                        break
+                except BaseException:
+                    if not next_event.done():
+                        next_event.cancel()
+                        await asyncio.gather(next_event, return_exceptions=True)
+                    raise
+                if (refused := prompt_block(event, cwd)) is not None:
+                    blocked = refused.reason
+                if blocked is not None and event.get("type") == "result":
+                    event = {key: event[key] for key in BLOCKED_RESULT_FIELDS if key in event}
+                event = _project_no_tools_event(launch, event)
+                if event.get("type") == "result":
+                    # Read before the record is awaited, which a stop may cut short.
+                    known.update(await asyncio.to_thread(proc_tree.tree_of, process))
+                await recorder.record(event)
+                if (capped := recorder.cap_stop) is not None:
+                    result = capped.result_event
+                    await proc_tree.end(process, label=label)
+                    return
+                if event.get("type") == "system" and event.get("subtype") == "init":
+                    started = True
+                if event.get("type") == "result":
+                    result = event
+                    known.update(await proc_tree.begin_end(process))
+                    if not process.stdin.is_closing():
+                        process.stdin.close()
+        finally:
+            if not exited.done():
+                exited.cancel()
+            await asyncio.gather(exited, return_exceptions=True)
+            aclose = getattr(events, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
     async def run() -> None:
         if on_process is not None:
@@ -173,27 +242,35 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
         except (BrokenPipeError, ConnectionResetError, RuntimeError):
             pass
         await read()
-        await process.wait()
+        # A live main process must still exit within the overall timeout; once it has exited, do not call
+        # process.wait(), which blocks on inherited pipe EOF even after waitpid has reaped the child.
+        if process.returncode is None:
+            await _exited(process)
 
     error: str | None = None
     failure: failures.Failure | None = None
     try:
-        await asyncio.wait_for(run(), timeout=timeout)
+        try:
+            await asyncio.wait_for(run(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if result is None or process.returncode is None:
+                error = f"{what} ran over {timeout:g} s"
+                failure = failures.TIMED_OUT
+                return Finished(None, started, True)
         if blocked is not None:
             error = f"a Claude Code hook blocked the prompt of {what}: {blocked}"
         elif result is None or result.get("is_error"):
             error = f"{what} gave no result"
-    except asyncio.TimeoutError:
-        error = f"{what} ran over {timeout:g} s"
-        failure = failures.TIMED_OUT
-        return Finished(None, started, True)
     except BaseException:
         error = f"{what} was stopped"
         raise
     finally:
         try:
+            if drain_timed_out and process.returncode is not None:
+                _close_pipes(process)
             await proc_tree.end(process, label=label, known=known)
         finally:
+            _close_pipes(process)
             for background in (draining, watching):
                 if not background.done():
                     background.cancel()

@@ -394,20 +394,39 @@ async def delete_events(source_id: str, scope: str, *, message_id: str | None = 
     return {"deleted": int(result.rsplit(" ", 1)[-1]), "deletion_id": deletion_id}
 
 
-async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None) -> int:
-    """Daily per-source cleanup, including sources whose collector is off. Keep text and original byte counts."""
+RETAIN_BODIES_BATCH = 5000
+
+
+async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None,
+                        batch_size: int = RETAIN_BODIES_BATCH) -> int:
+    """Daily per-source cleanup in bounded batches, including sources whose collector is off. Keep text and byte counts."""
     async with transaction(db) as conn:
         await _mutation_lock(conn, source_id)
         source = await conn.fetchrow(
-            "SELECT * FROM event_sources WHERE id = $1 AND (retention_last_at IS NULL "
+            "SELECT app_body_retention_days, body_retention_days FROM event_sources "
+            "WHERE id = $1 AND (retention_last_at IS NULL "
             "OR retention_last_at <= $2::timestamptz - interval '1 day') FOR UPDATE", source_id, now)
         if source is None:
             return 0
-        result = await conn.execute(
-            """UPDATE source_events SET body = NULL, body_dropped_at = $2
-               WHERE source_id = $1 AND body IS NOT NULL AND (
-                 (sender_kind = 'app' AND sent_at < $2::timestamptz - make_interval(days => $3))
-                 OR (sender_kind <> 'app' AND sent_at < $2::timestamptz - make_interval(days => $4)))""",
-            source_id, now, source["app_body_retention_days"], source["body_retention_days"])
-        await conn.execute("UPDATE event_sources SET retention_last_at = $2 WHERE id = $1", source_id, now)
-    return int(result.rsplit(" ", 1)[-1])
+        app_days = source["app_body_retention_days"]
+        body_days = source["body_retention_days"]
+    total = 0
+    while True:
+        async with transaction(db) as conn:
+            await _mutation_lock(conn, source_id)
+            result = await conn.execute(
+                """UPDATE source_events SET body = NULL, body_dropped_at = $2
+                   WHERE seq IN (
+                       SELECT seq FROM source_events
+                       WHERE source_id = $1 AND body IS NOT NULL AND (
+                         (sender_kind = 'app' AND sent_at < $2::timestamptz - make_interval(days => $3))
+                         OR (sender_kind <> 'app' AND sent_at < $2::timestamptz - make_interval(days => $4)))
+                       LIMIT $5
+                   )""",
+                source_id, now, app_days, body_days, batch_size)
+            count = int(result.rsplit(" ", 1)[-1])
+            total += count
+            if count < batch_size:
+                await conn.execute("UPDATE event_sources SET retention_last_at = $2 WHERE id = $1", source_id, now)
+                break
+    return total

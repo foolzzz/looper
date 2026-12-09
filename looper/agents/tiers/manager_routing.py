@@ -482,7 +482,7 @@ class SessionRouter:
             config = await chat_bindings.scope_config(channel, chat, self._agent.agent_id)
         except Exception as exc:
             raise IdentityUnavailable("cannot read the chat scope") from exc
-        resolved = chat_scopes.resolve(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
+        resolved = chat_scopes.resolve_scope(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
         scope = await self._session_scope(resolved)
         key = SessionKey(SessionKind.GROUP, channel, chat, scope_fingerprint=scope.fingerprint)
         await self.reconcile(channel, chat, config=config, operator_id=operator)
@@ -514,14 +514,14 @@ class SessionRouter:
 
         retired = []
         async with self._reconciling.setdefault((channel_id, chat), asyncio.Lock()):
-            resolutions = [chat_scopes.resolve(sender=None, sender_kind=kind, operator_id=None, config=config)
+            resolutions = [chat_scopes.resolve_scope(sender=None, sender_kind=kind, operator_id=None, config=config)
                            for kind in chat_scopes.PrincipalKind]
             if operator_id:
-                resolutions.append(chat_scopes.resolve(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
+                                                             operator_id=operator_id, config=config))
             for sender, override in config.overrides.items():
-                resolutions.append(chat_scopes.resolve(sender=sender, sender_kind=override.kind,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=sender, sender_kind=override.kind,
+                                                             operator_id=operator_id, config=config))
             reachable = {(await self._session_scope(resolved)).fingerprint for resolved in resolutions}
             try:
                 rows = await manager_sessions.active_for_chat(self._agent.agent_id, channel_id, chat)
