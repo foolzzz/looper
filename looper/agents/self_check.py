@@ -268,8 +268,17 @@ def check_claude(claude_bin: str = "claude", in_use: bool | None = None) -> list
                 Check("claude_login", "Claude login", SKIP, NO_CLAUDE_PROFILE)]
     path = shutil.which(claude_bin)
     if path is None:
+        from .container_agent_clis import annotate_missing, manual_command
+
+        detail = f"`{claude_bin}` is not on PATH"
+        fix = CLAUDE_INSTALL_FIX
+        annotated = annotate_missing("claude-code", detail)
+        if annotated != detail:
+            command = manual_command("claude-code")
+            if command:
+                fix = command
         return [
-            Check("claude_cli", "Claude Code CLI", FAIL, f"`{claude_bin}` is not on PATH", CLAUDE_INSTALL_FIX),
+            Check("claude_cli", "Claude Code CLI", FAIL, annotated, fix),
             Check("claude_login", "Claude login", SKIP, "not checked: no Claude Code CLI"),
         ]
     version = _run([path, "--version"])
@@ -505,7 +514,9 @@ async def agy_login_check() -> Check:
     from .runtimes.agy import DEFAULT_EXECUTABLE
 
     if shutil.which(DEFAULT_EXECUTABLE) is None:
-        return Check("agy_login", "Agy login", SKIP, "not checked: Agy is not installed")
+        from .container_agent_clis import annotate_missing
+
+        return Check("agy_login", "Agy login", SKIP, annotate_missing("agy", "not checked: Agy is not installed"))
     try:
         profiles = await profile_registry.login_profile_count("agy")
     except Exception:

@@ -234,7 +234,9 @@ class AgyRuntime(RuntimeAdapter):
                     capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_PROBE_TIMEOUT_SEC,
                     check=False, env={**_base_env(), "HOME": directory}, cwd=directory)
         except FileNotFoundError:
-            return Probe(None, self.capabilities, f"{executable!r} was not found")
+            from ..container_agent_clis import annotate_missing
+
+            return Probe(None, self.capabilities, annotate_missing(self.type, f"{executable!r} was not found"))
         except (OSError, subprocess.TimeoutExpired) as exc:
             return Probe(None, self.capabilities, f"{executable} --version did not run: {type(exc).__name__}")
         first = next((line.strip() for line in (done.stdout or done.stderr).splitlines() if line.strip()), "")

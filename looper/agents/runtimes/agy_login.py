@@ -42,7 +42,9 @@ async def login_view(executable: str | None = None) -> dict[str, str | bool]:
     from .agy import DEFAULT_EXECUTABLE
 
     if shutil.which(executable or DEFAULT_EXECUTABLE) is None:
-        return {"state": "unknown", "detail": "Agy is not installed"}
+        from ..container_agent_clis import annotate_missing
+
+        return {"state": "unknown", "detail": annotate_missing("agy", "Agy is not installed")}
     status = observed_status()
     if status is None:
         return {"state": "unknown", "detail": UNCHECKED_DETAIL}

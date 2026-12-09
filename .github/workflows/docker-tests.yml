@@ -38,7 +38,7 @@ jobs:
   compose:
     name: Compose first install and upgrade (amd64)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v3
@@ -94,7 +94,7 @@ jobs:
           PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
           PREVIOUS_FOLDER: ${{ steps.previous.outputs.folder }}
         run: |
-          test "$(docker run --rm looper:compose-previous --version)" = "looper $PREVIOUS_VERSION"
+          test "$(docker run --rm -e LOOPER_INSTALL_CLAUDE_CODE=0 -e LOOPER_INSTALL_AGY=0 looper:compose-previous --version)" = "looper $PREVIOUS_VERSION"
           cmp <(docker run --rm --entrypoint cat looper:compose-previous /usr/share/looper/wheel.sha256) \
               "$PREVIOUS_FOLDER/looper-$PREVIOUS_VERSION-py3-none-any.whl.sha256"
 
@@ -111,7 +111,7 @@ jobs:
   docker-build-and-verify:
     name: Build and verify amd64 base image
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -197,7 +197,7 @@ jobs:
               print(msg["Version"].strip())
           PY
           )"
-          actual="$(docker run --rm looper:ci --version)"
+          actual="$(docker run --rm -e LOOPER_INSTALL_CLAUDE_CODE=0 -e LOOPER_INSTALL_AGY=0 looper:ci --version)"
           expected="looper ${wheel_version}"
           if [ "$actual" != "$expected" ]; then
             echo "::error::(a) looper --version mismatch: expected '${expected}', got '${actual}'"
@@ -315,6 +315,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/ci/check_docker_image.py scan-git-and-creds "${RUNNER_TEMP}/looper-amd64.oci.tar"
+
+      - name: "Assert (j): no Claude Code or agy binary or download in the image"
+        if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_docker_image.py scan-unbundled-agent-clis "${RUNNER_TEMP}/looper-amd64.oci.tar"
 
       - name: "Report (g): compressed image size per layer and total"
         if: ${{ !cancelled() && steps.export-oci.outcome == 'success' }}

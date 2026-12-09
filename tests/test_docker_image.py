@@ -596,7 +596,7 @@ def test_dockerfile_static_invariants_and_dependency_freeze() -> None:
     assert re.search(r"^USER\s+10001:10001\s*$", text, re.MULTILINE), "Dockerfile must set non-root USER 10001:10001"
     assert not re.search(r"^\s*HEALTHCHECK\b", text, re.MULTILINE), "HEALTHCHECK belongs in PR 2, not PR 1"
     assert "--mount=type=secret" in text, "Dockerfile must document BuildKit secret mounts for future secrets"
-    assert 'ENTRYPOINT ["looper"]' in text
+    assert 'ENTRYPOINT ["/usr/local/bin/looper-container-entrypoint"]' in text
     assert 'CMD ["serve", "--runtime-root", "/var/lib/looper"]' in text
     assert "/usr/share/looper/requirements.resolved.txt" in text
 
@@ -757,3 +757,80 @@ def test_docker_workflow_invariants_and_trigger_coverage() -> None:
         assert any(rx.match(sample) for rx in wf_regexes), (
             f"workflow paths {sorted(wf_paths)} do not cover .dockerignore allow-list entry '!{entry}'"
         )
+    assert _dockerignore_excludes(rules, "docker/secrets/postgres_admin_password")
+    assert _dockerignore_excludes(rules, "docker/compose/start.py")
+
+
+_UNBUNDLED_MARKERS = (
+    "downloads.claude.ai",
+    "claude-code-releases",
+    "claude.ai/install.sh",
+    "antigravity.google",
+    "agy_cli_linux",
+    "google-antigravity/antigravity-cli",
+    "@anthropic-ai/claude-code",
+    "storage.googleapis.com/claude-code-dist",
+)
+
+
+def test_published_dsh_package_examples_are_not_scanned_as_secrets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    payload = b"https://deploy:s3cr3tp4ss@registry.example.com/simple\n/home/runner/work/looper\n"
+    packaged = _make_oci_tar(tmp_path / "dsh.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY dsh /opt/looper-dsh", {
+            "opt/looper-dsh/lib/node_modules/zod/string.test.ts": payload,
+        }),
+    ])
+    assert scanner.main(["scan-secrets-paths", str(packaged)]) == 0
+
+    both = _make_oci_tar(tmp_path / "both.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY dsh /opt/looper-dsh", {
+            "opt/looper-dsh/lib/node_modules/zod/string.test.ts": payload,
+            "var/lib/looper/leaked.txt": payload,
+        }),
+    ])
+    assert scanner.main(["scan-secrets-paths", str(both)]) == 1
+    err = capsys.readouterr().err
+    assert "leaked.txt" in err
+    assert "string.test.ts" not in err
+
+
+def test_dockerfile_run_lines_do_not_download_unbundled_clis() -> None:
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for line in _dockerfile_logical_lines(text):
+        if not line.startswith("RUN "):
+            continue
+        for marker in _UNBUNDLED_MARKERS:
+            assert marker not in line, line
+
+
+def test_unbundled_agent_cli_scan_rejects_binaries_and_history(tmp_path: Path) -> None:
+    clean = _make_oci_tar(tmp_path / "clean.oci.tar", layers=_clean_layers())
+    assert scanner.scan_unbundled_agent_clis(scanner.load_oci_tar(clean)) == []
+    assert scanner.main(["scan-unbundled-agent-clis", str(clean)]) == 0
+
+    named_like_source = _make_oci_tar(tmp_path / "source.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY claude_code.py /usr/local/lib/claude_code.py", {
+            "usr/local/lib/claude_code.py": b"print('ok')\n",
+            "usr/share/looper/agent-clis.json": b"https://downloads.claude.ai/claude-code-releases/x\n",
+        }),
+    ])
+    assert scanner.scan_unbundled_agent_clis(scanner.load_oci_tar(named_like_source)) == []
+
+    binary = _make_oci_tar(tmp_path / "binary.oci.tar", layers=[
+        *_clean_layers(),
+        ("COPY claude /usr/local/bin/claude", {"usr/local/bin/claude": b"#!/bin/sh\n"}),
+    ])
+    binary_findings = scanner.scan_unbundled_agent_clis(scanner.load_oci_tar(binary))
+    assert any(item.rule == "unbundled_cli_binary" and item.detail == "claude" for item in binary_findings)
+    assert scanner.main(["scan-unbundled-agent-clis", str(binary)]) == 1
+
+    history = _make_oci_tar(
+        tmp_path / "history.oci.tar",
+        layers=_clean_layers(),
+        extra_history=["RUN curl -fsSL https://downloads.claude.ai/claude-code-releases/1/linux-x64/claude -o /tmp/claude"],
+    )
+    history_findings = scanner.scan_unbundled_agent_clis(scanner.load_oci_tar(history))
+    assert any(item.rule == "unbundled_cli_download" for item in history_findings)

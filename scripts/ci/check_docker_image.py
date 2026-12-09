@@ -18,6 +18,10 @@ Subcommands:
   check-base-currency  Compare Dockerfile pinned digests against Docker Hub's
                        current tag digests via anonymous registry HTTP API and
                        warn (without failing) when a base image has moved.
+  scan-unbundled-agent-clis
+                       Fail when a layer contains a regular file named claude
+                       or agy, or when image history records a download of
+                       Claude Code or agy. File contents are not scanned.
 """
 
 from __future__ import annotations
@@ -431,6 +435,12 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
 
     for layer in _select_app_layers(image.layers):
         for layer_tar, member in _iter_layer_members(image, layer):
+            rel = _normalize_tar_path(member.name)
+            # The published DSH package ships example paths and sample strings in
+            # its docs, tests and dependencies. Those are not build credentials.
+            # Cache prefixes under this tree are still rejected separately.
+            if rel == "opt/looper-dsh" or rel.startswith("opt/looper-dsh/"):
+                continue
             if not member.isfile() or member.size == 0 or member.size > 10 * 1024 * 1024:
                 continue
             extracted = layer_tar.extractfile(member)
@@ -440,7 +450,6 @@ def scan_secrets_and_paths(image: OciImage) -> list[Finding]:
             if b"\x00" in raw[:8192]:
                 continue
             text = raw.decode("utf-8", errors="ignore")
-            rel = _normalize_tar_path(member.name)
             loc = f"layer[{layer.index}]:/{rel}"
             findings.extend(_find_secrets(text, loc))
             findings.extend(_find_local_paths(text, loc, ALLOWED_APP_FILE_HOMES))
@@ -468,6 +477,50 @@ def scan_git_and_credentials(image: OciImage) -> list[Finding]:
                 if rel == prefix or rel.startswith(prefix + "/"):
                     findings.append(Finding("build_cache_in_image", f"layer[{layer.index}]:/{rel}"))
                     break
+    return findings
+
+
+UNBUNDLED_CLI_BASENAMES = frozenset({"claude", "agy"})
+UNBUNDLED_HISTORY_MARKERS = (
+    "downloads.claude.ai",
+    "claude-code-releases",
+    "claude.ai/install.sh",
+    "antigravity.google",
+    "agy_cli_linux",
+    "google-antigravity/antigravity-cli",
+    "@anthropic-ai/claude-code",
+    "storage.googleapis.com/claude-code-dist",
+)
+
+
+def scan_unbundled_agent_clis(image: OciImage) -> list[Finding]:
+    """Fail when Claude Code or agy was copied into a layer or downloaded in history.
+
+    History includes empty layers. Regular-file basenames must be exactly
+    ``claude`` or ``agy``; ``claude_code.py`` is not a match. File contents are
+    not read, so the manifest's recorded URLs do not trip this check.
+    """
+    findings: list[Finding] = []
+    history = image.config.get("history") or []
+    for index, entry in enumerate(history):
+        if not isinstance(entry, dict):
+            continue
+        created = entry.get("created_by") or ""
+        for marker in UNBUNDLED_HISTORY_MARKERS:
+            if marker in created:
+                findings.append(Finding("unbundled_cli_download", f"history[{index}]", marker))
+                break
+    for layer in image.layers:
+        for _layer_tar, member in _iter_layer_members(image, layer):
+            if not member.isfile():
+                continue
+            basename = _normalize_tar_path(member.name).rsplit("/", 1)[-1]
+            if basename in UNBUNDLED_CLI_BASENAMES:
+                findings.append(Finding(
+                    "unbundled_cli_binary",
+                    f"layer[{layer.index}]:/{_normalize_tar_path(member.name)}",
+                    basename,
+                ))
     return findings
 
 
@@ -673,6 +726,9 @@ def main(argv: list[str] | None = None) -> int:
     p_curr.add_argument("--dockerfile", type=Path, required=True)
     p_curr.add_argument("--summary-file", type=Path, default=None)
 
+    p_unbundled = sub.add_parser("scan-unbundled-agent-clis")
+    p_unbundled.add_argument("oci_tar", type=Path)
+
     args = parser.parse_args(argv)
 
     if args.command == "scan-secrets-paths":
@@ -709,6 +765,17 @@ def main(argv: list[str] | None = None) -> int:
         report = format_timing_report(args.cold_seconds, args.warm_seconds, warm_logs)
         print(report)
         _append_summary(args.summary_file, report)
+        return 0
+
+    if args.command == "scan-unbundled-agent-clis":
+        image = load_oci_tar(args.oci_tar)
+        findings = scan_unbundled_agent_clis(image)
+        if findings:
+            print(f"FAIL: found {len(findings)} Claude Code or agy image violation(s):", file=sys.stderr)
+            for finding in findings:
+                print(f"  - {finding.format()}", file=sys.stderr)
+            return 1
+        print("PASS: no Claude Code or agy binary in image layers, and no download of them in image history")
         return 0
 
     if args.command == "check-base-currency":

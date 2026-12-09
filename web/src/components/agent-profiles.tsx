@@ -459,7 +459,7 @@ export function AgentProfileForm({
               </option>;
             })}
             {undetected.map((t) => {
-              const hint = t.in_process ? t.probe_error || "not available" : t.type === "agy" ? "not installed" : "not on the server's PATH";
+              const hint = t.probe_error || (t.in_process ? "not available" : t.type === "agy" ? "not installed" : "not on the server's PATH");
               return (
                 <option key={t.type} value={t.runtime_id} disabled title={hint}>
                   {RUNTIME_TYPES[t.type]?.title ?? t.label} ({hint})

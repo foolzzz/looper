@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-# Multi-stage build for the Looper base image (Python/API path only; no agent
-# CLIs, no Node at runtime, no Docker CLI or daemon/socket configuration).
+# Multi-stage build for the Looper base image.
+# The runtime image preinstalls pinned Codex, DSH (with Node.js), and Grok.
+# Claude Code and agy are not copied into any layer; the container entrypoint
+# installs them on first start into a persistent volume.
+# No Docker CLI or daemon/socket configuration, and no login state.
 #
 # Targets:
 #   wheel   - exports exactly one .whl and its .sha256 file
@@ -89,6 +92,38 @@ RUN set -eu \
     && cp -a /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /pg-export/bin/ \
     && cp -a /usr/lib/*/libpq.so.5* /pg-export/lib/
 
+# --- Stage 6b: pinned Codex, DSH, and Grok for the target architecture ---
+# Tag: node:24-bookworm-slim (multi-arch OCI index digest). This stage follows
+# the target platform, not the build platform, so Node and the CLI binaries
+# match the runtime image. Claude Code and agy are not installed in this stage.
+FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS bundled-clis
+
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates python3 tar gzip \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY docker/agent-clis.json /tmp/agent-clis/agent-clis.json
+COPY docker/install_agent_clis.py /tmp/agent-clis/install_agent_clis.py
+COPY docker/licenses /tmp/agent-clis/licenses
+
+RUN set -eu \
+    && LOOPER_REQUIRE_NODE_LICENSE=1 python3 /tmp/agent-clis/install_agent_clis.py \
+        --bundled --arch "$TARGETARCH" \
+        --manifest /tmp/agent-clis/agent-clis.json \
+        --licenses /tmp/agent-clis/licenses \
+    && rm -rf /tmp/agent-clis /root/.npm /opt/.npm-cache-looper \
+    && test -x /opt/codex/bin/codex \
+    && test -x /usr/local/bin/grok \
+    && test -x /opt/looper-dsh/bin/dsh \
+    && test -s /usr/share/licenses/codex/LICENSE \
+    && test -s /usr/share/licenses/grok/LICENSE \
+    && test -s /usr/share/licenses/grok/THIRD-PARTY-NOTICES \
+    && test -s /usr/share/licenses/dsh/LICENSE \
+    && test -s /usr/share/licenses/node/LICENSE \
+    && test ! -e /usr/local/bin/claude \
+    && test ! -e /usr/local/bin/agy
+
 # --- Stage 7: non-root runtime image ---
 # Tag: python:3.11-slim-bookworm (multi-arch OCI index digest)
 FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
@@ -102,7 +137,9 @@ ENV TZ=UTC \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         git \
+        libstdc++6 \
         procps \
         tzdata \
         libgssapi-krb5-2 \
@@ -117,6 +154,26 @@ COPY --from=pg-client /pg-export/lib/ /usr/local/lib/
 RUN set -eu \
     && ldconfig \
     && ! ldd /usr/local/bin/pg_dump /usr/local/bin/pg_restore | grep -q 'not found'
+
+COPY --from=bundled-clis /usr/local/bin/node /usr/local/bin/node
+COPY --from=bundled-clis /usr/local/bin/grok /usr/local/bin/grok
+COPY --from=bundled-clis /opt/codex /opt/codex
+COPY --from=bundled-clis /opt/looper-dsh /opt/looper-dsh
+COPY --from=bundled-clis /usr/share/licenses/codex /usr/share/licenses/codex
+COPY --from=bundled-clis /usr/share/licenses/grok /usr/share/licenses/grok
+COPY --from=bundled-clis /usr/share/licenses/dsh /usr/share/licenses/dsh
+COPY --from=bundled-clis /usr/share/licenses/node /usr/share/licenses/node
+
+RUN set -eu \
+    && ln -sfn /opt/codex/bin/codex /usr/local/bin/codex \
+    && ln -sfn /opt/looper-dsh/bin/dsh /usr/local/bin/dsh \
+    && test -x /usr/local/bin/node \
+    && test -x /usr/local/bin/codex \
+    && test -x /usr/local/bin/grok \
+    && test -x /opt/looper-dsh/bin/dsh \
+    && test ! -e /usr/local/bin/claude \
+    && test ! -e /usr/local/bin/agy \
+    && ! ldd /usr/local/bin/node | grep -q 'not found'
 
 # Install Python dependencies as their own cached layer before the wheel.
 # DEPS_EXCLUDE_NEWER (the source commit's committer timestamp) is part of this
@@ -137,7 +194,13 @@ RUN --mount=type=bind,from=deps-spec,source=/requirements.txt,target=/tmp/requir
 # Fixed non-root user/group 10001 and owned runtime directory.
 RUN groupadd --gid 10001 looper \
     && useradd --uid 10001 --gid 10001 --home-dir /home/looper --shell /usr/sbin/nologin --create-home looper \
-    && install -d -o 10001 -g 10001 -m 0750 /var/lib/looper
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/looper \
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/looper-agent-clis /var/lib/looper-agent-clis/bin \
+    && install -d -o 10001 -g 10001 -m 0750 /home/looper/.grok \
+    && printf '%s\n' '[cli]' 'auto_update = false' > /home/looper/.grok/config.toml \
+    && chown 10001:10001 /home/looper/.grok/config.toml \
+    && chmod 0644 /home/looper/.grok/config.toml \
+    && test ! -e /home/looper/.grok/auth.json
 
 # Install the exact exported wheel (--no-deps) from a read-only build mount so
 # neither the wheel nor build caches remain in any layer. Override the `wheel`
@@ -169,9 +232,20 @@ LABEL org.opencontainers.image.source="${LOOPER_SOURCE}" \
       org.opencontainers.image.licenses="${LOOPER_LICENSES}" \
       org.opencontainers.image.description="${LOOPER_DESCRIPTION}"
 
+COPY docker/agent-clis.json /usr/share/looper/agent-clis.json
+COPY docker/install_agent_clis.py /usr/local/lib/looper-docker/install_agent_clis.py
+COPY docker/container-entrypoint.sh /usr/local/bin/looper-container-entrypoint
+RUN chmod 0755 /usr/local/bin/looper-container-entrypoint \
+    && chmod 0644 /usr/share/looper/agent-clis.json /usr/local/lib/looper-docker/install_agent_clis.py
+
 USER 10001:10001
 WORKDIR /var/lib/looper
-ENV LOOPER_CONTAINER=1
+ENV LOOPER_CONTAINER=1 \
+    PATH="/var/lib/looper-agent-clis/bin:${PATH}" \
+    LOOPER_INSTALL_CLAUDE_CODE=1 \
+    LOOPER_INSTALL_AGY=1 \
+    DISABLE_UPDATES=1 \
+    DISABLE_AUTOUPDATER=1
 
-ENTRYPOINT ["looper"]
+ENTRYPOINT ["/usr/local/bin/looper-container-entrypoint"]
 CMD ["serve", "--runtime-root", "/var/lib/looper"]
