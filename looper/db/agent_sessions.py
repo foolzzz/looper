@@ -119,7 +119,12 @@ async def save_session(
             SET session_id = EXCLUDED.session_id, session_totals = EXCLUDED.session_totals,
                 runtime_type = EXCLUDED.runtime_type, provider_id = EXCLUDED.provider_id,
                 profile_id = EXCLUDED.profile_id, clean_start = EXCLUDED.clean_start,
-                pending_handoff = EXCLUDED.pending_handoff, updated_at = now()
+                pending_handoff = EXCLUDED.pending_handoff,
+                context_tokens = CASE WHEN agent_sessions.session_id IS DISTINCT FROM EXCLUDED.session_id
+                                      THEN NULL ELSE agent_sessions.context_tokens END,
+                last_turn_cost_usd = CASE WHEN agent_sessions.session_id IS DISTINCT FROM EXCLUDED.session_id
+                                          THEN NULL ELSE agent_sessions.last_turn_cost_usd END,
+                updated_at = now()
             """,
             agent_id, session_id, json.dumps(dict(session_totals)), runtime_type, provider_id, profile_id,
             clean_start, pending_handoff,

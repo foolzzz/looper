@@ -429,7 +429,7 @@ def split_message(text: str, limit: int = GROUP_MESSAGE_CHARS) -> list[str]:
                 closing = closing_of(opened)
                 if current and size + 1 + len(line) + 1 + 1 + 1 + len(closing) > limit:
                     flush()
-                if len(line) + 1 + len(closing) <= limit:
+                if len(line) + 1 + 1 + 1 + len(closing) <= limit:
                     size += len(line) + (1 if current else 0)
                     current.append(line)
                     fence = opened
@@ -453,9 +453,16 @@ def split_message(text: str, limit: int = GROUP_MESSAGE_CHARS) -> list[str]:
         closing = closing_of(fence)
         if _closes_fence(line, char, length):
             if current and size + 1 + len(line) > limit:
-                flush()
-            size += len(line) + (1 if current else 0)
-            current.append(line)
+                if fence_has_body:
+                    current.append(closing)
+                    parts.append("\n".join(current))
+                elif len(current) > 1:
+                    current.pop()
+                    parts.append("\n".join(current))
+                current, size = [], 0
+            else:
+                size += len(line) + (1 if current else 0)
+                current.append(line)
             fence = None
             fence_has_body = False
             continue

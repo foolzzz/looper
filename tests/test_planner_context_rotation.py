@@ -186,3 +186,19 @@ def test_normal_task_planner_rotates_unmeasured_session_at_turn_threshold(monkey
     assert plan.session_id == "sess-fresh"
     assert len(fake.starts) == 1 and "sess-old" not in fake.starts[0]
     assert agent._unmeasured_turns == 1
+
+
+def test_switch_session_handoff_context_overflow_is_caught_cleanly(monkeypatch, tmp_path):
+    overflow = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                "errors": ["request exceeds context"], "runner": {"outcome": "failed", "error_kind": "CONTEXT_OVERFLOW"}}
+    agent, plan, fake = _setup_planner(monkeypatch, tmp_path, fake_turns=[(overflow, [])])
+    fake.started = True
+    fake._signature = agent._process.signature
+    switch = session_switch.SessionSwitch(
+        session_switch.SwitchReason.PROFILE_CHANGED, "switching profiles",
+        old_runtime="dsh", new_runtime="claude-code", old_profile="p-old", new_profile="p-new",
+    )
+    asyncio.run(agent._switch_session(plan, switch, 60))
+    assert plan.session_id is None
+    assert fake.stops == 1
+    assert any("wrote no handoff" in call.args[1] for call in agent._activity.call_args_list)

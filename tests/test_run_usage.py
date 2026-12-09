@@ -126,6 +126,8 @@ class TestTokensAndContext:
         }
         assert request_context(turn_event) == 1200 + 45000 + 300
         assert request_context({**turn_event, "request_kind": "compaction"}) is None
+        without_kind = {k: v for k, v in turn_event.items() if k != "request_kind"}
+        assert request_context(without_kind) is None
         assert request_context({**turn_event, "usage": {"input_tokens": 0, "cache_read_tokens": 0, "cache_creation_tokens": 0}}) is None
 
 

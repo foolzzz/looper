@@ -1801,6 +1801,9 @@ async def _run_agent_system_watched(
                     room_ops.import_pending(candidate.grant)
 
             # --- HTTP Server ---
+            # Prepare the command runner before HTTP starts or degraded recovery attaches services.
+            await scheduler.prepare()
+            check_starting()
 
             if http_server is None:
                 http_server = AgentHTTPServer(
@@ -1864,9 +1867,6 @@ async def _run_agent_system_watched(
             http_server._source_service = source_service
             http_server._memory_drafter = memory_drafter
         fence.http_server = http_server
-        # Prepare the command runner before HTTP starts accepting manual schedule runs.
-        await scheduler.prepare()
-        check_starting()
         # start() is idempotent: the degraded start already bound this listener, so on recovery it returns at once.
         with startup.measure("http"):
             await http_server.start()

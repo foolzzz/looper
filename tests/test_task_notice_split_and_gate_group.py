@@ -67,6 +67,24 @@ def test_split_message_supports_tilde_fences_and_ignores_inline_backticks() -> N
         assert part.endswith("\n~~~~")
 
 
+def test_split_message_handles_tight_opening_and_wide_closing_fences_within_limit() -> None:
+    # Tight opening fence that leaves no room for even 1 body char + closing fence falls back cleanly.
+    parts = split_message("```python_long_l\nabc\n```", limit=20)
+    assert parts and all(len(part) <= 20 for part in parts)
+
+    parts = split_message("``````\nx\n``````", limit=14)
+    assert parts and all(len(part) <= 14 for part in parts)
+
+    # Wider closing fence that exceeds remaining room closes the block in place without reopening an empty fence.
+    parts = split_message("```python\n" + "x" * 16 + "\n``````", limit=30)
+    assert parts and all(len(part) <= 30 for part in parts)
+    assert parts == ["```python\n" + "x" * 16 + "\n```"]
+
+    parts = split_message("```python\n" + "x" * 10 + "\n" + "`" * 40, limit=30)
+    assert parts and all(len(part) <= 30 for part in parts)
+    assert parts == ["```python\n" + "x" * 10 + "\n```"]
+
+
 def test_dashboard_chat_preserves_group_flag_for_telegram_and_lark_targets() -> None:
     tg_group = gate_service._dashboard_chat(json.dumps({"channel": "telegram", "chat": "-100123456"}))
     assert tg_group is not None

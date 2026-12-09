@@ -6399,7 +6399,7 @@ class PlannerAgent:
             self._turn_kind = kind
             return await self._exchange(f"{brief}\n\n{text}" if brief else text, process,
                                         settings.timeout_seconds, resuming=None if retried else resuming,
-                                        fallbacks=changes, annotation=annotation)
+                                        fallbacks=changes, annotation=annotation, rotate_on_overflow=True)
         except _SessionNotResumed as exc:
             if gate_notes:
                 self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
@@ -6419,8 +6419,6 @@ class PlannerAgent:
                 profile=launch.profile.id))
             return await self._run_turn(message, retried=True)
         except _ContextOverflow as exc:
-            if gate_notes:
-                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
             detail = str(exc)
             await self._claude.stop()
             if self._schedule_session_id:
@@ -6439,6 +6437,8 @@ class PlannerAgent:
                     old_provider=launch.profile.provider.id, new_provider=launch.profile.provider.id)
             )
             await self._drop_session(plan, overflow_switch)
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
             if retried:
                 raise PlannerTurnError(detail, failure=failures.Failure(failures.FailureCause.CONTEXT)) from None
             return await self._run_turn(message, retried=True)
@@ -6667,6 +6667,7 @@ class PlannerAgent:
     async def _exchange_once(self, text: str, process: _Process, limit: int, *, resuming: str | None = None,
                         fallbacks: Sequence[Mapping[str, Any]] = (),
                         annotation: Mapping[str, Any] | None = None, maintenance: bool = False,
+                        rotate_on_overflow: bool = False,
                         _delivery: Sequence[int] | None = None) -> str:
         """Run ``text`` as one turn on the running Claude (started with ``process``) and return its final
         message, recorded as one run; raises ``PlannerTurnError``, or ``_SessionNotResumed`` when Claude never
@@ -6898,7 +6899,8 @@ class PlannerAgent:
                 except Exception:
                     logger.exception("cannot record schedule Planner usage for %s", self._task_id)
             if error:
-                if not maintenance and plan.session_id and self._is_context_overflow(result_event, recorder):
+                if (rotate_on_overflow and not maintenance and plan.session_id
+                        and self._is_context_overflow(result_event, recorder)):
                     raise _ContextOverflow(error)
                 raise PlannerTurnError(error, failure=recorder.failure_signal() if _delivery is not None else None,
                                        network_unavailable=await self._exchange_network_unavailable(recorder),

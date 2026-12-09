@@ -253,7 +253,7 @@ def request_context(event: dict[str, Any]) -> int | None:
         return None
     kind = event.get("type")
     if kind == "usage":
-        if event.get("request_kind", "turn") != "turn":
+        if event.get("request_kind") != "turn":
             return None
         usage = event.get("usage")
         if not isinstance(usage, dict):
