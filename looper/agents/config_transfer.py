@@ -81,6 +81,7 @@ from .message import builtin_channel_id
 
 FORMAT = "looper-config/v4"
 V4_FORMAT = FORMAT
+LEGACY_FORMATS = ("loopx-config/v1", "looper-config/v1", "looper-config/v2", "looper-config/v3")
 # What the file holds in place of a secret value it leaves out.
 PLACEHOLDER = {"secret": "omitted"}
 
@@ -457,15 +458,118 @@ async def stored_scheduler_settings(conn: Any) -> dict[str, int]:
     return {name: int(stored[key]) for name, key in keys.items() if key in stored}
 
 
-async def stored_chat_settings(conn: Any) -> dict[str, bool]:
+def _portable_chat_specs() -> dict[str, tuple[str, str]]:
+    """Portable non-secret, non-path chat & system settings: export name -> (system_settings key, kind)."""
+    from ..db import ledger as db_ledger
+    from . import attention, chat_settings, session_routing, task_conversations_settings
+
+    return {
+        "metrics_enabled": (chat_settings.METRICS_ENABLED_KEY, "bool"),
+        "stop_enabled": (chat_settings.STOP_ENABLED_KEY, "bool"),
+        "completion_turns": (chat_settings.COMPLETION_TURNS_KEY, "completion_turns"),
+        "research_order": (chat_settings.RESEARCH_ORDER_KEY, "bool"),
+        "ledger_enabled": (db_ledger.ENABLED_KEY, "bool"),
+        "turn_context_enabled": (chat_settings.TURN_CONTEXT_KEY, "bool"),
+        "timezone": (chat_settings.TIMEZONE_KEY, "timezone"),
+        "reply_language": (chat_settings.REPLY_LANGUAGE_KEY, "reply_language"),
+        "morning_brief_enabled": (chat_settings.MORNING_BRIEF_ENABLED_KEY, "bool"),
+        "morning_brief_time": (chat_settings.MORNING_BRIEF_TIME_KEY, "hhmm"),
+        "morning_brief_cutoff": (chat_settings.MORNING_BRIEF_CUTOFF_KEY, "hhmm"),
+        "morning_brief_task_sections": (chat_settings.MORNING_BRIEF_TASK_SECTIONS_KEY, "bool"),
+        "session_routing_enabled": (session_routing.ROUTING_KEY, "bool"),
+        "max_resident": (session_routing.MAX_RESIDENT_KEY, "max_resident"),
+        "outbound_enabled": (chat_settings.OUTBOUND_ENABLED_KEY, "bool"),
+        "delivery_enabled": (chat_settings.DELIVERY_ENABLED_KEY, "bool"),
+        "delivery_guard_enabled": (chat_settings.DELIVERY_GUARD_KEY, "bool"),
+        "mid_turn_input_enabled": (chat_settings.MID_TURN_INPUT_KEY, "bool"),
+        "mid_turn_input_on_demand": (chat_settings.MID_TURN_ON_DEMAND_KEY, "bool"),
+        "attention_enabled": (attention.ENABLED_KEY, "bool"),
+        "tasks_conversations_enabled": (task_conversations_settings.KEY, "bool"),
+        "tasks_conversations_manager_answers": (task_conversations_settings.MANAGER_ANSWERS_KEY, "bool"),
+    }
+
+
+def _decode_portable_chat_value(kind: str, raw: str) -> Any:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    from . import chat_settings, session_routing
+
+    if kind == "bool":
+        return raw == "true" if raw in ("true", "false") else None
+    if kind == "completion_turns":
+        return raw if raw in ("off", "dm_only") else None
+    if kind == "timezone":
+        if not raw:
+            return None
+        try:
+            ZoneInfo(raw)
+        except ZoneInfoNotFoundError:
+            return None
+        return raw
+    if kind == "reply_language":
+        return raw if raw in ("zh-CN", "en") else None
+    if kind == "hhmm":
+        return raw if chat_settings._MORNING_BRIEF_TIME.match(raw) else None
+    if kind == "max_resident":
+        try:
+            num = int(raw)
+        except ValueError:
+            return None
+        low, high = session_routing.MAX_RESIDENT_RANGE
+        return num if low <= num <= high else None
+    return None
+
+
+def _encode_portable_chat_value(name: str, kind: str, value: Any) -> str:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    from . import chat_settings, session_routing
+
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean")
+        return "true" if value else "false"
+    if kind == "completion_turns":
+        if value not in ("off", "dm_only"):
+            raise ValueError("completion_turns must be 'off' or 'dm_only'")
+        return value
+    if kind == "timezone":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("timezone must be a valid IANA timezone")
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError:
+            raise ValueError(f"unknown timezone {value!r}") from None
+        return value
+    if kind == "reply_language":
+        if value not in ("zh-CN", "en"):
+            raise ValueError("reply_language must be 'zh-CN' or 'en'")
+        return value
+    if kind == "hhmm":
+        if not isinstance(value, str) or not chat_settings._MORNING_BRIEF_TIME.match(value):
+            raise ValueError(f"{name} must be HH:MM (24-hour)")
+        return value
+    if kind == "max_resident":
+        low, high = session_routing.MAX_RESIDENT_RANGE
+        if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
+            raise ValueError(f"max_resident must be an integer between {low} and {high}")
+        return str(value)
+    raise ValueError("unknown portable chat setting")
+
+
+async def stored_chat_settings(conn: Any) -> dict[str, Any]:
     from ..db import system_settings as db_settings
-    from . import chat_settings
 
     if not await conn.fetchval("SELECT to_regclass('system_settings') IS NOT NULL"):
         return {}
-    stored = await db_settings.get_settings([chat_settings.METRICS_ENABLED_KEY], pool=conn)
-    value = stored.get(chat_settings.METRICS_ENABLED_KEY)
-    return {"metrics_enabled": value == "true"} if value in ("true", "false") else {}
+    specs = _portable_chat_specs()
+    stored = await db_settings.get_settings([key for key, _ in specs.values()], pool=conn)
+    result: dict[str, Any] = {}
+    for name, (key, kind) in specs.items():
+        if key not in stored:
+            continue
+        decoded = _decode_portable_chat_value(kind, stored[key])
+        if decoded is not None:
+            result[name] = decoded
+    return result
 
 
 async def stored_cost_guard_settings(conn: Any) -> dict[str, Any]:
@@ -757,7 +861,7 @@ def _umask() -> int:
 
 def read_file(path: Path, *, label: str | None = None) -> dict[str, Any]:
     """The configuration file at ``path``; raises ``ConfigFileError`` when it is not one. Errors name the file
-    ``label`` (default: its path)."""
+    ``label`` (default: its path). Valid v1–v3 backups are upgraded to v4 in memory."""
     label = label or str(path)
     try:
         with path.expanduser().open(encoding="utf-8") as handle:
@@ -766,18 +870,214 @@ def read_file(path: Path, *, label: str | None = None) -> dict[str, Any]:
         raise ConfigFileError(f"cannot read {label}: {exc.strerror or exc}") from None
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ConfigFileError(f"{label} is not a Looper configuration file: {exc}") from None
-    validate_document(data, label=label)
-    return data
+    upgraded, _ = upgrade_document(data, label=label)
+    validate_document(upgraded, label=label)
+    return upgraded
+
+
+def _unsupported_format_error(supplied: Any, label: str) -> ConfigFileError:
+    return ConfigFileError(
+        f"{label}: supplied format {supplied!r}; required format {FORMAT}. "
+        "Import old files on v2.13.165, upgrade that installation/database, then export v4 "
+        "with the new release.")
+
+
+def _has_v4_only_graph(data: Mapping[str, Any]) -> bool:
+    if "managers" in data:
+        return True
+    channels = data.get("channels")
+    if isinstance(channels, list):
+        for entry in channels:
+            if not isinstance(entry, Mapping):
+                continue
+            cid = entry.get("channel_id")
+            if isinstance(cid, str) and cid and cid not in BUILTIN_CHANNEL_IDS:
+                return True
+            mid = entry.get("manager_id")
+            if isinstance(mid, str) and mid and mid != "manager":
+                return True
+    return False
+
+
+def _strip_retired_layer_fields(layers: Any, notes: list[str], prefix: str) -> Any:
+    if not isinstance(layers, list):
+        return layers
+    cleaned = []
+    stripped_any = False
+    for entry in layers:
+        if isinstance(entry, Mapping):
+            copy = dict(entry)
+            for field_name in ("model", "effort"):
+                if field_name in copy:
+                    copy.pop(field_name)
+                    stripped_any = True
+            cleaned.append(copy)
+        else:
+            cleaned.append(entry)
+    if stripped_any:
+        notes.append(f"upgraded {prefix}: dropped retired layer model/effort fields (select models via Agent Profiles)")
+    return cleaned
+
+
+_LEGACY_PROTOCOL_MAP = {
+    "anthropic": "anthropic-messages",
+    "anthropic-messages": "anthropic-messages",
+    "openai": "openai-chat",
+    "openai-chat": "openai-chat",
+    "openai-responses": "openai-responses",
+    "responses": "openai-responses",
+}
+
+
+def _normalize_legacy_protocol(proto: Any, vendor_type: Any = None) -> str:
+    if isinstance(proto, str) and (mapped := _LEGACY_PROTOCOL_MAP.get(proto.strip().lower())):
+        return mapped
+    return "anthropic-messages" if vendor_type in ("anthropic", "claude-subscription") else "openai-chat"
+
+
+def upgrade_document(data: Any, *, label: str = "configuration") -> tuple[dict[str, Any], list[str]]:
+    """Upgrade a valid v1–v3 configuration document to v4 in memory.
+
+    Documents already in ``looper-config/v4`` are returned unchanged. Unknown/future/missing formats and v1–v3
+    files carrying v4-only manager/bot graph fields raise ``ConfigFileError``.
+    """
+    if not isinstance(data, Mapping):
+        raise _unsupported_format_error(None, label)
+    supplied = data.get("format")
+    if supplied == FORMAT:
+        return dict(data), []
+    if supplied not in LEGACY_FORMATS or _has_v4_only_graph(data):
+        raise _unsupported_format_error(supplied, label)
+
+    upgraded = dict(data)
+    notes = [f"upgraded {label} from {supplied} to {FORMAT}"]
+    upgraded["format"] = FORMAT
+
+    if "loopx_version" in upgraded:
+        version = upgraded.pop("loopx_version")
+        upgraded.setdefault("looper_version", version)
+    if "agents" in upgraded:
+        agents = upgraded.pop("agents")
+        upgraded.setdefault("profiles", agents)
+
+    if isinstance(upgraded.get("channels"), list):
+        channels = []
+        for entry in upgraded["channels"]:
+            if isinstance(entry, Mapping):
+                ch = dict(entry)
+                kind = ch.get("channel_type")
+                if not ch.get("channel_id") and isinstance(kind, str) and kind in _CHANNEL_PUBLIC_KEYS:
+                    ch["channel_id"] = builtin_channel_id(kind)
+                ch.setdefault("manager_id", "manager")
+                channels.append(ch)
+            else:
+                channels.append(entry)
+        upgraded["channels"] = channels
+
+    provider_vendors: dict[str, Any] = {}
+    if isinstance(upgraded.get("providers"), list):
+        lifted_models = list(upgraded.get("models") or []) if isinstance(upgraded.get("models"), list) else []
+        seen_models = {
+            (m.get("provider"), m.get("protocol"), m.get("name"))
+            for m in lifted_models if isinstance(m, Mapping)
+        }
+        providers = []
+        for entry in upgraded["providers"]:
+            if not isinstance(entry, Mapping):
+                providers.append(entry)
+                continue
+            prov = dict(entry)
+            vendor_type = prov.get("vendor_type")
+            if isinstance(prov.get("name"), str):
+                provider_vendors[prov["name"]] = vendor_type
+            base_url = prov.pop("base_url", None)
+            protocols = prov.pop("protocols", None)
+            legacy_models = prov.pop("models", None)
+            if "endpoints" not in prov and (protocols or base_url):
+                endpoints: dict[str, dict[str, Any]] = {}
+                if isinstance(protocols, Mapping):
+                    for proto, cfg in protocols.items():
+                        norm_proto = _normalize_legacy_protocol(proto, vendor_type)
+                        if isinstance(cfg, Mapping):
+                            endpoints[norm_proto] = dict(cfg)
+                        elif isinstance(cfg, str):
+                            endpoints[norm_proto] = {"base_url": cfg}
+                elif isinstance(protocols, list):
+                    for proto in protocols:
+                        if isinstance(proto, str):
+                            norm_proto = _normalize_legacy_protocol(proto, vendor_type)
+                            endpoints[norm_proto] = {"base_url": base_url} if base_url else {}
+                elif isinstance(base_url, str) and base_url:
+                    endpoints[_normalize_legacy_protocol(None, vendor_type)] = {"base_url": base_url}
+                if endpoints:
+                    prov["endpoints"] = endpoints
+            elif isinstance(prov.get("endpoints"), Mapping):
+                prov["endpoints"] = {
+                    _normalize_legacy_protocol(proto, vendor_type): cfg
+                    for proto, cfg in prov["endpoints"].items()
+                }
+            if isinstance(legacy_models, list) and isinstance(prov.get("name"), str):
+                default_proto = next(iter(prov.get("endpoints") or {}), _normalize_legacy_protocol(None, vendor_type))
+                for idx, item in enumerate(legacy_models):
+                    if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+                        model_item = dict(item)
+                        model_item.setdefault("provider", prov["name"])
+                        model_item["protocol"] = _normalize_legacy_protocol(
+                            model_item.get("protocol") or default_proto, vendor_type)
+                        model_item.setdefault("catalog_order", idx)
+                        key = (model_item["provider"], model_item["protocol"], model_item["name"])
+                        if key not in seen_models:
+                            seen_models.add(key)
+                            lifted_models.append(model_item)
+            providers.append(prov)
+        upgraded["providers"] = providers
+        if lifted_models or "models" in upgraded:
+            upgraded["models"] = [
+                {**m, "protocol": _normalize_legacy_protocol(m.get("protocol"), provider_vendors.get(m.get("provider", "")))}
+                if isinstance(m, Mapping) and "protocol" in m else m
+                for m in lifted_models
+            ]
+
+    if isinstance(upgraded.get("profiles"), list):
+        profiles = []
+        for entry in upgraded["profiles"]:
+            if isinstance(entry, Mapping) and isinstance(entry.get("model"), Mapping):
+                prof = dict(entry)
+                model_ref = dict(entry["model"])
+                if "protocol" in model_ref:
+                    model_ref["protocol"] = _normalize_legacy_protocol(
+                        model_ref["protocol"], provider_vendors.get(model_ref.get("provider", "")))
+                prof["model"] = model_ref
+                profiles.append(prof)
+            else:
+                profiles.append(entry)
+        upgraded["profiles"] = profiles
+
+    if isinstance(upgraded.get("settings"), Mapping):
+        settings = dict(upgraded["settings"])
+        if "layers" in settings:
+            settings["layers"] = _strip_retired_layer_fields(settings["layers"], notes, "settings.layers")
+        upgraded["settings"] = settings
+
+    if isinstance(upgraded.get("projects"), list):
+        projects = []
+        for index, project in enumerate(upgraded["projects"]):
+            if isinstance(project, Mapping) and "layers" in project:
+                proj = dict(project)
+                proj["layers"] = _strip_retired_layer_fields(proj["layers"], notes, f"projects[{index}].layers")
+                projects.append(proj)
+            else:
+                projects.append(project)
+        upgraded["projects"] = projects
+
+    return upgraded, notes
 
 
 def validate_format(data: Any, *, label: str = "configuration") -> None:
     """Reject unsupported formats before reading a destination or staging an import."""
     supplied = data.get("format") if isinstance(data, Mapping) else None
     if supplied != FORMAT:
-        raise ConfigFileError(
-            f"{label}: supplied format {supplied!r}; required format {FORMAT}. "
-            "Import old files on v2.13.165, upgrade that installation/database, then export v4 "
-            "with the new release.")
+        raise _unsupported_format_error(supplied, label)
 
 
 def validate_document(data: Any, *, label: str = "configuration") -> None:
@@ -1973,15 +2273,15 @@ class _Importer:
             self.record("settings.system", name, Action.SKIPPED, reason="unknown system setting")
 
     async def chat(self, entry: Any) -> None:
-        from . import chat_settings
-
+        specs = _portable_chat_specs()
         current = await stored_chat_settings(self.conn)
         for name, value in entry.items():
+            spec = specs.get(name)
             try:
-                if name != "metrics_enabled":
+                if spec is None:
                     raise ValueError("unknown portable chat setting")
-                if not isinstance(value, bool):
-                    raise ValueError("metrics_enabled must be a boolean")
+                db_key, kind = spec
+                encoded = _encode_portable_chat_value(name, kind, value)
             except ValueError as exc:
                 self.record("settings.chat", name, Action.SKIPPED, reason=str(exc))
                 continue
@@ -1990,7 +2290,7 @@ class _Importer:
             if self.apply and action in (Action.ADDED, Action.CHANGED):
                 await self.conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
                     "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()",
-                    chat_settings.METRICS_ENABLED_KEY, "true" if value else "false")
+                    db_key, encoded)
 
     async def cost_guard(self, entry: Any) -> None:
         from .cost_guard_settings import import_into
@@ -3056,6 +3356,7 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
                         created_directories: list[Path] | None = None, client: bool = False) -> Plan:
     """The import's plan for ``data`` (from ``read_file``); with ``apply`` also written, in the caller's
     transaction. Raises ``ConfigFileError`` when the result would break a catalog cap."""
+    data, upgrade_notes = upgrade_document(data)
     validate_document(data)
     if apply:
         from ..db.connection import RegistrySchemaVersionError, ensure_schema, schema_change_pending
@@ -3123,6 +3424,7 @@ async def import_config(conn: Any, data: Mapping[str, Any], *, apply: bool,
             # Resolve the projected dependencies and reject the complete graph before any import writes.
             await import_config(conn, data, apply=False, client=client)
     importer = _Importer(conn, await _Target.read(conn), apply, created_directories, client)
+    importer.plan.notes.extend(upgrade_notes)
     importer.block_acp_profiles(data)
     importer.imported_managers = {entry.get("id") for entry in data.get("managers", [])
                                   if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)}

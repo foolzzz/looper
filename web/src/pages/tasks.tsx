@@ -323,6 +323,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   /** The task whose Start over waits for its confirmation: it deletes the task's steps and plan. */
   const [confirmStartOver, setConfirmStartOver] = useState<string | null>(null);
+  const pendingRef = useRef<Set<string>>(new Set());
+  const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set());
+  const beginTaskAction = (taskId: string): boolean => {
+    if (pendingRef.current.has(taskId)) return false;
+    pendingRef.current.add(taskId);
+    setPendingTaskIds(new Set(pendingRef.current));
+    return true;
+  };
+  const endTaskAction = (taskId: string) => {
+    if (!pendingRef.current.delete(taskId)) return;
+    setPendingTaskIds(new Set(pendingRef.current));
+  };
   const [showCreate, setShowCreate] = useState(false);
   const [newReq, setNewReq] = useState("");
   const [newWorkDir, setNewWorkDir] = useState("");
@@ -470,16 +482,20 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   };
 
   const handleStop = async (taskId: string) => {
+    if (!beginTaskAction(taskId)) return;
     setActionError("");
     try {
       await stopTask(taskId);
       load();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      endTaskAction(taskId);
     }
   };
 
   const handleStart = async (task: TaskInfo, startOver = false) => {
+    if (!beginTaskAction(task.task_id)) return;
     setActionError("");
     try {
       // A ready task is started; a stopped, failed or cancelled one goes on from its saved plan, or is planned anew.
@@ -488,22 +504,27 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       load();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      endTaskAction(task.task_id);
     }
   };
 
   const handleDelete = async (taskId: string) => {
-    const task = tasks.find((t) => t.task_id === taskId);
-    if (task && isActiveTask(task)) {
-      await handleStop(taskId);
-      await new Promise((r) => setTimeout(r, 500));
-    }
+    if (!beginTaskAction(taskId)) return;
+    setActionError("");
     try {
+      const task = tasks.find((t) => t.task_id === taskId);
+      if (task && isActiveTask(task)) {
+        await stopTask(taskId);
+      }
       await deleteTask(taskId);
       setConfirmDelete(null);
       setTasks((current) => current.filter((t) => t.task_id !== taskId));
       load();
-    } catch {
-      // ignore
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      endTaskAction(taskId);
     }
   };
 
@@ -837,7 +858,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         </div>
       ) : (
         <div className="rounded-lg border border-border bg-card divide-y divide-border">
-          {projectTasks.map((task) => (
+          {projectTasks.map((task) => {
+            const taskPending = pendingTaskIds.has(task.task_id);
+            return (
             <div
               key={task.task_id}
               className="px-5 py-4 cursor-pointer hover:bg-muted/50 transition-colors"
@@ -890,13 +913,14 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   {isActiveTask(task) && (
                     <button
                       type="button"
+                      disabled={taskPending}
                       onClick={(e) => {
                         e.stopPropagation();
                         handleStop(task.task_id);
                       }}
-                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-warning hover:bg-warning/10 transition-colors"
+                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-warning hover:bg-warning/10 transition-colors disabled:opacity-50"
                     >
-                      <Pause className="h-3.5 w-3.5" />
+                      {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" />}
                       Stop
                     </button>
                   )}
@@ -905,16 +929,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                       <span className="text-xs text-muted-foreground">Delete its steps?</span>
                       <button
                         type="button"
+                        disabled={taskPending}
                         onClick={() => handleStart(task, true)}
                         title="Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors"
+                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
                         Start over
                       </button>
                       <button
                         type="button"
+                        disabled={taskPending}
                         onClick={() => setConfirmStartOver(null)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors"
+                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
                       >
                         No
                       </button>
@@ -924,19 +950,21 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                       <>
                         <button
                           type="button"
+                          disabled={taskPending}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleStart(task);
                           }}
                           title={task.status === READY_STATUS ? undefined : "Continue from the saved plan: accepted steps are kept"}
-                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-success hover:bg-success/10 transition-colors"
+                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-success hover:bg-success/10 transition-colors disabled:opacity-50"
                         >
-                          <Play className="h-3.5 w-3.5" />
+                          {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" />}
                           Start
                         </button>
                         {task.status !== READY_STATUS && (
                           <button
                             type="button"
+                            disabled={taskPending}
                             onClick={(e) => {
                               e.stopPropagation();
                               setConfirmDelete(null);
@@ -944,7 +972,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                             }}
                             aria-label="Start over"
                             title="Start over: delete its steps and plan it anew"
-                            className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
+                            className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
                           >
                             <RotateCcw className="h-3.5 w-3.5" />
                             <span className="hidden sm:inline">Start over</span>
@@ -957,15 +985,17 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                     <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
+                        disabled={taskPending}
                         onClick={() => handleDelete(task.task_id)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors"
+                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
                         Confirm
                       </button>
                       <button
                         type="button"
+                        disabled={taskPending}
                         onClick={() => setConfirmDelete(null)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors"
+                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
                       >
                         No
                       </button>
@@ -973,13 +1003,14 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   ) : (
                     <button
                       type="button"
+                      disabled={taskPending}
                       onClick={(e) => {
                         e.stopPropagation();
                         setConfirmStartOver(null);
                         setConfirmDelete(task.task_id);
                       }}
                       aria-label="Delete task"
-                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
+                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors disabled:opacity-50"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -987,7 +1018,8 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 </div>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
       {!loading && projectTasks.length > 0 && (nextBefore || projectTasks.length < shownTotal) && (

@@ -16,7 +16,8 @@ from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_valu
 
 _SETTING_WARNING = _object({
     "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
-                                          NO_SANDBOX_NOTICE_REASON]},
+                                          NO_SANDBOX_NOTICE_REASON,
+                                          agent_settings.DEFAULT_CANNOT_RUN_USES_REASON]},
     "message": _STR, "fixes": _array(_STR),
 }, closed=True)
 

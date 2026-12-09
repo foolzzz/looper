@@ -3,6 +3,8 @@ import { AlertTriangle, Loader2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { postGateMessage, sendChat } from "@/lib/api";
 import {
   attentionSettingsGet, fetchAttention, isAttentionOff, type AcknowledgedAttentionItem, type AttentionItem,
   type AttentionKind, type AttentionSection, type AttentionSummary,
@@ -175,6 +177,58 @@ function namedId(item: AttentionItem, prefix: string, pattern: RegExp): string {
   return item.key.startsWith(prefix) ? item.key.slice(prefix.length) : item.key;
 }
 
+/** Extract `(taskId, step)` for a gate attention item from its `#tasks/<id>?gate=<step>` link and facts. */
+function parseGateTarget(item: AttentionItem): { taskId: string; step: string } | null {
+  const href = item.href ?? "";
+  const match = /^#tasks\/([^/?#]+)(?:\?([^#]*))?/.exec(href);
+  if (!match) return null;
+  const taskId = decodeURIComponent(match[1]);
+  const query = new URLSearchParams(match[2] ?? "");
+  const step = (typeof item.facts.step === "string" && item.facts.step.trim()) || query.get("gate") || "";
+  if (!taskId || !step) return null;
+  return { taskId, step };
+}
+
+/** Extract Manager target and web conversation id for a web chat confirmation item (`#chat?...`). */
+function parseConfirmationChat(item: AttentionItem): { managerId: string; sessionId?: string } | null {
+  const channel = typeof item.facts.channel === "string" ? item.facts.channel : "";
+  const href = item.href ?? "";
+  if (channel !== "web" && !href.startsWith("#chat")) return null;
+  const query = new URLSearchParams(href.includes("?") ? href.slice(href.indexOf("?") + 1) : "");
+  const managerId = query.get("target") || (typeof item.facts.manager_id === "string" && item.facts.manager_id) || "manager";
+  const sessionId = query.get("conversation") || query.get("session") || undefined;
+  return { managerId, sessionId };
+}
+
+/** Extract numeric cost-hold id from `cost:<id>` or `C-<id>`. */
+function parseCostHoldId(item: AttentionItem): number {
+  const raw = item.key.startsWith("cost:") ? item.key.slice("cost:".length)
+    : item.ref?.startsWith("C-") ? item.ref.slice(2) : "";
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? id : 0;
+}
+
+/** Suggested raised USD limit for an inline spend hold extension. */
+function suggestedCostLimit(facts: Record<string, unknown>): string {
+  const spent = typeof facts.spent_usd === "number" ? facts.spent_usd : 0;
+  const limit = typeof facts.limit_usd === "number" ? facts.limit_usd : 0;
+  const next = Math.max(limit * 2, spent * 1.5, 0.01);
+  return String(Math.ceil(next * 100) / 100);
+}
+
+/** Extract `(taskId, stepId, failureId)` for a releasable step failure hold. */
+function parseFailureHoldTarget(item: AttentionItem): { taskId: string; stepId: string; failureId: number } | null {
+  if (!item.key.startsWith("failure:")) return null;
+  const failureId = typeof item.facts.failure_id === "number"
+    ? item.facts.failure_id
+    : Number(item.key.slice("failure:".length));
+  const stepId = typeof item.facts.step_id === "string" ? item.facts.step_id.trim() : "";
+  const hrefMatch = /^#tasks\/([^/?#]+)/.exec(item.href ?? "");
+  const taskId = (hrefMatch ? decodeURIComponent(hrefMatch[1]) : "") || item.context.trim();
+  if (!taskId || !stepId || !Number.isInteger(failureId) || failureId <= 0) return null;
+  return { taskId, stepId, failureId };
+}
+
 interface AckResult { count: number; not_ackable: { use?: string }[] }
 
 function isAckResult(value: unknown): value is AckResult {
@@ -187,10 +241,20 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const paused = kind === "schedules" && Array.isArray(item.facts.alerts) && item.facts.alerts.includes("unanswered");
   const scheduleId = kind === "schedules" && item.key.startsWith("schedule:") ? item.key.slice("schedule:".length) : "";
   const reportId = kind === "task_manager_refs" && item.key.startsWith("tm_refs:") ? Number(item.key.slice("tm_refs:".length)) : 0;
+  const gateTarget = kind === "gates" ? parseGateTarget(item) : null;
+  const confirmChat = kind === "confirmations" ? parseConfirmationChat(item) : null;
+  const costHoldId = kind === "cost" ? parseCostHoldId(item) : 0;
+  const costUnanswered = kind === "cost" && item.facts.reason === "unanswered";
+  const failureTarget = kind === "failure_holds" ? parseFailureHoldTarget(item) : null;
   const label = ackLabel(kind, item);
   const [busy, setBusy] = useState(false);
   const [resumeError, setResumeError] = useState("");
+  const [gateOpen, setGateOpen] = useState(false);
+  const [gateReply, setGateReply] = useState("");
+  const [costOpen, setCostOpen] = useState(false);
+  const [costLimit, setCostLimit] = useState(() => suggestedCostLimit(item.facts));
   async function operate(path: string, body: unknown, stuck: string) {
+    if (busy) return;
     setBusy(true); setResumeError("");
     try {
       const result = await callV1(path, body);
@@ -204,6 +268,50 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
         if (result.count > 0) await onChanged();
         return;
       }
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function submitGateReply() {
+    if (!gateTarget || busy) return;
+    const answer = gateReply.trim();
+    if (!answer) { setResumeError("请输入回复内容。"); return; }
+    setBusy(true); setResumeError("");
+    try {
+      await postGateMessage(gateTarget.taskId, gateTarget.step, { text: answer });
+      setGateReply("");
+      setGateOpen(false);
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function replyConfirmation(choice: "确认" | "取消") {
+    if (!confirmChat || busy) return;
+    setBusy(true); setResumeError("");
+    try {
+      await sendChat(choice, confirmChat.sessionId, undefined, { kind: "manager", id: confirmChat.managerId });
+      await onChanged();
+    } catch (err) { setResumeError(errorText(err)); }
+    finally { setBusy(false); }
+  }
+  async function submitCostExtend() {
+    if (!costHoldId || busy) return;
+    const amount = Number(costLimit.trim());
+    const spent = typeof item.facts.spent_usd === "number" ? item.facts.spent_usd : 0;
+    if (!costLimit.trim() || !Number.isFinite(amount) || amount <= spent) {
+      setResumeError(`新上限需大于已花金额 $${spent.toFixed(2)}。`);
+      return;
+    }
+    setBusy(true); setResumeError("");
+    try {
+      const result = await callV1("/api/v1/cost_holds/decide", {
+        hold_id: costHoldId, decision: "continue", new_limit_usd: amount, via: "api",
+      });
+      if (isPending(result)) {
+        const confirmed = await confirmV1(result.confirmation_id, result.session);
+        if (isPending(confirmed)) { setResumeError("仍需要确认后才能继续。"); return; }
+      }
+      setCostOpen(false);
       await onChanged();
     } catch (err) { setResumeError(errorText(err)); }
     finally { setBusy(false); }
@@ -236,6 +344,58 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
         </time>
       )}
       <div className="flex shrink-0 flex-wrap gap-2">
+        {gateTarget && (
+          <Button type="button" size="sm" variant={gateOpen ? "outline" : "default"} className="shrink-0" disabled={busy}
+            onClick={() => { setGateOpen((open) => !open); setResumeError(""); }}>
+            {gateOpen ? "收起回复" : "回答关卡"}
+          </Button>
+        )}
+        {confirmChat && (
+          <>
+            <Button type="button" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void replyConfirmation("确认")}>确认</Button>
+            <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void replyConfirmation("取消")}>取消</Button>
+          </>
+        )}
+        {costHoldId > 0 && (
+          costUnanswered ? (
+            <>
+              <Button type="button" size="sm" className="shrink-0" disabled={busy}
+                onClick={() => void operate("/api/v1/cost_holds/decide",
+                  { hold_id: costHoldId, decision: "continue", via: "api" }, "仍需要确认后才能继续。")}>继续</Button>
+              <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+                onClick={() => void operate("/api/v1/cost_holds/decide",
+                  { hold_id: costHoldId, decision: "stop", via: "api" }, "仍需要确认后才能停止。")}>停止</Button>
+            </>
+          ) : (
+            <>
+              <Button type="button" size="sm" variant={costOpen ? "outline" : "default"} className="shrink-0" disabled={busy}
+                onClick={() => { setCostLimit(suggestedCostLimit(item.facts)); setCostOpen((open) => !open); setResumeError(""); }}>
+                {costOpen ? "取消调整" : "提高上限并继续"}
+              </Button>
+              <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+                onClick={() => void operate("/api/v1/cost_holds/decide",
+                  { hold_id: costHoldId, decision: "stop", via: "api" }, "仍需要确认后才能停止。")}>停止</Button>
+            </>
+          )
+        )}
+        {failureTarget && (
+          <>
+            <Button type="button" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void operate("/api/v1/tasks/hold_release",
+                { task_id: failureTarget.taskId, step_id: failureTarget.stepId, failure_id: failureTarget.failureId, action: "retry" },
+                "仍需要确认后才能重试。")}>重试</Button>
+            <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void operate("/api/v1/tasks/hold_release",
+                { task_id: failureTarget.taskId, step_id: failureTarget.stepId, failure_id: failureTarget.failureId, action: "planner" },
+                "仍需要确认后才能交给 Planner。")}>交给 Planner</Button>
+            <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={busy}
+              onClick={() => void operate("/api/v1/tasks/hold_release",
+                { task_id: failureTarget.taskId, step_id: failureTarget.stepId, failure_id: failureTarget.failureId, action: "stop" },
+                "仍需要确认后才能停止。")}>停止</Button>
+          </>
+        )}
         {kind === "intents" && (
           <Button type="button" size="sm" className="shrink-0" disabled={busy}
             onClick={() => void operate("/api/v1/intents/build",
@@ -271,6 +431,42 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
             onClick={() => void operate("/api/v1/attention/ack", { keys: [item.key] }, "仍需要确认后才能知道了。")}>{label}</Button>
         )}
       </div>
+      {gateTarget && gateOpen && (
+        <form
+          className="flex w-full min-w-0 flex-wrap items-center gap-2 pt-1"
+          onSubmit={(event) => { event.preventDefault(); void submitGateReply(); }}
+        >
+          <Input
+            value={gateReply}
+            onChange={(event) => { setGateReply(event.target.value); setResumeError(""); }}
+            placeholder="输入你的回复…"
+            aria-label={`回复关卡 ${text(item.title)}`}
+            disabled={busy}
+            className="min-w-0 flex-1"
+          />
+          <Button type="submit" size="sm" disabled={busy || !gateReply.trim()}>
+            {busy ? "发送中…" : "发送回复"}
+          </Button>
+        </form>
+      )}
+      {costHoldId > 0 && !costUnanswered && costOpen && (
+        <form
+          className="flex w-full min-w-0 flex-wrap items-center gap-2 pt-1"
+          onSubmit={(event) => { event.preventDefault(); void submitCostExtend(); }}
+        >
+          <Input
+            inputMode="decimal"
+            value={costLimit}
+            onChange={(event) => { setCostLimit(event.target.value); setResumeError(""); }}
+            aria-label={`新花费上限（美元） ${text(item.title)}`}
+            disabled={busy}
+            className="w-32 font-mono"
+          />
+          <Button type="submit" size="sm" disabled={busy}>
+            {busy ? "处理中…" : "确认提高并继续"}
+          </Button>
+        </form>
+      )}
       {resumeError && <p role="alert" className="w-full min-w-0 text-xs text-destructive [overflow-wrap:anywhere]">{text(resumeError)}</p>}
     </li>
   );
