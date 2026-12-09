@@ -336,7 +336,7 @@ function ChatBindingRow({ binding: b, managers, snapshot, reload, onRemoved }: {
             {senderPolicy === "chat"
               ? "Anyone who can post in this chat, including other bots, can reach this Manager by mentioning the bot; the bot itself is excluded."
               : "Only the bot's allowed senders and this chat's extra senders can reach this Manager."}
-            {b.manager_id === "manager" && " Members can chat by default and need an explicit tool grant in this binding's scope to use tools."}
+            {b.manager_id === "manager" && " In non-legacy bindings, members can chat without access to Looper tools. Built-in runtime tools remain available while group turns share the main session."}
           </p>
         </>}
         <Button size="sm" variant="outline" disabled={busy || (sendersUnchanged && senderPolicy === b.sender_policy)}
