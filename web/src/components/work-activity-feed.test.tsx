@@ -584,6 +584,44 @@ describe("Work activity feed", () => {
     expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
     expect(container.textContent).toContain("暂无活动");
   });
+
+  it("keeps critical task events and failed tools visible without expanding details, while collapsing routine tools", async () => {
+    const routineTool: WorkFeedRecord = {
+      source: "tool", id: "tool-ok", created_at: time, name: "read", args: { path: "README.md" }, result: "ok",
+    };
+    const failedTool: WorkFeedRecord = {
+      source: "tool", id: "tool-fail", created_at: time, name: "bash", args: { cmd: "pytest" }, result: "exit 1", isError: true,
+    };
+    const routineEvent: WorkFeedRecord = {
+      source: "task-event", id: "ev-routine", created_at: time, kind: "phase", text: "Routine status update",
+    };
+    const criticalEvents: Extract<WorkFeedRecord, { source: "task-event" }>[] = [
+      { source: "task-event", id: "ev-refused", created_at: time, kind: "refused", text: "Policy refused write" },
+      { source: "task-event", id: "ev-sandbox", created_at: time, kind: "sandbox_denial", text: "Sandbox blocked network", code: ["curl https://example.com"] },
+      { source: "task-event", id: "ev-queued", created_at: time, kind: "queued", text: "Queued waiting for worker" },
+      { source: "task-event", id: "ev-ref", created_at: time, kind: "ref_report", text: "Reference check reported diff" },
+      { source: "task-event", id: "ev-err", created_at: time, kind: "error", text: "Worker crashed" },
+      { source: "task-event", id: "ev-gate", created_at: time, kind: "gate_opened", text: "Gate opened for decision" },
+    ];
+    await show(feed(task(), [], [routineTool, failedTool, routineEvent, ...criticalEvents]));
+
+    // Critical events & failed tool are visible at top level BEFORE clicking "显示全部活动".
+    expect(container.querySelector('[data-feed-key="tool:tool-fail"]')).not.toBeNull();
+    expect(container.querySelector('[data-feed-key="tool:tool-ok"]')).toBeNull();
+    expect(container.querySelector('[data-feed-key="task-event:ev-routine"]')).toBeNull();
+    for (const ev of criticalEvents) {
+      const node = container.querySelector(`[data-feed-key="task-event:${ev.id}"]`);
+      expect(node).not.toBeNull();
+      expect(node?.textContent).toContain(ev.text);
+      expect(node?.querySelector(`[data-critical-event="${ev.kind}"]`)).not.toBeNull();
+    }
+    expect(container.querySelector('[data-feed-key="task-event:ev-sandbox"] code')?.textContent).toContain("curl https://example.com");
+
+    // Routine tool & routine event appear once "显示全部活动" is clicked.
+    await reveal();
+    expect(container.querySelector('[data-feed-key="tool:tool-ok"]')).not.toBeNull();
+    expect(container.querySelector('[data-feed-key="task-event:ev-routine"]')).not.toBeNull();
+  });
 });
 
 function step(extra: Partial<TaskStep>): TaskStep {
