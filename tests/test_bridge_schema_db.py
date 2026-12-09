@@ -378,15 +378,16 @@ def test_current_baseline_does_not_replay_pruned_history():
 
 
 def test_historical_migration_entry_points_are_absent():
-    from looper.agents import layer_effort
-
-    assert not hasattr(layer_effort, "migrate")
     assert not hasattr(connection, "_schema_phases")
     assert "registry-phase:" not in connection.SCHEMA_PATH.read_text()
     for name in ("registry_migration", "task_concurrency"):
         assert not (connection.SCHEMA_PATH.parent / f"{name}.py").exists()
     package = connection.SCHEMA_PATH.parents[1]
-    retired = {f"looper.db.{name}" for name in ("registry_migration", "task_concurrency")}
+    assert not (package / "agents" / "layer_effort.py").exists()
+    retired = {
+        *(f"looper.db.{name}" for name in ("registry_migration", "task_concurrency")),
+        "looper.agents.layer_effort",
+    }
     for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Import):

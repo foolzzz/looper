@@ -60,7 +60,7 @@ CALL_SITES = {
 }
 # Modules with SQL that writes the two settings' tables.
 SQL_WRITERS = {"db/agent_setting_layers.py", "db/config_transfer.py", "db/profile_registry.py", "db/seeds.sql",
-               "db/bridge_upgrade.py", "db/connection.py", "agents/layer_effort.py"}
+               "db/bridge_upgrade.py", "db/connection.py"}
 SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+(agent_setting_layers|llm_providers|llm_provider_endpoints)\b")
 
 # Every /api/v1 operation whose arguments can carry ``env`` or ``endpoints``, and the configuration imports.
@@ -186,9 +186,6 @@ PROFILE_CALL_SITES = {
     ("agents/config_transfer.py", "settle_profile_fallbacks", "db.update_profile"): ("fallback_only", "settle_profile_fallbacks"),
     ("db/config_transfer.py", "write_profile", "insert_profile"): SERVICE,
     ("db/config_transfer.py", "write_profile", "update_profile"): SERVICE,
-    # The legacy conversion of a layer's effort into a profile copies a profile that can run the task roles, which a
-    # profile with plugins cannot (``check_roles``): it never creates one with plugins.
-    ("agents/layer_effort.py", "_apply", "insert_profile"): ("no_engine_options", "layer_effort"),
     # One-click DeepSeek mode materialization creates dsh/deepseek-flash without any engine_options/plugins.
     ("agents/model_modes.py", "switch_mode", "db.insert_profile"): ("no_engine_options", "switch_mode"),
 }
@@ -220,10 +217,8 @@ def test_every_listed_profile_writer_is_guarded_or_shown_not_to_carry_engine_opt
                     f"{file}:{function} calls {call} without env_guard"
 
 
-def test_the_manager_tool_and_the_layer_conversion_cannot_carry_engine_options():
+def test_the_manager_tool_cannot_carry_engine_options():
     assert {tool.name for tool in MANAGER_TOOLS if "engine_options" in json.dumps(tool.schema)} == set()
-    source = (ROOT / "agents" / "layer_effort.py").read_text()
-    assert "engine_options" not in source and "dsh_plugins" not in source
 
 
 def test_no_other_module_writes_the_profile_table():
