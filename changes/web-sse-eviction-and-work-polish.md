@@ -1,0 +1,4 @@
+### Fixed
+
+- **Web SSE queue protection and immediate turn capabilities**: Active connected reply streams in `WebChannelAdapter` are now tracked per queue and never evicted when `_sse_queues` exceeds capacity (unattached queues are evicted first); `turn.started` SSE events now emit `can_stop` and `can_steer` immediately so Chat and Work do not wait for the 3-second turn poll; `ChatPage`'s `mergeChatMessagesById` preserves chronological order for out-of-window (>200) messages, mid-thread ephemerals, and unsaved optimistic bubbles; and `useWorkTaskConversation` restores staged drafts across all stop-recovery paths (#2365).
+- **Work page Now bar and 1-step Draft send**: The Work `现在` block now renders Markdown cleanly in a compact collapsible bar across all viewports (keeping open user gates visible and uncapped), and `WorkDraft` now provides immediate optimistic feedback on send and starts the task in one step by default (with an option to save as draft only).

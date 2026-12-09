@@ -404,6 +404,31 @@ describe("Work default Manager", () => {
       expect(steerBtn()).toBeUndefined();
     });
 
+    it("applies can_stop and can_steer immediately from turn.started SSE without waiting for poll", async () => {
+      api.fetchChatTurn.mockReturnValue(new Promise(() => {}));
+      await mount();
+      await send("turn A");
+      expect(adapter.canSteer).toBe(false);
+      act(() => {
+        api.streamChatReply.mock.calls[0][1]({
+          kind: "turn.started",
+          payload: { can_stop: true, can_steer: true },
+        });
+      });
+      await flush();
+      expect(adapter.canSteer).toBe(true);
+      expect(adapter.canStop).toBe(true);
+      act(() => {
+        api.streamChatReply.mock.calls[0][1]({
+          kind: "turn.started",
+          payload: { can_stop: false, can_steer: false },
+        });
+      });
+      await flush();
+      expect(adapter.canSteer).toBe(false);
+      expect(adapter.canStop).toBe(false);
+    });
+
     it("shows ⌘+Enter on macOS and Ctrl+Enter elsewhere in Chinese Work placeholders and button aria-label", async () => {
       const spy = vi.spyOn(window.navigator, "platform", "get");
       try {

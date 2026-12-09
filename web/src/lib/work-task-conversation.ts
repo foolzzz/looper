@@ -610,6 +610,7 @@ export function useWorkTaskConversation({
   const sending = useRef(false);
   const turnStopped = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
+  const restoreDraftRef = useRef<(extra?: string[]) => void>(() => {});
   const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
     genTask.current = taskId;
@@ -729,6 +730,7 @@ export function useWorkTaskConversation({
         turnStopped.current = true;
         sending.current = false;
         clearRecovery();
+        if (stagedRef.current.length > 0) restoreDraftRef.current();
       }
       setLive((current) => {
         if (current.taskId !== taskId) return current;
@@ -821,6 +823,7 @@ export function useWorkTaskConversation({
     setDraft((value) => pullBack(list, value));
     setStaged([]);
   };
+  restoreDraftRef.current = restoreDraft;
 
   const applyStream = (current: Live, event: SSEEvent, assistantId: string): Live => {
     if (event.kind === "agent.tool" || event.kind === "task.event") {
@@ -893,6 +896,7 @@ export function useWorkTaskConversation({
           turnStopped.current = true;
           sending.current = false;
           clearRecovery();
+          if (stagedRef.current.length > 0) restoreDraft();
         }
         if (event.kind === "answer.final") {
           clearRecovery();
@@ -936,6 +940,7 @@ export function useWorkTaskConversation({
             notice: current.notice === STOPPING ? "" : current.notice,
             messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
           }));
+          if (turnStopped.current && stagedRef.current.length > 0) restoreDraft();
           return;
         }
         // Stream ended without answer.final: verify server turn_state before clearing replying state.
@@ -995,6 +1000,7 @@ export function useWorkTaskConversation({
                   earlierError: "",
                 };
               });
+              if (stagedRef.current.length > 0) restoreDraft();
               return;
             }
             if (state === "running") {

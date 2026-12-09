@@ -114,6 +114,7 @@ from .. import manager_shell_sandbox, manager_work_dir
 from .manager_routing import RESIDENT_WAIT_SECONDS, OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
+from .. import mid_turn_input
 from ..mid_turn_input import MidTurnInputs
 from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
@@ -3403,6 +3404,17 @@ class ManagerAgent:
                                                  price=launch.price, limits=self._runner_limits,
                                                  max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
+                channel_context = context_envelope.payload.get("channel_context")
+                is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
+                if (not quiet and not token.cancel.requested
+                        and _message_origin(context_envelope)["channel"] == "web"
+                        and not is_api_client):
+                    claude = self._claude
+                    await self._send_turn_started(
+                        context_envelope,
+                        can_stop=bool(getattr(claude, "can_interrupt", False) or token.admission_waiting),
+                        can_steer=mid_turn_input.can_steer(self),
+                    )
                 try:
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
                                                        stop=lambda: recorder.cap_stop, cancel=token.cancel)
@@ -4680,6 +4692,23 @@ class ManagerAgent:
             return
         if claimed:
             await self._send_status(envelope, text)
+
+    async def _send_turn_started(self, original: MessageEnvelope, *, can_stop: bool, can_steer: bool) -> None:
+        """Emit initial turn capabilities to the web reply stream so the UI knows immediately without polling."""
+        if self._bus is None:
+            return
+        channel_context = original.payload.get("channel_context")
+        if isinstance(channel_context, Mapping) and channel_context.get("client"):
+            return
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address,
+            target=original.source,
+            message_type=MessageType.STATUS_UPDATE,
+            payload={"turn_started": {"can_stop": can_stop, "can_steer": can_steer}},
+            correlation_id=original.correlation_id,
+            reply_to=original.message_id,
+            metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original)},
+        ))
 
     async def _send_status(
         self,

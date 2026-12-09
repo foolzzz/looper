@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChatPage } from "@/pages/chat";
+import { ChatPage, mergeChatMessagesById } from "@/pages/chat";
 import type { DbChatMessage } from "@/lib/api";
 
 type StreamHandlers = {
@@ -316,5 +316,97 @@ describe("ChatPage stability", () => {
     expect(host.textContent).toContain("background task finished");
     expect(api.fetchChatTurn).toHaveBeenCalledTimes(1);
     expect(api.watchChat).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies can_stop and can_steer immediately from turn.started without waiting for fetchChatTurn poll", async () => {
+    api.fetchChatSettings.mockResolvedValue({ stop_enabled: true });
+    // Keep fetchChatTurn unresolved so capabilities can only come from turn.started.
+    api.fetchChatTurn.mockReturnValue(new Promise(() => {}));
+
+    await render(<ChatPage active />);
+    await sendText("long running request");
+
+    await act(async () => {
+      replyStream?.onEvent({
+        kind: "turn.started",
+        payload: { can_stop: true, can_steer: true },
+      });
+    });
+    await flush();
+
+    // Stop button is immediately visible and steer button becomes available when typing.
+    const stopBtn = host.querySelector('button[aria-label="Stop the reply (Esc)"]');
+    expect(stopBtn).not.toBeNull();
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(composer(), "steer follow-up");
+      composer().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const steerBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Merge now"));
+    expect(steerBtn).toBeDefined();
+
+    // If turn.started reports can_stop: false, Stop is hidden/disabled immediately without waiting for poll.
+    await act(async () => {
+      replyStream?.onEvent({
+        kind: "turn.started",
+        payload: { can_stop: false, can_steer: false },
+      });
+    });
+    await flush();
+    expect(host.querySelector('button[aria-label="Stop the reply (Esc)"]')).toBeNull();
+    expect([...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Merge now"))).toBeUndefined();
+  });
+});
+
+describe("mergeChatMessagesById", () => {
+  it("keeps out-of-window older rows before the 200-row server window and anchors mid-thread ephemerals and optimistic messages", () => {
+    const prev = [
+      { id: "old-1", role: "user" as const, content: "oldest", timestamp: 100 },
+      { id: "old-2", role: "assistant" as const, content: "older reply", timestamp: 110 },
+      { id: "m-201", role: "user" as const, content: "in window 1", timestamp: 200 },
+      { id: "eph-1", role: "assistant" as const, content: "/status card", timestamp: 205 },
+      { id: "m-202", role: "assistant" as const, content: "partial", timestamp: 210, streaming: true },
+      { id: "opt-user", role: "user" as const, content: "unsaved prompt", timestamp: 250 },
+      { id: "opt-reply", role: "assistant" as const, content: "streaming...", timestamp: 251, streaming: true },
+    ];
+    const incoming = [
+      { id: "m-201", role: "user" as const, content: "in window 1", timestamp: 200 },
+      { id: "m-202", role: "assistant" as const, content: "completed from server", timestamp: 210 },
+      { id: "m-203", role: "assistant" as const, content: "autonomous before opt", timestamp: 230 },
+      { id: "m-204", role: "assistant" as const, content: "autonomous after opt", timestamp: 280 },
+    ];
+
+    const result = mergeChatMessagesById(prev, incoming);
+    expect(result.map((m) => m.id)).toEqual([
+      "old-1",
+      "old-2",
+      "m-201",
+      "eph-1",
+      "m-202",
+      "m-203",
+      "opt-user",
+      "opt-reply",
+      "m-204",
+    ]);
+    // Server row updates in place and clears streaming once server content arrives.
+    const updated = result.find((m) => m.id === "m-202")!;
+    expect(updated.content).toBe("completed from server");
+    expect(updated.streaming).toBe(false);
+  });
+
+  it("places older cached messages before a completely disjoint newer server window", () => {
+    const prev = [
+      { id: "old-1", role: "user" as const, content: "first", timestamp: 10 },
+      { id: "old-2", role: "assistant" as const, content: "second", timestamp: 20 },
+    ];
+    const incoming = [
+      { id: "new-201", role: "user" as const, content: "much later", timestamp: 500 },
+      { id: "new-202", role: "assistant" as const, content: "reply", timestamp: 510 },
+    ];
+
+    const result = mergeChatMessagesById(prev, incoming);
+    expect(result.map((m) => m.id)).toEqual(["old-1", "old-2", "new-201", "new-202"]);
   });
 });
