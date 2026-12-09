@@ -142,8 +142,6 @@ class ChangeKind(StrEnum):
 
 
 ACTIONS = tuple(item.value for item in Action)
-CONDITION_REASONS = tuple(item.value for item in ConditionReason)
-ACCEPTANCE_VALUES = tuple(item.value for item in Acceptance)
 
 
 def _object(properties: Mapping[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -470,21 +468,3 @@ class ConfirmRequest:
     def from_mapping(cls, value: Any) -> ConfirmRequest:
         fields = validate_schema(value, CONFIRM_REQUEST_SCHEMA)
         return cls(preview_id=fields["preview_id"], acceptance=tuple(Acceptance(item) for item in fields["acceptance"]))
-
-
-@dataclass(frozen=True)
-class PreviewResult:
-    preview_id: str
-    expires_at: str
-    generation: int
-    diff: dict[str, Any]
-    impact: dict[str, Any]
-    required_acceptance: tuple[Acceptance, ...]
-    reference_fingerprints: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ConfirmResult:
-    generation: int
-    settings: dict[str, Any]
-    rules: list[dict[str, Any]]

@@ -335,13 +335,6 @@ async def _stored_raw() -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
-async def stored_root() -> str | None:
-    """The obs-srv root now stored (None: none, or another backend)."""
-    stored = await _stored_raw()
-    root = stored.get("obs_srv_root") if stored.get("backend") == OBS_SRV else None
-    return root.strip().rstrip("/") if isinstance(root, str) and root.strip() else None
-
-
 async def stored_connection() -> dict[str, str | None] | None:
     """The stored obs-srv connection (url, vault, token file, root; empty text is None), or None while another
     backend, or none, is stored."""

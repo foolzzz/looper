@@ -572,14 +572,6 @@ async def update_run(conn: Db, run_id: str, **fields: Any) -> None:
     await conn.execute(f"UPDATE subscription_runs SET {sets} WHERE run_id = $1", run_id, *fields.values())
 
 
-async def undelivered_runs(*, db: Db | None = None) -> list[dict[str, Any]]:
-    """Runs whose output is saved and whose push may or may not have been made: a restart finds them running."""
-    rows = await _db(db).fetch(
-        "SELECT r.*, sr.from_seq, sr.to_seq, sr.output_text, sr.outcome FROM schedule_runs r "
-        "JOIN subscription_runs sr ON sr.run_id = r.id WHERE r.status = 'running' AND sr.outcome = 'delivering'")
-    return [dict(row) for row in rows]
-
-
 # --- A run's push, a message at a time ---
 
 DELIVERY_ATTEMPTS = 3

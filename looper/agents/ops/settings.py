@@ -633,13 +633,6 @@ def _root_words(root: Any, obs_srv: bool) -> str:
     return (root or "无（整个知识库）") if obs_srv else "无"
 
 
-def _root_value(raw: Any) -> Any:
-    """A requested obs_srv_root as the setting would keep it: None for unset, the trimmed folder otherwise."""
-    if raw is None or raw == "":
-        return None
-    return raw.strip().rstrip("/") if isinstance(raw, str) else raw
-
-
 async def _vault_values(call: Call) -> dict[str, Any]:
     values = call.arguments.get("knowledge_vault")
     if not isinstance(values, Mapping) or not values:

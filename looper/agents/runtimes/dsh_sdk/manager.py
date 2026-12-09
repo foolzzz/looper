@@ -396,9 +396,6 @@ class SessionManager:
         """The worker-class ceiling. Resident sessions have their own."""
         return self._ceilings[ResourceClass.WORKER]
 
-    def ceiling_for(self, resource_class: ResourceClass) -> int:
-        return self._ceilings[resource_class]
-
     def reap_orphans(self) -> None:
         """End recorded processes whose pid still has the same start time.
 

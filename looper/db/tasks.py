@@ -324,15 +324,6 @@ async def manager_of(task_ids: Collection[str], *, pool: asyncpg.Pool | asyncpg.
     return {row["id"]: row["manager_id"] for row in rows}
 
 
-async def project_of(task_ids: Collection[str], *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> dict[str, str]:
-    """The current project of each task (a task that does not exist is left out)."""
-    if not task_ids:
-        return {}
-    pool = pool or get_pool()
-    rows = await pool.fetch("SELECT id, project_id FROM tasks WHERE id = ANY($1::text[])", list(task_ids))
-    return {row["id"]: row["project_id"] for row in rows}
-
-
 async def direct_chat_of(channel_id: str, person: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None
                          ) -> str | None:
     """The direct chat ``person`` (a Lark open_id) talks to the bot ``channel_id`` in, as their latest task asked for

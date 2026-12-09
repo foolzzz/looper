@@ -13,8 +13,6 @@ from typing import Any
 from ..action_levels import ActionLevel, schedule_reach
 from ..outbound import Action
 
-BLOCKED_ERROR = "blocked"
-
 
 async def action_of(tool_name: str, arguments: Mapping[str, Any], level: ActionLevel) -> Action:
     """A tool call as the review reads it, including the stored reach its level was computed from."""

@@ -19,7 +19,6 @@ from .system_prompt import (SystemPrompt, boundaries_section, compose_system_pro
 
 EXPLORER_TIMEOUT_SEC = 300
 EXPLORER_MAX_TURNS = 40
-EXPLORER_BUDGET_USD = .50
 EXPLORER_TEXT_MAX = 12_000
 
 EXPLORER_ROLE_PROMPT = """You are a read-only explorer for a Looper task. Investigate the brief within its

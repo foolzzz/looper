@@ -1084,10 +1084,6 @@ def configure_drain(draining: Callable[[], bool]) -> None:
     _controller.draining = draining
 
 
-def configure_probe(probe: Probe) -> None:
-    _controller.probe = probe
-
-
 slot = _controller.slot
 transition = _controller.transition
 register = _controller.register

@@ -30,7 +30,6 @@ MIN_SAMPLE = 20
 DROP_TIERS = (.10, .20, .30)
 COST_TIERS = (.50, 1., 2.)
 MISSED_TIERS = (2., 4., 8.)
-CONVERGENCE_DAYS = 7
 _enabled = False
 _stored: dict[str, str] = {}
 

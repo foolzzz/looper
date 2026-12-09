@@ -130,16 +130,6 @@ def project_background(raw: Any) -> str:
     return text
 
 
-def json_object(body: bytes) -> dict[str, Any]:
-    try:
-        data = json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        raise RequestError(HTTP_400, "invalid JSON body") from None
-    if not isinstance(data, dict):
-        raise RequestError(HTTP_400, "body must be a JSON object")
-    return data
-
-
 def project_view(row: dict[str, Any], *, include_knowledge_dir: bool = False) -> dict[str, Any]:
     return {
         "project_id": row["id"],

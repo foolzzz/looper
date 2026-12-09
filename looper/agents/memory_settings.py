@@ -23,7 +23,6 @@ from .ops import OpError
 from .message import LARK_CHANNEL_TYPES
 from .operator_identity import OPERATOR_KEY
 
-WORKTREE_FOLDER = "vault-worktrees"
 # What a write finds in the main checkout's git directory while another operation is under way there.
 OPERATION_FILES = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 _PUSH_CHANNEL_TYPES = (*LARK_CHANNEL_TYPES, "telegram")

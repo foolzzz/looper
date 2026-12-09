@@ -1066,11 +1066,6 @@ def runtime_view(row: Mapping[str, Any], *, server_claude: str = "claude") -> di
     }
 
 
-def catalog_entries(models: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Stored catalog entries with every field (one stored before a field existed lacks it: null, unknown)."""
-    return [{**dict.fromkeys(MODEL_FIELDS), **m} for m in models]
-
-
 def provider_view(row: Mapping[str, Any], logins: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, Any]:
     """A provider; an OAuth one with the models its runtime suggests for the login (``suggested_models``) and the
     login's state when it is known (``login``, from ``logins`` by runtime type: ``{"state", "detail"}``)."""

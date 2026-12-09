@@ -6,7 +6,6 @@ page or the model. A candidate that is already written, rejected or dropped has 
 
 from __future__ import annotations
 
-import asyncio
 import difflib
 from typing import Any
 

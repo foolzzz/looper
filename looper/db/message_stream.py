@@ -16,9 +16,7 @@ import asyncpg
 
 from .connection import get_pool
 
-INGEST_MODES = ("off", "bridge", "collect")
 CHAT_KINDS = ("p2p", "group", "topic", "unknown")
-RUN_MODES = ("bridge", "collect", "listing", "import")
 STALE_AFTER_SECONDS = 3600
 _BATCH = 500
 _LOCK_CLASS = 0x6D736667  # "msfg"

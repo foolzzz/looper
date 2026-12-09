@@ -322,14 +322,6 @@ export function intentsList(args: {
   return call("/api/v1/intents/list", args);
 }
 
-export function intentsGet(args: { intent_id: string }): Promise<{
-  intent: Intent;
-  posts: { kind: string; state: string; created_at: string; edited_at: string | null }[];
-  merged: { id: string; summary: string; created_at: string }[];
-}> {
-  return call("/api/v1/intents/get", args);
-}
-
 export function intentsUpdate(args: { intent_id: string; project_id?: string | null; workflow_key?: string | null }): Promise<{ intent: Intent }> {
   return call("/api/v1/intents/update", args);
 }
