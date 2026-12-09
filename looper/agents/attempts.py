@@ -119,8 +119,25 @@ async def _observe(operation, *args, **kwargs):
 
 
 async def open_attempt(task_id: str, step_id: str | None, step_key: str, run_no: int,
-                       trigger: Trigger, *, pool=None) -> int | None:
-    return await _observe(step_attempts.open_attempt, task_id, step_id, step_key, run_no, trigger, pool=pool)
+                       trigger: Trigger, *, ladder_level: str | None = None, pool=None) -> int | None:
+    kwargs = {"pool": pool}
+    if ladder_level is not None:
+        kwargs["ladder_level"] = ladder_level
+    return await _observe(step_attempts.open_attempt, task_id, step_id, step_key, run_no, trigger, **kwargs)
+
+
+async def set_ladder_level(attempt_id: int | None, ladder_level: str, *, pool=None) -> None:
+    if attempt_id is not None:
+        await _observe(step_attempts.set_ladder_level, attempt_id, ladder_level, pool=pool)
+
+
+async def latest_ladder_level(task_id: str, step_id: str, *, pool=None) -> str | None:
+    return await _observe(step_attempts.latest_ladder_level, task_id, step_id, pool=pool)
+
+
+async def last_attempt_cost(task_id: str, step_id: str, *, pool=None) -> float:
+    cost = await _observe(step_attempts.last_attempt_cost, task_id, step_id, pool=pool)
+    return float(cost) if cost is not None else 0.0
 
 
 async def current_attempt(task_id: str, step_key: str, run_no: int | None = None, *, pool=None) -> int | None:
@@ -134,7 +151,7 @@ async def resolve_attempt(task_id: str, step_key: str, *, pool=None) -> int | No
 
 
 async def dispatch_attempt(task_id: str, step_id: str | None, step_key: str, trigger: Trigger | None = None,
-                           same_attempt: bool = False, *, pool=None) -> int | None:
+                           same_attempt: bool = False, *, ladder_level: str | None = None, pool=None) -> int | None:
     if same_attempt:
         return await current_attempt(task_id, step_key, pool=pool)
     run_no = await _observe(step_attempts.task_run_no, task_id, pool=pool)
@@ -150,7 +167,7 @@ async def dispatch_attempt(task_id: str, step_id: str | None, step_key: str, tri
                        Trigger.REPLANNED if added else Trigger.RESTART if restarted else Trigger.FIRST)
         else:
             trigger = Trigger.RESTART if restarted else Trigger.FIRST
-    return await open_attempt(task_id, step_id, step_key, run_no, trigger, pool=pool)
+    return await open_attempt(task_id, step_id, step_key, run_no, trigger, ladder_level=ladder_level, pool=pool)
 
 
 async def worker_started(attempt_id: int | None, record_id: int, profile_id: str | None, *, pool=None):
