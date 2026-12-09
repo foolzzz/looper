@@ -523,10 +523,20 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
             model_locked = await db.lock_model(conn, candidate.model_id)
             runtime_locked = await conn.fetchval(
                 "SELECT id FROM agent_runtimes WHERE id = $1 FOR KEY SHARE", candidate.runtime_id)
-            if model_locked is None or runtime_locked is None:
-                state = await snapshot(pool=conn)
-                mode = state.mode(key)
-                materialize = False
+            # Re-read under lock_model/runtime lock: a concurrent profile creation (which does not hold
+            # selection_lock) or model/provider edit may have landed before our locks were acquired.
+            await conn.fetchval(
+                "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
+            state = await snapshot(pool=conn)
+            mode = state.mode(key)
+            materialize = (
+                model_locked is not None
+                and runtime_locked is not None
+                and state.deepseek_candidate is not None
+                and all(item.profile_id is None for item in mode.assignments.values())
+                and state.deepseek_candidate.model_id == candidate.model_id
+                and state.deepseek_candidate.runtime_id == candidate.runtime_id
+            )
         else:
             # Deleting a profile takes a row lock independently of the registry selection lock.
             ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
@@ -541,15 +551,25 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
         if not acknowledge and _needs_acknowledgement(impact):
             return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
         if materialize and state.deepseek_candidate is not None:
-            profile_id = await db.insert_profile({
-                "name": DEEPSEEK_PROFILE_NAME,
-                "runtime_id": state.deepseek_candidate.runtime_id,
-                "model_id": state.deepseek_candidate.model_id,
-                "effort": None,
-                "agent_teams": False,
-                "web_search": True,
-            }, pool=conn)
-            roles = {use.role: profile_id for use in SETTABLE.values()}
+            try:
+                profile_id = await db.insert_profile({
+                    "name": DEEPSEEK_PROFILE_NAME,
+                    "runtime_id": state.deepseek_candidate.runtime_id,
+                    "model_id": state.deepseek_candidate.model_id,
+                    "effort": None,
+                    "agent_teams": False,
+                    "web_search": True,
+                }, pool=conn)
+            except asyncpg.UniqueViolationError:
+                # A concurrent profile creation won the name race after our check: lock and re-read the winner.
+                await conn.fetchval(
+                    "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
+                state = await snapshot(pool=conn)
+                mode = state.mode(key)
+                _require_usable(await state.view(mode, pool=conn))
+                roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+            else:
+                roles = {use.role: profile_id for use in SETTABLE.values()}
         else:
             roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
         await _apply_role_layers(conn, roles)

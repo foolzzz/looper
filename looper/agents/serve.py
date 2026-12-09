@@ -1237,7 +1237,7 @@ async def _run_agent_system_watched(
 
     async def shut_down() -> None:
         from ..db import tasks as task_rows
-        from . import failure_handling, intent_rule_engine, managers_api
+        from . import failure_handling, intent_rule_engine, managers_api, vault_obs_srv
         from .llmrec.control import install
         from .room import stop_run_session_sweep
 
@@ -1297,6 +1297,7 @@ async def _run_agent_system_watched(
         await stop_component(bus, "shutdown")
         if control is not None:
             await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+        await vault_obs_srv.aclose()
         await close_pool()
         if lease is not None:
             await lease.release()
@@ -1305,7 +1306,7 @@ async def _run_agent_system_watched(
         logger.info("agent system stopped")
 
     async def clean_up_failed_start() -> None:
-        from . import managers_api
+        from . import managers_api, vault_obs_srv
         from .llmrec.control import install
         from .room import stop_run_session_sweep
 
@@ -1335,6 +1336,10 @@ async def _run_agent_system_watched(
             if http_server is not None:
                 await http_server.stop()
         finally:
+            try:
+                await vault_obs_srv.aclose()
+            except Exception:
+                logger.warning("vault obs-srv client close failed", exc_info=True)
             try:
                 await close_pool()
             finally:
