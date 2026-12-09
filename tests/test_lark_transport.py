@@ -1318,3 +1318,372 @@ def test_unmentioned_group_message_or_outbound_notice_blocks_in_place_status_rep
             await bus.shutdown()
 
     asyncio.run(main())
+
+
+def test_lark_bot_prefilter_notes_unmentioned_group_activity_and_prevents_status_replace(tmp_path: Path) -> None:
+    from looper.agents.channels import lark_bot
+    from looper.agents.channels.lark_transport import GatedLarkTransport
+
+    async def main() -> None:
+        now = 100.0
+        adapter = lark_bot.make_adapter(
+            {"app_id": "cli_example", "domain": "feishu"},
+            "example-secret",
+            runtime_root=tmp_path,
+            allowlist=SenderAllowlist("channel-lark_bot", frozenset({OPEN_ID})),
+            on_rejected=None,
+            bot_open_id=BOT_ID,
+        )
+        prefilter = adapter._transport.inner._prefilter
+        assert prefilter is not None
+        transport = StubTransport()
+        adapter._transport = GatedLarkTransport(transport, adapter._gateway, enabled=lambda: False)
+        adapter._status._clock = lambda: now
+        try:
+            adapter._correlation_chat["c_group"] = "oc_group"
+            adapter._group_message["c_group"] = "om_q1"
+            await adapter.deliver(_envelope(
+                "c_group", MessageType.STATUS_UPDATE, phase=True, activity="thinking", text="thinking",
+            ))
+
+            # Own-bot echo is rejected without bumping chat activity.
+            assert prefilter({
+                "chat_id": "oc_group", "chat_type": "group", "sender_id": BOT_ID, "mentions": [],
+            }) is False
+            assert adapter._chat_activity.get("oc_group", 0) == 0
+
+            # Unmentioned group message from another member is rejected by prefilter, but still notes chat activity.
+            assert prefilter({
+                "chat_id": "oc_group", "chat_type": "group", "sender_id": OTHER_ID, "mentions": [],
+            }) is False
+            assert adapter._chat_activity.get("oc_group", 0) == 1
+
+            now = 102.0
+            receipt = await adapter.deliver(_envelope("c_group", MessageType.AGENT_REPLY, text="group answer"))
+            assert receipt.success
+            assert [m for m, _ in transport.calls] == ["reply", "reply", "edit"]
+            assert transport.calls[1][1]["markdown"] == "group answer"
+            assert transport.calls[2][1]["text"].startswith("✅ 完成 · 用时 2s")
+        finally:
+            await adapter.stop()
+
+    asyncio.run(main())
+
+
+def test_reconnect_catchup_recovers_after_pass_exception_and_runs_coalesced_earliest_boundary(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from looper.agents.channels.lark_inbox import LarkInbox
+
+    caplog.set_level("ERROR", logger="looper.agents.channels.lark")
+
+    async def main() -> None:
+        transport = StubTransport()
+        adapter = _adapter(tmp_path, transport)
+        adapter._inbox = await LarkInbox.open(tmp_path / "inbox.sqlite3")
+        adapter._running = True
+        started_first = asyncio.Event()
+        release_first = asyncio.Event()
+        boundaries: list[float | None] = []
+
+        async def flaky_startup_catchup(boundary: float | None) -> None:
+            boundaries.append(boundary)
+            if len(boundaries) == 1:
+                started_first.set()
+                await release_first.wait()
+                raise RuntimeError("transient catchup failure")
+
+        adapter._startup_catchup = flaky_startup_catchup  # type: ignore[method-assign]
+        try:
+            adapter._schedule_reconnect_catchup(100.0)
+            task = adapter._catchup_task
+            assert task is not None
+            await asyncio.wait_for(started_first.wait(), 2)
+            adapter._schedule_reconnect_catchup(130.0)
+            adapter._schedule_reconnect_catchup(110.0)
+            release_first.set()
+            await asyncio.wait_for(task, 2)
+            assert boundaries == [100.0, 110.0]
+            assert any("catch-up pass failed" in r.message for r in caplog.records)
+        finally:
+            release_first.set()
+            await adapter.stop()
+
+    asyncio.run(main())
+
+
+def test_reconnect_catchup_cancels_cleanly_on_stop(tmp_path: Path) -> None:
+    from looper.agents.channels.lark_inbox import LarkInbox
+
+    async def main() -> None:
+        transport = StubTransport()
+        adapter = _adapter(tmp_path, transport)
+        adapter._inbox = await LarkInbox.open(tmp_path / "inbox.sqlite3")
+        adapter._running = True
+        started_first = asyncio.Event()
+        boundaries: list[float | None] = []
+
+        async def blocked_startup_catchup(boundary: float | None) -> None:
+            boundaries.append(boundary)
+            started_first.set()
+            await asyncio.Event().wait()
+
+        adapter._startup_catchup = blocked_startup_catchup  # type: ignore[method-assign]
+        adapter._schedule_reconnect_catchup(100.0)
+        assert adapter._catchup_task is not None
+        await asyncio.wait_for(started_first.wait(), 2)
+        adapter._schedule_reconnect_catchup(110.0)
+        assert adapter._catchup_pending_boundary == 110.0
+
+        await asyncio.wait_for(adapter.stop(), 3)
+        assert adapter._catchup_task.cancelled()
+        assert adapter._catchup_pending_boundary is None
+        assert boundaries == [100.0]
+
+    asyncio.run(main())
+
+
+def test_live_text_does_not_stall_consumer_when_chat_lock_held_by_catchup(tmp_path: Path) -> None:
+    async def main() -> None:
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        transport = StubTransport()
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            while (item := await incoming.get()) is not None:
+                yield item
+
+        transport.events = events  # type: ignore[method-assign]
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        got_other = asyncio.Event()
+        got_stop = asyncio.Event()
+
+        def on_msg(env: MessageEnvelope) -> None:
+            mid = env.payload["channel_context"]["message_id"]
+            if mid == "om_chat_b":
+                got_other.set()
+            elif mid == "om_stop_a":
+                got_stop.set()
+
+        bus.subscribe_topic(MessageType.USER_MESSAGE, on_msg)
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            async with adapter._chat_ingress_guard("oc_a"):
+                # Live text in oc_a must queue asynchronously rather than stall the consumer loop inline.
+                await incoming.put(_event(chat_id="oc_a", message_id="om_text_a", content="waiting behind catchup"))
+                await incoming.put(_event(chat_id="oc_b", message_id="om_chat_b", content="other chat text"))
+                await incoming.put(_event(chat_id="oc_a", message_id="om_stop_a", content="/stop"))
+                await asyncio.wait_for(got_other.wait(), 2)
+                await asyncio.wait_for(got_stop.wait(), 2)
+                assert [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()] == [
+                    "om_chat_b", "om_stop_a",
+                ]
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, 2)
+            assert [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()] == [
+                "om_chat_b", "om_stop_a", "om_text_a",
+            ]
+        finally:
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_group_mention_stop_overtakes_slow_image_download_in_same_chat(tmp_path: Path) -> None:
+    async def main() -> None:
+        downloading, release = asyncio.Event(), asyncio.Event()
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        transport = StubTransport()
+
+        async def download(message_id: str, ref: Any, part: Path, *, max_bytes: int) -> None:
+            downloading.set()
+            await release.wait()
+            part.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            while (item := await incoming.get()) is not None:
+                yield item
+
+        transport.download = download
+        transport.events = events  # type: ignore[method-assign]
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        stop_published = asyncio.Event()
+        bus.subscribe_topic(
+            MessageType.USER_MESSAGE,
+            lambda env: stop_published.set() if env.payload["channel_context"]["message_id"] == "om_group_stop" else None,
+        )
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            await incoming.put(_event(
+                chat_id="oc_group", chat_type="group", mentions=[BOT_MENTION],
+                message_id="om_group_img", message_type="image", content="[Image: img_slow]",
+            ))
+            await asyncio.wait_for(downloading.wait(), 2)
+            await incoming.put(_event(
+                chat_id="oc_group", chat_type="group", mentions=[BOT_MENTION],
+                message_id="om_group_stop", content="@HelperBot /stop",
+            ))
+            await asyncio.wait_for(stop_published.wait(), 2)
+            assert not release.is_set()
+            release.set()
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, 2)
+            ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert ids == ["om_group_stop", "om_group_img"]
+        finally:
+            release.set()
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_stop_and_other_chat_text_stay_unblocked_when_download_slots_are_saturated(tmp_path: Path) -> None:
+    from looper.agents.channels.lark import _INGRESS_DOWNLOAD_CONCURRENCY
+
+    async def main() -> None:
+        started_count = 0
+        all_slots_busy = asyncio.Event()
+        release = asyncio.Event()
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        transport = StubTransport()
+
+        async def download(message_id: str, ref: Any, part: Path, *, max_bytes: int) -> None:
+            nonlocal started_count
+            started_count += 1
+            if started_count >= _INGRESS_DOWNLOAD_CONCURRENCY:
+                all_slots_busy.set()
+            await release.wait()
+            part.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            while (item := await incoming.get()) is not None:
+                yield item
+
+        transport.download = download
+        transport.events = events  # type: ignore[method-assign]
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        got_stop = asyncio.Event()
+        got_other = asyncio.Event()
+
+        def on_msg(env: MessageEnvelope) -> None:
+            mid = env.payload["channel_context"]["message_id"]
+            if mid == "om_stop":
+                got_stop.set()
+            elif mid == "om_other_text":
+                got_other.set()
+
+        bus.subscribe_topic(MessageType.USER_MESSAGE, on_msg)
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            # Saturate all download slots across separate chats, plus one extra waiting attachment.
+            for idx in range(_INGRESS_DOWNLOAD_CONCURRENCY + 1):
+                await incoming.put(_event(
+                    chat_id=f"oc_dl_{idx}", message_id=f"om_dl_{idx}",
+                    message_type="image", content=f"[Image: img_{idx}]",
+                ))
+            await asyncio.wait_for(all_slots_busy.wait(), 2)
+            # Both /stop on a busy chat and plain text on another chat must pass immediately.
+            await incoming.put(_event(chat_id="oc_dl_0", message_id="om_stop", content="/stop"))
+            await incoming.put(_event(chat_id="oc_free", message_id="om_other_text", content="still responsive"))
+            await asyncio.wait_for(got_stop.wait(), 2)
+            await asyncio.wait_for(got_other.wait(), 2)
+            assert not release.is_set()
+            release.set()
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, 2)
+            ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert ids[:2] == ["om_stop", "om_other_text"]
+        finally:
+            release.set()
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_oversized_event_stays_fifo_behind_inflight_same_chat_attachment(tmp_path: Path) -> None:
+    from looper.agents.channels.lark_transport import OVERSIZED_EVENT
+
+    async def main() -> None:
+        downloading, release = asyncio.Event(), asyncio.Event()
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        class OversizedStubTransport(StubTransport):
+            async def download(self, message_id: str, ref: Any, part: Path, *, max_bytes: int) -> None:
+                downloading.set()
+                await release.wait()
+                part.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            async def get_message(self, message_id: str, *, timeout: float) -> list[dict[str, Any]]:
+                return [{
+                    "message_id": message_id,
+                    "msg_type": "text",
+                    "chat_id": "oc_a",
+                    "sender": {"id": OPEN_ID, "sender_type": "user"},
+                    "mentions": [],
+                    "body": {"content": json.dumps({"text": "fetched oversized body"})},
+                    "create_time": "1780000000000",
+                }]
+
+            async def _history_chat_type(self, chat_id: str) -> str:
+                return "p2p"
+
+            async def events(self) -> AsyncIterator[dict[str, Any]]:
+                while (item := await incoming.get()) is not None:
+                    yield item
+
+        transport = OversizedStubTransport()
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            await incoming.put(_event(
+                chat_id="oc_a", message_id="om_slow_img", message_type="image", content="[Image: img_slow]",
+            ))
+            await asyncio.wait_for(downloading.wait(), 2)
+            await incoming.put({
+                "type": OVERSIZED_EVENT,
+                "message_id": "om_big",
+                "chat_id": "oc_a",
+                "chat_type": "p2p",
+                "sender_id": OPEN_ID,
+                "size": 70_000,
+                "limit": 65_536,
+            })
+            await asyncio.sleep(0.05)
+            assert bus.journal.undelivered() == []
+            release.set()
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, 2)
+            ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert ids == ["om_slow_img", "om_big"]
+        finally:
+            release.set()
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())

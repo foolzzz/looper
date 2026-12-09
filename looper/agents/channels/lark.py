@@ -43,7 +43,7 @@ from ..task_notice import Notice, NotifyTarget, TargetKind, split_message
 from .. import task_notice_delivery
 from ..ops.leads import for_group
 from .. import chat_settings
-from ..supervisor import RECANCEL_SEC, cancel_and_wait
+from ..supervisor import RECANCEL_SEC, cancel_and_wait, cancel_tasks
 from .allowlist import SenderAllowlist
 from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
@@ -550,8 +550,7 @@ class LarkChannelAdapter(ChannelAdapter):
                                       if task is self._collector_task else RECANCEL_SEC)
                 if not task.cancelled():
                     task.result()  # a loop that had failed still raises here
-        for ingress_task in tuple(self._ingress_tasks):
-            await cancel_and_wait(ingress_task, again_after=RECANCEL_SEC)
+        await cancel_tasks(tuple(self._ingress_tasks), again_after=RECANCEL_SEC)
         if self._card_task is not None:
             await cancel_and_wait(self._card_task, again_after=2 * _CONSUMER_STOP_GRACE_SEC + RECANCEL_SEC)
             self._card_task = None
@@ -1612,7 +1611,12 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _run_catchup(self, boundary: float | None) -> None:
         next_boundary: float | None = boundary
         while self._running and self._inbox is not None:
-            await self._startup_catchup(next_boundary)
+            try:
+                await self._startup_catchup(next_boundary)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("%s: catch-up pass failed", self.channel_id)
             if not self._running or self._inbox is None or self._catchup_pending_boundary is None:
                 return
             next_boundary = self._catchup_pending_boundary
@@ -1626,7 +1630,9 @@ class LarkChannelAdapter(ChannelAdapter):
             if self._catchup_pending_boundary is None or boundary < self._catchup_pending_boundary:
                 self._catchup_pending_boundary = boundary
             return
-        self._catchup_pending_boundary = None
+        if self._catchup_pending_boundary is not None:
+            boundary = min(boundary, self._catchup_pending_boundary)
+            self._catchup_pending_boundary = None
         self._catchup_task = asyncio.create_task(self._run_catchup(boundary))
 
     async def _replay_pending_events(self) -> None:
@@ -1957,7 +1963,7 @@ class LarkChannelAdapter(ChannelAdapter):
             has_attachments: bool,
         ) -> None:
             try:
-                if prev is not None and not prev.done():
+                if prev is not None:
                     try:
                         await prev
                     except asyncio.CancelledError:
@@ -1996,7 +2002,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     if prev is not None and prev.done():
                         prev = None
                     has_attachments = not oversized and self._may_have_attachments(event)
-                    if has_attachments or prev is not None:
+                    if has_attachments or prev is not None or (chat_key and chat_key in self._chat_ingress_locks):
                         task = asyncio.create_task(
                             _run_queued_event(
                                 chat_key,
@@ -2025,8 +2031,7 @@ class LarkChannelAdapter(ChannelAdapter):
             finally:
                 if self._ingress_tasks:
                     if cancelled or not self._running:
-                        for task in tuple(self._ingress_tasks):
-                            await cancel_and_wait(task, again_after=RECANCEL_SEC)
+                        await cancel_tasks(tuple(self._ingress_tasks), again_after=RECANCEL_SEC)
                     else:
                         await asyncio.gather(*tuple(self._ingress_tasks), return_exceptions=True)
 

@@ -209,9 +209,17 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
             return False
         if chat_type == "group":
             mentions = event.get("mentions")
-            if not bot_open_id or not isinstance(mentions, list):
+            mentioned = (
+                bool(bot_open_id)
+                and isinstance(mentions, list)
+                and any(isinstance(m, dict) and m.get("id") == bot_open_id for m in mentions)
+            )
+            if not mentioned:
+                raw_chat = event.get("chat_id")
+                if isinstance(raw_chat, str):
+                    adapter._note_chat_activity(raw_chat)
                 return False
-            return any(isinstance(m, dict) and m.get("id") == bot_open_id for m in mentions)
+            return True
         return True
 
     config = stored_config(config)
