@@ -242,6 +242,7 @@ def test_source_deletion_does_not_block_on_git_and_reconciles_cleanly(monkeypatc
     async def check(pool):
         cid = await setup(pool, repo, tmp_path)
         source = await pool.fetchval("SELECT manager_action_id FROM memory_candidate_sources WHERE candidate_id=$1", cid)
+        before_head = git(repo, "rev-parse", "HEAD")
         monkeypatch.setattr(writer, "_write", paused_write)
         task = asyncio.create_task(writer.MemoryWriteService(tmp_path / "runtime", db=pool).run_once())
         try:
@@ -252,6 +253,80 @@ def test_source_deletion_does_not_block_on_git_and_reconciles_cleanly(monkeypatc
             release.set()
         assert await task
         assert await store.get(cid, db=pool) is None
+        assert git(repo, "rev-parse", "HEAD") == before_head
+        assert not (repo / sup.NOTE["path"]).exists()
+        assert git(repo, "branch", "--list", "looper/memory/*") == ""
+        assert len(git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_source_deletion_mid_worktree_aborts_before_git_fast_forward(monkeypatch, tmp_path):
+    repo = repo_at(tmp_path)
+    committed, deleted = threading.Event(), threading.Event()
+    real_git = vault._git
+
+    def pause_after_worktree_commit(root, *args):
+        result = real_git(root, *args)
+        if "commit" in args and root != repo and not committed.is_set():
+            committed.set()
+            assert deleted.wait(10)
+        return result
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        source = await pool.fetchval("SELECT manager_action_id FROM memory_candidate_sources WHERE candidate_id=$1", cid)
+        before_head = git(repo, "rev-parse", "HEAD")
+        monkeypatch.setattr(vault, "_git", pause_after_worktree_commit)
+        task = asyncio.create_task(writer.MemoryWriteService(tmp_path / "runtime", db=pool).run_once())
+        try:
+            assert await asyncio.to_thread(committed.wait, 10)
+            await asyncio.wait_for(pool.execute("DELETE FROM manager_actions WHERE id=$1", source), 5)
+        finally:
+            deleted.set()
+        assert await task
+        assert await store.get(cid, db=pool) is None
+        assert git(repo, "rev-parse", "HEAD") == before_head
+        assert not (repo / sup.NOTE["path"]).exists()
+        assert git(repo, "branch", "--list", "looper/memory/*") == ""
+        assert len(git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_writeback_timeout_after_git_commit_recovers_on_next_pass(monkeypatch, tmp_path):
+    repo = repo_at(tmp_path)
+
+    async def check(pool):
+        await sup.configure_write(repo, pool)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        # Prime _reconciled as in a running server after startup.
+        assert not await service.run_once()
+        assert str(repo) in service._reconciled
+
+        cid = await setup(pool, repo, tmp_path)
+        before_head = git(repo, "rev-parse", "HEAD")
+        real_finish = writer.MemoryWriteService._finish
+        fail_once = [True]
+
+        async def flaky_finish(self, conn, row, commit):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise TimeoutError("simulated post-git writeback timeout")
+            return await real_finish(self, conn, row, commit)
+
+        monkeypatch.setattr(writer.MemoryWriteService, "_finish", flaky_finish)
+        with pytest.raises(TimeoutError):
+            await service.run_once()
+        committed_head = git(repo, "rev-parse", "HEAD")
+        assert committed_head != before_head
+        assert (await store.get(cid, db=pool))["candidate"]["state"] == "writing"
+        assert str(repo) not in service._reconciled
+
+        # Next pass on the same service reconciles the committed write instead of stranding `writing`.
+        assert not await service.run_once()
+        row = (await store.get(cid, db=pool))["candidate"]
+        assert row["state"] == "written" and row["commit_sha"] == committed_head
+        assert git(repo, "rev-parse", "HEAD") == committed_head
+        assert len(git(repo, "log", "--format=%s").splitlines()) == 2
     run_db(check, monkeypatch, timeout=40)
 
 

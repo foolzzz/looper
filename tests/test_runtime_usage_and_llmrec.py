@@ -20,7 +20,7 @@ from looper.agents import proc_tree
 from looper.agents.agent_settings import AgentType, resolve
 from looper.agents.llmrec import ROUTES_DIR, RouteFile
 from looper.agents.llmrec import proxy as proxy_mod
-from looper.agents.llmrec.capture import assemble, tokens
+from looper.agents.llmrec.capture import assemble, build_capture, tokens
 from looper.agents.model_uses import REGISTRY, Incompatibility, assemble_use, incompatibilities
 from looper.agents.profile_registry import CatalogModel, LegacyProviderSpec, RuntimeSpec
 from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, dsh_runner, dsh_sdk_composition as sdk
@@ -279,7 +279,8 @@ def test_anthropic_sse_assembly_ignores_null_usage_fields_in_message_delta():
     stream = _sse(
         {"type": "message_start", "message": {
             "id": "msg_1", "role": "assistant", "content": [],
-            "usage": {"input_tokens": 80, "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5},
+            "usage": {"input_tokens": 80, "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5,
+                      "output_tokens": None},
         }},
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
@@ -292,6 +293,40 @@ def test_anthropic_sse_assembly_ignores_null_usage_fields_in_message_delta():
     assert result.gap is None
     assert result.body["stop_reason"] == "end_turn"
     assert tokens("/v1/messages", result.body)[:4] == (80, 12, 15, 5)
+
+
+def test_anthropic_sse_handles_null_usage_in_message_start_and_non_dict_delta_usage():
+    stream = _sse(
+        {"type": "message_start", "message": {"id": "msg_2", "role": "assistant", "content": [], "usage": None}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+         "usage": {"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": None}},
+        {"type": "message_delta", "delta": None, "usage": "invalid"},
+        {"type": "message_stop"},
+    )
+    result = assemble("/v1/messages", "text/event-stream", stream)
+    assert result.gap is None
+    assert result.body["usage"] == {"input_tokens": 10, "output_tokens": 4}
+    assert tokens("/v1/messages", result.body)[:2] == (10, 4)
+
+
+def test_chat_sse_error_frame_preserves_error_and_marks_upstream_error():
+    stream = b'data: {"choices": null, "error": {"message": "overloaded"}}\n\n'
+    result = assemble("/v1/chat/completions", "text/event-stream", stream)
+    assert result.gap is None
+    assert result.body["error"] == {"message": "overloaded"}
+    capture = build_capture(
+        request_body=b'{"model":"gpt-4o","messages":[],"stream":true}',
+        response_data=stream,
+        path="/v1/chat/completions",
+        status=200,
+        outcome="completed",
+        response_headers={"content-type": "text/event-stream"},
+    )
+    assert capture.record_gap is None
+    assert capture.response_body["error"] == {"message": "overloaded"}
+    assert capture.outcome == "upstream_error"
 
 
 # --- 3. llmrec/proxy.py route cache inode validation & LRU eviction ------------------------------------------------
@@ -404,6 +439,10 @@ class _FastTools:
     ("looper_agent_wait", 120, 140),
     ("looper_agent_wait", 180, 200),
     ("looper_agent_wait", -5, 120),
+    ("looper_agent_wait", float("nan"), 120),
+    ("looper_agent_wait", float("inf"), 120),
+    ("looper_agent_wait", float("-inf"), 120),
+    ("looper_agent_spawn", float("inf"), 120),
     ("looper_room_inbox", 120, 140),
     ("looper_agent_cancel", 300, 120),
     ("other_tool", 300, 120),

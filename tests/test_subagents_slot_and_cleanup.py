@@ -267,3 +267,92 @@ def test_collect_kept_cleans_up_checkout_unless_redetached(
             assert not checkout_dir.exists()
 
     asyncio.run(scenario())
+
+
+def test_cancelling_race_with_completion_wakes_queued_explorer_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _FakePool(tmp_path / "repo", max_concurrency=1)
+    (tmp_path / "repo").mkdir()
+    pool.add_spawn(1)
+    pool.add_spawn(2)
+    _patch_fake_db(monkeypatch, pool)
+    monkeypatch.setattr(subagents, "SLOT_WAIT_FALLBACK_SEC", 10.0)
+
+    def fake_prepare(work_dir: Path, target: Path) -> explorer_checkout.Checkout:
+        target.mkdir(parents=True, exist_ok=True)
+        return explorer_checkout.Checkout(work_dir, target, target)
+
+    def fake_remove(checkout: explorer_checkout.Checkout) -> None:
+        if checkout.root.exists():
+            checkout.root.rmdir()
+
+    monkeypatch.setattr(explorer_checkout, "prepare", fake_prepare)
+    monkeypatch.setattr(explorer_checkout, "remove", fake_remove)
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    cancel_paused = asyncio.Event()
+    release_cancel = asyncio.Event()
+    second_started = asyncio.Event()
+    record_seq = 200
+
+    async def fake_run_child(child: Any, *, on_record: Any, cwd: Path, **kwargs: Any) -> ChildResult:
+        nonlocal record_seq
+        record_seq += 1
+        rec_id = record_seq
+        pool.records[rec_id] = {"id": rec_id, "status": "running", "cost_usd": 0.01, "output_text": ""}
+        await on_record(rec_id)
+        if cwd.name == "1":
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+        output = json.dumps({"summary": f"done {cwd.name}", "findings": [], "open_questions": [], "confidence": "high"})
+        pool.records[rec_id] = {"id": rec_id, "status": "completed", "cost_usd": 0.02, "output_text": output}
+        return ChildResult(output=output, record_id=rec_id, cost_usd=0.02)
+
+    async def pause_end_record(record_id: int, reason: str, *, pool: Any = None) -> None:
+        cancel_paused.set()
+        await release_cancel.wait()
+
+    monkeypatch.setattr(subagents.spawn, "run_child", fake_run_child)
+    monkeypatch.setattr(llm_records, "end_record_interrupted", pause_end_record)
+
+    async def scenario() -> None:
+        service = subagents.SpawnService(tmp_path / "runtime", pool=pool)
+
+        async def noop_end_process(row: Any) -> None:
+            # Let the running child return normally concurrently with CANCELLING rather than via CancelledError.
+            release_first.set()
+
+        monkeypatch.setattr(service, "_end_process", noop_end_process)
+
+        first_task = asyncio.create_task(service.run(1))
+        await asyncio.wait_for(first_started.wait(), 5)
+
+        second_task = asyncio.create_task(service.run(2))
+        await asyncio.sleep(0.05)
+        assert not second_started.is_set()
+
+        # Start cancellation: moves spawn 1 to CANCELLING and lets _run(1) finish and run _clear_active concurrently.
+        cancel_task = asyncio.create_task(service.cancel(1))
+        await asyncio.wait_for(cancel_paused.wait(), 5)
+        first_res = await asyncio.wait_for(first_task, 5)
+        assert first_res["state"] == "cancelling"
+        await asyncio.sleep(0.05)
+        # Spawn 2 must stay waiting for the CANCELLING slot instead of exiting early as queued.
+        assert not second_task.done()
+        assert not second_started.is_set()
+
+        released_at = time.monotonic()
+        release_cancel.set()
+        await asyncio.wait_for(second_started.wait(), 2)
+        assert time.monotonic() - released_at < 1.5
+        cancel_res, res2 = await asyncio.wait_for(asyncio.gather(cancel_task, second_task), 5)
+        assert cancel_res["state"] == "cancelled"
+        assert res2["state"] == "answered"
+        assert not service._active_spawns
+        assert not service._cancelling_spawns
+
+    asyncio.run(scenario())
