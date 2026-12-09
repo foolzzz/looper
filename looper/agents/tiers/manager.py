@@ -44,7 +44,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from ..broadcast import Broadcaster
@@ -111,7 +111,7 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
+from .manager_routing import RESIDENT_WAIT_SECONDS, OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
 from ..mid_turn_input import MidTurnInputs
@@ -935,6 +935,22 @@ class GoalSnapshot:
     plan_summary: str = ""
     progress: str = ""
     last_update: str = ""
+
+
+async def acquire_session_turn_lock(session: ManagerSession, owner: TurnToken) -> None:
+    """Acquire ``session.turn_lock`` and bind ``owner`` before any suspension point."""
+    await session.turn_lock.acquire()
+    session.lock_owner = owner
+
+
+def _goal_snapshot_terminal(status: str | None) -> bool:
+    """Whether a goal status ends the task and should not remain in active goal snapshots."""
+    return ends_task(status) or status in ("cancelled", "stopped")
+
+
+def active_goal_snapshots(snapshots: Mapping[str, GoalSnapshot]) -> list[tuple[str, GoalSnapshot]]:
+    """Non-terminal goal snapshots for prompt context."""
+    return [(gid, snap) for gid, snap in snapshots.items() if not _goal_snapshot_terminal(snap.status)]
 
 
 def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *, error: str | None = None,
@@ -2131,11 +2147,10 @@ class ManagerAgent:
             if not restricted and session.side_run_notes:
                 side_note, session.side_run_notes = "\n\n".join(session.side_run_notes), []
             # Turns run one at a time; a stop while this one waits for its turn ends it.
-            await token.step("turn_lock", self._turn_lock.acquire())
+            await token.step("turn_lock", acquire_session_turn_lock(self._session_now(), token))
             if token.times is not None:
                 token.times.queued_behind = turn_metrics.queued_behind(
                     self._session_now(), token.times.received_at)
-            self._lock_owner = token
             if self._mid_turn.native_started(token):
                 cost_manager.begin_turn(turn)  # the reader began the tools; this task now owns the turn context
             waiting = (self.ops.begin_turn(turn, binding=token.binding, session_key=self._session_now().key)
@@ -2279,23 +2294,43 @@ class ManagerAgent:
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
-            await token.step("claude_start", self._restore_resident(token, session, envelope, command,
-                                                                   signature, launch, seconds=10))
-            self._process = _Process(command, signature, system_prompt, launch, signature_components)
-            if self.ops is not None:
-                self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+            try:
+                await token.keep(
+                    "claude_start",
+                    self._restore_resident(token, session, envelope, command, signature, launch, seconds=10),
+                    10 + RESIDENT_WAIT_SECONDS + 30,
+                    undo=lambda: self._claude.stop(kill=True),
+                )
+            except TurnStopped:
+                if self._claude.started:
+                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                raise
+            except TurnFailed:
+                token.failed_step = None
+                raise
+            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
         if switch is None and session.session_id and session.session_runtime == "api" \
                 and (self._claude_runtime is not launch.runtime or not self._claude.started):
             # Restore the API session's saved context before deciding whether it needs a handoff.
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
-            with self._runtime_start_budget(launch) as seconds:
-                await token.step("claude_start", self._restore_resident(token, session, envelope, command,
-                                                                       signature, launch, seconds=seconds))
-            self._process = _Process(command, signature, system_prompt, launch, signature_components)
-            if self.ops is not None:
-                self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+            try:
+                with self._runtime_start_budget(launch) as seconds:
+                    await token.keep(
+                        "claude_start",
+                        self._restore_resident(token, session, envelope, command, signature, launch, seconds=seconds),
+                        seconds + RESIDENT_WAIT_SECONDS + 30,
+                        undo=lambda: self._claude.stop(kill=True),
+                    )
+            except TurnStopped:
+                if self._claude.started:
+                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                raise
+            except TurnFailed:
+                token.failed_step = None
+                raise
+            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
         if switch is None and session.session_id and isinstance(self._claude, ReportsContext) \
                 and self._claude.started and self._claude.context_full:
             switch = session_switch.context_full(
@@ -2326,17 +2361,27 @@ class ManagerAgent:
             run=RunState(persona_scope=persona_scope), quoted=ask.quoted,
             state=tuple(state) if state is not None else None, session=session)
 
+    def _record_restored_process(
+        self, command: list[str], signature: Any, system_prompt: SystemPrompt, launch: Launch,
+        signature_components: dict[str, str],
+    ) -> None:
+        self._process = _Process(getattr(self._claude, "command", None) or command, signature, system_prompt, launch,
+                                 signature_components)
+        if self.ops is not None:
+            self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+
     async def _restore_resident(self, token: TurnToken, session: ManagerSession, envelope: MessageEnvelope,
                                 command: list[str], signature: Any, launch: Launch, *, seconds: float) -> None:
         """A preparation-time restore has the same capacity reservation and cancellation cleanup as a new start."""
         async with session.lifecycle_gate:
             try:
                 await token.step("resident_admission", self._router.admit(session, envelope))
-                await token.keep("claude_start", self._claude.start(
-                    command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
-                    totals=self._session_totals, price=launch.price,
-                    **manager_shell_sandbox.start_options(launch)), seconds,
-                    undo=lambda: self._claude.stop(kill=True))
+                async with asyncio.timeout(seconds):
+                    await self._claude.start(
+                        command, cwd=str(self._session_work_dir()), signature=signature,
+                        env=self._session_environment(launch),
+                        totals=self._session_totals, price=launch.price,
+                        **manager_shell_sandbox.start_options(launch))
             finally:
                 await self._router.release(session)
 
@@ -2701,17 +2746,20 @@ class ManagerAgent:
 
     async def _handle_goal_status(self, envelope: MessageEnvelope) -> None:
         goal_id = envelope.payload.get("goal_id", "")
+        status = envelope.payload.get("status", "")
         if goal_id:
-            snapshot = self._goal_snapshots.get(goal_id, GoalSnapshot(goal_id=goal_id))
-            snapshot.status = envelope.payload.get("status", snapshot.status)
-            snapshot.progress = envelope.payload.get("progress", snapshot.progress)
-            snapshot.last_update = envelope.payload.get("timestamp", "")
-            self._goal_snapshots[goal_id] = snapshot
+            if _goal_snapshot_terminal(status):
+                self._goal_snapshots.pop(goal_id, None)
+            else:
+                snapshot = self._goal_snapshots.get(goal_id, GoalSnapshot(goal_id=goal_id))
+                snapshot.status = envelope.payload.get("status", snapshot.status)
+                snapshot.progress = envelope.payload.get("progress", snapshot.progress)
+                snapshot.last_update = envelope.payload.get("timestamp", "")
+                self._goal_snapshots[goal_id] = snapshot
 
         origin = envelope.metadata.get("origin_channel_id")
         notice = Notice.from_payload(envelope.payload.get("notice"))
         thread = envelope.metadata.get("origin_thread")
-        status = envelope.payload.get("status", "")
         if thread and (ends_task(status) or status == "cancelled"):
             self._last_task_progress.pop((envelope.payload.get('task_id') or goal_id or envelope.correlation_id, thread), None)
             # A web task's end goes into the thread it was asked in: the answer stream is long closed.
@@ -4269,9 +4317,9 @@ class ManagerAgent:
                     parts += await section()
             if SessionInput.OPEN_GATES in inputs:
                 parts += await self._open_gates_section(envelope)
-            if SessionInput.GOALS in inputs and self._goal_snapshots:
+            if SessionInput.GOALS in inputs and (active_goals := active_goal_snapshots(self._goal_snapshots)):
                 parts += ["当前活跃目标:", *(f"  - [{snap.status}] {snap.title or gid}: {snap.progress}"
-                                            for gid, snap in self._goal_snapshots.items()), ""]
+                                            for gid, snap in active_goals), ""]
             return parts
         if persona_scope is None:
             persona_scope = await manager_persona_context.scope(
@@ -4298,9 +4346,9 @@ class ManagerAgent:
         parts += await self._ready_tasks_section()
         parts += await self._open_gates_section(envelope)
 
-        if self._goal_snapshots:
+        if active_goals := active_goal_snapshots(self._goal_snapshots):
             parts.append("当前活跃目标:")
-            for gid, snap in self._goal_snapshots.items():
+            for gid, snap in active_goals:
                 parts.append(f"  - [{snap.status}] {snap.title or gid}: {snap.progress}")
             parts.append("")
         return parts
