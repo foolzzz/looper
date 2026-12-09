@@ -2011,6 +2011,8 @@ def request_body(args: argparse.Namespace, operation: Generated) -> dict[str, An
 def _run_generated(args: argparse.Namespace, ctx: Context) -> int:
     operation: Generated = args._generated
     if operation.operator_only and not ctx.operator:
+        if ctx._api is not None:
+            raise UsageError("an operator token is required; use --url and --operator-token-file")
         _use_operator(args, ctx)
     body = request_body(args, operation) if operation.method == "POST" else None
     if operation.response_media_type == "text/event-stream":

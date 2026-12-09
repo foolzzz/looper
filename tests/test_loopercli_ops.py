@@ -499,10 +499,10 @@ def test_operator_token_auto_discovers_local_file_and_checks_0600(tmp_path, monk
     monkeypatch.setenv("HOME", str(home))
 
     def respond(handler, request):
-        assert request[2]["authorization"] == f"Bearer {token}"
         if request[1].endswith("openapi.json"):
             _send(handler, 200, api_v1.document())
         else:
+            assert request[2]["authorization"] == f"Bearer {token}"
             _send(handler, 200, {"status": "ok", "result": {"signed_out": True}})
 
     server = Server(respond)
@@ -511,10 +511,18 @@ def test_operator_token_auto_discovers_local_file_and_checks_0600(tmp_path, monk
         assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 0
         assert server.requests[-1][1] == "/api/v1/auth/sign_out_everywhere"
 
-        # 2. Works for generated operator_only commands without explicit token flag.
+        # 2. Works for generated operator_only commands without explicit token flag when no client file exists.
         client = tmp_path / "client.json"
         assert loopercli.main(["--client-file", str(client), "morning-brief", "get", "--url", server.url]) == 0
         assert server.requests[-1][1] == "/api/v1/morning_brief/get"
+
+        # 2b. Never silently escalates an existing API client file session to ~/.looper/operator-token.
+        existing_client = tmp_path / "existing-client.json"
+        write_client_file(existing_client, server.url)
+        client_calls_before = len(server.requests)
+        assert loopercli.main(["--client-file", str(existing_client), "morning-brief", "get", "--url", server.url]) == loopercli.EXIT_USAGE
+        assert "operator token is required" in capsys.readouterr().err
+        assert not any(r[0] == "POST" for r in server.requests[client_calls_before:])
 
         # 3. Loose mode (0644) is rejected safely.
         token_path.chmod(0o644)
