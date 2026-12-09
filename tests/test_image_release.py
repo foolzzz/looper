@@ -2986,38 +2986,27 @@ def test_dependabot_docker_limit_is_the_only_change() -> None:
             assert limit == 0
 
 
-def test_release_fragment_records_the_image_and_the_dependabot_limit() -> None:
-    fragment = ROOT / "changes" / "docker-release.md"
-    if fragment.exists():
-        text = fragment.read_text(encoding="utf-8")
-    else:
-        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        section_match = re.search(
-            r"^## \[2\.15\.66\].*?\n(?P<body>.*?)(?=^## \[|\Z)",
-            changelog,
-            re.MULTILINE | re.DOTALL,
-        )
-        assert section_match is not None, "2.15.66"
-        body = section_match.group("body")
-        # The fragment was consumed by the 2.15.66 release, so later version numbers cannot locate it; subsection membership replaces the fragment's startswith("### Added").
-        headings = list(re.finditer(r"^### (?P<name>.+)\n", body, re.MULTILINE))
-        subsections = {
-            match.group("name"): body[
-                match.end() : headings[index + 1].start() if index + 1 < len(headings) else len(body)
-            ]
-            for index, match in enumerate(headings)
-        }
-        assert len(subsections) == len(headings), [m.group("name") for m in headings]
-        added = subsections.get("Added")
-        changed = subsections.get("Changed")
-        assert added is not None, "2.15.66"
-        assert changed is not None, "2.15.66"
-        assert "anonymous-pull gate" in added
-        assert "bootstrap-" in added
-        assert "at most one weekly pull request" in changed
-        return
-    assert text.startswith("### Added\n")
-    assert "\n### Changed\n" in text
-    assert "anonymous-pull gate" in text
-    assert "bootstrap-" in text
-    assert "at most one weekly pull request" in text
+def test_released_changelog_records_the_image_and_the_dependabot_limit() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    section_match = re.search(
+        r"^## \[2\.15\.66\].*?\n(?P<body>.*?)(?=^## \[|\Z)",
+        changelog,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section_match is not None, "2.15.66"
+    body = section_match.group("body")
+    headings = list(re.finditer(r"^### (?P<name>.+)\n", body, re.MULTILINE))
+    subsections = {
+        match.group("name"): body[
+            match.end() : headings[index + 1].start() if index + 1 < len(headings) else len(body)
+        ]
+        for index, match in enumerate(headings)
+    }
+    assert len(subsections) == len(headings), [m.group("name") for m in headings]
+    added = subsections.get("Added")
+    changed = subsections.get("Changed")
+    assert added is not None, "2.15.66"
+    assert changed is not None, "2.15.66"
+    assert "anonymous-pull gate" in added
+    assert "bootstrap-" in added
+    assert "at most one weekly pull request" in changed
