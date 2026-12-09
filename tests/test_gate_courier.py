@@ -51,8 +51,10 @@ def test_each_kind_says_what_happened(row: dict[str, Any], chat: GateChat, expec
     (GROUP, DashboardUrl("https://looper.example.com", public=True), True),
     (GateChat(NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, "-100", group=True)),
      DashboardUrl("http://127.0.0.1:8767"), False),  # nor a Telegram group
-    (DM, DashboardUrl("http://127.0.0.1:8767"), True),  # a direct message does: the operator's own
-    (TELEGRAM, "http://127.0.0.1:8767", True),
+    (DM, DashboardUrl("http://127.0.0.1:8767"), False),  # loopback links are omitted on remote chats
+    (TELEGRAM, "http://127.0.0.1:8767", False),
+    (DM, DashboardUrl("https://looper.example.com", public=True), True),
+    (TELEGRAM, "https://looper.example.com", True),
 ])
 def test_a_group_gets_the_task_link_only_when_the_dashboard_is_public(chat: GateChat, base: str,
                                                                       linked: bool) -> None:

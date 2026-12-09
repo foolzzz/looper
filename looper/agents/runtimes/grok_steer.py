@@ -20,6 +20,7 @@ from enum import Enum, auto
 from typing import Any
 
 from ..claude_cli import iter_lines
+from ..run_usage import request_tokens
 from .channel import DeliveryResult, RoomSteerWindow, delivery_attempt
 from .grok_acp import CANCEL_GRACE_SEC, INIT_TIMEOUT_SEC, PROTOCOL_VERSION, SETUP_TIMEOUT_SEC, AcpTurn
 
@@ -263,6 +264,41 @@ class GrokChannel:
             self._fail_pending()
             await lines.aclose()
 
+    @staticmethod
+    def _finish_turn(turn: AcpTurn, response: Mapping[str, Any] | None, *, duration_ms: int,
+                     stop: str | None) -> list[dict[str, Any]]:
+        """Finish ``turn``, preserving prior-turn token counts when final meta usage is absent."""
+        result = response.get("result") if isinstance(response, Mapping) else None
+        meta = result.get("_meta") if isinstance(result, Mapping) and isinstance(result.get("_meta"), Mapping) else {}
+        has_meta_usage = isinstance(meta.get("usage"), Mapping) and bool(meta.get("usage"))
+        events = turn.finish(response, duration_ms=duration_ms, stop=stop)
+        if not has_meta_usage and events:
+            event = events[-1]
+            event["usage_complete"] = False
+            accumulated = turn._stream.usage
+            if turn._usage is not None:
+                accumulated = accumulated.plus(request_tokens(turn._usage))
+            if any(accumulated.to_dict().values()):
+                inp = accumulated.input_tokens or 0
+                out = accumulated.output_tokens or 0
+                cache_read = accumulated.cache_read_tokens or 0
+                cache_create = accumulated.cache_creation_tokens or 0
+                event["usage"] = {
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_create,
+                }
+                event["modelUsage"] = {
+                    turn.model or "grok": {
+                        "inputTokens": inp,
+                        "outputTokens": out,
+                        "cacheReadInputTokens": cache_read,
+                        "cacheCreationInputTokens": cache_create,
+                    }
+                }
+        return events
+
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         reader = asyncio.create_task(self._read())
         try:
@@ -305,8 +341,10 @@ class GrokChannel:
                         if self._turn is not None:
                             yield self._turn.init(cwd=self._cwd)
                     elif ident == self._prompt_id and self._turn is not None:
-                        events = self._turn.finish(message, duration_ms=int((time.monotonic() - self._began) * 1000),
-                                                   stop=self._stop)
+                        events = self._finish_turn(
+                            self._turn, message, duration_ms=int((time.monotonic() - self._began) * 1000),
+                            stop=self._stop,
+                        )
                         self.end_input()
                         for event in events:
                             yield event
@@ -340,8 +378,11 @@ class GrokChannel:
                         await self._write("session/cancel", {"sessionId": self._session}, request=False)
         except (TimeoutError, RuntimeError, BrokenPipeError, ConnectionResetError) as exc:
             turn = self._turn or AcpTurn(model=self._model, session_id=self._session or "")
-            for event in turn.finish({"error": {"message": f"Grok ACP: {str(exc) or 'acknowledgement timed out'}"}},
-                                     duration_ms=0, stop=self._stop):
+            elapsed = int((time.monotonic() - self._began) * 1000) if self._began else 0
+            for event in self._finish_turn(
+                turn, {"error": {"message": f"Grok ACP: {str(exc) or 'acknowledgement timed out'}"}},
+                duration_ms=elapsed, stop=self._stop,
+            ):
                 yield event
         finally:
             self.end_input()

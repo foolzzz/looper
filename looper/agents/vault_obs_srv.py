@@ -7,6 +7,7 @@ calls to ``/v1/search``, ``/v1/read`` and ``/v1/apply``. Writes are never retrie
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import unicodedata
@@ -146,13 +147,47 @@ def _refusal(response: httpx.Response, what: str, *, confined: bool = False) -> 
     return OpError(code or ErrorCode.UNAVAILABLE, detail)
 
 
+_client: httpx.AsyncClient | None = None
+_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    """Return a shared HTTP client for the running event loop, with env proxies disabled."""
+    global _client, _client_loop
+    loop = asyncio.get_running_loop()
+    if _client is not None and (_client.is_closed or _client_loop is not loop or _client_loop.is_closed()):
+        _client = None
+        _client_loop = None
+    if _client is None:
+        _client = httpx.AsyncClient(
+            timeout=TIMEOUT_SECONDS,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        _client_loop = loop
+    return _client
+
+
+async def aclose() -> None:
+    """Close and clear the shared obs-srv HTTP client."""
+    global _client, _client_loop
+    client = _client
+    loop = _client_loop
+    _client = None
+    _client_loop = None
+    if client is not None and not client.is_closed and (loop is None or not loop.is_closed()):
+        await client.aclose()
+
+
 async def call(config: Any, route: str, body: dict[str, Any], what: str) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {read_token(config.token, config.token_file)}"}
     if config.vault_name:
         headers["Obs-Vault"] = config.vault_name
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-            response = await client.post(f"{config.obs_url}{route}", json=body, headers=headers)
+        client = _get_client()
+        response = await client.post(
+            f"{config.obs_url}{route}", json=body, headers=headers, timeout=TIMEOUT_SECONDS,
+        )
     except httpx.TimeoutException:
         raise OpError(ErrorCode.UNAVAILABLE, f"obs-srv did not answer {what} within {int(TIMEOUT_SECONDS)} s"
                       + ("; the write may or may not have happened: read the note before trying again"

@@ -300,9 +300,10 @@ def sdk_patch(*, role: str, route: str, model: str, base_url: str, workspace: st
                    **({"readOnly": True} if read_only else {})}),
         ("bash", {"roots": roots, "cwd": str(cwd), "envNames": sorted(shell_env),
                   "defaultTimeoutS": tool_timeout_s, "maxTimeoutS": MAX_TOOL_TIMEOUT_S}),
-        # Every model-visible tool but the shell (which keeps its own deadline) runs under the same deadline.
+        # Every model-visible tool except the shell and platform tools (each keeps its own deadline, and waiting
+        # platform tools extend theirs by wait_seconds + 20s) runs under the same deadline.
         ("timeouts", {"timeoutS": tool_timeout_s,
-                      "tools": sorted({*(t for t in tools if t != "bash"), *plugin_tools, *platform_names})}),
+                      "tools": sorted({*(t for t in tools if t != "bash"), *plugin_tools})}),
         ("steer", dict(steer) if steer is not None else {}),
     ):
         if (plugin == "bash" and "bash" not in tools) or (plugin == "steer" and steer is None):

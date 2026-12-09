@@ -156,6 +156,9 @@ class CodexRuntime(RuntimeAdapter):
     can_fork_consult = True
     # Set by the binding and the run's home: a provider's own variables cannot set them.
     provider_env_owned: ClassVar[frozenset[str]] = frozenset({KEY_ENV, CODEX.env})
+    probe_env_vars = ("OPENAI_BASE_URL",)
+    default_probe_url = DEFAULT_BASE_URL
+    oauth_probe_url = "https://chatgpt.com"
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "codex_usage":

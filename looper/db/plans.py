@@ -192,8 +192,21 @@ async def resumable_task_ids(
         """
         SELECT t.id FROM tasks t JOIN task_plans p ON p.task_id = t.id
         WHERE t.status = ANY($1::text[]) AND t.completed_at IS NULL
-          AND (p.status = ANY($2::text[]) OR (p.status = 'planning' AND EXISTS (
-            SELECT 1 FROM task_network_pauses n WHERE n.task_id=t.id AND n.ended_at IS NULL)))
+          AND (
+            p.status = ANY($2::text[])
+            OR (
+              p.status = 'planning'
+              AND (
+                t.status = 'awaiting_budget'
+                OR EXISTS (SELECT 1 FROM task_network_pauses n WHERE n.task_id = t.id AND n.ended_at IS NULL)
+                OR EXISTS (SELECT 1 FROM cost_holds h WHERE h.state = 'pending' AND t.id = ANY(h.task_ids))
+                OR EXISTS (
+                  SELECT 1 FROM agent_spawns s
+                  WHERE s.task_id = t.id AND s.step_id IS NULL AND s.finished_at IS NULL
+                )
+              )
+            )
+          )
         ORDER BY t.created_at, t.id
         """,
         list(active_statuses), list(LIVE_STATUSES),

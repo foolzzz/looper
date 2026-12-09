@@ -205,11 +205,75 @@ def test_paused_consumer_bounds_queue_and_counts_drops(
             await _wait_until(lambda: stats.dropped == 200)
             queue = next(queue for queue in queues if queue.maxsize == 100)
             assert queue.qsize() == queue.peak == 100
-            assert all(payload == {"code": 200} for _, payload in fake.acks)
+            codes = [payload["code"] for _, payload in fake.acks]
+            assert codes.count(200) == 101
+            assert codes.count(500) == 200
             warnings = [record for record in caplog.records if record.name == lark_stream.__name__]
             assert len(warnings) == 3
             assert "private-overflow-content" not in caplog.text
             assert "private-overflow-sender" not in caplog.text
+    asyncio.run(main())
+
+
+def test_queue_full_does_not_ack_200_or_mark_seen_and_accepts_redelivery(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def main() -> None:
+        seen = SeenEvents()
+        stats = lark_stream.StreamStats()
+        async with _memory_stream(monkeypatch, seen=seen, stats=stats) as (fake, events):
+            first = asyncio.create_task(anext(events))
+            await fake.push_message(text="start", event_id="evt-start", message_id="msg-start")
+            await asyncio.wait_for(first, 2)
+            for number in range(100):
+                await fake.push_message(text=f"fill-{number}", event_id=f"evt-fill-{number}",
+                                        message_id=f"msg-fill-{number}")
+            await fake.wait_acks(101)
+            # Queue is now full: next message must get 500 (not 200) and must NOT be recorded in seen.
+            await fake.push_message(text="operator-msg", event_id="evt-overflow", message_id="msg-overflow")
+            await fake.wait_acks(102)
+            assert fake.acks[-1][1] == {"code": 500}
+            assert stats.dropped == 1
+            assert not seen.seen("evt-overflow", "msg-overflow")
+            # Free one slot and redeliver the exact same event_id/message_id: it must be accepted and ACKed 200.
+            assert (await asyncio.wait_for(anext(events), 2))["content"] == "fill-0"
+            await fake.push_message(text="operator-msg", event_id="evt-overflow", message_id="msg-overflow")
+            await fake.wait_acks(103)
+            assert fake.acks[-1][1] == {"code": 200}
+            assert seen.seen("evt-overflow", "msg-overflow")
+            drained = [await asyncio.wait_for(anext(events), 2) for _ in range(100)]
+            assert drained[-1]["content"] == "operator-msg"
+
+    asyncio.run(main())
+
+
+def test_prefilter_drops_noise_before_queue_without_starving_relevant_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def main() -> None:
+        seen = SeenEvents()
+        stats = lark_stream.StreamStats()
+
+        def only_dm_or_mentioned(event: dict[str, Any]) -> bool:
+            if event.get("chat_type") == "group":
+                return any(m.get("id") == "ou_bot" for m in event.get("mentions") or [])
+            return event.get("chat_type") == "p2p"
+
+        async with _memory_stream(monkeypatch, seen=seen, stats=stats, prefilter=only_dm_or_mentioned) as (fake, events):
+            first = asyncio.create_task(anext(events))
+            # Push 200 irrelevant group chatter messages (would overflow the 100-slot queue if not prefiltered).
+            for number in range(200):
+                await fake.push_message(text=f"chatter-{number}", chat_id="oc_busy_group", chat_type="group",
+                                        event_id=f"evt-noise-{number}", message_id=f"msg-noise-{number}")
+            await fake.push_message(text="important dm", chat_id="oc_dm", chat_type="p2p",
+                                    event_id="evt-dm", message_id="msg-dm")
+            await fake.push_message(text="@_user_1 ping", chat_id="oc_busy_group", chat_type="group",
+                                    mentions=[{"key": "@_user_1", "id": {"open_id": "ou_bot"}, "name": "Bot"}],
+                                    event_id="evt-mention", message_id="msg-mention")
+            await fake.wait_acks(202)
+            assert stats.dropped == 0
+            assert all(payload == {"code": 200} for _, payload in fake.acks)
+            assert (await asyncio.wait_for(first, 2))["message_id"] == "msg-dm"
+            assert (await asyncio.wait_for(anext(events), 2))["message_id"] == "msg-mention"
+
     asyncio.run(main())
 
 

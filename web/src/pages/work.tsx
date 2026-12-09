@@ -9,7 +9,7 @@ import { WorkChanges } from "@/components/work-changes";
 import { WorkGates } from "@/components/work-gates";
 import { WorkRequirement } from "@/components/work-requirement";
 import { WorkSteps } from "@/components/work-steps";
-import { WorkTaskManagerModel } from "@/components/work-task-manager-model";
+import { WorkTaskManagerModel, type TaskManagerSnapshot } from "@/components/work-task-manager-model";
 import { WorkTaskSandbox } from "@/components/work-task-sandbox";
 import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
@@ -25,6 +25,7 @@ import {
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workStatusLabel,
   workSelection, workStorage,
 } from "@/lib/work";
+import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { isGateShown } from "@/lib/gates";
 import { useFullScreen } from "@/lib/full-screen";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
@@ -32,6 +33,32 @@ import { WorkConversationStateProvider, useWorkConversationStore, workConversati
 const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const MARK_SEEN_GAP_MS = 5000;
 const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
+
+function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
+  const effectiveName = view.choices.find(choice => choice.profile_id === view.effective.profile_id)?.label
+    ?? view.effective.profile_id;
+  return {
+    choices: view.choices.map(choice => ({
+      profile_id: choice.profile_id,
+      name: choice.label,
+      model: choice.model,
+      runtime: choice.runtime,
+      provider: "",
+      source: "",
+    })),
+    effective: {
+      profile_id: view.effective.profile_id,
+      name: effectiveName,
+      model: view.effective.model,
+      runtime: view.effective.runtime,
+      provider: view.effective.provider,
+      source: view.source,
+    },
+    inherit: true,
+    selectedProfileId: view.override_profile_id,
+    warnings: view.warnings ?? [],
+  };
+}
 
 /** Next generation for one task's shared detail. A late result from an older number is dropped. */
 function takeDetailEpoch(epochs: Map<string, number>, id: string): number {
@@ -254,20 +281,19 @@ function WorkPageContent({
   const explicit = workSelection(sub);
   const selection = explicit ?? { kind: "manager" as const };
   const taskId = selection.kind === "task" ? selection.taskId : "";
-  const [conversationMode, setConversationMode] = useState<Record<string, "task" | "planner">>({});
+  const [globalMode, setGlobalMode] = useState<"task" | "planner" | null>(null);
   useEffect(() => {
-    if (!taskId) return;
     const ctrl = new AbortController();
     let alive = true;
     taskConversationsGet(ctrl.signal).then((result) => {
       // The task thread needs work mode and the task Manager's own switch; anything else keeps the Planner.
       const answers = result.enabled === true && result.manager_answers === true;
-      if (alive) setConversationMode((current) => ({ ...current, [taskId]: answers ? "task" : "planner" }));
+      if (alive) setGlobalMode(answers ? "task" : "planner");
     }).catch(() => {
-      if (alive) setConversationMode((current) => ({ ...current, [taskId]: "planner" }));
+      if (alive) setGlobalMode("planner");
     });
     return () => { alive = false; ctrl.abort(); };
-  }, [taskId]);
+  }, []);
   const cacheKey = workConversationKey({ kind: "planner", taskId });
   const candidate = detail.id === taskId && detail.task ? detail.task : conversations.cached(cacheKey)?.task;
   const selected = candidate?.task_id === taskId ? candidate : undefined;
@@ -544,17 +570,45 @@ function WorkPageContent({
       onClick={() => openDrawer("list")}>任务列表</Button>
   ) : null;
 
+  const [profileState, setProfileState] = useState<{ taskId: string; snapshot: TaskManagerSnapshot } | null>(null);
+  const loadTaskProfile = Boolean(taskId && selected && !isUnstartedTask(selected.status) && globalMode === "task");
+  useEffect(() => {
+    if (!loadTaskProfile) return;
+    const ctrl = new AbortController();
+    let alive = true;
+    getTaskManagerProfile(taskId, ctrl.signal).then((view) => {
+      if (!alive || ctrl.signal.aborted) return;
+      setProfileState(view ? { taskId, snapshot: profileSnapshotFrom(view) } : null);
+    }).catch(() => {
+      if (!alive || ctrl.signal.aborted) return;
+      setProfileState((current) => current?.taskId === taskId ? null : current);
+    });
+    return () => { alive = false; ctrl.abort(); };
+  }, [taskId, loadTaskProfile]);
+  const profileSnapshot = loadTaskProfile && profileState?.taskId === taskId ? profileState.snapshot : null;
+  const rereadTaskProfile = useCallback(async () => {
+    const view = await getTaskManagerProfile(taskId);
+    if (!view) throw new Error("任务管家模型读取失败");
+    const next = profileSnapshotFrom(view);
+    if (pageLive.current && selectionRef.current === taskId) {
+      setProfileState({ taskId, snapshot: next });
+    }
+    return next;
+  }, [taskId]);
+
   const detailBody = selected ? (
     <>
       <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
       {!draftControls && <WorkControls task={selected} onRefresh={refreshDetail} />}
       <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
-      <WorkTaskManagerModel
-        mode="task"
-        taskId={taskId}
-        snapshot={null}
-        onReread={() => Promise.reject(new Error("task manager profile read is not available"))}
-      />
+      {profileSnapshot && (
+        <WorkTaskManagerModel
+          mode="task"
+          taskId={taskId}
+          snapshot={profileSnapshot}
+          onReread={rereadTaskProfile}
+        />
+      )}
       <WorkTaskSandbox projectId={selected.project_id ?? null} />
       <WorkGates task={selected} onOpenGate={openGate} />
       <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
@@ -653,8 +707,8 @@ function WorkPageContent({
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
                 {isUnstartedTask(selected.status) ? <div className="min-h-0 flex-1 overflow-y-auto"><WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
                   disabled={controlBusy} onBusy={setDraftSaving} /></div>
-                  : !conversationMode[taskId] ? <p role="status" className="p-4">正在检查对话可用性</p>
-                  : conversationMode[taskId] === "task"
+                  : !globalMode ? <p role="status" className="p-4">正在检查对话可用性</p>
+                  : globalMode === "task"
                     ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />
                     : <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />}
               </div>

@@ -122,7 +122,8 @@ def test_malformed_usage_keeps_raw_usage_without_bad_counts():
 
 @pytest.mark.parametrize('details,expected', [
     ({}, (None, None, None)),
-    ({'cached_tokens': 0}, (None, 0, None)),
+    ({'cached_tokens': 0}, (10, 0, 0)),
+    ({'cached_tokens': 0, 'cache_write_tokens': None}, (None, 0, None)),
     ({'cache_write_tokens': 0}, (None, None, 0)),
     ({'cached_tokens': 0, 'cache_write_tokens': 0}, (10, 0, 0)),
     ({'cached_tokens': 3, 'cache_write_tokens': 2}, (5, 3, 2)),

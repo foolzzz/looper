@@ -322,8 +322,8 @@ def test_recheck_resumes_only_checks_not_yet_rerun(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("attempt", [1, 2])
-def test_step_budget_includes_previous_runs_and_worker_attempts(tmp_path, monkeypatch, attempt):
-    check = CommandCheck("c1", 1, "touch must-not-run", network=True)
+def test_step_budget_is_scoped_per_attempt(tmp_path, monkeypatch, attempt):
+    check = CommandCheck("c1", 1, "touch ran-marker", network=True)
     async def run(pool):
         await seed(pool, tmp_path, [check])
         old = await runs.create_run("task-check", "step-1", check.row(), 1)
@@ -332,8 +332,12 @@ def test_step_budget_includes_previous_runs_and_worker_attempts(tmp_path, monkey
         rows = await runner.run_step_checks(task_id="task-check", step_id="step-1", checks=[check],
             mode=Mode.NETWORK, work_dir=tmp_path, attempt=attempt, runtime_root=tmp_path / "runtime",
             rerun_after={"c1": 1} if attempt == 1 else None)
-        assert rows[-1]["state"] == "error" and rows[-1]["error_kind"] == "budget"
-        assert not (tmp_path / "must-not-run").exists()
+        if attempt == 1:
+            assert rows[-1]["state"] == "error" and rows[-1]["error_kind"] == "budget"
+            assert not (tmp_path / "ran-marker").exists()
+        else:
+            assert rows[-1]["state"] == "passed"
+            assert (tmp_path / "ran-marker").exists()
     run_db(run, monkeypatch)
 
 

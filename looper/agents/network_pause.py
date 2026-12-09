@@ -24,18 +24,20 @@ PROBE_TIMEOUT_SECONDS = 5.0
 
 def endpoint(launch) -> dict | None:
     """Freeze only connection coordinates, never keys, URL paths or credentials."""
-    profile = launch.profile
-    url = profile.provider.base_url
-    if not url:
-        env = dict(launch.settings.env)
-        runtime = profile.runtime.type if hasattr(profile, 'runtime') else 'claude-code'
-        variable = 'ANTHROPIC_BASE_URL' if runtime == 'claude-code' else 'OPENAI_BASE_URL'
-        url = env.get(variable)
+    url = None
+    runtime = getattr(launch, 'runtime', None)
+    if runtime is not None and hasattr(runtime, 'probe_url'):
+        url = runtime.probe_url(launch)
+    else:
+        profile = getattr(launch, 'profile', None)
+        provider = getattr(profile, 'provider', None)
+        url = getattr(provider, 'base_url', None) or None
         if not url:
-            from .runtimes import AuthKind
-            url = {'claude-code': 'https://api.anthropic.com',
-                   'codex': ('https://chatgpt.com' if profile.provider.auth is AuthKind.OAUTH
-                             else 'https://api.openai.com')}.get(runtime)
+            runtime_type = getattr(getattr(profile, 'runtime', None), 'type', None) or 'claude-code'
+            from .runtimes import ADAPTERS
+            adapter = ADAPTERS.get(runtime_type)
+            if adapter is not None:
+                url = adapter.probe_url(launch)
     if not url:
         return None
     try:

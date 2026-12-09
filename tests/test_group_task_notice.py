@@ -36,8 +36,8 @@ def test_the_dashboard_address_says_whether_it_is_public() -> None:
     (True, PUBLIC, True, "https://looper.example.com/#tasks/t1"),
     (True, LOCAL, True, None),
     (True, "", True, None),  # a plain string is never public
-    (False, PUBLIC, False, "https://looper.example.com/#tasks/t1"),
-    (False, LOCAL, False, "http://127.0.0.1:8767/#tasks/t1"),
+    (False, PUBLIC, True, "https://looper.example.com/#tasks/t1"),
+    (False, LOCAL, True, None),  # loopback links are suppressed on remote channels
 ])
 @pytest.mark.parametrize("channel", [NotifyChannel.LARK, NotifyChannel.TELEGRAM])
 def test_a_group_notice_has_the_whole_summary_and_a_link_only_when_public(
@@ -47,12 +47,42 @@ def test_a_group_notice_has_the_whole_summary_and_a_link_only_when_public(
     lines = text.split("\n")
     assert lines[0] == "✅ 任务完成 · calc"
     assert ("pytest: 3 passed" in text and text.count("result line") == 60) is whole
-    if not whole:  # a direct chat: the first section, clipped
+    if not whole:  # a direct chat past the inline threshold: the first section, clipped
         assert lead(SECTIONS) in text and text.count("result line") < 60 and "Verification" not in text
     if link is None:
         assert "#tasks" not in text
     else:
         assert lines[-1] == (f"[{link}]({link})" if channel.is_lark else link)
+
+
+@pytest.mark.parametrize("channel", [NotifyChannel.LARK, NotifyChannel.LARK_BOT, NotifyChannel.TELEGRAM])
+def test_direct_notice_delivers_full_markdown_up_to_4000_chars_and_clips_above(channel: NotifyChannel) -> None:
+    inline = "## Delivered\n" + "a" * 1800 + "\n\n## Verification\n" + "b" * 1800
+    assert len(inline) <= 4000
+    full_text = notice_text("t1", "calc", "completed", inline, channel=channel, dashboard_url=PUBLIC, group=False)
+    assert "## Verification" in full_text and "b" * 1800 in full_text
+
+    over = "## Delivered\n" + "a" * 2500 + "\n\n## Verification\n" + "b" * 2500
+    assert len(over) > 4000
+    clipped = notice_text("t1", "calc", "completed", over, channel=channel, dashboard_url=PUBLIC, group=False)
+    assert lead(over) in clipped and "## Verification" not in clipped
+
+
+@pytest.mark.parametrize("base", [
+    "http://127.0.0.1:8767",
+    "https://127.0.0.1:8767",
+    "http://localhost:8767",
+    "http://localhost.:8767",
+    "http://[::1]:8767",
+    "http://[::ffff:127.0.0.1]:8767",
+    "http://0.0.0.0:8767",
+    DashboardUrl("http://127.0.0.1:8767"),
+])
+@pytest.mark.parametrize("channel", [NotifyChannel.LARK, NotifyChannel.LARK_BOT, NotifyChannel.TELEGRAM])
+def test_remote_notice_suppresses_loopback_links(channel: NotifyChannel, base: str) -> None:
+    text = notice_text("t1", "calc", "completed", "Done.", channel=channel, dashboard_url=base, group=False)
+    assert "#tasks" not in text
+    assert "127.0.0.1" not in text and "localhost" not in text and "[::1]" not in text and "0.0.0.0" not in text
 
 
 def test_a_group_notice_shows_the_delivery_summary_once() -> None:

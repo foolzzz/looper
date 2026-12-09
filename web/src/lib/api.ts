@@ -5421,10 +5421,21 @@ export interface VaultSettings {
   /** The folder the obs-srv backend is confined to, and the scope in force (null: not configured, refused for use). */
   obs_srv_root?: string | null;
   obs_srv_scope?: "root" | "whole_vault" | null;
+  /**
+   * Read-only obs-srv connection check returned when `knowledge_vault.get` is called with `probe: true`.
+   * The token is never included.
+   */
+  probe?: VaultProbe | null;
 }
 
-export async function fetchVaultSettings(): Promise<VaultSettings> {
-  const result = await callV1<VaultSettings>("/api/v1/knowledge_vault/get", {});
+/** Result of a read-only obs-srv connection check (`knowledge_vault.get` with `probe: true`). No token. */
+export interface VaultProbe {
+  ok: boolean;
+  problem: string | null;
+}
+
+export async function fetchVaultSettings(options?: { probe?: boolean }): Promise<VaultSettings> {
+  const result = await callV1<VaultSettings>("/api/v1/knowledge_vault/get", options?.probe ? { probe: true } : {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

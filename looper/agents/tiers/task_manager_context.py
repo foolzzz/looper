@@ -53,7 +53,7 @@ async def maintain(agent: Any, request: Any, reopened: Any, launch: Any, prompt:
         await agent.resident.stop(kill=True)
         agent.session_id, agent.totals = None, Usage()
         agent.context_rotation_pending = True
-        await agent_sessions.save_session(f"task-manager-{agent.task_id}", None, {}, runtime_type="claude-code",
+        await agent_sessions.save_session(f"task-manager-{agent.task_id}", None, {}, runtime_type=launch.runtime.type,
             profile_id=launch.profile.id, provider_id=launch.profile.provider.id, pending_handoff="context_bound")
         if bound_record is not None:
             await llm_records.add_metadata(bound_record, {
@@ -93,7 +93,7 @@ async def _compact(agent: Any, request: Any, reopened: Any, launch: Any, prompt:
             await recorder.finish(output_text=None, result_event=None, error=f"compaction failed: {type(exc).__name__}")
         agent.totals = agent.resident.totals
         await agent_sessions.save_session(f"task-manager-{agent.task_id}", agent.session_id, agent.totals.to_dict(),
-            runtime_type="claude-code", profile_id=launch.profile.id, provider_id=launch.profile.provider.id)
+            runtime_type=launch.runtime.type, profile_id=launch.profile.id, provider_id=launch.profile.provider.id)
         await _measure(agent, recorder.record_id, maintenance=True)
         post = (boundary or {}).get("post_tokens")
         # A task session is retained only after a positively measured reduction below the bound.

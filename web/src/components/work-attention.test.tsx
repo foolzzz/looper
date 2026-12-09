@@ -467,6 +467,21 @@ describe("Work attention on the manager column", () => {
     expect(list?.hasAttribute("hidden")).toBe(false);
     expect([...host.querySelectorAll("button")].some((button) => button.textContent === "返回列表")).toBe(false);
   });
+
+  it.each([
+    ["off", () => vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: false }), "待办汇总未开启"],
+    ["unsupported", () => vi.mocked(attentionSettingsGet).mockRejectedValue(new V1Error(404, "not_found", "no POST /api/v1/attention/settings_get")), "此服务器尚不支持待办汇总"],
+  ])("collapses the attention pane to a compact bar without flex-1 when %s", async (_label, setup, text) => {
+    stubFetch();
+    setup();
+    await render(<WorkPage sub="manager" onNavigate={() => {}} />);
+    const aside = host.querySelector('aside[aria-label="需要你处理"]');
+    const names = (aside?.className ?? "").split(/\s+/);
+    expect(aside?.getAttribute("data-attention-collapsed")).toBe("true");
+    expect(names).toContain("shrink-0");
+    expect(names).not.toContain("flex-1");
+    expect(aside?.textContent).toContain(text);
+  });
 });
 
 describe("Work attention login diagnosis", () => {

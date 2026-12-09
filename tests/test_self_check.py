@@ -256,3 +256,69 @@ def test_coco_login_check_outcomes(profiles, problem, state, expected, detail):
     assert result.id == 'coco_login' and result.status == expected and detail in result.detail
     if expected in (self_check.FAIL, self_check.WARN):
         assert result.fix == PROBLEM_FIX
+
+
+class _StoredSettings:
+    """A pool stand-in: ``rows`` is what ``system_settings.get_settings`` reads; ``error`` is a read failure."""
+
+    def __init__(self, rows, error=None):
+        self._rows = rows
+        self._error = error
+
+    async def fetch(self, query, keys):
+        if self._error is not None:
+            raise self._error
+        return self._rows
+
+
+@pytest.mark.parametrize(('stored', 'count'), [
+    (None, 0),
+    ('true', 0),
+    ('false', 1),
+    ('0', 1),
+])
+def test_turn_context_off_is_a_health_problem_only_when_stored_false(stored, count):
+    """The quota-style advisory list gains one warning for every stored value that is not ``true``."""
+    import asyncio
+
+    rows = [] if stored is None else [{'key': 'manager.turn_context.enabled', 'value': stored}]
+    found = asyncio.run(self_check.turn_context_off_checks(pool=_StoredSettings(rows)))
+    assert len(found) == count
+    if count:
+        check = found[0]
+        assert check.id == 'turn_context_off' and check.status == self_check.WARN
+        assert check.detail == self_check.TURN_CONTEXT_OFF_DETAIL
+        assert 'manager.turn_context.enabled' in check.detail
+        assert 'loopercli turn-context-settings update --turn-context-enabled true' in check.detail
+        assert 'Settings → Chat' in check.detail
+
+
+def test_turn_context_off_detail_says_code_still_refuses():
+    """The warning names what the model loses and what the code still enforces. The old claim, that
+    confirmations are not requested, must not come back."""
+    detail = self_check.TURN_CONTEXT_OFF_DETAIL
+    assert "no longer sees the per-turn context" in detail
+    assert "prompt-level authorisation and privacy rules" in detail
+    assert "speaker identification" in detail
+    assert "refusal of high-risk confirmations from non-operators" in detail
+    assert "stay in force" in detail
+    assert "those confirmations are not requested" not in detail
+    assert "loopercli turn-context-settings update --turn-context-enabled true" in detail
+    assert "Settings → Chat" in detail
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    _, release_heading, release = changelog.partition("\n## [2.15.67] ")
+    assert release_heading, "2.15.67 changelog section is missing"
+    release = release.split("\n## [", 1)[0]
+    assert "no longer sees the per-turn context" in release
+    assert "prompt-level authorisation and privacy rules" in release
+    assert "speaker identification" in release
+    assert "stay in force" in release
+    assert "those confirmations are not requested" not in release
+    assert "不再请求这些确认" not in release
+
+
+def test_a_failed_turn_context_read_adds_no_health_problem():
+    import asyncio
+
+    found = asyncio.run(self_check.turn_context_off_checks(pool=_StoredSettings([], OSError('down'))))
+    assert found == []

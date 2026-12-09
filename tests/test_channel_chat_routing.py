@@ -83,7 +83,8 @@ def test_telegram_admission_preserves_chat_and_thread_identity(tmp_path: Path, m
         message = bus.get_queue(target).get_nowait()
         assert message.target.agent_id == target and message.source.agent_id == channel_id
         assert message.metadata == {"origin_channel_id": channel_id, "channel_manager_id": "manager-alpha",
-                                    "channel_thread_id": channel_thread_id(channel_id, chat_id, target, "manager-alpha")}
+                                    "channel_thread_id": channel_thread_id(channel_id, chat_id, target, "manager-alpha"),
+                                    **({"explicit_chat_binding": True} if explicit and chat_id < 0 else {})}
         assert message.payload["channel_context"] == {"chat_id": chat_id, "user_id": 7, "username": "someone",
                                                        "message_id": "41", "reply_to_message_id": "17",
                                                        "sender_kind": "person"}

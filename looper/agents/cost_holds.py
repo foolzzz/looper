@@ -257,7 +257,11 @@ async def _continue_limit(conn, row, new_limit):
                            "DO UPDATE SET value=EXCLUDED.value,updated_at=now()", key, repr(float(new_limit)))
 
 
-async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None):
+class GroupHoldUnavailable(ValueError):
+    """The group is not authorized to decide or see the spend hold."""
+
+
+async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None, bound_chat=None):
     if decision not in ('continue', 'stop') or via not in ('dashboard', 'api', 'lark', 'telegram'):
         raise ValueError('无效的花费决定或来源。')
     if decision == 'stop' and new_limit_usd is not None:
@@ -268,6 +272,13 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow('SELECT * FROM cost_holds WHERE id=$1 FOR UPDATE', hold_id)
+        if bound_chat is not None:
+            from .cost_hold_routing import hold_chat_owner
+
+            if row is None or row['state'] != 'pending' or await hold_chat_owner(conn, row) != bound_chat:
+                raise GroupHoldUnavailable
+            if row['reason'] != 'unanswered' and decision == 'continue' and new_limit_usd is None:
+                raise ValueError('A group budget continuation requires a new limit.')
         if row is None:
             raise ValueError(f'没有 C-{hold_id} 这条花费等待。')
         if row['state'] != 'pending':

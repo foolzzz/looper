@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import logging
+import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -284,6 +286,39 @@ def _write(config: vault.VaultConfig, settings: model.MemorySettings, found: Map
 _thread_lock = vault_commit.thread_lock
 
 
+def _try_acquire_repo_lock(repo: Path) -> int | None:
+    """Non-blocking cross-process lock inside git-common-dir so git runs never pin a DB pool connection."""
+    lock_dir = Path(vault._git(repo, "rev-parse", "--git-common-dir"))
+    if not lock_dir.is_absolute():
+        lock_dir = repo / lock_dir
+    fd = os.open(lock_dir / "looper-memory-write.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _release_repo_lock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@asynccontextmanager
+async def _db_conn(db: Any):
+    if hasattr(db, "acquire"):
+        async with db.acquire() as conn:
+            yield conn
+    else:
+        yield db
+
+
 class MemoryWriteService:
     """One writer per git repository across processes, polling and immediately woken after confirmation.
 
@@ -354,8 +389,36 @@ class MemoryWriteService:
             except subprocess.TimeoutExpired:
                 repo, git_timeout = None, True
             key_text = str(repo.resolve() if repo else config.path)
-        key = int.from_bytes(hashlib.sha256(key_text.encode()).digest()[:8], "big", signed=True)
         pool = self.db or connection.get_pool()
+        if repo is not None:
+            try:
+                lock_fd = await asyncio.to_thread(_try_acquire_repo_lock, repo)
+            except subprocess.TimeoutExpired:
+                repo, git_timeout = None, True
+            except (subprocess.CalledProcessError, OSError):
+                repo = None
+            else:
+                if lock_fd is None:
+                    yield None
+                    return
+                try:
+                    # Reload after acquiring the cross-process lock: settings may have changed while waiting.
+                    latest = await memory_settings.stored(pool)
+                    latest_config, _ = await vault.load()
+                    if latest != raw or latest_config != config:
+                        yield None
+                        return
+                    try:
+                        settings = model.check_settings(raw, config) if config else None
+                        problem = None if settings else "vault_problem"
+                    except (ValueError, OSError):
+                        settings, problem = None, "vault_problem"
+                    yield pool, config, settings, problem, repo
+                finally:
+                    await asyncio.to_thread(_release_repo_lock, lock_fd)
+                return
+        # No valid git repo (broken vault / not git / git timeout): no git work runs, so a short PG advisory lock suffices.
+        key = int.from_bytes(hashlib.sha256(key_text.encode()).digest()[:8], "big", signed=True)
         async with pool.acquire() as conn:
             if not await conn.fetchval("SELECT pg_try_advisory_lock($1::bigint)", key):
                 yield None
@@ -396,12 +459,14 @@ class MemoryWriteService:
         from . import memory_closeout
         await memory_closeout.note_written(conn, row, commit)
 
-    async def _failure(self, conn, row, failure):
+    async def _failure(self, conn, row, failure, *, repo: Path | None = None):
         if getattr(failure, "result", None) is not None and failure.result.branch:
             from . import vault_commit_attention
-            config, _ = await vault.load()
-            repo = await asyncio.to_thread(vault._git_root_sync, config.path)
-            await vault_commit_attention.record(failure.result, repo=repo, db=conn)
+            if repo is None:
+                config, _ = await vault.load()
+                repo = await asyncio.to_thread(vault._git_root_sync, config.path) if config is not None else None
+            if repo is not None:
+                await vault_commit_attention.record(failure.result, repo=repo, db=conn)
         action = {model.State.BLOCKED: "block", model.State.CONFLICT: "conflict"}[failure.state]
         await self._move(conn, row["id"], failure.state, action, reason=failure.reason, note=failure.reason.value)
         logger.warning("memory candidate=%s state=%s reason=%s", model.format_id(row["id"]), failure.state, failure.reason)
@@ -442,130 +507,187 @@ class MemoryWriteService:
         async with self._locked() as context:
             if context is None:
                 return False
-            conn, config, settings, problem, repo = context
+            db, config, settings, problem, repo = context
             if config is None or settings is None or repo is None:
                 reason = ("git_timeout" if problem == "git_timeout" else
                           "vault_problem" if config is None or settings is None else "not_git")
-                for record in await conn.fetch("SELECT id FROM memory_candidates WHERE destination='vault' AND state='writing'"):
-                    async with self._candidate(conn, record["id"]) as found:
-                        if found is not None:
-                            await self._failure(conn, found["candidate"], WriteFailure("blocked", reason))
+                async with _db_conn(db) as conn:
+                    writing = await conn.fetch("SELECT id FROM memory_candidates WHERE destination='vault' AND state='writing'")
+                for record in writing:
+                    async with _db_conn(db) as conn:
+                        async with self._candidate(conn, record["id"]) as found:
+                            if found is not None:
+                                await self._failure(conn, found["candidate"], WriteFailure("blocked", reason), repo=repo)
             if repo is not None and settings is not None:
                 identity = str(repo)
                 if identity not in self._reconciled:
-                    await self._reconcile(conn, config, settings, repo)
+                    await self._reconcile(db, config, settings, repo)
                     self._reconciled.add(identity)
-                await self._cleanup(conn, config, settings, repo)
+                await self._cleanup(db, config, settings, repo)
             if self._stopping or (self.drain is not None and self.drain.draining):
                 return False
-            async with conn.transaction():
-                candidate = await conn.fetchrow("SELECT id, attempts FROM memory_candidates WHERE destination = 'vault' "
-                                          "AND state = 'confirmed' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1")
-                if candidate is None:
-                    return False
-                cid = candidate["id"]
-                await store.transition(conn, cid, "writing", action="claim", actor="system", via="system",
-                                             now=datetime.now(timezone.utc),
-                                             note=f"{_BRANCH_PREFIX}{model.format_id(cid)}-a{candidate['attempts'] + 1}")
-            await self._attempt(conn, config, settings, problem, repo, cid)
+            async with _db_conn(db) as conn:
+                async with conn.transaction():
+                    candidate = await conn.fetchrow("SELECT id, attempts FROM memory_candidates WHERE destination = 'vault' "
+                                              "AND state = 'confirmed' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1")
+                    if candidate is None:
+                        return False
+                    cid = candidate["id"]
+                    await store.transition(conn, cid, "writing", action="claim", actor="system", via="system",
+                                                 now=datetime.now(timezone.utc),
+                                                 note=f"{_BRANCH_PREFIX}{model.format_id(cid)}-a{candidate['attempts'] + 1}")
+            await self._attempt(db, config, settings, problem, repo, cid)
             return True
 
     @asynccontextmanager
     async def _candidate(self, conn, cid):
         async with conn.transaction():
-            # Keep the operator's two configuration rows stable across the long filesystem transaction.
+            # Lock configuration, leads, and candidate in deterministic order for the short DB phase.
             await conn.fetch("SELECT key FROM system_settings WHERE key = ANY($1::text[]) ORDER BY key FOR SHARE",
                              [model.SETTING_KEY, vault.SETTING_KEY])
-            # Lock leads before the candidate: deleting a lead cascades in that order too. Keeping the candidate
-            # locked through the filesystem write makes source deletion either win first, or purge a written row.
             await conn.fetch("SELECT id FROM message_leads WHERE id IN "
                              "(SELECT lead_id FROM memory_candidate_sources WHERE candidate_id = $1) "
                              "ORDER BY id FOR UPDATE", cid)
             row = await conn.fetchrow("SELECT * FROM memory_candidates WHERE id = $1 FOR UPDATE", cid)
             yield await store.get(cid, db=conn) if row is not None and row["state"] == "writing" else None
 
-    async def _attempt(self, conn, config, settings, problem, repo, cid):
-        async with self._candidate(conn, cid) as found:
-            if found is None:
-                return
-            row = found["candidate"]
-            try:
-                if problem == "git_timeout":
-                    raise WriteFailure("blocked", "git_timeout")
-                if config is None or settings is None or problem:
-                    raise WriteFailure("blocked", "vault_problem")
-                if repo is None:
-                    raise WriteFailure("blocked", "not_git")
-                current_config, _ = await vault.load()
-                raw = await memory_settings.stored(conn)
-                if current_config != config or raw is None or model.check_settings(raw, config) != settings:
-                    raise WriteFailure("blocked", "vault_problem")
-                found["confirmation"] = dict(await conn.fetchrow("SELECT * FROM memory_candidate_events WHERE id = $1",
-                                                                 row["confirmed_event_id"]))
-                for source in found["sources"]:
-                    if source["kind"] == "lead":
-                        source["lead_chat"] = await conn.fetchval(
-                            "SELECT string_agg(DISTINCT NULLIF(c.name, ''), ', ') FROM message_lead_sources s "
-                            "JOIN source_events e ON e.seq = s.event_seq JOIN source_chats c "
-                            "ON (c.source_id, c.chat_id) = (e.source_id, e.chat_id) WHERE s.lead_id = $1",
-                            source["lead_id"])
+    async def _attempt(self, db, config, settings, problem, repo, cid):
+        # Transaction 1: short snapshot and pre-check; releases DB connection and row locks before git runs.
+        found = None
+        expected_identity = None
+        async with _db_conn(db) as conn:
+            async with self._candidate(conn, cid) as snapshot:
+                if snapshot is None:
+                    return
+                row = snapshot["candidate"]
+                pre_failure: WriteFailure | None = None
+                try:
+                    if problem == "git_timeout":
+                        raise WriteFailure("blocked", "git_timeout")
+                    if config is None or settings is None or problem:
+                        raise WriteFailure("blocked", "vault_problem")
+                    if repo is None:
+                        raise WriteFailure("blocked", "not_git")
+                    current_config, _ = await vault.load()
+                    raw = await memory_settings.stored(conn)
+                    if current_config != config or raw is None or model.check_settings(raw, config) != settings:
+                        raise WriteFailure("blocked", "vault_problem")
+                    snapshot["confirmation"] = dict(await conn.fetchrow(
+                        "SELECT * FROM memory_candidate_events WHERE id = $1", row["confirmed_event_id"]))
+                    for source in snapshot["sources"]:
+                        if source["kind"] == "lead":
+                            source["lead_chat"] = await conn.fetchval(
+                                "SELECT string_agg(DISTINCT NULLIF(c.name, ''), ', ') FROM message_lead_sources s "
+                                "JOIN source_events e ON e.seq = s.event_seq JOIN source_chats c "
+                                "ON (c.source_id, c.chat_id) = (e.source_id, e.chat_id) WHERE s.lead_id = $1",
+                                source["lead_id"])
+                except WriteFailure as error:
+                    pre_failure = error
+                except (ValueError, OSError):
+                    pre_failure = WriteFailure("blocked", "vault_problem")
+                if pre_failure is not None:
+                    await self._failure(conn, row, pre_failure, repo=repo)
+                    return
+                found = snapshot
+                expected_identity = (row["attempts"], row["revision"], row["confirmed_hash"])
 
-                commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root)
-                if commit is None:
+        # Git worktree phase: outside any DB transaction and without holding a pool connection.
+        commit: str | None = None
+        failure: WriteFailure | None = None
+        try:
+            commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root)
+        except WriteFailure as error:
+            failure = error
+        except subprocess.TimeoutExpired:
+            failure = WriteFailure("blocked", "git_timeout")
+        except subprocess.CalledProcessError:
+            failure = WriteFailure("blocked", "git_failed")
+        except (ValueError, OSError):
+            failure = WriteFailure("blocked", "vault_problem")
+
+        # Transaction 2: short reconciliation writeback.
+        async with _db_conn(db) as conn:
+            async with self._candidate(conn, cid) as latest:
+                if latest is None:
+                    logger.warning("memory candidate=%s disappeared or left writing before commit reconciliation",
+                                   model.format_id(cid))
+                    return
+                latest_row = latest["candidate"]
+                if (latest_row["attempts"], latest_row["revision"], latest_row["confirmed_hash"]) != expected_identity:
+                    logger.warning("memory candidate=%s changed concurrently before commit reconciliation",
+                                   model.format_id(cid))
+                    return
+                if failure is not None:
+                    await self._failure(conn, latest_row, failure, repo=repo)
+                elif commit is None:
                     await self._move(conn, cid, "dropped", "drop", reason="duplicate")
                 else:
-                    await self._finish(conn, row, commit)
-            except WriteFailure as error:
-                await self._failure(conn, row, error)
-            except subprocess.TimeoutExpired:
-                await self._failure(conn, row, WriteFailure("blocked", "git_timeout"))
-            except subprocess.CalledProcessError:
-                await self._failure(conn, row, WriteFailure("blocked", "git_failed"))
-            except (ValueError, OSError):
-                await self._failure(conn, row, WriteFailure("blocked", "vault_problem"))
+                    await self._finish(conn, latest_row, commit)
 
     async def reconcile(self) -> None:
         async with self._locked() as context:
             if context is not None:
-                conn, config, settings, _, repo = context
+                db, config, settings, _, repo = context
                 if repo is not None and settings is not None:
-                    await self._reconcile(conn, config, settings, repo)
+                    await self._reconcile(db, config, settings, repo)
 
-    async def _reconcile(self, conn, config, settings, repo):
+    async def _reconcile(self, db, config, settings, repo):
         # Implemented below, sharing the exact verifier used before and after a normal merge.
-        rows = await conn.fetch("SELECT * FROM memory_candidates WHERE destination = 'vault' AND state = 'writing'")
+        async with _db_conn(db) as conn:
+            rows = await conn.fetch("SELECT id FROM memory_candidates WHERE destination = 'vault' AND state = 'writing'")
         for record in rows:
-            async with self._candidate(conn, record["id"]) as found:
-                if found is None:
-                    continue
-                row = found["candidate"]
-                try:
-                    commit = await asyncio.to_thread(_recover_commit, config, settings, found, repo)
-                    if commit:
-                        await self._finish(conn, row, commit)
-                    elif row["attempts"] < 3:
-                        await self._move(conn, row["id"], "confirmed", "recover")
+            cid = record["id"]
+            # Transaction 1: short snapshot before git inspection.
+            async with _db_conn(db) as conn:
+                async with self._candidate(conn, cid) as snapshot:
+                    if snapshot is None:
+                        continue
+                    found = snapshot
+                    row = found["candidate"]
+                    expected_identity = (row["attempts"], row["revision"], row["confirmed_hash"])
+
+            # Git inspection phase: outside any DB transaction and pool connection.
+            commit: str | None = None
+            failure: WriteFailure | None = None
+            try:
+                commit = await asyncio.to_thread(_recover_commit, config, settings, found, repo)
+            except WriteFailure as error:
+                failure = error
+            except subprocess.TimeoutExpired:
+                failure = WriteFailure("blocked", "git_timeout")
+            except subprocess.CalledProcessError:
+                failure = WriteFailure("blocked", "git_failed")
+            except (ValueError, OSError):
+                failure = WriteFailure("blocked", "vault_problem")
+
+            # Transaction 2: short reconciliation writeback.
+            async with _db_conn(db) as conn:
+                async with self._candidate(conn, cid) as latest:
+                    if latest is None:
+                        continue
+                    latest_row = latest["candidate"]
+                    if (latest_row["attempts"], latest_row["revision"], latest_row["confirmed_hash"]) != expected_identity:
+                        continue
+                    if failure is not None:
+                        await self._failure(conn, latest_row, failure, repo=repo)
+                    elif commit:
+                        await self._finish(conn, latest_row, commit)
+                    elif latest_row["attempts"] < 3:
+                        await self._move(conn, latest_row["id"], "confirmed", "recover")
                     else:
-                        await self._failure(conn, row, WriteFailure("blocked", "interrupted"))
-                except WriteFailure as error:
-                    await self._failure(conn, row, error)
-                except subprocess.TimeoutExpired:
-                    await self._failure(conn, row, WriteFailure("blocked", "git_timeout"))
-                except subprocess.CalledProcessError:
-                    await self._failure(conn, row, WriteFailure("blocked", "git_failed"))
-                except (ValueError, OSError):
-                    await self._failure(conn, row, WriteFailure("blocked", "vault_problem"))
+                        await self._failure(conn, latest_row, WriteFailure("blocked", "interrupted"), repo=repo)
 
     async def cleanup(self) -> None:
         async with self._locked() as context:
             if context is not None:
-                conn, config, settings, _, repo = context
+                db, config, settings, _, repo = context
                 if repo is not None and settings is not None:
-                    await self._cleanup(conn, config, settings, repo)
+                    await self._cleanup(db, config, settings, repo)
 
-    async def _cleanup(self, conn, config, settings, repo):
-        active = await conn.fetch("SELECT id, attempts FROM memory_candidates WHERE destination = 'vault' "
-                                  "AND state IN ('writing', 'blocked')")
+    async def _cleanup(self, db, config, settings, repo):
+        async with _db_conn(db) as conn:
+            active = await conn.fetch("SELECT id, attempts FROM memory_candidates WHERE destination = 'vault' "
+                                      "AND state IN ('writing', 'blocked')")
         keep = {f"{model.format_id(row['id'])}-a{row['attempts']}" for row in active}
         def clean():
             with _thread_lock(config):

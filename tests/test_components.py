@@ -516,3 +516,96 @@ def test_cli_and_version_only_changes_do_not_restart(component_tree: Path, relat
     target.write_text((target.read_text() if target.exists() else "") + "\n# CLI or version metadata\n")
     after = manifest_from_directory(component_tree)
     assert decide(after, before, [], False).kind is UpgradeKind.NOOP
+
+
+@pytest.mark.parametrize("with_git", [True, False], ids=["git-checkout", "unpacked-directory"])
+def test_recorded_web_fingerprint_skips_web_source_reads_and_matches_full_manifest(
+    component_tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_git: bool,
+):
+    from looper import components as components_mod
+
+    source = component_tree / "web/src/App.tsx"
+    source.parent.mkdir(parents=True)
+    source.write_text("export default 'dashboard';\n")
+    index = component_tree / "web/index.html"
+    index.write_text("<html><body>src</body></html>\n")
+    dist = component_tree / "web/dist"
+    dist.mkdir()
+    built = dist / "index.html"
+    built.write_text("<html>dashboard</html>\n")
+    _git(component_tree, "add", "web/src/App.tsx", "web/index.html")
+    _git(component_tree, "commit", "-q", "-m", "web sources")
+
+    root = component_tree
+    if not with_git:
+        root = tmp_path / "unpacked"
+        shutil.copytree(component_tree, root, ignore=shutil.ignore_patterns(".git"))
+        dist = root / "web/dist"
+        built = dist / "index.html"
+
+    # Compute the full manifest before recording web/dist/.source-fingerprint.
+    full = manifest_from_directory(root)
+    recorded = record_web_source(root, dist)
+    assert recorded == full.components["web"]
+
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def tracking_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking_read_bytes)
+    fast = manifest_from_directory(root)
+    monkeypatch.undo()
+
+    # Exact field-for-field match with the full source scan (excluding timestamp).
+    assert fast.version == full.version
+    assert fast.components == full.components
+    assert fast.adoption == full.adoption
+    assert fast.verification == full.verification
+
+    # No web source files were read, while built assets under web/dist were still verified.
+    rel_reads = {p.relative_to(root).as_posix() for p in reads if p.is_relative_to(root)}
+    assert not any(p.startswith("web/") and not p.startswith("web/dist/") for p in rel_reads)
+    assert "web/dist/index.html" in rel_reads
+
+    # Modifying a built asset still changes verification["web"] without changing components["web"].
+    built.write_text("<html>rebuilt</html>\n")
+    rebuilt = manifest_from_directory(root)
+    assert rebuilt.components["web"] == recorded
+    assert rebuilt.verification["web"] != fast.verification["web"]
+
+    # An invalid recorded source fingerprint still fails with ValueError.
+    (dist / components_mod.WEB_SOURCE_RECORD).write_text("not-a-valid-sha256\n")
+    with pytest.raises(ValueError, match="invalid recorded component source fingerprint"):
+        manifest_from_directory(root)
+
+
+def test_manifest_hashes_overlapping_keeper_and_runner_files_once(
+    component_tree: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from looper import components as components_mod
+
+    runner = component_tree / "runners/example/index.ts"
+    runner.parent.mkdir(parents=True)
+    runner_bytes = b"export const uniqueRunnerPayload = 'dedup-check-runner';\n"
+    runner.write_bytes(runner_bytes)
+    keeper_file = component_tree / "looper/agents/keeper/dedup_check.py"
+    keeper_file.parent.mkdir(parents=True, exist_ok=True)
+    keeper_bytes = b"UNIQUE_KEEPER_PAYLOAD = 'dedup-check-keeper'\n"
+    keeper_file.write_bytes(keeper_bytes)
+    _git(component_tree, "add", "runners/example/index.ts", "looper/agents/keeper/dedup_check.py")
+
+    hashed_payloads: list[bytes] = []
+    real_sha = components_mod._sha
+
+    def counting_sha(data: bytes) -> str:
+        hashed_payloads.append(data)
+        return real_sha(data)
+
+    monkeypatch.setattr(components_mod, "_sha", counting_sha)
+    manifest_from_directory(component_tree)
+
+    assert hashed_payloads.count(runner_bytes) == 1
+    assert hashed_payloads.count(keeper_bytes) == 1

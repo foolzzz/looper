@@ -87,6 +87,9 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
     root = tmp_path / "runtime"
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
     root.mkdir(mode=0o700)
     config = tmp_path / "server.toml"
     config.write_text(f'[database]\nurl = "{DSN}"\n[server]\nhost = "127.0.0.1"\nport = {port}\n')

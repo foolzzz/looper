@@ -310,6 +310,31 @@ def test_bot_poll_recovers_from_watermark_with_only_max_age_cap(
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
+def test_cancelled_bot_poll_does_not_warn_about_missing_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def run() -> None:
+        async with _channel(tmp_path, allowed=frozenset({OTHER_BOT})) as (instance, transport, _):
+            transport.pages[CHAT] = _page(_message("om_interrupted"))
+
+            async def cancelled(event: dict[str, Any]) -> None:
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(instance, "_handle_lark_event", cancelled)
+            boundary = time.time() - 600
+            last_poll = {CHAT: boundary}
+            with pytest.raises(asyncio.CancelledError):
+                await instance._poll_bot_chats(last_poll)
+            assert last_poll == {CHAT: boundary}
+            assert not any("lark_catchup accounting mismatch" in record.message for record in caplog.records)
+
+    async def bounded() -> None:
+        async with asyncio.timeout(5):
+            await run()
+
+    asyncio.run(bounded())
+
+
 def test_unlisted_bot_is_recorded_but_warns_once_per_chat_per_hour(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -403,21 +403,27 @@ def _message(data: Mapping[str, Any], gate: Mapping[str, Any] | None, *, end: bo
             "agenda_item": item_id, "option": option}
 
 
-async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None) -> bool:
-    """Whether a Lark or Telegram user wrote as the operator: in a direct chat, with the operator's sender id
-    (``operator_identity.is_operator``). Not when the operator's id cannot be read: the message counts as outside
-    content, which only fences it."""
-    from .message import builtin_channel_id
-    from .operator_identity import is_operator, operator_sender_id
+async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None,
+                             principal_kind: object = None, bound: bool = False) -> bool:
+    """Whether a Lark or Telegram user wrote as the operator.
 
-    if group or not sender:
-        return False  # never the operator's own turn, whoever it is
+    A group text answer needs an explicit binding and the operator's person identity. A group gate button can
+    submit an answer under the card's own authorization, and its answer is stored as outside content. An
+    unavailable operator id also leaves the answer fenced."""
+    from .message import builtin_channel_id
+    from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
+
+    if not sender:
+        return False
     try:
         operator = await operator_sender_id(channel_id or builtin_channel_id(channel))
     except Exception:
         logger.warning("could not read the operator's sender id of %s; the message counts as someone else's",
                        channel_id or channel, exc_info=True)
         return False
+    if group:
+        return may_act_in_bound_group(
+            bound=bound, sender=sender, operator_id=operator, principal_kind=principal_kind)
     return is_operator(channel=channel, group=group, sender=sender, client_id=None, operator_id=operator)
 
 
@@ -483,9 +489,9 @@ def _hours(since: datetime | None) -> int:
 
 
 class GateReminders:
-    """Every ``interval`` seconds, note each gate that has waited for the user for its project's
-    ``gate_reminder_hours`` since it was last quiet: a reminder in its discussion and a line in its task's
-    activity."""
+    """Every ``interval`` seconds, note each gate whose next backoff point since it opened has passed: one reminder
+    in its discussion and a line in its task's activity, at one, two and four times the project's
+    ``gate_reminder_hours``, then no more (the gate stays in Needs you and the morning brief until answered)."""
 
     def __init__(self, *, interval: float = REMINDER_CHECK_SEC) -> None:
         self._interval = interval

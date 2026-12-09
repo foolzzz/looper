@@ -81,6 +81,14 @@ GROK_LOGIN_FIX = "run `grok login` on this machine, or give the Agent Profiles a
 GIT_FIX = "install git 2.40 or later: https://git-scm.com/downloads"
 STEP_WORKTREES_FIX = ("put the project's default directory on a branch of a git checkout with nothing in progress, "
                       "or set its parallel steps to share the task directory")
+# Shown with the provider-quota warnings: one paragraph, when the row is stored as anything but true.
+TURN_CONTEXT_OFF_DETAIL = (
+    "manager.turn_context.enabled is stored off. The model no longer sees the per-turn context "
+    "or the prompt-level authorisation and privacy rules. Code-level speaker identification and "
+    "the refusal of high-risk confirmations from non-operators stay in force. "
+    "Turn it on with `loopercli turn-context-settings update --turn-context-enabled true`, "
+    "or in Settings → Chat, enable 「每轮上下文」."
+)
 
 _COMMAND_TIMEOUT_SECONDS = 15.0
 _DATABASE_TIMEOUT_SECONDS = 5.0
@@ -734,13 +742,15 @@ async def admission_checks(*, pool=None) -> list[Check]:
     from ..db import system_settings
     from ..db.connection import get_pool
     from . import admission
+    from .failures import FailureTyping, effective_mode
 
     values = await system_settings.get_settings(
         ["engine.admission.enabled", "engine.failure_typing"], pool=pool or get_pool())
     if values.get("engine.admission.enabled") != "true":
         return []
     over = admission.daily_overadmissions()
-    typing_off = values.get("engine.failure_typing", "off") not in ("record", "act")
+    # No row is the built-in record. An explicit off, or a value this version does not know, is off.
+    typing_off = effective_mode(values.get("engine.failure_typing")) is FailureTyping.OFF
     detail = ("Failure typing is off; quota failures cannot freeze accounts." if typing_off else
               f"Account slots, lanes and quota freezes enabled; {over} interactive over-admissions today. "
               "Planner and Manager turns are not admitted yet.")
@@ -767,6 +777,44 @@ async def failure_handling_checks(*, pool=None) -> list[Check]:
               f"{figures['automatic_retries']} automatic retries today; {count} breakers today")
     return [Check("failure_handling", "Failure recovery", WARN if count > 5 else OK, detail,
                   "Review typed failure history and recovery decisions" if count > 5 else "")]
+
+
+async def turn_context_off_checks(*, pool=None) -> list[Check]:
+    """One warning when ``manager.turn_context.enabled`` is stored as anything other than ``true``.
+
+    A missing row is on and adds nothing. A stored ``true`` adds nothing. A read failure adds nothing.
+    A stored ``false``, ``0``, or any other text is off, the same rule as ``chat_settings._stored_flag``.
+    Same list and warning status as a provider quota problem (``provider_limit_checks``).
+    """
+    from ..db import system_settings
+    from ..db.connection import get_pool
+    from .chat_settings import TURN_CONTEXT_KEY
+
+    try:
+        stored = await system_settings.get_settings([TURN_CONTEXT_KEY], pool=pool or get_pool())
+    except Exception:
+        logger.warning("cannot read manager.turn_context.enabled for the health check", exc_info=True)
+        return []
+    raw = stored.get(TURN_CONTEXT_KEY)
+    if raw is None or raw == "true":
+        return []
+    return [Check("turn_context_off", "Turn context", WARN, TURN_CONTEXT_OFF_DETAIL,
+                  "loopercli turn-context-settings update --turn-context-enabled true")]
+
+
+async def turn_context_off_checks_for_database(database_url: str) -> list[Check]:
+    """``turn_context_off_checks`` on a short connection, for ``looper doctor``. A failed open adds nothing."""
+    import asyncpg
+
+    conn = None
+    try:
+        conn = await asyncpg.connect(database_url, timeout=_DATABASE_TIMEOUT_SECONDS)
+        return await turn_context_off_checks(pool=conn)
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        return []
+    finally:
+        if conn is not None:
+            await conn.close()
 
 
 async def provider_limit_checks(*, pool=None) -> list[Check]:
@@ -1114,6 +1162,7 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
             pg_dump, git, check_projects_root(ops.projects_root),
             await check_step_worktrees(facts.worktree_projects),
             *(await provider_limit_checks_for_database(ops.database_url) if database.status == OK else []),
+            *(await turn_context_off_checks_for_database(ops.database_url) if database.status == OK else []),
             await check_process_confinement(database.status == OK, ops.database_url)]
 
 

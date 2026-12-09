@@ -9,7 +9,7 @@ from looper.agents import chat_scopes, operator_profile, session_routing, sessio
 from looper.agents.chat_scopes import PrincipalKind, ScopeAudience
 from looper.agents.managers_api import DEFAULT_MANAGER_ID
 from looper.agents.operator_identity import GroupSender, group_sender, is_operator_sender
-from looper.agents.ops import attention_ack, leads, manager_vault, memory_propose, reminders, session_search
+from looper.agents.ops import attention_ack, leads, manager_vault, memory_propose, reminders, session_search, skill_proposals
 
 
 @pytest.mark.parametrize("channel,sender,operator,person,expected", [
@@ -31,7 +31,7 @@ def test_group_sender(channel: str | None, sender: str | None, operator: str | N
 def test_scoped_resolution_uses_the_same_comparison() -> None:
     config = chat_scopes.ScopeConfig(False, None, False, {})
     for sender, operator in (("ou_a", "ou_a"), ("ou_a", None), (None, "ou_a"), ("", ""), ("ou_b", "ou_a")):
-        resolved = chat_scopes.resolve(sender=sender, sender_kind=PrincipalKind.PERSON, operator_id=operator, config=config)
+        resolved = chat_scopes.resolve_scope(sender=sender, sender_kind=PrincipalKind.PERSON, operator_id=operator, config=config)
         assert (resolved.audience is ScopeAudience.OPERATOR) is is_operator_sender(sender, operator)
 
 
@@ -91,10 +91,13 @@ def test_the_stored_profile_switch_is_applied_at_load(monkeypatch: pytest.Monkey
     assert not session_routing.profile_isolation()
 
 
-def test_denied_tools_are_the_stored_content_readers() -> None:
+def test_group_denies_tools_that_can_return_private_content() -> None:
+    from looper.agents.ops import intents_recognize, task_hold
+
     assert session_visibility.OPERATOR_GROUP_DENIED_TOOLS == frozenset({
         session_search.TOOL_NAME, leads.LEADS_TOOL, *manager_vault.TOOL_NAMES, memory_propose.TOOL_NAME,
-        reminders.LIST, "looper_config_export", *attention_ack.TOOL_NAMES})
+        reminders.LIST, reminders.CANCEL, intents_recognize.TOOL_NAME, task_hold.TOOL.name,
+        "looper_config_export", *attention_ack.TOOL_NAMES, skill_proposals.TOOL_NAME})
     key = f"group:channel-lark:oc_x~{'a' * 16}"
     assert session_visibility.denied_tools(session_routing.parse_key_text(key), manager_id=DEFAULT_MANAGER_ID) == session_visibility.OPERATOR_GROUP_DENIED_TOOLS
     for other in ("main", "group:channel-lark:oc_x", "client:api:c1", "dm:channel-lark:oc_x"):

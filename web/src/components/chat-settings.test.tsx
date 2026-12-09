@@ -312,6 +312,16 @@ describe("Chat settings", () => {
     expect(puts).toHaveLength(3);
   });
 
+  it("says the ledger, metrics and turn context ship on", async () => {
+    await act(async () => root.render(<ChatSettingsSection />));
+    const text = container.textContent ?? "";
+    expect(text).toContain("默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。");
+    expect(text).toContain("默认打开。没有存过这一项时是开的。每轮记下回执");
+    expect(text).toContain("默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。");
+    expect(text).not.toContain("每轮上下文功能接入后");
+    expect(text).not.toContain("默认关闭。打开后开始登记");
+  });
+
   it("enables turn context alone and lists bots that cannot identify the operator", async () => {
     context.missing_operator_ids = [{ channel_id: "channel-example", name: "Example bot", channel_type: "lark" }];
     await act(async () => root.render(<ChatSettingsSection />));
@@ -416,7 +426,8 @@ describe("Chat settings", () => {
     const name = container.querySelector('input[placeholder="管家"]') as HTMLInputElement;
     expect(container.textContent).toContain("管家人格");
     expect(container.textContent).toContain("合计 0/600");
-    expect(container.textContent).toContain("可保存默认管家的人格设置；目前尚未用于提示词，后续接入后生效。");
+    expect(container.textContent).toContain("设置默认管家的称呼、语气与备注；保存后会随对话上下文生效");
+    expect(container.textContent).not.toContain("目前尚未用于提示词");
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "管家");
       name.dispatchEvent(new Event("input", { bubbles: true }));

@@ -1,6 +1,7 @@
 """Gate reminders through the delivery layer, on a real PostgreSQL: with ``delivery.enabled`` off nothing changes and
-nothing is recorded; on, every reminder is decided on (blocking: always sent, never counted) in its
-``proactive_deliveries`` row, under its post's key, once however often its post is tried, and the receipt follows;
+nothing is recorded; on, the first reminder of a gate is decided on as blocking (always sent, never counted) and
+every later reminder as ordinary proactive traffic that respects quiet hours and the daily cap, each in its
+``proactive_deliveries`` row under its post's key, once however often its post is tried, and the receipt follows;
 the courier does what a decision says; ``decide`` counts a direct chat's day in ``user.timezone`` and keeps a
 message's first decision.
 
@@ -133,6 +134,51 @@ def test_a_reminder_at_night_over_the_cap_still_goes(monkeypatch: pytest.MonkeyP
         row = dict(await pool.fetchrow(ROWS.replace("ORDER BY id", "WHERE source = 'gate_reminder'")))
         assert (row["chat"], row["chat_kind"], row["decision"], row["reason"], row["counted"], row["outcome"]) == (
             chat, "group" if group else "direct", "send", "urgent", False, "sent")
+
+    run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("when", "cap_full", "decision", "reason", "counted", "posts"), [
+    # 03:00 in the user's zone: the second reminder is ordinary proactive traffic and goes to the digest.
+    (datetime(2026, 11, 20, 3, 0, tzinfo=timezone.utc), False, "digest", "quiet_hours", False, 2),
+    # In working hours but the chat already had its day's counted messages: the daily cap holds it back.
+    (datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc), True, "digest", "daily_cap", False, 2),
+    # In working hours with room in the cap: it is sent and counted, unlike the blocking first reminder.
+    (datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc), False, "send", "within_limits", True, 3),
+])
+def test_from_the_second_reminder_on_quiet_hours_and_the_daily_cap_apply(
+        monkeypatch: pytest.MonkeyPatch, when: datetime, cap_full: bool, decision: str, reason: str,
+        counted: bool, posts: int) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents.gate_courier import GateCourier
+
+        chat_settings.set_delivery_enabled(True)
+        monkeypatch.setattr(chat_settings, "_timezone", "UTC")
+        await _task_with_gate(pool, origin="channel-lark", chat=LARK_USER, kind="user")
+        await _say("task-a", "step-g1", "reminder", "Still waiting for you (25 h): storage")
+        await _say("task-a", "step-g1", "reminder", "Still waiting for you (49 h): storage")
+        if cap_full:
+            for n in range(5):
+                await pool.execute(
+                    "INSERT INTO proactive_deliveries (dedupe_key, source, urgency, channel_id, chat, chat_kind, "
+                    "decision, reason, counted, local_date, decided_at) VALUES ($1, 'task_notice', 'normal', "
+                    "'channel-lark', $2, 'direct', 'send', 'within_limits', true, $3, now())",
+                    f"earlier:{n}", LARK_USER, when.date())
+        real_decide = delivery.decide
+        monkeypatch.setattr(delivery, "decide", lambda *args, **kwargs: real_decide(*args, **kwargs, now=when))
+        poster = _Poster()
+        await GateCourier(poster).run_once()
+        assert len(poster.posts) == posts  # the card and the first reminder always; the digested one never posts
+        rows = [dict(row) for row in await pool.fetch(
+            "SELECT urgency, decision, reason, counted, outcome FROM proactive_deliveries "
+            "WHERE source = 'gate_reminder' ORDER BY id")]
+        # The first reminder stays blocking (sent, not counted); from the second on the ordinary rules apply.
+        assert [(r["urgency"], r["decision"], r["reason"], r["counted"]) for r in rows] == [
+            ("blocking", "send", "urgent", False), ("normal", decision, reason, counted)]
+        assert [tuple(row) for row in await pool.fetch(
+            "SELECT kind, post_state FROM task_user_gate_messages ORDER BY id")] == [
+                ("opened", "sent"), ("reminder", "sent"),
+                ("reminder", "sent" if decision == "send" else "none")]
 
     run_db(test, monkeypatch)
 

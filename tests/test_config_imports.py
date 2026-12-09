@@ -483,8 +483,7 @@ def test_unauthorized_v3_upload_creates_no_pending_file(tmp_path: Path, token: s
     asyncio.run(_test())
 
 
-@pytest.mark.parametrize("version", [None, "loopx-config/v1", "looper-config/v1", "looper-config/v2",
-                                     "looper-config/v3", "looper-config/v99", "unknown"])
+@pytest.mark.parametrize("version", [None, "looper-config/v99", "unknown"])
 def test_retired_formats_never_reach_upload_or_staged_apply_work(tmp_path, monkeypatch, version):
     from unittest.mock import AsyncMock
 

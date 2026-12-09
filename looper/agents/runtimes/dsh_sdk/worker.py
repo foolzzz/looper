@@ -39,7 +39,7 @@ from .... import child_env
 from ... import dsh_plugin_switch, dsh_plugins, engine_options
 from ...agent_settings import AgentType
 from ...run_usage import Usage
-from .. import RuntimeUnsupported, dsh, dsh_runner, dsh_sdk_launch
+from .. import RuntimeUnsupported, anthropic_root, dsh, dsh_runner, dsh_sdk_launch
 from ..channel import DeliveryResult, Fork, RunStartError
 from ..dsh_sdk_composition import (
     IDENTITY_ENV_ALLOWED,
@@ -606,7 +606,7 @@ class SdkWorkerRuntime(dsh_runner.DshRunnerRuntime):
         # the key. The dsh process gets a per-session token over an inherited pipe, never the key.
         try:
             grant = self.manager.gateway.register(
-                session_id, upstream=policy.base_url, api_key=provider.api_key, model=policy.model,
+                session_id, upstream=anthropic_root(policy.base_url), api_key=provider.api_key, model=policy.model,
                 tools=MODEL_VISIBLE_TOOLS["worker"], turn_open=lambda: self.manager.turn_open(session_id),
                 max_requests=max_requests)
         except (OSError, ValueError, SdkError) as exc:

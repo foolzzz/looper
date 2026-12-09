@@ -18,11 +18,15 @@ final status from the Manager as before; the dashboard shows the task.
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..db import tasks as db_tasks
 from .acceptance_result import ResultEvidence
@@ -31,8 +35,23 @@ from .message import builtin_channel_id, is_lark, parse_channel_id
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
+# A stored step summary longer than this is not sent inline with the end notice; the notice states its length.
+LONG_RESULT_CHARS = 4000
+# Reading that summary must not hold the completion. Past this, the notice is the one with no stored result.
+LONG_RESULT_READ_SECONDS = 2
+# One completion turn may read several tasks. The whole read, not each task, stops after this.
+# Fact lines already added stay; a task not finished is sent as if it had no stored result.
+LONG_RESULT_TURN_SECONDS = 5
+PLANNER_NOTE_LEAD = "规划者的说明："
+_VERIFIED_SUMMARY = (
+    "SELECT result->>'summary' FROM task_steps WHERE task_id = $1 AND status = 'verified' "
+    "ORDER BY step_index DESC LIMIT 1"
+)
+_DELIVERED_HEADING = "## Delivered"
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
+
+logger = logging.getLogger(__name__)
 # The start of the second section of a Markdown summary: a heading line after the first line.
 _NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
 
@@ -156,6 +175,91 @@ def ends_task(status: str | None) -> bool:
     return isinstance(status, str) and status in db_tasks.PLANNER_END_STATUSES
 
 
+def long_result_fact(count: int, *, link: str | None, task_id: str) -> str:
+    """One code-written line: the stored result's length, that this message did not carry it, and where it is.
+
+    ``link`` is an address the reader can open. Without one, the line names the Looper task page together with
+    ``task_id`` and carries no address.
+    """
+    if link:
+        return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在任务页：{link}"
+    return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{task_id}）。"
+
+
+def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
+                          lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """``text`` with the fact line inserted, or ``text`` itself when there is nothing to say.
+
+    ``stored`` of None, not a string, or at most ``LONG_RESULT_CHARS`` returns ``text`` unchanged. Otherwise the fact
+    line goes immediately after a ``## Delivered`` heading line, or after the first line when there is none, and
+    ``lead`` follows it when ``lead`` is not None. Notice callers keep the default ``PLANNER_NOTE_LEAD``. A completion
+    turn passes ``lead=None``, so only the fact line is inserted: the rest of ``text`` is the manager's reply.
+    Everything already in ``text`` stays, in order.
+    """
+    if not isinstance(stored, str) or len(stored) <= LONG_RESULT_CHARS:
+        return text
+    lines = text.split("\n")
+    inserted = [long_result_fact(len(stored), link=link, task_id=task_id)]
+    if lead is not None:
+        inserted.append(lead)
+    for index, line in enumerate(lines):
+        if line == _DELIVERED_HEADING:
+            lines[index + 1:index + 1] = inserted
+            return "\n".join(lines)
+    lines[1:1] = inserted
+    return "\n".join(lines)
+
+
+def chat_fact_link(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
+    """The address a chat fact line may carry: ``task_link_line`` only when ``base`` is absolute ``http`` or ``https``.
+
+    A group chat still gets an address only from a public dashboard base. Any other base yields None, and the fact
+    line names the task page with the task id instead of an address a chat client cannot open.
+    """
+    if not isinstance(base, str) or not (base.startswith("http://") or base.startswith("https://")):
+        return None
+    return task_link_line(base, task_id, channel, group=group)
+
+
+def web_fact_link(base: str, task_id: str) -> str:
+    """The task page a web fact line names. A site-relative address is usable there."""
+    return task_link(base, task_id)
+
+
+async def load_verified_summary(task_id: str) -> str | None:
+    """The last verified step's stored summary. None when that step has none, or the read cannot finish.
+
+    The read is the last verified step itself (highest ``step_index``, status verified), not an earlier step whose
+    summary happens to be non-empty. It gives up after ``LONG_RESULT_READ_SECONDS``.
+    """
+    from ..db.connection import PoolNotInitializedError, get_pool
+
+    try:
+        async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
+            row = await get_pool().fetchrow(_VERIFIED_SUMMARY, task_id)
+    except (PoolNotInitializedError, TimeoutError):
+        return None
+    except Exception:
+        logger.warning("task %s: cannot read the stored step summary", task_id, exc_info=True)
+        return None
+    if row is None:
+        return None
+    text = row[0]
+    return text if isinstance(text, str) and text else None
+
+
+async def annotate_long_result(text: str, task_id: str, *, link: str | None,
+                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """The built notice or reply, with the long-result fact when this task's last verified summary is long.
+
+    ``lead`` defaults to ``PLANNER_NOTE_LEAD``. ``None`` inserts the fact line alone.
+    """
+    if not task_id:
+        return text
+    return with_long_result_fact(
+        text, await load_verified_summary(task_id), link=link, task_id=task_id, lead=lead)
+
+
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:
     """What a web chat session is told when its task ended: the summary (clipped to 2,000 characters around a
     marker that keeps its tail, the delivery summary appended once after it), or that the task was cancelled."""
@@ -189,20 +293,22 @@ def lead(summary: str | None) -> str:
 def notice_text(task_id: str, name: str, status: str, summary: str | None, *, channel: NotifyChannel,
                 dashboard_url: str = "", extra: str | None = None, delivery_summary: str | None = None,
                 group: bool = False, evidence: ResultEvidence | None = None) -> str:
-    """What ended and how, the start of its summary (or closing note), ``extra`` (where a worktree task's work is),
-    and the link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the
-    requirement; the task id when both are empty. In a group chat (``group``) the whole summary, which the people
-    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``)."""
+    """What ended and how, its summary (or closing note), ``extra`` (where a worktree task's work is), and the
+    link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the requirement; the
+    task id when both are empty. Group chats and direct chats at or below ``LONG_RESULT_CHARS`` carry the whole
+    summary; longer direct summaries clip to ``lead(summary)``. Links are omitted for loopback addresses and for
+    non-public dashboards in group chats (``task_link_line``)."""
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
     lines = [f"{head} · {shown}"]
-    if group:
-        # The persisted summary already ends with the delivery summary, which follows once below.
-        whole = (summary or "").strip()
-        if evidence is not None:
-            whole = whole.replace("\n\n" + evidence.section, "")
-        text = whole.removesuffix(delivery_summary).rstrip() if delivery_summary else whole
+    whole = (summary or "").strip()
+    if evidence is not None:
+        whole = whole.replace("\n\n" + evidence.section, "")
+    if delivery_summary:
+        whole = whole.removesuffix(delivery_summary).rstrip()
+    if group or len(whole) <= LONG_RESULT_CHARS:
+        text = whole
     else:
         text = lead(summary)
     if text:
@@ -218,10 +324,31 @@ def notice_text(task_id: str, name: str, status: str, summary: str | None, *, ch
     return "\n".join(lines)
 
 
+def _is_loopback(base: str) -> bool:
+    """Whether ``base`` points at a loopback or local-only address a remote/mobile chat client cannot open."""
+    if not isinstance(base, str) or not base:
+        return False
+    try:
+        host = (urlsplit(base).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "0.0.0.0", "::"} or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+
+
 def task_link_line(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
     """The line linking ``task_id``'s page in a message to ``channel``; None in a group chat when ``base`` is not a
-    public address: the people there cannot open the server's own."""
+    public address, or in any remote chat when ``base`` is a loopback address."""
     if group and not is_public(base):
+        return None
+    if _is_loopback(base):
         return None
     return link_line(task_link(base, task_id), channel)
 

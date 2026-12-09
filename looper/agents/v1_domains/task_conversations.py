@@ -13,7 +13,7 @@ RESULTS = {}
 OPERATIONS = (
     Operation("task_conversations.get", "POST", "/api/v1/task_conversations/get",
               "Read the work-mode setting.",
-              "Read the work-mode setting. It is disabled by default. Operator-only.",
+              "Read the work-mode setting. It is enabled by default; an explicit false turns it off. Operator-only.",
               _object({}, closed=True), VIEW, risk="read", operator_only=True,
               level=ActionLevel.INSIDE),  # reads only Looper's own setting
     Operation("task_conversations.update", "POST", "/api/v1/task_conversations/update",
@@ -23,7 +23,7 @@ OPERATIONS = (
               "instead of being refused. Max resident sets the task Manager process cap (1–20). "
               "manager_mcp lists the names of your own MCP servers (user scope only) the task Manager's "
               "direct session may load beside Looper's; it loads no others, and a name that is not configured "
-              "stops it from starting. Null restores defaults: disabled, off, 6 and none.",
+              "stops it from starting. Null restores defaults: enabled, off, 6 and none.",
               _object({"enabled": {"type": ["boolean", "null"]},
                        "manager_answers": {"type": ["boolean", "null"]},
                        "max_resident": {**_MAX, "type": ["integer", "null"]},
@@ -38,7 +38,7 @@ async def impact(server, operation, arguments, principal, headers):
         return None
     changes = []
     if "enabled" in arguments:
-        value = False if arguments["enabled"] is None else arguments["enabled"]
+        value = settings.DEFAULT_ENABLED if arguments["enabled"] is None else arguments["enabled"]
         changes.append(f"Set {settings.KEY} to {str(value).lower()}? "
                        "On, the dashboard can create draft tasks; nothing else changes yet.")
     if "manager_answers" in arguments:

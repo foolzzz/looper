@@ -714,6 +714,7 @@ def test_workflow_optional_job_conditions(event, ref, head, web, docs, canary, d
 ] + [{name: "skipped"} for name in ("changes", "agent-system")] + [
     {"darwin-kernel": "failure"},
     {"darwin-kernel": "cancelled"},
+    {"darwin-kernel": "abandoned"},
 ])
 def test_required_check_uses_actual_needs_results(tmp_path: Path, results) -> None:
     job = _workflow()["jobs"]["agent-system-result"]
@@ -721,7 +722,9 @@ def test_required_check_uses_actual_needs_results(tmp_path: Path, results) -> No
     all_results = {name: "success" for name in job["needs"]}
     all_results.update(results)
     step, = [item for item in job["steps"] if "run" in item]
+    (tmp_path / "scripts").symlink_to(ROOT / "scripts")
     env = os.environ.copy()
+    env.pop("GITHUB_STEP_SUMMARY", None)
     for name, expression in step["env"].items():
         if expression == "${{ needs.darwin-kernel.outputs.tests_started }}":
             env[name] = ""
@@ -733,10 +736,7 @@ def test_required_check_uses_actual_needs_results(tmp_path: Path, results) -> No
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
     expected = (
         all(all_results[name] == "success" for name in ("changes", "agent-system"))
-        and all(
-            value in (("success", "skipped", "cancelled") if dep == "darwin-kernel" else ("success", "skipped"))
-            for dep, value in all_results.items()
-        )
+        and all(value in ("success", "skipped") for value in all_results.values())
     )
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
 

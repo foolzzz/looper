@@ -1443,8 +1443,12 @@ class WorkerPool:
         ``guarded``: the control plane is giving up its lock without a planned stop (a lock it can no longer confirm,
         or a restart out of a long degraded state): records are written only under ``KeptRun.detach``'s guard, and
         launches still starting are not waited for (the exit's own deadline bounds the whole step)."""
+        def consume_exception(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()
+
         self._detaching_kept = True
-        starting = []
+        starting: list[tuple[str, asyncio.Task[bool]]] = []
         for wid, wp in list(self._active.items()):
             if not isinstance(wp.handle, KeptRun) or wid not in self._tasks:
                 continue
@@ -1452,25 +1456,29 @@ class WorkerPool:
             if launching is not None and launching[0] is wp.handle:
                 ready = launching[1]
                 if not ready.is_set():
-                    starting.append(asyncio.create_task(ready.wait()))
+                    starting.append((wid, asyncio.create_task(ready.wait())))
             elif wp.handle.state is KeptRunState.STARTING:
                 # No launch has begun: cancellation leaves the persisted step for re-dispatch.
                 self._tasks[wid].cancel()
         if guarded:
-            for waiting in starting:
+            for _, waiting in starting:
                 waiting.cancel()  # only the wait: the launch goes on, and the next start ends the run it made
+                waiting.add_done_callback(consume_exception)
         elif starting:
-            # Launch and channel.start have their own timeouts. Never cancel a launch that may
-            # already have spawned its child just because the detach transport budget expired.
-            await asyncio.gather(*starting)
+            # Bound the wait so a stuck launch never blocks hot-upgrade or shutdown indefinitely;
+            # cancel only the wait task (not the launch itself), leaving any unfinished launch to the caller.
+            _, pending = await asyncio.wait([waiting for _, waiting in starting], timeout=KEPT_DETACH_BUDGET_SEC)
+            if pending:
+                stuck = [wid for wid, waiting in starting if waiting in pending]
+                logger.warning("detach launch wait timed out after %.1fs; skipping unfinished launch(es): %s",
+                               KEPT_DETACH_BUDGET_SEC, ", ".join(stuck))
+                for waiting in pending:
+                    waiting.cancel()
+                    waiting.add_done_callback(consume_exception)
         deadline = asyncio.get_running_loop().time() + KEPT_DETACH_BUDGET_SEC
 
         def remaining():
             return max(0, deadline - asyncio.get_running_loop().time())
-
-        def consume_exception(task):
-            if not task.cancelled():
-                task.exception()
 
         # A completed run can still be announcing its offline seat after its recorder has closed.
         runs = [(wid, wp.handle, self._tasks[wid], self._recorders.get(wid)) for wid, wp in self._active.items()
@@ -2080,6 +2088,18 @@ class WorkerPool:
                     _task_step_log(envelope.payload.get("parent_task_id", ""), envelope.payload.get("task_id")),
                     len(self._active))
         await self._run_worker(envelope)
+
+    def _clear_launching_kept(self, worker_id: str, handle: RunHandle | None = None) -> None:
+        """Release a KeptRun's launch barrier so detach_kept never waits on a failed or replaced attempt."""
+        launching = self._launching_kept.get(worker_id)
+        if launching is not None and (handle is None or launching[0] is handle):
+            self._launching_kept.pop(worker_id, None)
+            launching[1].set()
+        wp = self._active.get(worker_id)
+        if wp is not None and (handle is None or wp.handle is handle):
+            if isinstance(wp.handle, KeptRun):
+                wp.keepable = False
+                wp.handle = None
 
     def _cleanup_worker(self, worker_id: str) -> None:
         if ready := self._input_ready.pop(worker_id, None):
@@ -2723,6 +2743,10 @@ class WorkerPool:
                     launch=launch, max_turns=max_turns, timeout_s=run_timeout, session_dir=session_dir,
                     tools=RoomTurnTools(self.room_ops, token) if token else None,
                     limits=self._run_limits(launch, project, parent_task_id))
+                if (wp := self._active.get(worker_id)) is not None:
+                    wp.keepable = False
+                    if isinstance(wp.handle, KeptRun):
+                        wp.handle = None
             else:
                 command = await asyncio.to_thread(run_command, launch.executable(self._config.claude_bin), cwd=work_dir,
                                       prompt_file=prompt_file, launch=launch, max_turns=max_turns,
@@ -2766,6 +2790,10 @@ class WorkerPool:
                                         confinement_host=self._confinement_host,
                                         task_budget_usd=execution.task_budget_usd if parent_task_id else None,
                                         label=f"worker {worker_id}")
+                    if (wp := self._active.get(worker_id)) is not None:
+                        wp.keepable = False
+                        if isinstance(wp.handle, KeptRun):
+                            wp.handle = None
         except (RuntimeUnsupported, OSError) as exc:
             if lesson_delivery:
                 await db_lesson_injection.abandon_injection(lesson_delivery["id"])
@@ -2915,6 +2943,15 @@ class WorkerPool:
                     # The run keeps its failure, plus why it ended; the Planner records the refusal from the result.
                     result = {**_with_refusal_code(result, refused_code), "fallback_refused": refused_code}
                 break
+            self._clear_launching_kept(ctx.worker_id, ctx.handle)
+            if (wp := self._active.get(ctx.worker_id)) is not None:
+                wp.keepable = False
+                if wp.handle is ctx.handle:
+                    wp.handle = None
+                wp.process = None
+            self._inputs.pop(ctx.worker_id, None)
+            if (ready := self._input_ready.get(ctx.worker_id)) is not None:
+                ready.clear()
             if isinstance(ctx.handle, KeptRun):
                 await asyncio.to_thread(ctx.handle.release)
             if ctx.handle is not None:
@@ -3158,6 +3195,7 @@ class WorkerPool:
                     if isinstance(handle, ProcessRun):
                         wp.process = handle.process
             except RuntimeUnsupported as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.abandon_injection(ctx.lesson_injection_id)
                 ctx.fallback_reason = "start_error"
@@ -3168,6 +3206,7 @@ class WorkerPool:
                 result = _verify_failed(error) if is_verify else _work_failed(error)
                 return await self._verification_result(ctx, result) if ctx.verification is not None else result
             except RunStartError as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.abandon_injection(ctx.lesson_injection_id)
                 from ..process_confinement import ConfinementError
@@ -3191,6 +3230,7 @@ class WorkerPool:
                     result["acp_write_policy"] = handle.launch_record.get("acp_write_policy")
                 return await self._verification_result(ctx, result) if ctx.verification is not None else result
             except BaseException as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.mark_uncertain(ctx.lesson_injection_id)
                 # Launch can fail after it has started a process. Stop it before
@@ -3723,6 +3763,10 @@ class WorkerPool:
             if check_task is not None:
                 await asyncio.gather(check_task, return_exceptions=True)
             self._inputs.pop(worker_id, None)
+            launching = self._launching_kept.get(worker_id)
+            if launching is not None and launching[0] is handle:
+                self._launching_kept.pop(worker_id, None)
+                launching[1].set()
             if not waited or ctx.verification is not None or runtime.type == "acp":
                 # Successful CLIs can leave children behind. End the whole run
                 # before the write monitor drains, including their final writes.

@@ -667,7 +667,7 @@ async def _vault_connection_guard(values: Mapping[str, Any]) -> None:
 async def _vault_operator(call: Call) -> None:
     from .service import operator_call
 
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "knowledge vault settings are operator-only")
 
 
@@ -800,6 +800,24 @@ def _effective(view: Mapping[str, Any]) -> dict[str, Any]:
     return effective
 
 
+# A files vault keeps the path the Manager already sees. obs-srv has no path: show the
+# backend, URL and scope (a root folder, or the whole vault). Never the token, its file, admin URL or probe.
+_MANAGER_VAULT_KEYS = ("configured", "path", "writable", "rules_file", "problem")
+_MANAGER_OBS_SRV_KEYS = ("configured", "backend", "obs_srv_url", "obs_srv_root", "obs_srv_scope",
+                         "writable", "rules_file", "problem")
+_MANAGER_VAULT_HIDDEN = ("obs_srv_token", "token", "token_configured", "obs_srv_token_file", "obs_srv_vault",
+                         "obs_srv_admin_url", "probe")
+
+
+def _knowledge_vault_for_manager(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The vault slice of the Manager's settings view. obs-srv shows the backend, URL and scope."""
+    keys = _MANAGER_OBS_SRV_KEYS if view.get("backend") == vault.OBS_SRV else _MANAGER_VAULT_KEYS
+    shown = {key: view[key] for key in keys if key in view}
+    for name in _MANAGER_VAULT_HIDDEN:
+        shown.pop(name, None)
+    return shown
+
+
 async def _view(call: Call) -> dict[str, Any]:
     from ..v1_domains import gateway
 
@@ -819,13 +837,12 @@ async def _view(call: Call) -> dict[str, Any]:
                 "roles": {role: {"set": _layer_set(entry["values"], profiles),
                                  "effective": _effective(entry["effective"]), "timeout_seconds": timeouts.get(role)}
                           for role, entry in view["roles"].items() if role in _TOOL_ROLES},
-                "knowledge_vault": {key: vault_view[key] for key in
-                                    ("configured", "path", "writable", "rules_file", "problem")}}
+                "knowledge_vault": _knowledge_vault_for_manager(vault_view)}
         if call.arguments.get("role") == AgentType.MANAGER.value and (session := await _manager_session(profiles, call.manager_id)):
             answer["manager_session"] = session
         from ..failures import FailureTyping, typing_mode
         from .service import operator_call
-        if await typing_mode() is FailureTyping.ACT and await operator_call(call.turn):
+        if await typing_mode() is FailureTyping.ACT and not call.turn.group and await operator_call(call.turn):
             from ..v1_domains import engine_settings
             answer["engine"] = await engine_settings.settings()
         return answer
@@ -972,7 +989,7 @@ async def _engine_operator(call: Call) -> None:
     from .service import operator_call
     if await typing_mode() is not FailureTyping.ACT:
         raise OpError(ErrorCode.CONFLICT, "engine settings in the Manager are available only while act is enabled")
-    if not await operator_call(call.turn):
+    if call.turn.group or not await operator_call(call.turn):
         raise OpError(ErrorCode.FORBIDDEN, "engine settings are operator-only")
 
 
@@ -988,5 +1005,5 @@ def engine_tool() -> Tool:
         "type": "object", "additionalProperties": False, "required": ["failure_typing"],
         "properties": {"failure_typing": {"type": ["string", "null"], "enum": ["off", "record", "act", None]}}}
     return replace(original, description=original.description +
-        " engine: operator-only failure_typing (off, record, act, or null for built-in off); view includes engine. "
+        " engine: operator-only failure_typing (off, record, act, or null for built-in record); view includes engine. "
         "Every engine change requires confirmation and leaving act drains failure waits to the Planner.", schema=schema)

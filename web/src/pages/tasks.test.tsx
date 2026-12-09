@@ -3,11 +3,12 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_STATUS_FILTERS, TasksPage } from "@/pages/tasks";
-import { fetchChatTargets, fetchTasks, fetchWorkflows, previewWorkflow, fetchProjectsList, type Workflow, type Project, type TaskInfo, type TasksPage as TaskPage } from "@/lib/api";
+import { deleteTask, fetchChatTargets, fetchTasks, fetchWorkflows, previewWorkflow, fetchProjectsList, stopTask, type Workflow, type Project, type TaskInfo, type TasksPage as TaskPage } from "@/lib/api";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
   fetchChatTargets: vi.fn(async () => []), fetchWorkflows: vi.fn(async () => []), previewWorkflow: vi.fn(), fetchTasks: vi.fn(), fetchProjectsList: vi.fn(), fetchManagers: vi.fn(async () => []),
+  stopTask: vi.fn(), deleteTask: vi.fn(),
 }));
 vi.mock("@/pages/task-detail", () => ({ TaskDetailRoute: () => <div>Task detail</div> }));
 vi.mock("@/components/agent-profiles", () => ({ AgentProfileSelect: ({ id, value, disabled }: { id: string; value: string; disabled?: boolean }) => <select id={id} value={value} disabled={disabled} onChange={() => {}}><option value={value}>{value}</option></select> }));
@@ -566,5 +567,41 @@ describe("task list polling and pagination", () => {
     await tick(3000);
     await finish(returned + 1, page([newest]));
     expect(rows()).toEqual(["newest"]);
+  });
+
+  it("locks row actions while pending and deletes an active task without a 500ms sleep, showing errors on failure", async () => {
+    await show();
+    const active = { ...first, task_id: "active-1", name: "Active task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    let finishStop!: () => void;
+    let rejectDelete!: (err: Error) => void;
+    const stopSpy = vi.mocked(stopTask).mockImplementationOnce(
+      () => new Promise((resolve) => { finishStop = () => resolve(undefined); }),
+    );
+    const deleteSpy = vi.mocked(deleteTask).mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectDelete = reject; }),
+    );
+
+    const deleteIconBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!;
+    await act(async () => { deleteIconBtn.click(); });
+    const confirmBtn = button("Confirm")!;
+    await act(async () => { confirmBtn.click(); });
+
+    // While stop is in flight, Confirm and Stop buttons are disabled and a second click is ignored.
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(button("Stop")!.disabled).toBe(true);
+    await act(async () => { confirmBtn.click(); });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // Resolving stop immediately invokes deleteTask without waiting for setTimeout(500).
+    await act(async () => { finishStop(); });
+    expect(deleteSpy).toHaveBeenCalledWith("active-1");
+
+    // Failing delete surfaces a visible alert instead of swallowing the error.
+    await act(async () => { rejectDelete(new Error("Delete refused by server")); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Delete refused by server");
+    expect(button("Confirm")!.disabled).toBe(false);
   });
 });

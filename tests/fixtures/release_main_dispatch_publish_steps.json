@@ -1,0 +1,106 @@
+[
+  {
+    "job": "release",
+    "step": {
+      "name": "Publish the release",
+      "run": "set -euo pipefail\nwheel=\"dist/looper-${TAG#v}-py3-none-any.whl\"\n[ -f \"$wheel\" ] || { echo \"::error::$wheel was not built\"; exit 1; }\n# A draft first: install.sh reads the latest published release, so it\n# never sees this one before its wheel and body are in place.\nif gh release view \"$TAG\" >/dev/null 2>&1; then\n  gh release edit \"$TAG\" --draft --title \"Looper $TAG\" --notes-file \"docs/releases/$TAG.md\"\n  gh release upload \"$TAG\" \"$wheel\" --clobber\nelse\n  gh release create \"$TAG\" \"$wheel\" --draft --verify-tag --title \"Looper $TAG\" --notes-file \"docs/releases/$TAG.md\"\nfi\ngh release view \"$TAG\" --json body --jq .body > readback.md\nsurfaces=()\nwhile IFS= read -r arg; do surfaces+=(\"$arg\"); done < <(scripts/release-surface-args.sh \"docs/releases/$TAG.surfaces\")\nuv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes readback.md \"${surfaces[@]}\"\ngh release view \"$TAG\" --json assets --jq '.assets[].name' | grep -qx \"$(basename \"$wheel\")\"\ngh release edit \"$TAG\" --draft=false --latest\n"
+    }
+  },
+  {
+    "job": "image",
+    "step": {
+      "env": {
+        "DIGEST": "${{ needs.decide.outputs.digest }}"
+      },
+      "if": "needs.decide.outputs.action == 'reattach'",
+      "name": "Point the version tag at the recorded digest",
+      "run": "set -euo pipefail\n[ -n \"$DIGEST\" ]\ndocker buildx imagetools create \\\n  --tag \"ghcr.io/foolzzz/looper:${TAG}\" \\\n  \"ghcr.io/foolzzz/looper@${DIGEST}\"\n"
+    }
+  },
+  {
+    "job": "image",
+    "step": {
+      "id": "push_amd64",
+      "if": "needs.decide.outputs.action == 'build'",
+      "name": "Build and push the amd64 image by digest",
+      "uses": "docker/build-push-action@v6",
+      "with": {
+        "annotations": "index:org.opencontainers.image.source=https://github.com/foolzzz/looper\nindex:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}\nmanifest:org.opencontainers.image.source=https://github.com/foolzzz/looper\nmanifest:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}\n",
+        "build-args": "DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}\nLOOPER_SOURCE=https://github.com/foolzzz/looper\nLOOPER_REVISION=${{ steps.meta.outputs.revision }}\nLOOPER_VERSION=${{ env.VERSION }}\n",
+        "build-contexts": "wheel=dist/wheel\n",
+        "cache-from": "type=gha,scope=docker-release-runtime",
+        "cache-to": "type=gha,mode=max,scope=docker-release-runtime",
+        "context": ".",
+        "outputs": "type=image,name=ghcr.io/foolzzz/looper,push-by-digest=true,name-canonical=true,push=true",
+        "platforms": "linux/amd64",
+        "provenance": "mode=min",
+        "sbom": false,
+        "target": "runtime"
+      }
+    }
+  },
+  {
+    "job": "image",
+    "step": {
+      "id": "push_arm64",
+      "if": "needs.decide.outputs.action == 'build'",
+      "name": "Build and push the arm64 image by digest",
+      "uses": "docker/build-push-action@v6",
+      "with": {
+        "annotations": "index:org.opencontainers.image.source=https://github.com/foolzzz/looper\nindex:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}\nmanifest:org.opencontainers.image.source=https://github.com/foolzzz/looper\nmanifest:org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}\n",
+        "build-args": "DEPS_EXCLUDE_NEWER=${{ steps.meta.outputs.deps_exclude_newer }}\nLOOPER_SOURCE=https://github.com/foolzzz/looper\nLOOPER_REVISION=${{ steps.meta.outputs.revision }}\nLOOPER_VERSION=${{ env.VERSION }}\n",
+        "build-contexts": "wheel=dist/wheel\n",
+        "cache-from": "type=gha,scope=docker-release-runtime",
+        "cache-to": "type=gha,mode=max,scope=docker-release-runtime",
+        "context": ".",
+        "outputs": "type=image,name=ghcr.io/foolzzz/looper,push-by-digest=true,name-canonical=true,push=true",
+        "platforms": "linux/arm64",
+        "provenance": "mode=min",
+        "sbom": false,
+        "target": "runtime"
+      }
+    }
+  },
+  {
+    "job": "image",
+    "step": {
+      "env": {
+        "GH_TOKEN": "${{ github.token }}",
+        "REVISION": "${{ steps.revision.outputs.revision }}"
+      },
+      "id": "publish_index",
+      "if": "needs.decide.outputs.action == 'build'",
+      "name": "Point the version tag at the accepted index",
+      "run": "set -euo pipefail\ndigest=\"$(python3 release-tools/scripts/release/image_release.py publish-index \\\n  --manifest \"$RUNNER_TEMP/index.json\" \\\n  --tag \"$TAG\" \\\n  --accepted \"$RUNNER_TEMP/accepted.json\")\"\n[ -n \"$digest\" ]\nmkdir -p recorded-image\nDIGEST=\"$digest\" python3 - <<'PY'\nimport json\nimport os\nfrom pathlib import Path\n\naccepted = json.loads(\n    Path(os.environ[\"RUNNER_TEMP\"], \"accepted.json\").read_text(encoding=\"utf-8\")\n)\nrecord = {\n    \"index\": os.environ[\"DIGEST\"],\n    \"revision\": os.environ[\"REVISION\"],\n    \"workflow\": \".github/workflows/release.yml\",\n    \"event\": os.environ[\"GITHUB_EVENT_NAME\"],\n    \"ref\": \"refs/tags/\" + os.environ[\"TAG\"],\n    \"execution_ref\": os.environ[\"GITHUB_REF\"],\n    \"execution_sha\": os.environ[\"GITHUB_SHA\"],\n    \"platforms\": {\n        name: item[\"digest\"] for name, item in accepted[\"platforms\"].items()\n    },\n}\nPath(\"recorded-image\", \"publication.json\").write_text(\n    json.dumps(record), encoding=\"utf-8\"\n)\nPY\necho \"digest=${digest}\" >> \"$GITHUB_OUTPUT\"\n"
+    }
+  },
+  {
+    "job": "publish",
+    "step": {
+      "name": "Record the draft when the release is missing or already a draft",
+      "run": "set -euo pipefail\nwheel=\"dist/looper-${TAG#v}-py3-none-any.whl\"\n[ -f \"$wheel\" ]\n# A draft first: install.sh reads the newest published release, so it\n# never sees this one before its wheel and body are in place.\n# An already published release stays published.\nif gh release view \"$TAG\" >/dev/null 2>&1; then\n  draft=\"$(gh release view \"$TAG\" --json isDraft --jq .isDraft)\"\n  if [ \"$draft\" = \"true\" ]; then\n    gh release edit \"$TAG\" --draft --title \"Looper $TAG\" --notes-file \"docs/releases/$TAG.md\"\n  fi\n  gh release upload \"$TAG\" \"$wheel\" --clobber\nelse\n  gh release create \"$TAG\" \"$wheel\" --draft --verify-tag --title \"Looper $TAG\" --notes-file \"docs/releases/$TAG.md\"\nfi\n"
+    }
+  },
+  {
+    "job": "publish",
+    "step": {
+      "name": "Read the release back",
+      "run": "set -euo pipefail\nwheel=\"dist/looper-${TAG#v}-py3-none-any.whl\"\ngh release view \"$TAG\" --json body --jq .body > readback.md\nsurfaces=()\nwhile IFS= read -r arg; do surfaces+=(\"$arg\"); done < <(scripts/release-surface-args.sh \"docs/releases/$TAG.surfaces\")\nuv run --extra test python examples/release/release-readiness-doc-smoke.py --release-notes readback.md \"${surfaces[@]}\"\ngh release view \"$TAG\" --json assets --jq '.assets[].name' | grep -qx \"$(basename \"$wheel\")\"\n"
+    }
+  },
+  {
+    "job": "publish",
+    "step": {
+      "name": "Publish the GitHub release",
+      "run": "set -euo pipefail\nif [ \"$PROMOTE\" = \"move\" ]; then\n  gh release edit \"$TAG\" --draft=false --latest\nelif [ \"$PROMOTE\" = \"keep\" ]; then\n  gh release edit \"$TAG\" --draft=false --latest=false\nelse\n  echo \"::error::refusing to publish without a plan for the mutable tag\"\n  exit 1\nfi\n"
+    }
+  },
+  {
+    "job": "promote",
+    "step": {
+      "if": "steps.recheck.outputs.promote == 'move'",
+      "name": "Promote latest",
+      "run": "set -euo pipefail\n[ -n \"$DIGEST\" ]\ndocker buildx imagetools create \\\n  --tag \"ghcr.io/foolzzz/looper:latest\" \\\n  \"ghcr.io/foolzzz/looper@${DIGEST}\"\n"
+    }
+  }
+]

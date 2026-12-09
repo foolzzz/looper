@@ -42,6 +42,9 @@ class CocoRuntime(CodexRuntime):
     read_only = ReadOnly.SANDBOX
     can_fork_consult = False
     provider_env_owned = frozenset({"TRAE_HOME", "TRAECLI_HOME"})
+    probe_env_vars = ("TRAE_BASE_URL", "OPENAI_BASE_URL")
+    default_probe_url = "https://api.trae.ai"
+    oauth_probe_url = "https://api.trae.ai"
 
     def auth_kinds_for(self, launcher: Launcher) -> frozenset[AuthKind]:
         return self.auth_kinds
