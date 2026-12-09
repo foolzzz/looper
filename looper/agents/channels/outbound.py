@@ -406,7 +406,9 @@ class Gateway:
         tasks = [item.task for item in self._edits.values() if item.task is not None and not item.task.done()]
         await cancel_tasks(tasks)
         self._edits.clear()
-        self._edit_last_at.clear()
+        edit_last_at = getattr(self, "_edit_last_at", None)
+        if edit_last_at is not None:
+            edit_last_at.clear()
 
     async def edit(self, message_id: str, call_with_text):
         if self.breaker.probe_in_flight or (self.breaker.state == 'open' and
