@@ -25,7 +25,6 @@ import {
   fetchSchedule,
   fetchManagers,
   fetchTasks,
-  fetchTaskDetail,
   deleteTask,
   stopTask,
   startTask,
@@ -41,6 +40,7 @@ import {
   type TaskRole,
   type ManagerInfo,
 } from "@/lib/api";
+import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { V1Error } from "@/lib/v1";
 import { useProjects } from "@/lib/use-projects";
 import { AgentProfileSelect } from "@/components/agent-profiles";
@@ -261,33 +261,8 @@ function withOlder(newest: TaskInfo[], current: TaskInfo[]): TaskInfo[] {
   return [...newest, ...current.filter((t) => !shown.has(t.task_id) && isOlder(t, last))];
 }
 
-/** Wait for an active task to finish stopping after `stopTask` only when `deleteTask` reports it is still active. */
-const DELETE_STOP_POLL_MS = 200;
-const DELETE_STOP_MAX_POLLS = 25;
-
 function isTaskStillActiveError(err: unknown): boolean {
   return err instanceof V1Error && err.status === 400 && /stop the task before deleting/i.test(err.message);
-}
-
-async function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return false;
-  return new Promise((resolve) => {
-    const onAbort = () => { clearTimeout(timer); resolve(false); };
-    const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(true); }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function waitForTaskInactive(taskId: string, signal: AbortSignal): Promise<boolean> {
-  for (let attempt = 0; attempt < DELETE_STOP_MAX_POLLS; attempt += 1) {
-    if (signal.aborted) return false;
-    const detail = await fetchTaskDetail(taskId, signal);
-    if (!isActiveTask(detail)) return true;
-    if (!(await sleepAbortable(DELETE_STOP_POLL_MS, signal))) return false;
-  }
-  if (signal.aborted) return false;
-  const detail = await fetchTaskDetail(taskId, signal);
-  return !isActiveTask(detail);
 }
 
 export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
@@ -551,33 +526,38 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
 
   const handleDelete = async (taskId: string) => {
     if (!beginTaskAction(taskId)) return;
+    const signal = actionsAbort.current?.signal;
+    if (!signal || signal.aborted) {
+      endTaskAction(taskId);
+      return;
+    }
     setActionError("");
     try {
       const task = tasks.find((t) => t.task_id === taskId);
       const stoppedFirst = Boolean(task && isActiveTask(task));
       if (stoppedFirst) {
         await stopTask(taskId);
+        if (signal.aborted) return;
       }
       try {
         await deleteTask(taskId);
       } catch (err) {
+        if (signal.aborted) return;
         if (!stoppedFirst || !isTaskStillActiveError(err)) throw err;
-        const signal = actionsAbort.current?.signal;
-        if (!signal || signal.aborted) return;
         const settled = await waitForTaskInactive(taskId, signal);
         if (signal.aborted) return;
         if (!settled) throw new Error("Task is still stopping; try deleting again in a moment.");
         await deleteTask(taskId);
       }
-      if (actionsAbort.current?.signal.aborted) return;
+      if (signal.aborted) return;
       setConfirmDelete(null);
       setTasks((current) => current.filter((t) => t.task_id !== taskId));
       load();
     } catch (err) {
-      if (actionsAbort.current?.signal.aborted) return;
+      if (signal.aborted) return;
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!actionsAbort.current?.signal.aborted) endTaskAction(taskId);
+      if (!signal.aborted) endTaskAction(taskId);
     }
   };
 

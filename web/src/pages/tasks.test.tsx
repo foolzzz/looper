@@ -634,6 +634,77 @@ describe("task list polling and pagination", () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
+  it("aborts active-task delete polling cleanly on unmount without calling load or a second delete", async () => {
+    await show();
+    const active = { ...first, task_id: "active-unmount", name: "Unmount task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    let rejectDetail!: (err: Error) => void;
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+    vi.mocked(fetchTaskDetail).mockImplementationOnce((_taskId, signal) => {
+      capturedSignal = signal;
+      return new Promise((_resolve, reject) => { rejectDetail = reject; });
+    });
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+    expect(fetchTaskDetail).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    const loadsBeforeUnmount = requests.length;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      act(() => { root.unmount(); });
+      expect(capturedSignal?.aborted).toBe(true);
+      // Late abort rejection after unmount must not trigger state updates or load().
+      await act(async () => { rejectDetail(new DOMException("Aborted", "AbortError")); });
+      await tick(1000);
+      expect(deleteTask).toHaveBeenCalledTimes(1);
+      expect(requests.length).toBe(loadsBeforeUnmount);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      root = createRoot(container);
+    }
+  });
+
+  it("surfaces a timeout alert without retrying delete when an active task stays active", async () => {
+    await show();
+    const active = { ...first, task_id: "active-timeout", name: "Stuck task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+    vi.mocked(fetchTaskDetail).mockResolvedValue({ ...active, status: "running", group: "in_progress" } as unknown as TaskDetail);
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    await tick(6000);
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Task is still stopping");
+    expect(button("Confirm")!.disabled).toBe(false);
+  });
+
+  it("surfaces stopTask errors during active-task delete and never calls deleteTask", async () => {
+    await show();
+    const active = { ...first, task_id: "active-stop-fail", name: "Unstoppable task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockRejectedValueOnce(new Error("Stop rejected by server"));
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    expect(stopTask).toHaveBeenCalledWith("active-stop-fail");
+    expect(deleteTask).not.toHaveBeenCalled();
+    expect(fetchTaskDetail).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Stop rejected by server");
+    expect(button("Confirm")!.disabled).toBe(false);
+  });
+
   it("guards Start and Stop against duplicate clicks while pending and surfaces stop errors", async () => {
     await show("status=all");
     const stoppedTask = { ...first, task_id: "stopped-1", name: "Stopped task", status: "stopped", group: "attention" as const };
