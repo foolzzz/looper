@@ -5,7 +5,7 @@
   "launch_args": "12a8b49c3065c1f2eef30b6a2e944ffef6f62862e9c57419aa6b2fa810a8ab7c",
   "session": "main",
   "state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  "system_prompt": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+  "system_prompt": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
   "tool_schemas": "18cc584d87538514ee727d465f4d60450ccd8be0d3fb4a275fce6d46f8b75033",
   "tools": "a39ef93827947c8e55b046677bc3de06dd4837c41fc5f65ead3b7b4db74ccd10"
  },
@@ -15,7 +15,7 @@
   "launch_args": "12a8b49c3065c1f2eef30b6a2e944ffef6f62862e9c57419aa6b2fa810a8ab7c",
   "session": "main",
   "state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  "system_prompt": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+  "system_prompt": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
   "tool_schemas": "18cc584d87538514ee727d465f4d60450ccd8be0d3fb4a275fce6d46f8b75033",
   "tools": "a39ef93827947c8e55b046677bc3de06dd4837c41fc5f65ead3b7b4db74ccd10"
  },
@@ -25,7 +25,7 @@
   "launch_args": "12a8b49c3065c1f2eef30b6a2e944ffef6f62862e9c57419aa6b2fa810a8ab7c",
   "session": "main",
   "state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-  "system_prompt": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+  "system_prompt": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
   "tool_schemas": "18cc584d87538514ee727d465f4d60450ccd8be0d3fb4a275fce6d46f8b75033",
   "tools": "a39ef93827947c8e55b046677bc3de06dd4837c41fc5f65ead3b7b4db74ccd10"
  }

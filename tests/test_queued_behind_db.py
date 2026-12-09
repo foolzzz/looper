@@ -36,7 +36,7 @@ _PREVIOUS = {"v", "origin", "chat", "received_at", "ack", "ack_ms", "first_reply
 # code this branch does not change. ``--settings`` embeds parent directories and the home directory, so
 # that argument is ``<settings>``; the executable is ``<claude>``. The prompt file keeps its content hash.
 # The completion turn and the user turn that follows it share this command.
-_MAIN_SYSTEM_PROMPT_SHA256 = "ddfc62dff9d35159928464ab5b2551bf02c872e1fce00b5ef5784191bbfcac3e"
+_MAIN_SYSTEM_PROMPT_SHA256 = "20a6d6fefd64aa238ed3ac191b2a2eccbdb2b005c514c25a9539de243c2e92c6"
 _MAIN_COMMAND = [
     "<claude>",
     "--print",
@@ -53,7 +53,7 @@ _MAIN_COMMAND = [
     "--settings",
     "<settings>",
     "--system-prompt-file",
-    "<root>/.local/prompts/ddfc62dff9d35159928464ab5b2551bf02c872e1fce00b5ef5784191bbfcac3e.md",
+    "<root>/.local/prompts/20a6d6fefd64aa238ed3ac191b2a2eccbdb2b005c514c25a9539de243c2e92c6.md",
     "--system-prompt-snapshot",
     "off",
     "--dangerously-skip-permissions",

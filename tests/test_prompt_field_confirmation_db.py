@@ -905,3 +905,35 @@ def test_restore_confirmations_preserves_outside_at_ask_baseline(
         assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
 
     run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("with_leads", [False, True], ids=["no-leads", "session-leads-marked"])
+def test_restore_confirmations_handles_legacy_card_missing_outside_at_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_leads: bool,
+) -> None:
+    async def enabled() -> bool:
+        return True
+
+    monkeypatch.setattr(card_actions, "enabled", enabled)
+
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # Strip outside_at_ask to simulate a card created before this field existed.
+        await pool.execute("UPDATE card_actions SET payload = payload - 'outside_at_ask' WHERE subject = $1",
+                           asked["confirmation_id"])
+        if with_leads:
+            await agent_sessions.set_leads_session("manager", chat.session, pool=pool)
+        restarted = _Web(tmp_path, monkeypatch)
+        assert await restarted.ops.restore_confirmations() == 1
+        (answer,) = await restarted.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        if with_leads:
+            assert _error(answer) == "expired" and "outside content" in answer["error"]["message"], answer
+            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 1
+        else:
+            assert answer["status"] == "ok", answer
+            assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
+
+    run_db(test, monkeypatch)

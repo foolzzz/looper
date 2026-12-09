@@ -742,6 +742,7 @@ class ManagerOps:
                                                          "message; tell the user what you would do instead")
             if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
+            leads_seq_at_ask = self._leads_seq
             outside = (await self._outside_content(turn)
                        if risk is not Risk.READ and (tool.name in PROMPT_TEXT_TOOLS or tool.name == attention_ack_tools.ACK_TOOL)
                        else ())
@@ -756,7 +757,7 @@ class ManagerOps:
                     raise _OperatorOnly(turn)
                 pending = self._ask(tool, arguments, impact, turn, confirmation=call.confirmation,
                                     session_key=resolved_session,
-                                    outside_at_ask=outside, leads_seq_at_ask=self._leads_seq)
+                                    outside_at_ask=outside, leads_seq_at_ask=leads_seq_at_ask)
                 await self._card(pending, turn)
                 action_id = await self._record(turn, tool, arguments, risk, "needs_confirmation",
                                                confirmation_id=pending.id)
@@ -952,6 +953,12 @@ class ManagerOps:
             del self._pending[turn.chat_key]
             self._lapse(pending)
             raise _NotInitiator(turn)
+        if pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.EXPIRED, f"confirmation {confirmation_id} lapsed: it is valid for "
+                                             f"{CONFIRMATION_TTL_SECONDS // 60} minutes in a user turn after it was "
+                                             "asked; run the tool again to ask again")
         self.cancel_confirmation(turn.chat_key)
         result = {"confirmation_id": confirmation_id, "status": "cancelled"}
         await self._record(turn, CONFIRM, {"confirmation_id": confirmation_id, "action": "cancel"}, Risk.READ, "ok",
@@ -980,6 +987,12 @@ class ManagerOps:
             self._lapse(pending)
             raise OpError(ErrorCode.FORBIDDEN,
                           f"confirmation {confirmation_id} cannot be held in a turn that read outside content; "
+                          "run the tool again to ask the user")
+        if pending.turn_wrote:
+            del self._pending[turn.chat_key]
+            self._lapse(pending)
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"confirmation {confirmation_id} cannot be held in a turn that already made changes; "
                           "run the tool again to ask the user")
         if pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS:
             del self._pending[turn.chat_key]
