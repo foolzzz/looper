@@ -666,12 +666,17 @@ class SpawnService:
             return moved or await agent_spawns.get(spawn_id, pool=self.pool)
         task_id = row["task_id"]
         self._mark_cancelling(task_id, spawn_id)
+        clear_active = state is SpawnState.CANCELLING
         try:
             if state is SpawnState.ASKING:
                 row = await agent_spawns.move(spawn_id, SpawnState.CANCELLING, expect=state,
                                                cancel_reason=reason.value, pool=self.pool)
                 if row is None:
-                    return await agent_spawns.get(spawn_id, pool=self.pool)
+                    latest = await agent_spawns.get(spawn_id, pool=self.pool)
+                    if latest is None or SpawnState(latest["state"]) in FINISHED:
+                        clear_active = True
+                    return latest
+                clear_active = True
             await self._end_process(row)
             cost = 0.0
             if row["child_record_id"]:
@@ -688,7 +693,8 @@ class SpawnService:
             return moved or await agent_spawns.get(spawn_id, pool=self.pool)
         finally:
             self._clear_cancelling(task_id, spawn_id)
-            self._clear_active(task_id, spawn_id)
+            if clear_active:
+                self._clear_active(task_id, spawn_id)
 
     async def cascade(self, *, reason: CancelReason, task_id: str | None = None,
                       parent_record_id: int | None = None, step_id: str | None = None) -> None:

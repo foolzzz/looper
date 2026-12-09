@@ -60,7 +60,6 @@ from .chat_routing import ChatResolver, RouteAction, RouteDecision, observe_chat
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
 from .telegram_inbox import TelegramInbox
 from .outbound import Gateway, Outbox, OutboundProtocol, OutboxSource, derived_key
-from .. import chat_settings
 
 logger = logging.getLogger(__name__)
 

@@ -200,22 +200,3 @@ async def conversation_window(
         "SELECT max(seq) FROM activity WHERE task_id = $1 AND kind = ANY($2::text[])",
         task_id, list(CONVERSATION_KINDS))
     return _window(rows, limit, latest)
-
-
-async def list_conversation(
-    task_id: str,
-    *,
-    pool: asyncpg.Pool | None = None,
-) -> list[dict[str, Any]]:
-    """Get conversation-relevant activity for a task (text, phase, error)."""
-    pool = pool or get_pool()
-    rows = await pool.fetch(
-        """
-        SELECT seq, worker, kind, summary, created_at
-        FROM activity
-        WHERE task_id = $1 AND kind IN ('text', 'phase', 'error', 'user_message')
-        ORDER BY seq ASC
-        """,
-        task_id,
-    )
-    return [dict(r) for r in rows]

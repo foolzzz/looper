@@ -145,11 +145,6 @@ function described(task: TaskDetail): { state: string; errorDetail: string } {
   return { state: "还没有状态", errorDetail: "" };
 }
 
-/** One sentence of the task's current wait, from fields the task detail already carries. */
-export function nowState(task: TaskDetail): string {
-  return described(task).state;
-}
-
 export function nowCopy(task: TaskDetail, messages: WorkPaneMessage[]): NowCopy {
   const gates = (task.gates ?? []).filter(isGateShown);
   const describedState = described(task);

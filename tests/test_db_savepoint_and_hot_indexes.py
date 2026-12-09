@@ -130,7 +130,7 @@ def test_memory_write_attempt_runs_git_outside_db_transaction_and_pool(monkeypat
         state["state"] = "written"
 
     monkeypatch.setattr(memory_write.store, "get", fake_store_get)
-    monkeypatch.setattr(memory_write.vault, "load", fake_vault_load)
+    monkeypatch.setattr(memory_write.vault, "load_any", fake_vault_load)
     monkeypatch.setattr(memory_write.memory_settings, "stored", fake_stored)
     monkeypatch.setattr(memory_write.model, "check_settings", lambda raw, cfg: settings)
     monkeypatch.setattr(memory_write, "_write", fake_write)
@@ -426,6 +426,115 @@ def test_subscriptions_reset_cursor_after_polls_lock_outside_transaction(monkeyp
         asyncio.run(subscriptions.reset_cursor_after(conn, "sched-1", NOW, wait=0.0))
     assert not any(name == "tx_begin" or name == "for_update" for name, _ in log)
 
+    # Caller already inside a transaction: uses a nested savepoint so an SQL error rolls back cleanly
+    # and finally: unlock() runs without hitting an aborted transaction.
+    log.clear()
+    conn._in_tx = True
+    monkeypatch.setattr(ms, "try_lock", AsyncMock(return_value=True))
+
+    async def fail_on_update(sql, *args):
+        log.append(("update_cursor_fail", conn._in_tx))
+        raise RuntimeError("synthetic sql failure")
+
+    monkeypatch.setattr(conn, "execute", fail_on_update)
+    with pytest.raises(RuntimeError, match="synthetic sql failure"):
+        asyncio.run(subscriptions.reset_cursor_after(conn, "sched-1", NOW, wait=5.0))
+    assert ("tx_begin", True) in log
+    assert ("tx_commit", True) in log
+    assert log[-1][0] == "unlock"
+
+
+def test_schedules_reset_cursor_polls_source_lock_outside_transaction(monkeypatch):
+    """schedules.reset_cursor acquires a non-transactional connection so source-lock polling never runs in_tx."""
+    from looper.agents import schedules as agent_schedules
+    from looper.db import message_stream as ms, schedules as db_schedules
+
+    events: list[tuple[str, bool]] = []
+    attempts = [0]
+
+    class _Conn:
+        def __init__(self):
+            self._in_tx = False
+
+        def is_in_transaction(self) -> bool:
+            return self._in_tx
+
+        @asynccontextmanager
+        async def transaction(self):
+            self._in_tx = True
+            events.append(("tx_begin", self._in_tx))
+            try:
+                yield
+            finally:
+                events.append(("tx_end", self._in_tx))
+                self._in_tx = False
+
+        async def fetchval(self, sql, *args):
+            if "FOR UPDATE" in sql:
+                events.append(("sub_for_update", self._in_tx))
+                return "src-1"
+            if "SELECT source_id FROM subscriptions" in sql:
+                events.append(("read_source", self._in_tx))
+                return "src-1"
+            if "committed_seq" in sql:
+                return 10
+            if "min(seq)" in sql:
+                return 6
+            if "count(*)" in sql:
+                return 5
+            return None
+
+        async def execute(self, sql, *args):
+            events.append(("update_cursor", self._in_tx))
+            return "UPDATE 1"
+
+    conn = _Conn()
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield conn
+
+    row = {"id": "sched-1", "kind": "subscription", "subscription": {"window": "cursor"}}
+
+    async def fake_get_schedule(schedule_id, *, pool=None):
+        events.append(("get_schedule", pool.is_in_transaction()))
+        return row
+
+    async def fake_lock_schedule(c, schedule_id):
+        events.append(("lock_schedule", c.is_in_transaction()))
+        return row
+
+    async def fake_open_runs(c, schedule_id):
+        events.append(("open_runs", c.is_in_transaction()))
+        return []
+
+    async def fake_try_lock(c, source_id):
+        events.append(("try_lock", c.is_in_transaction()))
+        attempts[0] += 1
+        return attempts[0] >= 2
+
+    async def fake_unlock(c, source_id):
+        events.append(("unlock", c.is_in_transaction()))
+
+    monkeypatch.setattr(agent_schedules.db_connection, "get_pool", lambda: _Pool())
+    monkeypatch.setattr(db_schedules, "get_schedule", fake_get_schedule)
+    monkeypatch.setattr(db_schedules, "lock_schedule", fake_lock_schedule)
+    monkeypatch.setattr(db_schedules, "open_runs", fake_open_runs)
+    monkeypatch.setattr(ms, "try_lock", fake_try_lock)
+    monkeypatch.setattr(ms, "unlock", fake_unlock)
+    monkeypatch.setattr(subscriptions.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(agent_schedules, "_schedule_answer", AsyncMock(return_value={"id": "sched-1"}))
+
+    result = asyncio.run(agent_schedules.reset_cursor("sched-1", NOW - timedelta(minutes=5)))
+    assert result == {"id": "sched-1", "cursor": {"cursor_seq": 5, "committed_seq": 10, "events_after": 5}}
+    # Source-lock polling happened outside any transaction, while lock_schedule ran inside the inner tx.
+    lock_polls = [e for e in events if e[0] == "try_lock"]
+    assert len(lock_polls) == 2 and all(in_tx is False for _, in_tx in lock_polls)
+    assert ("lock_schedule", True) in events
+    assert events.index(("tx_begin", True)) > max(i for i, e in enumerate(events) if e[0] == "try_lock")
+    assert events[-1] == ("unlock", False)
+
 
 def test_connection_pool_max_size_and_acquire_timeout_configuration(monkeypatch):
     created: list[dict] = []
@@ -670,6 +779,8 @@ def test_housekeeping_batched_prune_helpers_and_loop(monkeypatch, tmp_path):
     assert "t.schedule_id IS NOT NULL" in select_sql
     assert "NOT EXISTS (SELECT 1 FROM schedule_runs sr WHERE sr.task_id = t.id)" in select_sql
     assert "NOT EXISTS (SELECT 1 FROM schedules s WHERE s.planner_session_task_id = t.id)" in select_sql
+    assert "NOT EXISTS (SELECT 1 FROM task_worktrees tw WHERE tw.task_id = t.id AND tw.state = 'active')" in select_sql
+    assert "NOT EXISTS (SELECT 1 FROM step_workspaces sw WHERE sw.task_id = t.id AND sw.removed_at IS NULL)" in select_sql
     assert "FOR UPDATE SKIP LOCKED" in select_sql and "LIMIT $2" in select_sql
     assert select_args == (before, 100)
     delete_tables = [sql.split()[2] for sql, _ in executed[1:]]
@@ -802,3 +913,71 @@ def test_vault_obs_srv_reuses_client_ignores_proxy_env_and_closes_cleanly(monkey
     finally:
         server.server.shutdown()
         server.server.server_close()
+
+
+@pytest.mark.parametrize("exc_cls", [TimeoutError, ConnectionError])
+def test_memory_write_attempt_does_not_block_on_transient_db_error_in_still_writing(
+    monkeypatch, tmp_path: Path, exc_cls: type[OSError],
+):
+    """Transient DB TimeoutError/ConnectionError (subclasses of OSError) in still_writing() propagate for reconcile."""
+    from looper.agents import memory_model as model, memory_settings
+
+    repo = tmp_path / "vault-repo"
+    repo.mkdir()
+    config = SimpleNamespace(backend="files", path=repo)
+    settings = SimpleNamespace(branch="main")
+    candidate_row = {
+        "id": 7,
+        "state": "writing",
+        "attempts": 1,
+        "revision": 1,
+        "confirmed_hash": "hash-1",
+        "confirmed_event_id": 99,
+        "kind": "preference",
+    }
+    snapshot = {"candidate": candidate_row, "revision": {"changes": []}, "sources": []}
+
+    class _TxConn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def fetch(self, sql, *args):
+            return []
+
+        async def fetchrow(self, sql, *args):
+            if "FROM memory_candidates WHERE id = $1 FOR UPDATE" in sql:
+                return candidate_row
+            if "FROM memory_candidate_events WHERE id = $1" in sql:
+                return {"id": 99, "created_at": NOW, "via": "dashboard"}
+            if "SELECT state, attempts, revision, confirmed_hash FROM memory_candidates" in sql:
+                raise exc_cls("transient db outage")
+            return None
+
+    class _FakePool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _TxConn()
+
+    service = memory_write.MemoryWriteService(tmp_path / "runtime", db=_FakePool())
+    service._reconciled.add(str(repo))
+    failure_mock = AsyncMock()
+    monkeypatch.setattr(service, "_failure", failure_mock)
+    monkeypatch.setattr(memory_write.store, "get", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
+    monkeypatch.setattr(memory_settings, "stored", AsyncMock(return_value={"enabled": True}))
+    monkeypatch.setattr(model, "check_settings", lambda raw, cfg: settings)
+
+    def fake_write(cfg, st, found, r, runtime_root, still_writing=None):
+        assert still_writing is not None
+        still_writing()
+        return "deadbeef"
+
+    monkeypatch.setattr(memory_write, "_write", fake_write)
+
+    with pytest.raises(exc_cls, match="transient db outage"):
+        asyncio.run(service._attempt(_FakePool(), config, settings, None, repo, 7))
+
+    # Candidate was NOT permanently blocked as vault_problem, and repo was unmarked so next tick reconciles.
+    failure_mock.assert_not_awaited()
+    assert str(repo) not in service._reconciled

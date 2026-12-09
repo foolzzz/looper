@@ -9,11 +9,10 @@ subscription ignores the cursor and reads by sent time, keeping the newest cappe
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import json
 from collections import Counter
 from dataclasses import dataclass
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -124,25 +123,27 @@ async def _acquire_source_lock(conn: asyncpg.Connection, source_id: str, *, dead
 
 
 async def reset_cursor_after(conn: Db, schedule_id: str, moment: datetime, *,
-                             wait: float = LOCK_WAIT_SECONDS) -> dict[str, Any]:
+                             wait: float = LOCK_WAIT_SECONDS,
+                             before_update: Callable[[asyncpg.Connection], Awaitable[None]] | None = None
+                             ) -> dict[str, Any]:
     """Move the cursor to where ``cursor_after`` says; the new cursor, the committed sequence and the events after.
-    It takes the source's writer lock before opening its ``FOR UPDATE`` transaction (or before locking the
-    subscription row when the caller already holds a transaction), so no write that began before ``moment`` and
-    commits after it is left out of what it counts (an event's ``ingested_at`` is its transaction's start) and the
-    polling wait never holds a row lock across sleeps; ``SourceBusy`` when a pass holds it for more than ``wait``
-    seconds."""
+    It takes the source's writer lock before opening its ``FOR UPDATE`` transaction (or a savepoint when the caller
+    already holds a transaction), so no write that began before ``moment`` and commits after it is left out of what
+    it counts (an event's ``ingested_at`` is its transaction's start) and the polling wait never holds a row lock
+    across sleeps; ``SourceBusy`` when a pass holds it for more than ``wait`` seconds."""
     from . import message_stream
 
     deadline = asyncio.get_running_loop().time() + wait
     async with _connection(conn) as c:
-        in_tx = hasattr(c, "is_in_transaction") and c.is_in_transaction()
         while True:
             source_id = await c.fetchval("SELECT source_id FROM subscriptions WHERE schedule_id = $1", schedule_id)
             if source_id is None:
                 raise LookupError(schedule_id)
             await _acquire_source_lock(c, source_id, deadline=deadline)
             try:
-                async with nullcontext() if in_tx else c.transaction():
+                async with c.transaction():
+                    if before_update is not None:
+                        await before_update(c)
                     locked_source_id = await c.fetchval(
                         "SELECT source_id FROM subscriptions WHERE schedule_id = $1 FOR UPDATE", schedule_id)
                     if locked_source_id is None:
@@ -569,14 +570,6 @@ async def update_run(conn: Db, run_id: str, **fields: Any) -> None:
         raise ValueError(f"not a subscription run column: {unknown[0]}")
     sets = ", ".join(f"{name} = ${i}" for i, name in enumerate(fields, 2))
     await conn.execute(f"UPDATE subscription_runs SET {sets} WHERE run_id = $1", run_id, *fields.values())
-
-
-async def undelivered_runs(*, db: Db | None = None) -> list[dict[str, Any]]:
-    """Runs whose output is saved and whose push may or may not have been made: a restart finds them running."""
-    rows = await _db(db).fetch(
-        "SELECT r.*, sr.from_seq, sr.to_seq, sr.output_text, sr.outcome FROM schedule_runs r "
-        "JOIN subscription_runs sr ON sr.run_id = r.id WHERE r.status = 'running' AND sr.outcome = 'delivering'")
-    return [dict(row) for row in rows]
 
 
 # --- A run's push, a message at a time ---

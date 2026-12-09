@@ -282,14 +282,6 @@ async def give_up(conn: Db, retry_id: int, now: datetime, error: str) -> bool:
         "WHERE id = $1 AND state = 'pending' RETURNING id", retry_id, now, error) is not None
 
 
-async def settle_if_sending(conn: Db, retry_id: int, *, state: str, error: str, now: datetime) -> Any | None:
-    """Settle a claim that is still ``sending`` and answer its row. None when that send already finished or the row
-    is gone."""
-    return await conn.fetchrow(
-        "UPDATE schedule_notice_retries SET state = $2, next_attempt_at = NULL, error = $3, updated_at = $4 "
-        "WHERE id = $1 AND state = 'sending' RETURNING *", retry_id, state, error, now)
-
-
 async def note_failure_count(conn: Db, schedule_id: str, failures: int) -> None:
     """The open failure alert's count is the streak at the latest failure, not the count when it was opened."""
     await conn.execute(

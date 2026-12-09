@@ -8,7 +8,6 @@ inbox records with one canonical format.
 from __future__ import annotations
 
 import re
-import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
@@ -214,60 +213,6 @@ class MessageEnvelope:
 
 
 # --- Typed payloads ---
-
-
-class UserMessagePayload(TypedDict, total=False):
-    text: str
-    language: str
-    attachments: list[dict[str, Any]]  # chat_attachments.Attachment.to_payload(): Looper-saved files and receipt states
-    channel_context: dict[str, Any]
-
-
-class TaskRequestPayload(TypedDict, total=False):
-    goal_id: str
-    title: str  # a few words naming the task, in the user's language
-    requirement: str
-    original_user_text: str
-    user_language: str
-    work_dir: str  # absolute directory the task runs in
-    priority: str  # "P0" - "P3"
-    constraints: list[str]
-
-
-class WorkItemPayload(TypedDict, total=False):
-    task_id: str
-    plan_id: str
-    step_index: int
-    instruction: str
-    target_files: list[str]
-    validation_commands: list[str]
-    context: dict[str, Any]
-    acceptance_criteria: list[str]
-
-
-class WorkResultPayload(TypedDict, total=False):
-    task_id: str
-    plan_id: str
-    status: str  # "completed" | "failed" | "blocked"
-    changed_files: dict[str, Any]
-    test_results: list[dict[str, Any]]
-    self_check: dict[str, Any]
-    error: str
-
-
-class VerifyRequestPayload(TypedDict, total=False):
-    task_id: str
-    plan_id: str
-    work_result: dict[str, Any]
-    acceptance_criteria: list[str]
-
-
-class VerifyResultPayload(TypedDict, total=False):
-    task_id: str
-    plan_id: str
-    passed: bool
-    findings: list[str]
-    suggestion: str
 
 
 class AgentLifecyclePayload(TypedDict, total=False):

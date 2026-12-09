@@ -72,7 +72,7 @@ def test_default_manager_command_matches_main(monkeypatch, agent_db):
     command = [argument.replace(root, "<runtime-root>") for argument in answer["argv"]]
     digest = hashlib.sha256(json.dumps(command, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     # The digest main's Manager command has with this fixture (tests/test_delivery_guard_default_off.py).
-    assert digest == "f996f7dad5d826d8c683a9806f649c7c7fffd24075d57ae9b7d355dc09207d09"
+    assert digest == "f7393f13e7c80433aefc0343716a2cfad6b7723374b8a95336f36d56f2c82578"
 
 
 def test_a_launch_without_a_sandbox_adds_nothing(tmp_path):

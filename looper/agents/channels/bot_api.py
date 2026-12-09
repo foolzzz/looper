@@ -58,12 +58,6 @@ class BotIdentityUnavailable(projects.RequestError):
                          "lark-cli profiles and authentication, then retry saving or importing")
 
 
-def _check_token(token: Any) -> str:
-    if not isinstance(token, str) or not token or len(token) > TOKEN_MAX:
-        raise _bad(f"bot_token must be a non-empty string (<={TOKEN_MAX} chars)")
-    return token
-
-
 async def _bound(channel_type: str, current: Mapping[str, Any], config: Any) -> dict[str, Any]:
     """``config`` as stored: allowlist checked, and for the Lark types bound to its app. ``AllowlistError`` for a
     bad one."""
@@ -257,17 +251,3 @@ async def update_bot(channel_id: str, data: dict[str, Any]) -> dict[str, Any]:
     if updated is None:
         raise projects.RequestError(projects.HTTP_404, f"channel '{channel_id}' not found")
     return channel_view(updated)
-
-
-async def remove_bot(channel_id: str) -> dict[str, Any]:
-    """Remove an added bot; the adapter keeps running until the restart."""
-    if channel_id in BUILTIN_CHANNEL_IDS:
-        raise _bad(f"the built-in {channel_id.removeprefix('channel-')} channel cannot be removed: turn it off "
-                   "instead")
-    try:
-        result = await db_channel_configs.delete_bot(channel_id)
-    except Exception as exc:
-        raise projects.RequestError(HTTP_500, str(exc)) from None
-    if result == "missing":
-        raise projects.RequestError(projects.HTTP_404, f"channel '{channel_id}' not found")
-    return {"deleted": channel_id, "restart": True}

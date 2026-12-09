@@ -217,7 +217,7 @@ from ..message import (
 from . import decisions, journal
 from .. import memory_lesson_injection as lesson_injection
 from ...db import memory_lesson_injection as db_lesson_injection
-from .plan_view import PLAN_FULL_EVERY_TURNS, PlanItem, PlanShown, render as render_plan_view
+from .plan_view import PlanItem, PlanShown, render as render_plan_view
 from .. import skill_proposal_sources
 from .conditions import State, StepOutcome, evaluate, leaves, parse as parse_condition, render, to_json
 from .journal import JournalEntry, JournalKind, LearningScope

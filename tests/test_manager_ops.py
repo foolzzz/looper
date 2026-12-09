@@ -438,7 +438,8 @@ def test_a_high_call_runs_only_when_the_next_message_in_its_chat_confirms_it(
 
 
 @pytest.mark.parametrize("how", [
-    "explicit-rejection", "mutating-turn", "outside-content-turn", "cancelled-explicitly", "too-late", "own-turn",
+    "unheld-refusal", "cancel-tool", "hold-then-write", "hold-then-outside", "hold-client-turn",
+    "mutating-turn", "outside-content-turn", "cancelled-explicitly", "too-late", "own-turn",
 ])
 def test_a_confirmation_lapses(recorded: list[dict[str, Any]], how: str) -> None:
     from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
@@ -448,12 +449,44 @@ def test_a_confirmation_lapses(recorded: list[dict[str, Any]], how: str) -> None
     ops.ops.begin_turn(first)
     confirmation = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
     ops.ops.end_turn(first)
-    if how == "explicit-rejection":
+    if how == "unheld-refusal":
         env = MessageEnvelope.create(source=channel_address("web"), target=MANAGER_ADDRESS,
-                                     message_type=MessageType.USER_MESSAGE, payload={"text": "算了，先不删了"})
+                                     message_type=MessageType.USER_MESSAGE, payload={"text": "不删了"})
         second = _turn("m2")
         second.envelope = env
         ops.ops.begin_turn(second)
+        ops.ops.end_turn(second)
+        assert ops.ops.begin_turn(_turn("m3")) == ""
+    elif how == "cancel-tool":
+        second = _turn("m2")
+        ops.ops.begin_turn(second)
+        cancelled = ops.call("looper_confirm", {"confirmation_id": confirmation, "action": "cancel"})
+        assert cancelled == {"status": "ok", "result": {"confirmation_id": confirmation, "status": "cancelled"}}
+        assert not ops.ops.has_confirmation(first.chat_key)
+        ops.ops.end_turn(second)
+        assert ops.ops.begin_turn(_turn("m3")) == ""
+    elif how == "hold-then-write":
+        second = _turn("m2")
+        ops.ops.begin_turn(second)
+        held = ops.call("looper_confirm", {"confirmation_id": confirmation, "action": "hold"})
+        assert held["status"] == "ok" and held["result"]["status"] == "held"
+        assert ops.call("t_write", {"n": 1})["status"] == "ok"
+        ops.ops.end_turn(second)
+        assert ops.ops.begin_turn(_turn("m3")) == ""
+    elif how == "hold-then-outside":
+        second = _turn("m2")
+        ops.ops.begin_turn(second)
+        held = ops.call("looper_confirm", {"confirmation_id": confirmation, "action": "hold"})
+        assert held["status"] == "ok"
+        second.outside.append(("leads", "outside text"))
+        ops.ops.end_turn(second)
+        assert ops.ops.begin_turn(_turn("m3")) == ""
+    elif how == "hold-client-turn":
+        second = _turn("m2")
+        ops.ops.begin_turn(second)
+        held = ops.call("looper_confirm", {"confirmation_id": confirmation, "action": "hold"})
+        assert held["status"] == "ok"
+        second.client_id = "client-1"
         ops.ops.end_turn(second)
         assert ops.ops.begin_turn(_turn("m3")) == ""
     elif how == "mutating-turn":
@@ -482,7 +515,31 @@ def test_a_confirmation_lapses(recorded: list[dict[str, Any]], how: str) -> None
     assert [args for args, _ in ops.ran if args.get("big")] == []
 
 
-def test_confirmation_survives_intervening_read_only_turns_within_ttl(recorded: list[dict[str, Any]]) -> None:
+@pytest.mark.parametrize("reply_text", ["不", "不删了", "不行", "先别", "nope", "顺便帮我看看别的任务"])
+def test_ordinary_refusals_and_unrelated_messages_lapse_by_default(
+    recorded: list[dict[str, Any]], reply_text: str,
+) -> None:
+    from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
+
+    ops = _Ops()
+    first = _turn("m1")
+    ops.ops.begin_turn(first)
+    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
+    ops.ops.end_turn(first)
+
+    second = _turn("m2")
+    second.envelope = MessageEnvelope.create(source=channel_address("web"), target=MANAGER_ADDRESS,
+                                             message_type=MessageType.USER_MESSAGE, payload={"text": reply_text})
+    assert cid in ops.ops.begin_turn(second)
+    # Even a read-only turn without an explicit hold lapses at end_turn.
+    assert ops.call("t_read", {"n": 1})["status"] == "ok"
+    ops.ops.end_turn(second)
+    assert not ops.ops.has_confirmation(first.chat_key)
+    assert ops.ops.begin_turn(_turn("m3")) == ""
+    assert ops.call("looper_confirm", {"confirmation_id": cid})["error"]["code"] == "not_found"
+
+
+def test_confirmation_survives_explicitly_held_read_only_turns_within_ttl(recorded: list[dict[str, Any]]) -> None:
     from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
 
     def _msg_turn(mid: str, text: str) -> Turn:
@@ -500,20 +557,25 @@ def test_confirmation_survives_intervening_read_only_turns_within_ttl(recorded: 
     ops.ops.end_turn(first)
     cid = asked["confirmation_id"]
 
-    # Intervening clarification question + read-only tool call retains the confirmation with the same ID.
+    # Intervening clarification question + explicit hold + read-only tool call retains the confirmation.
     second = _msg_turn("m2", "不要影响已有数据对吗？删掉后还能恢复吗？")
     note2 = ops.ops.begin_turn(second)
-    assert cid in note2 and "10 minutes" in note2
+    assert cid in note2 and 'action="hold"' in note2 and "10 minutes" in note2
+    held2 = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    assert held2["status"] == "ok" and held2["result"]["status"] == "held"
+    assert held2["result"]["expires_in_seconds"] == CONFIRMATION_TTL_SECONDS
     assert ops.call("t_read", {"n": 1})["status"] == "ok"
     ops.ops.end_turn(second)
     assert ops.ops.has_confirmation(first.chat_key)
     assert [w["confirmation_id"] for w in ops.ops.waiting_confirmations()] == [cid]
 
-    # Another intervening question 5 minutes later still retains it.
+    # Another intervening question 5 minutes later retains it when explicitly held again.
     ops.clock.now += 300
     third = _msg_turn("m3", "what if I cancel instead?")
     note3 = ops.ops.begin_turn(third)
     assert cid in note3
+    held3 = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    assert held3["status"] == "ok" and held3["result"]["expires_in_seconds"] == 300
     ops.ops.end_turn(third)
     assert ops.ops.has_confirmation(first.chat_key)
 
@@ -527,6 +589,8 @@ def test_confirmation_survives_intervening_read_only_turns_within_ttl(recorded: 
     assert done == {"status": "ok", "result": {"task_id": "task-000000000001", "n": 3}}
     assert ops.ran == [({"n": 1}, "m2"), ({"n": 3, "big": True}, "m4")]
     assert not ops.ops.has_confirmation(first.chat_key)
+    hold_rows = [r for r in recorded if r["tool"] == "looper_confirm" and r["arguments"].get("action") == "hold"]
+    assert len(hold_rows) == 2 and all(r["risk"] == "read" and r["status"] == "ok" for r in hold_rows)
 
 
 def test_confirmation_refuses_same_turn_outside_content_injection(recorded: list[dict[str, Any]]) -> None:
@@ -543,6 +607,121 @@ def test_confirmation_refuses_same_turn_outside_content_injection(recorded: list
     ops.ops.end_turn(second)
     assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
     assert ops.ran == []
+    assert not ops.ops.has_confirmation(first.chat_key)
+
+
+def test_confirmation_hold_refuses_same_turn_outside_content(recorded: list[dict[str, Any]]) -> None:
+    ops = _Ops()
+    first = _turn("m1")
+    ops.ops.begin_turn(first)
+    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
+    ops.ops.end_turn(first)
+
+    second = _turn("m2")
+    assert cid in ops.ops.begin_turn(second)
+    second.outside.append(("leads", "keep waiting"))
+    refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    ops.ops.end_turn(second)
+    assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
+    assert not ops.ops.has_confirmation(first.chat_key)
+
+
+def test_confirmation_write_then_hold_refuses_and_lapses(recorded: list[dict[str, Any]]) -> None:
+    ops = _Ops()
+    first = _turn("m1")
+    ops.ops.begin_turn(first)
+    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
+    ops.ops.end_turn(first)
+
+    second = _turn("m2")
+    assert cid in ops.ops.begin_turn(second)
+    assert ops.call("t_write", {"n": 1})["status"] == "ok"
+    refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
+    assert not ops.ops.has_confirmation(first.chat_key)
+    ops.ops.end_turn(second)
+    assert ops.ops.begin_turn(_turn("m3")) == ""
+
+
+@pytest.mark.parametrize("case", ["same-turn", "expired"])
+def test_confirmation_cancel_rejects_same_turn_and_expired(recorded: list[dict[str, Any]], case: str) -> None:
+    ops = _Ops()
+    first = _turn("m1")
+    ops.ops.begin_turn(first)
+    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
+    if case == "same-turn":
+        refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
+        ops.ops.end_turn(first)
+    else:
+        ops.ops.end_turn(first)
+        second = _turn("m2")
+        assert cid in ops.ops.begin_turn(second)
+        ops.clock.now += CONFIRMATION_TTL_SECONDS + 1
+        refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
+        ops.ops.end_turn(second)
+    assert refused["status"] == "error" and refused["error"]["code"] == "expired"
+    assert not ops.ops.has_confirmation(first.chat_key)
+
+
+@pytest.mark.parametrize("action", ["hold", "cancel"])
+@pytest.mark.parametrize("who", ["autonomous", "non-operator", "api-client", "non-initiator"])
+def test_confirmation_hold_and_cancel_refuse_unauthorized_actors(
+    recorded: list[dict[str, Any]], action: str, who: str,
+) -> None:
+    from looper.agents.chat_scopes import Principal, PrincipalKind, ScopeAudience
+
+    ops = _Ops()
+    principal = Principal(ScopeAudience.OPERATOR, PrincipalKind.PERSON, "operator", 1)
+    channel = "lark" if who == "non-operator" else "web"
+    first = Turn(channel=channel, chat="A", message_id="m1", sender="ou_asker",
+                 speaker=SpeakerKind.OPERATOR, principal=principal if who == "non-initiator" else None)
+    ops.ops.begin_turn(first)
+    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
+    ops.ops.end_turn(first)
+
+    if who == "autonomous":
+        second = Turn(channel="web", chat="A", message_id=None)
+        expected_code = "needs_user_turn"
+    elif who == "non-operator":
+        second = Turn(channel="lark", chat="A", message_id="m2", sender="ou_other", speaker=SpeakerKind.MEMBER)
+        expected_code = "forbidden"
+    elif who == "api-client":
+        second = Turn(channel="web", chat="A", message_id="m2", client_id="client-1")
+        expected_code = "forbidden"
+    else:
+        second = Turn(channel="web", chat="A", message_id="m2", sender="ou_other",
+                      speaker=SpeakerKind.OPERATOR, principal=principal)
+        expected_code = "forbidden"
+
+    ops.ops.begin_turn(second)
+    refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": action})
+    ops.ops.end_turn(second)
+    assert refused["status"] == "error" and refused["error"]["code"] == expected_code, refused
+    if who != "autonomous":
+        assert not ops.ops.has_confirmation(first.chat_key)
+
+
+@pytest.mark.parametrize("action", ["hold", "cancel"])
+def test_confirmation_hold_and_cancel_enforce_require_match(
+    recorded: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    from looper.agents import chat_settings
+    from looper.agents.ops import service as ops_service
+
+    monkeypatch.setattr(chat_settings, "stop_enabled", lambda: True)
+    monkeypatch.setattr(ops_service, "MATCH_WAIT_SEC", 0.01)
+    ops = _Ops()
+    first = _turn("m1")
+    ops.ops.begin_turn(first, binding="b1")
+    cid = asyncio.run(ops.ops.call("t_write", {"n": 3, "big": True}, binding="b1"))["confirmation_id"]
+    ops.ops.end_turn(first)
+
+    second = Turn(channel="web", chat="A", message_id="m2", require_match=True)
+    assert cid in ops.ops.begin_turn(second, binding="b2")
+    refused = asyncio.run(ops.ops.call("looper_confirm", {"confirmation_id": cid, "action": action}, binding="b2"))
+    assert refused["status"] == "error" and refused["error"]["code"] == "not_this_turn", refused
+    ops.ops.end_turn(second)
+    # Without a matched hold, end_turn lapses the pending confirmation.
     assert not ops.ops.has_confirmation(first.chat_key)
 
 
