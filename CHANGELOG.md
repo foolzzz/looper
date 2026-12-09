@@ -18,6 +18,93 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.71] - 2026-12-08
+
+### Fixed
+
+- **Database transaction isolation, pool bounds, and hot-path indexes**: move memory-write git subprocesses outside PostgreSQL transactions and isolate post-write activity logging in a `SAVEPOINT`; wrap `delete_task` and `reset_task_for_restart` in single `FOR UPDATE` transactions; move subscription cursor reset lock polling outside transactions and add configurable pool sizing (`LOOPER_DB_POOL_MAX_SIZE`, default 20) with bounded acquire timeouts (`LOOPER_DB_ACQUIRE_TIMEOUT`); add online hot-path indexes for `schedule_notifications`, `llm_records`, `tasks`, `proactive_deliveries`, and `source_events`.
+- **Cost guard startup queries and reservation rollback**: rewrite `cost_guard.history` into indexed `UNION` branches with minimal JSONB metadata projection, scope `cost_guard.limits` to active or recent tasks, remove duplicate `settings.load` in `initialize`, bind `dispatch_task_id` inside the guard lock, and roll back pending/queued reservations on `BaseException` during lock-outer I/O.
+- **Batched housekeeping and obs-srv HTTP pooling**: add batched cleanup for `llm_record_events` and expired scheduled `tasks`, batch `source_events` body retention in `retain_bodies`, and reuse a shared `httpx.AsyncClient(trust_env=False)` with lifecycle cleanup in `vault_obs_srv`.
+
+- **Lark stream pre-filtering and enqueue-before-ACK**: pre-filter non-`@bot` group chatter, own-bot echoes, and unsupported chat types before the in-memory stream queue, and enqueue before recording `seen` or sending `code: 200` ACK so `QueueFull` returns `code: 500` for platform redelivery instead of silently dropping operator messages.
+- **Channel memory and local SQLite bounds**: clean up finished edit tasks and closures in `Gateway._edits` while retaining bounded edit-interval timestamps, prune processed `TelegramInbox` rows to the most recent 20,000 entries, and add `StatusLines.stop()` to cancel trailing edit tasks on shutdown.
+- **Proactive delivery, subscriptions, morning brief, and mid-turn notices**: resolve Lark DM `ou_` targets to their native `oc_` sessions when checking recent user activity in triage, intent push, and intent rule delivery; prevent `StopIteration` in `SubscriptionRuns._finish_push` for `sending` segments and persist deferred digest bodies on `Outcome.DIGEST`; add a Chinese label for `triage` in morning briefs; and send Web `MERGED_REPLY` notices with `persist=False, ephemeral=True` so synthetic merge notices do not pollute chat history.
+- **Remote task completion delivery**: wake single-task completions immediately (`due_at = now()`) while keeping the 60s batching window when concurrent tasks are still running for the same chat; raise inline Markdown delivery threshold to 4,000 characters for DM task notices; and suppress unusable loopback (`127.0.0.1` / `localhost` / `::1`) task links on remote chat channels.
+
+- **Manager turn lock release on same-tick cancellation**: Bind the session's `lock_owner` atomically inside `turn_lock` acquisition for both user and background turns, so a cancellation on the same event-loop tick as lock acquisition always releases `turn_lock` instead of deadlocking subsequent turns.
+- **Resident restore cancellation consistency**: Remove the outer `token.step("claude_start", ...)` wrapper around `_restore_resident` in Manager turn preparation and align `TurnStopped` handling with `_start_turn`, preventing secondary cancellation of stop cleanup and keeping `_process` and tool hooks consistent with `self._claude.started`.
+- **Stale terminal goals in Manager prompts**: Remove terminal (`completed`, `failed`, `cancelled`, `stopped`) tasks from `_goal_snapshots` on `GOAL_STATUS` updates and filter terminal snapshots out when rendering active-goal sections for main, scoped, and background side-run prompts.
+
+- **Responses API usage accounting and Pi chat streaming**: treat omitted `cache_write_tokens` on `/v1/responses` usage details (when `cached_tokens` is reported) as `0` instead of `None` in both the API runtime and `llmrec` capture while continuing to reject explicit `null` or invalid values; extract Pi runner `openai-chat` `terminalUsage` when the final usage chunk has `choices: null` or omits `choices`, without letting trailing empty chunks clear it.
+- **`llmrec` SSE assembly and route cache**: ignore explicit `null` top-level, choice, delta, tool-call, and usage fields during `/chat/completions` and `/v1/messages` stream assembly so recording no longer drops content or fails with `unparsable_stream`; key the proxy's route cache by `(mtime_ns, ino, size)` and bound it as a 1024-entry LRU.
+- **Pi runner compatibility, subagent waiting timeouts, and DSH SDK upstream normalization**: mark `PiRunnerRuntime.tool_run_command = False` so `explorer` rejects runner-mode Pi at configuration time (`runtime_lacks_cli_command`); extend `RunnerTurn.call_tool` timeouts for `looper_agent_spawn` and `looper_agent_wait` and exclude platform tools from `looper-dsh-timeouts` so `looper-dsh-platform` manages their `wait_seconds + 20s` deadline; normalize trailing `/v1` on DSH SDK Worker gateway upstream URLs with `anthropic_root` to avoid `/v1/v1/messages` 404s.
+
+- **Subprocess pipe EOF deadlocks and Keeper descendant leaks**: bounded post-result and post-exit pipe draining in `single_run.run_once` and `PerTurnSession._run_turn` so inherited grandchild pipes no longer hang or drop a completed result; wired `proc_tree.TurnTree` tracking into `Keeper` so descendants spawned in separate process groups are cleaned up when a kept run exits.
+- **Explorer concurrency slot storm, relative symlinks, and kept checkout cleanup**: pre-checked task concurrency slots before creating isolated explorer checkouts and added event-driven slot wakeups in `SpawnService`; allowed internal relative symlinks staying strictly inside the repository root in `explorer_checkout.prepare` while continuing to reject escaping, absolute, or cyclic symlinks; removed `.local/explorers/<id>` checkouts after collecting a kept explorer run.
+- **Task Manager refusal lock release and prepare/verify stop responsiveness**: stopped idle resident sessions when a turn is refused or cancelled so `dir_lock` is released immediately instead of waiting for the idle reclaim timeout, and added cancellation checkpoints across prepare and readback verification.
+
+- **Task cancellation run guards and orphan cleanup**: Include `STOP_RUN_NO` on `TASK_CANCEL` control requests, ignore stale or terminal cancellations so completed tasks and newer runs are not overwritten or killed, and persist `cancelled` status cleanly even when the task has no live Planner or router entry.
+- **Serialized startup resume and DB re-verification**: Serialize `TaskRouter.resume_tasks` and `TaskRouter.start_tasks` through the router message loop (with lock fallback when stopped), re-verify task DB status before resuming or starting, and guard task assignment updates with `keep_ended=True` so stopped, cancelled, or completed tasks are never resurrected during deferred recovery.
+- **Resumable planning task selection**: Preserve `planning` tasks on server restart when they are `awaiting_budget`, attached to a pending `cost_holds` entry, or waiting on an open pre-plan `agent_spawns` row instead of marking them `stopped`.
+- **KeptRun fallback state cleanup and bounded detach wait**: Reset `_launching_kept`, `keepable`, and `_input_ready` cleanly when a `KeptRun` launch fails or falls back to a non-keepable run so `DrainScope.TURNS` waits for active fallback runs and `detach_kept` cannot hang indefinitely; bound the launch wait in `detach_kept` with `KEPT_DETACH_BUDGET_SEC`.
+- **Planner replan cleanup for failure holds and advisor consults**: Clear `failure_hold` state during `_chat_replan`, ignore `skipped` steps in `_reported_status`, and cancel active advisor `consulting` checkpoints on replan so dropped or replaced steps cannot dispatch after consult completion.
+- **Task-scoped room consult cancellation**: Index `ConsultService` tasks by `task_id`, add `ConsultService.cancel_task(task_id)`, and cancel queued and in-flight consults before worker slots are released during task stop, cancellation, and spend-cap teardown.
+
+- **Work activity feed, Needs You inline actions, and task mutation safety**:
+  critical task events (`refused`, `sandbox_denial`, `queued`, `error`,
+  `ref_report`, and gate/approval events) and failed tool calls now stay visible
+  at the top level of the Work activity feed while routine tool calls stay
+  collapsed; disabled/unsupported Attention panes collapse to a compact bar
+  instead of occupying half the viewport; Needs You cards now support in-place
+  resolution for user gates, web confirmations, cost holds, and failure holds;
+  Tasks and Task Detail disable Start/Stop/Delete actions while pending, await
+  stop/delete cleanly with visible error alerts (removing the 500 ms sleep and
+  swallowed error), and remove the stale mount-only Agent Timeline in favor of
+  `LiveActivityFeed`.
+- **Settings roles, persona address, and morning brief delivery readiness**:
+  Settings → Roles now exposes `explorer` and `memory_draft` with accurate
+  access/permission descriptions (no longer labeling read-only/no-tools roles as
+  `--dangerously-skip-permissions`), and saving a non-Claude Shared defaults
+  profile succeeds with a typed warning for inheriting no-tools uses instead of
+  hard-blocking; Manager persona context now passes the configured operator
+  `address` in operator sessions (while omitting it from group/other-DM
+  name-only scopes) and removes the stale unused-prompt disclaimer; Morning
+  Brief settings now display resolved delivery target readiness and warn when
+  enabled bots are missing an operator ID.
+- **Configuration backup upgrade/roundtrip and `loopercli` operator token discovery**:
+  configuration export/import now preserves portable non-secret chat and system
+  settings (timezone, reply language, morning brief, attention, session routing,
+  and task conversation switches) and upgrades valid v1–v3 backups to v4 in
+  memory; `loopercli` now auto-discovers `$LOOPER_OPERATOR_TOKEN_FILE` and
+  `0600` `~/.looper/operator-token` on localhost, rejects stdin conflicts when
+  both `--operator-token-file -` and `--body -` are passed, and aligns `--help`
+  text with actual behavior.
+
+- **Wait scheduling and GitHub PR baseline handling**: Restrict first-poll baseline suppression in `WaitService` to delta-based PR checks (`head_changed` and `new_comments`) so already-finished checks and merged/closed PRs become ready immediately instead of deferring into timeouts, and anchor `next_check_at` to `due_at` when a check runs before `due_at`.
+- **Planner replan final summary preservation**: Compute task completion on the post-replan `PlanView` in `planner_protocol` so replans that drop remaining pending steps keep and require `final` instead of silently stripping it.
+- **Acceptance runner per-attempt budget and error feedback**: Scope acceptance checking budgets per attempt with a 1800 s budget matching `MAX_TIMEOUT_SECONDS`, stop offering doomed retries once the attempt budget is exhausted, and include repairable required check errors (`timeout`, `changed_code`, `output_limit`, `artifact_invalid`) in retry feedback.
+- **Advice lint HTTP route false positives**: Exempt URI routes preceded by HTTP methods (such as `POST /api/v1/...` and `GET /v1/...`) while continuing to block host filesystem paths, and report line and column locations in lint diagnostics.
+- **Grok ACP abnormal exit usage preservation**: Preserve accumulated prior-turn token counts and mark `usage_complete` false when a Grok ACP steering run exits abnormally without final meta usage.
+- **Runtime neutrality in network pause and task Manager context maintenance**: Resolve connectivity probe URLs through `RuntimeAdapter.probe_url` across all runtimes instead of hardcoding Claude/Codex only, and persist `launch.runtime.type` instead of hardcoded `"claude-code"` in `task_manager_context`.
+
+- **Web SSE stream durability**: Evict the oldest non-terminal event instead of dropping terminal events (`answer.final`, `turn.completed`, `turn.failed`) when a reply SSE queue is full, bound `_sse_queues` to `AWAITING_MAX` to prevent leaks from unconnected replies, and reset the `iter_sse_events` idle deadline on every delivered event so active multi-minute turns are not cut off at 5 minutes.
+- **Work conversation scrolling, task switching, and disconnect recovery**: Update scroll view state without triggering React re-renders, debounce scroll persistence to `sessionStorage` with synchronous flush on `pagehide` and unmount, use passive scroll listeners without `characterData` mutations or unbounded layout effects, cache the global `task_conversations/get` switch across task switches, wire the running task manager profile picker when task mode is enabled, reconnect `streamChatThread` with exponential backoff plus history catch-up, and verify server `turn_state` via history polling before clearing `replying` on reply stream disconnect.
+- **Chat page storage safety, scroll behavior, background polling, and history merge**: Guard `localStorage` message caching against quota errors with oldest-cache eviction and skip intermediate writes during streaming, keep auto-scroll anchored only when near the bottom or after sending (using direct `scrollTop` jumps while streaming), pause idle polling and `watchChat` SSE while the Chat page is inactive, and merge late `fetchChatMessages` responses by ID instead of overwriting newly sent messages.
+
+### Changed
+
+- **Group actions**: the bot's configured operator, when verified as a person in an explicitly bound group, can confirm operator operations, submit trusted gate text, handle intents, and decide chat-owned spend holds. A group operator confirmation requires the chat to remain bound to the Manager that asked for it. In a group with no explicit binding, and whenever the sender's kind is missing, unknown or not a person, the configured operator is not treated as the operator: a typed confirmation there is refused, where it was accepted on the sender's id alone before. Group receipts only identify records that belong to the current chat.
+- **Default Manager group bindings**: non-operator members admitted through a non-legacy binding can chat without Looper tools. The Legacy scope grants members Looper tools. Built-in runtime tools remain available while group turns share the main session. Opening a binding to everyone lets more members speak.
+- **Configuration export**: `looper_config_export` remains available in group turns that use the shared tool list and allow Looper tools.
+- **Cross-chat actions**: a quoted reply cannot act on an intent from another chat. When an intent or spend hold belongs elsewhere, the reply does not identify the record. A group can decide a spend hold owned solely by that chat.
+- **Group spend shortcuts**: a bound group operator's bare `继续` or `停` considers only pending holds owned by that chat. When none qualifies, the shortcut uses the same reply as for an unavailable hold, and a member's explicit `继续 C-n` or `停 C-n` in a bound group gets that same reply. Continuing a budget hold requires a new limit. An unanswered question can still be continued without an amount.
+- **Lark sender identity**: a private Lark chat records a sender as a person when the sender type is missing or unknown; a group message that carries no sender type leaves the sender's kind unset. Group operator actions require a verified person sender.
+- **Manager daily cap**: group turns again follow the Manager's daily spending cap without the direct-chat operator exception, matching the main branch.
+
+- **Faster server startup and upgrade restarts** (Refs #2306):
+  - Skip reading `web/` source files during `manifest_from_directory` when `web/dist/.source-fingerprint` is present (while still verifying built assets under `web/dist/` byte-for-byte), read manifest files concurrently, and hash each canonical file path once.
+  - Begin warming `code_manifest` concurrently at the start of `looper serve`, run Codex/Grok/coco login home inspections concurrently off the event loop (before `reclaim_unused`), probe enabled Lark bot profiles concurrently while deduplicating shared profiles and reusing the fresh startup identity cache on the first registration pass, and defer already-registered coco model catalog warming until after HTTP starts listening.
+
 ## [2.15.70] - 2026-12-08
 
 ### Fixed

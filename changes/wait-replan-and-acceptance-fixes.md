@@ -1,8 +1,0 @@
-### Fixed
-
-- **Wait scheduling and GitHub PR baseline handling**: Restrict first-poll baseline suppression in `WaitService` to delta-based PR checks (`head_changed` and `new_comments`) so already-finished checks and merged/closed PRs become ready immediately instead of deferring into timeouts, and anchor `next_check_at` to `due_at` when a check runs before `due_at`.
-- **Planner replan final summary preservation**: Compute task completion on the post-replan `PlanView` in `planner_protocol` so replans that drop remaining pending steps keep and require `final` instead of silently stripping it.
-- **Acceptance runner per-attempt budget and error feedback**: Scope acceptance checking budgets per attempt with a 1800 s budget matching `MAX_TIMEOUT_SECONDS`, stop offering doomed retries once the attempt budget is exhausted, and include repairable required check errors (`timeout`, `changed_code`, `output_limit`, `artifact_invalid`) in retry feedback.
-- **Advice lint HTTP route false positives**: Exempt URI routes preceded by HTTP methods (such as `POST /api/v1/...` and `GET /v1/...`) while continuing to block host filesystem paths, and report line and column locations in lint diagnostics.
-- **Grok ACP abnormal exit usage preservation**: Preserve accumulated prior-turn token counts and mark `usage_complete` false when a Grok ACP steering run exits abnormally without final meta usage.
-- **Runtime neutrality in network pause and task Manager context maintenance**: Resolve connectivity probe URLs through `RuntimeAdapter.probe_url` across all runtimes instead of hardcoding Claude/Codex only, and persist `launch.runtime.type` instead of hardcoded `"claude-code"` in `task_manager_context`.
