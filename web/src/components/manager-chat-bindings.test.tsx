@@ -441,7 +441,7 @@ describe("Manager explicit chats", () => {
     expect(region().textContent).toContain("3 extra senders");
     expect(button("Save", region()).disabled).toBe(true);
   });
-  it.each(["lark", "lark_bot"] as const)("round-trips %s sender policy with chat-only admission help", async (channel_type) => {
+  it.each(["lark", "lark_bot"] as const)("round-trips %s sender policy with group tool access help", async (channel_type) => {
     rows = [binding({ channel_type })];
     await render();
     const policy = region().querySelector('[aria-label="Sender policy for Design"]') as HTMLSelectElement;
@@ -452,7 +452,8 @@ describe("Manager explicit chats", () => {
       policy.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(region().textContent).toContain("Anyone who can post in this chat, including other bots");
-    expect(region().textContent).toContain("Members can chat by default and need an explicit tool grant");
+    expect(region().textContent).toContain("In non-legacy bindings, members can chat without access to Looper tools.");
+    expect(region().textContent).toContain("Built-in runtime tools remain available while group turns share the main session.");
     await click(button("Save", region()));
     expect(b.putChatBinding).toHaveBeenLastCalledWith("bot-one", "42", "manager", [], "chat");
     expect(policy.value).toBe("chat");

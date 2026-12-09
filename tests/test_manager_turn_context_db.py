@@ -23,7 +23,7 @@ from looper.agents.tiers.manager import ManagerAgent
 from looper.agents.turn_context import SpeakerKind, TURN_CONTEXT_CONTRACT
 from tests.db_support import DSN, run_db
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
-from tests.manager_surface_support import BASELINE, surfaces
+from tests.manager_surface_support import assert_main_surfaces
 from tests.test_manager_session_routing_db import _Rig
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
@@ -134,15 +134,7 @@ def test_off_matches_main_prompt_tools_command_and_process_signature(monkeypatch
             tools = await rig.manager.ops.current_listing(prepared.turn)
             actual = fingerprint(prepared, tools, tmp_path)
             assert actual == OFF_BASELINE, actual
-            # The group export exclusion applies even with turn-context rendering off.
-            expected = BASELINE["tools"]
-            assert surfaces(tools, prepared.system_prompt.text, tmp_path) == {
-                "tools": {
-                    "order": [name for name in expected["order"] if name != "looper_config_export"],
-                    "each": {**expected["each"], "looper_config_export": None},
-                },
-                "system": BASELINE["system"]["default"],
-            }
+            assert_main_surfaces(tools, prepared.system_prompt.text, tmp_path, group=True)
         finally:
             await rig.close()
 

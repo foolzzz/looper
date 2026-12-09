@@ -58,7 +58,14 @@ def surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: s
             "system": _frozen(sections(system), BASELINE["system"][variant], root)}
 
 
-def assert_main_surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default") -> None:
-    """The existing tools and system prompt sections are main's, byte for byte and in main's order."""
+def assert_main_surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default",
+                         group: bool = False) -> None:
+    """Check main's bytes and order, including the intentional config-export exclusion for group turns."""
+    expected_tools = BASELINE["tools"]
+    if group:
+        expected_tools = {
+            "order": [name for name in expected_tools["order"] if name != "looper_config_export"],
+            "each": {**expected_tools["each"], "looper_config_export": None},
+        }
     assert surfaces(tools, system, root, variant=variant) == {
-        "tools": BASELINE["tools"], "system": BASELINE["system"][variant]}
+        "tools": expected_tools, "system": BASELINE["system"][variant]}
