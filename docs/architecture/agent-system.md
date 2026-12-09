@@ -1037,7 +1037,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   Any other text, `/new foo` and `/news` included, is handled as before: a
   message for Claude (in Telegram, an unknown command)
 - Stopping a reply is **behind the system setting `chat.stop_enabled`
-  (Settings → Chat, experimental, off by default)**, and everything about
+  (Settings → Chat, on by default; an explicit stored `false` turns it off)**, and everything about
   `/stop`, `POST /api/chat/stop`, Esc and the Stop button below holds only
   while it is on. A task conversation is the exception: `operator_chat.stop`
   stops its running turn whenever `tasks.conversations.enabled` is on, even
