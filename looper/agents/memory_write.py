@@ -404,6 +404,10 @@ class Retry(Exception):
     """obs-srv was not reached, or said to slow down: nothing was written, so the write can be tried again."""
 
 
+class _StillWritingCheckFailed(RuntimeError):
+    """Transient database error while checking whether a claimed candidate is still in writing."""
+
+
 def _refused(error: OpError) -> WriteFailure:
     """A definite answer: nothing was written."""
     if error.code is ErrorCode.CONFLICT:
@@ -833,7 +837,11 @@ class MemoryWriteService:
                             raise WriteFailure("blocked", "not_git")
                         current_config, _ = await vault.load_any()
                         raw = await memory_settings.stored(conn)
-                        if current_config != config or raw is None or model.check_settings(raw, config) != settings:
+                        try:
+                            checked = model.check_settings(raw, config) if raw is not None else None
+                        except (ValueError, OSError):
+                            raise WriteFailure("blocked", "vault_problem") from None
+                        if current_config != config or checked != settings:
                             raise WriteFailure("blocked", "vault_problem")
                         snapshot["confirmation"] = dict(await conn.fetchrow(
                             "SELECT * FROM memory_candidate_events WHERE id = $1", row["confirmed_event_id"]))
@@ -846,8 +854,6 @@ class MemoryWriteService:
                                     source["lead_id"])
                     except WriteFailure as error:
                         pre_failure = error
-                    except (ValueError, OSError):
-                        pre_failure = WriteFailure("blocked", "vault_problem")
                     if pre_failure is not None:
                         await self._failure(conn, row, pre_failure, repo=repo)
                         return False
@@ -876,10 +882,15 @@ class MemoryWriteService:
                         return (current["attempts"], current["revision"], current["confirmed_hash"]) == expected_identity
 
                     def still_writing() -> bool:
-                        return asyncio.run_coroutine_threadsafe(_candidate_still_writing(), loop).result()
+                        try:
+                            return asyncio.run_coroutine_threadsafe(_candidate_still_writing(), loop).result()
+                        except Exception as error:
+                            raise _StillWritingCheckFailed("failed to verify candidate writing state") from error
 
                     commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root,
                                                      still_writing)
+            except _StillWritingCheckFailed as error:
+                raise (error.__cause__ if error.__cause__ is not None else error) from None
             except _WriteAborted:
                 aborted = True
             except WriteFailure as error:

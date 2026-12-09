@@ -227,7 +227,8 @@ async def _prune_llm_record_events(conn: Any, before: datetime, *, batch_size: i
 
 async def _prune_expired_scheduled_tasks(conn: Any, before: datetime, *,
                                          batch_size: int = SCHEDULED_TASKS_PRUNE_BATCH) -> int:
-    """Delete one bounded batch of expired terminal scheduled tasks no longer referenced by runs or sessions."""
+    """Delete one bounded batch of expired terminal scheduled tasks no longer referenced by runs, sessions, or
+    uncleaned on-disk worktrees."""
     rows = await conn.fetch(
         "SELECT t.id FROM tasks t "
         "WHERE t.schedule_id IS NOT NULL "
@@ -235,6 +236,8 @@ async def _prune_expired_scheduled_tasks(conn: Any, before: datetime, *,
         "AND COALESCE(t.completed_at, t.attempt_ended_at, t.updated_at, t.created_at) < $1 "
         "AND NOT EXISTS (SELECT 1 FROM schedule_runs sr WHERE sr.task_id = t.id) "
         "AND NOT EXISTS (SELECT 1 FROM schedules s WHERE s.planner_session_task_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM task_worktrees tw WHERE tw.task_id = t.id AND tw.state = 'active') "
+        "AND NOT EXISTS (SELECT 1 FROM step_workspaces sw WHERE sw.task_id = t.id AND sw.removed_at IS NULL) "
         "ORDER BY t.created_at, t.id LIMIT $2 FOR UPDATE SKIP LOCKED",
         before, batch_size,
     )

@@ -256,7 +256,13 @@ function isAckResult(value: unknown): value is AckResult {
     && typeof (value as AckResult).count === "number";
 }
 
-function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionItem; onChanged: () => Promise<void> }) {
+function Item({ kind, item, onChanged, getPageSignal, onActionError }: {
+  kind: AttentionKind;
+  item: AttentionItem;
+  onChanged: () => Promise<void>;
+  getPageSignal: () => AbortSignal | undefined;
+  onActionError: (message: string) => void;
+}) {
   const { line, badges } = details(kind, item);
   const paused = kind === "schedules" && Array.isArray(item.facts.alerts) && item.facts.alerts.includes("unanswered");
   const scheduleId = kind === "schedules" && item.key.startsWith("schedule:") ? item.key.slice("schedule:".length) : "";
@@ -265,6 +271,9 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const confirmChat = kind === "confirmations" ? parseConfirmationChat(item) : null;
   const costHoldId = kind === "cost" ? parseCostHoldId(item) : 0;
   const costUnanswered = kind === "cost" && item.facts.reason === "unanswered";
+  const spentUsd = typeof item.facts.spent_usd === "number" ? item.facts.spent_usd : null;
+  const limitUsd = typeof item.facts.limit_usd === "number" ? item.facts.limit_usd : null;
+  const costCapReached = spentUsd !== null && limitUsd !== null && spentUsd >= limitUsd;
   const failureTarget = kind === "failure_holds" ? parseFailureHoldTarget(item) : null;
   const networkPauseTaskId = kind === "failure_holds" && !failureTarget ? parseNetworkPauseTaskId(item) : "";
   const label = ackLabel(kind, item);
@@ -274,13 +283,11 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   const [gateReply, setGateReply] = useState("");
   const [costOpen, setCostOpen] = useState(false);
   const [costLimit, setCostLimit] = useState(() => suggestedCostLimit(item.facts));
-  const actionsAbort = useRef<AbortController | null>(null);
+  const itemMounted = useRef(true);
   useEffect(() => {
-    const controller = new AbortController();
-    actionsAbort.current = controller;
+    itemMounted.current = true;
     return () => {
-      controller.abort();
-      actionsAbort.current = null;
+      itemMounted.current = false;
     };
   }, []);
   async function operate(path: string, body: unknown, stuck: string) {
@@ -328,9 +335,9 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
   }
   async function handleNetworkPauseAction(action: "restart" | "stop") {
     if (!networkPauseTaskId || busy) return;
-    const signal = actionsAbort.current?.signal;
+    const signal = getPageSignal();
     if (!signal || signal.aborted) return;
-    setBusy(true); setResumeError("");
+    setBusy(true); setResumeError(""); onActionError("");
     try {
       await stopTask(networkPauseTaskId);
       if (signal.aborted) return;
@@ -344,9 +351,11 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
       await onChanged();
     } catch (err) {
       if (signal.aborted) return;
-      setResumeError(errorText(err));
+      const message = errorText(err);
+      if (itemMounted.current) setResumeError(message);
+      else onActionError(message);
     } finally {
-      if (!signal.aborted) setBusy(false);
+      if (itemMounted.current && !signal.aborted) setBusy(false);
     }
   }
   async function replyConfirmation(choice: "确认" | "取消") {
@@ -541,11 +550,20 @@ function Item({ kind, item, onChanged }: { kind: AttentionKind; item: AttentionI
           <Button type="submit" size="sm" disabled={busy}>
             {busy ? "处理中…" : "确认提高并继续"}
           </Button>
-          <Button type="button" variant="outline" size="sm" disabled={busy}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy || costCapReached}
+            title={costCapReached ? "当前已达或超出上限，需提高上限才能继续。" : undefined}
             onClick={() => void operate("/api/v1/cost_holds/decide",
-              { hold_id: costHoldId, decision: "continue", via: "api" }, "仍需要确认后才能继续。")}>
+              { hold_id: costHoldId, decision: "continue", via: "api" }, "仍需要确认后才能继续。")}
+          >
             按原上限继续
           </Button>
+          {costCapReached && (
+            <span className="text-xs text-muted-foreground">已达当前上限，需提高上限才能继续</span>
+          )}
         </form>
       )}
       {resumeError && <p role="alert" className="w-full min-w-0 text-xs text-destructive [overflow-wrap:anywhere]">{text(resumeError)}</p>}
@@ -599,8 +617,11 @@ interface BulkAsk {
   more: number;
 }
 
-function Section({ section, onChanged }: {
-  section: AttentionSection; onChanged: () => Promise<void>;
+function Section({ section, onChanged, getPageSignal, onActionError }: {
+  section: AttentionSection;
+  onChanged: () => Promise<void>;
+  getPageSignal: () => AbortSignal | undefined;
+  onActionError: (message: string) => void;
 }) {
   const { kind, state, items } = section;
   const more = Math.max(0, section.count - items.length);
@@ -669,7 +690,16 @@ function Section({ section, onChanged }: {
           {how && <p className="mt-1 text-xs text-muted-foreground">{how}</p>}
           {note && <p className="mt-1 text-xs text-muted-foreground">{note}</p>}
           <ul className="mt-1 divide-y divide-border">
-            {items.map((item) => <Item key={item.key} kind={kind} item={item} onChanged={onChanged} />)}
+            {items.map((item) => (
+              <Item
+                key={item.key}
+                kind={kind}
+                item={item}
+                onChanged={onChanged}
+                getPageSignal={getPageSignal}
+                onActionError={onActionError}
+              />
+            ))}
           </ul>
           {more > 0 && <p className="mt-1 text-xs text-muted-foreground">and {more} more</p>}
           {acknowledgedTotal > 0 && (
@@ -704,8 +734,21 @@ function Section({ section, onChanged }: {
 export function NeedsYouPage() {
   const [summary, setSummary] = useState<AttentionSummary | null>(null);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [off, setOff] = useState(false);
   const latest = useRef(0);
+  const pageAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    pageAbort.current = controller;
+    return () => {
+      controller.abort();
+      pageAbort.current = null;
+    };
+  }, []);
+
+  const getPageSignal = useCallback(() => pageAbort.current?.signal, []);
 
   const read = useCallback(async (signal?: AbortSignal) => {
     const seq = ++latest.current;
@@ -764,8 +807,17 @@ export function NeedsYouPage() {
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive [overflow-wrap:anywhere]">
           <span>Cannot load what needs you ({text(error)}){summary && "; this is the last summary read."}</span>
-          <Button type="button" variant="outline" size="sm" className="min-h-11" onClick={() => void read()}>
+          <Button type="button" variant="outline" size="sm" className="min-h-11"
+            onClick={() => { setActionError(""); void read(); }}>
             Retry
+          </Button>
+        </div>
+      )}
+      {actionError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive [overflow-wrap:anywhere]">
+          <span>{text(actionError)}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => setActionError("")}>
+            关闭
           </Button>
         </div>
       )}
@@ -776,7 +828,13 @@ export function NeedsYouPage() {
       )}
 
       {shown.map((section) => (
-        <Section key={section.kind} section={section} onChanged={() => read()} />
+        <Section
+          key={section.kind}
+          section={section}
+          onChanged={() => read()}
+          getPageSignal={getPageSignal}
+          onActionError={setActionError}
+        />
       ))}
 
       {summary && (clear.length > 0 || unknown.length > 0) && (
