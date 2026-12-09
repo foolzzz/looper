@@ -11,11 +11,29 @@ from enum import StrEnum
 from typing import TypedDict
 
 from ..db.connection import PoolNotInitializedError, get_pool
-from .agent_settings import AgentProfile, AgentSettings, Launch, Layer
+from .agent_settings import AgentProfile, AgentSettings, AgentType, Launch, Layer
 from .model_modes import CLAUDE, DEEPSEEK
+from .model_uses import REGISTRY, Follows
 from .profile_registry import ResolvedAgentProfile
 from .ops import ErrorCode, OpError, Turn
 from .ops.service import API_CHANNEL
+
+_USES_BY_ID = {use.id: use for use in REGISTRY}
+
+
+def _target_use_id(use_id: str, role: AgentType | str | None = None) -> str | None:
+    """Resolve a registered use_id to the settable mode-assignment key, or None if exempt/unknown."""
+    use = _USES_BY_ID.get(use_id)
+    if use is None or use.follows is Follows.PREVIOUS_SESSION:
+        return None
+    if use.follows is Follows.SEAT:
+        seat = role.value if isinstance(role, AgentType) else role
+        return "reviewer" if seat == "reviewer" else "worker"
+    if use.follows is Follows.PLANNER:
+        return "planner"
+    if use.follows is Follows.MANAGER:
+        return "manager"
+    return use.id
 
 
 class ChoiceSource(StrEnum):
@@ -43,7 +61,7 @@ class Assignment:
     strict: bool
 
 
-_record_choice: ContextVar[tuple[str, AgentProfile, ChoiceSource] | None] = ContextVar(
+_record_choice: ContextVar[tuple[str, AgentProfile, ChoiceSource, AgentType | None] | None] = ContextVar(
     "model_mode_record_choice", default=None)
 
 
@@ -51,8 +69,8 @@ _record_choice: ContextVar[tuple[str, AgentProfile, ChoiceSource] | None] = Cont
 def record_launch(launch: Launch | None, source: ChoiceSource | None) -> Iterator[None]:
     """Carry the launch's selection into the record writer without changing run metadata."""
     choice = None
-    if launch is not None and (role := getattr(launch, "role", None)) is not None:
-        choice = (use_for_role(role.value), launch.profile, source or source_for(launch.settings))
+    if launch is not None and (use_id := getattr(launch, "use_id", None)):
+        choice = (use_id, launch.profile, source or source_for(launch.settings), getattr(launch, "role", None))
     token = _record_choice.set(choice)
     try:
         yield
@@ -62,7 +80,10 @@ def record_launch(launch: Launch | None, source: ChoiceSource | None) -> Iterato
 
 async def selection_for_record(pool) -> ModeSelection | None:
     choice = _record_choice.get()
-    return await run_selection(*choice, pool=pool) if choice is not None else None
+    if choice is None:
+        return None
+    use_id, profile, source, role = choice
+    return await run_selection(use_id, profile, source, role=role, pool=pool)
 
 
 class OutsideModelMode(OpError):
@@ -82,7 +103,10 @@ def source_for(settings: AgentSettings) -> ChoiceSource:
     return ChoiceSource.OPERATOR
 
 
-async def assignment_for(use_id: str, *, pool) -> Assignment | None:
+async def assignment_for(use_id: str, *, pool, role: AgentType | str | None = None) -> Assignment | None:
+    target_id = _target_use_id(use_id, role)
+    if target_id is None:
+        return None
     row = await pool.fetchrow(
         """SELECT state.active_key, assignment.profile_id, policy.mode_id IS NOT NULL AS strict,
                   (SELECT id FROM agent_profiles WHERE name = $2) AS deepseek_id
@@ -91,14 +115,14 @@ async def assignment_for(use_id: str, *, pool) -> Assignment | None:
              ON assignment.mode_id = state.active_key AND assignment.use_id = $1
            LEFT JOIN model_mode_strict policy ON policy.mode_id = state.active_key
            WHERE state.singleton AND state.active_key IS NOT NULL""",
-        use_id, DEEPSEEK.get(use_id),
+        target_id, DEEPSEEK.get(target_id),
     )
     if row is None:
         return None
     key = row["active_key"]
     profile_id = row["profile_id"]
     if key == "claude":
-        profile_id = CLAUDE.get(use_id)
+        profile_id = CLAUDE.get(target_id)
     elif key == "deepseek":
         profile_id = row["deepseek_id"]
     return Assignment(key, profile_id, row["strict"])
@@ -128,22 +152,23 @@ async def _selection(use_id: str, chosen_id: str, source: ChoiceSource, assignme
     )
 
 
-async def run_selection(use_id: str, profile: AgentProfile, source: ChoiceSource, *, pool=None) -> ModeSelection | None:
+async def run_selection(use_id: str, profile: AgentProfile, source: ChoiceSource, *,
+                        role: AgentType | str | None = None, pool=None) -> ModeSelection | None:
     pool = pool or get_pool()
-    assignment = await assignment_for(use_id, pool=pool)
+    assignment = await assignment_for(use_id, pool=pool, role=role)
     if assignment is None or assignment.profile_id == profile.id:
         return None
     return await _selection(use_id, profile.id, source, assignment, pool=pool, chosen=profile)
 
 
 async def check_choice(use_id: str, chosen_id: str, source: ChoiceSource, *, task_id: str | None,
-                       pool=None) -> None:
+                       role: AgentType | str | None = None, pool=None) -> None:
     if pool is None:
         try:
             pool = get_pool()
         except PoolNotInitializedError:
             return
-    assignment = await assignment_for(use_id, pool=pool)
+    assignment = await assignment_for(use_id, pool=pool, role=role)
     if (assignment is None or not assignment.strict or assignment.profile_id == chosen_id
             or source in (ChoiceSource.OPERATOR, ChoiceSource.USER)):
         return

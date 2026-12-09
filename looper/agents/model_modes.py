@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -17,8 +18,9 @@ from .model_uses import (
     REGISTRY, Follows, _parse_profile, _stored_overrides, count_overrides, counted_roles, incompatibilities, restricted_session_warning,
 )
 from .runtimes import ADAPTERS
+from .runtimes.pricing import model_price
 from .ops import ErrorCode, OpError
-from .profile_registry import RegistryError, ResolvedAgentProfile, entry_name, selection_lock
+from .profile_registry import ModelSpec, RegistryError, ResolvedAgentProfile, entry_name, selection_lock
 
 SETTABLE = {use.id: use for use in REGISTRY if use.follows is None}
 _SONNET = "agent-claude-code-sonnet-5-5"
@@ -34,21 +36,24 @@ _CLAUDE_BY_ROLE = {
     "memory_retro": None,
 }
 CLAUDE = MappingProxyType({key: _CLAUDE_BY_ROLE.get(use.role.value, _OPUS) for key, use in SETTABLE.items()})
-_FLASH_ROLES = {"processor", "leads_check", "advice_check"}
-DEEPSEEK = MappingProxyType({
-    key: "dsh/deepseek-flash" if use.role.value in _FLASH_ROLES else "dsh/deepseek-v4-pro"
-    for key, use in SETTABLE.items()
-})
-_DEEPSEEK_MODELS = {
-    "dsh/deepseek-v4-pro": ("deepseek-v4-pro[1m]", "deepseek-flash"),
-    "dsh/deepseek-flash": ("deepseek-flash[1m]", "deepseek-flash"),
-}
+DEEPSEEK_PROFILE_NAME = "dsh/deepseek-flash"
+DEEPSEEK = MappingProxyType({key: DEEPSEEK_PROFILE_NAME for key in SETTABLE})
+_DEEPSEEK_FLASH_NAMES = frozenset({"deepseek-flash[1m]", "deepseek-flash"})
+_DEEPSEEK_BACKGROUND_NAMES = frozenset({None, "deepseek-flash", "deepseek-flash[1m]"})
+_DEEPSEEK_ENDPOINT = "https://api.deepseek.com/anthropic"
 
 
 @dataclass(frozen=True)
 class Assignment:
     profile_id: str | None
     profile_name: str = ""
+
+
+@dataclass(frozen=True)
+class _DeepSeekCandidate:
+    runtime_id: str
+    model_id: str
+    profile: ResolvedAgentProfile
 
 
 @dataclass(frozen=True)
@@ -65,21 +70,89 @@ class Mode:
 def _deepseek_reasons(profile: ResolvedAgentProfile, name: str) -> list[str]:
     resolved = profile.resolved_model
     model = resolved.model
-    model_name, background = _DEEPSEEK_MODELS[name]
     reasons = []
-    if (profile.runtime.type != "dsh" or model.protocol.value != "anthropic-messages"
-            or resolved.endpoint.base_url.rstrip("/") != "https://api.deepseek.com/anthropic"
-            or model.name != model_name or model.background_model != background
-            or profile.effort not in (None, "high") or profile.agent_teams):
+    if (name != DEEPSEEK_PROFILE_NAME
+            or profile.runtime.type != "dsh"
+            or model.protocol.value != "anthropic-messages"
+            or resolved.endpoint.base_url.rstrip("/") != _DEEPSEEK_ENDPOINT
+            or model.name not in _DEEPSEEK_FLASH_NAMES
+            or model.background_model not in _DEEPSEEK_BACKGROUND_NAMES
+            or profile.effort not in (None, "high")
+            or profile.agent_teams):
         reasons.append("binding_invalid")
-    if None in (model.input_usd_per_mtok, model.output_usd_per_mtok,
-                model.cache_read_usd_per_mtok, model.cache_write_usd_per_mtok):
+    try:
+        priced = model_price(profile.provider, profile.model).complete
+    except RegistryError:
+        priced = model_price(resolved, model.name).complete
+    if not priced:
         reasons.append("prices_incomplete")
     return reasons
 
 
+def _deepseek_materialization_candidate(
+    runtimes: Sequence[Mapping[str, Any]],
+    models: Sequence[Mapping[str, Any]],
+    present: frozenset[str],
+) -> _DeepSeekCandidate | None:
+    native_dsh = [
+        row for row in runtimes
+        if row.get("type") == "dsh" and (row.get("launcher") or "native") == "native"
+    ]
+    runtime_row = next((row for row in native_dsh if row.get("id") == "rt-dsh"), None)
+    if runtime_row is None and len(native_dsh) == 1:
+        runtime_row = native_dsh[0]
+    if runtime_row is None:
+        return None
+    candidates: list[tuple[Mapping[str, Any], ResolvedAgentProfile]] = []
+    for row in models:
+        provider = row.get("provider") or {}
+        endpoint = row.get("endpoint") or {}
+        if (row.get("protocol") != "anthropic-messages"
+                or row.get("name") not in _DEEPSEEK_FLASH_NAMES
+                or row.get("background_model") not in _DEEPSEEK_BACKGROUND_NAMES
+                or provider.get("enabled") is not True
+                or provider.get("auth") != "api_key"
+                or provider.get("id") not in present
+                or str(endpoint.get("base_url") or "").rstrip("/") != _DEEPSEEK_ENDPOINT):
+            continue
+        synthetic_row = {
+            "id": "virtual:dsh/deepseek-flash",
+            "name": DEEPSEEK_PROFILE_NAME,
+            "model_id": row["id"],
+            "effort": None,
+            "builtin": False,
+            "agent_teams": False,
+            "web_search": True,
+            "custom_prompt": "",
+            "engine_options": {},
+            "fallback_profile_id": None,
+            "runtime_id": runtime_row["id"],
+            "runtime_name": runtime_row["name"],
+            "runtime_type": runtime_row["type"],
+            "runtime_executable": runtime_row.get("executable") or "",
+            "runtime_launcher": runtime_row.get("launcher") or "native",
+            "runtime_version": runtime_row.get("version"),
+            "runtime_capabilities": runtime_row.get("capabilities") or [],
+            "provider_id": provider["id"],
+            "provider_name": provider["name"],
+            "provider": provider,
+            "model": {field: row[field] for field in ModelSpec.__dataclass_fields__ if field in row},
+            "endpoint": endpoint,
+        }
+        parsed = _parse_profile(synthetic_row)
+        if not isinstance(parsed, ResolvedAgentProfile):
+            continue
+        if not model_price(parsed.resolved_model, parsed.resolved_model.model.name).complete:
+            continue
+        candidates.append((row, parsed))
+    if len(candidates) != 1:
+        return None
+    model_row, parsed_profile = candidates[0]
+    return _DeepSeekCandidate(runtime_row["id"], model_row["id"], parsed_profile)
+
+
 class Snapshot:
-    def __init__(self, rows, layers, present, overrides):
+    def __init__(self, rows, layers, present, overrides, *, runtimes=(), models=()):
         self.names = {row["id"]: row["name"] for row in rows}
         self.profiles = {row["id"]: _parse_profile(row) for row in rows}
         self.present = present
@@ -96,6 +169,10 @@ class Snapshot:
         for profile_id, name in self.names.items():
             ids_by_name.setdefault(name, []).append(profile_id)
         self.deepseek_ids = ids_by_name
+        self.deepseek_candidate = (
+            _deepseek_materialization_candidate(runtimes, models, present)
+            if not ids_by_name.get(DEEPSEEK_PROFILE_NAME) else None
+        )
         deepseek = {}
         for key, name in DEEPSEEK.items():
             ids = ids_by_name.get(name, [])
@@ -106,6 +183,13 @@ class Snapshot:
             }),
             "deepseek": Mode("deepseek", "deepseek", deepseek),
         }
+
+    def profile_for(self, assignment: Assignment, *, mode_key: str = ""):
+        if assignment.profile_id is not None:
+            return self.profiles.get(assignment.profile_id)
+        if mode_key == "deepseek" and self.deepseek_candidate is not None:
+            return self.deepseek_candidate.profile
+        return None
 
     def mode(self, key: str) -> Mode:
         if key not in self.modes:
@@ -152,22 +236,26 @@ class Snapshot:
             elif use.follows is not None:
                 source = use.role.value
             assignment = mode.assignments.get(source)
+            profile = None
             if assignment is None:
                 reasons.append("unknown_use")
                 assignment = Assignment(None)
             elif assignment.profile_id is None:
                 if mode.key == "deepseek":
-                    choices = self.deepseek_ids.get(assignment.profile_name, [])
-                    reasons.append("profile_name_ambiguous" if choices else "profile_missing")
+                    if self.deepseek_candidate is not None:
+                        profile = self.deepseek_candidate.profile
+                    else:
+                        choices = self.deepseek_ids.get(assignment.profile_name, [])
+                        reasons.append("profile_name_ambiguous" if choices else "profile_missing")
                 elif not use.no_default:
                     reasons.append("unknown_profile")
             elif assignment.profile_id not in self.profiles:
                 reasons.append("profile_missing")
             elif (profile := self.profiles[assignment.profile_id]) is None:
                 reasons.append("binding_invalid")
-            else:
+            if profile is not None:
                 reasons.extend(reason.value for reason in incompatibilities(use, profile, present=self.present))
-                if key == "task_manager":
+                if key == "task_manager" and assignment.profile_id is not None:
                     try:
                         await agent_settings.check_task_manager_choice(profile.id, operator=True, pool=pool)
                     except agent_settings.SettingsError as exc:
@@ -206,8 +294,11 @@ class Snapshot:
 async def snapshot(*, pool=None) -> Snapshot:
     pool = pool or get_pool()
     rows = await db.list_profiles(pool=pool)
+    runtimes = await db.list_runtimes(pool=pool)
+    models = await db.list_models(pool=pool)
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
-    state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool))
+    state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool),
+                     runtimes=runtimes, models=models)
     state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
     state.strict = {row["mode_id"] for row in await pool.fetch("SELECT mode_id FROM model_mode_strict")}
     state.modes.update({mode.key: mode for mode in await stored_modes(pool)})
@@ -314,23 +405,50 @@ async def copy_mode(key: str, name: str) -> dict:
                              {key: item.profile_id for key, item in source.assignments.items()}, source)
 
 
+async def _apply_role_layers(conn, roles: Mapping[agent_settings.AgentType, str | None]) -> None:
+    for role, profile_id in roles.items():
+        await agent_setting_layers.put_layer("role", role.value, None, {"profile_id": profile_id}, pool=conn)
+
+
 async def update_mode(key: str, *, name: str | None = None, assignments: dict | None = None,
-                      strict: bool | None = None) -> dict:
+                      strict: bool | None = None, acknowledge: bool = False) -> dict:
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         old = state.mode(key)
         mode = old
+        reapply = False
         if name is not None or assignments is not None or strict is None:
             _editable(old)
             mode = Mode(key, old.name if name is None else _custom_name(name),
                         old.assignments if assignments is None else _assignments(state, assignments, old))
+            if assignments is not None and state.active == key:
+                ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
+                locked = await conn.fetch(
+                    "SELECT id FROM agent_profiles WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE",
+                    sorted(ids))
+                if {row["id"] for row in locked} != ids:
+                    state = await snapshot(pool=conn)
+                    old = state.mode(key)
+                    mode = Mode(key, mode.name, _assignments(state, assignments, old))
+                view = await state.view(mode, pool=conn)
+                _require_usable(view)
+                impact = await _impact(conn, state, mode, view)
+                if not acknowledge and _needs_acknowledgement(impact):
+                    return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
+                reapply = True
             await _store(conn, mode, existing=True)
+            if reapply:
+                roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+                await _apply_role_layers(conn, roles)
         if strict is True:
             await conn.execute("INSERT INTO model_mode_strict(mode_id) VALUES ($1) ON CONFLICT DO NOTHING", key)
             state.strict.add(key)
         elif strict is False:
             await conn.execute("DELETE FROM model_mode_strict WHERE mode_id=$1", key)
             state.strict.discard(key)
+        if reapply:
+            updated = await snapshot(pool=conn)
+            return await updated.view(updated.mode(key), pool=conn)
         return await state.view(mode, pool=conn)
 
 
@@ -368,7 +486,7 @@ async def _impact(conn, state: Snapshot, mode: Mode, view: dict) -> dict:
         role = SETTABLE[key].role
         if role in changed:
             subscriptions += await affected_subscriptions(
-                role, state.profiles[mode.assignments[key].profile_id], pool=conn)
+                role, state.profile_for(mode.assignments[key], mode_key=mode.key), pool=conn)
     steps = {"worker": 0, "reviewer": 0}
     seats = [role.value for role in changed if role.value in steps]
     if seats:
@@ -378,8 +496,8 @@ async def _impact(conn, state: Snapshot, mode: Mode, view: dict) -> dict:
         ):
             steps[row["seat"]] = row["total"]
     warnings = []
-    manager = state.profiles[mode.assignments["manager"].profile_id]
-    task_manager = state.profiles[mode.assignments["task_manager"].profile_id]
+    manager = state.profile_for(mode.assignments["manager"], mode_key=mode.key)
+    task_manager = state.profile_for(mode.assignments["task_manager"], mode_key=mode.key)
     if warning := restricted_session_warning(manager):
         warnings.append(warning)
     if warning := task_manager_runtime.notice(task_manager.runtime.type):
@@ -398,21 +516,43 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         mode = state.mode(key)
-        # Deleting a profile takes a row lock independently of the registry selection lock.
-        ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
-        locked = await conn.fetch(
-            "SELECT id FROM agent_profiles WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE", sorted(ids))
-        if {row["id"] for row in locked} != ids:
-            state = await snapshot(pool=conn)
-            mode = state.mode(key)
+        materialize = (key == "deepseek" and state.deepseek_candidate is not None
+                       and all(item.profile_id is None for item in mode.assignments.values()))
+        if materialize:
+            candidate = state.deepseek_candidate
+            model_locked = await db.lock_model(conn, candidate.model_id)
+            runtime_locked = await conn.fetchval(
+                "SELECT id FROM agent_runtimes WHERE id = $1 FOR KEY SHARE", candidate.runtime_id)
+            if model_locked is None or runtime_locked is None:
+                state = await snapshot(pool=conn)
+                mode = state.mode(key)
+                materialize = False
+        else:
+            # Deleting a profile takes a row lock independently of the registry selection lock.
+            ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
+            locked = await conn.fetch(
+                "SELECT id FROM agent_profiles WHERE id = ANY($1::text[]) ORDER BY id FOR KEY SHARE", sorted(ids))
+            if {row["id"] for row in locked} != ids:
+                state = await snapshot(pool=conn)
+                mode = state.mode(key)
         view = await state.view(mode, pool=conn)
         _require_usable(view)
         impact = await _impact(conn, state, mode, view)
         if not acknowledge and _needs_acknowledgement(impact):
             return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
-        roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
-        for role, profile_id in roles.items():
-            await agent_setting_layers.put_layer("role", role.value, None, {"profile_id": profile_id}, pool=conn)
+        if materialize and state.deepseek_candidate is not None:
+            profile_id = await db.insert_profile({
+                "name": DEEPSEEK_PROFILE_NAME,
+                "runtime_id": state.deepseek_candidate.runtime_id,
+                "model_id": state.deepseek_candidate.model_id,
+                "effort": None,
+                "agent_teams": False,
+                "web_search": True,
+            }, pool=conn)
+            roles = {use.role: profile_id for use in SETTABLE.values()}
+        else:
+            roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+        await _apply_role_layers(conn, roles)
         await _set_active(conn, key)
         updated = await snapshot(pool=conn)
         return {"status": APPLIED, **impact, "mode": await updated.view(updated.mode(key), pool=conn)}

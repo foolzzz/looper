@@ -75,6 +75,7 @@ class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
     tool_run_command = False
+    explorer_run_command = True
     isolation_id = "dsh-runner/v1"
     caps_turn_requests = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
@@ -166,7 +167,7 @@ class DshRunnerRuntime(DshRuntime):
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
-        if launch is not None and launch.no_tools:
+        if launch is not None and (launch.no_tools or launch.role is AgentType.EXPLORER):
             return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
@@ -229,7 +230,7 @@ class DshRunnerRuntime(DshRuntime):
         return "; ".join(errors)[:500] if errors else None
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
-        if launch.no_tools:
+        if launch.no_tools or launch.role is AgentType.EXPLORER:
             return super().launch_record(launch)
         record = {"model": launch.model, "isolation": self.isolation_id, "system_prompt_mode": "append",
                   "web_search": False, "runtime_limits": {"max_requests": "checked before every model request"}}

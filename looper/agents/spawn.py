@@ -243,6 +243,15 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
     launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access, use_id=child.use_id)
     if problem := _problem(settings, launch, child.role.value if child.role is not None else run_kind):
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=problem)
+    from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+    effective_source = choice_source or source_for(settings)
+    if effective_source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+        try:
+            await check_choice(child.use_id, settings.profile.id, effective_source,
+                               role=child.role, task_id=parent.task_id)
+        except OutsideModelMode as exc:
+            return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=str(exc))
     if child.kind is SpawnKind.EXPLORER and cwd is None:
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail="explorers require a read-only working directory")
     if child.kind is not SpawnKind.EXPLORER and cwd is not None:

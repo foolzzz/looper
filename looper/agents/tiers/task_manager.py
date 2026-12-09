@@ -112,6 +112,7 @@ class RefuseReason(str, Enum):
     # did not set the session up with the tools and directories Looper asked for.
     MCP_UNSUPPORTED_ON_RUNTIME = "mcp_unsupported_on_runtime"
     RUNNER_SETUP_MISMATCH = task_manager_safety.Reason.RUNNER_SETUP_MISMATCH.value
+    OUTSIDE_MODEL_MODE = "outside_model_mode"
 
 
 def _off_text(reason: RefuseReason) -> str:
@@ -455,6 +456,15 @@ class TaskManagerAgent:
                           task_manager_runtime.sandbox_required_text(settings.profile.name))
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
+        from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+        source = source_for(settings)
+        if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+            try:
+                await check_choice("task_manager", settings.profile.id, source, task_id=self.task_id)
+            except OutsideModelMode as exc:
+                await self.resident.stop(kill=True)
+                raise Refused(RefuseReason.OUTSIDE_MODEL_MODE, str(exc)) from exc
         await self._select_resident(ADAPTERS[settings.profile.runtime.type])
         hosted = self.hosted
         project = await projects.get_task_project(self.task_id)

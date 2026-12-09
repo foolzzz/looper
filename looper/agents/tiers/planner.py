@@ -5604,6 +5604,16 @@ class PlannerAgent:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
         agent_settings = await self._load_agent_settings(plan)
+        if agent_settings.error is None:
+            from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(agent_settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                use_id = "gate" if kind is TurnKind.GATE else "planner"
+                try:
+                    await check_choice(use_id, agent_settings.profile.id, source, task_id=self._task_id)
+                except OutsideModelMode as exc:
+                    raise PlannerTurnError(str(exc), failure=failures.Failure(failures.FailureCause.PROFILE)) from None
         if agent_settings.error is not None:
             # The first turn's layers could not be read: it would start the built-in default, not a chosen profile.
             try:

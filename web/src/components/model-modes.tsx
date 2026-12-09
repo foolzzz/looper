@@ -49,7 +49,7 @@ type Editor = {
   source?: Mode;
 };
 type Confirmation = {
-  action: "switch" | "save_current";
+  action: "switch" | "save_current" | "update";
   args: Record<string, unknown>;
   impact: SwitchResult;
 };
@@ -141,7 +141,7 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
       if ("warnings" in result) setWarnings(result.warnings ?? []);
       close();
       setVersion((value) => value + 1);
-      if (action === "switch") onApplied();
+      if (action === "switch" || action === "update") onApplied();
     } catch (reason) {
       if (reason instanceof V1Error) {
         if (reason.status === 403) setForbidden(true);

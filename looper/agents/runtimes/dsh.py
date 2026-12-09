@@ -1398,7 +1398,7 @@ def mcp_config(library: AgentLibrary, *, role: str | None = None, read_only: boo
     The required runner owns all entries, so there is no second, optional platform MCP activation.
     """
     role = role or library.role
-    bridge_required = role not in (None, "worker", "reviewer")
+    bridge_required = role not in (None, "worker", "reviewer", "explorer")
     if not library.mcp_config:
         # ConsultService intentionally resumes with no library or expired source-run token.
         # Workers and reviewers have no platform tools when both room and vault are off.
