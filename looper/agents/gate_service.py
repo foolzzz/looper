@@ -206,11 +206,8 @@ async def update_gate_settings(body: Mapping[str, Any]) -> dict[str, Any]:
     if not offered["channel_enabled"]:
         raise RequestError(HTTP_400, f"the {_CHANNEL_WORDS[NotifyChannel(offered['channel'])]} channel is off: turn "
                                      "it on in Settings → Channels first")
-    channel = NotifyChannel(raw["channel"])
-    chat_id = str(raw["chat"])
-    group = chat_id.startswith("oc_") if channel.is_lark else chat_id.startswith("-")
     await db_settings.put_settings({DASHBOARD_TARGET_KEY: json.dumps(
-        {"channel": raw["channel"], "chat": raw["chat"], "group": group})})
+        {"channel": raw["channel"], "chat": raw["chat"]})})
     return await gate_settings()
 
 

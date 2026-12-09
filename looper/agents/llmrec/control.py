@@ -247,14 +247,14 @@ class ProxyControl:
         alive = process_alive(pid, start_time)
         return (alive, "process identity could not be checked" if alive is None else None)
 
-    async def _process_status(self, state) -> tuple[bool | None, str | None]:
+    async def _running(self, state) -> bool | None:
         if not state:
             self._identity_error = None
-            return False, None
+            return False
         child = self._children.get(state["pid"])
         if child is not None and child.returncode is not None:
             self._identity_error = None
-            return False, None
+            return False
         alive, reason = await asyncio.to_thread(self._check_identity, state["pid"], state["start_time"])
         if alive is None:
             reason = reason or "process identity could not be checked"
@@ -262,13 +262,9 @@ class ProxyControl:
                 logger.warning("request recording proxy process identity could not be checked for pid=%s: %s",
                                state["pid"], reason)
             self._identity_error = reason
-            return None, reason
+            return None
         self._identity_error = None
-        return alive, None
-
-    async def _running(self, state) -> bool:
-        alive, _ = await self._process_status(state)
-        return alive is True
+        return alive
 
     async def _health(self, *, cached=False) -> dict | None:
         # Status polls never probe processes or HTTP, even when the periodic tick is late.
@@ -279,8 +275,7 @@ class ProxyControl:
         if self._failed_health and (not state or any(
                 self._failed_health.get(key) != state[key] for key in ("instance", "pid"))):
             self._failed_health = None
-        alive, _ = await self._process_status(state)
-        if alive is True:
+        if await self._running(state) is True:
             try:
                 verify = await _health_verify_context()
                 async with httpx.AsyncClient(trust_env=False, timeout=2, verify=verify) as client:
