@@ -1331,7 +1331,11 @@ class Scheduler:
             template=snapshot,
         )
         if effective.profiles:
-            await db_layers.set_profile_overrides(conn, task_id, effective.profiles)
+            agent_choices = await conn.fetch(
+                "SELECT role FROM schedule_profile_overrides WHERE schedule_id=$1 AND profile_chosen_by='role'",
+                schedule["id"])
+            await db_layers.set_profile_overrides(conn, task_id, effective.profiles,
+                                                 chosen_by_role={row["role"] for row in agent_choices})
         if schedule["task_limits"]:
             await db_layers.set_task_limits(conn, task_id, schedule["task_limits"])
         for role in effective.roles:

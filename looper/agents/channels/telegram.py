@@ -314,6 +314,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             if self._app.running:
                 await cleanup("stop", self._app.stop)
         # Application.stop drains received updates, whose handlers can still add reactions.
+        if getattr(self, "_status", None) is not None:
+            await cleanup("status", self._status.stop)
         await cleanup("reactions", self._reactions.stop)
         if self._channel_outbox is not None:
             await cleanup("outbox", self._channel_outbox.stop)
@@ -628,6 +630,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
+                                      stopped=envelope.payload.get("outcome") == "stopped",
                                       send_failed=not receipt.success)
         return receipt
 

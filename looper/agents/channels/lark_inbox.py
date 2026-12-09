@@ -96,6 +96,9 @@ class LarkInbox(SQLiteInbox):
                          "recorded_at REAL NOT NULL, notified_at REAL)")
         # Message ids and window keys already recorded: a later pass over the same loss adds nothing.
         self._db.execute("CREATE TABLE IF NOT EXISTS catchup_unhandled_seen (key TEXT PRIMARY KEY, at REAL NOT NULL)")
+        # Accepted inbound events persisted before returning 200 ACK; deleted atomically in finish().
+        self._db.execute("CREATE TABLE IF NOT EXISTS pending_events (seq INTEGER PRIMARY KEY, "
+                         "message_id TEXT UNIQUE NOT NULL, event_json TEXT NOT NULL, received_at REAL NOT NULL)")
         self._db.commit()
         row = self._db.execute("SELECT at FROM boundary WHERE id = 1").fetchone()
         self.boundary: float | None = row[0] if row else None
@@ -329,6 +332,36 @@ class LarkInbox(SQLiteInbox):
         return [self._record(row) for row in rows]
 
     @serialized
+    def accept(self, event: dict[str, Any]) -> bool:
+        """Persist an accepted inbound event before acknowledging it; False when already processed or pending."""
+        message_id = event.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            return True
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        with self._db:
+            if self._db.execute("SELECT 1 FROM processed WHERE message_id = ?", (message_id,)).fetchone() is not None:
+                return False
+            cursor = self._db.execute(
+                "INSERT OR IGNORE INTO pending_events (message_id, event_json, received_at) VALUES (?, ?, ?)",
+                (message_id, payload, time()),
+            )
+            return cursor.rowcount > 0
+
+    @serialized
+    def pending_events(self) -> list[dict[str, Any]]:
+        """Persisted inbound events not yet finished, oldest first."""
+        rows = self._db.execute("SELECT event_json FROM pending_events ORDER BY seq ASC").fetchall()
+        events: list[dict[str, Any]] = []
+        for (raw,) in rows:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                events.append(parsed)
+        return events
+
+    @serialized
     def processed(self, message_id: str) -> bool:
         return self._db.execute("SELECT 1 FROM processed WHERE message_id = ?", (message_id,)).fetchone() is not None
 
@@ -336,6 +369,7 @@ class LarkInbox(SQLiteInbox):
     def finish(self, message_id: str, *, chat_id: str = "", thread_id: str = "", at: float | None = None) -> None:
         with self._db:
             self._db.execute("INSERT OR IGNORE INTO processed(message_id) VALUES (?)", (message_id,))
+            self._db.execute("DELETE FROM pending_events WHERE message_id = ?", (message_id,))
             self._db.execute("DELETE FROM processed WHERE seq <= (SELECT max(seq) FROM processed) - ?", (PROCESSED_KEPT,))
             if chat_id and thread_id and at is not None:
                 self._store_thread(chat_id, thread_id, at)

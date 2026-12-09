@@ -40,6 +40,8 @@ import {
   type TaskRole,
   type ManagerInfo,
 } from "@/lib/api";
+import { waitForTaskInactive } from "@/lib/task-stop-wait";
+import { V1Error } from "@/lib/v1";
 import { useProjects } from "@/lib/use-projects";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { ScheduledBadge } from "@/components/scheduled-badge";
@@ -259,6 +261,10 @@ function withOlder(newest: TaskInfo[], current: TaskInfo[]): TaskInfo[] {
   return [...newest, ...current.filter((t) => !shown.has(t.task_id) && isOlder(t, last))];
 }
 
+function isTaskStillActiveError(err: unknown): boolean {
+  return err instanceof V1Error && err.status === 400 && /stop the task before deleting/i.test(err.message);
+}
+
 export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const params = new URLSearchParams(query || "");
   const projectFilter = params.get("project") || "";
@@ -325,6 +331,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [confirmStartOver, setConfirmStartOver] = useState<string | null>(null);
   const pendingRef = useRef<Set<string>>(new Set());
   const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set());
+  const actionsAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    actionsAbort.current = controller;
+    return () => {
+      controller.abort();
+      actionsAbort.current = null;
+    };
+  }, []);
   const beginTaskAction = (taskId: string): boolean => {
     if (pendingRef.current.has(taskId)) return false;
     pendingRef.current.add(taskId);
@@ -511,20 +526,38 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
 
   const handleDelete = async (taskId: string) => {
     if (!beginTaskAction(taskId)) return;
+    const signal = actionsAbort.current?.signal;
+    if (!signal || signal.aborted) {
+      endTaskAction(taskId);
+      return;
+    }
     setActionError("");
     try {
       const task = tasks.find((t) => t.task_id === taskId);
-      if (task && isActiveTask(task)) {
+      const stoppedFirst = Boolean(task && isActiveTask(task));
+      if (stoppedFirst) {
         await stopTask(taskId);
+        if (signal.aborted) return;
       }
-      await deleteTask(taskId);
+      try {
+        await deleteTask(taskId);
+      } catch (err) {
+        if (signal.aborted) return;
+        if (!stoppedFirst || !isTaskStillActiveError(err)) throw err;
+        const settled = await waitForTaskInactive(taskId, signal);
+        if (signal.aborted) return;
+        if (!settled) throw new Error("Task is still stopping; try deleting again in a moment.");
+        await deleteTask(taskId);
+      }
+      if (signal.aborted) return;
       setConfirmDelete(null);
       setTasks((current) => current.filter((t) => t.task_id !== taskId));
       load();
     } catch (err) {
+      if (signal.aborted) return;
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
-      endTaskAction(taskId);
+      if (!signal.aborted) endTaskAction(taskId);
     }
   };
 
@@ -932,8 +965,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                         disabled={taskPending}
                         onClick={() => handleStart(task, true)}
                         title="Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
+                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                         Start over
                       </button>
                       <button
@@ -987,8 +1021,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                         type="button"
                         disabled={taskPending}
                         onClick={() => handleDelete(task.task_id)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                       >
+                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
                         Confirm
                       </button>
                       <button

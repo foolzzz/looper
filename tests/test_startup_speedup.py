@@ -386,3 +386,251 @@ def test_login_inspections_run_off_loop_and_in_parallel_before_reclaim_unused(
     assert order[6:8] == ["reclaim_start", "reclaim_end"]
     login_window = max(login_ends) - min(login_starts)
     assert login_window < 0.35 * time_scale(), f"expected three 0.15s login inspections to overlap, window={login_window:.3f}s"
+
+
+@pytest.mark.parametrize(("mod", "subdir", "rel_auth", "marker_file"), [
+    (codex_login, "codex", "auth.json", "config.toml"),
+    (grok_login, "grok", "auth.json", "config.toml"),
+    (coco_login, "coco", "cli/auth.json", "traecli.toml"),
+], ids=["codex_login", "grok_login", "coco_login"])
+def test_login_inspection_cancel_preserves_fork_record_or_next_inspection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, mod, subdir: str, rel_auth: str, marker_file: str,
+) -> None:
+    target = tmp_path / "operator" / rel_auth
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"token":"operator"}\n')
+    monkeypatch.setattr(mod, "login_file", lambda: target)
+
+    def make_forked_root(name: str):
+        rt = tmp_path / name
+        home = rt / ".local" / subdir / "runs" / "r1"
+        auth = home / rel_auth
+        auth.parent.mkdir(parents=True, exist_ok=True)
+        (home / marker_file).write_text(mod.CONFIG_MARKER + "\n")
+        auth.write_text('{"token":"forked-copy"}\n')
+        return rt
+
+    # 1. Cancelled while inspect_homes is in flight (disk already repaired): record_problems MUST still complete.
+    rt_in_flight = make_forked_root("in-flight")
+    entered = threading.Event()
+    release = threading.Event()
+    real_inspect = mod.inspect_homes
+
+    def blocking_inspect(directory, link_target):
+        entered.set()
+        release.wait(2.0 * time_scale())
+        return real_inspect(directory, link_target)
+
+    record_calls: list[list] = []
+
+    async def fake_record(problems):
+        await asyncio.sleep(0.01)
+        record_calls.append(list(problems))
+        return "recorded fork"
+
+    monkeypatch.setattr(mod, "inspect_homes", blocking_inspect)
+    monkeypatch.setattr(mod, "record_problems", fake_record)
+
+    async def run_cancel_in_flight() -> None:
+        task = asyncio.create_task(mod.inspect_at_start(rt_in_flight))
+        assert await asyncio.to_thread(entered.wait, 2.0 * time_scale())
+        task.cancel()
+        await asyncio.sleep(0.01)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(run_cancel_in_flight(), 5 * time_scale()))
+    assert len(record_calls) == 1 and len(record_calls[0]) == 1
+
+    # 2. Cancelled before inspect_homes starts: disk copy stays intact so the next inspection catches it.
+    rt_before = make_forked_root("before-start")
+    monkeypatch.setattr(mod, "inspect_homes", real_inspect)
+    record_calls.clear()
+
+    async def run_cancel_before() -> None:
+        task = asyncio.create_task(mod.inspect_at_start(rt_before))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if not record_calls:
+            next_inspection = await mod.inspect_at_start(rt_before)
+            assert next_inspection == "recorded fork"
+
+    asyncio.run(asyncio.wait_for(run_cancel_before(), 5 * time_scale()))
+    assert len(record_calls) == 1 and len(record_calls[0]) == 1
+
+
+def test_serve_startup_cancel_during_codex_login_waits_for_record_before_closing_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    from looper.agents import operator_mcp, step_workspaces, task_manager_settings, task_workspaces
+    from looper.agents.llmrec import control as llmrec_control
+    from looper.db import llm_records, system_settings
+
+    pool = SimpleNamespace(fetch=AsyncMock(return_value=[]))
+    _stub_startup_until_kept_scan(monkeypatch, pool)
+    monkeypatch.setattr(db, "init_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(components, "prepare_loaded_manifest", AsyncMock())
+    monkeypatch.setattr(kept_dirs, "scan_at_start", AsyncMock(return_value=SimpleNamespace(record_ids=[], candidates=[])))
+    monkeypatch.setattr(llm_records, "end_unfinished_records", AsyncMock(return_value=0))
+    monkeypatch.setattr(system_settings, "get_settings", AsyncMock(return_value={"llmrec.enabled": "false"}))
+    monkeypatch.setattr(llmrec_control.ProxyControl, "at_start", AsyncMock())
+    monkeypatch.setattr(step_workspaces, "sweep", AsyncMock(return_value=0))
+    monkeypatch.setattr(task_workspaces, "sweep", AsyncMock(return_value=0))
+    monkeypatch.setattr(task_manager_settings, "seed_defaults", AsyncMock())
+    monkeypatch.setattr(operator_mcp, "sweep_orphans", lambda _: 0)
+
+    events: list[str] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    async def fake_close_pool():
+        events.append("close_pool")
+
+    monkeypatch.setattr(db, "close_pool", fake_close_pool)
+
+    target = tmp_path / "operator" / "auth.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"token":"operator"}\n')
+    monkeypatch.setattr(codex_login, "login_file", lambda: target)
+    home = tmp_path / ".local" / "codex" / "runs" / "r1"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.toml").write_text(codex_login.CONFIG_MARKER + "\n")
+    (home / "auth.json").write_text('{"token":"forked"}\n')
+    real_inspect = codex_login.inspect_homes
+
+    def blocking_inspect(directory, link_target):
+        entered.set()
+        release.wait(2.0 * time_scale())
+        return real_inspect(directory, link_target)
+
+    async def fake_record(problems):
+        await asyncio.sleep(0.02)
+        events.append("record_problems")
+        return "recorded fork"
+
+    monkeypatch.setattr(codex_login, "inspect_homes", blocking_inspect)
+    monkeypatch.setattr(codex_login, "record_problems", fake_record)
+    monkeypatch.setattr(grok_login, "inspect_at_start", AsyncMock(return_value=None))
+    monkeypatch.setattr(coco_login, "inspect_at_start", AsyncMock(return_value=None))
+
+    ops = ops_config.OpsConfig(
+        runtime_root=tmp_path, path=tmp_path / "ops.toml", port=0, operator_notes_root=str(tmp_path),
+    )
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True)
+        )
+        assert await asyncio.to_thread(entered.wait, 3.0 * time_scale())
+        task.cancel()
+        await asyncio.sleep(0.01)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 10 * time_scale()))
+    assert "record_problems" in events
+    assert "close_pool" in events
+    assert events.index("record_problems") < events.index("close_pool")
+
+
+def test_lark_cli_startup_rejects_stale_cached_identity_when_config_or_cache_changed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    from looper.agents.channels.startup import ChannelStartError
+
+    lark_cli.forget()
+    probes: list[str | None] = []
+    current_app = "cli_old"
+
+    async def fake_identity(profile: str | None) -> lark_cli.Identity:
+        probes.append(profile)
+        return lark_cli.Identity(
+            profile=profile or "", app_id=current_app, bot_name="Bot", bot_open_id="ou_bot00000001",
+        )
+
+    monkeypatch.setattr(lark_cli, "_identity", fake_identity)
+
+    class _Registry:
+        def __init__(self) -> None:
+            self.adapters: list[LarkChannelAdapter] = []
+            self.errors: list[Exception] = []
+
+        async def start_bot(self, channel_id, start):
+            try:
+                await start(False)
+            except ChannelStartError as exc:
+                self.errors.append(exc)
+
+        def resolve_chat(self, channel_id: str, chat_id: str):
+            raise RuntimeError("unused")
+
+        async def register(self, adapter: LarkChannelAdapter) -> None:
+            self.adapters.append(adapter)
+            adapter.healthcheck = lambda: {"healthy": True}  # type: ignore[method-assign]
+
+    async def run() -> None:
+        nonlocal current_app
+        # Warm the 30s identity cache with cli_old, then switch the real CLI identity to cli_new.
+        await lark_cli.identity("work", fresh=True)
+        assert len(probes) == 1
+        current_app = "cli_new"
+
+        # 1. A row passed to _register_bots without a boot probe from _enabled_bot_rows must NOT trust the stale
+        #    30s cached cli_old identity: it probes fresh and rejects the allowlist bound to cli_old.
+        stale_row = {
+            "channel_id": "channel-lark",
+            "channel_type": "lark",
+            "enabled": True,
+            "manager_id": "manager",
+            "app_id": "cli_old",
+            "secret": "",
+            "env_token": "",
+            "config": {"profile": "work", "allowed_open_ids": ["ou_allowed000001"], "allowlist_app_id": "cli_old"},
+        }
+        reg = _Registry()
+        await serve._register_bots(reg, [stale_row], tmp_path, lambda _: True, ("lark",))  # type: ignore[arg-type]
+        assert len(probes) == 2
+        assert reg.adapters == []
+        assert len(reg.errors) == 1 and "cli_old" in str(reg.errors[0]) and "cli_new" in str(reg.errors[0])
+
+        # 2. Within a fresh boot via _enabled_bot_rows, identical config & cache still avoids duplicate fresh calls.
+        monkeypatch.setattr(
+            db_channel_configs,
+            "list_configs",
+            AsyncMock(return_value=[{
+                "channel_id": "channel-lark",
+                "channel_type": "lark",
+                "enabled": True,
+                "manager_id": "manager",
+                "config": {"profile": "work", "allowed_open_ids": ["ou_allowed000001"], "allowlist_app_id": "cli_new"},
+            }]),
+        )
+        monkeypatch.setattr(db_channel_configs, "get_bot_token", AsyncMock(return_value=""))
+        rows = await serve._enabled_bot_rows()
+        assert len(probes) == 3
+        reg_ok = _Registry()
+        await serve._register_bots(reg_ok, rows, tmp_path, lambda _: True, ("lark",))  # type: ignore[arg-type]
+        assert len(probes) == 3
+        assert len(reg_ok.adapters) == 1
+
+        # 3. If row config changed after _enabled_bot_rows, _register_bots probes fresh instead of reusing cache.
+        changed_rows = [{**rows[0], "config": {**rows[0]["config"], "allowlist_app_id": "cli_other"}}]
+        reg_changed = _Registry()
+        await serve._register_bots(reg_changed, changed_rows, tmp_path, lambda _: True, ("lark",))  # type: ignore[arg-type]
+        assert len(probes) == 4
+        assert reg_changed.adapters == []
+
+        # 4. If the cache was cleared or replaced after _enabled_bot_rows, _register_bots probes fresh.
+        lark_cli.forget()
+        reg_after_forget = _Registry()
+        await serve._register_bots(reg_after_forget, rows, tmp_path, lambda _: True, ("lark",))  # type: ignore[arg-type]
+        assert len(probes) == 5
+        assert len(reg_after_forget.adapters) == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        lark_cli.forget()

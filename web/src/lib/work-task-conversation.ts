@@ -55,7 +55,7 @@ const SANDBOX_CLIENTS = ["go_tls"] as const;
 const REF_CHANGES = ["created", "deleted", "moved", "non_fast_forward", "fast_forward_unverified", "unreadable"] as const;
 const NOT_RESTORABLE = ["too_many_symrefs", "git_too_old", "chain_outside_refs", "chain_unreadable", "ref_file_unreadable", "overlapping_turn", "other_task_branch", "ref_backend_unsupported"] as const;
 const SANDBOX_NOTICES = ["first_enable_in_place", "refs_unreadable", "project_instructions_skipped"] as const;
-const REFUSED = ["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink", "mcp_unsupported_on_runtime", "runner_setup_mismatch"] as const;
+const REFUSED = ["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink", "mcp_unsupported_on_runtime", "runner_setup_mismatch", "outside_model_mode"] as const;
 
 type RefChange = { ref: string; change: (typeof REF_CHANGES)[number]; old: string | null; new: string | null }
   & ({ restore: string } | { restore: null; not_restorable: (typeof NOT_RESTORABLE)[number] });
@@ -610,6 +610,7 @@ export function useWorkTaskConversation({
   const sending = useRef(false);
   const turnStopped = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
+  const restoreDraftRef = useRef<(extra?: string[]) => void>(() => {});
   const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
     genTask.current = taskId;
@@ -729,6 +730,7 @@ export function useWorkTaskConversation({
         turnStopped.current = true;
         sending.current = false;
         clearRecovery();
+        if (stagedRef.current.length > 0) restoreDraftRef.current();
       }
       setLive((current) => {
         if (current.taskId !== taskId) return current;
@@ -821,6 +823,7 @@ export function useWorkTaskConversation({
     setDraft((value) => pullBack(list, value));
     setStaged([]);
   };
+  restoreDraftRef.current = restoreDraft;
 
   const applyStream = (current: Live, event: SSEEvent, assistantId: string): Live => {
     if (event.kind === "agent.tool" || event.kind === "task.event") {
@@ -893,6 +896,7 @@ export function useWorkTaskConversation({
           turnStopped.current = true;
           sending.current = false;
           clearRecovery();
+          if (stagedRef.current.length > 0) restoreDraft();
         }
         if (event.kind === "answer.final") {
           clearRecovery();
@@ -936,6 +940,7 @@ export function useWorkTaskConversation({
             notice: current.notice === STOPPING ? "" : current.notice,
             messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
           }));
+          if (turnStopped.current && stagedRef.current.length > 0) restoreDraft();
           return;
         }
         // Stream ended without answer.final: verify server turn_state before clearing replying state.
@@ -995,6 +1000,7 @@ export function useWorkTaskConversation({
                   earlierError: "",
                 };
               });
+              if (stagedRef.current.length > 0) restoreDraft();
               return;
             }
             if (state === "running") {

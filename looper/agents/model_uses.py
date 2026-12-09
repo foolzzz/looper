@@ -363,16 +363,19 @@ def _is_translated(profile: AgentProfile) -> bool:
     return translated(SimpleNamespace(runtime=adapter, profile=probe_profile))
 
 
-def cli_command_problem(profile: AgentProfile) -> Incompatibility | None:
+def cli_command_problem(profile: AgentProfile, use: ModelUse | None = None) -> Incompatibility | None:
     from .runtimes import ADAPTERS
 
     adapter = ADAPTERS.get(profile.runtime.type)
-    if adapter is not None and not adapter.tool_run_command:
-        return Incompatibility.RUNTIME_LACKS_CLI_COMMAND
-    return None
+    if adapter is None or adapter.tool_run_command:
+        return None
+    if (use is None or use.role is AgentType.EXPLORER) and adapter.explorer_run_command:
+        return None
+    return Incompatibility.RUNTIME_LACKS_CLI_COMMAND
 
 
-def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]) -> tuple[Incompatibility, ...]:
+def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement], *,
+                         use: ModelUse | None = None) -> tuple[Incompatibility, ...]:
     from .runtimes import ADAPTERS, Capability, ReadOnly
 
     reasons: list[Incompatibility] = []
@@ -387,7 +390,7 @@ def _requirement_reasons(profile: AgentProfile, requires: frozenset[Requirement]
     if Requirement.READ_ONLY_ENFORCED in requires and (
             adapter is None or adapter.read_only_for(capabilities) is ReadOnly.CHECK):
         reasons.append(Incompatibility.READ_ONLY_NOT_ENFORCED)
-    if Requirement.CLI_COMMAND in requires and (problem := cli_command_problem(profile)):
+    if Requirement.CLI_COMMAND in requires and (problem := cli_command_problem(profile, use)):
         reasons.append(problem)
     if Requirement.CLAUDE_CODE_SANDBOX in requires:
         from . import task_manager_runtime
@@ -437,7 +440,7 @@ def incompatibilities(use: ModelUse, profile: AgentProfile, *,
             blocked = False
         if blocked:
             extra.append(Incompatibility.PRICE_BLOCKS_CAP)
-    return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires), *disabled, *extra))
+    return _dedupe((*role_reasons, *_requirement_reasons(profile, use.requires, use=use), *disabled, *extra))
 
 
 def consult_fork_supported(profile: AgentProfile) -> bool:
@@ -801,11 +804,11 @@ async def _catalog() -> tuple[tuple[str, str, AgentProfile | None], ...]:
     return tuple(found)
 
 
-async def _stored_overrides() -> tuple[StoredOverride, ...]:
+async def _stored_overrides(*, pool=None) -> tuple[StoredOverride, ...]:
     """Stored selections, including planner choices a project's allow-list would drop at launch."""
     from ..db.connection import get_pool
 
-    pool = get_pool()
+    pool = pool or get_pool()
     rows: list[StoredOverride] = []
     for record in await pool.fetch(
             "SELECT scope, role, project_id FROM agent_setting_layers "

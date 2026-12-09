@@ -153,6 +153,19 @@ def test_memory_write_attempt_runs_git_outside_db_transaction_and_pool(monkeypat
     asyncio.run(service._attempt(pool, config, settings, None, tmp_path, 7))
     assert len(finished_commits) == 1
 
+    # Writeback timeout after Git commit discards repo from _reconciled so the next pass reconciles instead of stranding.
+    service._reconciled.add(str(tmp_path))
+
+    async def timeout_finish(self, conn, row, commit):
+        raise TimeoutError("db writeback timeout")
+
+    monkeypatch.setattr(memory_write, "_write", fake_write)
+    monkeypatch.setattr(memory_write.MemoryWriteService, "_finish", timeout_finish)
+    state["state"] = "writing"
+    with pytest.raises(TimeoutError):
+        asyncio.run(service._attempt(pool, config, settings, None, tmp_path, 7))
+    assert str(tmp_path) not in service._reconciled
+
 
 def test_memory_write_reconcile_runs_git_outside_db_transaction_and_pool(monkeypatch, tmp_path):
     """Startup commit recovery inspects git outside any DB transaction or checked-out pool connection."""
@@ -701,16 +714,19 @@ def test_retain_bodies_batches_updates_with_limit_across_transactions(monkeypatc
     batch_results = iter(["UPDATE 10", "UPDATE 10", "UPDATE 4"])
     update_sqls: list[tuple[str, tuple]] = []
     retention_marks: list[datetime] = []
+    retention_days = [30]
 
     class _BodyConn:
         async def fetchrow(self, sql, *args):
-            return {"app_body_retention_days": 30, "body_retention_days": 90}
+            return {"app_body_retention_days": 30, "body_retention_days": retention_days[0]}
 
         async def execute(self, sql, *args):
             if "pg_advisory_xact_lock" in sql:
                 return "SELECT 1"
             if "UPDATE source_events" in sql:
                 update_sqls.append((sql, args))
+                if len(update_sqls) == 1:
+                    retention_days[0] = 90
                 return next(batch_results)
             if "UPDATE event_sources SET retention_last_at" in sql:
                 retention_marks.append(args[1])
@@ -725,10 +741,11 @@ def test_retain_bodies_batches_updates_with_limit_across_transactions(monkeypatc
     monkeypatch.setattr(message_stream, "transaction", fake_tx)
     dropped = asyncio.run(message_stream.retain_bodies("src-1", now=NOW, batch_size=10))
     assert dropped == 24
-    # 1 initial check tx + 3 batched update txs
-    assert tx_opens[0] == 4
+    # 3 batched update txs, each re-reading retention_days under FOR UPDATE
+    assert tx_opens[0] == 3
     assert len(update_sqls) == 3
     assert all("LIMIT $5" in sql and args[-1] == 10 for sql, args in update_sqls)
+    assert [args[3] for _, args in update_sqls] == [30, 90, 90]
     assert retention_marks == [NOW]
 
 

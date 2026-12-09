@@ -379,9 +379,12 @@ function saveMessages(sessionId: string, messages: ChatMessage[]) {
   }
 }
 
-function mergeChatMessagesById(prev: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+export function mergeChatMessagesById(prev: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  if (incoming.length === 0) return prev;
+  if (prev.length === 0) return incoming;
   const prevById = new Map(prev.map((m) => [m.id, m]));
-  const merged = incoming.map((m) => {
+  const incomingIndexById = new Map(incoming.map((m, idx) => [m.id, idx]));
+  const mergedIncoming = incoming.map((m) => {
     const existing = prevById.get(m.id);
     if (!existing) return m;
     return {
@@ -392,9 +395,59 @@ function mergeChatMessagesById(prev: ChatMessage[], incoming: ChatMessage[]): Ch
       steerState: existing.steerState,
     };
   });
-  const incomingIds = new Set(incoming.map((m) => m.id));
-  const localOnly = prev.filter((m) => !incomingIds.has(m.id));
-  return [...merged, ...localOnly];
+
+  // Track the nearest following message in prev that also appears in incoming.
+  const nextAnchor = new Array<number>(prev.length);
+  let seenNext = mergedIncoming.length;
+  for (let i = prev.length - 1; i >= 0; i -= 1) {
+    const idx = incomingIndexById.get(prev[i].id);
+    if (idx !== undefined) {
+      seenNext = idx;
+    }
+    nextAnchor[i] = seenNext;
+  }
+
+  // Place each local-only message (out-of-window older rows, mid-thread ephemerals, or unsaved optimistic rows)
+  // into the slot bounded by its surrounding server anchors and ordered by timestamp.
+  const buckets: ChatMessage[][] = Array.from({ length: mergedIncoming.length + 1 }, () => []);
+  let prevAnchor = -1;
+  let lastLocalSlot = 0;
+  let prevWasLocal = false;
+
+  for (let i = 0; i < prev.length; i += 1) {
+    const m = prev[i];
+    const incomingIdx = incomingIndexById.get(m.id);
+    if (incomingIdx !== undefined) {
+      prevAnchor = incomingIdx;
+      prevWasLocal = false;
+      continue;
+    }
+    const lower = Math.max(prevAnchor + 1, prevWasLocal ? lastLocalSlot : 0);
+    const upper = Math.max(lower, nextAnchor[i]);
+    let slot = upper;
+    if (Number.isFinite(m.timestamp)) {
+      for (let s = lower; s < upper; s += 1) {
+        const candidateTs = mergedIncoming[s].timestamp;
+        if (Number.isFinite(candidateTs) && candidateTs > m.timestamp) {
+          slot = s;
+          break;
+        }
+      }
+    }
+    buckets[slot].push(m);
+    lastLocalSlot = slot;
+    prevWasLocal = true;
+  }
+
+  const out: ChatMessage[] = [];
+  for (let s = 0; s < mergedIncoming.length; s += 1) {
+    if (buckets[s].length > 0) out.push(...buckets[s]);
+    out.push(mergedIncoming[s]);
+  }
+  if (buckets[mergedIncoming.length].length > 0) {
+    out.push(...buckets[mergedIncoming.length]);
+  }
+  return out;
 }
 
 /** The hash query for an open agent and read-only conversation; the Manager and no conversation are left out. */
@@ -1439,6 +1492,15 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 void sendRef.current(joinStaged(list));
               } else pullStagedToDraft();
             }
+            break;
+          }
+          case "turn.started": {
+            const payload = event.payload as { can_stop?: boolean; can_steer?: boolean };
+            setTurnCap({
+              ids: [userMsg.id],
+              canInterrupt: payload.can_stop === true,
+              canSteer: payload.can_steer === true,
+            });
             break;
           }
           case "agent.phase":

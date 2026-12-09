@@ -149,6 +149,17 @@ describe("run details on expand", () => {
   });
   afterEach(async () => { await act(async () => root.unmount()); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+  it("shows the source of an outside-mode profile in a collapsed run", async () => {
+    const selection = {
+      outside_mode: true, mode_id: "claude", use_id: "worker", assigned_profile_id: "default",
+      chosen_profile_id: "other", source: "planner", runtime_differs: false, provider_differs: false,
+    } as const;
+    await act(async () => root.render(<RunCard initial={{ ...summary, mode_selection: selection }} defaultOpen={false} />));
+    expect(host.textContent).toContain("Outside the mode · Planner");
+    await act(async () => root.render(<RunCard initial={summary} defaultOpen={false} />));
+    expect(host.textContent).not.toContain("Outside the mode");
+  });
+
   it("shows previews without fetching and caches full text across collapse and re-expand", async () => {
     await act(async () => root.render(<RunCard initial={summary} defaultOpen={false} />));
     expect(host.textContent).toContain(summary.input_summary);

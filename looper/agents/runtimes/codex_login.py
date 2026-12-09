@@ -169,8 +169,7 @@ def _inspect_start_homes(runtime_root: Path) -> list[LinkProblem]:
 async def inspect_at_start(runtime_root: Path) -> str | None:
     """Inspect every home under ``runtime_root`` when the server starts (a run the server did not see end);
     what was recorded, or None."""
-    problems = await asyncio.to_thread(_inspect_start_homes, runtime_root)
-    return await record_problems(problems) if problems else None
+    return await linked_login.inspect_and_record(lambda: _inspect_start_homes(runtime_root), record_problems)
 
 
 # --- The login state ---

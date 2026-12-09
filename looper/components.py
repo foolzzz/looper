@@ -292,6 +292,53 @@ def manifest_from_wheel(path: Path) -> Manifest:
     return _manifest(files, packaged=True)
 
 
+def _pattern_can_match_prefix(pattern: str, prefix: str) -> bool:
+    first, sep, _ = pattern.partition("/")
+    if not sep:
+        return "**" in pattern
+    return "**" in first or fnmatchcase(prefix, first)
+
+
+def _web_needed_outside_web_component(config: Mapping[str, object]) -> bool:
+    """Whether any non-web component, alias or non-dist verify pattern can read a file under ``web/``."""
+    components = config["components"]
+    assert isinstance(components, Mapping)
+    for name, spec in components.items():
+        if name == "web":
+            continue
+        if any(_pattern_can_match_prefix(pattern, "web") for pattern in spec["include"]):
+            return True
+    verify = components["web"].get("verify", ())
+    if any(pattern != "web/dist/**" and _pattern_can_match_prefix(pattern, "web") for pattern in verify):
+        return True
+    aliases = config.get("aliases", {})
+    assert isinstance(aliases, Mapping)
+    if any(key.split("/", 1)[0] == "web" or dest.split("/", 1)[0] == "web" for key, dest in aliases.items()):
+        return True
+    return any(path.startswith("web/") for path in SEAT_SOURCES)
+
+
+def _path_needed_outside_web_component(relative: str, config: Mapping[str, object]) -> bool:
+    """Whether ``relative`` (under ``web/``) contributes to anything other than the recorded ``web`` source hash."""
+    if not relative.startswith("web/"):
+        return True
+    if relative in SEAT_SOURCES:
+        return True
+    aliases = config.get("aliases", {})
+    assert isinstance(aliases, Mapping)
+    if relative + "/" in aliases or any(relative.startswith(prefix) for prefix in aliases):
+        return True
+    components = config["components"]
+    assert isinstance(components, Mapping)
+    for name, spec in components.items():
+        if name == "web":
+            continue
+        if _matches(relative, spec["include"]) and not _matches(relative, spec.get("exclude", ())):
+            return True
+    verify = components["web"].get("verify", ())
+    return not relative.startswith("web/dist/") and _matches(relative, verify)
+
+
 def _read_directory_entry(root: Path, entry: tuple[Path, bool]) -> tuple[str, bytes] | None:
     path, built = entry
     if built:
@@ -308,7 +355,21 @@ def manifest_from_directory(root: Path) -> Manifest:
     """root is the directory containing looper, never the working directory."""
     record = root / "web/dist" / WEB_SOURCE_RECORD
     recorded_web = _recorded_hash(record.read_bytes()) if record.is_file() else None
-    entries = [(path, False) for path in _source_paths(root, include_web=recorded_web is None)]
+    config: dict | None = None
+    skip_unneeded_web = False
+    include_web = True
+    if recorded_web is not None:
+        config_path = root / "looper/components.toml"
+        config = tomllib.loads((config_path.read_bytes() if config_path.is_file() else CONFIG.read_bytes()).decode())
+        include_web = _web_needed_outside_web_component(config)
+        skip_unneeded_web = include_web
+    entries: list[tuple[Path, bool]] = []
+    for path in _source_paths(root, include_web=include_web):
+        if skip_unneeded_web and config is not None:
+            relative = path.relative_to(root).as_posix()
+            if relative.startswith("web/") and not _path_needed_outside_web_component(relative, config):
+                continue
+        entries.append((path, False))
     # Dashboard assets are generated rather than tracked source inputs.
     entries.extend((path, True) for path in _paths(root / "web/dist"))
     files: dict[str, bytes] = {}

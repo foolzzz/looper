@@ -778,3 +778,38 @@ def test_a_frame_of_the_old_card_callback_is_acknowledged_and_logged_once(caplog
     assert [r.message for r in caplog.records if "old card callback" in r.message] == [
         "Lark stream ignored a frame of the old card callback; card buttons are answered as card.action.trigger "
         "events"]
+
+
+def test_persist_runs_before_200_ack_and_failure_returns_500(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def main() -> None:
+        seen = SeenEvents()
+        order: list[str] = []
+        fail_next = [True]
+
+        async def persist(event: dict[str, Any]) -> bool:
+            order.append(f"persist:{event['message_id']}")
+            if fail_next[0]:
+                fail_next[0] = False
+                raise RuntimeError("sqlite busy")
+            return True
+
+        connected = asyncio.Event()
+        async with _memory_stream(monkeypatch, seen=seen, persist=persist, connected=connected) as (fake, events):
+            first = asyncio.create_task(anext(events))
+            await asyncio.wait_for(connected.wait(), 2)
+            # First delivery fails persistence -> 500 ACK, not marked seen, not yielded.
+            await fake.push_message(text="important", event_id="evt-p1", message_id="msg-p1")
+            await fake.wait_acks(1)
+            assert fake.acks[-1][1] == {"code": 500}
+            assert not seen.seen("evt-p1", "msg-p1")
+            assert not first.done()
+            # Redelivery persists cleanly -> 200 ACK and yielded.
+            await fake.push_message(text="important", event_id="evt-p1", message_id="msg-p1")
+            await fake.wait_acks(2)
+            assert fake.acks[-1][1] == {"code": 200}
+            got = await asyncio.wait_for(first, 2)
+            assert got["message_id"] == "msg-p1"
+            assert order == ["persist:msg-p1", "persist:msg-p1"]
+        assert not connected.is_set()
+
+    asyncio.run(main())

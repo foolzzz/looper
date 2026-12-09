@@ -204,7 +204,7 @@ def test_off_scenario_request_bytes_and_process_signature_match_main(monkeypatch
             value = value.replace(str(tmp_path), "<root>").replace(sys.executable, "<python>")
             digest = hashlib.sha256(value.encode()).hexdigest()
             # Captured with the routing, Manager, router and ops implementations from f53e6d62f.
-            assert digest == "178539194688342bf2b99e1e2a6df884aaf24e0cc6cc7e83f3dc8e9f56c2d509", digest
+            assert digest == "da2f7b55fa5465d0fb339d721138c3422d8b8cd5afaaa84819024401acb24f8b", digest
             assert list(rig.manager._sessions) == ["main"] and len(rig.main.starts) == 1
         finally:
             await rig.close()

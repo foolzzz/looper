@@ -1127,3 +1127,100 @@ describe("pi Agent Profiles", () => {
     expect(requests[0].body.runtime_id).toBe("rt-pi");
   });
 });
+
+describe("DSH effort validation and runtime switch UX", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let registry: Registry;
+  let rejectEffort: string | null;
+
+  beforeEach(() => {
+    rejectEffort = null;
+    registry = structuredClone(REGISTRY);
+    registry.runtime_types.push({
+      ...registry.runtime_types[0],
+      type: "dsh",
+      runtime_id: "rt-dsh",
+      label: "DSH",
+      effort_levels: ["off", "low", "high", "max"],
+    });
+    registry.runtimes.push({
+      ...registry.runtimes[0],
+      type: "dsh",
+      runtime_id: "rt-dsh",
+      name: "dsh",
+      type_label: "DSH",
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/system/status") return Response.json({ status: "ok", result: { checks: [] } });
+      if (url === "/api/v1/dsh_plugins/list") return Response.json({ status: "ok", result: { plugins: [], builtin_allowlist: [] } });
+      if ((url === "/api/v1/profiles/create" || url === "/api/v1/profiles/update") && rejectEffort) {
+        return Response.json(
+          { status: "error", error: { code: "invalid", field: "effort", message: rejectEffort } },
+          { status: 400 },
+        );
+      }
+      return Response.json({ status: "ok", result: { profile: PROFILE, warnings: [] } });
+    }));
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  const select = (label: string) => {
+    const field = [...container.querySelectorAll("label")].find((item) => item.textContent === label);
+    expect(field, label).toBeTruthy();
+    return document.getElementById(field!.htmlFor) as HTMLSelectElement;
+  };
+  const choose = async (label: string, value: string) => {
+    await act(async () => {
+      const field = select(label);
+      field.value = value;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+
+  it("explains supported effort levels when switching to a runtime that resets xhigh", async () => {
+    await act(async () => root.render(
+      <AgentProfileForm profile={{ ...PROFILE, effort: "xhigh" }} registry={registry} onDone={() => {}} />,
+    ));
+    expect(select("Effort").value).toBe("xhigh");
+    await choose("Runtime", "rt-dsh");
+    expect(select("Effort").value).toBe("");
+    const note = container.querySelector('[id$="-effort-note"]');
+    expect(note?.getAttribute("role")).toBe("status");
+    expect(note?.textContent).toContain("xhigh");
+    expect(note?.textContent).toContain("off, low, high, max");
+    expect(note?.textContent).toContain("max is the highest tier");
+    await choose("Effort", "max");
+    expect(container.querySelector('[id$="-effort-note"]')).toBeNull();
+  });
+
+  it("renders server field=effort errors inline under Effort and clears them on change", async () => {
+    rejectEffort = "DSH effort must be off, low, high or max, or empty for high (max is the highest tier; medium and xhigh are not supported)";
+    await act(async () => root.render(
+      <AgentProfileForm
+        profile={{ ...PROFILE, runtime_id: "rt-dsh", runtime_type: "dsh", effort: "high", agent_teams: false }}
+        registry={registry}
+        onDone={() => {}}
+      />,
+    ));
+    await act(async () => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    const alert = container.querySelector('[id$="-effort-error"]');
+    expect(alert?.getAttribute("role")).toBe("alert");
+    expect(alert?.textContent).toBe(rejectEffort);
+    expect(select("Effort").getAttribute("aria-invalid")).toBe("true");
+    await choose("Effort", "max");
+    expect(container.querySelector('[id$="-effort-error"]')).toBeNull();
+    expect(select("Effort").getAttribute("aria-invalid")).toBe("false");
+  });
+});

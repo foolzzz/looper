@@ -400,20 +400,16 @@ RETAIN_BODIES_BATCH = 5000
 async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None,
                         batch_size: int = RETAIN_BODIES_BATCH) -> int:
     """Daily per-source cleanup in bounded batches, including sources whose collector is off. Keep text and byte counts."""
-    async with transaction(db) as conn:
-        await _mutation_lock(conn, source_id)
-        source = await conn.fetchrow(
-            "SELECT app_body_retention_days, body_retention_days FROM event_sources "
-            "WHERE id = $1 AND (retention_last_at IS NULL "
-            "OR retention_last_at <= $2::timestamptz - interval '1 day') FOR UPDATE", source_id, now)
-        if source is None:
-            return 0
-        app_days = source["app_body_retention_days"]
-        body_days = source["body_retention_days"]
     total = 0
     while True:
         async with transaction(db) as conn:
             await _mutation_lock(conn, source_id)
+            source = await conn.fetchrow(
+                "SELECT app_body_retention_days, body_retention_days FROM event_sources "
+                "WHERE id = $1 AND (retention_last_at IS NULL "
+                "OR retention_last_at <= $2::timestamptz - interval '1 day') FOR UPDATE", source_id, now)
+            if source is None:
+                return total
             result = await conn.execute(
                 """UPDATE source_events SET body = NULL, body_dropped_at = $2
                    WHERE seq IN (
@@ -423,7 +419,7 @@ async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None,
                          OR (sender_kind <> 'app' AND sent_at < $2::timestamptz - make_interval(days => $4)))
                        LIMIT $5
                    )""",
-                source_id, now, app_days, body_days, batch_size)
+                source_id, now, source["app_body_retention_days"], source["body_retention_days"], batch_size)
             count = int(result.rsplit(" ", 1)[-1])
             total += count
             if count < batch_size:

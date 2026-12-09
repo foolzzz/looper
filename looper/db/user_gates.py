@@ -201,6 +201,27 @@ async def get(task_id: str, label: str, *, pool: asyncpg.Pool | asyncpg.Connecti
     return _gate(row) if row else None
 
 
+async def get_by_gate_id(gate_id: int, *, pool: asyncpg.Pool | asyncpg.Connection | None = None
+                         ) -> dict[str, Any] | None:
+    """The gate whose stable short id is ``gate_id``, with its task and chat routing columns; None when absent."""
+    pool = pool or get_pool()
+    row = await pool.fetchrow(
+        _GATES.replace(
+            "FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id",
+            ", p.name AS project_name, t.status AS task_status, t.title AS task_title, t.goal_id AS task_goal_id, "
+            "t.requirement AS task_requirement, t.project_id, t.origin_channel_id, t.origin_thread, t.chat_id, "
+            "t.chat_kind, t.chat_mention, t.chat_group, t.schedule_id, "
+            "sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat, "
+            "t.manager_id AS task_manager_id FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id "
+            "JOIN tasks t ON t.id = g.task_id LEFT JOIN projects p ON p.id = t.project_id "
+            "LEFT JOIN schedules sc ON sc.id = t.schedule_id",
+        )
+        + " WHERE g.gate_id = $1",
+        gate_id,
+    )
+    return _gate(row) if row else None
+
+
 async def gate_state(step_id: str, *, pool: asyncpg.Pool | None = None) -> str | None:
     """The gate's current state; None when it no longer exists."""
     pool = pool or get_pool()
@@ -353,7 +374,7 @@ async def record_failure(
 # The messages of the Planner's and Looper's not yet handled, oldest first, each with its gate and its task: where
 # the gate's chat is (the task's origin and recorded target), and what the message's text is made of.
 _UNPOSTED = """
-SELECT m.*, g.state, g.topic, g.agenda, g.findings, g.summary, g.resolution, g.plan_change, g.opened_at,
+SELECT m.*, g.gate_id, g.state, g.topic, g.agenda, g.findings, g.summary, g.resolution, g.plan_change, g.opened_at,
        g.failures,
        (SELECT count(*) FROM task_user_gate_messages r WHERE r.step_id = m.step_id AND r.kind = 'reminder'
         AND r.id <= m.id) AS reminder_ordinal,
@@ -477,17 +498,22 @@ async def open_gates(limit: int, *, chat: tuple[str, str] | None = None, dashboa
 
         origins = [chat[0]]
         base = len(args)
-        where += (f" AND ((t.schedule_id IS NULL AND t.origin_channel_id = ANY(${base + 1}::text[]) AND "
-                  f"t.chat_id = ${base + 2} AND t.chat_id <> '' AND t.chat_kind = ANY(${base + 3}::text[])) OR "
-                  f"(t.schedule_id IS NOT NULL AND 'channel-' || sc.notify_channel = ANY(${base + 1}::text[]) "
-                  f"AND sc.notify_chat = ${base + 2}) OR (${base + 4}::boolean AND "
-                  f"((t.schedule_id IS NOT NULL AND sc.notify_channel IS NULL) OR "
-                  f"(t.schedule_id IS NULL AND NOT (COALESCE(t.origin_channel_id, '') ~ ${base + 5}::text)))))")
-        args += [origins, chat[1], [kind.value for kind in TargetKind], dashboard, CHANNEL_ID_PATTERN]
+        if chat[0] == "channel-web":
+            where += (f" AND t.origin_channel_id = 'channel-web' AND "
+                      f"(t.origin_thread = ${base + 1} OR (${base + 1} = 'session-main' AND t.origin_thread IS NULL))")
+            args.append(chat[1])
+        else:
+            where += (f" AND ((t.schedule_id IS NULL AND t.origin_channel_id = ANY(${base + 1}::text[]) AND "
+                      f"t.chat_id = ${base + 2} AND t.chat_id <> '' AND t.chat_kind = ANY(${base + 3}::text[])) OR "
+                      f"(t.schedule_id IS NOT NULL AND 'channel-' || sc.notify_channel = ANY(${base + 1}::text[]) "
+                      f"AND sc.notify_chat = ${base + 2}) OR (${base + 4}::boolean AND "
+                      f"((t.schedule_id IS NOT NULL AND sc.notify_channel IS NULL) OR "
+                      f"(t.schedule_id IS NULL AND NOT (COALESCE(t.origin_channel_id, '') ~ ${base + 5}::text)))))")
+            args += [origins, chat[1], [kind.value for kind in TargetKind], dashboard, CHANNEL_ID_PATTERN]
     rows = await pool.fetch(
         _GATES.replace("FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id",
                        ", p.name AS project_name, t.title AS task_title, t.goal_id AS task_goal_id, "
-                       "t.requirement AS task_requirement, t.origin_channel_id, t.chat_id, t.chat_kind, t.chat_mention, t.chat_group, "
+                       "t.requirement AS task_requirement, t.origin_channel_id, t.origin_thread, t.chat_id, t.chat_kind, t.chat_mention, t.chat_group, "
                        "t.schedule_id, sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat, "
                        "t.manager_id AS task_manager_id FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id "
                        "JOIN tasks t ON t.id = g.task_id LEFT JOIN projects p ON p.id = t.project_id "

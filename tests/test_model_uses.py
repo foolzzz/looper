@@ -249,9 +249,9 @@ def test_explorer_dsh_compatibility_follows_the_active_launch_mode(monkeypatch) 
     assert assemble_use(explorer, settings, catalog, ())["compatible_profiles"][0]["compatible"]
     monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
     view = assemble_use(explorer, settings, catalog, ())
-    assert "runtime_lacks_cli_command" in view["problem"]
+    assert view["problem"] is None
     assert view["compatible_profiles"] == [{"profile_id": profile.id, "name": profile.name,
-                                            "compatible": False, "reasons": ["runtime_lacks_cli_command"]}]
+                                            "compatible": True, "reasons": []}]
     assert assemble_use(_BY_ID["worker"], settings, catalog, ())["compatible_profiles"][0]["compatible"]
 
 

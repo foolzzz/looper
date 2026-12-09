@@ -16,10 +16,13 @@ FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
 # Keep the historical fixture reproducible and record intentional schema and Manager prompt changes separately.
+# The export tool description now names v5.
 UPDATED_TOOL_DIGESTS = {
     "contract/manager": "fc5d535018017852eed026ccdb85832857b14fae55f5171075350a54027d4a22",
     "process/manager": "97d020fef01debd4a839c86be6c5097b461ab59b0d8958dfe59e4d6e36d99071",
     "prompt/manager": "19d365fda7bd60167e6f175bfe775a97119b622348c48d28868e76badb6b1630",
+    "tool/client/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
+    "tool/manager/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
     "tool/client/looper_task_create": "1fc3e8916e1216ec553a596010858ce8cd1d24bff80664bff401dc2678724b77",
     "tool/manager/looper_task_create": "30acc6f991e15bd193aeba8ab63b136b284729ee190297f074453627357ffcb7",
     "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",

@@ -105,6 +105,8 @@ class WebChannelAdapter(ChannelAdapter):
         self._bus: MessageBus | None = None
         self._address = channel_address("web", "channel-web")
         self._sse_queues: OrderedDict[str, asyncio.Queue[dict[str, Any]]] = OrderedDict()
+        # Number of live iter_sse_events consumers per correlation id; active streams are never evicted.
+        self._active_sse_consumers: dict[str, int] = {}
         # The chat of each message still waiting for its answer, by correlation id: (chat session, message id). The
         # answer is saved to that chat whether or not a page still reads the message's stream (``deliver``).
         self._awaiting: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -278,12 +280,27 @@ class WebChannelAdapter(ChannelAdapter):
             "active_sse_streams": len(self._sse_queues),
         }
 
+    def _evict_idle_sse_queues(self, *, keep: str) -> None:
+        """Evict oldest unattached SSE queues when past ``AWAITING_MAX``; never evict a connected consumer."""
+        for cid in list(self._sse_queues):
+            if len(self._sse_queues) <= AWAITING_MAX:
+                break
+            if cid == keep or self._active_sse_consumers.get(cid, 0) > 0:
+                continue
+            self._sse_queues.pop(cid, None)
+        if len(self._sse_queues) > AWAITING_MAX:
+            logger.warning(
+                "web: %d SSE queues active (limit %d); preserving connected streams",
+                len(self._sse_queues),
+                AWAITING_MAX,
+            )
+
     async def begin_reply(self, session_id: str | None, message_id: str | None, *, persist: bool = True) -> str:
         """Open one reply's SSE queue and, when it is stored, the awaiting entry. Publishes nothing."""
         correlation_id = str(uuid.uuid4())
         self._sse_queues[correlation_id] = asyncio.Queue(maxsize=1000)
-        while len(self._sse_queues) > AWAITING_MAX:  # streams that never connected
-            self._sse_queues.popitem(last=False)
+        if len(self._sse_queues) > AWAITING_MAX:  # prefer evicting streams that never connected
+            self._evict_idle_sse_queues(keep=correlation_id)
         if session_id and message_id and persist:
             self._awaiting[correlation_id] = (session_id, message_id)
             while len(self._awaiting) > AWAITING_MAX:  # answers that never came
@@ -351,36 +368,47 @@ class WebChannelAdapter(ChannelAdapter):
         self,
         correlation_id: str,
         timeout: float = 300.0,
+        *,
+        heartbeat: float = 15.0,
     ) -> AsyncIterator[dict[str, Any]]:
         sse_q = self._sse_queues.get(correlation_id)
         if sse_q is None:
             return
 
+        self._active_sse_consumers[correlation_id] = self._active_sse_consumers.get(correlation_id, 0) + 1
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        heartbeat_interval = 15.0
+        heartbeat_interval = heartbeat
         last_heartbeat = loop.time()
 
         try:
             while loop.time() < deadline:
                 remaining = deadline - loop.time()
                 try:
-                    event = await asyncio.wait_for(sse_q.get(), timeout=min(1.0, remaining))
+                    event = await asyncio.wait_for(
+                        sse_q.get(), timeout=min(1.0, heartbeat_interval, remaining)
+                    )
                     deadline = loop.time() + timeout
                     yield event
                     if event.get("kind") in _TERMINAL_SSE_KINDS:
                         break
                 except asyncio.TimeoutError:
                     now = loop.time()
-                    if now - last_heartbeat >= heartbeat_interval:
+                    if now < deadline and now - last_heartbeat >= heartbeat_interval:
                         yield {"kind": "heartbeat", "payload": {}}
                         last_heartbeat = now
         finally:
-            if self._sse_queues.get(correlation_id) is sse_q:
+            remaining_consumers = self._active_sse_consumers.get(correlation_id, 0) - 1
+            if remaining_consumers > 0:
+                self._active_sse_consumers[correlation_id] = remaining_consumers
+            else:
+                self._active_sse_consumers.pop(correlation_id, None)
+            if remaining_consumers <= 0 and self._sse_queues.get(correlation_id) is sse_q:
                 self._sse_queues.pop(correlation_id, None)
 
     def close_sse_stream(self, correlation_id: str) -> None:
-        self._sse_queues.pop(correlation_id, None)
+        if self._active_sse_consumers.get(correlation_id, 0) <= 0:
+            self._sse_queues.pop(correlation_id, None)
 
     # --- Outbound: Bus → SSE ---
 
@@ -411,6 +439,15 @@ class WebChannelAdapter(ChannelAdapter):
                     },
                 }
             case MessageType.STATUS_UPDATE:
+                turn_started = envelope.payload.get("turn_started")
+                if isinstance(turn_started, dict):
+                    return {
+                        "kind": "turn.started",
+                        "payload": {
+                            "can_stop": bool(turn_started.get("can_stop", False)),
+                            "can_steer": bool(turn_started.get("can_steer", False)),
+                        },
+                    }
                 record = envelope.payload.get("tool_record")
                 if isinstance(record, dict):
                     return {"kind": "agent.tool", "payload": {

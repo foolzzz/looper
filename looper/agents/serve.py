@@ -23,11 +23,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import os
 import signal
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -263,6 +264,40 @@ async def _lark_bot_adapter(config: dict[str, Any], secret: str, runtime_root: P
                         resolve_chat=resolve_chat, stop_chat=stop_chat)
 
 
+def _lark_config_fingerprint(config: Mapping[str, Any]) -> str:
+    return json.dumps(dict(config), sort_keys=True, separators=(",", ":"), default=str)
+
+
+async def _probe_lark_identity(profile: str) -> tuple[Any | None, Any | None]:
+    from .channels import lark_cli
+
+    try:
+        found = await lark_cli.identity(profile or None, fresh=True)
+    except lark_cli.LarkCliError:
+        return None, None
+    return found, lark_cli._identities.get(profile)
+
+
+def _can_reuse_boot_lark_identity(row: Mapping[str, Any]) -> bool:
+    """Whether ``row``'s Lark identity was probed fresh in this boot for identical config and cache state."""
+    probe = row.get("_lark_probe")
+    if not isinstance(probe, tuple) or len(probe) != 4:
+        return False
+    probed_profile, probed_config, probed_identity, probed_cache = probe
+    config = row.get("config") or {}
+    profile_key = str(config.get("profile") or "")
+    if profile_key != probed_profile:
+        return False
+    if _lark_config_fingerprint(config) != probed_config:
+        return False
+    if not row.get("app_id") or row.get("app_id") != getattr(probed_identity, "app_id", None):
+        return False
+    from .channels import lark_cli
+
+    current_cache = lark_cli._identities.get(profile_key)
+    return probed_cache is not None and current_cache == probed_cache
+
+
 async def _enabled_bot_rows() -> list[dict[str, Any]]:
     """The enabled bot rows with their stored secret and ``clashes`` keys (``env_token``, ``app_id``), built-in rows
     first. Rows of one bot are all kept: ``_register_bots`` starts the first that can start, so a row that cannot
@@ -281,14 +316,23 @@ async def _enabled_bot_rows() -> list[dict[str, Any]]:
     lark_profiles = list(unique_lark)
     probed = dict(zip(
         lark_profiles,
-        await asyncio.gather(*(lark_app_id("lark", unique_lark[p]) for p in lark_profiles)),
+        await asyncio.gather(*(_probe_lark_identity(p) for p in lark_profiles)),
     ))
-    return [{
-        **r,
-        "env_token": builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else "",
-        "app_id": (probed[str(r["config"].get("profile") or "")]
-                   if r["channel_type"] == "lark" else await lark_app_id(r["channel_type"], r["config"])),
-    } for r in rows]
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        env_token = builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else ""
+        if r["channel_type"] == "lark":
+            profile_key = str(r["config"].get("profile") or "")
+            found, cache_entry = probed[profile_key]
+            app_id = (found.app_id or None) if found is not None else None
+            probe = (
+                (profile_key, _lark_config_fingerprint(r["config"]), found, cache_entry)
+                if found is not None and app_id else None
+            )
+            result.append({**r, "env_token": env_token, "app_id": app_id, "_lark_probe": probe})
+        else:
+            result.append({**r, "env_token": env_token, "app_id": await lark_app_id(r["channel_type"], r["config"])})
+    return result
 
 
 async def _register_bots(registry: ChannelRegistry, rows: list[dict[str, Any]], runtime_root: Path,
@@ -329,7 +373,8 @@ async def _register_bots(registry: ChannelRegistry, rows: list[dict[str, Any]], 
                     return same_bot_as(row, app_id)
 
                 adapter = await _lark_adapter(row["config"], runtime_root, same_bot_as=lark_same_bot_as,
-                                              fresh=retry or not row.get("app_id"), raise_errors=True, **kwargs)
+                                              fresh=retry or not _can_reuse_boot_lark_identity(row),
+                                              raise_errors=True, **kwargs)
             elif (earlier := same_bot_as(row, row.get("app_id"))) is not None:
                 logger.error("%s not started: it is the same bot as %s", row["channel_id"], earlier)
                 raise ChannelStartError(f"it is the same bot as {earlier}")
@@ -1473,10 +1518,23 @@ async def _run_agent_system_watched(
                 except Exception:
                     logger.warning("could not inspect the %s homes for a forked login", label, exc_info=True)
 
-        await asyncio.gather(*(
-            _inspect_login(login, label)
+        login_tasks = [
+            asyncio.create_task(_inspect_login(login, label), name=f"login-inspect-{label.lower()}")
             for login, label in ((codex_login, "Codex"), (grok_login, "Grok"), (coco_login, "coco"))
-        ))
+        ]
+        try:
+            await asyncio.gather(*login_tasks)
+        except asyncio.CancelledError:
+            for task in login_tasks:
+                task.cancel()
+            drain_task = asyncio.gather(*login_tasks, return_exceptions=True)
+            while True:
+                try:
+                    await asyncio.shield(drain_task)
+                    break
+                except asyncio.CancelledError:
+                    pass
+            raise
 
         # Before any agent launches: remove the read-only copies of replaced or
         # deleted content that no running process mounts.

@@ -1,10 +1,10 @@
-"""The escalation ladder's typed state machine (the escalation ladder design, LD1).
+"""The escalation ladder's typed state machine (the escalation ladder design).
 
 Every function here is pure and derives its result only from durable observations
 (``step_check_runs`` and ``step_attempts`` rows, advisor consult states and the task's
 budget), so restarting a Planner computes the same level. This module does no IO and
-renders no model-visible text: the Planner wiring is a later change and, while the
-project's ``ladder`` switch is off, nothing in this module is reached.
+renders no model-visible text: while the project's ``ladder`` switch is off, nothing
+in this module is reached.
 """
 
 from __future__ import annotations

@@ -645,7 +645,9 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   were before. The section is composed per turn, so the prompt preview only notes it
 - **Mid-turn operator input** (`mid_turn_input.py`, `manager.mid_turn_input.enabled`, default off):
   operator-only `mid_turn_input.get/update` operations control the switch (`enabled`; null restores off),
-  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations; no chat
+  independently of delivery guard and `chat_settings`. The generated CLI exposes these operations, and Settings → Chat
+  exposes an operator-only **Mid-turn input** selector (`off`, `on_demand`, `all`) backed by `mid_turn_input.get/update`
+  and `mid_turn_steer.get/update`; no chat
   command or Manager tool changes the switch. On, the default Manager dispatches user messages even without
   session routing. At most three plain-text operator messages join an operator's running user turn, only on a
   runtime declaring `MID_TURN_INPUT` and a resident implementing the native input interface (currently the
@@ -1046,7 +1048,7 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   Any other text, `/new foo` and `/news` included, is handled as before: a
   message for Claude (in Telegram, an unknown command)
 - Stopping a reply is **behind the system setting `chat.stop_enabled`
-  (Settings → Chat, experimental, off by default)**, and everything about
+  (Settings → Chat, on by default; an explicit stored `false` turns it off)**, and everything about
   `/stop`, `POST /api/chat/stop`, Esc and the Stop button below holds only
   while it is on. A task conversation is the exception: `operator_chat.stop`
   stops its running turn whenever `tasks.conversations.enabled` is on, even
@@ -6466,11 +6468,59 @@ with 3 plugins and 104 skills, the first request of a minimal `--print` run
 on Opus went from 15,674 to 29,114 tokens (`/context`: skills 2.1k → 10k
 tokens, plugin hook context 3.8k).
 
+### Model modes
+
+Settings → Model uses displays the selected mode, deviations from its assignments,
+and compatibility reasons. Operators can copy either built-in mode, create and
+edit custom modes, or save the current assignments. The generated
+`loopercli model-modes` commands provide the same operations.
+
+A switch checks the full target and applies its role-layer Profile assignments
+in one transaction. If it affects subscription confirmations, running steps,
+or existing overrides, the response requests a single acknowledgement with
+those counts. Running steps keep their starting Profile and stored overrides
+continue to apply.
+
+The built-in `claude` mode uses the built-in role defaults. The `deepseek` mode
+looks up the `dsh/deepseek-v4-pro` and `dsh/deepseek-flash` Profiles by name.
+The DSH runner uses the DeepSeek Anthropic Messages endpoint and a provider with
+an empty environment list. Complete all four catalog prices for each model
+before switching. The built-in price table gives these values in USD per million
+tokens.
+
+| Catalog model | Input | Output | Cache read | Cache write |
+| --- | ---: | ---: | ---: | ---: |
+| `deepseek-v4-pro[1m]` | 1.32 | 3.96 | 0.044 | 1.32 |
+| `deepseek-flash[1m]` | 0.30 | 1.20 | 0.006 | 0.30 |
+
+#### Explicit profile choices while a mode is active
+
+An explicitly activated mode supplies global defaults. Each new run whose
+resolved Profile differs from the mode's assignment for that use is marked
+**Outside the mode** in the run list, task runs, and the latest runs on Model uses.
+The nullable `mode_selection` in `runs.list`, `runs.get`, and `runs.for_task`
+stores the mode and use IDs, assigned and chosen Profile IDs, source (Planner,
+role, operator, or user), and runtime and provider differences. Existing
+runs and installations without an explicitly activated mode have no marker.
+
+Strict policy is off for each mode until an operator enables it. Use
+`model_modes.update` with `key` and `strict`, or use the equivalent generated
+`loopercli model-modes update` command or the Model uses page. An explicit
+out-of-mode choice by an agent is refused with `outside_model_mode` and the
+allowed Profile for that use. The service saves refusals in
+`model_mode_refusals` before returning the error. An operator's own API or
+dashboard choice and a user's own selection can still diverge and are marked
+when they run. The separate cross-runtime fallback policy governs fallback.
+
 ### Moving the configuration: export and import
 
 `loopercli config export <file>` and `loopercli config import <file>`
 (`looper/agents/config_transfer.py`) move an installation's agent configuration
-through one JSON file. Every export is `format: looper-config/v4`. The registry sections are
+through one JSON file. Exports use `looper-config/v5`, and imports also accept `looper-config/v4`.
+The `modes` section carries custom mode names, assignments by Profile name,
+and the selected mode name. It carries no credentials or environment values.
+Importing mode definitions does not apply their assignments to global model uses.
+The registry sections are
 `runtimes`, `providers` (account settings and endpoints keyed by protocol),
 `models` (settings keyed by provider name, exact model name and protocol), and
 `profiles` (runtime name and a composite `model` reference). Built-ins exist
@@ -6540,8 +6590,7 @@ and an API key before any run. Its unknown model prices are deliberately null.
 
 Any other `format` is refused before a destination is read or an import is
 staged: import the old file on v2.13.165, upgrade that installation and
-database, then export v4 with this release. v2.13.165 may export v3, so
-exporting again there does not produce v4. A disposable v2.13.165 installation
+database, then export v5 with this release. A disposable v2.13.165 installation
 can do the import. A layer `model` or `effort`, and a provider `protocols`,
 `base_url` or `models`, are retired fields and stop the import before it
 writes. Unknown top-level fields are refused the same way. Role and task
@@ -9787,9 +9836,10 @@ when the channel has one.
 One read-only summary of what waits for the operator
 ([RFC](rfcs/assistant-needs-you-v0.zh-CN.md), `looper/agents/attention.py`),
 gathered by code from what Looper already keeps: no model call, nothing
-stored. It is off until the system setting `attention.enabled` is `true`.
-The operator-only `attention.settings_update` operation writes the switch
-(`enabled`: true, false or null to restore off). Off, `attention.summary` answers `conflict`,
+stored. It is on by default: an absent `attention.enabled` row inherits on,
+while an explicit `false` turns it off. The operator-only
+`attention.settings_update` operation writes the switch (`enabled`: true,
+false or null to restore the default, on). Off, `attention.summary` answers `conflict`,
 the dashboard lists no page for it, `/todo` is an ordinary message for the
 Manager's model and Telegram drops the command as before; no prompt, tool
 list or command line changes either way.

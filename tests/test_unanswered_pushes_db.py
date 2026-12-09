@@ -296,12 +296,18 @@ def test_operator_replies_and_metrics_off_leave_budget_holds_alone(monkeypatch):
         await unanswered_pushes.check(_MOMENT)
         go = await pool.fetchval("SELECT id FROM cost_holds WHERE scope_ref='sched-go'")
         stop = await pool.fetchval("SELECT id FROM cost_holds WHERE scope_ref='sched-stop'")
+        await pool.execute("INSERT INTO system_settings(key,value) VALUES ('cost_guard.daily_usd','2')")
         budget, _ = await store.create_hold("global_day", "global", "provider_priced_usd", 2, 2, "budget", pool=pool)
         refused = await routing.route(_envelope(f"继续 C-{go} 5"), platform=SimpleNamespace())
         assert "不需要上限" in await refused.action()
         assert await pool.fetchval("SELECT state FROM cost_holds WHERE id=$1", go) == "pending"
         bare_budget = await routing.route(_envelope(f"继续 C-{budget['id']}"), platform=SimpleNamespace())
-        assert bare_budget is None
+        assert bare_budget is not None and bare_budget.action is not None
+        budget_reply = await bare_budget.action()
+        assert f"C-{budget['id']}" in budget_reply and "$7" in budget_reply
+        assert await pool.fetchval("SELECT state FROM cost_holds WHERE id=$1", budget["id"]) == "continued"
+        assert await pool.fetchval("SELECT value FROM system_settings WHERE key='cost_guard.daily_usd'") == "7.0"
+        assert await pool.fetchval("SELECT state FROM cost_holds WHERE id=$1", go) == "pending"
         continued = await routing.route(_envelope(f"继续 C-{go}"), platform=SimpleNamespace())
         assert "继续" in await continued.action()
         assert await pool.fetchval("SELECT state FROM cost_holds WHERE id=$1", go) == "continued"

@@ -609,3 +609,81 @@ def test_manifest_hashes_overlapping_keeper_and_runner_files_once(
 
     assert hashed_payloads.count(runner_bytes) == 1
     assert hashed_payloads.count(keeper_bytes) == 1
+
+
+@pytest.mark.parametrize("with_git", [True, False], ids=["git-checkout", "unpacked-directory"])
+def test_recorded_web_fingerprint_preserves_cross_component_files_under_web(
+    component_tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_git: bool,
+):
+    # Extend control_plane to include a shared file under web/ and an overlapping file under web/src/
+    # so we verify that web/dist/.source-fingerprint skips ONLY web-only sources and never drops
+    # cross-component inputs.
+    config_file = component_tree / "looper/components.toml"
+    config_text = config_file.read_text()
+    old_line = 'include = ["looper/**", "runners/**", "pyproject.toml", "uv.lock"]'
+    new_line = 'include = ["looper/**", "runners/**", "pyproject.toml", "uv.lock", "web/shared/**", "web/src/shared.ts"]'
+    assert old_line in config_text
+    config_file.write_text(config_text.replace(old_line, new_line, 1))
+
+    web_only = component_tree / "web/src/App.tsx"
+    web_only.parent.mkdir(parents=True, exist_ok=True)
+    web_only.write_text("export default 'web-only';\n")
+    shared_in_src = component_tree / "web/src/shared.ts"
+    shared_in_src.write_text("export const PROTO = 1;\n")
+    shared_outside_src = component_tree / "web/shared/schema.json"
+    shared_outside_src.parent.mkdir(parents=True, exist_ok=True)
+    shared_outside_src.write_text('{"v": 1}\n')
+    dist = component_tree / "web/dist"
+    dist.mkdir(exist_ok=True)
+    (dist / "index.html").write_text("<html>dashboard</html>\n")
+    _git(component_tree, "add", "looper/components.toml", "web/src/App.tsx",
+         "web/src/shared.ts", "web/shared/schema.json")
+    _git(component_tree, "commit", "-q", "-m", "cross-component web files")
+
+    root = component_tree
+    if not with_git:
+        root = tmp_path / "unpacked"
+        shutil.copytree(component_tree, root, ignore=shutil.ignore_patterns(".git"))
+        dist = root / "web/dist"
+        shared_outside_src = root / "web/shared/schema.json"
+        shared_in_src = root / "web/src/shared.ts"
+
+    full = manifest_from_directory(root)
+    recorded = record_web_source(root, dist)
+    assert recorded == full.components["web"]
+
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def tracking_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking_read_bytes)
+    fast = manifest_from_directory(root)
+    monkeypatch.undo()
+
+    # Identical to full directory scan and git tree manifest.
+    assert fast.components == full.components
+    assert fast.adoption == full.adoption
+    assert fast.verification == full.verification
+    if with_git:
+        assert fast.components == manifest_from_git(component_tree, "HEAD").components
+
+    rel_reads = {p.relative_to(root).as_posix() for p in reads if p.is_relative_to(root)}
+    # Web-only source file is still skipped, while cross-component files under web/ ARE read.
+    assert "web/src/App.tsx" not in rel_reads
+    assert "web/shared/schema.json" in rel_reads
+    assert "web/src/shared.ts" in rel_reads
+    assert "looper/components.toml" in rel_reads
+
+    # Changing a cross-component file under web/ changes control_plane without changing web.
+    shared_outside_src.write_text('{"v": 2}\n')
+    after_shared = manifest_from_directory(root)
+    assert after_shared.components["control_plane"] != fast.components["control_plane"]
+    assert after_shared.components["web"] == recorded
+
+    shared_in_src.write_text("export const PROTO = 2;\n")
+    after_overlap = manifest_from_directory(root)
+    assert after_overlap.components["control_plane"] != after_shared.components["control_plane"]
+    assert after_overlap.components["web"] == recorded

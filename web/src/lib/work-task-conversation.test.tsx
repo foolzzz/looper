@@ -226,7 +226,7 @@ describe("task conversation", () => {
       { kind: "turn_summary", files: ["src/b.ts"], commit: null, mode: "direct", uncommitted: ["src/b.ts"] },
       { kind: "turn_summary", files: ["src/c.ts"], commit: null, mode: "direct", unverified: ["src/c.ts"] },
       { kind: "refused", reason: "orchestrated", status: "running" },
-      ...["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink", "mcp_unsupported_on_runtime", "runner_setup_mismatch"].map((reason) => ({ kind: "refused", reason })),
+      ...["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink", "mcp_unsupported_on_runtime", "runner_setup_mismatch", "outside_model_mode"].map((reason) => ({ kind: "refused", reason })),
       { kind: "queued", reason: "cap", position: 1, active: 6, type: "queued" },
       { kind: "sandbox_denial", tool_use_id: "tu-a", category: "network", case: "not_allowed", target: "blocked.example:443", client: null, command_name: "curl" },
       { kind: "sandbox_denial", tool_use_id: "tu-b", category: "network", case: "unsupported_client", target: "api.example:443", client: "go_tls", command_name: "gh" },
@@ -891,6 +891,70 @@ describe("task conversation", () => {
 
     expect(stopButton()).toBeNull();
     expect(container.textContent).not.toContain("回复流已断开");
+  });
+
+  it("restores staged draft on all three stop-recovery paths so follow-up text is never silently concatenated", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+
+    // Path 1: streamChatThread delivers task.event:stopped while a follow-up is staged.
+    await say("turn 1");
+    type("staged 1");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    act(() => { threadEmit({ kind: "task.event", payload: { kind: "stopped", method: "control" } }); });
+    await flush();
+    expect(input().value).toBe("staged 1");
+    expect(stopButton()).toBeNull();
+
+    // Path 2: reply stream delivers task.event:stopped and closes via onDone without answer.final.
+    type("turn 2");
+    key("Enter");
+    await flush();
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("turn 2");
+    type("staged 2");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    act(() => {
+      replyEmit({ kind: "task.event", payload: { kind: "stopped", method: "cancel" } });
+      replyDone?.();
+    });
+    await flush();
+    expect(input().value).toBe("staged 2");
+    expect(stopButton()).toBeNull();
+
+    // Path 3: pollRecovery discovers a stopped event in server history after stream drops.
+    type("turn 3");
+    key("Enter");
+    await flush();
+    const sentId3 = api.sendChat.mock.calls.at(-1)?.[2] as string;
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("turn 3");
+    type("staged 3");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    api.fetchChatHistory.mockResolvedValueOnce(idle([
+      row(sentId3, "user", "turn 3", "2026-11-25T00:00:00Z"),
+      row("ev-stop-3", "event", JSON.stringify({ kind: "stopped", method: "control" }), "2026-11-25T00:00:01Z"),
+    ], { turn_state: "idle" }));
+    act(() => { replyDone?.(); });
+    await flush();
+    expect(input().value).toBe("staged 3");
+    expect(stopButton()).toBeNull();
+
+    // Clearing the restored draft and sending a fresh message must NOT prepend old staged text.
+    type("brand new turn");
+    key("Enter");
+    await flush();
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("brand new turn");
   });
 
   it("shows STREAM_LOST and restores staged draft when reply stream disconnects and server is idle with no reply", async () => {

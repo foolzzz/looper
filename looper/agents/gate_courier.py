@@ -128,10 +128,16 @@ def message_text(row: Mapping[str, Any], chat: GateChat, *, dashboard_url: str =
     group = [GROUP_LINE] if chat.lark_group and waiting else []
     if chat.channel == "web":
         link = task_link(dashboard_url, row["task_id"])
-        answer = [f"[在任务页面作答]({link})"]
+        ref = [f"编号：G-{row['gate_id']}"] if row.get("gate_id") is not None else []
+        answer = [*ref, f"[在任务页面作答]({link})"]
     else:
         link = task_link_line(dashboard_url, row["task_id"], chat.channel, group=chat.in_group) or ""
-        answer = [ANSWER_LINE, *group, link, COMMANDS_LINE]
+        if row.get("gate_id") is not None:
+            ref = ([f"编号：G-{row['gate_id']}"] if chat.in_group else
+                   [f"编号：G-{row['gate_id']}（私聊可直接回复「G-{row['gate_id']} 回答」或「/gate 回答」）"])
+        else:
+            ref = []
+        answer = [ANSWER_LINE, *group, link, *ref, COMMANDS_LINE]
     agenda = row.get("agenda") or []
     findings = [f"目前的发现：{_clip(row['findings'], FINDINGS_CHARS)}"] if row.get("findings") else []
     match kind:

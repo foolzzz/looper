@@ -2475,7 +2475,18 @@ class WorkerPool:
         # then its Planner's for the rest of the task.
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
+            profile_id=(payload.get("ladder_profile_id") or None) if agent is AgentType.WORKER else None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
+        if parent_task_id and not fallbacks:
+            from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(agent_settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                try:
+                    await check_choice(agent.value, agent_settings.profile.id, source, task_id=parent_task_id)
+                except OutsideModelMode as exc:
+                    result = _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
+                    return {**result, "refused": exc.details["reason"]}
         room_for_plugins = ProjectExecution.from_row(project).room_on
 
         async def plugins_checked(settings: AgentSettings) -> AgentSettings:
