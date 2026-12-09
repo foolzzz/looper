@@ -332,7 +332,7 @@ def test_lark_binding_sender_policy_roundtrip(managers_dashboard, width):
     expect(section.get_by_role("button", name="Save", exact=True)).to_be_focused()
     expect(policy).to_have_value("chat")
     expect(section).to_contain_text("Anyone who can post in this chat, including other bots")
-    expect(section).to_contain_text("Members can chat by default and need an explicit tool grant")
+    expect(section).to_contain_text("In non-legacy bindings, members can chat without access to Looper tools")
     section.get_by_role("button", name="Save", exact=True).click()
     expect(section.get_by_role("button", name="Save", exact=True)).to_be_disabled()
     assert state["bindings"][0]["sender_policy"] == "chat"
