@@ -55,7 +55,7 @@ from .base import (
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
 from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
-from . import lark_cli, lark_content, lark_quote
+from . import lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
     OutboundDeliveryError,

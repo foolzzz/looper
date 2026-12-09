@@ -17,7 +17,6 @@ import mimetypes
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 import urllib.parse
@@ -146,7 +145,6 @@ def _serialize(obj: Any) -> Any:
 
 
 HTTP_200 = "200 OK"
-HTTP_201 = "201 Created"
 HTTP_303 = "303 See Other"
 HTTP_400 = "400 Bad Request"
 HTTP_401 = "401 Unauthorized"
@@ -2125,17 +2123,6 @@ class AgentHTTPServer:
         except task_workspaces.TaskWorkspaceError as exc:
             raise projects.RequestError(
                 HTTP_409, f"the task's worktree was kept, so nothing is lost: {exc}") from None
-
-    # --- Task detail handlers ---
-
-    @staticmethod
-    async def _task_workspace(task: dict[str, Any]) -> dict[str, Any]:
-        return await projects.task_workspace_view(task)
-
-    @staticmethod
-    async def _task_workspaces(task_id: str, steps: list[dict[str, Any]], *,
-                               in_worktree: bool = False) -> dict[str, Any] | None:
-        return await projects.step_workspaces_view(task_id, steps, in_worktree=in_worktree)
 
     # --- Agent settings (the defaults every agent inherits) ---
 

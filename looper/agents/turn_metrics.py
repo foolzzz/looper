@@ -240,8 +240,3 @@ def record_proactive(ref: ProactiveRef, *, channel_id: str, chat: str, group: bo
         'dedupe_key': ref.dedupe_key or dedupe_key,
         'outcome': getattr(outcome, 'value', outcome), 'sent_at': datetime.now(timezone.utc),
     }))
-
-
-def proactive_kwargs(source: ProactiveSource, source_ref: str | None = None,
-                     manager_id: str | None = None, *, dedupe_key: str | None = None) -> dict[str, ProactiveRef]:
-    return {'proactive': ProactiveRef(source, source_ref, manager_id, dedupe_key)} if chat_settings.metrics_enabled() else {}

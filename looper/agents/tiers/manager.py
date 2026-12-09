@@ -67,14 +67,12 @@ from ..claude_cli import (
     AutonomousHandler,
     USER_STOP,
     AutonomousRun,
-    CapStop,
     ClaudeRunRecorder,
     ResidentTurn,
     TurnBlocked,
     answer_text,
     ended_by,
     exit_note,
-    user_stop_result,
 )
 from .. import admission, turn_admission, session_visibility, chat_scopes
 from ..session_visibility import Input as SessionInput
@@ -125,7 +123,6 @@ from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
 from ..message import (
     BOT_CHANNEL_TYPES,
-    MANAGER_ADDRESS,
     AgentAddress,
     MessageEnvelope,
     MessageType,
@@ -1107,10 +1104,6 @@ class ManagerAgent:
     @property
     def agent_id(self) -> str:
         return self._definition.id
-
-    @property
-    def name(self) -> str:
-        return self._definition.name
 
     @property
     def agent_address(self) -> AgentAddress:
@@ -4672,7 +4665,7 @@ class ManagerAgent:
         await self._send_reply(envelope, reply)
 
     async def _route_intent(self, envelope: MessageEnvelope):
-        from .. import intent_routing, leads_model
+        from .. import intent_routing
 
         if self.ops is None or not await leads_model.intents_enabled():
             return None

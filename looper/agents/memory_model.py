@@ -135,8 +135,6 @@ LOOPER_STATES = frozenset({State.HELD, State.IN_EFFECT, State.REVOKED, State.SUP
                            State.REJECTED})
 # The states a confirmation holds in: the content hash is the one the operator confirmed.
 CONFIRMED_STATES = frozenset({State.CONFIRMED, State.WRITING, State.WRITTEN, State.BLOCKED})
-# The states with nothing left to do (a dropped candidate whose drafting failed can be drafted again).
-CLOSED_STATES = frozenset({State.WRITTEN, State.REJECTED, State.DROPPED})
 
 
 class DraftWaitReason(StrEnum):
