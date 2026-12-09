@@ -784,4 +784,39 @@ describe("Needs you actions", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shows and dismisses a page-level alert when restart fails after a 15-second poll unmounts the paused card", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+      let resolveDetail!: (value: TaskDetail) => void;
+      vi.mocked(fetchTaskDetail).mockImplementationOnce(() => new Promise((resolve) => { resolveDetail = resolve; }));
+      vi.mocked(startTask).mockRejectedValueOnce(new Error("restart refused"));
+
+      await showSections([
+        okSection("failure_holds", [attentionItem({
+          key: "network_pause:task-unmount-err", title: "网络恢复等待已到上限", context: "task-unmount-err",
+          href: "#tasks/task-unmount-err", facts: { kind: "network", reason: "DNS error" },
+        })]),
+      ]);
+      vi.mocked(fetchAttention).mockResolvedValue({
+        read_at: "2026-11-20T08:00:15Z", total: 0, sections: [okSection("failure_holds", [])],
+      });
+
+      const failureSection = host.querySelector('section[aria-label="运行失败等你处理"]')!;
+      await act(async () => { buttonNamed(failureSection, "重启").click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(host.querySelector('section[aria-label="运行失败等你处理"]')).toBeNull();
+
+      await act(async () => {
+        resolveDetail({ task_id: "task-unmount-err", status: "stopped", group: "attention" } as unknown as TaskDetail);
+      });
+      const alert = host.querySelector('[role="alert"]')!;
+      expect(alert.textContent).toContain("restart refused");
+      await act(async () => { buttonNamed(alert, "关闭").click(); });
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

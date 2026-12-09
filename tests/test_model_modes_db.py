@@ -406,6 +406,8 @@ def test_deepseek_mode_auto_materializes_profile_on_switch(monkeypatch):
 
 def test_deepseek_mode_switch_handles_concurrent_profile_creation_races(monkeypatch):
     """switch_mode re-checks under lock_model and handles UniqueViolationError on insert_profile."""
+    import asyncpg
+    from looper.agents.ops import ErrorCode
     from looper.agents.runtimes import ADAPTERS
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
     from looper.db import profile_registry as db_profiles
@@ -480,6 +482,48 @@ def test_deepseek_mode_switch_handles_concurrent_profile_creation_races(monkeypa
         assert applied2["mode"]["current"] is True
         assert await pool.fetchval(
             "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == "agent-ds-race-2"
+
+        # Race 3: UniqueViolationError where the winner is deleted before re-read -> CONFLICT, no NULL role layers.
+        monkeypatch.setattr(db_profiles, "insert_profile", real_insert_profile)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await pool.execute("DELETE FROM agent_profiles WHERE id = 'agent-ds-race-2'")
+        before_worker = await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'")
+        assert before_worker is not None
+
+        async def insert_profile_unique_then_vanished(fields, *, pool: Any = None):
+            raise asyncpg.UniqueViolationError("duplicate key value violates unique constraint")
+
+        monkeypatch.setattr(db_profiles, "insert_profile", insert_profile_unique_then_vanished)
+        with pytest.raises(OpError) as exc_vanished:
+            await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert exc_vanished.value.code is ErrorCode.CONFLICT
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == before_worker
+        assert await pool.fetchval("SELECT active_key FROM model_mode_state") == "claude"
+
+        # Race 4: candidate model replaced before lock_model -> CONFLICT, no NULL role layers.
+        monkeypatch.setattr(db_profiles, "insert_profile", real_insert_profile)
+        race4_done = [False]
+
+        async def lock_model_with_candidate_swap(conn, model_id):
+            if not race4_done[0]:
+                race4_done[0] = True
+                # Swap the flash model out for another valid flash model on a separate connection before lock_model.
+                await pool.execute("DELETE FROM llm_models WHERE id = 'model-ds-race'")
+                await pool.execute(
+                    "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+                    "VALUES ('model-ds-race-new', 'provider-ds-race', 'anthropic-messages', "
+                    "'deepseek-flash[1m]', 'deepseek-flash')")
+            return await real_lock_model(conn, model_id)
+
+        monkeypatch.setattr(db_profiles, "lock_model", lock_model_with_candidate_swap)
+        with pytest.raises(OpError) as exc_swapped:
+            await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert exc_swapped.value.code is ErrorCode.CONFLICT
+        assert await pool.fetchval(
+            "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='worker'") == before_worker
+        assert await pool.fetchval("SELECT active_key FROM model_mode_state") == "claude"
     run_db(check, monkeypatch)
 
 

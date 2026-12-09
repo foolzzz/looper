@@ -807,15 +807,19 @@ export function NeedsYouPage() {
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive [overflow-wrap:anywhere]">
           <span>Cannot load what needs you ({text(error)}){summary && "; this is the last summary read."}</span>
-          <Button type="button" variant="outline" size="sm" className="min-h-11" onClick={() => void read()}>
+          <Button type="button" variant="outline" size="sm" className="min-h-11"
+            onClick={() => { setActionError(""); void read(); }}>
             Retry
           </Button>
         </div>
       )}
       {actionError && (
-        <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
-          {text(actionError)}
-        </p>
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-destructive [overflow-wrap:anywhere]">
+          <span>{text(actionError)}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => setActionError("")}>
+            关闭
+          </Button>
+        </div>
       )}
       {!summary && !error && !off && (
         <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">

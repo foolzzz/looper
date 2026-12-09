@@ -404,17 +404,21 @@ def test_cancel_preserves_active_tracking_when_asking_to_cancelling_fails_or_mis
         assert res["state"] == "cancelling"
         assert 10 in service._active_spawns.get("t", set())
 
-        # 4. Concurrent transition to CANCELLED clears _active_spawns cleanly.
-        pool.spawns[10]["state"] = "asking"
+        # 4. Concurrent transition to terminal FINISHED states (cancelled, answered) clears _active_spawns cleanly.
+        for terminal in ("cancelled", "answered"):
+            pool.spawns[10]["state"] = "asking"
+            service._mark_active("t", 10)
 
-        async def race_to_cancelled(spawn_id: int, new_state: Any, *, expect: Any = None, pool: Any = None, **kw: Any) -> Any:
-            pool.spawns[spawn_id]["state"] = "cancelled"
-            return None
+            async def race_to_terminal(
+                spawn_id: int, new_state: Any, *, expect: Any = None, pool: Any = None, _t: str = terminal, **kw: Any
+            ) -> Any:
+                pool.spawns[spawn_id]["state"] = _t
+                return None
 
-        monkeypatch.setattr(agent_spawns, "move", race_to_cancelled)
-        res = await service.cancel(10)
-        assert res["state"] == "cancelled"
-        assert 10 not in service._active_spawns.get("t", set())
+            monkeypatch.setattr(agent_spawns, "move", race_to_terminal)
+            res = await service.cancel(10)
+            assert res["state"] == terminal
+            assert 10 not in service._active_spawns.get("t", set())
         monkeypatch.setattr(agent_spawns, "move", original_move)
 
     asyncio.run(scenario())

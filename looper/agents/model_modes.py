@@ -537,6 +537,12 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                 and state.deepseek_candidate.model_id == candidate.model_id
                 and state.deepseek_candidate.runtime_id == candidate.runtime_id
             )
+            if (not materialize and state.deepseek_candidate is not None
+                    and any(item.profile_id is None for item in mode.assignments.values())):
+                raise OpError(
+                    ErrorCode.CONFLICT,
+                    "the DeepSeek model changed concurrently; retry switching modes",
+                )
         else:
             # Deleting a profile takes a row lock independently of the registry selection lock.
             ids = {item.profile_id for item in mode.assignments.values() if item.profile_id is not None}
@@ -562,16 +568,28 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                 }, pool=conn)
             except asyncpg.UniqueViolationError:
                 # A concurrent profile creation won the name race after our check: lock and re-read the winner.
-                await conn.fetchval(
+                winner_id = await conn.fetchval(
                     "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
+                if winner_id is None:
+                    raise OpError(
+                        ErrorCode.CONFLICT,
+                        "the DeepSeek profile changed concurrently; retry switching modes",
+                    ) from None
                 state = await snapshot(pool=conn)
                 mode = state.mode(key)
+                if any(item.profile_id is None for item in mode.assignments.values()):
+                    raise OpError(
+                        ErrorCode.CONFLICT,
+                        "the DeepSeek profile changed concurrently; retry switching modes",
+                    ) from None
                 _require_usable(await state.view(mode, pool=conn))
                 roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
             else:
                 roles = {use.role: profile_id for use in SETTABLE.values()}
         else:
             roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+        if key == "deepseek" and any(pid is None for pid in roles.values()):
+            raise OpError(ErrorCode.CONFLICT, "the DeepSeek model changed concurrently; retry switching modes")
         await _apply_role_layers(conn, roles)
         await _set_active(conn, key)
         updated = await snapshot(pool=conn)

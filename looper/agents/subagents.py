@@ -673,7 +673,7 @@ class SpawnService:
                                                cancel_reason=reason.value, pool=self.pool)
                 if row is None:
                     latest = await agent_spawns.get(spawn_id, pool=self.pool)
-                    if latest is None or SpawnState(latest["state"]) is SpawnState.CANCELLED:
+                    if latest is None or SpawnState(latest["state"]) in FINISHED:
                         clear_active = True
                     return latest
                 clear_active = True

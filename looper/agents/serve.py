@@ -1297,7 +1297,10 @@ async def _run_agent_system_watched(
         await stop_component(bus, "shutdown")
         if control is not None:
             await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
-        await vault_obs_srv.aclose()
+        try:
+            await vault_obs_srv.aclose()
+        except Exception:
+            logger.warning("failed to close obs-srv client during shutdown", exc_info=True)
         await close_pool()
         if lease is not None:
             await lease.release()
