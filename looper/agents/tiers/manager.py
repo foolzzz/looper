@@ -3404,10 +3404,15 @@ class ManagerAgent:
                                                  price=launch.price, limits=self._runner_limits,
                                                  max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
-                if not quiet and not token.cancel.requested and _message_origin(context_envelope)["channel"] == "web":
+                channel_context = context_envelope.payload.get("channel_context")
+                is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
+                if (not quiet and not token.cancel.requested
+                        and _message_origin(context_envelope)["channel"] == "web"
+                        and not is_api_client):
+                    claude = self._claude
                     await self._send_turn_started(
                         context_envelope,
-                        can_stop=bool(self._claude.can_interrupt or token.admission_waiting),
+                        can_stop=bool(getattr(claude, "can_interrupt", False) or token.admission_waiting),
                         can_steer=mid_turn_input.can_steer(self),
                     )
                 try:
