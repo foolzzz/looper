@@ -72,7 +72,9 @@ def test_direct_notice_delivers_full_markdown_up_to_4000_chars_and_clips_above(c
     "http://127.0.0.1:8767",
     "https://127.0.0.1:8767",
     "http://localhost:8767",
+    "http://localhost.:8767",
     "http://[::1]:8767",
+    "http://[::ffff:127.0.0.1]:8767",
     "http://0.0.0.0:8767",
     DashboardUrl("http://127.0.0.1:8767"),
 ])

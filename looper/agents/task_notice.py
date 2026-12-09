@@ -293,10 +293,11 @@ def lead(summary: str | None) -> str:
 def notice_text(task_id: str, name: str, status: str, summary: str | None, *, channel: NotifyChannel,
                 dashboard_url: str = "", extra: str | None = None, delivery_summary: str | None = None,
                 group: bool = False, evidence: ResultEvidence | None = None) -> str:
-    """What ended and how, the start of its summary (or closing note), ``extra`` (where a worktree task's work is),
-    and the link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the
-    requirement; the task id when both are empty. In a group chat (``group``) the whole summary, which the people
-    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``)."""
+    """What ended and how, its summary (or closing note), ``extra`` (where a worktree task's work is), and the
+    link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the requirement; the
+    task id when both are empty. Group chats and direct chats at or below ``LONG_RESULT_CHARS`` carry the whole
+    summary; longer direct summaries clip to ``lead(summary)``. Links are omitted for loopback addresses and for
+    non-public dashboards in group chats (``task_link_line``)."""
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
@@ -327,15 +328,19 @@ def _is_loopback(base: str) -> bool:
     """Whether ``base`` points at a loopback or local-only address a remote/mobile chat client cannot open."""
     if not isinstance(base, str) or not base:
         return False
-    host = (urlsplit(base).hostname or "").strip().lower()
+    try:
+        host = (urlsplit(base).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return False
     if not host:
         return False
     if host in {"localhost", "0.0.0.0", "::"} or host.endswith(".localhost"):
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
         return False
+    return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
 
 
 def task_link_line(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:

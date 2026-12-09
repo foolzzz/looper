@@ -136,8 +136,8 @@ def test_the_dashboard_chat_gets_the_managers_message_and_the_tasks_link_instead
             assert [e.message_type for e in _drain(chat.bus, "channel-web")] == []  # no code notice
             (row,) = await _events(pool)
             assert (row["state"], row["reason"], row["due_at"] is not None) == ("pending", None, True)
-            assert _drain(chat.bus, "manager") == [] and await _due(chat.bus, after=59) == []  # the window is open
-            (due,) = await _due(chat.bus)
+            assert _drain(chat.bus, "manager") == []
+            (due,) = await _due(chat.bus, after=0)  # single task wakes immediately without waiting for the batch window
             assert due.payload == {"manager_id": "manager", "channel_id": "channel-web", "chat": THREAD}
             await chat.manager._handle(due)
             (reply,) = _drain(chat.bus, "channel-web")
