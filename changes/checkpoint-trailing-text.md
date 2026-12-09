@@ -1,0 +1,3 @@
+### Fixed
+
+- **A checkpoint reply is only its JSON** (Refs #2185): after trimming whitespace, a critical step's checkpoint parses only when the reply is a JSON object or exactly one fenced block (a json fence or a plain fence, the object, and a closing fence line). Any other text, including a lead-in, a trailing sentence, a markdown quote, or a second fence, fails to parse, so a quoted decision cannot be taken as the checkpoint. The repair round still runs. If it still fails, the step goes ahead as before, and the step record (`result.review_skipped`, 240 characters) and the task activity carry the parse error. Two or more JSON blocks, an unclosed block, or invalid JSON still fail the contract.
