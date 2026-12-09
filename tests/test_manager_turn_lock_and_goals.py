@@ -22,6 +22,7 @@ from looper.agents.tiers.manager import (
     Ask,
     GoalSnapshot,
     ManagerAgent,
+    TurnFailed,
     acquire_session_turn_lock,
 )
 from looper.agents.tiers.turn_token import TurnStopped, TurnToken
@@ -288,6 +289,7 @@ def test_restore_resident_stop_during_admission_leaves_no_process(
 ) -> None:
     async def run() -> None:
         start_called = False
+        stop_called = False
 
         class _Resident:
             started = False
@@ -299,6 +301,8 @@ def test_restore_resident_stop_during_admission_leaves_no_process(
                 self.started = True
 
             async def stop(self, *, kill: bool = False) -> None:
+                nonlocal stop_called
+                stop_called = True
                 self.started = False
 
         resident = _Resident()
@@ -322,6 +326,7 @@ def test_restore_resident_stop_during_admission_leaves_no_process(
                 await asyncio.wait_for(preparing, 2)
 
             assert not start_called
+            assert not stop_called, "undo must not redundantly stop a resident whose start() never ran"
             assert not resident.started
             assert manager._process is None
             assert hook_calls == []
@@ -331,6 +336,58 @@ def test_restore_resident_stop_during_admission_leaves_no_process(
             if not preparing.done():
                 preparing.cancel()
                 await asyncio.gather(preparing, return_exceptions=True)
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["instructions_changed", "api"])
+def test_restore_resident_admit_busy_clears_failed_step_and_skips_stop(
+    mode: str, tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        start_called = False
+        stop_called = False
+
+        class _Resident:
+            started = False
+            command: list[str] | None = None
+
+            async def start(self, *args: Any, **kwargs: Any) -> None:
+                nonlocal start_called
+                start_called = True
+                self.started = True
+
+            async def stop(self, *, kill: bool = False) -> None:
+                nonlocal stop_called
+                stop_called = True
+                self.started = False
+
+        resident = _Resident()
+        manager, bus, session, hook_calls = _setup_restore_manager(
+            tmp_path, monkeypatch, mode=mode, resident=resident,
+        )
+
+        async def busy_admit(sess: Any, env: Any) -> None:
+            raise TurnFailed("busy", "resident_busy")
+
+        monkeypatch.setattr(manager._router, "admit", busy_admit)
+        envelope = _web("restore busy")
+        token = manager._detached_token(envelope)
+        try:
+            with pytest.raises(TurnFailed) as exc_info:
+                await manager._prepare_turn(token, envelope, ask=Ask("restore busy", "", None))
+
+            assert exc_info.value.error == "resident_busy"
+            assert token.failed_step is None, "resident_busy admission refusal must not trigger claude_start retry"
+            assert not start_called
+            assert not stop_called, "undo must not redundantly stop a resident whose start() never ran"
+            assert not resident.started
+            assert manager._process is None
+            assert hook_calls == []
+            assert not manager._router._reservations
+            assert not session.lifecycle_gate.locked()
+        finally:
             await bus.shutdown()
 
     asyncio.run(run())

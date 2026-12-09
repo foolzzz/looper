@@ -2294,12 +2294,16 @@ class ManagerAgent:
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
+            restored, start_attempted = self._claude, []
             try:
                 await token.keep(
                     "claude_start",
-                    self._restore_resident(token, session, envelope, command, signature, launch, seconds=10),
+                    self._restore_resident(
+                        token, session, envelope, command, signature, launch, seconds=10,
+                        start_attempted=start_attempted,
+                    ),
                     10 + RESIDENT_WAIT_SECONDS + 30,
-                    undo=lambda: self._claude.stop(kill=True),
+                    undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
                 )
             except TurnStopped:
                 if self._claude.started:
@@ -2315,13 +2319,17 @@ class ManagerAgent:
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
+            restored, start_attempted = self._claude, []
             try:
                 with self._runtime_start_budget(launch) as seconds:
                     await token.keep(
                         "claude_start",
-                        self._restore_resident(token, session, envelope, command, signature, launch, seconds=seconds),
+                        self._restore_resident(
+                            token, session, envelope, command, signature, launch, seconds=seconds,
+                            start_attempted=start_attempted,
+                        ),
                         seconds + RESIDENT_WAIT_SECONDS + 30,
-                        undo=lambda: self._claude.stop(kill=True),
+                        undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
                     )
             except TurnStopped:
                 if self._claude.started:
@@ -2370,12 +2378,29 @@ class ManagerAgent:
         if self.ops is not None:
             self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
 
-    async def _restore_resident(self, token: TurnToken, session: ManagerSession, envelope: MessageEnvelope,
-                                command: list[str], signature: Any, launch: Launch, *, seconds: float) -> None:
+    async def _undo_restored_resident(
+        self, session: ManagerSession, claude: ResidentSession, start_attempted: list[bool],
+    ) -> None:
+        if not start_attempted:
+            return
+        if session.lifecycle_gate.locked():
+            await claude.stop(kill=True)
+            return
+        async with session.lifecycle_gate:
+            await claude.stop(kill=True)
+
+    async def _restore_resident(
+        self, token: TurnToken, session: ManagerSession, envelope: MessageEnvelope,
+        command: list[str], signature: Any, launch: Launch, *, seconds: float,
+        start_attempted: list[bool] | None = None,
+    ) -> None:
         """A preparation-time restore has the same capacity reservation and cancellation cleanup as a new start."""
         async with session.lifecycle_gate:
             try:
                 await token.step("resident_admission", self._router.admit(session, envelope))
+                token.check()
+                if start_attempted is not None:
+                    start_attempted.append(True)
                 async with asyncio.timeout(seconds):
                     await self._claude.start(
                         command, cwd=str(self._session_work_dir()), signature=signature,
