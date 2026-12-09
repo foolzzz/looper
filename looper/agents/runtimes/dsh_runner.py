@@ -167,7 +167,7 @@ class DshRunnerRuntime(DshRuntime):
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
-        if launch is not None and (launch.no_tools or launch.role is AgentType.EXPLORER):
+        if launch is not None and (launch.no_tools or (launch.role is AgentType.EXPLORER and launch.read_only)):
             return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
@@ -230,7 +230,7 @@ class DshRunnerRuntime(DshRuntime):
         return "; ".join(errors)[:500] if errors else None
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
-        if launch.no_tools or launch.role is AgentType.EXPLORER:
+        if launch.no_tools or (launch.role is AgentType.EXPLORER and launch.read_only):
             return super().launch_record(launch)
         record = {"model": launch.model, "isolation": self.isolation_id, "system_prompt_mode": "append",
                   "web_search": False, "runtime_limits": {"max_requests": "checked before every model request"}}

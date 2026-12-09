@@ -105,9 +105,12 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                           "chat_messages", "llm_model_migration_map", "agent_setting_layers", "agent_runtimes",
                           "agent_profiles", "llm_providers", "llm_provider_endpoints", "llm_models", "role_configs",
                           "api_sessions", "api_session_items", "chat_threads", "task_user_gates", "sequence_state"):
-                if table == "agent_setting_layers" and builtin_harness:
-                    expected = [{**r, "harness_prompt": DEFAULT_HARNESS_PROMPT} if r["scope"] == "system" else r
-                                for r in before[table]]
+                if table == "agent_setting_layers":
+                    expected = [
+                        {**r, "profile_chosen_by": None,
+                         **({"harness_prompt": DEFAULT_HARNESS_PROMPT} if builtin_harness and r["scope"] == "system" else {})}
+                        for r in before[table]
+                    ]
                     assert after[table] == expected
                 elif table == "agent_runtimes":
                     assert after[table] == [{**r, "launcher": "native"} for r in before[table]]
@@ -181,7 +184,8 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
             assert sessions["manager-bridge"]["session_totals"] == original["manager-bridge"]["session_totals"]
             assert sessions["manager-bridge"]["pending_handoff"] == "Keep the handoff"
             for key in ("manager-empty", "manager-codex", "manager-provider"):
-                assert sessions[key] == {**original[key], "leads_session_id": None, "context_tokens": None, "last_turn_cost_usd": None}  # no leads search marked it
+                assert sessions[key] == {**original[key], "leads_session_id": None, "context_tokens": None,
+                                         "last_turn_cost_usd": None, "selected_profile_by_operator": None}  # no leads search marked it
             for row in after["channel_configs"]:
                 assert json.loads(row["config"])["allowed_user_ids"] == ["7", "8"]
             metadata = json.loads(after["llm_records"][0]["metadata"])
@@ -485,7 +489,7 @@ def test_unusual_rows_warn_and_keep_bridge_reading(bridge_source, caplog, damage
                 # The run tree's and the failure classes' columns are added and no row is rewritten: older rows have
                 # no kind, no parent and no failure class.
                 assert after == [{**r, "parent_record_id": None, "run_kind": None, "failure_class": None,
-                                  "failure_cause": None, "attempt_id": None} for r in before]
+                                  "failure_cause": None, "attempt_id": None, "mode_selection": None} for r in before]
             else:
                 assert after == before
             assert any(r.levelname == "WARNING" and identity in r.message for r in caplog.records)

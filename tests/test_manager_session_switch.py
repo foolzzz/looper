@@ -207,7 +207,7 @@ def _new_chat(monkeypatch: pytest.MonkeyPatch, agent_db: Any, tmp_path: Path, me
         events.append(("save", pool, kwargs.get("clean_start")))
         await real_save(agent_id, *args, **kwargs)
 
-    async def _select(agent_id: str, profile_id: str | None, *, pool: Any = None) -> None:
+    async def _select(agent_id: str, profile_id: str | None, *, pool: Any = None, **_: Any) -> None:
         events.append(("select", pool, profile_id))
         await real_select(agent_id, profile_id)
 

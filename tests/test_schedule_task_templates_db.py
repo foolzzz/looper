@@ -233,7 +233,7 @@ def test_manager_export_contract_includes_templates_and_omitted_bots(monkeypatch
         assert next(m for m in document["managers"] if m["id"] == OWNER)["templates"][0]["key"] == "report"
         tool = next(t for t in TOOLS if t.name == "looper_config_export")
         assert "looper-config/v5" in EXPORT_NOTE and "Manager definitions and task templates" in EXPORT_NOTE
-        assert "looper-config/v4" in tool.description and "Manager definitions and task templates" in tool.description
+        assert "looper-config/v5" in tool.description and "Manager definitions and task templates" in tool.description
     from pathlib import Path
     run_scheduled(test, monkeypatch, tmp_path)
 
