@@ -86,6 +86,7 @@ class _Grant:
     notified: bool = False
     browser_allowed: bool = False
     vision: bool = False
+    direct: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -116,12 +117,20 @@ class TaskManagerOps:
             if grant.hook_file is not None:
                 grant.hook_file.unlink(missing_ok=True)
             optional_capabilities.schedule_close_browser_session(f"taskmgr:{grant.task_id}")
+            optional_capabilities.schedule_desktop_revoke_on_background(f"taskmgr:{grant.task_id}")
 
     def set_browser_access(self, token: str, *, allowed: bool, vision: bool = False) -> None:
         """Record whether the task Manager runtime holding ``token`` may use browser tools and vision."""
         if (grant := self._grants.get(_digest(token))) is not None:
             grant.browser_allowed = allowed
             grant.vision = vision
+
+    def set_direct(self, token: str, direct: bool) -> None:
+        """Record whether the task Manager holding ``token`` is in direct mode; leaving direct revokes desktop."""
+        if (grant := self._grants.get(_digest(token))) is not None:
+            grant.direct = bool(direct)
+            if not direct:
+                optional_capabilities.schedule_desktop_revoke_on_background(f"taskmgr:{grant.task_id}")
 
     def revoke(self, token: str) -> None:
         self._revoke(_digest(token))
@@ -154,6 +163,7 @@ class TaskManagerOps:
     def end_turn(self, token: str) -> None:
         if (grant := self._grants.get(_digest(token))) is not None:
             grant.in_turn = False
+            optional_capabilities.schedule_desktop_end_turn(f"taskmgr:{grant.task_id}")
 
     async def listing(self, header: str | None) -> list[dict[str, Any]]:
         grant = self._grant(header)
@@ -162,6 +172,9 @@ class TaskManagerOps:
             return []
         researching = research.is_research(task)
         direct = tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
+        effective_direct = direct and not researching and grant.direct is not False
+        if not effective_direct:
+            await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{grant.task_id}")
         if researching:
             base = [tool.listing() for tool in TOOLS if tool.risk is Risk.READ]
         else:
@@ -173,6 +186,12 @@ class TaskManagerOps:
         ):
             role = "planner" if (researching or not direct) else "task_manager"
             base.extend(tool.listing() for tool in optional_capabilities.task_browser_tools_for(role))
+        if (
+            effective_direct
+            and optional_capabilities.desktop_v1_enabled()
+            and await optional_capabilities.task_desktop_allowed(grant.task_id, task=task)
+        ):
+            base.extend(tool.listing() for tool in optional_capabilities.desktop_tools_for("task_manager"))
         return base
 
     async def call(self, header: str | None, name: str, arguments: Any, *, call_id: str | None = None
@@ -204,6 +223,37 @@ class TaskManagerOps:
                     name=name,
                     raw_arguments=arguments,
                     read_only=researching or not direct or not grant.in_turn,
+                    supports_vision=grant.vision,
+                    runtime_root=runtime_root,
+                )
+                return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
+            if optional_capabilities.is_desktop_tool(name) or optional_capabilities.is_desktop_forbidden_tool(name):
+                if grant is None:
+                    raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
+                if optional_capabilities.is_desktop_forbidden_tool(name):
+                    raise OpError(ErrorCode.FORBIDDEN, f"{name} is operator-only and not callable by agents.")
+                task = await tasks.get_task(grant.task_id)
+                if task is None:
+                    raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
+                researching = research.is_research(task)
+                direct = tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
+                effective_direct = direct and not researching and grant.direct is not False
+                if not effective_direct:
+                    await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{grant.task_id}")
+                    raise OpError(
+                        ErrorCode.FORBIDDEN,
+                        "Desktop automation is only available to an operator-initiated task Manager in direct mode.",
+                    )
+                if not grant.in_turn:
+                    raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")
+                runtime_root = getattr(self._platform, "runtime_root", None)
+                result = await optional_capabilities.run_task_desktop_tool(
+                    task_id=grant.task_id,
+                    owner_key=f"taskmgr:{grant.task_id}",
+                    task=task,
+                    name=name,
+                    raw_arguments=arguments,
+                    operator_present=grant.in_turn,
                     supports_vision=grant.vision,
                     runtime_root=runtime_root,
                 )

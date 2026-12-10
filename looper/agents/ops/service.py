@@ -456,13 +456,16 @@ class ManagerOps:
                   *((intents_recognize.TOOL,) if await intents_recognize.enabled() else ()),
                   *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ()),
                   *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ()),
-                  *(optional_capabilities.manager_browser_tools() if scope.tool_scope is ManagerTools.ALL else ())]
+                  *(optional_capabilities.manager_browser_tools() if scope.tool_scope is ManagerTools.ALL else ()),
+                  *(optional_capabilities.manager_desktop_tools() if scope.tool_scope is ManagerTools.ALL else ())]
         current = [tool for tool in scope.tools.values()
-                   if tool.name in _OPERATOR_TOOLS or optional_capabilities.is_browser_tool(tool.name)]
+                   if tool.name in _OPERATOR_TOOLS or optional_capabilities.is_browser_tool(tool.name)
+                   or optional_capabilities.is_desktop_tool(tool.name)]
         if len(wanted) == len(current) and all(new is old for new, old in zip(wanted, current)):
             return scope
         kept = [tool for tool in scope.tools.values()
-                if tool.name not in _OPERATOR_TOOLS and not optional_capabilities.is_browser_tool(tool.name)]
+                if tool.name not in _OPERATOR_TOOLS and not optional_capabilities.is_browser_tool(tool.name)
+                and not optional_capabilities.is_desktop_tool(tool.name)]
         adjusted = replace(scope, tools=_tool_map([*kept, *wanted]))
         if self._scope is scope:
             self._scope = adjusted
@@ -561,7 +564,8 @@ class ManagerOps:
         a bounded Manager acts only on a task its filter admits. Returns the tool to run."""
         tool = scope.tools.get(name)
         if tool is None:
-            if name in _MANAGER_TOOL_NAMES or optional_capabilities.is_browser_tool(name):
+            if (name in _MANAGER_TOOL_NAMES or optional_capabilities.is_browser_tool(name)
+                    or optional_capabilities.is_desktop_tool(name)):
                 raise OpError(ErrorCode.FORBIDDEN, f"this Manager no longer has {name}")
             raise OpError(ErrorCode.INVALID, f"no tool {name!r}; the tools are: {', '.join(scope.tools)}")
         if name in scope.read_only and tool.risk_of(arguments) is not Risk.READ:
@@ -650,7 +654,8 @@ class ManagerOps:
             if name == CONFIRM_TOOL:
                 self._lapse(self._pending.pop(active.chat_key, None))
             tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
             if tool is not None:
                 await self._record(active, tool, {}, tool.risk, "error", error_code=ErrorCode.FORBIDDEN.value,
                                    result={"reason": "operator_only"})
@@ -685,8 +690,11 @@ class ManagerOps:
         if name in session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
         tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
         if tool is None:
+            if optional_capabilities.is_desktop_forbidden_tool(name):
+                return _error(ErrorCode.FORBIDDEN, f"{name} is operator-only and not callable by the Manager")
             from .planner import TOOLS as PLANNER_TOOLS
 
             if name in {t.name for t in PLANNER_TOOLS}:
@@ -791,9 +799,9 @@ class ManagerOps:
                 # Titles of items other people wrote reach the model: the turn holds outside content from here on.
                 turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
                 await self._found_leads(session_key=resolved_session)
-            elif (web_text := optional_capabilities.browser_untrusted_content_from_result(tool.name, result)) is not None:
-                # Untrusted web page content reached the model: the turn holds outside content from here on.
-                turn.outside.append(("web", web_text))
+            elif (untrusted := optional_capabilities.untrusted_content_from_result(tool.name, result)) is not None:
+                # Untrusted web or desktop content reached the model: the turn holds outside content from here on.
+                turn.outside.append(untrusted)
                 await self._found_leads(session_key=resolved_session)
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
@@ -1213,7 +1221,8 @@ class ManagerOps:
             key = tuple(payload.get("chat_key") or ())
             name = payload.get("tool")
             tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
             if tool is None or "arguments" not in payload or len(key) != 3:
                 await db_cards.lapse([row["token"]])
                 continue
@@ -1259,7 +1268,8 @@ class ManagerOps:
         """``client_policy``'s refusal for an API client's call of tool ``name``; None when it may run (an unknown
         tool's call is refused by the path that follows)."""
         tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
         if tool is None:
             return None
         arguments = raw if isinstance(raw, dict) else {}
@@ -1274,7 +1284,8 @@ class ManagerOps:
         arguments = raw if isinstance(raw, dict) else {}
         turn = turn or Turn(channel=None, chat=None)
         tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
         try:
             await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=name,
@@ -1296,7 +1307,8 @@ class ManagerOps:
                   "scope": f"{principal.scope_id}@{principal.scope_version}" if principal is not None else None,
                   "principal_kind": principal.kind.value if principal is not None else None}
         tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
-                or optional_capabilities.manager_browser_tool(name))
+                or optional_capabilities.manager_browser_tool(name)
+                or optional_capabilities.manager_desktop_tool(name))
         try:
             await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=name,
@@ -1329,10 +1341,11 @@ class ManagerOps:
         task_id = tool.task_id(arguments)
         turn.task_ids.add(task_id)
         task_id = task_id or _created_task(result)
+        safe_arguments = optional_capabilities.redact_tool_arguments(tool.name, arguments)
         try:
             action_id = await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=tool.name,
-                arguments=arguments, risk=risk.value, status=status, error_code=error_code, result=result,
+                arguments=safe_arguments, risk=risk.value, status=status, error_code=error_code, result=result,
                 confirmation_id=confirmation_id, task_id=task_id, manager_id=self._scope.manager_id,
                 client_id=turn.client_id, **receipts.row_fields(watch), **_senders(turn, initiator),
             )
@@ -1669,11 +1682,19 @@ class ManagerOps:
                 self._lapse(pending)
                 if pending.block in turn.blocks:
                     turn.blocks.remove(pending.block)
+        if self._scope.manager_id == DEFAULT_MANAGER_ID:
+            optional_capabilities.schedule_desktop_end_turn(
+                optional_capabilities.manager_desktop_owner_key(self._scope.manager_id, turn)
+            )
 
     def end_turn(self, turn: Turn) -> None:
         """``turn`` is over: lapse a waiting confirmation by default; retain it only when explicitly held in this
         read-only operator turn within ``CONFIRMATION_TTL_SECONDS`` without writes, outside content, or an API client."""
         cost_manager.end_turn(turn)
+        if self._scope.manager_id == DEFAULT_MANAGER_ID:
+            optional_capabilities.schedule_desktop_end_turn(
+                optional_capabilities.manager_desktop_owner_key(self._scope.manager_id, turn)
+            )
         if turn.state is TurnState.ANSWERING:
             turn.state = TurnState.ENDED
         if self._turn is turn:
@@ -2061,7 +2082,11 @@ async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
     return bool(
         turn.group
-        and (tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS or optional_capabilities.is_browser_tool(tool.name))
+        and (
+            tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS
+            or optional_capabilities.is_browser_tool(tool.name)
+            or optional_capabilities.is_desktop_tool(tool.name)
+        )
     )
 
 

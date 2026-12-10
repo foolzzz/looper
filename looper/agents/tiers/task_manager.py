@@ -575,9 +575,14 @@ class TaskManagerAgent:
             raise Refused(RefuseReason.WORKSPACE, str(exc)) from exc
         _check_cancel(cancel)
         # A research task's Manager never writes: it is always the orchestrated one, with research access.
+        prev_mode = getattr(self, "mode", None)
         direct = (tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
                   and reopened.mode is task_workspaces.ReopenMode.WRITE and not research.is_research(task))
         self.mode = "direct" if direct else "orchestrated"
+        if prev_mode == "direct" and not direct:
+            from ..ops import optional_capabilities
+
+            await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{self.task_id}")
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
         # The OS shell sandbox, its network allowlist and read denies are Claude Code launch inputs: a session a runner
         # or non-sandboxed runtime hosts has none of them.
@@ -626,12 +631,15 @@ class TaskManagerAgent:
                 and optional_capabilities.runtime_supports_browser_path_deny(settings.profile.runtime.type)
                 and await optional_capabilities.task_browser_allowed(self.task_id)
             )
-            if self.pool.ops is not None and self.token is not None and hasattr(self.pool.ops, "set_browser_access"):
-                self.pool.ops.set_browser_access(
-                    self.token,
-                    allowed=tm_browser_on,
-                    vision=optional_capabilities.runtime_supports_vision(settings.profile.runtime.type),
-                )
+            if self.pool.ops is not None and self.token is not None:
+                if callable(getattr(self.pool.ops, "set_browser_access", None)):
+                    self.pool.ops.set_browser_access(
+                        self.token,
+                        allowed=tm_browser_on,
+                        vision=optional_capabilities.runtime_supports_vision(settings.profile.runtime.type),
+                    )
+                if callable(getattr(self.pool.ops, "set_direct", None)):
+                    self.pool.ops.set_direct(self.token, direct)
             run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
                                  or Access.READ_ONLY), tool_hook=hook)
@@ -833,8 +841,16 @@ class TaskManagerAgent:
         if self.token is None:
             self.token = self.pool.ops.issue(self.task_id)
         # Hosted runtimes do not receive Claude Code path-deny rules, so browser tools stay closed.
-        if hasattr(self.pool.ops, "set_browser_access"):
-            self.pool.ops.set_browser_access(self.token, allowed=False)
+        from ..ops import optional_capabilities
+
+        if callable(getattr(self.pool.ops, "set_browser_access", None)):
+            self.pool.ops.set_browser_access(
+                self.token,
+                allowed=False,
+                vision=optional_capabilities.runtime_supports_vision(settings.profile.runtime.type),
+            )
+        if callable(getattr(self.pool.ops, "set_direct", None)):
+            self.pool.ops.set_direct(self.token, direct)
         self.mcp_fingerprints = {}
         task = await tasks.get_task(self.task_id)
         return Launch(settings=settings, library=EMPTY_LIBRARY, role=AgentType.TASK_MANAGER, use_id="task_manager",

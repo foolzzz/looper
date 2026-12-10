@@ -40,5 +40,8 @@ async def action_of(tool_name: str, arguments: Mapping[str, Any], level: ActionL
         kind, label = named if named is not None else ("tool", tool_name)
     action = arguments.get("action") if isinstance(arguments.get("action"), str) else None
     summary = f"Call {tool_name}" + (f" ({action})" if action else "") + f" on {kind} {label}"
+    from . import optional_capabilities
+
+    safe_arguments = optional_capabilities.redact_tool_arguments(tool_name, arguments)
     return Action(tool_name, level, kind, str(label)[:500], summary, action=action,
-                  content=json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str))
+                  content=json.dumps(safe_arguments, ensure_ascii=False, sort_keys=True, default=str))

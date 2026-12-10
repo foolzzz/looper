@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -30,9 +31,16 @@ def browser_v1_enabled() -> bool:
     return browser_settings.enabled()
 
 
-def v1_state_key() -> tuple[bool]:
+def desktop_v1_enabled() -> bool:
+    """Return True only when both ``browser.enabled`` and ``browser.desktop`` are on."""
+    from ..browser import browser_settings
+
+    return browser_settings.enabled() and browser_settings.desktop_enabled()
+
+
+def v1_state_key() -> tuple[bool, bool]:
     """Cache key for switch-gated v1 operations and OpenAPI document generation."""
-    return (browser_v1_enabled(),)
+    return (browser_v1_enabled(), desktop_v1_enabled())
 
 
 def browser_settings_view() -> dict[str, Any]:
@@ -44,7 +52,10 @@ def browser_settings_view() -> dict[str, Any]:
 async def browser_settings_update(changes: Mapping[str, Any]) -> dict[str, Any]:
     from ..browser import browser_settings
 
-    return await browser_settings.update(changes)
+    updated = await browser_settings.update(changes)
+    if not desktop_v1_enabled():
+        await shutdown_desktop_runtime()
+    return updated
 
 
 def all_browser_tool_names() -> frozenset[str]:
@@ -65,6 +76,37 @@ def is_browser_write_tool(name: str) -> bool:
     return name in browser_tools.WRITE_TOOL_NAMES
 
 
+def all_desktop_tool_names() -> frozenset[str]:
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return desktop_runtime.DESKTOP_ALL_TOOL_NAMES
+
+
+def is_desktop_tool(name: str) -> bool:
+    if not name.startswith("desktop_"):
+        return False
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return name in desktop_runtime.DESKTOP_ALL_TOOL_NAMES
+
+
+def is_desktop_write_tool(name: str) -> bool:
+    if not name.startswith("desktop_"):
+        return False
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return name in desktop_runtime.DESKTOP_WRITE_TOOL_NAMES
+
+
+def is_desktop_forbidden_tool(name: str) -> bool:
+    """Return True for operator-only desktop names (e.g. ``desktop_confirm``) that agents may never call."""
+    if not name.startswith("desktop_") or not desktop_v1_enabled():
+        return False
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return name in desktop_runtime.DESKTOP_FORBIDDEN_TOOL_NAMES
+
+
 def browser_needs_outbound_check(name: str, arguments: Mapping[str, Any]) -> bool:
     """Return True when a ``Risk.READ`` browser navigation tool must pass through ``_outbound_check``."""
     _ = arguments
@@ -72,14 +114,49 @@ def browser_needs_outbound_check(name: str, arguments: Mapping[str, Any]) -> boo
 
 
 def browser_untrusted_content_from_result(name: str, result: Any) -> str | None:
-    """Extract untrusted web text returned by snapshot/extract tools so the turn is marked tainted."""
-    if name not in ("browser_snapshot", "browser_extract_text"):
+    """Extract untrusted web or desktop content returned by read/screenshot tools so the turn is marked tainted."""
+    if name in ("browser_snapshot", "browser_extract_text"):
+        if isinstance(result, Mapping) and result.get("ok") is True:
+            content = result.get("content")
+            if isinstance(content, str) and content:
+                return content
         return None
-    if isinstance(result, Mapping) and result.get("ok") is True:
-        content = result.get("content")
-        if isinstance(content, str) and content:
-            return content
+    if name in ("desktop_list_windows", "desktop_snapshot"):
+        if isinstance(result, Mapping) and result.get("status") == "ok":
+            for key in ("fenced_summary", "fenced_elements", "content"):
+                text = result.get(key)
+                if isinstance(text, str) and text:
+                    return text
+        return None
+    if name == "desktop_screenshot":
+        if isinstance(result, Mapping) and result.get("status") == "ok":
+            image_b64 = result.get("image_base64")
+            if isinstance(image_b64, str) and image_b64:
+                return "[desktop screenshot image]"
+        return None
     return None
+
+
+def redact_tool_arguments(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Redact sensitive text inputs (such as ``desktop_type`` text or ``browser_fill`` values) before audit/review."""
+    if name == "desktop_type" and "text" in arguments:
+        return {**arguments, "text": "[redacted]"}
+    if name == "browser_fill" and isinstance(arguments.get("fields"), list):
+        redacted_fields = [
+            {**item, "value": "[redacted]"} if isinstance(item, Mapping) and "value" in item else item
+            for item in arguments["fields"]
+        ]
+        return {**arguments, "fields": redacted_fields}
+    return arguments
+
+
+def untrusted_content_from_result(name: str, result: Any) -> tuple[str, str] | None:
+    """Return ``(source_kind, fenced_text)`` when a browser or desktop read returns untrusted content."""
+    text = browser_untrusted_content_from_result(name, result)
+    if text is None:
+        return None
+    source = "desktop" if name.startswith("desktop_") else "web"
+    return (source, text)
 
 
 def manager_browser_tools() -> tuple[Tool, ...]:
@@ -95,6 +172,36 @@ def manager_browser_tool(name: str) -> Tool | None:
     from ..browser import tools as browser_tools
 
     return browser_tools.BY_NAME.get(name)
+
+
+def manager_desktop_tools() -> tuple[Tool, ...]:
+    """Return the default Manager's operator-only Mode C desktop tools while both switches are on."""
+    if not desktop_v1_enabled():
+        return ()
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return desktop_runtime.manager_desktop_tools()
+
+
+def manager_desktop_tool(name: str) -> Tool | None:
+    if not name.startswith("desktop_"):
+        return None
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return desktop_runtime.manager_desktop_tool(name)
+
+
+def desktop_tool_level(name: str, arguments: Mapping[str, Any]) -> ActionLevel:
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return desktop_runtime.desktop_tool_level(name, arguments)
+
+
+def manager_desktop_owner_key(manager_id: str, turn: Any) -> str:
+    channel = getattr(turn, "channel", None) or "web"
+    channel_id = getattr(turn, "channel_id", None) or ""
+    chat = getattr(turn, "chat", None) or "default"
+    return f"manager:{manager_id}:{channel}:{channel_id}:{chat}"
 
 
 def browser_tool_level(name: str, arguments: Mapping[str, Any]) -> ActionLevel:
@@ -147,9 +254,91 @@ def browser_profile_deny_paths(runtime_root: Path | None) -> tuple[str, ...]:
 
 
 def desktop_tools_for(role: str) -> tuple[Tool, ...]:
-    """Extension hook for Mode C desktop tools (returns empty tuple when disabled)."""
-    _ = role
-    return ()
+    """Return Mode C desktop tools ONLY for eligible roles while both switches are on."""
+    if not desktop_v1_enabled():
+        return ()
+    if role not in ("manager", "task_manager"):
+        return ()
+    from ..browser.desktop import runtime as desktop_runtime
+
+    return desktop_runtime.all_desktop_tools()
+
+
+async def task_desktop_allowed(
+    task_id: str,
+    *,
+    task: Mapping[str, Any] | None = None,
+    pool: Any = None,
+) -> bool:
+    """Return True iff Mode C desktop is on, ``tasks.initiator == 'operator'``, operator is present, and mode is direct."""
+    if not desktop_v1_enabled():
+        return False
+    from ...db import tasks as db_tasks
+    from .. import research
+
+    initiator = await db_tasks.get_task_initiator(task_id, pool=pool)
+    if initiator != "operator":
+        return False
+    row = task if task is not None else await db_tasks.get_task(task_id, pool=pool)
+    if row is None:
+        return False
+    if row.get("chat_group") or row.get("client_id") is not None:
+        return False
+    if research.is_research(row):
+        return False
+    return db_tasks.interaction_mode(row["status"]) is db_tasks.InteractionMode.DIRECT
+
+
+async def run_task_desktop_tool(
+    *,
+    task_id: str,
+    owner_key: str,
+    task: Mapping[str, Any],
+    name: str,
+    raw_arguments: Any,
+    operator_present: bool = False,
+    supports_vision: bool = False,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and execute one Mode C desktop tool call for a direct-mode ``TaskManager``."""
+    if not desktop_v1_enabled():
+        raise OpError(ErrorCode.FORBIDDEN, "Desktop automation capability is disabled.")
+    if not operator_present:
+        raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")
+    if not await task_desktop_allowed(task_id, task=task):
+        raise OpError(
+            ErrorCode.FORBIDDEN,
+            "Desktop automation requires an operator-initiated task in direct mode with the operator present.",
+        )
+    from ..browser.desktop import runtime as desktop_runtime
+    from ..browser.desktop.tools import DesktopCaller
+
+    tool = desktop_runtime.manager_desktop_tool(name)
+    if tool is None:
+        if name in desktop_runtime.DESKTOP_FORBIDDEN_TOOL_NAMES:
+            raise OpError(ErrorCode.FORBIDDEN, f"{name} is operator-only and not callable by agents.")
+        raise OpError(ErrorCode.INVALID, f"Unknown desktop tool: {name!r}")
+
+    checked = check_arguments(tool.schema, raw_arguments)
+    caller = DesktopCaller(
+        role="task_manager",
+        operator_present=bool(operator_present),
+        is_default_manager=False,
+        task_mode="direct",
+        task_initiator="operator",
+        can_view_images=supports_vision,
+        channel="web",
+        group=bool(task.get("chat_group")),
+        client_id=task.get("client_id"),
+    )
+    runtime = desktop_runtime.get_runtime(runtime_root)
+    return await runtime.call(
+        owner_key=owner_key,
+        caller=caller,
+        tool_name=name,
+        arguments=checked,
+        runtime_root=runtime_root,
+    )
 
 
 async def task_browser_allowed(task_id: str, *, pool: Any = None) -> bool:
@@ -242,19 +431,70 @@ def schedule_close_browser_session(owner_key: str, *, end_reason: str = "run_end
     task.add_done_callback(_background_cleanup_tasks.discard)
 
 
-async def shutdown_browser_runtime() -> None:
-    """Close any active managed browser sessions and stop Chromium cleanly on server shutdown."""
-    from ..browser import tools as browser_tools
+def _loaded_desktop_runtime() -> Any:
+    mod = sys.modules.get("looper.agents.browser.desktop.runtime")
+    if mod is None:
+        return None
+    return mod.current_runtime()
 
-    runtime = browser_tools._runtime_singleton
+
+async def desktop_end_turn(owner_key: str) -> dict[str, Any] | None:
+    runtime = _loaded_desktop_runtime()
+    if runtime is None:
+        return None
+    return await runtime.end_turn(owner_key)
+
+
+def schedule_desktop_end_turn(owner_key: str) -> None:
+    runtime = _loaded_desktop_runtime()
+    if runtime is None:
+        return
+    runtime.schedule_end_turn(owner_key)
+
+
+async def desktop_revoke_on_background(owner_key: str) -> dict[str, Any] | None:
+    runtime = _loaded_desktop_runtime()
+    if runtime is None:
+        return None
+    return await runtime.revoke_on_background(owner_key)
+
+
+def schedule_desktop_revoke_on_background(owner_key: str) -> None:
+    runtime = _loaded_desktop_runtime()
+    if runtime is None:
+        return
+    runtime.schedule_revoke_on_background(owner_key)
+
+
+async def shutdown_desktop_runtime() -> None:
+    """Stop and revoke all active Mode C desktop sessions cleanly on server shutdown."""
+    mod = sys.modules.get("looper.agents.browser.desktop.runtime")
+    if mod is None:
+        return
+    runtime = mod.current_runtime()
     if runtime is None:
         return
     try:
         await runtime.close()
     except Exception:
-        logger.warning("Failed to close managed browser runtime on shutdown", exc_info=True)
+        logger.warning("Failed to close Mode C desktop runtime on shutdown", exc_info=True)
     finally:
-        browser_tools.set_runtime(None)
+        mod.set_runtime(None)
+
+
+async def shutdown_browser_runtime() -> None:
+    """Close any active managed browser and Mode C desktop sessions cleanly on server shutdown."""
+    from ..browser import tools as browser_tools
+
+    runtime = browser_tools._runtime_singleton
+    if runtime is not None:
+        try:
+            await runtime.close()
+        except Exception:
+            logger.warning("Failed to close managed browser runtime on shutdown", exc_info=True)
+        finally:
+            browser_tools.set_runtime(None)
+    await shutdown_desktop_runtime()
 
 
 async def cleanup_browser_retention(runtime_root: Path) -> dict[str, int]:
@@ -311,3 +551,43 @@ def list_pending_browser_confirmations(*, runtime_root: Path | None = None) -> l
         return []
     _ = runtime_root
     return runtime.list_pending_confirmations()
+
+
+async def list_pending_desktop(*, runtime_root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """List pending Mode C grant requests and action confirmations across active desktop sessions."""
+    _ = runtime_root
+    runtime = _loaded_desktop_runtime()
+    if runtime is None:
+        return {"grants": [], "confirmations": []}
+    return await runtime.list_pending()
+
+
+async def operator_decide_desktop_grant(
+    grant_request_id: str,
+    decision: str,
+    *,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Operator-only approval or rejection of a pending Mode C app grant request."""
+    from ..browser.desktop import runtime as desktop_runtime
+
+    runtime = desktop_runtime.get_runtime(runtime_root)
+    return await runtime.decide_grant(grant_request_id, decision)
+
+
+async def operator_confirm_desktop(
+    confirmation_id: str,
+    decision: str,
+    *,
+    expected_binding_hash: str | None = None,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Operator-only approval or rejection of a pending Mode C bound action confirmation."""
+    from ..browser.desktop import runtime as desktop_runtime
+
+    runtime = desktop_runtime.get_runtime(runtime_root)
+    return await runtime.confirm_action(
+        confirmation_id,
+        decision,
+        expected_binding_hash=expected_binding_hash,
+    )

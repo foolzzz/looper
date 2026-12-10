@@ -1377,6 +1377,9 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
         ))
     if task["status"] == db_tasks.DRAFT:
         await db_ledger.register_task(task_id, db=pool)
+    from .ops import optional_capabilities
+
+    await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
     return {"started": task_id, "project_id": task["project_id"]}
 
 
@@ -1449,6 +1452,9 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
 
         revoke_send_authorization(task_id, target_run_no)
     if action in ("restart", "start_over"):
+        from .ops import optional_capabilities
+
+        await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
         if operator_actor is not None:
             from .failure_handling import get_service
             service = get_service()

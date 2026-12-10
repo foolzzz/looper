@@ -248,7 +248,10 @@ def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     from .ops import optional_capabilities
 
     if manager_id == DEFAULT_MANAGER_ID and operator_group(key):
+        denied = OPERATOR_GROUP_DENIED_TOOLS
         if optional_capabilities.browser_v1_enabled():
-            return OPERATOR_GROUP_DENIED_TOOLS | optional_capabilities.all_browser_tool_names()
-        return OPERATOR_GROUP_DENIED_TOOLS
+            denied = denied | optional_capabilities.all_browser_tool_names()
+        if optional_capabilities.desktop_v1_enabled():
+            denied = denied | optional_capabilities.all_desktop_tool_names()
+        return denied
     return frozenset()

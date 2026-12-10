@@ -414,7 +414,7 @@ def operations(tools: Sequence[Tool] | None = None) -> list[Operation]:
 
         tools = CLIENT_TOOLS
     registered = [*tool_operations(tools), *HAND_OPERATIONS, WHOAMI, *ONLINE_OPERATIONS]
-    registered.extend(op for domain in _active_domains() for op in domain.OPERATIONS)
+    registered.extend(op for domain in _active_domains() for op in _domain_operations(domain))
     description = "The calling client confirms its own pending request in this session; not an operator approval."
     registered.append(Operation("confirm", "POST", f"{PREFIX}/confirm", description, description,
         _object({"confirmation_id": {"type": "string", "minLength": 1}}, closed=True),
@@ -452,6 +452,14 @@ def _active_domains() -> tuple[Any, ...]:
     """Domains currently active for the OpenAPI document and request routing."""
     return tuple(domain for domain in domains()
                  if getattr(domain, "ENABLED_BY", None) is None or domain.ENABLED_BY())
+
+
+def _domain_operations(domain: Any) -> Sequence[Operation]:
+    """Return currently active operations for ``domain`` (supports per-switch sub-gating)."""
+    active = getattr(domain, "active_operations", None)
+    if callable(active):
+        return active()
+    return domain.OPERATIONS
 
 
 def preload_domains() -> None:

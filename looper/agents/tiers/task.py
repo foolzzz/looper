@@ -573,6 +573,9 @@ class TaskRouter:
             if row is None:
                 logger.warning("task %s is not ready (unknown or started already); not starting it", task_id)
                 return
+            from ..ops import optional_capabilities
+
+            await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
             task = Task.from_row(task_id, row)
             self._tasks[task_id] = task
             await self._start(task, MessageEnvelope.create(
@@ -1206,6 +1209,9 @@ class TaskRouter:
                 return None
             if isinstance(claimed, RestartRefusal):
                 return claimed
+            from ..ops import optional_capabilities
+
+            await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
             task, ended, fail_kind = claimed
             self._tasks[task_id] = task
             task_containers.on_task_restarted(task_id)  # queued for the container steward; never waits for Docker
