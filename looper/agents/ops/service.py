@@ -959,7 +959,7 @@ class ManagerOps:
             del self._pending[turn.chat_key]
             self._lapse(pending)
             raise _NotInitiator(turn)
-        same_turn = pending.asked_in == turn.message_id
+        same_turn = pending.asked_in is not None and pending.asked_in == turn.message_id
         if not same_turn and (pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS):
             del self._pending[turn.chat_key]
             self._lapse(pending)
@@ -993,6 +993,10 @@ class ManagerOps:
             del self._pending[turn.chat_key]
             self._lapse(pending)
             raise _NotInitiator(turn)
+        if pending.asked_in is not None and pending.asked_in == turn.message_id:
+            raise OpError(ErrorCode.CONFLICT,
+                          f"confirmation {confirmation_id} was requested in this turn and is already waiting for "
+                          "the user's reply; do not call hold in the same turn")
         if turn.outside:
             del self._pending[turn.chat_key]
             self._lapse(pending)
@@ -1005,10 +1009,6 @@ class ManagerOps:
             raise OpError(ErrorCode.FORBIDDEN,
                           f"confirmation {confirmation_id} cannot be held in a turn that already made changes; "
                           "run the tool again to ask the user")
-        if pending.asked_in == turn.message_id:
-            raise OpError(ErrorCode.CONFLICT,
-                          f"confirmation {confirmation_id} was requested in this turn and is already waiting for "
-                          "the user's reply; do not call hold in the same turn")
         if pending.answer_turn != turn.message_id or self._clock() - pending.at > CONFIRMATION_TTL_SECONDS:
             del self._pending[turn.chat_key]
             self._lapse(pending)

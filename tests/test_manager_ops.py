@@ -683,6 +683,42 @@ def test_confirmation_cancel_rejects_same_turn_and_expired(recorded: list[dict[s
         assert not ops.ops.has_confirmation(first.chat_key)
 
 
+def test_same_turn_hold_with_outside_content_and_legacy_none_asked_in(recorded: list[dict[str, Any]]) -> None:
+    from looper.agents.ops import TurnOrigin
+
+    ops = _Ops()
+    first = _turn("m1")
+    first.outside.append(("leads", "some lead read earlier in the turn"))
+    ops.ops.begin_turn(first)
+    asked = ops.call("t_write", {"n": 3, "big": True})
+    cid = asked["confirmation_id"]
+    pending = ops.ops._pending[first.chat_key]
+    first.cards.append({"text": pending.block, "buttons": [{"label": "确认", "value": "tok:confirm"}]})
+    # Same-turn hold with outside content must return CONFLICT and NOT lapse the live confirmation/card.
+    refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    assert refused["status"] == "error" and refused["error"]["code"] == "conflict"
+    assert ops.ops.has_confirmation(first.chat_key)
+    assert pending.block in first.blocks and len(first.cards) == 1
+    ops.ops.end_turn(first)
+
+    # Restored legacy confirmation with asked_in=None must not match turn.message_id=None as same-turn.
+    legacy_turn = Turn(channel="web", chat="A", message_id=None, speaker=SpeakerKind.OPERATOR, origin=TurnOrigin.USER)
+    pending.asked_in = None
+    pending.answer_turn = "other-turn"
+    ops.ops._turn = legacy_turn
+    legacy_hold = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+    assert legacy_hold["status"] == "error" and legacy_hold["error"]["code"] == "expired"
+    assert not ops.ops.has_confirmation(first.chat_key)
+
+    # Same check for cancel when asked_in is None and turn.message_id is None.
+    ops.ops._pending[first.chat_key] = pending
+    pending.asked_in = None
+    pending.answer_turn = "other-turn"
+    legacy_cancel = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
+    assert legacy_cancel["status"] == "error" and legacy_cancel["error"]["code"] == "expired"
+    assert not ops.ops.has_confirmation(first.chat_key)
+
+
 @pytest.mark.parametrize("action", ["hold", "cancel"])
 @pytest.mark.parametrize("who", ["autonomous", "non-operator", "api-client", "non-initiator"])
 def test_confirmation_hold_and_cancel_refuse_unauthorized_actors(

@@ -670,3 +670,73 @@ def test_deleted_candidate_after_commit_records_operator_attention_with_sha(monk
         assert landed["commit"] in rendered
 
     run_db(check, monkeypatch, timeout=40)
+
+
+@pytest.mark.parametrize("path", ["attempt-identity-mismatch", "reconcile-deleted"])
+def test_orphaned_commit_attention_recorded_on_identity_mismatch_and_reconcile_delete(monkeypatch, tmp_path, path):
+    from contextlib import asynccontextmanager
+    from looper.agents import vault_commit_attention
+
+    repo = repo_at(tmp_path)
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        if path == "attempt-identity-mismatch":
+            real_write = writer._write
+            landed: dict[str, str] = {}
+
+            def capture_write(cfg, st, found, r, runtime_root, still_writing=None):
+                commit = real_write(cfg, st, found, r, runtime_root, still_writing)
+                assert commit is not None
+                landed["commit"] = commit
+                return commit
+
+            monkeypatch.setattr(writer, "_write", capture_write)
+            orig_candidate = service._candidate
+            entered = 0
+
+            @asynccontextmanager
+            async def bump_identity_before_tx2(conn, candidate_id):
+                nonlocal entered
+                entered += 1
+                if entered == 2:
+                    await conn.execute("UPDATE memory_candidates SET attempts = attempts + 1 WHERE id = $1",
+                                       candidate_id)
+                async with orig_candidate(conn, candidate_id) as found:
+                    yield found
+
+            monkeypatch.setattr(service, "_candidate", bump_identity_before_tx2)
+            await service.run_once()
+            expected_commit = landed["commit"]
+        else:
+            row = await sup.move(pool, cid, "writing", "claim")
+            settings, _ = await memory_settings.load(pool)
+            config, _ = await vault.load()
+            found = await store.get(cid, db=pool)
+            found["confirmation"] = dict(await pool.fetchrow(
+                "SELECT * FROM memory_candidate_events WHERE id = $1", row["confirmed_event_id"]))
+            expected_commit = await asyncio.to_thread(writer._write, config, settings, found, repo, tmp_path / "runtime")
+            assert expected_commit is not None
+            orig_candidate = service._candidate
+            entered = 0
+
+            @asynccontextmanager
+            async def delete_before_reconcile_tx2(conn, candidate_id):
+                nonlocal entered
+                entered += 1
+                if entered == 2:
+                    await conn.execute("DELETE FROM memory_candidates WHERE id = $1", candidate_id)
+                async with orig_candidate(conn, candidate_id) as snapshot:
+                    yield snapshot
+
+            monkeypatch.setattr(service, "_candidate", delete_before_reconcile_tx2)
+            await service.reconcile()
+
+        notices = await vault_commit_attention.pending(db=pool)
+        assert len(notices) == 1
+        assert notices[0]["commit"] == expected_commit
+        assert notices[0]["orphaned"] is True
+        assert model.format_id(cid) in notices[0]["reason"]
+
+    run_db(check, monkeypatch, timeout=40)

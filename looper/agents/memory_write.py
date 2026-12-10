@@ -938,8 +938,18 @@ class MemoryWriteService:
                         return deferred
                     latest_row = latest["candidate"]
                     if (latest_row["attempts"], latest_row["revision"], latest_row["confirmed_hash"]) != expected_identity:
-                        logger.warning("memory candidate=%s changed concurrently before commit reconciliation",
-                                       model.format_id(cid))
+                        if commit is not None:
+                            from . import vault_commit_attention
+
+                            await vault_commit_attention.record_orphaned_commit(
+                                commit=commit, candidate=model.format_id(cid), repo=repo, db=conn)
+                            logger.warning(
+                                "memory candidate=%s changed concurrently after commit=%s landed; "
+                                "recorded operator attention",
+                                model.format_id(cid), commit)
+                        else:
+                            logger.warning("memory candidate=%s changed concurrently before commit reconciliation",
+                                           model.format_id(cid))
                         return deferred
                     if deferred:
                         if latest_row["attempts"] < MAX_ATTEMPTS:
@@ -1014,9 +1024,27 @@ class MemoryWriteService:
         async with _db_conn(db) as conn:
             async with self._candidate(conn, cid) as latest:
                 if latest is None:
+                    if commit:
+                        from . import vault_commit_attention
+
+                        await vault_commit_attention.record_orphaned_commit(
+                            commit=commit, candidate=model.format_id(cid), repo=repo, db=conn)
+                        logger.warning(
+                            "memory candidate=%s disappeared or left writing during reconcile after commit=%s landed; "
+                            "recorded operator attention",
+                            model.format_id(cid), commit)
                     return
                 latest_row = latest["candidate"]
                 if (latest_row["attempts"], latest_row["revision"], latest_row["confirmed_hash"]) != expected_identity:
+                    if commit:
+                        from . import vault_commit_attention
+
+                        await vault_commit_attention.record_orphaned_commit(
+                            commit=commit, candidate=model.format_id(cid), repo=repo, db=conn)
+                        logger.warning(
+                            "memory candidate=%s changed concurrently during reconcile after commit=%s landed; "
+                            "recorded operator attention",
+                            model.format_id(cid), commit)
                     return
                 if failure is not None:
                     await self._failure(conn, latest_row, failure, repo=repo)

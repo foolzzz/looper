@@ -755,3 +755,45 @@ def test_bodyless_non_model_probes_are_counted_in_skipped_and_balance_requests(t
             await proxy.close(grace_s=0)
             server.close()
     asyncio.run(check())
+
+
+def test_aborted_and_413_requests_increment_skipped_and_balance_requests(tmp_path, monkeypatch):
+    from looper.agents.llmrec import proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, 'MAX_REQUEST_BODY_BYTES', 64)
+
+    async def check():
+        sink = Sink()
+        value = route(tmp_path, 'http://127.0.0.1:1')
+        proxy = Proxy(tmp_path, sink=sink)
+        await proxy.start()
+        try:
+            # 1. Client disconnects before sending full body (before EndOfMessage).
+            reader, writer = await asyncio.open_connection('127.0.0.1', proxy.port)
+            writer.write(
+                f'POST /r/{value.id}/v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\npartial'.encode()
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+            # Wait briefly for proxy handler cleanup.
+            for _ in range(50):
+                if proxy.stats['skipped'] >= 1:
+                    break
+                await asyncio.sleep(0.02)
+
+            # 2. Request exceeding MAX_REQUEST_BODY_BYTES returns 413 and counts as skipped.
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                    content=b'x' * 128,
+                )
+                assert resp.status_code == 413
+                stats = proxy.stats
+                assert stats['requests'] == 2
+                assert stats['skipped'] == 2
+                assert stats['recorded'] == 0 and stats['gaps'] == 0 and stats['dropped'] == 0
+                assert stats['requests'] == stats['recorded'] + stats['gaps'] + stats['dropped'] + stats['skipped']
+        finally:
+            await proxy.close(grace_s=0)
+    asyncio.run(check())
