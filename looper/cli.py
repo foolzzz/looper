@@ -77,6 +77,10 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("msgflow", "leads-backfill"): CommandScope.REFUSE,
     ("msgflow", "why"): CommandScope.REFUSE,
     ("decisions", "replay"): CommandScope.REFUSE,
+    ("desktop-service", "serve"): CommandScope.REFUSE,
+    ("desktop-service", "status"): CommandScope.REFUSE,
+    ("desktop-service", "stop"): CommandScope.REFUSE,
+    ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
 }
 
 
@@ -202,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_location_flags(init_ops)
     _add_service_parser(commands)
+    _add_desktop_service_parser(commands)
     _add_msgflow_parser(commands)
     _add_ledger_parser(commands)
     _add_leads_parser(commands)
@@ -469,6 +474,46 @@ def _add_location_flags(command: argparse.ArgumentParser) -> None:
     command.add_argument("--config", help="The ops file (default <runtime root>/ops/server.toml).")
 
 
+def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
+    desktop = commands.add_parser(
+        "desktop-service",
+        allow_abbrev=False,
+        help="Run or inspect the standalone Mode C machine-wide desktop service (com.looper.desktop).",
+        description=(
+            "Operate the standalone resident desktop service for Mode C computer-use, independent of "
+            "`looper serve` (designed to run as an Aqua LaunchAgent)."
+        ),
+    )
+    sub = desktop.add_subparsers(dest="desktop_service_command", required=True)
+    serve_cmd = sub.add_parser("serve", allow_abbrev=False, help="Run the resident desktop RPC listener.")
+    serve_cmd.add_argument("--socket", help="AF_UNIX socket path (default ~/.looper/desktop-service/desktop.sock).")
+    serve_cmd.add_argument("--state-dir", help="State and lease directory (default ~/.looper/desktop-service).")
+    serve_cmd.add_argument("--audit-dir", help="Audit and redacted screenshot directory (default <state-dir>/audit).")
+    serve_cmd.add_argument("--idle-timeout", type=float, default=1800.0,
+                           help="Idle session timeout in seconds (default 1800).")
+    serve_cmd.add_argument("--fake-driver", action="store_true",
+                           help="Use the in-memory simulated desktop driver instead of the native macOS driver.")
+
+    status_cmd = sub.add_parser("status", allow_abbrev=False, help="Query the desktop service health and lease.")
+    status_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    status_cmd.add_argument("--json", action="store_true", help="Print status as JSON.")
+
+    stop_cmd = sub.add_parser("stop", allow_abbrev=False, help="Emergency-stop active desktop session and revoke lease.")
+    stop_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    stop_cmd.add_argument("--state-dir", help="State and lease directory.")
+    stop_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    plist_cmd = sub.add_parser(
+        "print-launchd-plist",
+        allow_abbrev=False,
+        help="Print the macOS Aqua LaunchAgent plist XML for com.looper.desktop.",
+    )
+    plist_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    plist_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
+    plist_cmd.add_argument("--state-dir", help="State directory written into the plist.")
+    plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+
+
 def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     service = commands.add_parser(
         "service",
@@ -606,6 +651,10 @@ def main(argv: list[str] | None = None) -> int:
         return _init_ops(args)
     if args.command == "service":
         return _service(args)
+    if args.command == "desktop-service":
+        from .agents.browser.desktop import cli_commands as desktop_service_commands
+
+        return desktop_service_commands.run(args)
     if args.command == "msgflow":
         from .agents import msgflow_commands
 
