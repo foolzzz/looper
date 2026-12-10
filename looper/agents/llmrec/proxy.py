@@ -239,7 +239,7 @@ class Proxy:
         self.port = port
         self.instance = instance or secrets.token_urlsafe(16)
         self.connect_s, self.read_idle_s = connect_s, read_idle_s
-        self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0)
+        self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0, skipped=0)
         self._gap_reasons = Counter()
         self._prefix_history = _PrefixHistory()
         self._prompt_history = _PromptHistory()
@@ -420,6 +420,7 @@ class Proxy:
         if route.kind == 'translate':
             if not check_route_token(request.headers, route.local_token):
                 self._auth_failures += 1
+                self._stats['skipped'] += 1
                 await self._json(connection, writer, 401, {'type': 'error', 'error': {
                     'type': 'authentication_error', 'message': 'Invalid route token'}})
                 return b''
@@ -548,6 +549,8 @@ class Proxy:
                             self._stats['recorded'] += 1
                     else:
                         self._stats['dropped'] += 1
+                else:
+                    self._stats['skipped'] += 1
             except Exception:
                 self._stats['dropped'] += 1
                 log.exception('Recording capture failed route=%s', route.id)
@@ -890,9 +893,13 @@ class Proxy:
                             self._gap_reasons[capture.record_gap] += 1
                         else:
                             self._stats['recorded'] += 1
+                    else:
+                        self._stats['skipped'] += 1
                 except Exception:
                     self._stats['dropped'] += 1
                     log.error('Gateway capture failed route=%s', route.id)
+            else:
+                self._stats['skipped'] += 1
             usage, _ = anthropic_usage(translation['upstream_usage'], dialect)
             if route.runtime_type == 'external':
                 counters = self._alias_usage.setdefault(route.model, dict(requests=0,

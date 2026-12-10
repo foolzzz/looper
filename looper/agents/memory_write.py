@@ -31,6 +31,7 @@ TICK_SECONDS = 10
 MAX_ATTEMPTS = 3  # claims of one candidate before an unreachable obs-srv blocks it
 SETTLE_SECONDS = 20.0  # how long to keep asking obs-srv's history for a write that timed out before calling it absent
 SETTLE_INTERVAL = 2.0
+STILL_WRITING_TIMEOUT_SECONDS = 10.0  # bound on the Git-phase DB check while vault locks are held
 _ATTEMPT = re.compile(r"M-[0-9]{4,18}-a[1-9][0-9]*")
 _BRANCH_PREFIX = "looper/memory/"
 _active: MemoryWriteService | None = None
@@ -882,9 +883,11 @@ class MemoryWriteService:
                         return (current["attempts"], current["revision"], current["confirmed_hash"]) == expected_identity
 
                     def still_writing() -> bool:
+                        future = asyncio.run_coroutine_threadsafe(_candidate_still_writing(), loop)
                         try:
-                            return asyncio.run_coroutine_threadsafe(_candidate_still_writing(), loop).result()
+                            return future.result(timeout=STILL_WRITING_TIMEOUT_SECONDS)
                         except Exception as error:
+                            future.cancel()
                             raise _StillWritingCheckFailed("failed to verify candidate writing state") from error
 
                     commit = await asyncio.to_thread(_write, config, settings, found, repo, self.runtime_root,
@@ -920,8 +923,18 @@ class MemoryWriteService:
             async with _db_conn(db) as conn:
                 async with self._candidate(conn, cid) as latest:
                     if latest is None:
-                        logger.warning("memory candidate=%s disappeared or left writing before commit reconciliation",
-                                       model.format_id(cid))
+                        if commit is not None:
+                            from . import vault_commit_attention
+
+                            await vault_commit_attention.record_orphaned_commit(
+                                commit=commit, candidate=model.format_id(cid), repo=repo, db=conn)
+                            logger.warning(
+                                "memory candidate=%s disappeared or left writing after commit=%s landed; "
+                                "recorded operator attention",
+                                model.format_id(cid), commit)
+                        else:
+                            logger.warning("memory candidate=%s disappeared or left writing before commit reconciliation",
+                                           model.format_id(cid))
                         return deferred
                     latest_row = latest["candidate"]
                     if (latest_row["attempts"], latest_row["revision"], latest_row["confirmed_hash"]) != expected_identity:
