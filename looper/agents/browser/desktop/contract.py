@@ -82,6 +82,7 @@ _SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
 _IN_USE = re.compile(r"in use by ([A-Za-z0-9_-]{1,64})\Z")
 _MAX_DEPTH = 8
+_MAX_DUMP_DEPTH = 64
 
 
 class ContractError(ValueError):
@@ -132,10 +133,15 @@ def is_response_code(code: str) -> bool:
     return code in RESPONSE_CODES or is_in_use(code)
 
 
-def acquire_machine_lease(session_id: str, owner: str, ttl_s: float) -> str:
-    """Seam for the machine-wide lease. Not installed: always raises."""
-    del session_id, owner, ttl_s
-    raise LeaseNotInstalled("machine lease is not installed")
+def acquire_machine_lease(session_id: str, owner: str, ttl_s: float, *, store: object | None = None) -> str:
+    """Seam for the machine-wide lease. Raises ``LeaseNotInstalled`` when no store is provided."""
+    if store is None:
+        del session_id, owner, ttl_s
+        raise LeaseNotInstalled("machine lease is not installed")
+    acquire = getattr(store, "acquire", None)
+    if not callable(acquire):
+        raise LeaseNotInstalled("machine lease is not installed")
+    return str(acquire(session_id, owner, ttl_s))
 
 
 def encode_request(kind: str, nonce: str, body: Mapping, *,
@@ -227,6 +233,7 @@ def parse_response(value: object) -> Response:
 
 
 def dumps(value: Mapping) -> bytes:
+    _check_dump_depth(value)
     try:
         raw = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"), sort_keys=True).encode("ascii")
     except (TypeError, ValueError, RecursionError) as exc:
@@ -234,6 +241,22 @@ def dumps(value: Mapping) -> bytes:
     if len(raw) > MAX_FRAME_BYTES:
         raise ContractError("frame_too_large", "frame too large")
     return raw
+
+
+def _check_dump_depth(root: object) -> None:
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_DUMP_DEPTH:
+            raise ContractError("bad_request", "payload is too deep")
+        if isinstance(current, Mapping):
+            for item in current.values():
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, depth + 1))
 
 
 def loads(raw: bytes) -> object:

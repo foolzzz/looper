@@ -1,0 +1,372 @@
+"""Native macOS AX/CG desktop driver backed by a single resident Swift helper process.
+
+Compiles ``native/macos_ax_helper.swift`` lazily into ``<state_dir>/bin/looper-desktop-helper``
+(mode ``0o700``), cached by the SHA-256 digest of the Swift source. Runs at most one resident
+child process for the lifetime of ``DesktopService`` — never spawns per-request helper
+processes. On non-macOS hosts or when silent TCC checks report missing Accessibility or Screen
+Recording trust, operations fail closed with ``DesktopUnavailableError`` carrying structured
+``health`` diagnostics.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import uuid
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+HELPER_SOURCE = Path(__file__).resolve().parent / "native" / "macos_ax_helper.swift"
+HELPER_BINARY_NAME = "looper-desktop-helper"
+HELPER_HASH_NAME = "looper-desktop-helper.sha256"
+
+
+class DesktopUnavailableError(RuntimeError):
+    """Raised when the native macOS desktop driver cannot serve a request."""
+
+    def __init__(self, message: str, *, health: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = "desktop_unavailable"
+        self.health = dict(health or {})
+
+
+def helper_source_sha256(source_path: Path = HELPER_SOURCE) -> str:
+    return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def compile_macos_helper(
+    state_dir: str | Path,
+    *,
+    source_path: Path = HELPER_SOURCE,
+    swiftc: str = "/usr/bin/swiftc",
+    force: bool = False,
+    timeout_s: float = 120.0,
+) -> Path:
+    """Compile ``macos_ax_helper.swift`` into ``<state_dir>/bin/looper-desktop-helper`` (0700)."""
+    if sys.platform != "darwin":
+        raise DesktopUnavailableError(
+            "native macOS desktop helper requires darwin",
+            health={"platform": sys.platform, "accessibility_trusted": False, "screen_recording_trusted": False},
+        )
+    if not source_path.is_file():
+        raise DesktopUnavailableError(f"Swift helper source missing: {source_path}")
+    if not Path(swiftc).exists():
+        raise DesktopUnavailableError(f"swiftc compiler not found: {swiftc}")
+
+    bin_dir = Path(state_dir) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(bin_dir, 0o700)
+    binary = bin_dir / HELPER_BINARY_NAME
+    hash_file = bin_dir / HELPER_HASH_NAME
+    digest = helper_source_sha256(source_path)
+
+    if not force and binary.is_file() and hash_file.is_file():
+        try:
+            if hash_file.read_text(encoding="utf-8").strip() == digest:
+                os.chmod(binary, 0o700)
+                return binary
+        except OSError:
+            pass
+
+    tmp_binary = bin_dir / f".{HELPER_BINARY_NAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    cmd = [
+        swiftc,
+        "-O",
+        str(source_path),
+        "-o",
+        str(tmp_binary),
+        "-framework",
+        "Foundation",
+        "-framework",
+        "ApplicationServices",
+        "-framework",
+        "CoreGraphics",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "ImageIO",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        tmp_binary.unlink(missing_ok=True)
+        raise DesktopUnavailableError(f"failed to invoke swiftc: {exc}") from exc
+
+    if proc.returncode != 0:
+        tmp_binary.unlink(missing_ok=True)
+        stderr = (proc.stderr or proc.stdout or "").strip()
+        raise DesktopUnavailableError(f"swiftc compilation failed ({proc.returncode}): {stderr[:400]}")
+
+    os.chmod(tmp_binary, 0o700)
+    os.replace(tmp_binary, binary)
+    hash_file.write_text(digest + "\n", encoding="utf-8")
+    os.chmod(hash_file, 0o600)
+    return binary
+
+
+class MacOSDesktopDriver:
+    """Resident macOS AX/CG desktop driver communicating over single-line JSON stdio."""
+
+    def __init__(
+        self,
+        state_dir: str | Path,
+        *,
+        swiftc: str = "/usr/bin/swiftc",
+        source_path: Path = HELPER_SOURCE,
+        extra_browser_bundle_ids: Iterable[str] = (),
+        takeover_idle_threshold_s: float = 0.5,
+    ) -> None:
+        self.state_dir = Path(state_dir)
+        self.swiftc = swiftc
+        self.source_path = source_path
+        self.extra_browser_bundle_ids = tuple(extra_browser_bundle_ids)
+        self.takeover_idle_threshold_s = float(takeover_idle_threshold_s)
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._binary: Path | None = None
+
+    def compile(self, *, force: bool = False) -> Path:
+        self._binary = compile_macos_helper(
+            self.state_dir,
+            source_path=self.source_path,
+            swiftc=self.swiftc,
+            force=force,
+        )
+        return self._binary
+
+    def self_check(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        """Run one-shot ``--self-check`` without prompting for TCC or touching the GUI."""
+        if sys.platform != "darwin":
+            return {
+                "ok": False,
+                "status": "unsupported_platform",
+                "platform": sys.platform,
+                "accessibility_trusted": False,
+                "screen_recording_trusted": False,
+            }
+        binary = self.compile()
+        proc = subprocess.run(
+            [str(binary), "--self-check"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise DesktopUnavailableError(f"helper --self-check failed ({proc.returncode}): {proc.stderr.strip()}")
+        try:
+            payload = json.loads(proc.stdout.strip())
+        except ValueError as exc:
+            raise DesktopUnavailableError("helper --self-check returned invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise DesktopUnavailableError("helper --self-check returned non-object JSON")
+        return payload
+
+    def start(self) -> None:
+        """Start the single resident Swift helper process if not already running."""
+        if sys.platform != "darwin":
+            return
+        with self._lock:
+            self._ensure_running_locked()
+
+    def close(self) -> None:
+        """Shut down the resident helper process cleanly."""
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"id": "shutdown", "op": "shutdown", "params": {}}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.kill()
+
+    def _ensure_running_locked(self) -> subprocess.Popen[str]:
+        if sys.platform != "darwin":
+            raise DesktopUnavailableError(
+                "macOS desktop driver is unavailable on this platform",
+                health={"platform": sys.platform, "accessibility_trusted": False, "screen_recording_trusted": False},
+            )
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        binary = self._binary if (self._binary is not None and self._binary.is_file()) else self.compile()
+        self._proc = subprocess.Popen(
+            [str(binary)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def _call(self, op: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        req_id = uuid.uuid4().hex[:12]
+        line = json.dumps({"id": req_id, "op": op, "params": dict(params or {})}, ensure_ascii=True)
+        with self._lock:
+            proc = self._ensure_running_locked()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                raw = proc.stdout.readline()
+            except OSError as exc:
+                self._proc = None
+                raise DesktopUnavailableError(f"desktop helper IPC failed: {exc}") from exc
+        if not raw:
+            with self._lock:
+                self._proc = None
+            raise DesktopUnavailableError("desktop helper exited unexpectedly")
+        try:
+            resp = json.loads(raw)
+        except ValueError as exc:
+            raise DesktopUnavailableError("desktop helper returned malformed JSON") from exc
+        if not isinstance(resp, dict):
+            raise DesktopUnavailableError("desktop helper returned non-object response")
+        if not resp.get("ok"):
+            code = str(resp.get("code") or "desktop_unavailable")
+            err = str(resp.get("error") or code)
+            if code == "desktop_unavailable":
+                raise DesktopUnavailableError(err)
+            raise RuntimeError(f"{code}: {err}")
+        result = resp.get("result")
+        return dict(result) if isinstance(result, dict) else {}
+
+    def health(self) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {
+                "status": "unsupported_platform",
+                "platform": sys.platform,
+                "driver": "macos",
+                "accessibility_trusted": False,
+                "screen_recording_trusted": False,
+            }
+        try:
+            data = self._call("health")
+            data["driver"] = "macos"
+            return data
+        except DesktopUnavailableError as exc:
+            return {
+                "status": "unavailable",
+                "platform": sys.platform,
+                "driver": "macos",
+                "accessibility_trusted": False,
+                "screen_recording_trusted": False,
+                "error": str(exc),
+            }
+
+    def list_windows(self, *, extra_browser_bundle_ids: Iterable[str] = ()) -> list[dict[str, Any]]:
+        extras = sorted({*self.extra_browser_bundle_ids, *extra_browser_bundle_ids})
+        data = self._call("list_windows", {"extra_browser_bundle_ids": extras})
+        windows = data.get("windows")
+        return list(windows) if isinstance(windows, list) else []
+
+    def hit_test(
+        self,
+        x: float,
+        y: float,
+        *,
+        extra_browser_bundle_ids: Iterable[str] = (),
+    ) -> dict[str, Any] | None:
+        extras = sorted({*self.extra_browser_bundle_ids, *extra_browser_bundle_ids})
+        data = self._call("hit_test", {"x": float(x), "y": float(y), "extra_browser_bundle_ids": extras})
+        win = data.get("window")
+        return dict(win) if isinstance(win, dict) else None
+
+    def observe(
+        self,
+        bundle_id: str,
+        window_id: int | None = None,
+        *,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "bundle_id": bundle_id,
+            "extra_browser_bundle_ids": list(self.extra_browser_bundle_ids),
+        }
+        if window_id is not None:
+            params["window_id"] = int(window_id)
+        if pid is not None:
+            params["pid"] = int(pid)
+        return self._call("observe", params)
+
+    def reread_element(
+        self,
+        bundle_id: str,
+        window_id: int,
+        ref: str,
+        *,
+        pid: int | None = None,
+    ) -> dict[str, Any] | None:
+        params: dict[str, Any] = {"bundle_id": bundle_id, "window_id": int(window_id), "ref": ref}
+        if pid is not None:
+            params["pid"] = int(pid)
+        data = self._call("reread_element", params)
+        if not data.get("found"):
+            return None
+        el = data.get("element")
+        return dict(el) if isinstance(el, dict) else None
+
+    def screenshot(
+        self,
+        *,
+        bundle_id: str | None = None,
+        window_id: int | None = None,
+        exclude_window_ids: Iterable[int] = (),
+        mask_rects: Iterable[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "exclude_window_ids": [int(w) for w in exclude_window_ids],
+            "mask_rects": [dict(r) for r in mask_rects],
+            "extra_browser_bundle_ids": list(self.extra_browser_bundle_ids),
+        }
+        if bundle_id is not None:
+            params["bundle_id"] = bundle_id
+        if window_id is not None:
+            params["window_id"] = int(window_id)
+        data = self._call("screenshot", params)
+        if isinstance(data.get("png_base64"), str):
+            data["png_bytes"] = base64.b64decode(data["png_base64"])
+        return data
+
+    def act(self, action: Mapping[str, Any]) -> dict[str, Any]:
+        return self._call("act", action)
+
+    def release_inputs(self) -> dict[str, Any]:
+        if sys.platform != "darwin":
+            return {"released": False}
+        try:
+            return self._call("release_inputs")
+        except Exception:
+            return {"released": False}
+
+    def operator_took_over(
+        self,
+        target_window: Mapping[str, Any] | None = None,
+        *,
+        foreground: bool = False,
+    ) -> bool:
+        del target_window
+        if not foreground or sys.platform != "darwin":
+            return False
+        try:
+            data = self._call("idle_seconds")
+            idle = float(data.get("idle_seconds", 999.0))
+            return idle < self.takeover_idle_threshold_s
+        except Exception:
+            return False

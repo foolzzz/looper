@@ -57,6 +57,9 @@ _HANDSHAKE = struct.Struct(">HH")
 Credentials = Callable[[socket.socket], "PeerCredentials"]
 Handler = Callable[[str, Mapping, str], tuple[str, Mapping]]
 Clock = Callable[[], float]
+OpenHook = Callable[[str, "PeerCredentials"], tuple[str, Mapping] | None]
+CloseHook = Callable[[str, str], None]
+DisconnectHook = Callable[["DisconnectRecord", str | None], None]
 
 
 class TransportError(OSError):
@@ -150,7 +153,9 @@ class Endpoint:
 
     def __init__(self, path: str | Path, handler: Handler, log: DisconnectLog, *,
                  enabled: bool = False, expected_uid: int | None = None, ttl_s: float = 60.0,
-                 clock: Clock | None = None, credentials: Credentials | None = None) -> None:
+                 clock: Clock | None = None, credentials: Credentials | None = None,
+                 on_open: OpenHook | None = None, on_close: CloseHook | None = None,
+                 on_disconnect: DisconnectHook | None = None, concurrent: bool = False) -> None:
         self.path = Path(path)
         self.enabled = enabled
         self.expected_uid = os.geteuid() if expected_uid is None else expected_uid
@@ -160,6 +165,12 @@ class Endpoint:
         self._handler = handler
         self._clock = clock or _monotonic
         self._credentials = credentials or read_peer_credentials
+        self._on_open = on_open
+        self._on_close = on_close
+        self._on_disconnect = on_disconnect
+        self._concurrent = concurrent
+        self._state_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
         self._sessions: dict[str, _Session] = {}
         self._by_token: dict[str, str] = {}
         self._nonces: dict[str, float] = {}
@@ -254,9 +265,19 @@ class Endpoint:
         if listen is not None:
             listen.close()
         self._close_wake()
-        self._sessions.clear()
-        self._by_token.clear()
-        self._nonces.clear()
+        with self._state_lock:
+            workers = list(self._workers)
+        current = threading.current_thread()
+        for worker in workers:
+            if worker is not current and worker.is_alive():
+                worker.join(timeout=5)
+        with self._state_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._by_token.clear()
+            self._nonces.clear()
+        for session in sessions:
+            self._notify_close(session.session_id, "endpoint_closed")
         self.last_peer = None
         self._stop.clear()
         self._unlink_if_bound()
@@ -314,14 +335,10 @@ class Endpoint:
                 except OSError:
                     return
                 _no_sigpipe(conn)
-                try:
-                    self._speak(conn)
-                except Exception as exc:
-                    # One connection must not end the listener. The record is the
-                    # log; the socket is closed below and the next accept proceeds.
-                    self.log.add("bad_request", None, exc.__class__.__name__)
-                finally:
-                    conn.close()
+                if self._concurrent:
+                    self._spawn_connection(conn)
+                else:
+                    self._handle_connection(conn)
                 # A handler may have closed the endpoint on this thread. Leave
                 # before waiting; the descriptors are still registered here.
                 if self._stop.is_set():
@@ -379,43 +396,99 @@ class Endpoint:
             except OSError:
                 continue
 
+    def _handle_connection(self, conn: socket.socket) -> None:
+        try:
+            self._speak(conn)
+        except Exception as exc:
+            # One connection must not end the listener. The record is the
+            # log; the socket is closed below and the next accept proceeds.
+            self._record_disconnect("bad_request", None, exc.__class__.__name__)
+        finally:
+            conn.close()
+
+    def _spawn_connection(self, conn: socket.socket) -> None:
+        def run() -> None:
+            try:
+                self._handle_connection(conn)
+            finally:
+                with self._state_lock:
+                    self._workers.discard(threading.current_thread())
+
+        worker = threading.Thread(target=run, name="desktop-rpc-conn", daemon=True)
+        with self._state_lock:
+            self._workers.add(worker)
+        worker.start()
+
+    def _record_disconnect(
+        self,
+        reason: str,
+        peer: PeerCredentials | None,
+        detail: str,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        self.log.add(reason, peer, detail)
+        if self._on_disconnect is not None and self.log.records:
+            try:
+                self._on_disconnect(self.log.records[-1], session_id)
+            except Exception:
+                pass
+
+    def _notify_close(self, session_id: str, reason: str) -> None:
+        if self._on_close is not None:
+            try:
+                self._on_close(session_id, reason)
+            except Exception:
+                pass
+
+    def drop_session(self, session_id: str, *, reason: str = "revoked") -> None:
+        """Drop a session and its capability token immediately."""
+        with self._state_lock:
+            session = self._sessions.pop(session_id, None)
+            if session is not None:
+                self._by_token.pop(session.token, None)
+        if session is not None:
+            self._notify_close(session.session_id, reason)
+
     def _speak(self, conn: socket.socket) -> None:
         conn.settimeout(TIMEOUT_S["session.open"])
         try:
             peer = self._credentials(conn)
         except Exception as exc:
-            self.log.add("peer_mismatch", None, exc.__class__.__name__)
+            self._record_disconnect("peer_mismatch", None, exc.__class__.__name__)
             _reject_peer(conn)
             return
         self.last_peer = peer
         if peer.uid != self.expected_uid:
-            self.log.add("peer_mismatch", peer, "uid")
+            self._record_disconnect("peer_mismatch", peer, "uid")
             _reject_peer(conn)
             return
         try:
             magic, version, _status = read_handshake(conn)
         except (OSError, EOFError, struct.error):
-            self.log.add("bad_request", peer, "handshake")
+            self._record_disconnect("bad_request", peer, "handshake")
             return
         if magic != MAGIC or version != PROTOCOL_VERSION:
-            self.log.add("version_mismatch", peer, "handshake")
+            self._record_disconnect("version_mismatch", peer, "handshake")
             _send_handshake(conn, STATUS_VERSION)
             return
         _send_handshake(conn, STATUS_OK)
         try:
             payload = read_frame(conn)
         except FrameTooLarge:
-            self.log.add("frame_too_large", peer, "length")
+            self._record_disconnect("frame_too_large", peer, "length")
             _send_response(conn, Response("frame_too_large", "frame too large", {}, "", ""))
             return
         except (OSError, EOFError, struct.error):
-            self.log.add("bad_request", peer, "frame")
+            self._record_disconnect("bad_request", peer, "frame")
             return
         try:
             decoded = loads(payload)
             request = parse_request(decoded)
         except ContractError as exc:
-            self.log.add(exc.code, peer, exc.message)
+            raw_sid = decoded.get("session_id") if isinstance(locals().get("decoded"), dict) else None
+            sid = raw_sid if isinstance(raw_sid, str) else None
+            self._record_disconnect(exc.code, peer, exc.message, session_id=sid)
             _send_response(conn, Response(exc.code, exc.message, {}, "", ""))
             return
         response = self._dispatch(request, peer)
@@ -424,7 +497,7 @@ class Endpoint:
 
     def _dispatch(self, request: Request, peer: PeerCredentials) -> Response | None:
         if not self._take_nonce(request.nonce):
-            self.log.add("nonce_replay", peer, request.kind)
+            self._record_disconnect("nonce_replay", peer, request.kind, session_id=request.session_id)
             return Response("nonce_replay", "nonce replayed", {}, request.nonce, request.kind)
         if request.kind == "session.open":
             return self._open(request, peer)
@@ -435,63 +508,81 @@ class Endpoint:
         try:
             code, body = self._handler(request.kind, request.body, session.session_id)
         except Exception as exc:
-            self.log.add("bad_request", peer, exc.__class__.__name__)
+            self._record_disconnect("bad_request", peer, exc.__class__.__name__, session_id=session.session_id)
             return Response("bad_request", "handler failed", {}, request.nonce, request.kind)
         if not isinstance(code, str) or not isinstance(body, dict) or not _driver_code(code):
             # The driver cannot emit transport failures such as nonce replay.
-            self.log.add("bad_request", peer, "handler result")
+            self._record_disconnect("bad_request", peer, "handler result", session_id=session.session_id)
             return Response("bad_request", "handler result", {}, request.nonce, request.kind)
         if request.kind == "stop" and code == "ok":
-            self._drop(session)
+            self._drop(session, reason="stop")
         try:
             dumps({"body": body})
         except ContractError:
-            self.log.add("bad_request", peer, "handler body")
+            self._record_disconnect("bad_request", peer, "handler body", session_id=session.session_id)
             return Response("bad_request", "handler body", {}, request.nonce, request.kind)
         return Response(code, "", dict(body), request.nonce, request.kind)
 
     def _open(self, request: Request, peer: PeerCredentials) -> Response:
         session_id = uuid.uuid4().hex
+        if self._on_open is not None:
+            try:
+                hook_result = self._on_open(session_id, peer)
+            except Exception as exc:
+                self._record_disconnect("bad_request", peer, exc.__class__.__name__)
+                return Response("bad_request", "session.open failed", {}, request.nonce, request.kind)
+            if hook_result is not None:
+                code, extra_body = hook_result
+                if code != "ok":
+                    if not _driver_code(code):
+                        return Response("bad_request", "session.open result", {}, request.nonce, request.kind)
+                    return Response(code, "", dict(extra_body), request.nonce, request.kind)
         token = secrets.token_urlsafe(32)
         session = _Session(session_id, token, peer.uid, self._clock() + self.ttl_s)
-        self._sessions[session_id] = session
-        self._by_token[token] = session_id
+        with self._state_lock:
+            self._sessions[session_id] = session
+            self._by_token[token] = session_id
         body = {"session_id": session_id, "capability": token, "expires_in_ms": int(self.ttl_s * 1000)}
         return Response("ok", "", body, request.nonce, request.kind)
 
     def _authorized(self, request: Request, peer: PeerCredentials) -> tuple[_Session | None, Response | None]:
         assert request.session_id is not None and request.capability is not None
-        owner = self._by_token.get(request.capability)
+        with self._state_lock:
+            owner = self._by_token.get(request.capability)
+            session = self._sessions.get(request.session_id)
         if owner is not None and owner != request.session_id:
-            self.log.add("cross_session", peer, "capability")
+            self._record_disconnect("cross_session", peer, "capability", session_id=owner)
             return None, Response("cross_session", "capability does not cross sessions", {}, request.nonce, request.kind)
-        session = self._sessions.get(request.session_id)
         if (session is None or owner is None or len(session.token) != len(request.capability)
                 or not hmac.compare_digest(session.token, request.capability)):
-            self.log.add("forbidden", peer, "capability")
+            self._record_disconnect("forbidden", peer, "capability", session_id=request.session_id)
             return None, Response("forbidden", "capability rejected", {}, request.nonce, request.kind)
         if self._clock() >= session.expires:
-            self._drop(session)
-            self.log.add("capability_expired", peer, "ttl")
+            self._drop(session, reason="capability_expired")
+            self._record_disconnect("capability_expired", peer, "ttl", session_id=session.session_id)
             return None, Response("capability_expired", "capability expired", {}, request.nonce, request.kind)
         if peer.uid != session.uid:
-            self.log.add("peer_mismatch", peer, "session uid")
+            self._record_disconnect("peer_mismatch", peer, "session uid", session_id=session.session_id)
             return None, Response("peer_mismatch", "peer uid mismatch", {}, request.nonce, request.kind)
         return session, None
 
     def _take_nonce(self, nonce: str) -> bool:
-        now = self._clock()
-        stale = [key for key, until in self._nonces.items() if until <= now]
-        for key in stale:
-            del self._nonces[key]
-        if nonce in self._nonces:
-            return False
-        self._nonces[nonce] = now + self.ttl_s
-        return True
+        with self._state_lock:
+            now = self._clock()
+            stale = [key for key, until in self._nonces.items() if until <= now]
+            for key in stale:
+                del self._nonces[key]
+            if nonce in self._nonces:
+                return False
+            self._nonces[nonce] = now + self.ttl_s
+            return True
 
-    def _drop(self, session: _Session) -> None:
-        self._sessions.pop(session.session_id, None)
-        self._by_token.pop(session.token, None)
+    def _drop(self, session: _Session, *, reason: str = "dropped") -> None:
+        with self._state_lock:
+            removed = self._sessions.pop(session.session_id, None)
+            self._by_token.pop(session.token, None)
+        if removed is not None:
+            self._notify_close(session.session_id, reason)
 
     def _unlink_if_bound(self) -> None:
         if not self._bound:
@@ -582,7 +673,7 @@ def _darwin_peer(sock: socket.socket) -> PeerCredentials:
     return PeerCredentials(uid=int(uid.value), gid=int(gid.value), pid=pid)
 
 
-_DRIVER_CODES = frozenset({"ok", "forbidden", "no_effect", "browser_app", "audit_unavailable"})
+_DRIVER_CODES = frozenset({"ok", "forbidden", "no_effect", "browser_app", "audit_unavailable", "desktop_unavailable"})
 
 
 def _driver_code(code: str) -> bool:
