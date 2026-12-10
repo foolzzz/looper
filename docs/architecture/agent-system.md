@@ -11597,7 +11597,15 @@ the previous environment is re-synced from the cache, the previous version is
 restarted and the command fails naming the step; the target is never started on
 a checkout whose environment lacks its dependencies. Upgrade reports and logs
 separate the preparation time as `prepare_seconds` from the service's
-`gap_seconds`. Wheel installs keep their existing behavior.
+`gap_seconds`. `gap_seconds` is the total stopped-to-serving window and is
+broken down into `stop_seconds` (stopping the old process), `install_seconds`
+(merging/syncing or installing the target), `relaunch_seconds` (process
+relaunch and readiness polling outside the new process's measured startup),
+and `startup_total` (matching `startup_steps.total` when reported by the new
+process, or `null` when unavailable). Note that `/api/v1/system/health`
+answers `401` without an operator token, so an unauthenticated deploy wrapper
+checking readiness should treat any HTTP response as the server answering
+rather than polling only for `200`. Wheel installs keep their existing behavior.
 
 A `CONTROL_PLANE` upgrade begins a turns drain with `--drain-timeout` as the
 server deadline and the cap on the whole drain. The CLI measures

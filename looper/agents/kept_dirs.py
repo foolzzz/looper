@@ -9,21 +9,60 @@ import signal
 import stat
 import tempfile
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from ..db import plans
 from ..db.connection import get_pool
 from . import proc_tree
 from .agent_settings import AgentType
 from .kept_run import RunHold
-from .keeper import DETACH, GRANT, MANIFEST, STDOUT, RUNS_DIR, STATE, STATE_FORMAT, EndReason, KeeperState, read_json
+from .keeper import DETACH, GRANT, MANIFEST, STDOUT, RUNS_DIR, STATE, STATE_FORMAT, EndReason, KeeperState, read_json, write_json
 
 logger = logging.getLogger(__name__)
 _QUARANTINE_KEEP = 20
 _QUARANTINE_FILE_BYTES = 64 * 1024
+HANDOFF = "handoff.json"
+
+
+def write_handoff(runtime_root: Path, *, epoch: int, detached: Sequence[str], finishing: Sequence[str],
+                  other: Mapping[str, Sequence[str]]) -> None:
+    """Persist the actual detach outcomes of a planned shutdown so upgrade accounting reconciles cleanly."""
+    runs = runtime_root / RUNS_DIR
+    runs.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "format": 1,
+        "epoch": epoch,
+        "detached": list(detached),
+        "finishing": list(finishing),
+        "other": {str(k): list(v) for k, v in other.items() if v},
+    }
+    try:
+        write_json(runs / HANDOFF, payload)
+    except OSError:
+        logger.warning("cannot write kept-run handoff summary to %s", runs / HANDOFF, exc_info=True)
+
+
+def read_handoff(runtime_root: Path) -> dict[str, Any] | None:
+    """Read the last planned shutdown's detach summary, or None when absent/invalid."""
+    data = read_json(runtime_root / RUNS_DIR / HANDOFF)
+    if not isinstance(data, dict) or data.get("format") != 1:
+        return None
+    if not isinstance(data.get("detached"), list) or not isinstance(data.get("finishing"), list):
+        return None
+    return data
+
+
+def clear_handoff(runtime_root: Path) -> None:
+    try:
+        (runtime_root / RUNS_DIR / HANDOFF).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.debug("cannot remove kept-run handoff summary in %s", runtime_root, exc_info=True)
 
 
 def _invalid_file(path: Path, field: str, value) -> None:
@@ -222,6 +261,7 @@ class StartScan:
     ended: Counter[Reason] = field(default_factory=Counter)
     released: int = 0
     unidentified: int = 0
+    finished_before_start: int = 0
 
     @property
     def record_ids(self) -> list[int]:
@@ -329,9 +369,12 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
     ids = [data["record_id"] for data in manifests.values()
            if data is not None and type(data.get("record_id")) is int]
     running = set()
+    completed = set()
     if ids:
-        running = {row["id"] for row in await (pool or get_pool()).fetch(
-            "SELECT id FROM llm_records WHERE status = 'running' AND id = ANY($1::bigint[])", ids)}
+        rows = await (pool or get_pool()).fetch(
+            "SELECT id, status FROM llm_records WHERE id = ANY($1::bigint[])", ids)
+        running = {row["id"] for row in rows if row["status"] == "running"}
+        completed = {row["id"] for row in rows if row["status"] == "completed"}
     verdicts = {}
     for path, record in records.items():
         if record is None:
@@ -341,13 +384,22 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
         elif path in bad_files:
             verdicts[path] = (Verdict.END, Reason.BAD_FILES)
         elif epoch is not None:
+            manifest = manifests[path]
+            record_id = manifest.get("record_id") if isinstance(manifest, dict) else None
+            # A run whose keeper exited cleanly and whose DB record is already completed finished
+            # cleanly before/during handoff — release its leftover directory without flagging loss.
+            if (type(record_id) is int and record_id in completed
+                    and record.state == KeeperState.EXITED and record.end_reason == EndReason.EXITED):
+                verdicts[path] = (Verdict.RELEASE, None)
+                scan.finished_before_start += 1
+                continue
             hold = holds.get(path.name)
             if hold is not None and hold["task_id"] not in resumable:
                 hold = None
             reason = await asyncio.to_thread(
-                _candidate_reason, path, record, alive[path.name], epoch, manifests[path], hold, running)
+                _candidate_reason, path, record, alive[path.name], epoch, manifest, hold, running)
             grant = await asyncio.to_thread(read_json, path / GRANT)
-            if reason is None and (manifests[path].get("room_seat") or (path / GRANT).exists()):
+            if reason is None and (manifest.get("room_seat") or (path / GRANT).exists()):
                 from .ops.room import validate_grant
 
                 try:
@@ -358,7 +410,7 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
             if reason is None:
                 role = AgentType.WORKER if hold["status"] == "dispatched" else AgentType.REVIEWER
                 scan.candidates.append(Candidate(path, path.name, RunHold(hold["task_id"], hold["id"], role),
-                                                 manifests[path]["record_id"], grant))
+                                                 manifest["record_id"], grant))
                 verdicts[path] = (Verdict.CANDIDATE, None)
             else:
                 verdicts[path] = (Verdict.END, reason)

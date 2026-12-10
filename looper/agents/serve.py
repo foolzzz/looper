@@ -1704,6 +1704,7 @@ async def _run_agent_system_watched(
                                      confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
+            worker_pool._finished_before_start += scan.finished_before_start
             if lease is not None:
                 task_router.adopter = worker_pool.adopt
             fence.worker_pool = worker_pool

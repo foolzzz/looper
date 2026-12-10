@@ -1245,6 +1245,7 @@ class WorkerPool:
         self._candidates: dict[str, kept_dirs.Candidate] = {}
         self._candidate_locks: dict[str, asyncio.Lock] = {}
         self._candidates_at_start = self._adopted_at_start = 0
+        self._finished_before_start = 0
         self._ending_candidates: set[str] = set()
         self._ended_at_start: Counter[kept_dirs.Reason] = Counter()
         self._failed_after_start: Counter[AdoptFailure] = Counter()
@@ -1342,7 +1343,8 @@ class WorkerPool:
                 "candidates_at_start": self._candidates_at_start, "adopted_at_start": self._adopted_at_start,
                 "pending": len(self._candidates),
                 "ended_at_start": {reason.value: n for reason, n in self._ended_at_start.items()},
-                "failed_after_start": {reason.value: n for reason, n in self._failed_after_start.items()}}
+                "failed_after_start": {reason.value: n for reason, n in self._failed_after_start.items()},
+                **({"finished_before_start": self._finished_before_start} if self._finished_before_start else {})}
 
     def holds_keeper(self, run_id: str) -> bool:
         wp = self._active.get(run_id)
@@ -1527,6 +1529,18 @@ class WorkerPool:
             _, pending = await asyncio.wait(cleanup, timeout=min(timeout, remaining()))
             if pending:
                 logger.warning("detach cleanup still pending runs=%d", len(pending))
+        if not guarded and self._runtime_root is not None:
+            kept_dirs.write_handoff(
+                self._runtime_root,
+                epoch=epoch,
+                detached=grouped.get(DetachKind.DETACHED, ()),
+                finishing=grouped.get(DetachKind.FINISHING, ()),
+                other={
+                    kind.value: run_ids
+                    for kind, run_ids in grouped.items()
+                    if kind not in (DetachKind.DETACHED, DetachKind.FINISHING)
+                },
+            )
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped
 
