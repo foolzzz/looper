@@ -894,7 +894,10 @@ def run_task(
                                for item in definition["roles"]]
         api.post("/api/v1/workflows/put", definition)
         workflow = {"workflow": definition["key"]}
-    created = api.post("/api/v1/tasks/create", {"requirement": task.requirement, "project": project, **workflow})["result"]
+    create_body = {"requirement": task.requirement, "project": project, **workflow}
+    if task.advisor_profile_id is not None:
+        create_body["advisor_profile_id"] = task.advisor_profile_id
+    created = api.post("/api/v1/tasks/create", create_body)["result"]
     task_id = created["task_id"]
     # Older harness doubles returned only task_id. That shape is enough unless a case below configures the project.
     project_id = created.get("project_id")
@@ -1484,7 +1487,14 @@ def run(
             scope = SpendScope.open(ledger, "tasks", 1, model or "default")
         scenarios = root / "scenarios.json"
         work_dirs = {(task.id, rep): root / "work" / task.id / str(rep) for rep in range(1, reps + 1) for task in tasks}
-        fake = {task.id: {**task.fake, "_eval_requirement": task.requirement} for task in tasks}
+        fake = {
+            task.id: {
+                **task.fake,
+                "_eval_requirement": task.requirement,
+                **({"_eval_advisor": True} if task.advisor and task.advisor_profile_id is None else {}),
+            }
+            for task in tasks
+        }
         scenarios.write_text(json.dumps({os.path.realpath(path): fake[task_id]
                                          for (task_id, _), path in work_dirs.items()}), encoding="utf-8")
         install_claude(root / "bin", mode=mode, scenarios=scenarios,

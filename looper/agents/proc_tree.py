@@ -729,6 +729,22 @@ def _parse_record(path: Path) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+def _prepare_sweep_dir(directory: Path) -> list[Path]:
+    """Create the records directory, remove stale temp files, and list record files."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for leftover in directory.glob(".*.tmp"):
+        try:
+            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return sorted(directory.glob("*.json"))
+
+
+def _unlink_missing_ok(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
 async def sweep(runtime_root: Path) -> None:
     """End what agents of a previous server on ``runtime_root`` left running, then record this server's agents.
 
@@ -744,8 +760,8 @@ async def sweep(runtime_root: Path) -> None:
     global _records, _server, _owner_run_dir
     _owner_run_dir = None
     directory = runtime_root / RECORDS_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    own_start = _start_time(os.getpid())
+    paths = await asyncio.to_thread(_prepare_sweep_dir, directory)
+    own_start = await asyncio.to_thread(_start_time, os.getpid())
     _records, _server = (directory, (os.getpid(), own_start)) if own_start else (None, None)
     if own_start is None:
         logger.warning("cannot read this server's start time; its agents are not recorded for the next sweep")
@@ -753,18 +769,12 @@ async def sweep(runtime_root: Path) -> None:
     orphans: list[int] = []
     ends: dict[Path, list[tuple[_Orphan, str]]] = {}
     keep: set[Path] = set()
-    for leftover in directory.glob(".*.tmp"):
+    for path in paths:
         try:
-            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
-                leftover.unlink(missing_ok=True)
-        except OSError:
-            pass
-    for path in sorted(directory.glob("*.json")):
-        try:
-            record = _parse_record(path)
+            record = await asyncio.to_thread(_parse_record, path)
             if record is None:  # unreadable: a writer may be replacing it, so look once more before judging
                 await asyncio.sleep(_REREAD_DELAY_SEC)
-                record = _parse_record(path)
+                record = await asyncio.to_thread(_parse_record, path)
             if record is None:
                 raise ValueError("unreadable")
             pid, started = int(record["pid"]), str(record["started"])
@@ -773,15 +783,15 @@ async def sweep(runtime_root: Path) -> None:
             continue  # removed meanwhile
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("removing the unreadable agent record %s", path.name)
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
             continue
         if server != _server:
             if server not in servers:
-                servers[server] = _start_time(server[0]) == server[1]
+                servers[server] = await asyncio.to_thread(_start_time, server[0]) == server[1]
             if servers[server]:
                 continue  # its server runs: the agent is that server's to end
         agents: list[tuple[_Orphan, str]] = []
-        if _start_time(pid) == started:
+        if await asyncio.to_thread(_start_time, pid) == started:
             orphans.append(pid)
             agents.append((_Orphan(pid, started), f"orphaned agent {pid}"))
         try:
@@ -799,7 +809,7 @@ async def sweep(runtime_root: Path) -> None:
         if agents:
             ends[path] = agents
         elif path not in keep:
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
     if orphans:
         logger.warning("ending %d agent(s) a previous server left running: pid %s", len(orphans),
                        ", ".join(map(str, orphans)))
@@ -807,7 +817,7 @@ async def sweep(runtime_root: Path) -> None:
     async def end_record(path: Path, agents: list[tuple[_Orphan, str]]) -> None:
         await asyncio.gather(*(_end(agent, label=label, known={}) for agent, label in agents))
         if path not in keep:
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
 
     await asyncio.gather(*(end_record(path, agents) for path, agents in ends.items()))
 

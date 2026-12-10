@@ -787,6 +787,9 @@ async def export_chunks(
                     | ({"ladder_repeat": project["ladder_repeat"]}
                        if project.get("ladder_repeat") is not None else {})
                     if project.get("ladder") == "on" else {}) | (
+                    {"advisor_default_profile": profile_names.get(project["advisor_default_profile_id"],
+                                                                  project["advisor_default_profile_id"])}
+                    if project.get("advisor_default_profile_id") else {}) | (
                     {"sandbox_exemption": project["sandbox_exemption"],
                      "sandbox_exemption_reason": project["sandbox_exemption_reason"]}
                     if project.get("sandbox_exemption") == "exempt" else {}),
@@ -1595,6 +1598,9 @@ class _Importer:
         self.providers = {name: (row["id"], provider_spec(row)) for name, row in target.providers.items()}
         self.providers.setdefault(builtin.resolved_model.provider.name,
                                   (builtin.resolved_model.provider.id, builtin.resolved_model.provider))
+        self.provider_keys_present: set[str] = {
+            row["id"] for row in target.providers.values() if row.get("api_key")
+        }
         self.endpoints = {(name, e["protocol"]): Endpoint(identity, e["protocol"], e["base_url"],
                                                         e.get("use_runtime_default", False))
                           for name, row in target.providers.items() for e in row["endpoints"]
@@ -1833,6 +1839,10 @@ class _Importer:
 
             spec = replace(spec, id=provider_id)
             self.providers[label] = (provider_id, spec)
+            if spec.api_key:
+                self.provider_keys_present.add(provider_id)
+            else:
+                self.provider_keys_present.discard(provider_id)
             self.endpoints.update({(label, p): replace(e, provider_id=provider_id) for p, e in combined.items()})
             # Refresh models before subsequent profile/model validation.
             for model_key, resolved in list(self.models.items()):
@@ -2645,6 +2655,39 @@ class _Importer:
                         execution_raw["ladder_strong_profile"])
                 if "ladder_repeat" in execution_raw:
                     ladder_settings["ladder_repeat"] = ladder_repeat(execution_raw["ladder_repeat"])
+                advisor_default_set = "advisor_default_profile" in execution_raw
+                advisor_default_id: str | None = None
+                if advisor_default_set:
+                    raw_default = execution_raw.get("advisor_default_profile")
+                    if raw_default is None or raw_default == "":
+                        advisor_default_id = None
+                    elif not isinstance(raw_default, str):
+                        raise ValueError("advisor_default_profile must be an Agent Profile's name or null")
+                    else:
+                        self._check_acp_reference(raw_default)
+                        if raw_default in self.blocked_profiles or raw_default not in self.profiles:
+                            raise ValueError(f"advisor_default_profile names no Agent Profile: {raw_default!r}")
+                        advisor_default_id, advisor_spec = self.profiles[raw_default]
+                        model_key = (
+                            advisor_spec.resolved_model.provider.name,
+                            advisor_spec.resolved_model.model.name,
+                            advisor_spec.resolved_model.model.protocol.value,
+                        )
+                        if model_key in self.models:
+                            from dataclasses import replace
+
+                            advisor_spec = replace(advisor_spec, resolved_model=self.models[model_key])
+                        from .advisor_profile import check_advisor_profile_compatibility
+                        from .agent_settings import AgentType
+                        from .ops import OpError
+
+                        present = frozenset(self.provider_keys_present)
+                        try:
+                            check_advisor_profile_compatibility(
+                                AgentType.ADVISOR, raw_default, advisor_spec, present=present,
+                            )
+                        except OpError as exc:
+                            raise ValueError(str(exc)) from None
                 if "sandbox_exemption" in execution_raw:
                     from .process_confinement import import_refusal
 
@@ -2694,6 +2737,8 @@ class _Importer:
             values["memory_closeout"] = closeout
         # Join before the outcome check so an import whose only change is a ladder setting is not seen as a no-op.
         values.update(ladder_settings)
+        if advisor_default_set:
+            values["advisor_default_profile_id"] = advisor_default_id
         if row is None:
             try:
                 values["work_dir"] = project_work_dir(entry.get("work_dir", ""))
@@ -2728,6 +2773,10 @@ class _Importer:
                                     for index, column in enumerate(ladder_settings, start=2))
             await self.conn.execute(
                 f"UPDATE projects SET {assignments} WHERE id = $1", project_id, *ladder_settings.values())
+        if self.apply and action in (Action.ADDED, Action.CHANGED) and advisor_default_set:
+            await self.conn.execute(
+                "UPDATE projects SET advisor_default_profile_id = $2 WHERE id = $1",
+                project_id, advisor_default_id)
         if self.apply and action in (Action.ADDED, Action.CHANGED) and sandbox_action is not None:
             await self.conn.execute(
                 "UPDATE projects SET sandbox_exemption = $2, sandbox_exemption_reason = $3, "
