@@ -100,15 +100,46 @@ def omp_executable(root: Path) -> str:
     (root / "bin").mkdir(exist_ok=True)
     return fake_claude(root / "bin/omp", '''import json, os, sys
 args = sys.argv[1:]
+session = 'sess-capture-omp'
+reply = json.dumps({'status':'completed', 'summary':'ok', 'passed':True, 'findings':[]})
+if args[:1] == ['acp']:
+    def send(**payload):
+        print(json.dumps({'jsonrpc': '2.0', **payload}), flush=True)
+    for raw_line in sys.stdin:
+        if not raw_line.strip():
+            continue
+        msg = json.loads(raw_line)
+        method = msg.get('method')
+        mid = msg.get('id')
+        if method == 'initialize':
+            send(id=mid, result={'protocolVersion': 1,
+                                 'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'load': {}}}})
+        elif method == 'session/new':
+            if '--session-dir' in args:
+                directory = args[args.index('--session-dir') + 1]
+                os.makedirs(directory, exist_ok=True)
+                with open(os.path.join(directory, '2026-10-14T00-00-00-000Z_' + session + '.jsonl'), 'w') as stream:
+                    stream.write('{}')
+            send(id=mid, result={'sessionId': session})
+        elif method == 'session/load':
+            sid = (msg.get('params') or {}).get('sessionId') or session
+            send(id=mid, result={'sessionId': sid})
+        elif method == 'session/prompt':
+            sid = (msg.get('params') or {}).get('sessionId') or session
+            send(method='session/update', params={'sessionId': sid,
+                                                  'update': {'sessionUpdate': 'agent_message_chunk',
+                                                             'content': {'type': 'text', 'text': reply}}})
+            send(id=mid, result={'stopReason': 'end_turn',
+                                 'usage': {'inputTokens': 60, 'outputTokens': 10,
+                                           'cachedReadTokens': 40, 'cachedWriteTokens': 0}})
+    sys.exit(0)
 assert args[:3] == ['-p', '--mode', 'json'], args
 message = sys.stdin.read()
 assert message
-session = 'sess-capture-omp'
 if '--session-dir' in args:
     directory = args[args.index('--session-dir') + 1]
     with open(os.path.join(directory, '2026-10-14T00-00-00-000Z_' + session + '.jsonl'), 'w') as stream:
         stream.write('{}')
-reply = json.dumps({'status':'completed', 'summary':'ok', 'passed':True, 'findings':[]})
 for event in [
     {'type':'session', 'version':3, 'id':session, 'cwd':os.getcwd()},
     {'type':'agent_start'},

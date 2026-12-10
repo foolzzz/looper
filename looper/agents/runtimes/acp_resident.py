@@ -153,6 +153,7 @@ class AcpResidentSpec:
     argv: Sequence[str]
     runtime_name: str
     executable: str = ""
+    cwd: str | None = None
     session_id: str | None = None
     model: str | None = None
     set_model: bool = False
@@ -592,9 +593,10 @@ class AcpResidentSession:
         if self._spec.prepare is not None:
             await asyncio.to_thread(self._spec.prepare)
         self._inbox = asyncio.Queue()
+        effective_cwd = self._spec.cwd or self._cwd
         process = await proc_tree.spawn(
             *self._spec.argv,
-            cwd=self._cwd,
+            cwd=effective_cwd,
             env=self._env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -838,6 +840,7 @@ class AcpResidentSession:
                 )
 
             mcp_servers = [dict(server) for server in spec.mcp_servers]
+            effective_cwd = spec.cwd or self._cwd
             is_new = False
             if self._session:
                 if not self._can_load:
@@ -845,7 +848,7 @@ class AcpResidentSession:
                 session = self._session
                 load_params: dict[str, Any] = {
                     "sessionId": session,
-                    "cwd": self._cwd,
+                    "cwd": effective_cwd,
                     "mcpServers": mcp_servers if spec.pass_mcp_on_load else [],
                 }
                 if spec.directories and self._can_add_directories:
@@ -860,7 +863,7 @@ class AcpResidentSession:
                         raise _SetupFatalError("session/load", {"error": exc.error}, extra) from None
                     raise AcpUnavailable(f"session/load failed: {exc}") from None
             else:
-                new_params: dict[str, Any] = {"cwd": self._cwd, "mcpServers": mcp_servers}
+                new_params: dict[str, Any] = {"cwd": effective_cwd, "mcpServers": mcp_servers}
                 if spec.directories and self._can_add_directories:
                     new_params["additionalDirectories"] = list(spec.directories)
                 try:
@@ -1081,8 +1084,11 @@ class AcpResidentSession:
                 stopped=StopMethod.KILL,
                 prompt_sent=False,
             )
+        effective_cwd = spec.cwd or self._cwd
         if stop is not None and (early := stop()) is not None:
-            await on_event(turn.init(cwd=self._cwd))
+            if new and spec.on_new_session is not None:
+                await asyncio.to_thread(spec.on_new_session, session)
+            await on_event(turn.init(cwd=effective_cwd))
             self._totals = self._totals.plus(early.usage)
             return ResidentTurn(early.result_event, session_started=True, usage=early.usage)
         try:
@@ -1136,7 +1142,9 @@ class AcpResidentSession:
                 finally:
                     self._writing = None
                 if not cancel.requested:
-                    await on_event(turn.init(cwd=self._cwd))
+                    if new and spec.on_new_session is not None:
+                        await asyncio.to_thread(spec.on_new_session, session)
+                    await on_event(turn.init(cwd=effective_cwd))
                 while not user_stopped:
                     message = await self._inbox.get()
                     if message is None:
@@ -1209,8 +1217,6 @@ class AcpResidentSession:
                 if capped is None and stop is not None and (capped := stop()) is not None:
                     break
             result = events[-1]
-            if new and spec.on_new_session is not None:
-                await asyncio.to_thread(spec.on_new_session, session)
             if capped is not None:
                 self._totals = self._totals.plus(capped.usage)
                 return ResidentTurn(
@@ -1333,6 +1339,14 @@ class FallbackAcpResidentSession:
     @property
     def label(self) -> str:
         return self._label
+
+    @property
+    def runtime_label(self) -> str:
+        return self._fallback.runtime_label if self._fallback_active else self._acp.runtime_label
+
+    @property
+    def session_id(self) -> str | None:
+        return self._fallback._session if self._fallback_active else self._acp.session_id
 
     @property
     def shares_bridge(self) -> bool:

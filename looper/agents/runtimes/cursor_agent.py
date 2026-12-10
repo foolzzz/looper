@@ -30,7 +30,7 @@ from ... import child_env
 from ..run_usage import Usage, reported_totals, run_usage
 from . import (
     ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding, ReadOnly,
-    RunCost, RuntimeAdapter, RuntimeUnsupported, cursor_login, runtime_prompt_text, ttadk,
+    ResidentTransport, RunCost, RuntimeAdapter, RuntimeUnsupported, cursor_login, runtime_prompt_text, ttadk,
 )
 from .grok import _local_dir, _remove_idle_homes, _write_private, every_named
 from .instructions import InstructionFile
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from ..library import AgentLibrary
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from . import ResidentSession
+    from .acp_resident import AcpResidentSpec
     from .cancel import TurnCancel
 
 
@@ -279,6 +280,8 @@ class CursorAgentRuntime(RuntimeAdapter):
     login_models = cursor_login.SUGGESTED_MODELS
     effort_levels = ()
     read_only = ReadOnly.CHECK
+    resident_transport = ResidentTransport.ACP
+    can_interrupt = True  # ACP's ``session/cancel`` (drops to False once fallen back to per-turn)
     runtime_cost_capped = False
     can_replace_system_prompt = False
     probe_env_vars = ("CURSOR_API_URL", "OPENAI_BASE_URL")
@@ -428,6 +431,20 @@ class CursorAgentRuntime(RuntimeAdapter):
         return ["--resume", session_id]
 
     def resident_session(self, label: str) -> ResidentSession:
+        if self.resident_transport is ResidentTransport.ACP:
+            from .acp_resident import AcpResidentSession, FallbackAcpResidentSession
+
+            return FallbackAcpResidentSession(
+                label=label,
+                acp=AcpResidentSession(
+                    label=label,
+                    runtime_label=self.label,
+                    parse_resident=parse_cursor_resident,
+                    propagate_unavailable=True,
+                ),
+                fallback=ResidentCursor(label=label),
+                fallback_command=_cursor_fallback_command,
+            )
         return ResidentCursor(label=label)
 
     def instructions_changed(self, command: list[str], *, label: str, session_id: str) -> bool:
@@ -778,7 +795,7 @@ class ResidentCursor(PerTurnSession):
                     self._totals = Usage()
         is_ttadk = bool(self._base[3:]) and self._base[3].startswith("HOME=") \
             and Path(self._base[3].partition("=")[2]).name == cursor_login.TTADK_HOME_DIR
-        if not self._session:
+        if not self._session or (source.is_dir() and not (home / INSTRUCTIONS_FILE).is_file()):
             sync_dir(source=source, home=home, ttadk=is_ttadk)
         elif source.is_dir() and saved is not None and saved.get("instructions_sha256") == hashlib.sha256(
                 (source / INSTRUCTIONS_FILE).read_bytes()).hexdigest():
@@ -824,3 +841,168 @@ class ResidentCursor(PerTurnSession):
         for path in group.iterdir() if group.is_dir() and not group.is_symlink() else []:
             if path.is_dir() and not path.is_symlink() and path.name != self._session:
                 shutil.rmtree(path, ignore_errors=True)
+
+
+def _cursor_fallback_command(command: list[str], session_id: str | None) -> list[str]:
+    if session_id and "--resume" not in command:
+        return [*command, "--resume", session_id]
+    return command
+
+
+def parse_cursor_resident(
+    command: list[str],
+    *,
+    label: str,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> AcpResidentSpec:
+    """Translate ``CursorAgentRuntime.resident_command`` (plus optional ``--resume``) into an ``AcpResidentSpec``."""
+    from .acp_resident import AcpResidentSpec, AcpUnavailable
+
+    del env
+    message = "a resident Cursor Agent command starts with env CURSOR_CONFIG_DIR=<dir> CURSOR_DATA_DIR=<dir> <program>"
+    if len(command) < 4 or command[0] != "env" or not command[1].startswith("CURSOR_CONFIG_DIR=") \
+            or not command[2].startswith("CURSOR_DATA_DIR="):
+        raise ValueError(message)
+    index = _assignments_end(command)
+    if len(command) <= index:
+        raise ValueError(message)
+
+    assignments = command[3:index]
+    is_ttadk = (
+        any(a.startswith("HOME=") and Path(a.partition("=")[2]).name == cursor_login.TTADK_HOME_DIR for a in assignments)
+        or (len(command) > index + 4 and command[index + 1:index + 3] == ["code", "-t"])
+    )
+    if is_ttadk:
+        raise AcpUnavailable("TTADK Cursor Agent wrapper uses per-turn transport")
+
+    source = Path(command[1].partition("=")[2]).parent
+    home = source.parent.parent / "sessions" / session_dir_name(label)
+    executable = command[index]
+
+    rewritten_env: list[str] = []
+    for item in assignments:
+        if item.startswith("HOME="):
+            rewritten_env.append(f"HOME={home / cursor_login.home_dir(False)}")
+        elif not item.startswith("TMPDIR="):
+            rewritten_env.append(item)
+
+    session_id: str | None = None
+    model: str | None = None
+    workspace: str | None = None
+    read_only = False
+    directories: list[str] = []
+    acp_args: list[str] = []
+
+    args = command[index + 1:]
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("-p", "--force"):
+            i += 1
+        elif flag == "--output-format" and i + 1 < len(args):
+            i += 2
+        elif flag in ("--trust", "--disable-auto-update", "--approve-mcps"):
+            acp_args.append(flag)
+            i += 1
+        elif flag == "--plan":
+            read_only = True
+            acp_args.append(flag)
+            i += 1
+        elif flag == "--mode" and i + 1 < len(args):
+            value = args[i + 1]
+            if value in ("plan", "ask"):
+                read_only = True
+            acp_args.extend((flag, value))
+            i += 2
+        elif flag == "--resume" and i + 1 < len(args):
+            session_id = args[i + 1]
+            i += 2
+        elif flag == "--workspace" and i + 1 < len(args):
+            workspace = args[i + 1]
+            i += 2
+        elif flag in ("--sandbox", "--model", "--plugin-dir", "--add-dir") and i + 1 < len(args):
+            value = args[i + 1]
+            if flag == "--model":
+                model = value
+            elif flag == "--plugin-dir" and value == str(source / PLUGIN_DIR):
+                value = str(home / PLUGIN_DIR)
+            elif flag == "--add-dir":
+                directories.append(value)
+            acp_args.extend((flag, value))
+            i += 2
+        else:
+            raise AcpUnavailable(f"unsupported Cursor Agent resident flag: {flag}")
+
+    saved: dict[str, Any] | None = None
+    try:
+        raw_saved = json.loads((home / "session.json").read_text(encoding="utf-8"))
+        if isinstance(raw_saved, dict):
+            saved = raw_saved
+    except (FileNotFoundError, ValueError, OSError):
+        saved = None
+
+    effective_cwd = workspace or cwd
+    if session_id and saved is not None and saved.get("session_id") == session_id:
+        saved_cwd = saved.get("cwd")
+        if isinstance(saved_cwd, str) and saved_cwd:
+            if Path(saved_cwd).is_dir():
+                effective_cwd = saved_cwd
+            else:
+                logger.warning("%s: saved Cursor working directory %s is missing; starting a new chat", label, saved_cwd)
+                session_id = None
+
+    def _prepare() -> None:
+        prepare_tmpdir(home)
+        if not session_id or (source.is_dir() and not (home / INSTRUCTIONS_FILE).is_file()):
+            sync_dir(source=source, home=home, ttadk=False)
+        elif source.is_dir() and saved is not None and (source / INSTRUCTIONS_FILE).is_file() \
+                and saved.get("instructions_sha256") == hashlib.sha256((source / INSTRUCTIONS_FILE).read_bytes()).hexdigest():
+            sync_dir(source=source, home=home, ttadk=False)
+
+    def _on_new_session(sid: str) -> None:
+        instructions_path = home / INSTRUCTIONS_FILE
+        sha = hashlib.sha256(instructions_path.read_bytes()).hexdigest() if instructions_path.is_file() else ""
+        _write_private(home / "session.json", json.dumps({
+            "session_id": sid, "instructions_sha256": sha, "cwd": effective_cwd,
+        }))
+        if effective_cwd:
+            group = home / CONFIG_DIR / "chats" / hashlib.md5(os.path.realpath(effective_cwd).encode("utf-8")).hexdigest()
+            for path in group.iterdir() if group.is_dir() and not group.is_symlink() else []:
+                if path.is_dir() and not path.is_symlink() and path.name != sid:
+                    shutil.rmtree(path, ignore_errors=True)
+        acp_sessions = home / CONFIG_DIR / "acp-sessions"
+        for path in acp_sessions.iterdir() if acp_sessions.is_dir() and not acp_sessions.is_symlink() else []:
+            if path.is_dir() and not path.is_symlink() and path.name != sid:
+                shutil.rmtree(path, ignore_errors=True)
+
+    prompt_file = home / INSTRUCTIONS_FILE if (source / INSTRUCTIONS_FILE).is_file() or (home / INSTRUCTIONS_FILE).is_file() else None
+    argv = [
+        "env",
+        f"CURSOR_CONFIG_DIR={home / CONFIG_DIR}",
+        f"CURSOR_DATA_DIR={home / DATA_DIR}",
+        f"TMPDIR={run_tmpdir(home)}",
+        *rewritten_env,
+        executable,
+        "acp",
+        *(["--workspace", effective_cwd] if effective_cwd else []),
+        *acp_args,
+    ]
+    return AcpResidentSpec(
+        argv=argv,
+        runtime_name="cursor-agent",
+        executable=executable,
+        cwd=effective_cwd or None,
+        session_id=session_id,
+        model=model,
+        set_model=False,
+        prompt_file=prompt_file,
+        mcp_servers=(),
+        directories=tuple(dict.fromkeys(directories)),
+        require_additional_dirs=False,
+        read_only=read_only,
+        auto_approve_all=False,
+        api_key_source="oauth",
+        prepare=_prepare,
+        on_new_session=_on_new_session,
+    )

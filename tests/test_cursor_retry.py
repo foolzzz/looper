@@ -42,6 +42,8 @@ import json, os, sys, time
 from pathlib import Path
 if sys.argv[1:] == ['status', '--format', 'json']:
     print('{{"status":"authenticated","isAuthenticated":true}}'); sys.exit(0)
+if sys.argv[1:2] == ['acp']:
+    sys.exit(1)
 log = Path({str(calls)!r})
 text = sys.stdin.read()
 assert Path(os.environ['TMPDIR']).is_dir()
@@ -320,7 +322,9 @@ def test_session_cursor_retry(mode, wrapped, attempts, tmp_path, monkeypatch, no
     monkeypatch.setattr(proc_tree, "spawn", capture_process)
 
     async def run():
-        session = CURSOR.resident_session("manager")
+        from looper.agents.runtimes.cursor_agent import ResidentCursor
+
+        session = ResidentCursor(label="manager")
         async def on_event(event):
             events.append(event)
         await session.start(command, cwd=str(tmp_path), signature="same", env=launch.environment())
@@ -372,7 +376,9 @@ def test_session_stop_and_timeout_do_not_retry(ending, tmp_path, monkeypatch):
                                      prompt_file=_prompt(tmp_path / "runtime"), launch=launch)
 
     async def run():
-        session = CURSOR.resident_session("planner-test")
+        from looper.agents.runtimes.cursor_agent import ResidentCursor
+
+        session = ResidentCursor(label="planner-test")
         cancel = TurnCancel()
         connected = asyncio.Event()
         async def on_event(event):

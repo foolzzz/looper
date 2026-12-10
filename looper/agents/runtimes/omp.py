@@ -87,8 +87,8 @@ from ..log_redaction import strip_ansi
 from ..run_usage import Usage, run_usage
 from ..system_prompt_mode import SystemPromptMode
 from . import (
-    ApiProtocol, AuthKind, Capability, Probe, PromptBlock, ProviderBinding, ReadOnly, RoomPush, RunCost, RuntimeAdapter,
-    RunChannel, RuntimeUnsupported, StreamChannel, instructions, runtime_prompt_text,
+    ApiProtocol, AuthKind, Capability, Probe, PromptBlock, ProviderBinding, ReadOnly, ResidentTransport, RoomPush,
+    RunCost, RuntimeAdapter, RunChannel, RuntimeUnsupported, StreamChannel, instructions, runtime_prompt_text,
 )
 from .instructions import Delivery, InstructionFile
 from .per_turn import PerTurnSession, session_dir_name
@@ -98,6 +98,8 @@ if TYPE_CHECKING:
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from ..agent_settings import Launch
     from ..library import AgentLibrary
+    from . import ResidentSession
+    from .acp_resident import AcpResidentSpec
 
 _PROBE_TIMEOUT_SEC = 10.0
 # The provider's id in the generated models.yml, and the variable that holds its key.
@@ -169,6 +171,9 @@ class OmpRuntime(RuntimeAdapter):
     # A read-only run (a Planner's, a consult) has the tools that read and its MCP tools (``launch_args``).
     read_only = ReadOnly.TOOLS
     can_fork_consult = True
+    # Manager and Planner sessions run ACP-first (``omp acp``) with automatic per-turn fallback (``ResidentOmp``).
+    resident_transport = ResidentTransport.ACP
+    can_interrupt = True  # ACP's ``session/cancel`` (drops to False once fallen back to per-turn)
     # Inside a repository, OMP loads project skills, instruction files and ``.omp`` from the work directory up to
     # the git root, and nothing in the launch turns that off.
     research_ignores_project = False
@@ -338,7 +343,21 @@ class OmpRuntime(RuntimeAdapter):
         return [*self._command(executable, cwd, prompt_file, launch), "--session-dir", str(fork_dir),
                 "--resume", session_id]
 
-    def resident_session(self, label: str) -> ResidentOmp:
+    def resident_session(self, label: str) -> ResidentSession:
+        if self.resident_transport is ResidentTransport.ACP:
+            from .acp_resident import AcpResidentSession, FallbackAcpResidentSession
+
+            return FallbackAcpResidentSession(
+                label=label,
+                acp=AcpResidentSession(
+                    label=label,
+                    runtime_label=self.label,
+                    parse_resident=parse_omp_resident,
+                    propagate_unavailable=True,
+                ),
+                fallback=ResidentOmp(label=label),
+                fallback_command=_omp_fallback_command,
+            )
         return ResidentOmp(label=label)
 
     async def write_turn(self, stdin: asyncio.StreamWriter, text: str, *, uuid: str | None = None) -> None:
@@ -1009,3 +1028,79 @@ class ResidentOmp(PerTurnSession):
     def _turn_ended(self, *, new_session: bool) -> None:
         if new_session and self._session:
             prune_sessions(self._session_dir(), self._session)
+
+
+def _omp_fallback_command(command: list[str], session_id: str | None) -> list[str]:
+    if session_id and "--resume" not in command:
+        return [*command, "--resume", session_id]
+    return command
+
+
+def parse_omp_resident(
+    command: list[str],
+    *,
+    label: str,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> AcpResidentSpec:
+    """Translate ``OmpRuntime.resident_command`` (plus optional ``--resume``) into an ``AcpResidentSpec``."""
+    from .acp_resident import AcpResidentSpec, AcpUnavailable
+
+    del cwd, env
+    if len(command) < 3 or command[0] != "env" or not command[1].startswith("HOME="):
+        raise ValueError("a resident OMP command starts with env HOME=<home> <omp>")
+    home = Path(command[1].partition("=")[2])
+    executable = command[2]
+    session_dir = home.parent.parent / "sessions" / session_dir_name(label)
+    session_id: str | None = None
+    model: str | None = None
+    read_only = False
+    acp_args: list[str] = []
+
+    args = command[3:]
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("-p", "--no-title"):
+            i += 1
+        elif flag == "--mode" and i + 1 < len(args):
+            i += 2
+        elif flag == "--resume" and i + 1 < len(args):
+            session_id = args[i + 1]
+            i += 2
+        elif flag == "--session-dir" and i + 1 < len(args):
+            session_dir = Path(args[i + 1])
+            i += 2
+        elif flag in ("--model", "--thinking", "--tools", "--config", "--plugin-dir",
+                      "--system-prompt", "--append-system-prompt") and i + 1 < len(args):
+            value = args[i + 1]
+            if flag == "--model":
+                model = value
+            elif flag == "--tools":
+                read_only = True
+            acp_args.extend((flag, value))
+            i += 2
+        else:
+            raise AcpUnavailable(f"unsupported OMP resident flag: {flag}")
+
+    clean_model = model.removeprefix(f"{PROVIDER_ID}/") if model else None
+
+    def _prepare() -> None:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(session_dir, 0o700)
+
+    return AcpResidentSpec(
+        argv=["env", f"HOME={home}", executable, "acp", "--session-dir", str(session_dir), *acp_args],
+        runtime_name="omp",
+        executable=executable,
+        session_id=session_id,
+        model=clean_model,
+        set_model=False,
+        prompt_file=None,
+        mcp_servers=(),
+        read_only=read_only,
+        auto_approve_all=False,
+        api_key_source="api_key",
+        prepare=_prepare,
+        on_new_session=lambda sid: prune_sessions(session_dir, sid),
+    )

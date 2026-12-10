@@ -549,6 +549,8 @@ _RESIDENT_CURSOR = """
 import hashlib, json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if args and args[0] == 'acp':
+    sys.exit(1)
 config = Path(os.environ['CURSOR_CONFIG_DIR'])
 workspace = hashlib.md5(os.getcwd().encode()).hexdigest()
 owner = config.parent
@@ -641,7 +643,7 @@ def test_cursor_restart_uses_saved_cwd_and_keeps_other_partitions(
 
 
 def test_cursor_resident_command_accepts_a_launcher_path_and_rejects_wrong_prefixes() -> None:
-    session = CURSOR.resident_session("manager")
+    session = cursor_agent.ResidentCursor(label="manager")
     for program in (["cursor-agent"], ["PATH=/shim:/bin", "ttadk", "code", "-t", "cursor-cli", "--"]):
         base = ["env", "CURSOR_CONFIG_DIR=/run/config", "CURSOR_DATA_DIR=/run/data", *program,
                 "--model", MODEL]
@@ -672,11 +674,12 @@ def test_cursor_resident_turns_resume_in_owner_directories_after_restart(tmp_pat
 
         first = command("prompt A")
         session = CURSOR.resident_session("planner-task-1")
-        assert not session.can_interrupt
+        assert session.can_interrupt
         await session.start(first, cwd=str(tmp_path), signature="a", env=launch.environment())
         try:
             one = await session.run_turn("hello", on_event)
             assert one.session_started and one.result_event["result"] == "pong"
+            assert not session.can_interrupt and session.transport == "per-turn"
             manifest = owner / PLUGIN_DIR / ".cursor-plugin/plugin.json"
             unchanged = manifest.stat().st_mtime_ns
             obsolete = owner / PLUGIN_DIR / "obsolete.json"
