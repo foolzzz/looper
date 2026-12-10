@@ -79,6 +79,7 @@ class ChannelRegistry:
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
         self._manager_info_cache: dict[str, ManagerRouteInfo] | None = None
+        self._manager_info_gen = 0
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         self._starts: dict[str, ChannelStartState] = {}
         self._retries: dict[str, asyncio.Task[None]] = {}
@@ -209,19 +210,28 @@ class ChannelRegistry:
 
     def invalidate_manager_info(self) -> None:
         """Clear cached Manager routing metadata after any committed Manager definition change."""
+        self._manager_info_gen += 1
         self._manager_info_cache = None
 
     async def load_manager_infos(self, manager_ids: Sequence[str]) -> Mapping[str, ManagerRouteInfo]:
+        if not manager_ids:
+            return {}
+        gen = self._manager_info_gen
         cache = self._manager_info_cache
         missing = [mid for mid in manager_ids if cache is None or mid not in cache]
+        loaded: dict[str, ManagerRouteInfo] = {}
         if missing:
-            loaded = await load_manager_route_infos(missing)
-            if self._manager_info_cache is None:
-                self._manager_info_cache = dict(loaded)
-            else:
-                self._manager_info_cache.update(loaded)
-        assert self._manager_info_cache is not None
-        return {mid: self._manager_info_cache[mid] for mid in manager_ids if mid in self._manager_info_cache}
+            loaded = dict(await load_manager_route_infos(missing))
+            if gen == self._manager_info_gen:
+                if self._manager_info_cache is None:
+                    self._manager_info_cache = dict(loaded)
+                else:
+                    self._manager_info_cache.update(loaded)
+        source = self._manager_info_cache if gen == self._manager_info_gen and self._manager_info_cache is not None else {
+            **(cache or {}),
+            **loaded,
+        }
+        return {mid: source[mid] for mid in manager_ids if mid in source}
 
     async def route_with_llm(self, candidates: Sequence[Any], message_text: str) -> str | None:
         from .. import chat_router_role, model_call
@@ -235,7 +245,7 @@ class ChannelRegistry:
             runtime_root=root,
             claude_bin=self._claude_bin,
         )
-        if isinstance(outcome, model_call.CallSucceeded):
+        if isinstance(outcome, model_call.CallOk):
             return outcome.value
         return None
 

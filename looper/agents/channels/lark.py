@@ -880,7 +880,9 @@ class LarkChannelAdapter(ChannelAdapter):
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
         if (envelope.source.agent_type == "manager"
-                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)):
+                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                and self._is_multi_manager_chat(resolved.chat_id)):
+            receipt_kwargs = {**receipt_kwargs, "return_id": True}
             manager_name = await self._multi_manager_name(resolved.chat_id, envelope.source.agent_id)
             if manager_name:
                 text = format_multi_manager_reply(text, manager_name, multi_manager=True)
@@ -2602,6 +2604,42 @@ class LarkChannelAdapter(ChannelAdapter):
                 log_route(logger, self.channel_id, chat_id, decision)
                 event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
                 return None
+        from ..tiers.manager import is_stop_command
+
+        if bot:
+            now = monotonic()
+            turns = self._bot_turns.setdefault(chat_id, deque())
+            while turns and now - turns[0] >= _BOT_WINDOW_SECONDS:
+                turns.popleft()
+            if len(turns) >= _BOT_TURNS_PER_HOUR:
+                logger.warning("%s: bot turn limit chat=%s count=%s", self.channel_id, chat_id, len(turns) + 1)
+                event["_bot_outcome"] = "limited"
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+                return None
+        if inbound.kind is lark_content.ContentKind.UNSUPPORTED:
+            if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
+                                      explicit=explicit, stop=False):
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
+            if bot:
+                turns.append(now)
+            if ingress is not None:
+                ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+            log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
+                      via_chat_senders=sender_open_id not in self._allowlist.ids)
+            logger.info("%s: answered an unsupported %s message in %s", self.channel_id,
+                        message_type or "unknown", chat_id)
+            reply = lark_content.UNSUPPORTED_REPLY.format(kind=message_type or "unknown")
+            try:
+                if group:
+                    await self._reply(message_id, chat_id=chat_id, text=reply)
+                else:
+                    await self._transport.send(chat_id=chat_id, text=reply)
+                self._note_chat_activity(chat_id)
+            except LarkCliError:
+                logger.warning("%s: could not answer an unsupported message in %s", self.channel_id,
+                               chat_id, exc_info=True)
+            return True
         resolved_pool = None
         if decision is not None and len(decision.pool) > 1:
             operator_id = await self._load_operator_id()
@@ -2630,18 +2668,6 @@ class LarkChannelAdapter(ChannelAdapter):
             decision = replace(decision, manager_id=manager_id, route_layer=resolved_pool.route_layer)
             metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
             metadata["route_layer"] = resolved_pool.route_layer.value
-        from ..tiers.manager import is_stop_command
-
-        if bot:
-            now = monotonic()
-            turns = self._bot_turns.setdefault(chat_id, deque())
-            while turns and now - turns[0] >= _BOT_WINDOW_SECONDS:
-                turns.popleft()
-            if len(turns) >= _BOT_TURNS_PER_HOUR:
-                logger.warning("%s: bot turn limit chat=%s count=%s", self.channel_id, chat_id, len(turns) + 1)
-                event["_bot_outcome"] = "limited"
-                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
-                return None
         stop = is_stop_command(text)
         if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
                                   explicit=explicit, stop=stop):
@@ -2668,20 +2694,6 @@ class LarkChannelAdapter(ChannelAdapter):
                   route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
                   pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
                   router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
-        if inbound.kind is lark_content.ContentKind.UNSUPPORTED:
-            logger.info("%s: answered an unsupported %s message in %s", self.channel_id,
-                        message_type or "unknown", chat_id)
-            reply = lark_content.UNSUPPORTED_REPLY.format(kind=message_type or "unknown")
-            try:
-                if group:
-                    await self._reply(message_id, chat_id=chat_id, text=reply)
-                else:
-                    await self._transport.send(chat_id=chat_id, text=reply)
-                self._note_chat_activity(chat_id)
-            except LarkCliError:
-                logger.warning("%s: could not answer an unsupported message in %s", self.channel_id,
-                               chat_id, exc_info=True)
-            return True
         self._reactions.add(chat_id, message_id)  # the bot saw it; in the background, the Manager gets it now
         return _PreparedIngress(
             event=event,

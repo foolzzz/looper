@@ -11,7 +11,7 @@ from typing import Any
 
 from . import model_call, untrusted
 from .agent_settings import AgentSettings, AgentType, load_agent_settings
-from .spawn import ChildRun, SpawnKind, SpawnParent
+from .spawn import MIN_RUN_USD, ChildRun, SpawnKind, SpawnParent
 from .system_prompt import SystemPrompt, compose_system_prompt, is_recommended, prompt_layers
 
 ROLE_PROMPT = (
@@ -102,12 +102,12 @@ async def run(
     *,
     runtime_root: Path,
     timeout_s: float = TIMEOUT_SEC,
-    cap_usd: float = 0.05,
+    cap_usd: float = MIN_RUN_USD,
     claude_bin: str = "claude",
     backend: model_call.Backend | None = None,
     agent_settings: AgentSettings | None = None,
     role_config: Mapping[str, Any] | None = None,
-) -> model_call.CallOutcome[str]:
+) -> model_call.CallResult[str]:
     """Run one private, tool-less L4 routing classification within bounded latency and cost."""
     from ..db import role_configs
 

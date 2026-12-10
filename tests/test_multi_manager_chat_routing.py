@@ -526,7 +526,7 @@ def test_lark_adapter_multi_manager_ingress_and_outbound_attribution(tmp_path: P
                 "thread_id": None,
             }]
 
-            # Deliver outbound reply from manager-qa -> prefixed with 【QA Specialist】
+            # Deliver outbound reply from manager-qa -> prefixed with 【QA Specialist】 and recorded in chat_message_routes
             adapter._correlation_chat["corr-1"] = "oc_pool"
             adapter._group_message["corr-1"] = "om_in_1"
             reply_env = MessageEnvelope.create(
@@ -538,7 +538,40 @@ def test_lark_adapter_multi_manager_ingress_and_outbound_attribution(tmp_path: P
             )
             receipt = asyncio.run(adapter.deliver(reply_env))
             assert receipt.success
+            assert receipt.external_id == "om_out_reply_1"
             assert sent_messages[-1][1] == "【QA Specialist】 All green."
+            assert recorded_routes[-1] == {
+                "channel_id": "channel-lark_bot-1",
+                "message_id": "om_out_reply_1",
+                "chat_id": "oc_pool",
+                "manager_id": "manager-qa",
+                "direction": "outbound",
+                "route_layer": "outbound_reply",
+                "thread_id": "om_in_1",
+            }
+
+            # Deliver outbound direct send (no _group_message) -> return_id=True captures om_out_1 and records it
+            adapter._correlation_chat["corr-2"] = "oc_pool"
+            send_env = MessageEnvelope.create(
+                source=AgentAddress(agent_type="manager", agent_id="manager-qa"),
+                target=adapter._address,
+                message_type=MessageType.AGENT_REPLY,
+                payload={"text": "Direct send green."},
+                correlation_id="corr-2",
+            )
+            receipt_send = asyncio.run(adapter.deliver(send_env))
+            assert receipt_send.success
+            assert receipt_send.external_id == "om_out_1"
+            assert sent_messages[-1][1] == "【QA Specialist】 Direct send green."
+            assert recorded_routes[-1] == {
+                "channel_id": "channel-lark_bot-1",
+                "message_id": "om_out_1",
+                "chat_id": "oc_pool",
+                "manager_id": "manager-qa",
+                "direction": "outbound",
+                "route_layer": "outbound_reply",
+                "thread_id": None,
+            }
         finally:
             lark_mod.observe_chat = orig_lark_observe
     finally:
@@ -603,3 +636,213 @@ def test_telegram_adapter_multi_manager_outbound_attribution(tmp_path: Path) -> 
         "direction": "outbound",
         "route_layer": "outbound_reply",
     }]
+
+
+def test_registry_route_with_llm_handles_call_ok_call_failed_and_min_run_cap(tmp_path: Path, monkeypatch) -> None:
+    from looper.agents import agent_settings, spawn
+    from looper.agents.channels.registry import ChannelRegistry
+
+    candidates = (
+        chat_router_role.RouterCandidate("manager", "Default", ("default",), "General", is_default=True),
+        chat_router_role.RouterCandidate("manager-qa", "QA", ("qa",), "Testing", is_default=False),
+    )
+    resolved_settings = agent_settings.resolve(agent_settings.AgentType.CHAT_ROUTER, {})
+    captured_caps: list[float] = []
+
+    class FakeBackend:
+        def __init__(self, execution: model_call.Execution) -> None:
+            self._execution = execution
+
+        async def run(self, request: model_call.Request) -> model_call.Execution:
+            assert isinstance(request, model_call.ChildCall)
+            captured_caps.append(request.cap_usd)
+            assert request.cap_usd >= spawn.MIN_RUN_USD
+            return self._execution
+
+    registry = ChannelRegistry(bus=SimpleNamespace(runtime_root=tmp_path), runtime_root=tmp_path)
+    real_run = chat_router_role.run
+
+    # CallOk path
+    ok_backend = FakeBackend(model_call.Execution('{"manager_id": "manager-qa"}', cost_usd=0.002))
+
+    async def fake_run_ok(cands: Any, text: str, **kwargs: Any) -> model_call.CallResult[str]:
+        return await real_run(
+            cands,
+            text,
+            runtime_root=kwargs["runtime_root"],
+            claude_bin=kwargs.get("claude_bin", "claude"),
+            backend=ok_backend,
+            agent_settings=resolved_settings,
+            role_config={"enabled": True, "timeout_seconds": 8},
+        )
+
+    monkeypatch.setattr(chat_router_role, "run", fake_run_ok)
+    assert asyncio.run(registry.route_with_llm(candidates, "run tests")) == "manager-qa"
+    assert captured_caps == [spawn.MIN_RUN_USD]
+
+    # CallFailed path (invalid JSON / runtime failure -> returns None so L4 fails open)
+    fail_backend = FakeBackend(model_call.Execution(None, failure=model_call.CallFailure.TIMEOUT, reason="timed out"))
+
+    async def fake_run_fail(cands: Any, text: str, **kwargs: Any) -> model_call.CallResult[str]:
+        return await real_run(
+            cands,
+            text,
+            runtime_root=kwargs["runtime_root"],
+            claude_bin=kwargs.get("claude_bin", "claude"),
+            backend=fail_backend,
+            agent_settings=resolved_settings,
+            role_config={"enabled": True, "timeout_seconds": 8},
+        )
+
+    monkeypatch.setattr(chat_router_role, "run", fake_run_fail)
+    assert asyncio.run(registry.route_with_llm(candidates, "run tests")) is None
+
+
+def test_registry_load_manager_infos_guards_empty_and_invalidation_generation(monkeypatch) -> None:
+    from looper.agents.channels import registry as registry_mod
+    from looper.agents.channels.registry import ChannelRegistry
+
+    reg = ChannelRegistry(bus=SimpleNamespace())
+    assert asyncio.run(reg.load_manager_infos([])) == {}
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fake_load(ids: Any) -> dict[str, ManagerRouteInfo]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+            return {"manager-qa": ManagerRouteInfo("manager-qa", "Old Name", routing_aliases=("old",))}
+        return {"manager-qa": ManagerRouteInfo("manager-qa", "New Name", routing_aliases=("new",))}
+
+    monkeypatch.setattr(registry_mod, "load_manager_route_infos", fake_load)
+
+    async def exercise() -> None:
+        task = asyncio.create_task(reg.load_manager_infos(["manager-qa"]))
+        await started.wait()
+        # Manager updated mid-flight: invalidation bumps generation so stale fetch cannot populate cache.
+        reg.invalidate_manager_info()
+        release.set()
+        first = await task
+        assert first["manager-qa"].name == "Old Name"
+        assert reg._manager_info_cache is None
+        second = await reg.load_manager_infos(["manager-qa"])
+        assert second["manager-qa"].name == "New Name"
+
+    asyncio.run(exercise())
+
+
+def test_global_settings_blocks_non_operator_mutation_of_chat_router() -> None:
+    from looper.agents.ops import ErrorCode, OpError
+    from looper.agents.v1_domains import global_settings
+
+    ops = {op.operation_id: op for op in global_settings.OPERATIONS}
+    client = SimpleNamespace(kind="client")
+    for op_id, args in (
+        ("roles.update", {"role": "chat_router", "fields": {"enabled": False}}),
+        ("roles.reset_prompt", {"role": "chat_router"}),
+        ("agent_settings.update_role", {"role": "chat_router", "values": {"profile_id": "agent-claude-code-haiku-5-5"}}),
+    ):
+        with pytest.raises(OpError) as exc_impact:
+            asyncio.run(global_settings.impact(None, ops[op_id], args, client, {}))
+        assert exc_impact.value.code is ErrorCode.FORBIDDEN
+        with pytest.raises(OpError) as exc_run:
+            asyncio.run(global_settings.run(None, ops[op_id], args, client, {}))
+        assert exc_run.value.code is ErrorCode.FORBIDDEN
+
+
+def test_lark_rate_limited_bot_and_unsupported_messages_never_invoke_router_or_record_route(tmp_path: Path) -> None:
+    from collections import deque
+    from time import monotonic
+    from looper.agents.channels import lark as lark_mod
+
+    router = AsyncMock(side_effect=AssertionError("L4 router must not run for rate-limited or unsupported events"))
+    recorder = AsyncMock(side_effect=AssertionError("route ledger must not record rate-limited or unsupported events"))
+
+    class FakeTransport:
+        kind = SimpleNamespace(value="bot")
+
+        async def send(self, **_kw: Any) -> str:
+            return "om_unsup"
+
+        async def reply(self, _message_id: str, **_kw: Any) -> str:
+            return "om_unsup_reply"
+
+        async def react(self, _message_id: str) -> None:
+            return None
+
+        def available(self) -> bool:
+            return True
+
+    snapshot = RoutingSnapshot(
+        "channel-lark_bot-1",
+        "manager",
+        False,
+        {"oc_pool": "manager"},
+        pools={
+            "oc_pool": (
+                PoolMember("manager", PoolAccessScope.ALL_ADMITTED, 0, is_default=True),
+                PoolMember("manager-qa", PoolAccessScope.ALL_ADMITTED, 100, is_default=False),
+            )
+        },
+    )
+    adapter = LarkChannelAdapter(
+        channel_type="lark_bot",
+        channel_id="channel-lark_bot-1",
+        transport=FakeTransport(),
+        runtime_root=tmp_path,
+        allowlist=SenderAllowlist("lark", ["ou_member", "cli_other_bot"]),
+        bot_open_id="ou_bot",
+        manager_running=lambda _mid: True,
+        resolve_chat=lambda _ch, cid: snapshot.resolve(cid),
+    )
+    adapter._bus = SimpleNamespace(publish=AsyncMock(), runtime_root=tmp_path)
+    adapter._manager_info_loader = _load_infos
+    adapter._operator_id_loader = AsyncMock(return_value="ou_operator")
+    adapter._route_lookup = AsyncMock(return_value=None)
+    adapter._gate_lookup = AsyncMock(return_value=None)
+    adapter._router_runner = router
+    adapter._route_recorder = recorder
+
+    orig_observe = lark_mod.observe_chat
+    lark_mod.observe_chat = AsyncMock()
+    try:
+        # 1. Unsupported message kind -> returns True without calling router or recording route
+        unsupported = asyncio.run(
+            adapter._prepare_scoped_event({
+                "type": "im.message.receive_v1",
+                "chat_id": "oc_pool",
+                "chat_type": "group",
+                "message_id": "om_unsup_1",
+                "message_type": "sticker",
+                "sender_id": "ou_member",
+                "sender_type": "user",
+                "mentions": [{"id": "ou_bot", "key": "@_user_1", "name": "Bot"}],
+                "content": "{}",
+            })
+        )
+        assert unsupported is True
+
+        # 2. Rate-limited bot -> returns None without calling router or recording route
+        adapter._bot_turns["oc_pool"] = deque([monotonic()] * lark_mod._BOT_TURNS_PER_HOUR)
+        limited = asyncio.run(
+            adapter._prepare_scoped_event({
+                "type": "im.message.receive_v1",
+                "chat_id": "oc_pool",
+                "chat_type": "group",
+                "message_id": "om_bot_limited",
+                "message_type": "text",
+                "sender_id": "cli_other_bot",
+                "sender_type": "app",
+                "mentions": [{"id": "ou_bot", "key": "@_user_1", "name": "Bot"}],
+                "content": "@Bot ambiguous message",
+            })
+        )
+        assert limited is None
+        assert router.await_count == 0
+        assert recorder.await_count == 0
+    finally:
+        lark_mod.observe_chat = orig_observe
