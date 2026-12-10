@@ -591,7 +591,10 @@ def test_max_batch_cap_flushes_immediately_without_waiting(tmp_path, monkeypatch
             await _wait_until(lambda: len(seen) >= 1, timeout=1.0)
             assert time.monotonic() - started < 0.7 * time_scale()
             assert seen[0] == "\n\n".join(f"msg-{i}" for i in range(MAX_COALESCE_MESSAGES))
-            assert set(m.message_id for m in msgs[:MAX_COALESCE_MESSAGES]) <= set(bus.settled)
+            await _wait_until(
+                lambda: {m.message_id for m in msgs[:MAX_COALESCE_MESSAGES]} <= set(bus.settled),
+                timeout=1.0,
+            )
 
             # 6th message runs as a separate turn (wake it with a non-matching message so test stays fast).
             await bus.publish(_lark_msg("other", sender_id="ou_bob", corr="cap-other"))

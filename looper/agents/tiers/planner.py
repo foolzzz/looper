@@ -6388,8 +6388,8 @@ class PlannerAgent:
             # the turn; the next one tries again.
             await self._use_own_session_label(stop_turn=True)
         knowledge = await self._load_knowledge(plan)
-        # A research task's Planner (``research.task_access``) runs with Looper's own server only: no installed item.
-        access = research.task_access(await db_tasks.get_task(self._task_id), AgentType.PLANNER)
+        # A research task's Planner (``research.access_for``) runs with Looper's own server only: no installed item.
+        access = await research.access_for(self._task_id, AgentType.PLANNER)
         self._research = access is not None
         library = EMPTY_LIBRARY if access is not None else await self._load_installed(plan)
         if access is not None and self._research_tree is None:

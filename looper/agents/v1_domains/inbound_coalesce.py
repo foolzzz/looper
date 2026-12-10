@@ -23,7 +23,8 @@ OPERATIONS = (
         "POST",
         "/api/v1/inbound_coalesce/get",
         "Read the inbound message coalescing setting.",
-        "Read the per-session rapid inbound message coalescing setting. It is disabled by default.",
+        "Read the inbound message coalescing setting. Per-session rapid inbound message coalescing is disabled "
+        "by default.",
         _object({}, closed=True),
         VIEW,
         operator_only=True,
@@ -34,9 +35,9 @@ OPERATIONS = (
         "POST",
         "/api/v1/inbound_coalesce/update",
         "Set the inbound message coalescing setting.",
-        "Set the per-session rapid inbound message coalescing setting. On, consecutive plain user messages from "
-        "the same sender in the same chat arriving within window_ms (100..5000, default 1500) combine into one "
-        "Manager turn. Omitted fields stay; null restores the default.",
+        "Set the inbound message coalescing setting. On, consecutive plain user messages from the same sender "
+        "in the same chat arriving within window_ms (100..5000, default 1500) combine into one Manager turn. "
+        "Omitted fields stay; null restores the default.",
         UPDATE,
         VIEW,
         risk="high",
