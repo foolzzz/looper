@@ -366,6 +366,8 @@ class AgyRuntime(RuntimeAdapter):
     # Read-only runs enforce workspace_hooks_refusal pre-spawn and refuse every tool kind outside
     # READ_ONLY_KINDS (read, search) in AgyChannel and AcpResidentSession, recording denials.
     read_only = ReadOnly.PERMISSIONS
+    # agy always loads workspace AGENTS.md and .agents/skills and cannot disable web tools for research tasks.
+    research_ignores_project = False
     # The tokens come with the end of the prompt only; agy reports no money, so a price must be set for a cost.
     streams_usage = False
     runtime_cost_capped = False

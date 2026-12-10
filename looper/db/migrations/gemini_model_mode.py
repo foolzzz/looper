@@ -7,7 +7,7 @@ import asyncpg
 from . import OnlineStep
 
 name = "gemini_model_mode"
-order = pending_order = online_order = 2560
+order = pending_order = online_order = 2590
 
 _TABLE = "model_mode_state"
 _CONSTRAINT = "model_mode_state_active_key_check"
