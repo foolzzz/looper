@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from ... import child_env
 from ..agent_settings import AgentType
@@ -24,7 +24,7 @@ from .pi import (
 from .channel import Fork
 from .runner.channel import RunnerChannel
 from .runner import pi_command
-from .runner.node_probe import NodeProbe, probe_node
+from .runner.node_probe import NodeProbe, NodeProbeStatus, probe_node
 from .runner.session import Descriptor, RunnerSession
 from .runner.supervisor import RunnerSupervisor
 
@@ -265,16 +265,21 @@ def enable(
         unavailable = _opt_out(f"node 22.19+ and {executable} are not both on PATH")
     else:
         probe = probe_node(which=lambda _: node, run=subprocess.run) if node_probe is None else node_probe
-        if probe.timed_out:
-            unavailable = _opt_out("node --version did not finish within 2 seconds")
-        elif probe.error is not None:
-            unavailable = _opt_out(probe.error)
-        elif probe.too_old:
-            unavailable = _opt_out(f"node {probe.raw_version or 'unknown'} is older than 22.19")
-        elif probe.unsupported_23:
-            unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
-        else:
-            unavailable = None
+        match probe.status:
+            case NodeProbeStatus.OK:
+                unavailable = None
+            case NodeProbeStatus.MISSING:
+                unavailable = _opt_out(f"node 22.19+ and {executable} are not both on PATH")
+            case NodeProbeStatus.TIMED_OUT:
+                unavailable = _opt_out("node --version did not finish within 2 seconds")
+            case NodeProbeStatus.ERROR:
+                unavailable = _opt_out(probe.error or "node --version failed")
+            case NodeProbeStatus.TOO_OLD:
+                unavailable = _opt_out(f"node {probe.raw_version or 'unknown'} is older than 22.19")
+            case NodeProbeStatus.UNSUPPORTED_23:
+                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
+            case _:
+                assert_never(probe.status)
         if unavailable is None:
             found = _package_version(pi, _PI_PACKAGE)
             if found is not None and _PI_VERSION.fullmatch(found) is None:

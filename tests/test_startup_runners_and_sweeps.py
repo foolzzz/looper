@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import subprocess
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -71,15 +70,6 @@ def test_parallel_runner_enable_deduplicates_node_probe_and_records_startup_step
     async def fake_owned(**kwargs) -> None:
         observed["runner_supervisors"] = kwargs.get("runner_supervisors")
         observed["runner_setup_seconds"] = kwargs.get("runner_setup_seconds")
-        # Exercise the real _StartupSteps recording logic used in _run_agent_system_watched.
-        started_at = time.monotonic() - 1.5
-        startup = serve._StartupSteps(started_at)
-        before_imports = startup.steps["imports"]
-        setup_s = kwargs["runner_setup_seconds"]
-        startup.steps["imports"] = max(0.0, startup.steps["imports"] - setup_s)
-        startup.steps["runner_supervisors"] = setup_s
-        observed["steps"] = dict(startup.steps)
-        observed["before_imports"] = before_imports
 
     monkeypatch.setattr(serve, "_run_agent_system_owned", fake_owned)
     monkeypatch.setattr(db, "close_pool", AsyncMock())
@@ -101,8 +91,6 @@ def test_parallel_runner_enable_deduplicates_node_probe_and_records_startup_step
     supervisors = observed["runner_supervisors"]
     assert isinstance(supervisors, tuple) and [s.kind for s in supervisors] == ["pi", "dsh"]
     assert isinstance(observed["runner_setup_seconds"], float) and observed["runner_setup_seconds"] >= 0.0
-    assert list(observed["steps"]) == ["imports", "runner_supervisors"]
-    assert observed["steps"]["imports"] <= observed["before_imports"]
 
 
 def test_watched_startup_records_runner_supervisors_in_startup_steps(tmp_path: Path, monkeypatch) -> None:
@@ -149,7 +137,7 @@ def test_enable_async_reuses_supplied_node_probe_without_spawning_node(tmp_path:
     monkeypatch.setattr(pi_runner, "RunnerSupervisor", lambda *a, **kw: SimpleNamespace(name="pi"))
     monkeypatch.setattr(dsh_runner, "RunnerSupervisor", lambda *a, **kw: SimpleNamespace(name="dsh"))
 
-    probe = node_probe.NodeProbe(path="/fake/node", ok=True, raw_version="v22.19.0")
+    probe = node_probe.NodeProbe(status=node_probe.NodeProbeStatus.OK, path="/fake/node", raw_version="v22.19.0")
 
     async def run():
         return await asyncio.gather(
@@ -159,6 +147,123 @@ def test_enable_async_reuses_supplied_node_probe_without_spawning_node(tmp_path:
 
     pi_sup, dsh_sup = asyncio.run(run())
     assert pi_sup is not None and dsh_sup is not None
+
+
+@pytest.mark.parametrize(
+    "which_result,run_outcome,expected_status",
+    [
+        (None, None, node_probe.NodeProbeStatus.MISSING),
+        ("/node", "v22.18.9", node_probe.NodeProbeStatus.TOO_OLD),
+        ("/node", "v23.5.0", node_probe.NodeProbeStatus.UNSUPPORTED_23),
+        ("/node", "timeout", node_probe.NodeProbeStatus.TIMED_OUT),
+        ("/node", "oserror", node_probe.NodeProbeStatus.ERROR),
+        ("/node", "v22.19.0", node_probe.NodeProbeStatus.OK),
+    ],
+)
+def test_node_probe_returns_typed_status(which_result, run_outcome, expected_status) -> None:
+    def fake_run(cmd, **kwargs):
+        if run_outcome == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 2)
+        if run_outcome == "oserror":
+            raise OSError("cannot execute node")
+        return subprocess.CompletedProcess(cmd, 0, stdout=run_outcome)
+
+    result = node_probe.probe_node(which=lambda _: which_result, run=fake_run)
+    assert result.status is expected_status
+
+
+@pytest.mark.parametrize("failure_mode", ["pi_fails_dsh_sdk_succeeds", "dsh_sdk_fails_after_supervisors"])
+def test_runner_startup_partial_failure_settles_siblings_and_stops_created_owners(
+    tmp_path: Path, monkeypatch, failure_mode: str,
+) -> None:
+    from looper.agents.runtimes import dsh_sdk
+
+    events: list[str] = []
+
+    async def stop_item(name: str) -> None:
+        events.append(f"stop:{name}")
+
+    pi_sup = SimpleNamespace(stop=lambda: stop_item("pi"))
+    dsh_sup = SimpleNamespace(stop=lambda: stop_item("dsh"))
+    sdk_mgr = SimpleNamespace(stop=lambda: stop_item("sdk"))
+
+    async def fake_pi_enable(root: Path, executable: str = "pi", *, node_probe=None):
+        if failure_mode == "pi_fails_dsh_sdk_succeeds":
+            raise RuntimeError("pi enable exploded")
+        await asyncio.sleep(0.02)
+        events.append("pi:ready")
+        return pi_sup
+
+    async def fake_dsh_enable(root: Path, *, node_probe=None):
+        await asyncio.sleep(0.02)
+        events.append("dsh:ready")
+        return dsh_sup
+
+    def fake_dsh_sdk_enable(root: Path, *, worker: bool = False):
+        if failure_mode == "dsh_sdk_fails_after_supervisors":
+            raise RuntimeError("dsh_sdk enable exploded")
+        events.append("sdk:ready")
+        return sdk_mgr
+
+    monkeypatch.setattr(pi_runner, "configured_executable", AsyncMock(return_value="pi"))
+    monkeypatch.setattr(pi_runner, "enable_async", fake_pi_enable)
+    monkeypatch.setattr(dsh_runner, "enable_async", fake_dsh_enable)
+    monkeypatch.setattr(dsh_sdk, "enable", fake_dsh_sdk_enable)
+    monkeypatch.setattr(
+        node_probe,
+        "probe_node_async",
+        AsyncMock(return_value=node_probe.NodeProbe(status=node_probe.NodeProbeStatus.OK, path="/node")),
+    )
+    owned = AsyncMock()
+    monkeypatch.setattr(serve, "_run_agent_system_owned", owned)
+
+    config = ops_config.OpsConfig(
+        runtime_root=tmp_path,
+        path=tmp_path / ops_config.FILE,
+        pi_runtime="runner",
+        dsh_runtime="sdk",
+        dsh_sdk_worker="on",
+    )
+    expected_msg = (
+        "pi enable exploded" if failure_mode == "pi_fails_dsh_sdk_succeeds" else "dsh_sdk enable exploded"
+    )
+    with pytest.raises(RuntimeError, match=expected_msg):
+        asyncio.run(serve._run_agent_system(ops=config, runtime_root=tmp_path, work_dir=tmp_path))
+
+    owned.assert_not_awaited()
+    if failure_mode == "pi_fails_dsh_sdk_succeeds":
+        assert "dsh:ready" in events and "sdk:ready" in events
+        assert "stop:dsh" in events and "stop:sdk" in events
+    else:
+        assert "pi:ready" in events and "dsh:ready" in events
+        assert "stop:pi" in events and "stop:dsh" in events
+        assert "stop:sdk" not in events
+
+
+def test_pi_runtime_conflict_settles_node_probe_before_raising(tmp_path: Path, monkeypatch) -> None:
+    probe_settled = False
+
+    async def slow_probe():
+        nonlocal probe_settled
+        await asyncio.sleep(0.03)
+        probe_settled = True
+        return node_probe.NodeProbe(status=node_probe.NodeProbeStatus.OK, path="/node")
+
+    async def conflict(url: str) -> str:
+        raise pi_runner.PiRuntimeConflict("conflicting pi executables (/a/pi, /b/pi)")
+
+    monkeypatch.setattr(pi_runner, "configured_executable", conflict)
+    monkeypatch.setattr(node_probe, "probe_node_async", slow_probe)
+    config = ops_config.OpsConfig(
+        runtime_root=tmp_path,
+        path=tmp_path / ops_config.FILE,
+        pi_runtime="runner",
+        dsh_runtime="cli",
+    )
+    with pytest.raises(serve.StartupCheckFailed, match="/a/pi, /b/pi"):
+        asyncio.run(serve._run_agent_system(ops=config, runtime_root=tmp_path, work_dir=tmp_path))
+
+    assert probe_settled is True
 
 
 def _patch_startup_until_settings(monkeypatch, tmp_path: Path) -> None:
@@ -249,6 +354,14 @@ def test_parallel_settings_load_converts_value_error_to_startup_check_failed(
     tmp_path: Path, monkeypatch,
 ) -> None:
     _patch_startup_until_settings(monkeypatch, tmp_path)
+    sibling_settled = False
+
+    async def slow_sibling() -> None:
+        nonlocal sibling_settled
+        await asyncio.sleep(0.03)
+        sibling_settled = True
+
+    monkeypatch.setattr(persona, "load", slow_sibling)
     monkeypatch.setattr(
         task_conversations_settings,
         "load",
@@ -259,6 +372,8 @@ def test_parallel_settings_load_converts_value_error_to_startup_check_failed(
     )
     with pytest.raises(serve.StartupCheckFailed, match="invalid task_conversations setting"):
         asyncio.run(serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path, skip_backup=True))
+
+    assert sibling_settled is True
 
 
 def test_startup_sweeps_run_filesystem_scans_off_the_event_loop(tmp_path: Path, monkeypatch) -> None:

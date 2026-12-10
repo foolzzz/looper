@@ -8,10 +8,9 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-import re
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from ... import child_env
 from ..agent_settings import AgentType
@@ -27,7 +26,7 @@ from .channel import Fork
 from .dsh import DshRuntime
 from .runner import dsh_command
 from .runner.channel import RunnerChannel
-from .runner.node_probe import NodeProbe, probe_node
+from .runner.node_probe import NodeProbe, NodeProbeStatus, probe_node
 from .runner.session import Descriptor, RunnerSession
 from .runner.supervisor import RunnerSupervisor
 
@@ -292,17 +291,22 @@ def enable(runtime_root: Path, *, node_probe: NodeProbe | None = None) -> Runner
         unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
     else:
         probe = probe_node(which=lambda _: node, run=subprocess.run) if node_probe is None else node_probe
-        if probe.timed_out:
-            unavailable = _opt_out(
-                "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
-        elif probe.error is not None:
-            unavailable = _opt_out(probe.error)
-        elif probe.too_old:
-            unavailable = _opt_out(f"node 22.19+ is required (found {probe.raw_version or 'unknown'})")
-        elif probe.unsupported_23:
-            unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
-        else:
-            unavailable = None
+        match probe.status:
+            case NodeProbeStatus.OK:
+                unavailable = None
+            case NodeProbeStatus.MISSING:
+                unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
+            case NodeProbeStatus.TIMED_OUT:
+                unavailable = _opt_out(
+                    "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
+            case NodeProbeStatus.ERROR:
+                unavailable = _opt_out(probe.error or "node --version failed")
+            case NodeProbeStatus.TOO_OLD:
+                unavailable = _opt_out(f"node 22.19+ is required (found {probe.raw_version or 'unknown'})")
+            case NodeProbeStatus.UNSUPPORTED_23:
+                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
+            case _:
+                assert_never(probe.status)
         if unavailable is None:
             found = _package_version(dsh_bin, _DSH_PACKAGE)
             if found is not None and found != _DSH_VERSION:

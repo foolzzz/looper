@@ -1019,6 +1019,7 @@ async def _run_agent_system(
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
     sdk_manager = None
     runner_setup_seconds: float | None = None
+    supervisors_owned = False
     try:
         if runner_supervisor is None:
             want_pi = ops.pi_runtime == "runner"
@@ -1039,13 +1040,18 @@ async def _run_agent_system(
                 pi_executable: str = pi_runner.PiRuntime.default_executable
                 shared_node: NodeProbe | None = None
                 if want_pi and need_node_probe:
-                    try:
-                        pi_executable, shared_node = await asyncio.gather(
-                            pi_runner.configured_executable(ops.database_url),
-                            probe_node_async(),
-                        )
-                    except pi_runner.PiRuntimeConflict as exc:
-                        raise StartupCheckFailed(str(exc)) from exc
+                    pi_result, node_result = await asyncio.gather(
+                        pi_runner.configured_executable(ops.database_url),
+                        probe_node_async(),
+                        return_exceptions=True,
+                    )
+                    if isinstance(pi_result, pi_runner.PiRuntimeConflict):
+                        raise StartupCheckFailed(str(pi_result)) from pi_result
+                    if isinstance(pi_result, BaseException):
+                        raise pi_result
+                    if isinstance(node_result, BaseException):
+                        raise node_result
+                    pi_executable, shared_node = pi_result, node_result
                 elif want_pi:
                     try:
                         pi_executable = await pi_runner.configured_executable(ops.database_url)
@@ -1054,14 +1060,17 @@ async def _run_agent_system(
                 elif need_node_probe:
                     shared_node = await probe_node_async()
 
+                dsh_worker_supervisor: RunnerSupervisor | None = None
+
                 async def _enable_dsh() -> RunnerSupervisor | None:
-                    nonlocal sdk_manager
+                    nonlocal sdk_manager, dsh_worker_supervisor
                     if want_dsh_runner:
                         return await dsh_runner.enable_async(runtime_root, node_probe=shared_node)
                     from .runtimes.dsh_sdk import enable as enable_dsh_sdk
                     worker = ops.dsh_sdk_worker == "on"
                     sup = (await dsh_runner.enable_async(runtime_root, node_probe=shared_node)
                            if worker else None)
+                    dsh_worker_supervisor = sup
                     sdk_manager = await asyncio.to_thread(enable_dsh_sdk, runtime_root, worker=worker)
                     return sup
 
@@ -1070,9 +1079,17 @@ async def _run_agent_system(
                     tasks.append(pi_runner.enable_async(runtime_root, pi_executable, node_probe=shared_node))
                 if want_dsh_runner or want_dsh_sdk:
                     tasks.append(_enable_dsh())
-                for supervisor in await asyncio.gather(*tasks):
-                    if supervisor is not None:
-                        supervisors.append(supervisor)
+                first_error: BaseException | None = None
+                for result in await asyncio.gather(*tasks, return_exceptions=True):
+                    if isinstance(result, BaseException):
+                        if first_error is None:
+                            first_error = result
+                    elif result is not None:
+                        supervisors.append(result)
+                if dsh_worker_supervisor is not None and dsh_worker_supervisor not in supervisors:
+                    supervisors.append(dsh_worker_supervisor)
+                if first_error is not None:
+                    raise first_error
                 runner_setup_seconds = time.monotonic() - runner_started
         if runner_setup_seconds is not None:
             kwargs["runner_setup_seconds"] = runner_setup_seconds
@@ -1084,11 +1101,16 @@ async def _run_agent_system(
             ownership.push_async_callback(close_pool)
             for supervisor in supervisors:
                 ownership.push_async_callback(supervisor.stop)
+            supervisors_owned = True
             await _run_agent_system_owned(**kwargs, runner_supervisors=tuple(supervisors), ownership=ownership)
             ownership.pop_all()  # The normal shutdown already stopped these owners and closed the database.
     finally:
-        if sdk_manager is not None:
-            await sdk_manager.stop()
+        async with contextlib.AsyncExitStack() as cleanup:
+            if sdk_manager is not None:
+                cleanup.push_async_callback(sdk_manager.stop)
+            if not supervisors_owned:
+                for supervisor in supervisors:
+                    cleanup.push_async_callback(supervisor.stop)
 
 
 async def _run_agent_system_owned(
@@ -1450,7 +1472,7 @@ async def _run_agent_system_watched(
             try:
                 from . import lanes_settings, session_tools_settings, task_conversations_settings
                 from .channels import down_alert_settings
-                await asyncio.gather(
+                results = await asyncio.gather(
                     scheduler_settings.load(),
                     waits.load(),
                     chat_settings.load(),
@@ -1462,7 +1484,11 @@ async def _run_agent_system_watched(
                     host_admission.initialize(),
                     persona.load(),
                     down_alert_settings.load(),
+                    return_exceptions=True,
                 )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await git_confinement.report_unconfined()
             except ValueError as exc:

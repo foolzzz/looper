@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 import re
 import shutil
 import subprocess
@@ -12,16 +13,24 @@ from typing import Any
 _NODE_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
 
+class NodeProbeStatus(StrEnum):
+    """Typed outcome of probing ``node`` on PATH and checking its version."""
+
+    OK = "ok"
+    MISSING = "missing"
+    TOO_OLD = "too_old"
+    UNSUPPORTED_23 = "unsupported_23"
+    TIMED_OUT = "timed_out"
+    ERROR = "error"
+
+
 @dataclass(frozen=True)
 class NodeProbe:
     """Result of locating ``node`` on PATH and checking its version."""
 
-    path: str | None
-    ok: bool = False
+    status: NodeProbeStatus
+    path: str | None = None
     raw_version: str = ""
-    too_old: bool = False
-    unsupported_23: bool = False
-    timed_out: bool = False
     error: str | None = None
 
 
@@ -35,20 +44,20 @@ def probe_node(
     execute = subprocess.run if run is None else run
     node = resolve("node")
     if not node:
-        return NodeProbe(path=None)
+        return NodeProbe(status=NodeProbeStatus.MISSING)
     try:
         result = execute([node, "--version"], capture_output=True, text=True, timeout=2, check=True)
     except subprocess.TimeoutExpired:
-        return NodeProbe(path=node, timed_out=True)
+        return NodeProbe(status=NodeProbeStatus.TIMED_OUT, path=node)
     except (OSError, subprocess.SubprocessError) as exc:
-        return NodeProbe(path=node, error=str(exc))
+        return NodeProbe(status=NodeProbeStatus.ERROR, path=node, error=str(exc))
     raw = (result.stdout or "").strip()
     match = _NODE_VERSION.fullmatch(raw)
     if match is None or tuple(map(int, match.groups())) < (22, 19, 0):
-        return NodeProbe(path=node, raw_version=raw, too_old=True)
+        return NodeProbe(status=NodeProbeStatus.TOO_OLD, path=node, raw_version=raw)
     if (23, 0, 0) <= tuple(map(int, match.groups())) < (23, 6, 0):
-        return NodeProbe(path=node, raw_version=raw, unsupported_23=True)
-    return NodeProbe(path=node, ok=True, raw_version=raw)
+        return NodeProbe(status=NodeProbeStatus.UNSUPPORTED_23, path=node, raw_version=raw)
+    return NodeProbe(status=NodeProbeStatus.OK, path=node, raw_version=raw)
 
 
 async def probe_node_async(
