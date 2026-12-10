@@ -572,8 +572,9 @@ def test_manager_tool_list_is_switch_gated_by_browser_enabled(off: str) -> None:
     # Static catalogs stay identical so default-off and non-operator callers never see browser tools.
     assert _tool_surface() == off_surface
     on_names = {tool.name for tool in optional_capabilities.manager_browser_tools()}
-    assert {"browser_open", "browser_snapshot", "browser_click", "browser_fill", "browser_confirm", "browser_status"} <= on_names
-    assert len(on_names) == 13
+    assert {"browser_open", "browser_snapshot", "browser_click", "browser_fill", "browser_status"} <= on_names
+    assert "browser_confirm" not in on_names
+    assert len(on_names) == 12
     planner_names = {tool.name for tool in optional_capabilities.task_browser_tools_for("planner")}
     assert "browser_snapshot" in planner_names and "browser_click" not in planner_names
 

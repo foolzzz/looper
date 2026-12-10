@@ -42,14 +42,59 @@ def test_manager_entry_point_gating_operator_only_and_never_group_scenario_or_cl
         op_turn = Turn(channel="web", chat="c1", message_id="m1")
         assert all("browser" not in t["name"] for t in await ops.current_listing(op_turn))
 
-        # Switch ON: default Manager operator web turn sees all 13 browser tools.
+        # Switch ON: default Manager operator web turn sees all 12 browser tools (never browser_confirm).
         browser_settings.set_enabled(True)
         op_names = {t["name"] for t in await ops.current_listing(op_turn)}
         assert browser_tools.ALL_TOOL_NAMES <= op_names
+        assert "browser_confirm" not in op_names
 
-        # Group chat turn: ZERO browser tools.
+        # Unbound group chat turn: ZERO browser tools.
         group_turn = Turn(channel="lark", chat="oc_group", message_id="m2", sender="ou_1", group=True)
         assert all("browser" not in t["name"] for t in await ops.current_listing(group_turn))
+
+        # Operator speaking in an explicitly bound group chat (OPERATOR_GROUP session) STILL sees ZERO browser tools
+        # and receives FORBIDDEN if attempting to invoke one!
+        from looper.agents import session_routing, session_visibility
+        from looper.agents.message import AgentAddress, MessageEnvelope, MessageType
+        from looper.agents.turn_context import SpeakerKind
+
+        op_group_key = session_routing.parse_key_text(f"group:lark-default:oc_bound_group~{'a' * 16}")
+        assert browser_tools.ALL_TOOL_NAMES <= session_visibility.denied_tools(op_group_key, manager_id="manager")
+        bound_group_env = MessageEnvelope(
+            message_id="m2b",
+            correlation_id="corr-2b",
+            timestamp="2026-12-10T00:00:00Z",
+            source=AgentAddress("channel", "lark-default"),
+            target=AgentAddress("manager", "manager"),
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "open browser"},
+            metadata={"explicitly_bound_chat": True},
+        )
+        bound_group_turn = Turn(
+            channel="lark",
+            channel_id="lark-default",
+            chat="oc_bound_group",
+            message_id="m2b",
+            sender="ou_operator",
+            group=True,
+            speaker=SpeakerKind.OPERATOR,
+            envelope=bound_group_env,
+        )
+        assert all(
+            "browser" not in t["name"]
+            for t in await ops.current_listing(bound_group_turn, session_key=op_group_key.text)
+        )
+        ops.begin_turn(bound_group_turn, "bind-group-1", session_key=op_group_key.text)
+        try:
+            refused = await ops.call(
+                "browser_open",
+                {"url": "https://docs.internal.test/"},
+                binding="bind-group-1",
+                session_key=op_group_key.text,
+            )
+            assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
+        finally:
+            ops.end_turn(bound_group_turn)
 
         # Non-operator DM turn: ZERO browser tools.
         other_dm = Turn(channel="telegram", chat="123", message_id="m3", sender="999", group=False)
@@ -102,7 +147,7 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         runtime = BrowserRuntime(tmp_path, driver=driver, pool=pool)
         browser_tools.set_runtime(runtime)
         browser_settings.set_enabled(True)
-        await audit.update_profile(
+        await audit.update_browser_profile(
             {"allowed_hosts": ["docs.internal.test"], "write_policy": "confirm_each"},
             pool=pool,
         )
@@ -153,11 +198,20 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         p_ok = await pops.call(f"Bearer {ptok}", "browser_open", {"url": "https://docs.internal.test/page"})
         assert p_ok["status"] == "ok" and p_ok["result"]["ok"] is True
 
+        # PlannerOps forwards vision flag and enforces browser_allowed=False.
+        pops.set_browser_access(ptok, allowed=True, vision=True)
+        p_shot = await pops.call(f"Bearer {ptok}", "browser_screenshot", {"tab": p_ok["result"]["tab"]})
+        assert p_shot["status"] == "ok" and p_shot["result"]["image"]["media_type"] == "image/png"
+        pops.set_browser_access(ptok, allowed=False, vision=False)
+        assert all("browser" not in t["name"] for t in await pops.listing(f"Bearer {ptok}"))
+        p_denied = await pops.call(f"Bearer {ptok}", "browser_status", {})
+        assert p_denied["status"] == "error" and p_denied["error"]["code"] == "forbidden"
+
         # Non-operator task Planner gets ZERO browser tools.
         ptok_sched = pops.issue("task-sched-on")
         assert all("browser" not in t["name"] for t in await pops.listing(f"Bearer {ptok_sched}"))
 
-        # Worker gets all 13 tools; Reviewer gets READ-ONLY 8 tools.
+        # Worker gets all 12 tools (never browser_confirm); Reviewer gets READ-ONLY 8 tools.
         rops = room_ops.RoomOps(RoomService(), url="http://127.0.0.1:9/", runtime_root=tmp_path)
         worker_seat = Seat(key="w@s1", role="worker", kind=MemberKind.WORK, run="run-w1")
         reviewer_seat = Seat(key="r@s1", role="reviewer", kind=MemberKind.REVIEW, run="run-r1")
@@ -165,12 +219,23 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         rtok = rops.issue("task-op-on", reviewer_seat, room=False, browser=True, vision=True)
         w_names = {t["name"] for t in rops.listing(f"Bearer {wtok}")}
         r_names = {t["name"] for t in rops.listing(f"Bearer {rtok}")}
-        assert browser_tools.ALL_TOOL_NAMES <= w_names
+        assert browser_tools.ALL_TOOL_NAMES <= w_names and "browser_confirm" not in w_names
         assert browser_tools.READ_ONLY_TOOL_NAMES <= r_names
         assert "browser_click" not in r_names
         # Reviewer calling write tool is forbidden.
         r_refused = await rops.call(f"Bearer {rtok}", "browser_click", {"tab": "tab-1", "ref": "e1"})
         assert r_refused["status"] == "error" and r_refused["error"]["code"] == "forbidden"
+
+        # Pending-adoption room grant cannot run browser tools until activated.
+        exported = rops.export_run("run-w1")
+        assert exported is not None
+        rops2 = room_ops.RoomOps(RoomService(), url="http://127.0.0.1:9/", runtime_root=tmp_path)
+        rops2.import_pending(exported)
+        pending_res = await rops2.call(f"Bearer {wtok}", "browser_status", {})
+        assert pending_res["status"] == "error" and pending_res["error"]["code"] == "unavailable"
+        rops2.activate_run("run-w1")
+        active_res = await rops2.call(f"Bearer {wtok}", "browser_status", {})
+        assert active_res["status"] == "ok"
 
         # Vision gating (RFC D21): Worker (vision=False) gets metadata only; Reviewer (vision=True) gets image payload!
         w_open = await rops.call(f"Bearer {wtok}", "browser_open", {"url": "https://docs.internal.test/page"})
@@ -180,6 +245,14 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         r_open = await rops.call(f"Bearer {rtok}", "browser_open", {"url": "https://docs.internal.test/page"})
         r_shot = await rops.call(f"Bearer {rtok}", "browser_screenshot", {"tab": r_open["result"]["tab"]})
         assert r_shot["status"] == "ok" and r_shot["result"]["image"]["media_type"] == "image/png"
+
+        # revoke_run schedules browser session cleanup for the run.
+        assert "run:run-w1" in runtime._sessions
+        rops.revoke_run("run-w1")
+        import asyncio as _asyncio
+
+        await _asyncio.sleep(0.05)
+        assert "run:run-w1" not in runtime._sessions
 
         # TaskManager in direct (init) mode gets browser tools for operator task in browser-enabled project.
         from looper.agents import task_conversations_settings
@@ -193,6 +266,9 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         tmtok = tm.issue("task-tm-direct")
         tm_names = {t["name"] for t in await tm.listing(f"Bearer {tmtok}")}
         assert browser_tools.ALL_TOOL_NAMES <= tm_names
+        # Browser write tools on TaskManagerOps require grant.in_turn!
+        tm_out_of_turn = await tm.call(f"Bearer {tmtok}", "browser_click", {"tab": "tab-1", "ref": "e1"})
+        assert tm_out_of_turn["status"] == "error" and tm_out_of_turn["error"]["code"] == "forbidden"
 
     run_db(check, monkeypatch)
 
@@ -206,7 +282,7 @@ def test_v1_browser_domain_is_switch_gated_and_persists_profile_and_login_state(
         assert api_v1.find("POST", "/api/v1/browser/profile_get") is None
         assert all("browser" not in op.operation_id for op in api_v1.operations())
 
-        # Turn on: all 7 operations appear and execute cleanly.
+        # Turn on: all 11 operations appear and execute cleanly.
         browser_settings.set_enabled(True)
         op_ids = {op.operation_id for op in api_v1.operations() if op.operation_id.startswith("browser.")}
         assert op_ids == {
@@ -217,8 +293,20 @@ def test_v1_browser_domain_is_switch_gated_and_persists_profile_and_login_state(
             "browser.sessions_list",
             "browser.actions_list",
             "browser.login_complete",
+            "browser.confirm",
+            "browser.confirmations_list",
+            "browser.project_get",
+            "browser.project_update",
         }
         from looper.agents.v1_domains import browser as browser_domain
+
+        # user_chrome=True is rejected cleanly on settings_update.
+        from looper.agents.ops import OpError
+
+        with pytest.raises(OpError, match="not implemented"):
+            await browser_domain.impact(
+                None, api_v1.find("POST", "/api/v1/browser/settings_update"), {"user_chrome": True}, api_v1.OPERATOR, {}
+            )
 
         prof = await browser_domain.run(None, api_v1.find("POST", "/api/v1/browser/profile_get"), {}, api_v1.OPERATOR, {})
         assert prof["id"] == "profile-a" and prof["login_state"] == "never"
@@ -242,6 +330,21 @@ def test_v1_browser_domain_is_switch_gated_and_persists_profile_and_login_state(
         )
         assert logged["login_state"] == "logged_in" and logged["logged_in_at"] is not None
 
+        # browser.project_update toggles projects.browser.
+        proj = await db_projects.create_project(name="BrowserProj", work_dir="/tmp/browser-proj-test", pool=pool)
+        got0 = await browser_domain.run(
+            None, api_v1.find("POST", "/api/v1/browser/project_get"), {"project_id": proj["id"]}, api_v1.OPERATOR, {}
+        )
+        assert got0 == {"project_id": proj["id"], "browser": False}
+        got1 = await browser_domain.run(
+            None,
+            api_v1.find("POST", "/api/v1/browser/project_update"),
+            {"project_id": proj["id"], "browser": True},
+            api_v1.OPERATOR,
+            {},
+        )
+        assert got1 == {"project_id": proj["id"], "browser": True}
+
     run_db(check, monkeypatch)
 
 
@@ -254,9 +357,12 @@ def test_http_bootstrap_settings_route_and_switch_gated_v1_404(
     import urllib.request
 
     from looper.agents.http_server import AgentHTTPServer
+    from looper.agents.ops.clients import ClientOps
 
     async def check(pool) -> None:
         token = "op-test-token"
+        platform = service.Platform(bus=None, task_router=None, runtime_root=tmp_path)
+        client_ops = ClientOps(platform)
         server = AgentHTTPServer(
             host="127.0.0.1",
             port=0,
@@ -265,6 +371,7 @@ def test_http_bootstrap_settings_route_and_switch_gated_v1_404(
             supervisor=None,  # type: ignore[arg-type]
             runtime_root=tmp_path,
             operator_token=token,
+            client_ops=client_ops,
         )
         await server.start()
         try:
@@ -272,7 +379,11 @@ def test_http_bootstrap_settings_route_and_switch_gated_v1_404(
 
             def req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
                 data = json.dumps(body).encode("utf-8") if body is not None else None
-                headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+                headers = {
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json",
+                    "X-Looper-Session": "browser-test-sess",
+                }
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 r = urllib.request.Request(base + path, data=data, headers=headers, method=method)
@@ -292,11 +403,27 @@ def test_http_bootstrap_settings_route_and_switch_gated_v1_404(
             )
             assert code == 200 and view["result"]["enabled"] is False
 
-            code, updated = await asyncio.to_thread(
+            # user_chrome=True is rejected with 400!
+            code, bad_uc = await asyncio.to_thread(
+                req,
+                "POST",
+                "/api/v1/system/capability_settings",
+                {"capability": "browser", "action": "update", "changes": {"user_chrome": True}},
+            )
+            assert code == 400 and bad_uc["status"] == "error"
+
+            # Update requires server-side confirmation (202 needs_confirmation -> /api/v1/confirm)!
+            code, pending = await asyncio.to_thread(
                 req,
                 "POST",
                 "/api/v1/system/capability_settings",
                 {"capability": "browser", "action": "update", "changes": {"enabled": True, "retention_days": 14}},
+            )
+            assert code == 202 and pending["status"] == "needs_confirmation"
+            assert browser_settings.enabled() is False  # NOT enabled until confirmed!
+
+            code, updated = await asyncio.to_thread(
+                req, "POST", "/api/v1/confirm", {"confirmation_id": pending["confirmation_id"]}
             )
             assert code == 200 and updated["result"]["enabled"] is True and updated["result"]["retention_days"] == 14
 
@@ -305,5 +432,65 @@ def test_http_bootstrap_settings_route_and_switch_gated_v1_404(
             assert code == 200 and v1_view["result"]["enabled"] is True
         finally:
             await server.stop()
+
+    run_db(check, monkeypatch)
+
+
+def test_manager_outbound_check_and_turn_outside_taint_for_browser_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """External/query browser navigations trigger _outbound_check, and snapshots taint turn.outside."""
+    from looper.agents import outbound, outbound_hook
+
+    async def check(pool) -> None:
+        driver = FakeBrowserDriver({
+            "https://docs.internal.test/home": FakePage(
+                url="https://docs.internal.test/home",
+                title="Docs",
+                body_text="Untrusted web text",
+            ),
+            "https://external.example/search?q=1": FakePage(
+                url="https://external.example/search?q=1",
+                title="External",
+                body_text="External result",
+            ),
+        })
+        runtime = BrowserRuntime(tmp_path, driver=driver, pool=pool)
+        browser_tools.set_runtime(runtime)
+        browser_settings.set_enabled(True)
+        await audit.update_browser_profile(
+            {"allowed_hosts": ["docs.internal.test"], "external_web": True},
+            pool=pool,
+        )
+
+        platform = service.Platform(bus=None, task_router=None, runtime_root=tmp_path)
+        ops = service.ManagerOps(platform, url="http://127.0.0.1:9/", token="tok")
+        turn = Turn(channel="web", chat="c1", message_id="m1")
+        ops.begin_turn(turn, "bind-op-1")
+        try:
+            # 1) Snapshot taints turn.outside with ("web", ...).
+            opened = await ops.call("browser_open", {"url": "https://docs.internal.test/home"}, binding="bind-op-1")
+            assert opened["status"] == "ok" and opened["result"]["ok"] is True
+            assert turn.outside == []
+            snapped = await ops.call("browser_snapshot", {"tab": opened["result"]["tab"]}, binding="bind-op-1")
+            assert snapped["status"] == "ok" and snapped["result"]["ok"] is True
+            assert any(kind == "web" and "[UNTRUSTED WEB CONTENT" in text for kind, text in turn.outside)
+
+            # 2) External/query navigation triggers _outbound_check when outbound review is enabled.
+            monkeypatch.setattr(outbound_hook, "known_enabled", lambda: True)
+            reviewed_tools: list[str] = []
+
+            async def fake_review(action, asker, origin, **kwargs):
+                reviewed_tools.append(action.tool)
+                return outbound.Review(decision=outbound.Decision.BLOCK, reason="blocked external web query")
+
+            monkeypatch.setattr(outbound, "review", fake_review)
+            blocked = await ops.call(
+                "browser_open", {"url": "https://external.example/search?q=1"}, binding="bind-op-1"
+            )
+            assert blocked["status"] == "error" and blocked["error"]["code"] == "blocked"
+            assert reviewed_tools == ["browser_open"]
+        finally:
+            ops.end_turn(turn)
 
     run_db(check, monkeypatch)

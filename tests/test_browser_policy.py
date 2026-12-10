@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from looper.agents.action_levels import ActionLevel
@@ -231,3 +233,58 @@ def test_snapshot_redacts_passwords_fences_untrusted_text_and_caps_length() -> N
     big, big_trunc = fence_web_content("A" * 25_000, url="https://app.internal.test/big", max_chars=99_999)
     assert big_trunc is True
     assert f"[truncated to {MAX_SNAPSHOT_CHARS} chars]" in big
+
+
+def test_validate_ref_rejects_css_injection_and_redact_select_secrets() -> None:
+    from looper.agents.browser.policy import validate_ref
+
+    assert validate_ref("e1") == "e1"
+    assert validate_ref("e42") == "e42"
+    for bad in ("", "e0", "e-1", "1", "e1\"], input", "e1[type=password]", "[data-looper-ref=e1]", "e1\n", None):
+        with pytest.raises(ValueError):
+            validate_ref(bad)
+
+    secret_select = ElementFacts(
+        ref="e1", role="combobox", tag="select", name="API Secret Key", autocomplete="one-time-code"
+    )
+    redacted = redact_arguments(
+        "browser_select",
+        {"tab": "tab-1", "ref": "e1", "value": "otp-998877"},
+        {"e1": secret_select},
+    )
+    assert redacted["value"] == REDACTED
+
+
+def test_claude_code_read_deny_rules_for_browser_profile_and_default_off_byte_identical(tmp_path: Path) -> None:
+    import json
+
+    from looper.agents import claude_cli
+    from looper.agents.ops import optional_capabilities
+
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    settings_dir = tmp_path / "settings"
+
+    # Empty read_deny produces the exact baseline isolation_args.
+    baseline = claude_cli.isolation_args(cwd, settings_dir=settings_dir)
+    with_empty = claude_cli.isolation_args(cwd, settings_dir=settings_dir, read_deny=())
+    assert baseline == with_empty
+
+    # Non-empty read_deny adds permissions.deny rules for browser/profile-a and clears --setting-sources.
+    deny_paths = optional_capabilities.browser_profile_deny_paths(tmp_path)
+    assert len(deny_paths) == 1
+    args = claude_cli.isolation_args(cwd, settings_dir=settings_dir, read_deny=deny_paths)
+    assert args[args.index("--setting-sources") + 1] == ""
+    settings_path = Path(args[args.index("--settings") + 1])
+    payload = json.loads(settings_path.read_text(encoding="utf-8"))
+    deny_rules = payload["permissions"]["deny"]
+    profile_path = str((tmp_path / "browser" / "profile-a").resolve())
+    assert f"Read(/{profile_path}/**)" in deny_rules
+    assert f"Grep(/{profile_path}/**)" in deny_rules
+    assert f"Glob(/{profile_path}/**)" in deny_rules
+
+    # Only claude_code supports path-deny isolation for task browser access.
+    assert optional_capabilities.runtime_supports_browser_path_deny("claude_code") is True
+    assert optional_capabilities.runtime_supports_browser_path_deny("codex") is False
+    assert optional_capabilities.runtime_supports_browser_path_deny("cursor") is False
+    assert optional_capabilities.runtime_supports_browser_path_deny("acp") is False
