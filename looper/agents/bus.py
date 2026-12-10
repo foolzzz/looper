@@ -462,8 +462,8 @@ class MessageBus:
     def mark_send_returned(self) -> None:
         """Settle every send that has returned and not yet been settled. No await: a signal handler can call it.
 
-        Startup compaction can clear the in-memory delivered set. The ids stay in ``_sent_during_shutdown`` so
-        ``shutdown`` marks them again after that compaction releases the journal lock.
+        The ids stay in ``_sent_during_shutdown`` until the write-through batch flushes (``_clear_settled_state``
+        clears them on success); if that write fails, ``shutdown`` retries them before compacting.
         """
         self._save_reply_parts = True
         if not self._send_returned:
@@ -483,11 +483,15 @@ class MessageBus:
         if _journaled(envelope):
             await self._journal.mark_delivered_async(envelope.message_id)
 
+    async def _drain_settling(self) -> None:
+        while pending := tuple(task for task in self._settling if not task.done()):
+            await asyncio.gather(*(asyncio.shield(task) for task in pending), return_exceptions=True)
+        self._settling.difference_update(task for task in tuple(self._settling) if task.done())
+
     async def wait_for_delivered(self) -> None:
         """Barrier for a reader of ``undelivered``: return once every delivered mark queued so far has run, including
         ``settle_soon`` write-through batches and ``settle_handled`` writes."""
-        while self._settling:
-            await asyncio.gather(*tuple(self._settling), return_exceptions=True)
+        await self._drain_settling()
         await self._journal.wait_for_writes()
 
     async def _journal_io(self, operation: Callable[..., _T], *args: Any) -> _T:
@@ -738,8 +742,7 @@ class MessageBus:
                 # A barrier is required even before start: channels can publish
                 # during startup, and cancelled publishers may still be writing.
                 await self._journal_io(lambda: None)
-                while self._settling:
-                    await asyncio.gather(*tuple(self._settling), return_exceptions=True)
+                await self._drain_settling()
                 # Retry any settlement batch or returned-send sweep whose earlier mark failed; batches that
                 # already flushed were cleared from both sets and are not rewritten.
                 pending = tuple(dict.fromkeys((*self._failed_settlements, *self._sent_during_shutdown)))

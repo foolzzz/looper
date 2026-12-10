@@ -739,3 +739,72 @@ def test_shutdown_waits_for_cancelled_delivered_write_even_without_start(tmp_pat
         assert not root.exists()
 
     _run(run())
+
+
+def test_wait_for_delivered_and_shutdown_do_not_livelock_on_done_settling_task(tmp_path: Path) -> None:
+    """An already-done task still in ``_settling`` before its done-callback runs must not spin the loop."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        first, second = _user(), _user()
+        await bus.publish(first)
+        await bus.publish(second)
+
+        first_settlement = bus.settle_soon([first.message_id])
+        assert await first_settlement is True
+        first_task = first_settlement._task
+        assert first_task is not None and first_task.done()
+        # Same-tick state: task finished before loop.call_soon ran its _settling.discard callback.
+        bus._settling.add(first_task)
+        asyncio.get_running_loop().call_soon(bus._settling.discard, first_task)
+        assert first_task in bus._settling and first_task.done()
+        async with asyncio.timeout(1.0):
+            await bus.wait_for_delivered()
+        assert first_task not in bus._settling
+
+        second_settlement = bus.settle_soon([second.message_id])
+        assert await second_settlement is True
+        second_task = second_settlement._task
+        assert second_task is not None and second_task.done()
+        bus._settling.add(second_task)
+        asyncio.get_running_loop().call_soon(bus._settling.discard, second_task)
+        assert second_task in bus._settling and second_task.done()
+        async with asyncio.timeout(1.0):
+            await bus.shutdown()
+        assert second_task not in bus._settling
+        assert MessageJournal(tmp_path / ".local" / "agent-bus").undelivered() == []
+
+    _run(run())
+
+
+def test_cancelling_wait_for_delivered_does_not_cancel_inflight_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a caller of ``wait_for_delivered`` shields bus-owned settlement writes."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        envelope = _user()
+        await bus.publish(envelope)
+        entered = threading.Event()
+        release = threading.Event()
+        real = MessageJournal.mark_delivered_many
+
+        def held(self: MessageJournal, ids: Any) -> None:
+            entered.set()
+            assert release.wait(5)
+            real(self, ids)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered_many", held)
+        settlement = bus.settle_soon([envelope.message_id])
+        waiter = asyncio.create_task(bus.wait_for_delivered())
+        await asyncio.to_thread(entered.wait, 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        assert await settlement is True
+        assert _delivered_lines(tmp_path) == [envelope.message_id]
+        await bus.shutdown()
+
+    _run(run())
