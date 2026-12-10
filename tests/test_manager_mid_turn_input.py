@@ -545,11 +545,35 @@ def test_withdrawn_queued_input_is_not_merged(enabled, tmp_path):
 def test_stopped_additions_do_not_replay_if_shutdown_precedes_reply(enabled, tmp_path):
     enabled.setattr(chat_settings, "_stop_enabled", True)
     async def test(rig, pool):
+        import threading
+        from looper.agents.bus import MessageJournal
+        from looper.agents.tiers.manager import StopResult
+
         first = await start_turn(rig)
         second = _web("second")
         await rig.bus.publish(second)
         await until(lambda: bool(rig.main.inputs))
-        await rig.manager.stop_turn(first.message_id, via="dashboard")
+        entered, release = threading.Event(), threading.Event()
+        real_mark = rig.bus.journal.mark_delivered_many
+
+        def gated(ids):
+            entered.set()
+            assert release.wait(5)
+            real_mark(ids)
+
+        enabled.setattr(rig.bus.journal, "mark_delivered_many", gated)
+        stopping = asyncio.create_task(rig.manager.stop_turn(first.message_id, via="dashboard"))
+        await asyncio.to_thread(entered.wait, 5)
+        await asyncio.sleep(0.05)
+        assert not stopping.done()
+        # Before flush, fresh disk journal still sees parent and merged child undelivered.
+        before = {e.message_id for e in MessageJournal(rig.bus.journal._dir).undelivered()}
+        assert first.message_id in before and second.message_id in before
+        release.set()
+        assert await stopping is StopResult.STOPPING
+        # Right after stop_turn returns (before manager.stop / bus.shutdown), fresh disk journal sees both settled.
+        after = {e.message_id for e in MessageJournal(rig.bus.journal._dir).undelivered()}
+        assert first.message_id not in after and second.message_id not in after
         await rig.manager.stop()
         pending = {e.message_id for e in rig.bus.journal.undelivered()}
         assert first.message_id not in pending and second.message_id not in pending

@@ -175,3 +175,75 @@ def test_stopping_a_followup_that_waits_is_answered_stopped_without_an_error(ena
             await rig.close()
 
     run_db(test, enabled, timeout=90)
+
+
+@pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
+def test_hard_restart_after_confirmed_stop_does_not_replay_started_or_queued_inputs(enabled, tmp_path):  # noqa: F811
+    """After stop_turn confirms, a fresh Manager on the same disk (no bus.shutdown) replays neither a started
+    un-consumed parent, an un-consumed queued input, nor a consumed control."""
+    _settings(enabled, stop=True)
+
+    async def test(pool):
+        # Part 1: started un-consumed parent + queued un-consumed child, stopped and hard-restarted without shutdown.
+        dir_a = tmp_path / "unconsumed"
+        dir_a.mkdir()
+        rig_a, resident_a, _ = _manager_rig(dir_a, NATIVE_B)
+        await rig_a.start()
+        try:
+            started = _web("started-unconsumed")
+            await rig_a.bus.publish(started)
+            await until(lambda: (dir_a / "ready").exists() and resident_a._user_turn is not None
+                        and resident_a._user_turn.started)
+            queued_a = _web("queued-unconsumed")
+            await rig_a.bus.publish(queued_a)
+            await until(lambda: rig_a.manager.turn_for(queued_a.message_id) is not None)
+            assert (await rig_a.manager.stop_turn(started.message_id, via="web")).name == "STOPPING"
+            if rig_a.manager.turn_for(queued_a.message_id) is not None:
+                res = await rig_a.manager.stop_turn(queued_a.message_id, via="web")
+                assert res.name in ("STOPPING", "ALREADY_STOPPING")
+            # Hard restart directly from disk without calling rig_a.bus.shutdown() first.
+            rig_a2, _, _ = _manager_rig(dir_a, "import pathlib\n" + SERVE_REST)
+            await rig_a2.start()
+            try:
+                control = _web("fresh-after-restart-a")
+                await rig_a2.bus.publish(control)
+                assert (await rig_a2.reply(control)).startswith("answer ")
+                sent = (dir_a / "later-inputs.jsonl").read_text()
+                assert "fresh-after-restart-a" in sent
+                assert "started-unconsumed" not in sent
+                assert "queued-unconsumed" not in sent
+            finally:
+                await rig_a2.close()
+        finally:
+            (dir_a / "go").touch()
+            (dir_a / "finish-native").touch()
+            await rig_a.close()
+
+        # Part 2: consumed control (second) + un-consumed queued follow-up, stopped and hard-restarted without shutdown.
+        dir_b = tmp_path / "consumed"
+        dir_b.mkdir()
+        rig_b, resident_b, _ = _manager_rig(dir_b, NATIVE_B)
+        try:
+            _, second, _ = await _waiting_completion(pool, rig_b, resident_b, dir_b, enabled)
+            queued_b = _web("queued-behind-consumed")
+            await rig_b.bus.publish(queued_b)
+            await until(lambda: rig_b.manager.turn_for(queued_b.message_id) is not None)
+            assert (await rig_b.manager.stop_turn(second.message_id, via="web")).name == "STOPPING"
+            assert (await rig_b.manager.stop_turn(queued_b.message_id, via="web")).name == "STOPPING"
+            rig_b2, _, _ = _manager_rig(dir_b, "import pathlib\n" + SERVE_REST)
+            await rig_b2.start()
+            try:
+                control = _web("fresh-after-restart-b")
+                await rig_b2.bus.publish(control)
+                assert (await rig_b2.reply(control)).startswith("answer ")
+                sent = (dir_b / "later-inputs.jsonl").read_text()
+                assert "fresh-after-restart-b" in sent
+                assert "second" not in sent
+                assert "queued-behind-consumed" not in sent
+            finally:
+                await rig_b2.close()
+        finally:
+            (dir_b / "finish-native").touch()
+            await rig_b.close()
+
+    run_db(test, enabled, timeout=90)

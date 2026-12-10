@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from ..broadcast import Broadcaster
 from ..chat_scopes import LaunchMode, PrincipalKind, ScopeAudience, ScopeInvariantViolation
 from ..drain import DrainState
-from ..bus import MessageBus
+from ..bus import MessageBus, Settlement
 from ..channels import lark_quote
 from ..channels.chat_history import CHAT_RECORD, chat_record
 from ..supervisor import cancel_and_wait
@@ -608,6 +608,8 @@ STOP_DONE_REPLY = "已停止当前回复。"
 STOP_IDLE_REPLY = "现在没有正在进行的回复。"
 # A runtime run per turn (Codex exec, OMP -p, Pi, DSH) has no interrupt: the stop is refused, the reply goes on.
 STOP_UNSUPPORTED_REPLY = "当前运行时不能中断回复，回复会照常完成。"
+STOP_UNCONFIRMED_REPLY = "已在当前进程请求停止，重启标记未确认；如发生异常重启，相关消息可能会重放。"
+STOP_SETTLE_TIMEOUT_SEC: float = 5.0
 
 
 def is_stop_command(text: str) -> bool:
@@ -873,6 +875,62 @@ class StopResult(str, Enum):
     NOT_RUNNING = "not_running"
     OTHER_MESSAGE = "other_message"
     CANNOT_INTERRUPT = "cannot_interrupt"  # the Manager's runtime has no interrupt (``can_interrupt``)
+    UNCONFIRMED = "unconfirmed"  # stop requested in this process, but the restart marker could not be confirmed
+
+
+@dataclass
+class DeferredStopMark:
+    """One stop's pending write-through settlement, collected during phase 1 of a multi-target stop."""
+
+    result: StopResult
+    settlement: Settlement | None
+    confirmed: bool = True
+
+
+_deferred_stop_marks: contextvars.ContextVar[list[DeferredStopMark] | None] = contextvars.ContextVar(
+    "looper_deferred_stop_marks", default=None
+)
+
+
+@contextmanager
+def defer_stop_marks() -> Iterator[list[DeferredStopMark]]:
+    """Defer awaiting stop markers so a batch stops every target and queues status before waiting on disk."""
+    marks: list[DeferredStopMark] = []
+    token = _deferred_stop_marks.set(marks)
+    try:
+        yield marks
+    finally:
+        _deferred_stop_marks.reset(token)
+
+
+async def confirm_stop_marks(marks: Sequence[DeferredStopMark]) -> bool:
+    """Await every deferred stop settlement under one bounded timeout; mark each entry confirmed or not."""
+    unique: list[Settlement] = []
+    seen: set[int] = set()
+    for item in marks:
+        if item.settlement is not None and id(item.settlement) not in seen:
+            seen.add(id(item.settlement))
+            unique.append(item.settlement)
+    if not unique:
+        return True
+    results: dict[int, bool] = {}
+    try:
+        async with asyncio.timeout(STOP_SETTLE_TIMEOUT_SEC):
+            outcomes = await asyncio.gather(*(settlement.wait() for settlement in unique))
+        for settlement, ok in zip(unique, outcomes):
+            results[id(settlement)] = bool(ok)
+    except TimeoutError:
+        logger.warning("timed out waiting to confirm %d stop settlement batch(es); bus still owns the writes",
+                       len(unique))
+        for settlement in unique:
+            results[id(settlement)] = settlement.done and settlement.ok
+    all_ok = True
+    for item in marks:
+        if item.settlement is not None:
+            item.confirmed = results.get(id(item.settlement), False)
+            if not item.confirmed:
+                all_ok = False
+    return all_ok
 
 
 class OverCap(RuntimeError):
@@ -1445,12 +1503,27 @@ class ManagerAgent:
             if not self.can_interrupt and not any(token.admission_waiting for token in tokens):
                 await self._send_reply(envelope, STOP_UNSUPPORTED_REPLY, persist=False)
                 return
+            entries: list[tuple[StopResult, DeferredStopMark | None]] = []
+            with defer_stop_marks() as deferred:
+                for token in tokens:
+                    before = len(deferred)
+                    result = await self.stop_turn(token.message_id, via=channel)
+                    mark = deferred[-1] if len(deferred) > before else None
+                    entries.append((result, mark))
+            await confirm_stop_marks(deferred)
             stopped = 0
-            for token in tokens:
-                result = await self.stop_turn(token.message_id, via=channel)
+            unconfirmed = 0
+            for result, mark in entries:
                 if result in (StopResult.STOPPING, StopResult.ALREADY_STOPPING):
-                    stopped += 1
-            if stopped > 1:
+                    if mark is not None and not mark.confirmed:
+                        unconfirmed += 1
+                    else:
+                        stopped += 1
+                elif result is StopResult.UNCONFIRMED:
+                    unconfirmed += 1
+            if unconfirmed:
+                reply = STOP_UNCONFIRMED_REPLY
+            elif stopped > 1:
                 reply = f"已停止当前回复，另取消了 {stopped - 1} 条排队的消息。"
             else:
                 reply = STOP_DONE_REPLY if stopped else STOP_IDLE_REPLY
@@ -2674,6 +2747,22 @@ class ManagerAgent:
                     self._mid_turn.release_binding(token)  # a queued native turn may already own the bridge
                 self._last_activity = self._clock()
 
+    async def _confirm_stop_mark(self, result: StopResult, settlement: Settlement | None) -> StopResult:
+        if settlement is None:
+            return result
+        deferred = _deferred_stop_marks.get()
+        if deferred is not None:
+            deferred.append(DeferredStopMark(result=result, settlement=settlement))
+            return result
+        try:
+            async with asyncio.timeout(STOP_SETTLE_TIMEOUT_SEC):
+                ok = await settlement
+        except TimeoutError:
+            logger.warning("%s: timed out waiting to confirm stop marker for %s; bus still owns the write",
+                           self._log, settlement.message_ids)
+            return StopResult.UNCONFIRMED
+        return result if ok else StopResult.UNCONFIRMED
+
     async def stop_turn(self, message_id: str, *, via: str) -> StopResult:
         """Ask the user turn of ``message_id`` (the envelope's id or the web page's own), in any phase, to stop.
         Does not wait for the turn's lock: the turn ends by itself, replying with what it had written. Refused when
@@ -2684,22 +2773,27 @@ class ManagerAgent:
         if token is None:
             return StopResult.NOT_RUNNING
         if token.phase is TurnPhase.STOPPING:
-            return StopResult.ALREADY_STOPPING
+            return await self._confirm_stop_mark(StopResult.ALREADY_STOPPING, token.stop_settlement)
         if not self.can_interrupt and not token.admission_waiting:
             return StopResult.CANNOT_INTERRUPT
         # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile. Nothing below
-        # yields until the replies are queued, or the turn would end ahead of the stop's own answer.
+        # yields until the stop and its write-through marker batch are registered.
         if not token.request_stop(via):
             return StopResult.NOT_RUNNING
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
         marks = [token.message_id, *self._mid_turn.stop(token)]
+        settlement: Settlement | None = None
         if self._bus is not None:
-            self._bus.settle_soon(marks)  # on the file-IO pool; a restart does not replay a message the user stopped
+            settlement = self._bus.settle_soon(marks)
+            token.stop_settlement = settlement
+            for child_id in marks[1:]:
+                if (child := self._turns.find(child_id)) is not None:
+                    child.stop_settlement = settlement
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
-        return StopResult.STOPPING
+        return await self._confirm_stop_mark(StopResult.STOPPING, settlement)
 
     def turn_for(self, message_id: str) -> TurnToken | None:
         """The live turn of a message, by the envelope's id or the web page's own."""

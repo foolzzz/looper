@@ -27,8 +27,9 @@ from .message import MANAGER_ADDRESS, MessageEnvelope, MessageType, manager_addr
 from .ops.service import ManagerOps, Platform, scope_for
 from .supervisor import RECANCEL_SEC, AgentSupervisor, cancel_tasks
 from .tiers.manager import (
-    STOP_DONE_REPLY, STOP_IDLE_REPLY, STOP_UNSUPPORTED_REPLY, TURNED_OFF_REPLY, ManagerAgent, ManagerConfig,
-    ReplyOutcome, StopResult, default_definition, reply_envelope, stopped_reply,
+    STOP_DONE_REPLY, STOP_IDLE_REPLY, STOP_UNCONFIRMED_REPLY, STOP_UNSUPPORTED_REPLY, TURNED_OFF_REPLY,
+    DeferredStopMark, ManagerAgent, ManagerConfig, ReplyOutcome, StopResult, confirm_stop_marks,
+    default_definition, defer_stop_marks, reply_envelope, stopped_reply,
 )
 from .tiers.turn_token import TurnToken
 from .tiers.manager_session import MAIN_SESSION
@@ -60,6 +61,7 @@ class ChatStopSummary:
     stopping: int = 0
     already_stopping: int = 0
     unsupported: int = 0
+    unconfirmed: int = 0
     failures: list[str] = field(default_factory=list)  # owning Manager ids; details stay in the log
     matched: int = 0  # includes tokens that settled after the snapshot
     managers: int = 0
@@ -72,6 +74,8 @@ def chat_stop_reply(summary: ChatStopSummary) -> str:
     stopped = summary.stopping + summary.already_stopping
     if summary.failures:
         return "未能完整停止当前聊天的回复，部分回复可能仍会继续，请重试。"
+    if summary.unconfirmed:
+        return STOP_UNCONFIRMED_REPLY
     if summary.unsupported:
         if stopped:
             return "已请求停止可中断的回复；部分运行时不能中断，相关回复会照常完成。"
@@ -291,24 +295,40 @@ class ManagerFleet:
                     for agent in self.agents()]
         summary = ChatStopSummary(matched=sum(len(tokens) for _, tokens in snapshot),
                                   managers=sum(bool(tokens) for _, tokens in snapshot))
-        for agent, tokens in snapshot:
-            for token in tokens:
-                try:
-                    result = await agent.stop_turn(token.message_id, via=via)
-                except Exception:
-                    logger.exception("Manager %s could not stop chat turn %s", agent.agent_id, token.message_id)
-                    summary.failures.append(agent.agent_id)
-                    continue
-                if result is StopResult.STOPPING:
+        entries: list[tuple[StopResult, DeferredStopMark | None]] = []
+        with defer_stop_marks() as deferred:
+            for agent, tokens in snapshot:
+                for token in tokens:
+                    before = len(deferred)
+                    try:
+                        result = await agent.stop_turn(token.message_id, via=via)
+                    except Exception:
+                        logger.exception("Manager %s could not stop chat turn %s", agent.agent_id, token.message_id)
+                        summary.failures.append(agent.agent_id)
+                        continue
+                    mark = deferred[-1] if len(deferred) > before else None
+                    entries.append((result, mark))
+        await confirm_stop_marks(deferred)
+        for result, mark in entries:
+            if result is StopResult.STOPPING:
+                if mark is not None and not mark.confirmed:
+                    summary.unconfirmed += 1
+                else:
                     summary.stopping += 1
-                elif result is StopResult.ALREADY_STOPPING:
+            elif result is StopResult.ALREADY_STOPPING:
+                if mark is not None and not mark.confirmed:
+                    summary.unconfirmed += 1
+                else:
                     summary.already_stopping += 1
-                elif result is StopResult.CANNOT_INTERRUPT:
-                    summary.unsupported += 1
+            elif result is StopResult.UNCONFIRMED:
+                summary.unconfirmed += 1
+            elif result is StopResult.CANNOT_INTERRUPT:
+                summary.unsupported += 1
         boundary_log(logger, "chat_stop", channel_id=channel_id, chat_id=chat_id,
                      owners=[agent.agent_id for agent, tokens in snapshot if tokens],
                      stopped=summary.stopping + summary.already_stopping, cannot_interrupt=summary.unsupported,
-                     failed=len(summary.failures), action="stop", outcome="partial" if summary.failures or summary.unsupported else "completed")
+                     failed=len(summary.failures), action="stop",
+                     outcome="partial" if summary.failures or summary.unsupported or summary.unconfirmed else "completed")
         return summary
 
     def binding_report(self) -> dict[str, Any]:

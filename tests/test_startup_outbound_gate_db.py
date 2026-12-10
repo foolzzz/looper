@@ -484,6 +484,11 @@ async def child(root: Path, boundary: str):
     opened_at = None
     created_gates = []
     replay_settled = asyncio.Event()
+    seeded_replay_ids = {
+        env.message_id for env in MessageJournal(root / ".local" / "agent-bus").undelivered()
+        if env.payload.get("text") in {"replay0", "replay1"}
+    }
+    settled_ids: set[str] = set()
     database_failed = False
 
     def record(channel, text):
@@ -731,9 +736,11 @@ async def child(root: Path, boundary: str):
             await original_cost_recovery(**kwargs)
 
     def settle_soon(self, ids):
-        original_settle_soon(self, ids)
-        if all({"replay0", "replay1"} <= set(messages) for messages in writes.values()):
+        settlement = original_settle_soon(self, ids)
+        settled_ids.update(ids)
+        if seeded_replay_ids <= settled_ids and all({"replay0", "replay1"} <= set(messages) for messages in writes.values()):
             replay_settled.set()
+        return settlement
 
     def receive(self, envelope):
         channel = envelope.source.channel
@@ -779,7 +786,7 @@ async def child(root: Path, boundary: str):
                 await sent_all.wait()
             if boundary == "outbox":
                 await outbox_sent.wait()
-            if boundary == "notice_restart":
+            if boundary in {"normal", "inbound", "outbox", "notice_restart"}:
                 while MessageJournal(root / ".local" / "agent-bus").undelivered():
                     await asyncio.sleep(0.01)
         # Check handler registration and actual transport receipts independently.

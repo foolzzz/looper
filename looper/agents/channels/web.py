@@ -421,8 +421,10 @@ class WebChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 await self.deliver(envelope)
-                # Settled with no await since the hand-off returned: a stop cannot land before the mark.
-                settle_sent(self._bus, envelope)
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before taking the next envelope.
+                if (settlement := settle_sent(self._bus, envelope)) is not None:
+                    await settlement
         except asyncio.CancelledError:
             pass
 
