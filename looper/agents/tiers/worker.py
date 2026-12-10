@@ -1496,6 +1496,7 @@ class WorkerPool:
                 task.cancel()
                 task.add_done_callback(consume_exception)
         grouped: dict[DetachKind, list[str]] = {}
+        detach_errors: list[str] = []
         cleanup = []
         for (wid, handle, task, recorder), detaching_task in zip(runs, detaching):
             if detaching_task is None:
@@ -1510,6 +1511,7 @@ class WorkerPool:
                     outcome = detaching_task.result()
                 except BaseException as exc:
                     logger.warning("could not detach run=%s: %s", wid, exc)
+                    detach_errors.append(wid)
                     continue
             grouped.setdefault(outcome.kind, []).append(wid)
             if outcome.kind is DetachKind.DETACHED:
@@ -1530,16 +1532,19 @@ class WorkerPool:
             if pending:
                 logger.warning("detach cleanup still pending runs=%d", len(pending))
         if not guarded and self._runtime_root is not None:
+            other = {
+                kind.value: run_ids
+                for kind, run_ids in grouped.items()
+                if kind not in (DetachKind.DETACHED, DetachKind.FINISHING)
+            }
+            if detach_errors:
+                other["error"] = detach_errors
             kept_dirs.write_handoff(
                 self._runtime_root,
                 epoch=epoch,
                 detached=grouped.get(DetachKind.DETACHED, ()),
                 finishing=grouped.get(DetachKind.FINISHING, ()),
-                other={
-                    kind.value: run_ids
-                    for kind, run_ids in grouped.items()
-                    if kind not in (DetachKind.DETACHED, DetachKind.FINISHING)
-                },
+                other=other,
             )
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped

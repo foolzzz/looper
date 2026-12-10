@@ -4612,7 +4612,6 @@ class PlannerAgent:
             checkpoint=True,
         )
         view = plan.view()
-        step.missed_messages.clear()
         try:
             reply = await self._ask(
                 TurnKind.DECISION,
@@ -4635,6 +4634,7 @@ class PlannerAgent:
                 consult_state_override=ladder.ConsultState.FAILED,
             )
             return
+        step.missed_messages.clear()
         consult_context = replace(context, max_retries=max(context.max_retries, step.retries + 1))
         await self._start_consult(
             plan, step, reply.advice_request, reply.advice_bindings,

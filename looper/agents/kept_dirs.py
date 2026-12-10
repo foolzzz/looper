@@ -389,7 +389,8 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
             # A run whose keeper exited cleanly and whose DB record is already completed finished
             # cleanly before/during handoff — release its leftover directory without flagging loss.
             if (type(record_id) is int and record_id in completed
-                    and record.state == KeeperState.EXITED and record.end_reason == EndReason.EXITED):
+                    and record.state == KeeperState.EXITED and record.end_reason == EndReason.EXITED
+                    and record.controller_epoch is not None and record.controller_epoch < epoch):
                 verdicts[path] = (Verdict.RELEASE, None)
                 scan.finished_before_start += 1
                 continue

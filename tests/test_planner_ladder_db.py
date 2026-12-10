@@ -1043,3 +1043,28 @@ def test_ladder_carries_missed_messages_cleans_up_handoff_and_fails_closed_on_la
     planner._drop_workspace.assert_awaited_once_with(step_obj)
     gate = next(s for s in plan_obj.steps if s.gate is not None)
     assert "Carry this note to handoff" in gate.gate.findings
+
+    # 4) When _ladder_advise._ask raises PlannerTurnError, step.missed_messages is preserved for fallback.
+    from types import SimpleNamespace
+    from looper.agents.tiers.planner import PlannerTurnError
+
+    step_adv = PlanStep(step_id="s-adv", index=0, instruction="x", key="s-adv", status="deciding",
+                        missed_messages=["Keep this message on advisor turn failure"])
+    plan_adv = TaskPlan(plan_id="p-adv", goal_id="g-adv", requirement="req", work_dir=str(tmp_path),
+                        steps=[step_adv], status="executing")
+    planner._plan = plan_adv
+    planner._advice_offer = AsyncMock(return_value=SimpleNamespace(line=lambda: "budget $1"))
+    planner._ask = AsyncMock(side_effect=PlannerTurnError("advisor drafting turn failed"))
+    captured_missed: list[list[str]] = []
+
+    async def capture_fallback(p, s, ctx, rep, **kw):
+        captured_missed.append(list(s.missed_messages))
+        return True
+
+    planner._handle_ladder = AsyncMock(side_effect=capture_fallback)
+    asyncio.run(planner._ladder_advise(
+        plan_adv, step_adv, DecisionContext("s-adv", ResultKind.WORK, False, False, 1, 3), [],
+        (FailureSignature("c1", FailureClass.EXIT_NONZERO),),
+        LadderTransition(LadderLevel.ADVISOR, "repeat_threshold_reached"),
+    ))
+    assert captured_missed == [["Keep this message on advisor turn failure"]]

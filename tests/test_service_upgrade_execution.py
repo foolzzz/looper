@@ -2051,6 +2051,38 @@ def test_control_plane_reconciles_finished_before_start_without_false_alert(depl
     assert "alerts" not in data
 
 
+def test_control_plane_does_not_double_deduct_finishing_run_when_detached_run_is_lost(deployment, monkeypatch):
+    """If 1 run was FINISHING (leaving a completed dir -> finished_before_start=1) and 1 run was DETACHED
+    but failed to adopt (adopted=0), handoff already reduced kept_before to 1; do not subtract
+    finished_before_start a second time and mask the lost detached run (#2277)."""
+    from looper.agents import kept_dirs
+
+    real_stop = service._stop_for_install
+
+    def stop_with_handoff(*args, **kwargs):
+        real_stop(*args, **kwargs)
+        kept_dirs.write_handoff(
+            deployment.root, epoch=1, detached=["run-2"], finishing=["run-1"], other={},
+        )
+
+    monkeypatch.setattr(service, "_stop_for_install", stop_with_handoff)
+    deployment.responses.status["keepers"] = {
+        "mode": "on", "pending": 0, "adopted_at_start": 0, "finished_before_start": 1,
+        "failed_after_start": {}, "ended_at_start": {},
+    }
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "run-1", "role": "worker", "keepable": True},
+        {"worker_id": "run-2", "role": "worker", "keepable": True},
+    ]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 1
+    assert data["adopted"] == 0
+    assert data["finished_before_stop"] == 1
+    assert data["finished_before_start"] == 1
+    assert data["alerts"] == [{"level": "P1", "message": "adopted 0 of 1 kept runs"}]
+
+
 @pytest.mark.parametrize("non_keepable,server_deadline", [(True, False), (False, False), (False, True)])
 def test_control_plane_deadline_depends_on_non_keepable_runs(deployment, non_keepable, server_deadline):
     deployment.responses.status["keepers"] = {"mode": "on", "pending": 0, "adopted_at_start": 1}

@@ -940,9 +940,9 @@ class TaskRouter:
         task_id = envelope.payload.get("task_id", "")
         reply_requested = bool(envelope.metadata.get("reply_requested"))
 
-        async def _reply_stop(payload: dict[str, Any]) -> None:
+        def _reply_stop(payload: dict[str, Any]) -> None:
             if reply_requested:
-                await self._bus.publish(MessageEnvelope.create(
+                self._bus.reply(MessageEnvelope.create(
                     source=TASK_ROUTER_ADDRESS,
                     target=envelope.source,
                     message_type=MessageType.TASK_STOP,
@@ -960,7 +960,7 @@ class TaskRouter:
                     if row is not None and row["status"] in db_tasks.ACTIVE_STATUSES and row.get("run_no") != run_no
                     else "not_active"
                 )
-                await _reply_stop({
+                _reply_stop({
                     "task_id": task_id,
                     "stopped": False,
                     "reason": reason,
@@ -991,8 +991,8 @@ class TaskRouter:
                 logger.exception("failed to mark orphan task %s stopped", task_id)
             await self._task_ended(task_id, "stopped")
             await self._clear_network_pause(task_id)
-            await _reply_stop({"task_id": task_id, "stopped": True,
-                               "run_no": row.get("run_no") if row is not None else run_no})
+            _reply_stop({"task_id": task_id, "stopped": True,
+                         "run_no": row.get("run_no") if row is not None else run_no})
             return
 
         task.status = "stopped"
@@ -1022,8 +1022,8 @@ class TaskRouter:
 
         logger.info("task %s stopped", task_id)
         await self._task_ended(task_id, "stopped")
-        await _reply_stop({"task_id": task_id, "stopped": True,
-                           "run_no": row.get("run_no") if row is not None else run_no})
+        _reply_stop({"task_id": task_id, "stopped": True,
+                     "run_no": row.get("run_no") if row is not None else run_no})
 
     def forget_task(self, task_id: str) -> None:
         """Drop an already stopped task after its database row has been deleted."""

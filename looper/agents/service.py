@@ -2297,6 +2297,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             stop_finished = host.clock()
             report["stop_seconds"] = round(stop_finished - gap_started, 3)
             stopped = True
+            handoff_reconciled = False
             if turns_drain:
                 handoff = kept_dirs.read_handoff(root)
                 kept_dirs.clear_handoff(root)
@@ -2309,6 +2310,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                         if finished_before_stop > 0:
                             report["finished_before_stop"] = finished_before_stop
                         report["kept_before"] = detached_count
+                        handoff_reconciled = True
                     else:
                         report["kept_before"] = max(report["kept_before"], detached_count + unkept_other)
             install_started = host.clock()
@@ -2348,7 +2350,12 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 finished_before_start = keepers.get("finished_before_start", 0)
                 if finished_before_start:
                     report["finished_before_start"] = finished_before_start
-                expected_adopted = max(0, report["kept_before"] - finished_before_start)
+                # When handoff already reconciled kept_before down to detached_count, do not subtract
+                # finished_before_start a second time (a finishing run that left a completed dir was already excluded).
+                expected_adopted = (
+                    report["kept_before"] if handoff_reconciled
+                    else max(0, report["kept_before"] - finished_before_start)
+                )
                 if (report["adopted"] < expected_adopted or any(report["failed_after_start"].values())
                         or any(report["ended_at_start"].values())):
                     report["alerts"] = [{"level": "P1", "message":

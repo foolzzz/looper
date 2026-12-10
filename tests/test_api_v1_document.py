@@ -243,10 +243,12 @@ def test_error_details_are_optional_and_typed():
     assert details["additionalProperties"] is False and "required" not in details
     assert details["properties"] == {"manager_id": {"type": "string"}, "state": {"type": "string"},
         "phase": {"type": ["string", "null"]}, "method": {"type": ["string", "null"]},
-        "current_version": {"type": "integer"},
+        "current_version": {"type": "integer"}, "current_run_no": {"type": "integer"},
         "requested_runtime": {"type": "string"}, "supported": {"type": "string"},
         "reason": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}},
         "affected_uses": {"type": "array", "items": {"type": "string"}}}
+    assert api_v1.STATUS[ErrorCode.TASK_ACTIVE] == "400 Bad Request"
+    assert api_v1.STATUS[ErrorCode.TASK_RUN_CHANGED] == "409 Conflict"
 
 
 def test_requirement_expected_version_is_optional_and_not_a_tool():

@@ -158,4 +158,50 @@ def test_detach_kept_writes_handoff_summary_and_scan_releases_completed_clean_ex
         assert scan.candidates == []
         assert not run_dir.exists()
 
+        # 3) A detach exception records the run in handoff["other"]["error"] (never misclassified as finished).
+        err_root = tmp_path / "err_root"
+        err_pool = WorkerPool(config=WorkerConfig(), runtime_root=err_root)
+        err_handle = KeptRun(CLAUDE_CODE, ['claude'], launch=builtin_launch(), cwd=tmp_path,
+                             session_dir=None, label='boom-run', run_dir=err_root / 'run',
+                             runtime_root=err_root, epoch=1, on_stale=lambda reason: None)
+        err_handle.state = KeptRunState.ATTACHED
+        err_handle.detach = AsyncMock(side_effect=RuntimeError("socket boom"))
+        err_task = asyncio.create_task(asyncio.sleep(10))
+        err_pool._tasks['boom-run'] = err_task
+        err_pool._active['boom-run'] = SimpleNamespace(handle=err_handle)
+        err_pool._recorders['boom-run'] = Mock()
+        try:
+            await err_pool.detach_kept(epoch=1, timeout=1)
+        finally:
+            err_task.cancel()
+            await asyncio.gather(err_task, return_exceptions=True)
+        err_handoff = kept_dirs.read_handoff(err_root)
+        assert err_handoff is not None
+        assert err_handoff["detached"] == []
+        assert err_handoff["finishing"] == []
+        assert err_handoff["other"] == {"error": ["boom-run"]}
+
+        # 4) A completed run directory with controller_epoch >= epoch is NOT counted in finished_before_start.
+        same_epoch_dir = tmp_path / keeper.RUNS_DIR / "run-same-epoch"
+        same_epoch_dir.mkdir(parents=True)
+        keeper.write_json(same_epoch_dir / keeper.STATE, {
+            "format": keeper.STATE_FORMAT,
+            "keeper_pid": 999998,
+            "keeper_started": "2026-01-01T00:00:00Z",
+            "child_pid": None,
+            "child_started": None,
+            "state": KeeperState.EXITED.value,
+            "end_reason": EndReason.EXITED.value,
+            "controller_epoch": 2,
+            "socket": None,
+        })
+        keeper.write_json(same_epoch_dir / keeper.MANIFEST, {
+            "manifest_version": 1,
+            "record_id": 78,
+        })
+        fake_pool2 = SimpleNamespace(fetch=AsyncMock(return_value=[{"id": 78, "status": "completed"}]))
+        scan2 = await kept_dirs.scan_at_start(tmp_path, epoch=2, resumable=(), pool=fake_pool2)
+        assert scan2.finished_before_start == 0
+        assert dict(scan2.ended) == {kept_dirs.Reason.NO_DETACH: 1}
+
     asyncio.run(asyncio.wait_for(run(), 5))

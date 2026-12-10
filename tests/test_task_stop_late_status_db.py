@@ -185,6 +185,9 @@ def test_stop_expected_run_no_and_claim_race_never_report_stopped_when_nothing_s
             assert row["status"] == "stopped" and row["run_no"] == 3
             assert ended == [("task-stop", "stopped")]
             assert not router.has_planner("task-stop")
+            # Stop replies resolve pending futures directly without polluting any agent inbox or journal.
+            assert router._bus.get_queue("manager").empty()
+            assert router._bus.get_queue("channel-web").empty()
         finally:
             router._running = False
             loop_task.cancel()

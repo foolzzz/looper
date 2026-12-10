@@ -563,6 +563,16 @@ class MessageBus:
             if settle and _journaled(envelope):
                 await self._journal.mark_delivered_async(envelope.message_id)
 
+    def reply(self, envelope: MessageEnvelope) -> bool:
+        """Resolve a pending ``request()`` future directly without journaling or enqueueing into any agent inbox."""
+        if not envelope.reply_to:
+            return False
+        future = self._reply_futures.pop(envelope.reply_to, None)
+        if future is None or future.done():
+            return False
+        future.set_result(envelope)
+        return True
+
     async def request(
         self,
         envelope: MessageEnvelope,
