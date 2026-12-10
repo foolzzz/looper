@@ -651,7 +651,8 @@ class AcpResidentSession:
         self._pending[number] = future
         try:
             await self._send({"id": number, "method": method, "params": params})
-            response = await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                response = await future
         finally:
             self._pending.pop(number, None)
         if "error" in response:
@@ -893,7 +894,8 @@ class AcpResidentSession:
         if process is None or stderr is None or process.returncode is None:
             return ""
         with contextlib.suppress(Exception):
-            return f" (stderr: {len((await asyncio.wait_for(stderr, 2)).strip())} bytes)"
+            async with asyncio.timeout(2):
+                return f" (stderr: {len((await asyncio.shield(stderr)).strip())} bytes)"
         return ""
 
     # --- Turn execution & cancellation ---
@@ -1245,8 +1247,9 @@ class AcpResidentSession:
             return None
         cancel.request()
         try:
-            await asyncio.wait_for(asyncio.shield(done), self._stop_bound() + 1)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(self._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
             logger.warning("%s: the stopped %s turn did not end in time", self._label, self.runtime_label)
             return StopMethod.KILL
         return done.result()
@@ -1287,7 +1290,8 @@ class AcpResidentSession:
         process = self._process
         if process is not None:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(process.wait(), 1)
+                async with asyncio.timeout(1):
+                    await process.wait()
         code = process.returncode if process is not None else None
         errors = await self._stderr_note()
         logger.warning("%s: the %s ACP turn ended without a result (exit code %s)%s", self._label, self.runtime_label, code, errors)
@@ -1495,8 +1499,9 @@ class FallbackAcpResidentSession:
             return None
         cancel.request()
         try:
-            await asyncio.wait_for(asyncio.shield(done), self._acp._stop_bound() + 1)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(self._acp._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
             logger.warning("%s: the stopped %s turn did not end in time", self._label, self._acp.runtime_label)
             return StopMethod.KILL
         return done.result()
