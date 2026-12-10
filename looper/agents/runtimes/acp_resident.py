@@ -1313,6 +1313,14 @@ class FallbackAcpResidentSession:
         return self._label
 
     @property
+    def runtime_label(self) -> str:
+        return self._fallback.runtime_label if self._fallback_active else self._acp.runtime_label
+
+    @property
+    def session_id(self) -> str | None:
+        return self._fallback._session if self._fallback_active else self._acp.session_id
+
+    @property
     def shares_bridge(self) -> bool:
         return self._fallback.shares_bridge if self._fallback_active else self._acp.shares_bridge
 

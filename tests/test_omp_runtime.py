@@ -526,7 +526,7 @@ def test_a_resident_session_runs_each_turn_in_a_new_process_that_resumes_it(tmp_
         async def on_event(event: dict[str, Any]) -> None:
             seen.append(event)
 
-        session = OMP.resident_session("planner-task-1")
+        session = ResidentOmp(label="planner-task-1")
         first = _resident_command(root, omp, "prompt A")
         await session.start(first, cwd=str(tmp_path), signature="a", env=_launch().environment())
         one = await session.run_turn("hello", on_event)
@@ -564,7 +564,7 @@ def test_a_new_session_removes_the_owners_earlier_ones(tmp_path: Path) -> None:
     sessions = root / ".local" / "omp" / "sessions" / "manager"
 
     async def _run() -> None:
-        session = OMP.resident_session("manager")
+        session = ResidentOmp(label="manager")
         await session.start(_resident_command(root, omp, "p"), cwd=str(tmp_path), signature="s",
                             env=_launch().environment())
         await session.run_turn("one", lambda event: asyncio.sleep(0))
@@ -583,7 +583,7 @@ def test_a_session_omp_no_longer_has_starts_no_session(tmp_path: Path) -> None:
     omp = fake_claude(tmp_path / "omp", _FAKE_OMP)
 
     async def _run() -> Any:
-        session = OMP.resident_session("manager")
+        session = ResidentOmp(label="manager")
         command = _resident_command(root, omp, "prompt") + OMP.resume_args("gone")
         await session.start(command, cwd=str(tmp_path), signature="s", env=_launch().environment())
 
@@ -613,6 +613,8 @@ API_ERROR = ("The supported API model names are deepseek-flash, deepseek-v4-pro,
 _FAILED_OMP = r'''
 import json, os, sys
 from pathlib import Path
+if sys.argv[1:2] == ['acp']:
+    sys.exit(1)
 sys.stdin.read()
 def emit(event):
     print(json.dumps(event), flush=True)
@@ -805,7 +807,7 @@ def test_a_resident_turn_is_priced_and_stops_at_the_soft_cap_between_requests(tm
     request_cost = (60 * 5.00 + 40 * 0.50 + 5 * 30.00) / 1_000_000
 
     async def _run() -> tuple[Any, Usage, list[str]]:
-        session = OMP.resident_session("planner-task-2")
+        session = ResidentOmp(label="planner-task-2")
         await session.start(_resident_command(root, omp, "prompt"), cwd=str(tmp_path), signature="s",
                             env={**_launch().environment(), "FAKE_OMP_PAUSE": "30", "FAKE_OMP_SECOND": str(second)},
                             price=pricer(provider))
