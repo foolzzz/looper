@@ -92,6 +92,63 @@ def test_a_database_without_the_column_gets_it_and_reopens_idempotently(monkeypa
     run_db(run, monkeypatch)
 
 
+def test_task_and_lead_research_migrations_upgrade_online_with_not_valid_and_online_steps(monkeypatch):
+    from looper.db.migrations import lead_research, task_research
+
+    assert task_research.order == task_research.pending_order == task_research.online_order == 2600
+    assert lead_research.order == lead_research.pending_order == lead_research.online_order == 2610
+
+    async def run(pool):
+        async with pool.acquire() as conn:
+            await conn.execute(lead_research.rollback_ddl)
+            await conn.execute(task_research.rollback_ddl)
+            await conn.execute(
+                "DELETE FROM schema_migrations WHERE name = ANY($1::text[])",
+                [task_research.name, task_research.online[0].marker,
+                 lead_research.name, lead_research.online[0].marker],
+            )
+            assert await task_research.pending(conn)
+            assert await lead_research.pending(conn)
+            # Transactional apply adds constraints NOT VALID without building the unique index or validating.
+            async with conn.transaction():
+                assert await task_research.apply(conn, sql="", state="current") is True
+                assert await lead_research.apply(conn, sql="", state="current") is True
+                assert await conn.fetchval(
+                    "SELECT NOT convalidated FROM pg_constraint "
+                    "WHERE conrelid = to_regclass('tasks') AND conname = 'tasks_research_check'"
+                )
+                assert await conn.fetchval(
+                    "SELECT count(*) = 3 FROM pg_constraint "
+                    "WHERE conrelid = to_regclass('intents') "
+                    "AND conname IN ('intents_lead_id_fkey', 'intents_research_task_id_fkey', 'intents_via_check') "
+                    "AND NOT convalidated"
+                )
+                assert await conn.fetchval("SELECT to_regclass('idx_intents_lead') IS NULL")
+            # Online steps validate all constraints and build idx_intents_lead concurrently.
+            await connection.ensure_schema(conn)
+            assert not await connection.schema_change_pending(conn)
+            assert await conn.fetchval(
+                "SELECT convalidated FROM pg_constraint "
+                "WHERE conrelid = to_regclass('tasks') AND conname = 'tasks_research_check'"
+            )
+            assert await conn.fetchval(
+                "SELECT count(*) = 3 FROM pg_constraint "
+                "WHERE conrelid = to_regclass('intents') "
+                "AND conname IN ('intents_lead_id_fkey', 'intents_research_task_id_fkey', 'intents_via_check') "
+                "AND convalidated"
+            )
+            assert await conn.fetchval(
+                "SELECT indisunique AND indisvalid AND indisready FROM pg_index "
+                "WHERE indexrelid = to_regclass('idx_intents_lead')"
+            )
+            markers = {row["name"] for row in await conn.fetch("SELECT name FROM schema_migrations")}
+            assert {
+                task_research.name, task_research.online[0].marker,
+                lead_research.name, lead_research.online[0].marker,
+            } <= markers
+    run_db(run, monkeypatch)
+
+
 def test_the_room_and_the_planner_operations_read_a_research_task_without_a_room(monkeypatch):
     """A project with the room on still gives a research task none: the room's three readers and the Planner
     operations' settings all decide from the task."""

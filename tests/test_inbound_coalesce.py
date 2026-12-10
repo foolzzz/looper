@@ -15,10 +15,12 @@ from looper.agents.bus import MessageBus
 from looper.agents.message import AgentAddress, MessageEnvelope, MessageType
 from looper.agents.ops.clients import ClientOps
 from looper.agents.tiers import manager as manager_mod, manager_routing as routing_mod
-from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
-from looper.agents.tiers.manager_routing import MAX_COALESCE_MESSAGES
+from looper.agents.tiers.manager import ManagerAgent, ManagerConfig, ReplyOutcome
+from looper.agents.tiers.manager_routing import MAX_COALESCE_MESSAGES, _is_coalesceable
+from looper.agents.tiers.manager_session import MAIN_SESSION, Retirement
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
+from tests.time_scale_support import time_scale
 
 MANAGER_ADDRESS = AgentAddress(agent_type="manager", agent_id="manager")
 LARK_BOT = AgentAddress(agent_type="channel", agent_id="channel-lark-1", channel="lark")
@@ -58,12 +60,16 @@ def _lark_msg(
     attachments: list[dict] | None = None,
     quotes: list[dict] | None = None,
     quote: dict | None = None,
+    quote_ref: dict | None = None,
+    reply_to: str | None = None,
     delivery: str | None = None,
     corr: str = "corr",
 ) -> MessageEnvelope:
     ctx: dict = {"chat_id": chat_id, "chat_type": chat_type}
     if sender_id is not None:
         ctx["sender_id"] = sender_id
+    if reply_to is not None:
+        ctx["reply_to"] = reply_to
     payload: dict = {"text": text, "channel_context": ctx}
     if attachments is not None:
         payload["attachments"] = attachments
@@ -71,6 +77,8 @@ def _lark_msg(
         payload["quotes"] = quotes
     if quote is not None:
         payload["quote"] = quote
+    if quote_ref is not None:
+        payload["quote_ref"] = quote_ref
     if delivery is not None:
         payload["delivery"] = delivery
     return MessageEnvelope.create(
@@ -118,7 +126,7 @@ async def _start_manager(monkeypatch, tmp_path) -> tuple[ManagerAgent, _Tracking
 
 
 async def _wait_until(predicate, *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + timeout * time_scale()
     while not predicate():
         if time.monotonic() >= deadline:
             raise AssertionError("timed out waiting for condition")
@@ -178,7 +186,7 @@ def test_rapid_same_sender_messages_merge_into_one_turn_and_settle_after_turn(tm
             await asyncio.sleep(0.04)
             await bus.publish(m3)
 
-            await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+            await asyncio.wait_for(turn_started.wait(), timeout=2.0 * time_scale())
             # None of the messages in the batch may be settled before the combined turn finishes.
             assert settled_during_turn == [[]]
             assert bus.settled == []
@@ -228,7 +236,7 @@ def test_shutdown_mid_turn_leaves_primary_and_absorbed_unsettled(tmp_path, monke
             await bus.publish(m1)
             await asyncio.sleep(0.03)
             await bus.publish(m2)
-            await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+            await asyncio.wait_for(turn_started.wait(), timeout=2.0 * time_scale())
             await agent.stop()
             # Neither primary nor absorbed envelope may be settled on shutdown before completion.
             assert bus.settled == []
@@ -266,7 +274,7 @@ def test_different_senders_in_group_never_merge_and_wake_immediately(tmp_path, m
             await _wait_until(lambda: len(seen) >= 1, timeout=1.0)
             assert seen[0][0] == "ou_alice"
             assert seen[0][1] == "from alice"
-            assert seen[0][2] - started < 0.6
+            assert seen[0][2] - started < 0.6 * time_scale()
 
             # Bob's turn runs after its own window (or immediately if another non-matching item arrives).
             m_charlie = _lark_msg("from charlie", sender_id="ou_charlie", corr="cc")
@@ -274,7 +282,7 @@ def test_different_senders_in_group_never_merge_and_wake_immediately(tmp_path, m
             await _wait_until(lambda: len(seen) >= 2, timeout=1.0)
             assert seen[1][0] == "ou_bob"
             assert seen[1][1] == "from bob"
-            assert seen[1][2] - started < 0.8
+            assert seen[1][2] - started < 0.8 * time_scale()
         finally:
             await agent.stop()
             await bus.shutdown()
@@ -302,7 +310,7 @@ def test_different_web_clients_and_missing_group_sender_never_merge(tmp_path, mo
             await bus.publish(g2)
             await _wait_until(lambda: len(seen) == 2, timeout=1.0)
             assert seen == ["anon 1", "anon 2"]
-            assert time.monotonic() - t0 < 0.6
+            assert time.monotonic() - t0 < 0.6 * time_scale()
 
             # Distinct web API clients never merge (separate sessions and distinct client_id).
             w1 = _web_msg("client one", session_id="shared-thread", client_id="cli-1")
@@ -358,7 +366,7 @@ def test_stop_mid_window_wakes_immediately_and_stops_cleanly(tmp_path, monkeypat
             # Must settle both messages quickly (well before the 2000ms coalesce window!).
             await _wait_until(lambda: {m1.message_id, m2.message_id} <= set(bus.settled), timeout=1.0)
             elapsed = time.monotonic() - started
-            assert elapsed < 0.7
+            assert elapsed < 0.7 * time_scale()
             assert model_called is False
             assert agent._turns.live() == []
         finally:
@@ -391,8 +399,168 @@ def test_non_coalesceable_steer_and_status_wake_immediately(tmp_path, monkeypatc
 
             await _wait_until(lambda: len(seen) == 3, timeout=1.0)
             assert seen == ["normal msg", "urgent steer", "/status"]
-            assert time.monotonic() - started < 0.7
+            assert time.monotonic() - started < 0.7 * time_scale()
         finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "label,envelope",
+    [
+        ("new", _lark_msg("/new")),
+        ("help", _lark_msg("/help")),
+        ("profile", _lark_msg("/profile")),
+        ("todo", _lark_msg("/todo")),
+        ("gates", _lark_msg("/gates")),
+        ("gate_reply", _lark_msg("/gate 1 approve")),
+        ("gate_short_id", _lark_msg("G-42 approve")),
+        ("gate_reference", _lark_msg("looks good", reply_to="om_gate_1")),
+        ("intent_reply", _lark_msg("建 I-12")),
+        ("quote_ref", _lark_msg("see quoted", quote_ref={"kind": "reply", "channel_id": "channel-lark-1",
+                                                         "message_id": "om_2", "quoted_id": "om_1"})),
+    ],
+)
+def test_commands_structured_replies_and_quote_ref_are_not_coalesceable(
+    tmp_path, monkeypatch, coalesce_settings, label, envelope
+):
+    assert _is_coalesceable(envelope) is False
+    chat_settings.set_inbound_coalesce(True, 2000)
+    seen: list[str] = []
+
+    async def check():
+        agent, bus = await _start_manager(monkeypatch, tmp_path)
+
+        async def fake_answer(env: MessageEnvelope, token):
+            seen.append(env.payload["text"])
+
+        monkeypatch.setattr(agent, "_answer_user_message", fake_answer)
+        try:
+            started = time.monotonic()
+            first = _lark_msg("plain question", corr=f"cmd-first-{label}")
+            await bus.publish(first)
+            await asyncio.sleep(0.03)
+            await bus.publish(envelope)
+
+            await _wait_until(lambda: len(seen) == 2, timeout=1.0)
+            assert seen == ["plain question", envelope.payload["text"]]
+            assert time.monotonic() - started < 0.7 * time_scale()
+        finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    asyncio.run(check())
+
+
+def test_pre_stopped_followup_is_not_absorbed_and_does_not_cancel_primary(tmp_path, monkeypatch, coalesce_settings):
+    chat_settings.set_inbound_coalesce(True, 2000)
+    monkeypatch.setattr(chat_settings, "_stop_enabled", True)
+    answered: list[str] = []
+    stopped_early: list[str] = []
+
+    async def check():
+        agent, bus = await _start_manager(monkeypatch, tmp_path)
+        monkeypatch.setattr(agent, "_persist_chat", AsyncMock())
+
+        async def fake_answer(envelope: MessageEnvelope, token):
+            answered.append(envelope.payload["text"])
+
+        async def fake_stopped_early(envelope: MessageEnvelope, token, stopped):
+            stopped_early.append(envelope.message_id)
+
+        monkeypatch.setattr(agent, "_answer_user_message", fake_answer)
+        monkeypatch.setattr(agent, "_answer_stopped_early", fake_stopped_early)
+        try:
+            started = time.monotonic()
+            m1 = _lark_msg("keep running", corr="ps1")
+            m2 = _lark_msg("already cancelled", corr="ps2")
+            # Pre-register and stop m2 BEFORE dispatching it to the session queue.
+            tok2 = agent._register_turn(m2)
+            assert tok2.request_stop("web") is True
+
+            await bus.publish(m1)
+            await asyncio.sleep(0.03)
+            # Enqueue m2 directly onto main's queue so its pre-stopped token arrives mid-window.
+            agent._router.dispatch(agent._sessions[MAIN_SESSION], m2)
+
+            await _wait_until(lambda: len(answered) == 1 and len(stopped_early) == 1, timeout=1.0)
+            assert time.monotonic() - started < 0.7 * time_scale()
+            assert answered == ["keep running"]
+            assert stopped_early == [m2.message_id]
+        finally:
+            await agent.stop()
+            await bus.shutdown()
+
+    asyncio.run(check())
+
+
+def test_session_retirement_mid_window_restores_absorbed_entries_in_fifo_order(tmp_path, monkeypatch, coalesce_settings):
+    chat_settings.set_inbound_coalesce(True, 2000)
+
+    async def check():
+        agent, bus = await _start_manager(monkeypatch, tmp_path)
+        session = agent._sessions[MAIN_SESSION]
+        m1 = _lark_msg("first", corr="ret1")
+        m2 = _lark_msg("second", corr="ret2")
+        m3 = _lark_msg("third", corr="ret3")
+        queue = agent._router._queues.setdefault(session.key, routing_mod._Queues())
+        queue.put_nowait(m2)
+        queue.put_nowait(m3)
+
+        async def retire_soon():
+            await asyncio.sleep(0.05)
+            session.retired = Retirement.SCOPE_CHANGED
+            queue.ready.set()
+
+        retirer = asyncio.create_task(retire_soon())
+        try:
+            started = time.monotonic()
+            result = await agent._router._collect_coalesced(session, m1)
+            await retirer
+            assert result is None
+            assert time.monotonic() - started < 0.7 * time_scale()
+            # Absorbed follow-ups must be restored at the front of the queue in exact FIFO order and unbound.
+            assert agent._coalesced_children == {}
+            assert agent._coalesced_parents == {}
+            restored = [await queue.get(), await queue.get()]
+            assert [e.message_id for e in restored] == [m2.message_id, m3.message_id]
+            assert bus.settled == []
+        finally:
+            if not retirer.done():
+                retirer.cancel()
+            await agent.stop()
+            await bus.shutdown()
+
+    asyncio.run(check())
+
+
+def test_web_reply_coalesced_confirm_sends_ephemeral_merged_notice(tmp_path, monkeypatch, coalesce_settings):
+    async def check():
+        agent, bus = await _start_manager(monkeypatch, tmp_path)
+        sent: list[tuple[str, str, bool, bool, ReplyOutcome | None]] = []
+        orig_send = agent._send_reply
+
+        async def spy_send(original, text, *, error=None, persist=True, ephemeral=False, outcome=None, **kwargs):
+            sent.append((original.message_id, text, persist, ephemeral, outcome))
+            await orig_send(original, text, error=error, persist=persist, ephemeral=ephemeral, outcome=outcome, **kwargs)
+
+        monkeypatch.setattr(agent, "_send_reply", spy_send)
+        try:
+            w1 = _web_msg("please run this", session_id="s-web", corr="wc1")
+            w2 = _web_msg("with extra note", session_id="s-web", corr="wc2")
+            agent._bind_coalesced(w1, [w2])
+            await agent._send_reply(w1, "Confirm action?", outcome=ReplyOutcome.CONFIRM)
+            assert len(sent) == 2
+            assert sent[0] == (w1.message_id, "Confirm action?", True, False, ReplyOutcome.CONFIRM)
+            assert sent[1][0] == w2.message_id
+            assert sent[1][2] is False  # persist=False
+            assert sent[1][3] is True   # ephemeral=True
+            assert sent[1][4] is ReplyOutcome.CONFIRM
+            assert sent[1][1] != "Confirm action?"
+        finally:
+            agent._unbind_coalesced(w1.message_id)
             await agent.stop()
             await bus.shutdown()
 
@@ -421,7 +589,7 @@ def test_max_batch_cap_flushes_immediately_without_waiting(tmp_path, monkeypatch
 
             # First 5 messages flush immediately upon hitting cap (well before 2000ms!).
             await _wait_until(lambda: len(seen) >= 1, timeout=1.0)
-            assert time.monotonic() - started < 0.7
+            assert time.monotonic() - started < 0.7 * time_scale()
             assert seen[0] == "\n\n".join(f"msg-{i}" for i in range(MAX_COALESCE_MESSAGES))
             assert set(m.message_id for m in msgs[:MAX_COALESCE_MESSAGES]) <= set(bus.settled)
 
@@ -460,7 +628,7 @@ def test_max_total_wait_caps_continuous_typing(tmp_path, monkeypatch, coalesce_s
             await _wait_until(lambda: len(seen) >= 1, timeout=1.5)
             elapsed = seen[0][1] - started
             # Must flush around 3 * 150ms = 450ms rather than starving through all 9 messages (> 700ms).
-            assert elapsed < 0.62
+            assert elapsed < 0.62 * time_scale()
             parts = seen[0][0].split("\n\n")
             assert len(parts) >= 3
             assert len(parts) < 9
@@ -497,7 +665,7 @@ def test_default_off_incurs_no_delay_and_preserves_single_message_behavior(tmp_p
             await bus.publish(m2)
             await _wait_until(lambda: len(seen) == 2, timeout=1.0)
             assert seen == ["one", "two"]
-            assert time.monotonic() - started < 0.4
+            assert time.monotonic() - started < 0.4 * time_scale()
             await _wait_until(lambda: {m1.message_id, m2.message_id} <= set(bus.settled), timeout=1.0)
         finally:
             await agent.stop()

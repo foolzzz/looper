@@ -1856,7 +1856,7 @@ class ManagerAgent:
         origin_channel = _message_origin(original)["channel"]
         for child in children:
             if origin_channel == "web" or outcome is ReplyOutcome.STOPPED:
-                merged_notice = outcome is ReplyOutcome.ANSWERED
+                merged_notice = outcome in (ReplyOutcome.ANSWERED, ReplyOutcome.CONFIRM)
                 await self._send_reply(
                     child,
                     MERGED_REPLY if merged_notice else text,

@@ -35,7 +35,7 @@ def _row(*, group: bool, research: bool = True) -> dict[str, Any]:
         "status": "running", "origin_channel_id": "channel-lark", "title": "read calc",
         "chat_id": "oc_team" if group else "ou_requester", "chat_kind": "chat" if group else "user",
         "chat_mention": "ou_requester" if group else None, "chat_group": group,
-        "research": MARKER if research else None,
+        "research": MARKER if research else None, "run_no": 1,
     }
 
 
@@ -45,7 +45,7 @@ def _sent(tmp_path: Path, *, group: bool, research: bool = True) -> list[tuple[A
     router._tasks[task.task_id] = task
     report = MessageEnvelope.create(
         source=planner_address("task-n1"), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": "task-n1", "status": "completed", "summary": SUMMARY}, correlation_id="c1",
+        payload={"task_id": "task-n1", "status": "completed", "summary": SUMMARY, "run_no": 1}, correlation_id="c1",
         metadata={"origin_channel_id": "channel-lark"})
     asyncio.run(router._handle_planner_status(report))
     passed = [call.args[0] for call in router._bus.publish.await_args_list]

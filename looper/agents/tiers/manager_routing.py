@@ -36,7 +36,10 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from .. import admission, chat_commands, chat_scopes, chat_settings, lanes_settings, mid_turn_input, session_routing, session_visibility
+from .. import (
+    admission, attention, chat_commands, chat_scopes, chat_settings, gate_commands, gate_routing, intent_routing,
+    lanes_settings, mid_turn_input, session_routing, session_visibility,
+)
 from ..lanes import Lane
 from ..message import MessageEnvelope, MessageType
 from ..runtimes import CLAUDE_CODE
@@ -1085,16 +1088,18 @@ class SessionRouter:
                     break
                 nxt = queue.peek_nowait()
                 if nxt is not None:
+                    nxt_existing = agent._turns.find(nxt.message_id) if isinstance(nxt, MessageEnvelope) else None
                     if (
                         isinstance(nxt, MessageEnvelope)
                         and _is_coalesceable(nxt)
                         and _coalesce_origin_key(nxt) == origin_key
+                        and (nxt_existing is None or not nxt_existing.cancel.requested)
                     ):
                         entry = queue.pop_nowait_entry()
                         assert entry is not None and isinstance(entry[1], MessageEnvelope)
                         absorbed_env = entry[1]
                         absorbed_entries.append((entry[0], absorbed_env))
-                        tok = agent._turns.find(absorbed_env.message_id) or agent._register_turn(absorbed_env)
+                        tok = nxt_existing or agent._register_turn(absorbed_env)
                         tokens.append(tok)
                         unregisters.append(tok.cancel.on_request(stop_wake.set))
                         agent._bind_coalesced(first, [env for _, env in absorbed_entries])
@@ -1104,8 +1109,8 @@ class SessionRouter:
                             break
                         next_deadline = min(loop.time() + window_s, max_deadline)
                         continue
-                    # Non-matching item (different sender/chat, /stop, /status, steer, completion, idle check):
-                    # leave it at the front of the queue in FIFO order and flush immediately.
+                    # Non-matching or pre-stopped item: leave it at the front of the queue in FIFO order
+                    # and flush immediately.
                     break
                 remaining = min(next_deadline, max_deadline) - loop.time()
                 if remaining <= 0:
@@ -1340,15 +1345,33 @@ class SessionRouter:
 
 
 def _is_coalesceable(envelope: MessageEnvelope) -> bool:
-    """Whether ``envelope`` may join a rapid-message coalescing batch."""
-    from .manager import is_stop_command
+    """Whether ``envelope`` may join a rapid-message coalescing batch.
+
+    Excludes slash commands, structured gate/intent replies, ``delivery="steer"`` and ``quote_ref`` messages
+    so commands and structured reply routing are never swallowed into plain text.
+    """
+    from .manager import is_new_session_command, is_stop_command, parse_profile_command
 
     if envelope.message_type is not MessageType.USER_MESSAGE:
         return False
-    text = envelope.payload.get("text", "")
-    if isinstance(text, str) and (is_stop_command(text) or chat_commands.is_status(text)):
-        return False
     if envelope.payload.get("delivery") == "steer":
+        return False
+    if envelope.payload.get("quote_ref") is not None:
+        return False
+    if gate_routing.references(envelope) is not None:
+        return False
+    text = envelope.payload.get("text", "")
+    if isinstance(text, str) and (
+        is_stop_command(text)
+        or chat_commands.is_status(text)
+        or is_new_session_command(text)
+        or chat_commands.is_help(text)
+        or parse_profile_command(text) is not None
+        or gate_commands.is_command(text)
+        or attention.is_command(text)
+        or gate_routing.parse_short_id(text) is not None
+        or intent_routing.is_reply(text)
+    ):
         return False
     return True
 
@@ -1410,11 +1433,5 @@ def _merge_coalesced_envelopes(batch: Sequence[MessageEnvelope]) -> MessageEnvel
         payload["quote"] = single_quotes[0]
     elif len(single_quotes) == 1:
         payload["quote"] = single_quotes[0]
-
-    if payload.get("quote_ref") is None:
-        for env in batch[1:]:
-            if env.payload.get("quote_ref") is not None:
-                payload["quote_ref"] = env.payload["quote_ref"]
-                break
 
     return replace(primary, payload=payload)

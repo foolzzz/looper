@@ -713,12 +713,13 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   `"\n\n"`, concatenates attachments and quotes in arrival order, and persists each individual user message in
   `chat_messages`. Merging requires the exact same session, channel, `channel_id`, chat, sender, API `client_id` and
   sender kind; different senders in a group chat and distinct web/API origins are never merged. Arrival of any
-  non-coalesceable item (`/stop`, `/status`, `delivery="steer"`, another sender or chat, completions, idle checks), a
-  stop request on any message in the batch, session retirement, or shutdown wakes the wait immediately without waiting
-  out the remaining window, leaving any non-matching item at the front of the queue in FIFO order. Absorbed
-  `TurnToken`s are linked to the primary turn so `/stop` stops and settles the whole batch cleanly, and absorbed bus
-  envelopes are settled only after the combined turn finishes so a crash or shutdown replays them cleanly. When off,
-  the default path incurs zero wait and keeps exact single-message behavior.
+  non-coalesceable item (slash commands such as `/stop`, `/status`, `/new`, `/help`, `/profile`, `/todo`, `/gates`,
+  `/gate`, structured gate or intent replies, `quote_ref`, `delivery="steer"`, a pre-stopped follow-up, another sender
+  or chat, completions, idle checks), a stop request on any message in the batch, session retirement, or shutdown wakes
+  the wait immediately without waiting out the remaining window, leaving any non-matching item at the front of the
+  queue in FIFO order. Absorbed `TurnToken`s are linked to the primary turn so `/stop` stops and settles the whole
+  batch cleanly, and absorbed bus envelopes are settled only after the combined turn finishes so a crash or shutdown
+  replays them cleanly. When off, the default path incurs zero wait and keeps exact single-message behavior.
 - **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
   off): an optional sandbox for the default Manager's shell, set by the operator-only operations
   `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
