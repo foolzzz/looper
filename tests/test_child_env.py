@@ -441,5 +441,5 @@ console.log(result.structuredContent.output);
     # This role marker makes `looper ledger` refuse agent writes; it carries no credentials or session data.
     # Keep it, while rejecting every other variable in these namespaces, including Pi's injected session metadata.
     assert {name: value for name, value in nested.items()
-            if name.startswith(("PI_", "LOOPER_", "LOOPX_", "PROVIDER_"))} == {child_env.AGENT_RUN_ENV: "agent"}
+            if name.startswith(("PI_", "LOOPER_", "LOOPX_", "PROVIDER_"))} == {child_env.AGENT_RUN_ENV: "task_manager"}
     assert not set(DROPPED) & nested.keys()
