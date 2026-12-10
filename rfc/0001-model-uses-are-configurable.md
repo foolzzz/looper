@@ -11,7 +11,7 @@ Registered use points fall into two categories with distinct configuration scope
 
 ### (a) Built-in use points
 
-Built-in use points are the model calls that drive Looper's own operation: `manager`, `manager.background`, `manager.handoff`, `planner`, `worker`, `reviewer`, `consult`, `explorer`, `task_manager`, `processor.subscription`, `processor.extraction`, `processor.intent_recognition`, `processor.leads_backfill`, `leads_check`, `outbound_check`, `memory_draft`, `memory_retro`, and `gate` (18 use points).
+Built-in use points are the model calls that drive Looper's own operation: `manager`, `manager.background`, `manager.handoff`, `chat_router`, `planner`, `worker`, `reviewer`, `consult`, `explorer`, `task_manager`, `processor.subscription`, `processor.extraction`, `processor.intent_recognition`, `processor.leads_backfill`, `leads_check`, `outbound_check`, `memory_draft`, `memory_retro`, and `gate` (19 use points).
 
 All configurability requirements in this RFC apply to every built-in use point:
 
@@ -172,7 +172,7 @@ When a gap below is resolved, update this table in the same pull request.
 
 ## Appendix: Mode Baseline and Target Assignment Table
 
-The table below lists all 20 registered use points in `looper.agents.model_uses.REGISTRY`.
+The table below lists all 21 registered use points in `looper.agents.model_uses.REGISTRY`.
 
 - **`claude` mode (code built-in defaults):** Exact defaults defined in code for an unconfigured installation (`tests/test_model_uses.py::_BUILTIN`). Individual installations may have their own global settings (`system` or `role` layer overrides); this table documents the repository's built-in defaults only.
 - **`deepseek` mode (target assignment):** Target `DeepSeek-V4.1-Flash` profile (`dsh/deepseek-flash`, model `deepseek-flash[1m]` or `deepseek-flash`) running on the **DSH** runtime (`dsh`, runner adapter) with complete effective four-field pricing (catalog overrides or `BUILTIN_PRICES["deepseek-flash"]`) across all built-in use points.
@@ -182,6 +182,7 @@ The table below lists all 20 registered use points in `looper.agents.model_uses.
 | `manager` | Built-in | `manager` | `conversation` | — | `RESIDENT_SESSION` *(+ conditional `PLATFORM_TOOLS`)* | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` |
 | `manager.background` | Built-in | `manager` | `conversation` | `manager` | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` *(follows `manager`)* |
 | `manager.handoff` | Built-in *(exception)* | `manager` | `conversation` | `previous_session` | `RESIDENT_SESSION` | Follows outgoing session (`claude-code/opus` (`opus`) when unset) | Follows outgoing session *(non-switchable exception)* |
+| `chat_router` | Built-in | `chat_router` | `conversation` | — | `NO_TOOLS`, `NOT_GATEWAY_TRANSLATED` | `claude-code/haiku-5-5` (`claude-haiku-5-5`) | `dsh/deepseek-flash` |
 | `planner` | Built-in | `planner` | `task_execution` | — | `RESIDENT_SESSION` | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` |
 | `worker` | Built-in | `worker` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` |
 | `reviewer` | Built-in | `reviewer` | `task_execution` | — | — | `claude-code/opus` (`opus`) | `dsh/deepseek-flash` |
