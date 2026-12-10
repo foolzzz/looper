@@ -358,13 +358,18 @@ class CliTransport:
     def _note_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
         if not user_id or not chat_id:
             return
-        self._user_chats.pop(user_id, None)
-        self._user_chats[user_id] = chat_id
-        while len(self._user_chats) > 1_000:
-            del self._user_chats[next(iter(self._user_chats))]
+        chats = getattr(self, "_user_chats", None)
+        if chats is None:
+            chats = {}
+            self._user_chats = chats
+        chats.pop(user_id, None)
+        chats[user_id] = chat_id
+        while len(chats) > 1_000:
+            del chats[next(iter(chats))]
 
     def user_chat_id(self, user_id: str) -> str | None:
-        return self._user_chats.get(user_id)
+        chats = getattr(self, "_user_chats", None)
+        return chats.get(user_id) if chats is not None else None
 
     async def _history_chat_type(self, chat_id: str) -> str:
         # History omits chat mode. Never infer p2p from a missing mention: that would admit group chatter.
