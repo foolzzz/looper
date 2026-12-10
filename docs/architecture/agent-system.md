@@ -2786,9 +2786,26 @@ Manager tools.
   `library.load_installed` and `knowledge.load_knowledge`. `CocoRuntime`, `CodexRuntime`,
   `OmpRuntime`, `GrokRuntime`, `CursorAgentRuntime` and `PiRuntime` (`coco`,
   `codex`, `omp`, `grok`, `cursor-agent`, `pi`, below) translate
-  them at launch; Codex, Cursor Agent, OMP and, by default, Pi keep the Manager's and a Planner's session
-  with one process per turn (`runtimes/per_turn.py`), Grok with one process
-  over ACP (`runtimes/grok_acp.py`, `RuntimeAdapter.resident_transport`).
+  them at launch. Resident sessions (Manager and Planner) follow a three-tier
+  transport standard (`RuntimeAdapter.resident_transport`):
+  1. **Native ACP resident** (`agy`, `grok`): one long-lived ACP v1 stdio
+     process (`runtimes/acp_resident.py` for Agy, `runtimes/grok_acp.py` for
+     Grok) with `session/load` resumption and `session/cancel` interruption.
+  2. **ACP-first with automatic `stream-json` / `PerTurnSession` fallback**
+     (`omp`, `cursor-agent`, `coco`): `FallbackAcpResidentSession`
+     (`runtimes/acp_resident.py`) launches one persistent ACP v1 stdio process
+     (`omp acp`, `cursor-agent acp`, `coco acp serve`) with `session/cancel`
+     interruption (`can_interrupt=True`) and falls back cleanly to the
+     runtime's existing `PerTurnSession` (`ResidentOmp`, `ResidentCursor`,
+     `ResidentCodex`) on startup or pre-output `AcpUnavailable`, updating
+     `transport` to `"per-turn"`, dropping `can_interrupt` to `False`, and
+     emitting `{"type": "system", "subtype": "transport", "transport": "per-turn"}`
+     so owners can rebind their bridge without losing the turn.
+  3. **Native resident runner / `stream-json`** (`claude-code`, `codex`,
+     `dsh`): Claude Code keeps one `stream-json` process (`ResidentClaude`),
+     Codex runs one `exec --json` process per turn (`ResidentCodex`), and DSH
+     uses its own resident Node runner or `PerTurnSession` (no ACP mode).
+  Pi keeps one process per turn by default (`runtimes/per_turn.py`).
   Capabilities:
   `run`, `resident_session`, `resume`, `structured_output`,
   `claude_plugins`, `mcp`, `add_dirs`, `compaction_events`, `headless_compaction`,
@@ -2927,10 +2944,14 @@ Manager tools.
   takes up. A Worker or Reviewer is one `--no-session`
   process with its prompt on stdin, which then closes (in a task with an agent
   room, one with a `--session-dir` of its own: [A task's agent
-  room](#a-tasks-agent-room)). The Manager and a
-  Planner run one process per turn with `--session-dir omp/sessions/<agent>`
-  and `--resume <id>` (`ResidentOmp`); the turn that starts a new session
-  removes the agent's earlier ones. The installed plugins load natively
+  room](#a-tasks-agent-room)). The Manager and a Planner run ACP-first over one
+  persistent `omp acp` process (`FallbackAcpResidentSession` in
+  `runtimes/acp_resident.py`, with `--session-dir omp/sessions/<agent>`,
+  `session/load` resumption, `session/cancel` interruption, and
+  `READ_ONLY_KINDS` gating for Planners), falling back automatically to one
+  `omp -p --mode json` process per turn with `--session-dir omp/sessions/<agent>`
+  and `--resume <id>` (`ResidentOmp`) when ACP is unavailable; the turn that
+  starts a new session removes the agent's earlier ones. The installed plugins load natively
   (`--plugin-dir`: skills, commands, agents); their hooks and output styles
   do not, their own MCP servers are turned off (`disabledExtensions`), and
   both are named in `metadata.runtime_catalog`; knowledge is read by the
@@ -3344,9 +3365,13 @@ Manager tools.
   in headless mode, so stdin starts with `<looper_instructions>`, the runtime
   notes and Looper's full prompt, then `</looper_instructions>`, a blank line
   and the turn's prompt. The prompt preview shows the same two parts.
-  The Manager and Planners use one process per turn (`ResidentCursor`),
-  resuming the `system/init` chat id with `--resume <id>` in the owner's fixed
-  working directory. Their private directories are
+  The Manager and Planners run ACP-first over one persistent
+  `cursor-agent acp --workspace <cwd>` process (`FallbackAcpResidentSession`
+  in `runtimes/acp_resident.py`, with `session/load` resumption and
+  `session/cancel` interruption), falling back automatically to one process
+  per turn (`ResidentCursor`, resuming the `system/init` chat id with
+  `--resume <id>` in the owner's fixed working directory) when ACP is
+  unavailable or when launched through TTADK. Their private directories are
   `<runtime_root>/.local/cursor-agent/sessions/<owner>/config`, `data` and
   `looper-plugin`; each turn syncs the generated plugin and instructions from
   the run directory, retaining the last copy if that directory has expired.
@@ -3542,18 +3567,21 @@ Manager tools.
   Workers' commits keep coco's `Co-authored-by: TRAE CLI` trailer, recorded
   as `commit_attribution: trae` in the run metadata.
 
-  Manager and Planner sessions use `ResidentCodex` with one `coco exec`
-  process per turn, then `resume <thread> -` for subsequent turns. Their
-  homes live in `<runtime_root>/.local/coco/sessions/<label>` and receive
-  the run home's configuration, instructions and login link before each turn.
-  The Planner's MCP servers set `default_tools_approval_mode = "approve"`.
-  Session token totals are differenced to record each turn's own usage.
-  After every login turn, the run recorder inspects `.local/coco` for forked
-  login links. Unused session homes are reclaimed unless a saved session or
-  running process still names them. Like Codex, Coco has no soft interrupt:
-  the Manager refuses the user's stop (`can_interrupt=False`); cancellation
-  by another caller ends the current turn's process tree and keeps the thread
-  id for the next turn.
+  Manager and Planner sessions run ACP-first over one persistent
+  `coco acp serve` process (`FallbackAcpResidentSession` in
+  `runtimes/acp_resident.py`, with `session/load` resumption, `session/cancel`
+  interruption, and `READ_ONLY_KINDS` gating on read-only sessions), falling
+  back automatically to `ResidentCodex` (one `coco exec` process per turn,
+  then `resume <thread> -` for subsequent turns) when ACP is unavailable or
+  when launched through TTADK. Their homes live in
+  `<runtime_root>/.local/coco/sessions/<label>` and receive the run home's
+  configuration, instructions and login link before each turn. The Planner's
+  MCP servers set `default_tools_approval_mode = "approve"`. On the per-turn
+  fallback path, session token totals are differenced to record each turn's
+  own usage and `can_interrupt` drops to `False`. After every login turn, the
+  run recorder inspects `.local/coco` for forked login links. Unused session
+  homes are reclaimed unless a saved session or running process still names
+  them.
 
   **Through TTADK.** The separate `ttadk-coco` runtime uses
   `ttadk code -t trae-cli --skip-check -- exec --json …`.
