@@ -805,7 +805,11 @@ class _PlanStore:
     async def save(self, task_id: str, *, plan: Any = None, steps: Any = (), journal: Any = (), gates: Any = (),
                    gate_messages: Any = (), waits: Any = (), **_: object) -> None:
         if plan is not None:
-            self.plans[task_id] = json.loads(json.dumps(dict(plan)))
+            plan_row = dict(plan)
+            if plan_row.get("run_no") is None:
+                task_row = self.tasks.get(task_id) or self.ready.get(task_id) or {}
+                plan_row["run_no"] = task_row.get("run_no", 1)
+            self.plans[task_id] = json.loads(json.dumps(plan_row))
         for step in steps:
             kept = self.steps.setdefault(task_id, {}).get(step["id"], {}).get("started_at")
             row = json.loads(json.dumps({k: v for k, v in dict(step).items() if k != "started_at"}))

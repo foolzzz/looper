@@ -356,7 +356,10 @@ def test_long_result_notice_preserves_rehearsal_j_byte_equality_and_fact_line(
             if channel == "lark":
                 if outcome == "delivered_full":
                     receipt = f"Delivered {len(body)} characters in {sent} parts."
-                    expected = f"✅ 任务完成 · {title}\n{notice}\n{receipt}\n[{link_url}]({link_url})".encode("utf-8")
+                    expected = (
+                        f"✅ 任务完成 · {title}\n{notice}\n{receipt}\n## Delivered\n{claim}\n"
+                        f"[{link_url}]({link_url})"
+                    ).encode("utf-8")
                 else:
                     md_link = f"[{link_url}]({link_url})"
                     line = "" if outcome is None else f"{literal_fact(md_link)}\n规划者的说明：\n"

@@ -1107,3 +1107,35 @@ def test_delivery_remaining_budget_seconds_is_consistent_across_views():
     assert delivery_retry_after_seconds(done, now=at_90s) is None
     assert delivery_status_view(done, now=at_90s)["remaining_seconds"] is None
     assert delivery_status_view(None) is None
+
+
+def test_delivery_budget_inherits_started_at_across_non_manual_restart():
+    """Resuming a failed non-manual delivery preserves the original started_at budget instead of resetting 300s."""
+    from datetime import datetime, timedelta, timezone
+    from looper.agents.delivery_state import DeliveryRecord, body_digest
+
+    body = "R" * 4500
+    started = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    prior = DeliveryRecord(
+        state=DeliveryState.DELIVERY_FAILED,
+        parts_sent=0, parts_total=2, chars_sent=0, chars_total=len(body),
+        failed_part=1, run_no=1, body_sha256=body_digest(body),
+        failed_message="part:1", notice_sent=True, attempts=1,
+        started_at=started.isoformat(), budget_seconds=300.0, wind_down_seconds=30.0,
+    )
+    sender = AsyncMock(side_effect=AssertionError("expired resumed budget must not start a new send"))
+
+    async def main():
+        agent = SimpleNamespace(_task_id="task-inherit-budget", _delivery_record=prior)
+        record = await deliver(
+            agent, body, sender, prior=prior, run_no=1, manual=False,
+            budget_seconds=300.0, wind_down_seconds=30.0,
+            clock=lambda: 1000.0,
+            wall_clock=lambda: started + timedelta(seconds=280),  # 20s left <= 30s wind-down
+        )
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.budget_exhausted is True
+        assert record.started_at == started.isoformat()
+        sender.assert_not_awaited()
+
+    asyncio.run(main())

@@ -565,3 +565,190 @@ def test_web_channel_query_failure_does_not_publish_sse_for_task_body(monkeypatc
             web._chats.unsubscribe("thread-1", sse)
 
     run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_live_outbox_scanner_during_stop_preserves_inflight_receipt_and_marks_possible_uncertain(
+    tmp_path, monkeypatch,
+):
+    """A live Outbox scanner running during stop must not supersede an in-flight row with first_possible_at set,
+    and must mark a stale pending row that already recorded first_possible_at as uncertain."""
+    from datetime import datetime, timedelta, timezone
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers.task import STOP_RUN_NO, Task, TaskRouter
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+        entered_transport = asyncio.Event()
+        release_transport = asyncio.Event()
+
+        async def blocking_send(**body):
+            entered_transport.set()
+            await release_transport.wait()
+            return "msg-live-inflight"
+
+        gw = outbound.Gateway("channel-lark")
+        box = Outbox("channel-lark", SimpleNamespace(send=blocking_send, reply=blocking_send), gw)
+
+        async def send_inflight():
+            with body_post(retry_rejected=False, owner=(TASK, 1)):
+                return await box.send("send", "oc_live_inflight", {"text": "in-flight"},
+                                      None, "live-inflight-1", "post", require_persistence=True)
+
+        inflight_task = asyncio.create_task(send_inflight())
+        try:
+            async with asyncio.timeout(5):
+                await entered_transport.wait()
+
+            # Seed one stale pending row with first_possible_at=NULL and one with first_possible_at NOT NULL.
+            pending_unsent = await channel_outbox.insert_or_get({
+                "channel_id": "channel-lark", "idempotency_key": "live-pending-unsent",
+                "kind": "send", "chat": "oc_other_a", "reply_to": None,
+                "body": {"text": "unsent"}, "source": "post", "task_id": TASK, "run_no": 1,
+            })
+            pending_possible = await channel_outbox.insert_or_get({
+                "channel_id": "channel-lark", "idempotency_key": "live-pending-possible",
+                "kind": "send", "chat": "oc_other_b", "reply_to": None,
+                "body": {"text": "possible"}, "source": "post", "task_id": TASK, "run_no": 1,
+            })
+            await pool.execute(
+                "UPDATE channel_outbox SET first_possible_at = now() WHERE id = $1",
+                pending_possible["id"],
+            )
+
+            # Stop the task AND exercise next_due() directly while inflight_task is still inside transport.
+            router = TaskRouter(runtime_root=tmp_path)
+            router._bus = SimpleNamespace(publish=AsyncMock(), reply=lambda env: None)
+            router._tasks[TASK] = Task.from_row(TASK, await tasks.get_task(TASK))
+            await router._handle_stop(MessageEnvelope.create(
+                source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.TASK_STOP,
+                payload={"task_id": TASK},
+                metadata={STOP_RUN_NO: 1},
+            ))
+            await channel_outbox.next_due("channel-lark", datetime.now(timezone.utc) + timedelta(seconds=1))
+
+            inflight_mid = await pool.fetchrow(
+                "SELECT state, first_possible_at FROM channel_outbox WHERE idempotency_key = 'live-inflight-1'"
+            )
+            assert inflight_mid["state"] == "sending"
+            assert inflight_mid["first_possible_at"] is not None
+            assert (await channel_outbox.get(pending_unsent["id"]))["state"] == "superseded"
+            assert (await channel_outbox.get(pending_possible["id"]))["state"] == "uncertain"
+
+            # Release the in-flight platform call: it lands cleanly and preserves its real receipt.
+            release_transport.set()
+            async with asyncio.timeout(5):
+                receipt = await inflight_task
+            assert receipt.success is True
+            assert receipt.external_ids == ("msg-live-inflight",)
+            inflight_done = await pool.fetchrow(
+                "SELECT state, external_id FROM channel_outbox WHERE idempotency_key = 'live-inflight-1'"
+            )
+            assert (inflight_done["state"], inflight_done["external_id"]) == ("sent", "msg-live-inflight")
+        finally:
+            release_transport.set()
+            await asyncio.gather(inflight_task, return_exceptions=True)
+            await box.stop()
+            await gw.stop()
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_outbox_deliver_superseded_after_mark_attempted_clears_possible_and_wakes_waiter(monkeypatch):
+    """When SupersededDelivery fires after mark_attempted on a first attempt, mark_superseded clears
+    first_possible_at, marks the row superseded, and wakes the waiter immediately."""
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+        entered_auth = asyncio.Event()
+        release_auth = asyncio.Event()
+        real_auth = outbound.authorize_send
+
+        async def paused_auth(*, owner=None, conn=None):
+            if not entered_auth.is_set():
+                entered_auth.set()
+                await release_auth.wait()
+            return await real_auth(owner=owner, conn=conn)
+
+        monkeypatch.setattr(outbound, "authorize_send", paused_auth)
+        platform_send = AsyncMock(side_effect=AssertionError("platform send must not run"))
+        gw = outbound.Gateway("channel-lark")
+        box = Outbox("channel-lark", SimpleNamespace(send=platform_send, reply=platform_send), gw)
+
+        async def enqueue():
+            with body_post(retry_rejected=False, owner=(TASK, 1)):
+                return await box.send("send", "oc_wake", {"text": "superseded after mark_attempted"},
+                                      None, "wake-superseded-1", "post", require_persistence=True)
+
+        pending = asyncio.create_task(enqueue())
+        try:
+            async with asyncio.timeout(5):
+                await entered_auth.wait()
+                # Change run_no directly in SQL (without cancelling the row) so mark_attempted already stamped it.
+                await pool.execute("UPDATE tasks SET run_no = 2 WHERE id = $1", TASK)
+                release_auth.set()
+                receipt = await pending
+        finally:
+            release_auth.set()
+            await asyncio.gather(pending, return_exceptions=True)
+            await box.stop()
+            await gw.stop()
+
+        assert receipt.result is PostOutcome.SUPERSEDED
+        platform_send.assert_not_awaited()
+        row = await pool.fetchrow(
+            "SELECT state, first_possible_at, claim_token FROM channel_outbox WHERE idempotency_key = 'wake-superseded-1'"
+        )
+        assert row["state"] == "superseded"
+        assert row["first_possible_at"] is None
+        assert row["claim_token"] is None
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_lark_cli_spawn_runs_db_authorize_send_with_propagated_contextvars(monkeypatch):
+    """_spawn propagates contextvars into run_coroutine_threadsafe so DB-level authorize_send catches
+    a run_no change even when in-memory revocation was never touched."""
+
+    async def check(pool):
+        # Change run_no directly in PostgreSQL without calling revoke_send_authorization.
+        await pool.execute("UPDATE tasks SET run_no = 2 WHERE id = $1", TASK)
+        assert not outbound.is_send_revoked(TASK, 1)
+
+        popen_calls: list[tuple] = []
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: popen_calls.append(a))
+
+        with body_post(retry_rejected=False, owner=(TASK, 1)):
+            with pytest.raises(SupersededDelivery):
+                await lark_cli._spawn("echo", "stale-db-only", env={}, authorize=True)
+
+        assert popen_calls == []
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_outbox_send_with_expired_deadline_does_not_insert_row(monkeypatch):
+    """An already-expired body_deadline returns UNKNOWN before insert_or_get so no pending row is leaked."""
+    import time
+
+    async def check(pool):
+        platform_send = AsyncMock(side_effect=AssertionError("expired budget must not send"))
+        gw = outbound.Gateway("channel-lark")
+        box = Outbox("channel-lark", SimpleNamespace(send=platform_send, reply=platform_send), gw)
+        try:
+            with body_post(retry_rejected=False, owner=(TASK, 1), deadline=time.monotonic() - 1.0):
+                receipt = await box.send("send", "oc_exp", {"text": "expired"},
+                                         None, "expired-budget-1", "post", require_persistence=True)
+            assert receipt.success is False
+            assert receipt.result is PostOutcome.UNKNOWN
+            assert "budget" in (receipt.error or "")
+            count = await pool.fetchval(
+                "SELECT count(*) FROM channel_outbox WHERE idempotency_key = 'expired-budget-1'"
+            )
+            assert count == 0
+            platform_send.assert_not_awaited()
+        finally:
+            await box.stop()
+            await gw.stop()
+
+    run_db(check, monkeypatch, setup=_seed_task)
