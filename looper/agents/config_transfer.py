@@ -410,6 +410,10 @@ def manager_entry(row: Mapping[str, Any], templates: Sequence[Mapping[str, Any]]
                   installs: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     entry = {name: row[name] for name in ("id", "name", "description")}
     entry["idle_timeout_seconds"] = row.get("idle_timeout_seconds", 0 if row["id"] == "manager" else 1800)
+    if row.get("routing_aliases"):
+        entry["routing_aliases"] = list(row["routing_aliases"])
+    if row.get("routing_hint"):
+        entry["routing_hint"] = row["routing_hint"]
     extras = [{"item": {"kind": s["kind"], "name": s["name"]}, "enabled": s["enabled"]}
               for s in installs if s["manager_id"] == row["id"]]
     if extras:
@@ -2126,7 +2130,7 @@ class _Importer:
                 raise _Skip(f"scope {scope!r} is not {' or '.join(scopes)} here")
             roles = ("planner", "worker", "reviewer", "processor") if scope == "role_project" else (
                 "manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check",
-                "outbound_check", "memory_draft")
+                "outbound_check", "memory_draft", "memory_retro", "chat_router")
             if scope in ("role", "role_project") and role not in roles:
                 raise _Skip(f"role {role!r} is not one of {', '.join(roles)}")
             if scope in ("system", "project") and role is not None:
@@ -2889,7 +2893,8 @@ class _Importer:
             try:
                 entry = _mapping(raw, "a Manager")
                 allowed = {"id", "name", "description", "system_prompt", "profile", "tools", "task_scope",
-                           "task_policy", "enabled", "templates", "idle_timeout_seconds", "installs", "scope_projects"}
+                           "task_policy", "enabled", "templates", "idle_timeout_seconds", "installs", "scope_projects",
+                           "routing_aliases", "routing_hint"}
                 unknown = set(entry) - allowed
                 if unknown:
                     raise ConfigFileError(f"managers: unknown field {sorted(unknown)[0]!r}")
@@ -2904,8 +2909,8 @@ class _Importer:
                     raise ConfigFileError(f"Manager {identity!r} was deleted; choose a new immutable id")
                 if "name" not in entry:
                     raise ConfigFileError(f"Manager {identity}: name is required")
-                if identity == "manager" and set(entry) - {"id", "name", "description", "idle_timeout_seconds", "installs"}:
-                    raise ConfigFileError("the default Manager entry may only set id, name, description, installs and idle_timeout_seconds: 0")
+                if identity == "manager" and set(entry) - {"id", "name", "description", "idle_timeout_seconds", "installs", "routing_aliases", "routing_hint"}:
+                    raise ConfigFileError("the default Manager entry may only set id, name, description, routing_aliases, routing_hint, installs and idle_timeout_seconds: 0")
                 values = {k: v for k, v in entry.items() if k not in ("id", "profile", "templates", "installs", "scope_projects")}
                 for name in ("name", "description", "system_prompt"):
                     if name in values:

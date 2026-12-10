@@ -56,7 +56,18 @@ from .base import (
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
-from .chat_routing import ChatResolver, RouteAction, RouteDecision, observe_chat, log_route
+from .chat_routing import (
+    ChatResolver,
+    RouteAction,
+    RouteDecision,
+    RouteLayer,
+    format_multi_manager_reply,
+    load_manager_route_infos,
+    log_route,
+    observe_chat,
+    record_message_route_safe,
+    resolve_message_route,
+)
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
 from .telegram_inbox import TelegramInbox
 from .outbound import Gateway, Outbox, OutboundProtocol, OutboxSource, derived_key
@@ -124,6 +135,12 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._manager_running = manager_running
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
+        self._manager_info_loader: Any = None
+        self._route_lookup: Any = None
+        self._gate_lookup: Any = None
+        self._router_runner: Any = None
+        self._route_recorder: Any = None
+        self._operator_id_loader: Any = None
         if type(backlog_max_age_seconds) is not int or backlog_max_age_seconds <= 0:
             raise ValueError("backlog_max_age_seconds must be a positive integer")
         self._backlog_max_age_seconds = backlog_max_age_seconds
@@ -471,9 +488,57 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=redact(str(exc)), outcome=_post_outcome(exc))
         return PostReceipt(True, external_ids=(external_id,))
 
+    def _is_multi_manager_chat(self, chat_id: str | int | None) -> bool:
+        if chat_id is None or self._resolve_chat is None:
+            return False
+        try:
+            return len(self._resolve_chat(self.channel_id, str(chat_id)).pool) > 1
+        except Exception:
+            return False
+
+    async def _multi_manager_name(self, chat_id: str | int | None, manager_id: str) -> str | None:
+        if not self._is_multi_manager_chat(chat_id):
+            return None
+        loader = self._manager_info_loader or load_manager_route_infos
+        try:
+            infos = await loader([manager_id])
+            info = infos.get(manager_id)
+            return info.name if info is not None else None
+        except Exception:
+            return None
+
+    async def _load_operator_id(self) -> str | None:
+        if self._operator_id_loader is not None:
+            return await self._operator_id_loader(self.channel_id)
+        from ..operator_identity import operator_sender_id
+
+        try:
+            return await operator_sender_id(self.channel_id)
+        except Exception:
+            return None
+
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         if envelope.message_type is not MessageType.CHAT_NOTICE:
-            return await self._deliver(envelope)
+            receipt = await self._deliver(envelope)
+            if (receipt.success and receipt.external_id
+                    and envelope.source.agent_type == "manager"
+                    and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)):
+                route = envelope.metadata.get("reply_route")
+                chat_raw = (
+                    (route.get("chat_id") if isinstance(route, dict) else None)
+                    or self._correlation_chat.get(envelope.correlation_id)
+                )
+                if chat_raw is not None and self._is_multi_manager_chat(chat_raw):
+                    recorder = self._route_recorder or record_message_route_safe
+                    await recorder(
+                        self.channel_id,
+                        str(receipt.external_id),
+                        str(chat_raw),
+                        envelope.source.agent_id,
+                        direction="outbound",
+                        route_layer="outbound_reply",
+                    )
+            return receipt
 
         async def post(notice: MessageEnvelope) -> DeliveryReceipt:
             receipt = await self._deliver(notice)
@@ -565,6 +630,11 @@ class TelegramChannelAdapter(ChannelAdapter):
         text = self._format_reply(envelope)
         if not text:
             return DeliveryReceipt(channel="telegram", success=True)
+        if (envelope.source.agent_type == "manager"
+                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)):
+            manager_name = await self._multi_manager_name(chat_id, envelope.source.agent_id)
+            if manager_name:
+                text = format_multi_manager_reply(text, manager_name, multi_manager=True)
 
         text, cards = card_actions.shown(text, envelope.metadata.get("cards"))
         if text:
@@ -1065,12 +1135,55 @@ class TelegramChannelAdapter(ChannelAdapter):
         assert self._bus is not None
         import uuid as _uuid
 
+        chat_id = update.effective_chat.id
+        resolved_pool = None
+        if len(route.pool) > 1:
+            operator_id = await self._load_operator_id()
+            replied = getattr(update.message, "reply_to_message", None) if update.message is not None else None
+            reply_refs = [str(replied.message_id)] if replied is not None else []
+            is_person = (
+                getattr(update.effective_user, "is_bot", False) is not True
+                and getattr(update.message, "sender_chat", None) is None
+            )
+            resolved_pool = await resolve_message_route(
+                channel_id=self.channel_id,
+                channel_type="telegram",
+                chat_id=str(chat_id),
+                decision=route,
+                text=text,
+                sender_id=str(update.effective_user.id) if getattr(update, "effective_user", None) is not None else None,
+                group=chat_id < 0,
+                person=is_person,
+                reply_refs=reply_refs,
+                operator_id=operator_id,
+                managers_loader=self._manager_info_loader,
+                route_lookup=self._route_lookup,
+                gate_lookup=self._gate_lookup,
+                manager_running=self._manager_running,
+                router_runner=self._router_runner,
+            )
+            text = resolved_pool.text
+            route = replace(route, manager_id=resolved_pool.manager_id, route_layer=resolved_pool.route_layer)
+
         if await self._turned_off(update.effective_chat.id, route, text):
             return
+        if (resolved_pool is not None and update.message is not None
+                and resolved_pool.route_layer is not RouteLayer.STOP_ACTIVE):
+            recorder = self._route_recorder or record_message_route_safe
+            await recorder(
+                self.channel_id,
+                str(update.message.message_id),
+                str(chat_id),
+                route.manager_id,
+                direction="inbound",
+                route_layer=resolved_pool.route_layer.value,
+            )
         log_route(logger, self.channel_id, str(update.effective_chat.id), route,
-                  via_chat_senders=str(update.effective_user.id) not in self._allowlist.ids)
+                  via_chat_senders=str(update.effective_user.id) not in self._allowlist.ids,
+                  route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
+                  pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
+                  router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
         self._acknowledge(update)
-        chat_id = update.effective_chat.id
         correlation_id = str(_uuid.uuid4())
         self._remember(correlation_id, chat_id)
 
@@ -1097,6 +1210,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             metadata["channel_manager_id"] = self._manager_id
             metadata["channel_thread_id"] = channel_thread_id(self.channel_id, str(chat_id), route.manager_id,
                                                               self._manager_id)
+        if resolved_pool is not None:
+            metadata["route_layer"] = resolved_pool.route_layer.value
         envelope = MessageEnvelope.create(
             source=self._address,
             target=manager_address(route.manager_id),

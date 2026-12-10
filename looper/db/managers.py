@@ -23,7 +23,7 @@ DEFAULT_MANAGER_ID = "manager"
 
 # The columns update_manager and insert_manager write.
 _FIELDS = ("name", "description", "system_prompt", "profile_id", "tools", "task_scope", "task_policy", "enabled",
-           "idle_timeout_seconds", "scope_project_ids", "session_routing")
+           "idle_timeout_seconds", "scope_project_ids", "session_routing", "routing_aliases", "routing_hint")
 _TEMPLATE_FIELDS = ("name", "description", "project_id", "work_dir", "workspace_mode", "requirement",
                     "planner_instructions", "planner_profile_id", "worker_profile_id", "reviewer_profile_id",
                     "role_templates", "inputs")
@@ -172,7 +172,11 @@ async def delete_manager(manager_id: str, *, before_delete: Callable[[], Awaitab
                 return "has_schedules"
             if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM channel_configs WHERE manager_id = $1)", manager_id):
                 return "has_bots"
-            if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM manager_chat_bindings WHERE manager_id = $1)", manager_id):
+            if await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM manager_chat_bindings WHERE manager_id = $1) "
+                "OR EXISTS (SELECT 1 FROM chat_binding_managers WHERE manager_id = $1)",
+                manager_id,
+            ):
                 return "has_bindings"
             if before_delete is None:
                 await conn.execute("DELETE FROM manager_task_templates WHERE manager_id = $1", manager_id)

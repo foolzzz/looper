@@ -218,6 +218,8 @@ BUILTIN_ROLE_PROFILES: Mapping[str, LegacyAgentProfile] = MappingProxyType({
                                    BUILTIN_PROVIDER, "claude-sonnet-5-5"),
     "outbound_check": LegacyAgentProfile("agent-claude-code-sonnet-5-5", "claude-code/sonnet-5-5", BUILTIN_RUNTIME,
                                          BUILTIN_PROVIDER, "claude-sonnet-5-5"),
+    "chat_router": LegacyAgentProfile("agent-claude-code-haiku-5-5", "claude-code/haiku-5-5", BUILTIN_RUNTIME,
+                                      BUILTIN_PROVIDER, "claude-haiku-5-5"),
 })
 
 

@@ -62,6 +62,7 @@ class SpawnKind(str, Enum):
     ADVISOR = "advisor"
     MEMORY_RETRO = "memory_retro"
     MEMORY_DRAFT = "memory_draft"  # a private vault draft; never a row of agent_spawns
+    CHAT_ROUTER = "chat_router"  # a private multi-manager route classification; never a row of agent_spawns
     EXPLORER = "explorer"
     OUTBOUND = "outbound"  # a review of an outbound action (``outbound.review``); never a row of agent_spawns
 
@@ -73,6 +74,7 @@ _KINDS: Mapping[SpawnKind, tuple[Access, str, str]] = {
     SpawnKind.OUTBOUND: (Access.ADVISOR, "outbound_check", "looper-outbound"),
     SpawnKind.MEMORY_DRAFT: (Access.ADVISOR, "memory_draft", "looper-memory-draft"),
     SpawnKind.MEMORY_RETRO: (Access.ADVISOR, "memory_retro", "looper-memory-retro"),
+    SpawnKind.CHAT_ROUTER: (Access.ADVISOR, "chat_router", "looper-chat-router"),
     SpawnKind.EXPLORER: (Access.EXPLORE, "explorer", "looper-explorer"),
 }
 

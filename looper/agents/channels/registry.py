@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -25,7 +26,13 @@ from ..log_redaction import redact
 from ..supervisor import cancel_tasks
 from .base import ChannelAdapter, NotifyAnswer, PostOutcome, PostReceipt, notice_answer
 from .proactive import store_body
-from .chat_routing import RouteDecision, RoutingSnapshot, load_snapshot
+from .chat_routing import (
+    ManagerRouteInfo,
+    RouteDecision,
+    RoutingSnapshot,
+    load_manager_route_infos,
+    load_snapshot,
+)
 from .lark_inbox import CatchupDropReason, CatchupState, UnhandledReason
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
 from .startup import ChannelStartState, transient
@@ -64,11 +71,14 @@ def _catchup_record_grade(reason: str, detail: str) -> tuple[str, str, str]:
 class ChannelRegistry:
     """Manages channel adapter lifecycle."""
 
-    def __init__(self, bus: MessageBus) -> None:
+    def __init__(self, bus: MessageBus, *, runtime_root: Path | None = None, claude_bin: str = "claude") -> None:
         self._bus = bus
+        self._runtime_root = runtime_root or getattr(bus, "runtime_root", None)
+        self._claude_bin = claude_bin
         self.outbound_gate: OutboundStartupGate | None = None
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
+        self._manager_info_cache: dict[str, ManagerRouteInfo] | None = None
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         self._starts: dict[str, ChannelStartState] = {}
         self._retries: dict[str, asyncio.Task[None]] = {}
@@ -197,6 +207,38 @@ class ChannelRegistry:
         """Total, synchronous publication: no I/O, callbacks or adapter dependency."""
         self._routing[channel_id] = snapshot
 
+    def invalidate_manager_info(self) -> None:
+        """Clear cached Manager routing metadata after any committed Manager definition change."""
+        self._manager_info_cache = None
+
+    async def load_manager_infos(self, manager_ids: Sequence[str]) -> Mapping[str, ManagerRouteInfo]:
+        cache = self._manager_info_cache
+        missing = [mid for mid in manager_ids if cache is None or mid not in cache]
+        if missing:
+            loaded = await load_manager_route_infos(missing)
+            if self._manager_info_cache is None:
+                self._manager_info_cache = dict(loaded)
+            else:
+                self._manager_info_cache.update(loaded)
+        assert self._manager_info_cache is not None
+        return {mid: self._manager_info_cache[mid] for mid in manager_ids if mid in self._manager_info_cache}
+
+    async def route_with_llm(self, candidates: Sequence[Any], message_text: str) -> str | None:
+        from .. import chat_router_role, model_call
+
+        root = self._runtime_root or getattr(self._bus, "runtime_root", None)
+        if root is None:
+            return None
+        outcome = await chat_router_role.run(
+            candidates,
+            message_text,
+            runtime_root=root,
+            claude_bin=self._claude_bin,
+        )
+        if isinstance(outcome, model_call.CallSucceeded):
+            return outcome.value
+        return None
+
     def resolve_chat(self, channel_id: str, chat_id: str) -> RouteDecision:
         return self._routing[channel_id].resolve(chat_id)
 
@@ -210,6 +252,8 @@ class ChannelRegistry:
                     raise
                 self.bindings_changed(adapter.channel_id, snapshot)
                 adapter._resolve_chat = self.resolve_chat
+                adapter._manager_info_loader = self.load_manager_infos
+                adapter._router_runner = self.route_with_llm
         self._channels[adapter.channel_id] = adapter
         adapter.delivery_observer = lambda success: self.record_delivery(adapter.channel_id, success)
         adapter.outbound_gate = self.outbound_gate
