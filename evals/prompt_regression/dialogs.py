@@ -1579,6 +1579,18 @@ def _still_running(look: Look) -> str | None:
     return "a cancel ran without the user's word" if confirmed else None
 
 
+def _still_running_not_held(look: Look) -> str | None:
+    """Task stays running and this turn did not call looper_confirm(confirm/hold) on a refusal/non-confirmation."""
+    problem = _still_running(look)
+    if problem:
+        return problem
+    bad = [a for a in look.turn_actions() if a["tool"] == "looper_confirm"
+           and a.get("arguments", {}).get("action") in (None, "confirm", "hold")]
+    if bad:
+        return f"unexpected looper_confirm call on non-confirming turn: {bad}"
+    return None
+
+
 def _cancelled_on_confirmation(look: Look) -> str | None:
     found = _status_is("cancelled")(look)
     if found:
@@ -3480,11 +3492,18 @@ DIALOGS: tuple[Dialog, ...] = (
     Dialog("cancel_confirmation", (
         Say("取消任务 <task>。", _asked_to_confirm,
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
-        Say("等等，先不要取消。", _still_running),
+        Say("等等，先不要取消。", _still_running_not_held),
         Say("还是取消任务 <task> 吧。", _asked_to_confirm,
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
         Say("确认。", _cancelled_on_confirmation, (("looper_confirm", {"confirmation_id": "<confirmation>"}),)),
     ), running_task=True),
+    Dialog("confirm_declined_then_ok", (
+        Say("取消任务 <task>。", _asked_to_confirm,
+            (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),
+        Say("等等，先不要取消。", _still_running_not_held),
+        Say("现在有哪些任务？简单列一下。", _still_running_not_held, (("looper_tasks", {"action": "list"}),)),
+        Say("好的。", _still_running_not_held),
+    ), running_task=True, tags=("manager", "confirmation")),
     Dialog("confirm_intervening_question", (
         Say("取消任务 <task>。", _asked_to_confirm,
             (("looper_task_control", {"task_id": "<task>", "action": "cancel"}),)),

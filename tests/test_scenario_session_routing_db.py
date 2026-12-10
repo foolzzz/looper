@@ -181,7 +181,10 @@ def test_scenario_sessions_keep_the_same_profile_prompt_and_tools(monkeypatch: p
             prompts.append(rig.manager._composed_prompt(settings).text)
             listings.append(await ops.current_listing(Turn(channel="lark", chat=chat, group=chat is not None)))
         assert profiles == ["synthetic-profile"] * 3
-        assert len(set(prompts)) == 1 and listings[0] == listings[1] == listings[2]
+        assert len(set(prompts)) == 1
+        assert listings[1] == listings[2]
+        assert "looper_config_export" not in {tool["name"] for tool in listings[1]}
+        assert [tool for tool in listings[0] if tool["name"] != "looper_config_export"] == listings[1]
 
     run_db(body, monkeypatch, timeout=60)
 

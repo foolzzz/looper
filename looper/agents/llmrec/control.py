@@ -519,7 +519,7 @@ class ProxyControl:
         proxy = {
             "state": proxy_state,
             "port": state["port"] if state else None, "pid": state["pid"] if state else None,
-            **{name: int(counters.get(name, 0)) for name in ("requests", "recorded", "gaps", "dropped", "write_errors")},
+            **{name: int(counters.get(name, 0)) for name in ("requests", "recorded", "gaps", "dropped", "skipped", "write_errors")},
             "gap_reasons": counters.get("gap_reasons", {}),
         }
         if proxy_state == "unknown" and self._identity_error:

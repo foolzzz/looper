@@ -89,7 +89,10 @@ def test_only_the_operator_may_handle_intents(monkeypatch, group, sender, channe
 @pytest.mark.parametrize("bound", [False, True])
 def test_a_person_operator_may_reject_an_intent_only_in_a_bound_group(monkeypatch, bound):
     async def check(pool):
-        await seed(pool)
+        iid = await seed(pool)
+        await pool.execute("INSERT INTO intent_posts (intent_id,kind,channel_id,chat,text,state,external_id) "
+                           "VALUES ($1,'push','channel-lark','oc_syntheticgroup','Synthetic push','sent','om_grp')",
+                           iid)
         result = await route(envelope("驳回 I-1", group=True, sender_kind="person", bound=bound), platform=object())
         assert result.reply == ("已驳回意图。" if bound else intent_routing._FORBIDDEN)
         assert await pool.fetchval("SELECT state FROM intents") == ("rejected" if bound else "pending")

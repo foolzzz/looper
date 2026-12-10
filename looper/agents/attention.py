@@ -389,8 +389,10 @@ async def _vault_commits(_: Any, limit: int = SHOWN) -> Read:
     rows = await vault_commit_attention.pending()
     if not rows:
         return NotRead.OFF
-    items = [_item(row["key"], "知识库提交受阻", context=Path(row["repo"]).name, since=row["since"],
-                   branch=row["branch"], worktree=row["worktree"], reason=row["reason"], commit=row["commit"])
+    items = [_item(row["key"], "知识库提交需确认" if row.get("orphaned") else "知识库提交受阻",
+                   context=Path(row["repo"]).name if row.get("repo") else (row.get("candidate") or "vault"),
+                   since=row["since"], branch=row["branch"], worktree=row["worktree"], reason=row["reason"],
+                   commit=row["commit"])
              for row in rows]
     return items[:limit], len(items)
 
@@ -712,6 +714,8 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
     if kind == "task_manager_refs":
         return f"- 【{context}】{facts['count']} 个分支或标签被改：" + "、".join(_plain(name) for name in facts["refs"][:5])
     if kind == "vault_commits":
+        if not facts.get("branch"):
+            return f"- {context}：{_plain(facts['reason'])}（提交 {_plain(facts['commit'])}）"
         return f"- {context}：{_plain(facts['reason'])}；保留分支 {_plain(facts['branch'])}，工作区 {_plain(facts['worktree'])}"
     if kind == "host_holds":
         return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"

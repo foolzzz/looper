@@ -81,6 +81,9 @@ def test_cross_chat_create_retry_reject_and_cost_share_one_sentence(monkeypatch,
         created = await reply(message("建", CHAT_B, quote=QUOTE))
         retried = await reply(message("建", CHAT_B, quote=RETRY))
         refused = await reply(message("驳回", CHAT_B, quote=REJECT))
+        explicit_build = await reply(message(f"建 I-{pending}", CHAT_B))
+        explicit_reject = await reply(message(f"驳回 I-{rejected}", CHAT_B))
+        explicit_missing = await reply(message("驳回 I-99999", CHAT_B))
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", pending) == "pending"
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", rejected) == "pending"
         assert await pool.fetchval("SELECT task_id FROM intents WHERE id = $1", tasked) == _TASK
@@ -92,7 +95,7 @@ def test_cross_chat_create_retry_reject_and_cost_share_one_sentence(monkeypatch,
         held = await cost_hold_routing.route(message("继续 C-9", CHAT_B), platform=object())
         assert held.action is None
         same = intent_routing.CROSS_CHAT_REPLY
-        assert created == retried == refused == held.reply == same
+        assert created == retried == refused == explicit_build == explicit_reject == explicit_missing == held.reply == same
         assert not any(leak in same for leak in _LEAKS)
 
         home = await reply(message("驳回", CHAT_A, quote=REJECT))
