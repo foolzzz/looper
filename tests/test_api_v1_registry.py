@@ -128,7 +128,7 @@ def test_task_manager_does_not_change_shared_role_discovery(monkeypatch):
 
     monkeypatch.setattr(task_conversations_settings, "_enabled", False)
     expected = ["manager", "planner", "worker", "explorer", "reviewer", "processor", "advisor",
-                "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro"]
+                "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router"]
     tool_roles = ["manager", "planner", "worker", "reviewer"]
     view = profile_registry.type_view(runtimes.ADAPTERS["claude-code"])
     assert view["roles"] == expected

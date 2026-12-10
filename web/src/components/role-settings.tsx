@@ -36,10 +36,10 @@ import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 const ROLES: readonly string[] = [
-  "manager", "planner", "worker", "reviewer", "explorer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "task_manager"];
+  "manager", "planner", "worker", "reviewer", "explorer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router", "task_manager"];
 /** The roles another run starts (the advisor's, the leads check's, memory drafts): only their own row chooses their
  *  profile, else their built-in one. */
-const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro"];
+const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router"];
 const showsLayer = (role: string) => ROLES.includes(role);
 /** The task Manager has a profile layer but no role configuration row that its launch reads (no Enabled switch,
  *  prompt, turns or timeout), so its row is made from the settings, not from `roles.list`. */
@@ -279,6 +279,8 @@ function RoleConfigForm({
               ? "It reads the finished task journal in an empty directory and can only reply. Its Agent Profile needs a runtime that can run without tools."
               : config.role === "memory_draft"
               ? "It runs privately in an empty directory to draft a memory note and can only reply. Its Agent Profile needs a runtime that can run without tools."
+              : config.role === "chat_router"
+              ? "It runs privately in an empty directory to route an ambiguous multi-manager chat message and can only reply. Its Agent Profile needs a runtime that can run without tools."
               : <>It sees only the Planner&apos;s request, in an empty directory, and can only reply. Its Agent Profile needs
                 a runtime that can run without tools; a project turns consults on in its settings (Advisor).</>}
           </p>
@@ -378,6 +380,7 @@ const ROLE_JOBS: Record<string, string> = {
   leads_check: "checks each extracted lead and intent against its messages before it is stored, with no tools",
   memory_draft: "drafts a memory note in a private run, with no tools",
   memory_retro: "distills evidenced project lessons after tasks finish, with no tools; choose an explicit profile",
+  chat_router: "routes an ambiguous multi-manager chat message in a private run, with no tools",
   outbound_check: "只读动作及触发上下文，不带工具；判断是否由操作者要求",
 };
 

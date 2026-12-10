@@ -1,6 +1,23 @@
 import { callV1, confirmV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
 
 export type SenderPolicy = "listed" | "chat";
+export type PoolAccessScope = "all_admitted" | "operator_only";
+
+export interface PoolManager {
+  manager_id: string;
+  manager_name: string;
+  manager_enabled: boolean;
+  manager_deleted: boolean;
+  access_scope: PoolAccessScope;
+  priority: number;
+  created_at: string;
+}
+
+export interface PoolManagerInput {
+  manager_id: string;
+  access_scope?: PoolAccessScope;
+  priority?: number;
+}
 
 export class ChatBindingConfirmation extends V1Error {
   readonly confirmation: V1PendingConfirmation;
@@ -29,6 +46,7 @@ export interface Binding {
   effective_default_scope: string;
   legacy_allowed: boolean;
   suggested_scope: string | null;
+  pool_managers?: PoolManager[];
 }
 
 export interface CapabilitySet {
@@ -84,11 +102,12 @@ export async function fetchChatBindings(filters: { channel_id?: string; manager_
 }
 
 export async function putChatBinding(channelId: string, chatId: string, managerId: string, allowedSenders?: string[],
-  senderPolicy?: SenderPolicy): Promise<{ binding: Binding }> {
+  senderPolicy?: SenderPolicy, poolManagers?: PoolManagerInput[]): Promise<{ binding: Binding }> {
   const result = await callV1<{ binding: Binding }>("/api/v1/manager_chat_bindings/put",
     { channel_id: channelId, chat_id: chatId, manager_id: managerId,
       ...(allowedSenders === undefined ? {} : { allowed_senders: allowedSenders }),
-      ...(senderPolicy === undefined ? {} : { sender_policy: senderPolicy }) });
+      ...(senderPolicy === undefined ? {} : { sender_policy: senderPolicy }),
+      ...(poolManagers === undefined ? {} : { pool_managers: poolManagers }) });
   if ("status" in result) throw new ChatBindingConfirmation(result);
   return result;
 }

@@ -30,12 +30,15 @@ MAX_ENABLED_MANAGERS = 8  # includes the default Manager
 DEFAULT_MANAGER_ID = "manager"
 MANAGER_KEY_PATTERN = r"^[a-z][a-z0-9-]{1,30}$"
 MANAGER_FIELDS = ("key", "name", "description", "system_prompt", "profile_id", "tools", "task_scope", "task_policy",
-                  "enabled", "idle_timeout_seconds", "scope_project_ids")
+                  "enabled", "idle_timeout_seconds", "scope_project_ids", "routing_aliases", "routing_hint")
 TEMPLATE_FIELDS = ("name", "description", "project_id", "work_dir", "workspace_mode", "requirement",
                    "planner_instructions", "profiles", "role_templates", "inputs")
 SYSTEM_PROMPT_MAX = 20_000
 NAME_MAX = 60
 DESCRIPTION_MAX = 300
+ROUTING_ALIASES_MAX = 12
+ROUTING_HINT_MAX = 300
+ROUTING_ALIAS_PATTERN = re.compile(r"^[a-z0-9_\u4e00-\u9fff-]{1,24}$")
 
 _DEFAULT_NO_TEMPLATES = ("the default Manager takes no task templates: its task tool is the free-form one; "
                          "put them on a scenario Manager")
@@ -86,6 +89,8 @@ class ManagerDefinition:
     idle_timeout_seconds: int = 1800
     scope_project_ids: tuple[str, ...] = ()
     session_routing: ScenarioSessionRouting = ScenarioSessionRouting.OFF
+    routing_aliases: tuple[str, ...] = ()
+    routing_hint: str = ""
 
     def tool_tasks(self) -> TaskFilter:
         if self.task_scope is TaskScope.PROJECTS:
@@ -108,7 +113,9 @@ class ManagerDefinition:
                    builtin=row["id"] == DEFAULT_MANAGER_ID, revision=int(row.get("revision") or 0),
                    idle_timeout_seconds=row.get("idle_timeout_seconds", 0 if row["id"] == DEFAULT_MANAGER_ID else 1800),
                    scope_project_ids=tuple(row.get("scope_project_ids") or ()),
-                   session_routing=ScenarioSessionRouting(row.get("session_routing", "off")))
+                   session_routing=ScenarioSessionRouting(row.get("session_routing", "off")),
+                   routing_aliases=tuple(row.get("routing_aliases") or ()),
+                   routing_hint=row.get("routing_hint") or "")
 
 
 _listener: Callable[[str], Awaitable[None]] | None = None
@@ -174,6 +181,43 @@ async def _unique_name(name: str, *, own_id: str | None, conn: asyncpg.Connectio
             raise _refuse(f"name {name!r} is used by another Manager: pick another", HTTP_409)
 
 
+def _normalize_aliases(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        raise _refuse(f"routing_aliases must be a list of at most {ROUTING_ALIASES_MAX} strings")
+    if len(raw) > ROUTING_ALIASES_MAX:
+        raise _refuse(f"routing_aliases may have at most {ROUTING_ALIASES_MAX} items")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise _refuse("routing_aliases entries must be strings")
+        token = item.strip().lstrip("#").strip().lower()
+        if not ROUTING_ALIAS_PATTERN.fullmatch(token):
+            raise _refuse(
+                f"routing alias {item!r} must be 1 to 24 lowercase letters, digits, '_', '-', or CJK characters"
+            )
+        if token not in seen:
+            seen.add(token)
+            normalized.append(token)
+    return normalized
+
+
+async def _unique_aliases(aliases: list[str], *, own_id: str | None, conn: asyncpg.Connection | None = None) -> None:
+    if not aliases:
+        return
+    wanted = set(aliases)
+    for row in await db_managers.list_managers(pool=conn):
+        if row["id"] == own_id:
+            continue
+        existing = {str(token).lower() for token in (row.get("routing_aliases") or ())}
+        conflict = next((token for token in aliases if token in existing), None)
+        if conflict is not None and conflict in wanted:
+            raise _refuse(
+                f"routing alias {conflict!r} is already used by Manager {row['name']!r} ({row['id']}): pick another",
+                HTTP_409,
+            )
+
+
 async def checked_values(data: Mapping[str, Any], *, own_id: str | None,
                          conn: asyncpg.Connection | None = None,
                          check_references: bool = True, allow_empty_scope: bool = False) -> dict[str, Any]:
@@ -232,6 +276,13 @@ async def checked_values(data: Mapping[str, Any], *, own_id: str | None,
         if own_id == DEFAULT_MANAGER_ID and timeout != 0:
             raise _refuse("the default Manager's idle_timeout_seconds must be 0")
         values["idle_timeout_seconds"] = timeout
+    if "routing_aliases" in data:
+        aliases = _normalize_aliases(data["routing_aliases"])
+        if check_references:
+            await _unique_aliases(aliases, own_id=own_id, conn=conn)
+        values["routing_aliases"] = aliases
+    if "routing_hint" in data:
+        values["routing_hint"] = _line("routing_hint", data["routing_hint"] or "", ROUTING_HINT_MAX, required=False)
     return values
 
 
@@ -299,6 +350,8 @@ def manager_view(row: Mapping[str, Any], templates: list[Mapping[str, Any]]) -> 
         "scope_project_ids": list(row.get("scope_project_ids") or []),
         "task_policy": row["task_policy"], "enabled": row["enabled"], "builtin": row["id"] == DEFAULT_MANAGER_ID,
         "idle_timeout_seconds": row.get("idle_timeout_seconds", 0 if row["id"] == DEFAULT_MANAGER_ID else 1800),
+        "routing_aliases": list(row.get("routing_aliases") or []),
+        "routing_hint": row.get("routing_hint") or "",
         "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"],
         "templates": [template_view(t) for t in templates],
     }
@@ -363,6 +416,8 @@ async def create_manager(data: Mapping[str, Any]) -> dict[str, Any]:
             if scope is TaskScope.PROJECTS:
                 await _lock_scope_projects(ids, conn=conn)
             await db_managers.lock_managers(conn)
+            if values.get("routing_aliases"):
+                await _unique_aliases(values["routing_aliases"], own_id=None, conn=conn)
             if values["enabled"] and await db_managers.count_enabled(conn=conn) >= MAX_ENABLED_MANAGERS:
                 raise _too_many()
             await db_managers.insert_manager({"id": manager_id, **values}, conn=conn)
@@ -378,8 +433,11 @@ async def create_manager(data: Mapping[str, Any]) -> dict[str, Any]:
 
 async def open_chats(manager_id: str, *, conn: asyncpg.Connection | None = None) -> list[tuple[str, str]]:
     rows = await (conn or db_connection.get_pool()).fetch(
-        "SELECT channel_id, chat_id FROM manager_chat_bindings "
-        "WHERE manager_id = $1 AND sender_policy = 'chat' ORDER BY channel_id, chat_id", manager_id)
+        "SELECT b.channel_id, b.chat_id FROM manager_chat_bindings b "
+        "WHERE b.sender_policy = 'chat' AND (b.manager_id = $1 OR EXISTS ("
+        "SELECT 1 FROM chat_binding_managers bm WHERE bm.channel_id = b.channel_id "
+        "AND bm.chat_id = b.chat_id AND bm.manager_id = $1 AND bm.access_scope = 'all_admitted'"
+        ")) ORDER BY b.channel_id, b.chat_id", manager_id)
     return [(row["channel_id"], row["chat_id"]) for row in rows]
 
 
@@ -424,7 +482,7 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
     _fields(data, MANAGER_FIELDS)
     if not data:
         raise _refuse(f"nothing to change; the fields are {', '.join(f for f in MANAGER_FIELDS if f != 'key')}")
-    if manager_id == DEFAULT_MANAGER_ID and set(data) - {"name", "description", "idle_timeout_seconds"}:
+    if manager_id == DEFAULT_MANAGER_ID and set(data) - {"name", "description", "idle_timeout_seconds", "routing_aliases", "routing_hint"}:
         raise _refuse(_DEFAULT_ONLY)
     checked = await checked_values(data, own_id=manager_id)
     values = dict(checked)
@@ -433,8 +491,10 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
         async with db_connection.transaction() as conn:
             if scope is TaskScope.PROJECTS and "scope_project_ids" in values:
                 await _lock_scope_projects(ids, conn=conn)
-            if values.get("enabled") is True:
+            if values.get("enabled") is True or "routing_aliases" in values:
                 await db_managers.lock_managers(conn)
+            if "routing_aliases" in values:
+                await _unique_aliases(values["routing_aliases"], own_id=manager_id, conn=conn)
             current = await db_managers.lock_for_update(manager_id, conn=conn)
             if current is None or current["deleted_at"] is not None:
                 raise _refuse(f"no Manager {manager_id!r}", HTTP_404)

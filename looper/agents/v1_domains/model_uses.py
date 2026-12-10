@@ -121,7 +121,7 @@ _SET_DESCRIPTION = (
     + " The processor's four uses share one role layer: a profile has to run all of them."
     + " Refusals are typed in details.reason: unknown_use, follows_other_use, requires_previous_session_author, unknown_profile,"
     + " incompatible_profile (details.reasons are the typed incompatibilities)."
-    + " Consult, manager.background, gate and outbound_check require the operator."
+    + " Consult, manager.background, gate, outbound_check and chat_router require the operator."
     + " A change that would invalidate confirmed subscriptions answers status needs_acknowledgement with"
     + " affected_subscriptions and writes nothing until acknowledge_invalidation is true."
     + " Runs already started keep the profile they started with."

@@ -47,7 +47,7 @@ _BUILTIN = {
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
-    "advisor": _FABLE, "leads_check": _HAIKU, "memory_retro": _OPUS,
+    "advisor": _FABLE, "leads_check": _HAIKU, "chat_router": _HAIKU, "memory_retro": _OPUS,
 }
 _NO_TOOLS = frozenset({Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED})
 _REQUIRES = {
@@ -64,11 +64,12 @@ _REQUIRES = {
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
     "leads_check": _NO_TOOLS, "advisor": _NO_TOOLS, "advice_check": _NO_TOOLS,
     "outbound_check": _NO_TOOLS, "memory_draft": _NO_TOOLS, "memory_retro": _NO_TOOLS,
+    "chat_router": _NO_TOOLS,
     "gate": frozenset({Requirement.RESIDENT_SESSION}),
 }
 _GROUPS = {
     "manager": Group.CONVERSATION, "manager.background": Group.CONVERSATION,
-    "manager.handoff": Group.CONVERSATION,
+    "manager.handoff": Group.CONVERSATION, "chat_router": Group.CONVERSATION,
     "planner": Group.TASK_EXECUTION, "worker": Group.TASK_EXECUTION, "reviewer": Group.TASK_EXECUTION,
     "consult": Group.TASK_EXECUTION, "explorer": Group.TASK_EXECUTION, "task_manager": Group.TASK_EXECUTION,
     "gate": Group.TASK_EXECUTION,
@@ -96,6 +97,7 @@ _SIDE_EFFECTS = {
     "processor.leads_backfill": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "leads_check": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "outbound_check": frozenset({SideEffect.OPERATOR_ONLY}),
+    "chat_router": frozenset({SideEffect.OPERATOR_ONLY}),
 }
 
 _BY_ID = {use.id: use for use in REGISTRY}
@@ -130,10 +132,10 @@ def _legacy(runtime_type: str, protocols: frozenset | None = None,
 def test_every_agent_type_is_registered_or_listed_as_not_calling_a_model() -> None:
     assert set(DOES_NOT_CALL_MODEL) == set(AgentType) - {use.role for use in REGISTRY}
     assert all(reason.strip() for reason in DOES_NOT_CALL_MODEL.values())
-    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 20
+    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 21
     assert {use.id for use in REGISTRY} == set(_BUILTIN)
     assert [use.id for use in REGISTRY] == [
-        "manager", "manager.background", "manager.handoff", "planner", "worker", "reviewer", "consult",
+        "manager", "manager.background", "manager.handoff", "chat_router", "planner", "worker", "reviewer", "consult",
         "explorer", "task_manager", "processor.subscription", "processor.extraction",
         "processor.intent_recognition", "processor.leads_backfill", "leads_check", "advisor",
         "advice_check", "outbound_check", "memory_draft", "memory_retro", "gate"]
@@ -752,7 +754,7 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
 
     async def check() -> None:
         switchable = [use for use in REGISTRY if use.follows is None]
-        assert len(switchable) == 16
+        assert len(switchable) == 17
         for use in switchable:
             saved.clear()
             # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
@@ -830,7 +832,7 @@ def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None
     role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
     independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
     derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
-    assert (len(role), len(independent), len(derived)) == (16, 3, 1)
+    assert (len(role), len(independent), len(derived)) == (17, 3, 1)
     assert [use.id for use in independent] == ["manager.background", "consult", "gate"]
     assert [use.id for use in derived] == ["manager.handoff"]
     for use in (*role, *independent):
