@@ -18,6 +18,79 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.74] - 2026-12-10
+
+### Changed
+
+- **ACP-first resident transport with automatic per-turn fallback for OMP, Cursor Agent, and Coco**: upgraded `OmpRuntime`, `CursorAgentRuntime`, and `CocoRuntime` to serve Manager and Planner sessions ACP-first (`omp acp`, `cursor-agent acp`, and `coco acp serve`) via `FallbackAcpResidentSession` (`looper/agents/runtimes/acp_resident.py`), with persistent process reuse, `session/load` resumption, `session/cancel` interruption (`can_interrupt=True`), and `READ_ONLY_KINDS` permission gating on OMP and Coco read-only sessions (Cursor Agent keeps `ReadOnly.CHECK` workspace diff verification). When ACP is unavailable at startup or before turn output is emitted (older binary, unsupported protocol version or `loadSession`, unsupported flags, or TTADK wrapper), each runtime falls back cleanly to its existing `PerTurnSession` (`ResidentOmp`, `ResidentCursor`, `ResidentCodex`) and emits `{"type": "system", "subtype": "transport", "transport": "per-turn"}` without losing the turn.
+
+- **Tasks without a selected advisor Agent Profile no longer consult the advisor** ([#2179](https://github.com/foolzzz/looper/pull/2179)): in projects with `advisor` enabled, new tasks whose Planner saves a plan without selecting an advisor profile now stay `off` (`not_chosen`, or `incompatible` when the Planner's last choice was rejected) and do not open advisor consults or checkpoints. To enable advisor consultation on a task, pick a compatible advisor profile in the **Task Create** modal (`advisor_profile_id`), select one on the task's **Agents** tab, call `POST /api/v1/tasks/advisor_profile` (or `loopercli tasks advisor-profile`), or let the Planner choose one during planning with `looper_task_advisor_init`. Pre-upgrade tasks (`advisor_profile_state IS NULL`) and projects with `advisor` off are unchanged.
+- **未选定顾问 Agent Profile 的新任务不再发起顾问咨询**（[#2179](https://github.com/foolzzz/looper/pull/2179)）：在开启顾问（`advisor`）功能的项目中，若规划者（Planner）保存计划时未为新任务选定顾问 Profile，该任务将转为关闭状态（`off` / `not_chosen`，或当最后一次选择被拒时记为 `incompatible`）且不再发起顾问咨询或关键步骤检查点。如需启用，可在新建任务弹窗中选择顾问 Profile（`advisor_profile_id`）、在任务页 **Agents** 标签页中选择、调用 `POST /api/v1/tasks/advisor_profile`（或 `loopercli tasks advisor-profile`）指定，或由规划者在规划阶段通过 `looper_task_advisor_init` 选定；升级前已有任务与关闭顾问的项目行为不变。
+
+- **Offloaded hot-path synchronous file I/O from the asyncio event loop**: migrated 77 blocking filesystem calls across HTTP static serving, v1 API domains, agent turn/spawn lifecycle, Lark attachment downloads, runtime launch and runner supervision, knowledge/library/vault/room/consult/subagent helpers, and ops modules onto `looper.agents.file_io` and worker-thread helpers, lowering the async file-I/O ratchet allowlist from 240 to 163 entries.
+
+- **Faster parallel startup for Node runners, settings, and filesystem sweeps**: `looper serve` now probes `node --version` once off the event loop, enables the Pi and DSH runners concurrently, and reports runner setup under its own `runner_supervisors` startup step instead of counting it under `imports`. Independent database-backed settings loaders now run concurrently during startup, and startup filesystem sweeps (`proc_tree.sweep`, `kept_dirs.scan_at_start`, `step_workspaces.sweep`, and `task_workspaces.sweep`) run their directory walks and file metadata checks off the asyncio event loop.
+
+### Added
+
+- **Task-layer advisor profile initialization and configuration** ([#2179](https://github.com/foolzzz/looper/pull/2179)):
+  - Added `looper_task_advisor_init` for Planners on new tasks in projects with `advisor` enabled, allowing the Planner to inspect compatible profiles (filtered by `no_tools`, non-gateway-translated, `price_blocks_cap`, non-ACP, and project allow-list), budgets, judge pricing, and the suggested default before initializing the task's advisor profile (`planner`) or explicitly declining (`off`/`declined`).
+  - Added `POST /api/v1/tasks/advisor_profile` (and generated CLI), optional `advisor_profile_id` on `tasks.create`, and Task Create / Task Agents UI controls so users can configure or override `advisor` and `advice_check` profiles per task with user choices taking precedence over the Planner.
+  - Added operator-only `advisor_project_default.get` / `advisor_project_default.update` (with `looper-config/v5` export/import), per-consult profile snapshotting on `agent_spawns`, and a dedicated **Platform features** (`platform_feature`) group in Settings → Model Uses for `advisor` and `advice_check`.
+  - Pre-upgrade tasks (`advisor_profile_state IS NULL`) and projects with `advisor` off keep their existing behavior and byte-identical Planner prompts/contracts unchanged.
+
+- **Shared ACP v1 resident session engine and Agy Manager/Planner support**: added a reusable vendor-neutral ACP v1 stdio resident session engine (`looper/agents/runtimes/acp_resident.py`) with an ACP-first `PerTurnSession` fallback wrapper (`FallbackAcpResidentSession`), `session/load` resumption, `session/cancel` interruption (`StopMethod.CANCEL` with bounded kill fallback), and `READ_ONLY_KINDS` permission gating. Upgraded `AgyRuntime` to serve multi-turn Manager and Planner sessions over `agy acp` with persistent per-owner private `--gemini-dir` isolation, workspace-hook refusal, and suggested models for `agy-login`.
+
+- **Managed browser automation (Mode A)**: added default-off managed Chromium browser support (`browser.enabled`, per-project `projects.browser`) with URL safety and post-redirect checks, login-expiry detection, code-computed `ActionEffect` classification, write-policy enforcement with mandatory operator confirmation for `submit`/`activate` via `/api/v1/browser/confirm` (bound to parameter SHA-256 digests and exact page state, never self-approvable by models), per-snapshot nonce ref verification, structured snapshots with password redaction and untrusted web content fencing, fail-closed PostgreSQL auditing with `0o600` before/after write screenshots and 7-day / 2 GiB retention cleanup, Claude Code profile-directory path-deny isolation, strict entry-point gating across Manager and task agents (read-only for Planner and Reviewer, vision-gated screenshot payloads), switch-gated `/api/v1/browser/*` operations, and a Dashboard Settings → Browser page.
+
+- **Mode C machine-wide resident desktop service and typed tools**: added `looper/agents/browser/desktop/` modules for the cross-process exclusive machine lease (`lease.py`), desktop policy with immutable browser-app three-way exclusion, sensitive app denylist, per-session `read` and per-turn `control` grants, server-bound `observation_id`, and code-computed AX `ActionEffect` (`policy.py`), the resident `DesktopService` with priority out-of-band `stop`, operator takeover pause, post-action AX re-read verification, and fail-closed redacted audit/screenshot storage (`service.py`), the native macOS Swift AX/CG helper and resident driver (`native/macos_ax_helper.swift`, `macos_driver.py`), typed `desktop_*` tools with RFC presence gating and `direct`-to-background revocation (`tools.py`), and the standalone `looper desktop-service` LaunchAgent CLI (`serve`, `status`, `stop`, `print-launchd-plist`). Default-off switches (`browser.enabled` and `browser.desktop`) leave all existing prompts, tools, argv, and OpenAPI surfaces unchanged.
+
+- **Built-in `gemini` model mode and full Agy role coverage**: added the
+  read-only built-in `gemini` model mode (`agy/gemini-4-neon-high`,
+  `agy/gemini-4-carbon-high`, `agy/gemini-4-hydrogen-medium`) alongside
+  `claude` and `deepseek`, with atomic materialization of missing Gemini 4
+  models (with complete four-field `0.0` pricing), Agent Profiles, and `rt-agy`
+  capability refresh on switch. Unlocked `NO_TOOLS`, `ReadOnly.PERMISSIONS`,
+  read-only `consult` session fork/load, `explorer`, side runs, and
+  `task_manager` ACP resident sessions on `AgyRuntime`.
+
+- **Read-only research tasks and message-lead research**: Added immutable read-only research tasks (`tasks.research`, Planner `Access.RESEARCH`, Workers/Reviewers `Access.EXPLORE`, no project settings/hooks or web tools, no room/vault/advisor/subagents/step worktrees, no group-chat end notices or gates, result written to `<runtime_root>/research/<task_id>.md`) and operator-only `intents.research` / `intents.research_settings_get` / `intents.research_settings_put` to research a message lead or intent with default-off gating, spend caps (`$3` default, `$0.50–$20`), concurrency cap (`2`), and 24-hour cap (`10`).
+- **Per-session rapid inbound message coalescing**: Added operator-only `inbound_coalesce.get` and `inbound_coalesce.update` (`manager.inbound_coalesce.enabled`, default off; `manager.inbound_coalesce.window_ms`, `100..5000`, default `1500`) to combine consecutive rapid plain user messages from the same sender and chat into one Manager turn (capped at 5 messages or `3 * window_ms`), with immediate wake-up on `/stop`, `/status`, `steer`, other senders/chats, completions, retirement, or shutdown, linked `TurnToken` stop handling, per-message chat persistence, and post-turn durable bus settlement.
+
+- **Mode C desktop runtime wiring and operator approval endpoints**: wired the
+  switch-gated Mode C `desktop_*` tools into the Default Manager (operator-present
+  web/DM turns only) and direct-mode operator-initiated `TaskManager` sessions
+  through `optional_capabilities` and `DesktopRuntimeManager`, with off-loop
+  Unix socket execution (`asyncio.to_thread` + per-owner lock on
+  `<runtime_root>/desktop-service/desktop.sock`), `turn.outside`
+  tainting on window-list/snapshot/vision-screenshot reads, `desktop_type`
+  argument redaction before audit and outbound review, per-turn `control` grant
+  revocation at turn end, immediate `revoke_on_background` when leaving `direct`
+  mode, starting/restarting into background, or revoking a task, shutdown cleanup,
+  and operator-only `/api/v1/browser/desktop_pending_list`,
+  `/api/v1/browser/desktop_grant_decide`, and `/api/v1/browser/desktop_confirm`
+  endpoints gated behind `browser.enabled` and `browser.desktop`.
+
+### Fixed
+
+- Adopting a kept run reads whether the task is research when the database is open, and otherwise keeps the launch it already had; database errors other than a closed pool still stop that launch.
+
+- Long task results send an in-progress notice followed by up to 10 confirmed body parts. Larger results include a pointer to the full result on the task page. The task's usual completion notice follows confirmed delivery and includes the recorded delivery facts.
+- Explicitly rejected parts may be retried. An operator re-send continues from the missing parts and wakes the Planner to finish the same task. An unconfirmed or replaced part keeps completion blocked. Tasks without a notification target still complete with delivery marked as not applicable.
+- A task restart prevents its previous Planner from claiming the new run's body. Starting over clears the old steps and resets the task's delivery in the same transaction.
+- Queued body messages now carry their task run. A restart retires older queued messages while letting an already-started platform call finish. An upgrade adds two nullable outbox columns without backfilling old messages.
+- Long-result notices report the stored length and the delivery outcome of the run that produced the result. Results of up to 1,000 characters keep their existing notice text.
+- Operator alerts can recover an interrupted send claim using its durable outbox receipt, so a lost confirmation write does not repeat a confirmed alert.
+- A Planner refuses to start with a run number that is not a positive integer: the start raises instead of running a task whose stored run cannot own its body. A row written by an older version with a zero run is refused at start rather than blocked later at delivery.
+- A task whose stored run number cannot own its body now ends as failed with a reason, instead of waiting for ever.
+- A task whose Planner fails to start for any reason now ends as failed with a reason instead of staying stuck.
+- An empty last verified summary continues to mean there is no body to send, matching existing behavior.
+- Long-result delivery now has an explicit overall wall-clock time budget with a tail wind-down margin: no new parts or retries start once delivery enters wind-down, receipt waits stay within the remaining budget, and the task detail API, CLI, and chat channels share the same remaining-seconds calculation.
+- Stopping or cancelling a task immediately revokes outbound send authorization for that run, retiring unsent queued and pre-transport outbox rows while leaving confirmed, uncertain, and already-in-flight platform calls untouched.
+- Upgrading a database with pre-existing plans backfills `task_plans.run_no` from `tasks.run_no`, and recovery ignores any still-untagged plan row instead of misattributing its run.
+
+- **Write-through bus settlement on channel delivery and Manager stop** (#2258): `MessageBus.settle_soon` now registers a bus-owned write-through batch without yielding and returns an awaitable `Settlement` that updates the in-memory delivered set only after `delivered.txt` is flushed (using a kept `O_APPEND` descriptor to avoid per-batch `open`/`close` overhead). Lark, Telegram, and Web outbound loops await settlement before post-processing or taking the next envelope; Manager single- and multi-target stop paths stop every target and enqueue `Stopping…` before awaiting marker confirmation, share in-flight writes on duplicate stops, and report an explicit unconfirmed error (`StopResult.UNCONFIRMED` / HTTP 503) if persistence fails or times out while leaving the write owned by the bus for graceful shutdown retry.
+
 ## [2.15.73] - 2026-12-09
 
 ### Added
