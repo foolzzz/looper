@@ -528,15 +528,15 @@ class ManagerOps:
         from ...db import capability_sets, chat_bindings
 
         if not turn.channel_id or not turn.chat:
-            return True
+            return was_bound
         try:
             if (was_bound or turn.principal is not None) and await _operator_turn(turn):
                 return False
             config = await chat_bindings.scope_config(turn.channel_id, turn.chat, self._scope.manager_id)
         except Exception:
-            return True
+            return was_bound
         if not config.bound:
-            return True
+            return was_bound
         try:
             raw_kind = _envelope_sender_kind(turn)
             kind = chat_scopes.PrincipalKind(raw_kind) if raw_kind in ("person", "bot") else None
@@ -930,6 +930,7 @@ class ManagerOps:
             if self._pending.get(turn.chat_key) is pending:
                 del self._pending[turn.chat_key]
         watch = receipts.Watch()
+        before_blocks = len(turn.blocks)
         try:
             result = await self._run_confirmed(pending, turn, watch)
         except _Recorded:
@@ -937,7 +938,7 @@ class ManagerOps:
             raise
         await self._finish_card(pending, "ok")
         if turn.group:
-            _add_group_confirmation_receipt(turn, pending, watch)
+            _add_group_confirmation_receipt(turn, pending, watch, before_blocks)
         if watch.shown is not None and isinstance(result, dict):
             result.setdefault("shown_to_user", watch.shown)
         return {"status": "ok", "result": result}
@@ -1175,6 +1176,7 @@ class ManagerOps:
 
     async def _run_pressed(self, pending: _Pending, turn: Turn, card: card_actions.Card) -> card_actions.Card:
         watch = receipts.Watch()
+        before_blocks = len(turn.blocks)
         try:
             await self._run_confirmed(pending, turn, watch)
         except _Recorded as exc:
@@ -1185,7 +1187,7 @@ class ManagerOps:
             return card.settled(f"❌ 没有执行：{exc}")
         await self._finish_card(pending, "ok")
         if turn.group:
-            _add_group_confirmation_receipt(turn, pending, watch)
+            _add_group_confirmation_receipt(turn, pending, watch, before_blocks)
         self._note_button(turn.chat_key, turn.sender, pending.id,
                           f"it ran ({receipts.render(watch.receipt)})" if watch.receipt is not None else "it ran")
         return card.settled("\n\n".join(("✅ 已执行。", *turn.blocks)))
@@ -2049,14 +2051,17 @@ def _tool_refusal(tool: Tool) -> str:
     return tool.refusal if isinstance(tool, RestrictedTool) else _OPERATOR_ONLY_MESSAGE
 
 
-def _add_group_confirmation_receipt(turn: Turn, pending: _Pending, watch: receipts.Watch) -> None:
-    """Restate the stored confirmation target/action in the group turn's receipt blocks."""
+def _add_group_confirmation_receipt(turn: Turn, pending: _Pending, watch: receipts.Watch, before_blocks: int) -> None:
+    """Restate the stored confirmation target/action in the group turn's receipt blocks without duplicating tool blocks."""
     line = receipts.group_confirmation_receipt(pending.tool.name, pending.arguments, pending.impact, watch.receipt)
     if watch.receipt is not None:
         rendered = receipts.render(watch.receipt)
         if rendered in turn.blocks:
             turn.blocks[turn.blocks.index(rendered)] = line
             return
+    if len(turn.blocks) > before_blocks:
+        # The tool already appended its own stored-state receipt block (for example, looper_schedules).
+        return
     if line not in turn.blocks:
         turn.blocks.append(line)
 

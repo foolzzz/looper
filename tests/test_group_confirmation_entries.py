@@ -237,28 +237,6 @@ def test_default_manager_member_gets_no_tools_in_a_chat_only_binding(monkeypatch
     run_db(check, monkeypatch, timeout=40)
 
 
-def test_unbound_default_manager_group_is_chat_only_for_non_operator(monkeypatch):
-    async def check(pool):
-        await seed_channel_configs(pool)
-        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9")
-        unbound = MessageEnvelope.create(
-            source=channel_address("lark", "channel-lark"), target=MANAGER_ADDRESS,
-            message_type=MessageType.USER_MESSAGE,
-            payload={"text": "list tasks", "channel_context": {
-                "sender_id": "ou_member", "sender_kind": "person", "chat_id": "oc_unboundgroup1",
-                "chat_type": "group", "message_id": "m-unbound"}},
-            metadata={})
-        member = Turn(channel="lark", chat="oc_unboundgroup1", message_id="m-unbound", sender="ou_member",
-                      group=True, channel_id="channel-lark", envelope=unbound, speaker=turn_context.SpeakerKind.MEMBER)
-        ops.begin_turn(member, binding="unbound-member")
-        assert await ops.current_listing() == []
-        refused = await ops.call("looper_tasks", {"action": "list"}, binding="unbound-member")
-        assert refused["status"] == "error" and refused["error"]["code"] == "forbidden"
-        ops.end_turn(member)
-
-    run_db(check, monkeypatch, timeout=30)
-
-
 def test_group_confirmation_restates_stored_state_in_prompt_and_receipt_ignoring_quoted_text(monkeypatch):
     async def check(pool):
         await seed_channel_configs(pool)

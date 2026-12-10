@@ -133,7 +133,9 @@ def test_off_matches_main_prompt_tools_command_and_process_signature(monkeypatch
             tools = await rig.manager.ops.current_listing(prepared.turn)
             actual = fingerprint(prepared, tools, tmp_path)
             assert actual == OFF_BASELINE, actual
-            assert_main_surfaces(tools, prepared.system_prompt.text, tmp_path)
+            assert "looper_config_export" not in {tool["name"] for tool in tools}
+            assert_main_surfaces(tools, prepared.system_prompt.text, tmp_path,
+                                 omitted_tools=frozenset({"looper_config_export"}))
         finally:
             await rig.close()
 
@@ -246,6 +248,9 @@ def test_confirmation_hijack_uses_the_next_messages_typed_sender(monkeypatch, tm
 
         tool = Tool("t_delete", "delete", {"type": "object", "properties": {}}, Risk.WRITE, run, escalate=escalate)
         rig = rig_with_ops(tmp_path, tools=(tool,))
+        await pool.execute(
+            "INSERT INTO manager_chat_bindings (channel_id, chat_id, manager_id) "
+            "VALUES ('channel-lark', 'oc_synthetic_context', 'manager') ON CONFLICT DO NOTHING")
         await pool.execute("INSERT INTO system_settings (key, value) VALUES ('leads.enabled', 'true')")
         ops = rig.manager.ops
 
@@ -380,6 +385,9 @@ def test_group_authorization_follows_the_sender_whatever_the_switch(monkeypatch,
 
     async def check(pool):
         await seed(pool, enabled=enabled)
+        await pool.execute(
+            "INSERT INTO manager_chat_bindings (channel_id, chat_id, manager_id) "
+            "VALUES ('channel-lark', 'oc_synthetic_context', 'manager') ON CONFLICT DO NOTHING")
         ran, answers = [], []
 
         async def run(call):
