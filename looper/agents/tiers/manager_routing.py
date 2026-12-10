@@ -29,14 +29,14 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from .. import admission, chat_scopes, lanes_settings, mid_turn_input, session_routing, session_visibility
+from .. import admission, chat_commands, chat_scopes, chat_settings, lanes_settings, mid_turn_input, session_routing, session_visibility
 from ..lanes import Lane
 from ..message import MessageEnvelope, MessageType
 from ..runtimes import CLAUDE_CODE
@@ -54,6 +54,8 @@ OPERATOR_ID_SECONDS = 30.0  # how long a bot's operator id is reused before it i
 WAITING_STATUS = "排队中：其他会话正忙"
 RESIDENT_WAIT_SECONDS = 60.0  # how long a start waits for a free resident slot before it is refused as busy
 BUSY_REPLY = "现在同时运行的会话已满，这条消息没有处理，请稍后再发。"
+MAX_COALESCE_MESSAGES = 5
+MAX_COALESCE_WINDOW_MULTIPLIER = 3
 
 
 SCOPE_UNAVAILABLE_REPLY = "这个群的能力范围设置现在用不了，没有执行任何操作；请操作者检查这个群的范围。"
@@ -132,14 +134,36 @@ class _Queues:
     def empty(self) -> bool:
         return not (self.interactive or self.background)
 
-    async def get(self) -> MessageEnvelope | _Completion:
-        while self.empty():
-            self.ready.clear()
-            await self.ready.wait()
+    def _next_queue(self) -> deque[tuple[int, MessageEnvelope | _Completion]] | None:
+        if self.empty():
+            return None
         queue = self.interactive
         if not queue or (self.background and not lanes_settings.enabled()
                          and self.background[0][0] < queue[0][0]):
             queue = self.background
+        return queue
+
+    def peek_nowait(self) -> MessageEnvelope | _Completion | None:
+        queue = self._next_queue()
+        return None if queue is None else queue[0][1]
+
+    def pop_nowait_entry(self) -> tuple[int, MessageEnvelope | _Completion] | None:
+        queue = self._next_queue()
+        return None if queue is None else queue.popleft()
+
+    def put_front_entry(self, entry: tuple[int, MessageEnvelope | _Completion]) -> None:
+        _, item = entry
+        background = isinstance(item, _Completion) or item.message_type is MessageType.IDLE_CHECK_DUE
+        queue = self.background if background else self.interactive
+        queue.appendleft(entry)
+        self.ready.set()
+
+    async def get(self) -> MessageEnvelope | _Completion:
+        while self.empty():
+            self.ready.clear()
+            await self.ready.wait()
+        queue = self._next_queue()
+        assert queue is not None
         return queue.popleft()[1]
 
     def remove(self, item: _Completion) -> None:
@@ -329,7 +353,7 @@ class SessionRouter:
         if not self._fronts():
             return main if self.holds(main) or (kind is MessageType.USER_MESSAGE
                 and (mid_turn_input.enabled(self._agent.agent_id) or lanes_settings.enabled()
-                     or admission.enabled())) else None
+                     or admission.enabled() or chat_settings.inbound_coalesce_enabled())) else None
         if kind is MessageType.COMPLETION_DUE:
             return None  # claim first in the handler; only that event can name the session
         from .. import completion_events
@@ -631,6 +655,8 @@ class SessionRouter:
                     continue
                 if session.scope is None or session.scope.fingerprint not in reachable:
                     session.retired = Retirement.SCOPE_CHANGED
+                    if (q := self._queues.get(session.key)) is not None:
+                        q.ready.set()
                 if session.retired is not None:
                     retired.append(session)
         from .manager import confirm_stop_marks, defer_stop_marks
@@ -971,14 +997,29 @@ class SessionRouter:
                             break
                         continue
                 self._handling[session.key] = envelope
+                absorbed: list[MessageEnvelope] = []
+                handled_envelope = envelope
                 try:
+                    if not isinstance(item, _Completion) and envelope.message_type is MessageType.USER_MESSAGE:
+                        collected = await self._collect_coalesced(session, envelope)
+                        if collected is None:
+                            self._handling.pop(session.key, None)
+                            if session.retired is not None:
+                                await self._end_retired(session, first=item)
+                            break
+                        absorbed = collected
+                        if absorbed:
+                            handled_envelope = _merge_coalesced_envelopes([envelope, *absorbed])
+                            agent._bind_coalesced(envelope, absorbed)
                     if isinstance(item, _Completion):
                         await agent._tell_completion(item.rows, item.batch, **({"note": item.note} if item.note else {}))
                     else:
-                        await agent._handle(envelope)
+                        await agent._handle(handled_envelope)
                 except Exception:
                     logger.exception("error handling message %s in session %s", envelope.message_id, session.key)
                 finally:
+                    if absorbed:
+                        agent._unbind_coalesced(envelope.message_id, settle_tokens=True)
                     self._handling.pop(session.key, None)
                     session.last_activity = agent._clock()
                     if isinstance(item, _Completion) or envelope.message_type is MessageType.USER_MESSAGE:
@@ -988,8 +1029,12 @@ class SessionRouter:
                 if isinstance(item, _Completion) or not self.holds_completion(envelope):
                     if agent._bus is not None:
                         await agent._bus.settle_handled(envelope)
+                        for absorbed_env in absorbed:
+                            await agent._bus.settle_handled(absorbed_env)
                     self._completion_ids.discard(envelope.message_id)
                 self._principals.pop(envelope.message_id, None)
+                for absorbed_env in absorbed:
+                    self._principals.pop(absorbed_env.message_id, None)
                 await self._turn_ended(session)
                 if session.retired is not None and self.idle(session):
                     await self._end_retired(session)
@@ -999,6 +1044,113 @@ class SessionRouter:
                 del self._workers[session.key]
             if session.key != MAIN_SESSION and not self._fronts():
                 await self._stop_idle(session)
+
+    async def _collect_coalesced(
+        self, session: ManagerSession, first: MessageEnvelope
+    ) -> list[MessageEnvelope] | None:
+        """Wait briefly for rapid follow-up plain user messages from the same origin in this session.
+
+        Returns the absorbed follow-up envelopes (possibly empty), or ``None`` if the session retired
+        or the Manager stopped during the wait (in which case any absorbed items are restored to the
+        queue on retirement so nothing is dropped).
+        """
+        if not chat_settings.inbound_coalesce_enabled() or not _is_coalesceable(first):
+            return []
+        origin_key = _coalesce_origin_key(first)
+        if origin_key is None:
+            return []
+
+        agent = self._agent
+        queue = self._queues[session.key]
+        first_token = agent._turns.find(first.message_id) or agent._register_turn(first)
+        if first_token.cancel.requested:
+            return []
+        if session.retired is not None or not agent._running:
+            return None
+
+        stop_wake = asyncio.Event()
+        tokens = [first_token]
+        unregisters: list[Callable[[], None]] = [first_token.cancel.on_request(stop_wake.set)]
+        absorbed_entries: list[tuple[int, MessageEnvelope]] = []
+
+        window_s = chat_settings.inbound_coalesce_window_ms() / 1000.0
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        max_deadline = started + MAX_COALESCE_WINDOW_MULTIPLIER * window_s
+        next_deadline = min(started + window_s, max_deadline)
+
+        try:
+            while 1 + len(absorbed_entries) < MAX_COALESCE_MESSAGES:
+                if not agent._running or session.retired is not None or stop_wake.is_set():
+                    break
+                nxt = queue.peek_nowait()
+                if nxt is not None:
+                    if (
+                        isinstance(nxt, MessageEnvelope)
+                        and _is_coalesceable(nxt)
+                        and _coalesce_origin_key(nxt) == origin_key
+                    ):
+                        entry = queue.pop_nowait_entry()
+                        assert entry is not None and isinstance(entry[1], MessageEnvelope)
+                        absorbed_env = entry[1]
+                        absorbed_entries.append((entry[0], absorbed_env))
+                        tok = agent._turns.find(absorbed_env.message_id) or agent._register_turn(absorbed_env)
+                        tokens.append(tok)
+                        unregisters.append(tok.cancel.on_request(stop_wake.set))
+                        agent._bind_coalesced(first, [env for _, env in absorbed_entries])
+                        if tok.cancel.requested or stop_wake.is_set():
+                            break
+                        if 1 + len(absorbed_entries) >= MAX_COALESCE_MESSAGES:
+                            break
+                        next_deadline = min(loop.time() + window_s, max_deadline)
+                        continue
+                    # Non-matching item (different sender/chat, /stop, /status, steer, completion, idle check):
+                    # leave it at the front of the queue in FIFO order and flush immediately.
+                    break
+                remaining = min(next_deadline, max_deadline) - loop.time()
+                if remaining <= 0:
+                    break
+                queue.ready.clear()
+                if not queue.empty() or stop_wake.is_set() or session.retired is not None or not agent._running:
+                    continue
+                ready_task = asyncio.create_task(queue.ready.wait())
+                stop_task = asyncio.create_task(stop_wake.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {ready_task, stop_task},
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (ready_task, stop_task):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(ready_task, stop_task, return_exceptions=True)
+                if not done:
+                    break
+        except BaseException:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+            raise
+        finally:
+            for unregister in unregisters:
+                unregister()
+
+        if session.retired is not None:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+                for entry in reversed(absorbed_entries):
+                    queue.put_front_entry(entry)
+            return None
+        if not agent._running:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+            return None
+        if stop_wake.is_set():
+            via = next((tok.stop.via for tok in tokens if tok.stop is not None), "chat")
+            for tok in tokens:
+                tok.request_stop(via)
+        return [env for _, env in absorbed_entries]
 
     def queued(self, session: ManagerSession) -> bool:
         """A queued command or message must run before later input can merge."""
@@ -1185,3 +1337,84 @@ class SessionRouter:
 
     def resident_count(self) -> int:
         return sum(1 for session in self._agent._sessions.values() if session.claude.started)
+
+
+def _is_coalesceable(envelope: MessageEnvelope) -> bool:
+    """Whether ``envelope`` may join a rapid-message coalescing batch."""
+    from .manager import is_stop_command
+
+    if envelope.message_type is not MessageType.USER_MESSAGE:
+        return False
+    text = envelope.payload.get("text", "")
+    if isinstance(text, str) and (is_stop_command(text) or chat_commands.is_status(text)):
+        return False
+    if envelope.payload.get("delivery") == "steer":
+        return False
+    return True
+
+
+def _coalesce_origin_key(envelope: MessageEnvelope) -> tuple[Any, ...] | None:
+    """Strict per-origin key for coalescing: same channel, channel_id, chat, sender, client_id and sender kind.
+
+    Returns ``None`` when the origin lacks the identity needed to guarantee two messages came from the same sender
+    (for example, a missing chat id, or a non-web message without a sender id).
+    """
+    from .manager import _message_client, _message_origin, _sender_kind
+
+    origin = _message_origin(envelope)
+    client_id, _ = _message_client(envelope)
+    channel = origin["channel"]
+    channel_id = origin["channel_id"]
+    chat = origin["chat"]
+    sender = origin["sender"]
+    if not channel or not chat:
+        return None
+    if channel != "web" and not sender:
+        return None
+    return (channel, channel_id, chat, sender, client_id, _sender_kind(envelope))
+
+
+def _merge_coalesced_envelopes(batch: Sequence[MessageEnvelope]) -> MessageEnvelope:
+    """Combine a batch of rapid same-origin user messages into one primary envelope without mutating originals."""
+    primary = batch[0]
+    if len(batch) == 1:
+        return primary
+    payload = dict(primary.payload)
+    texts = [text for env in batch if isinstance(text := env.payload.get("text"), str) and text]
+    payload["text"] = "\n\n".join(texts)
+
+    attachments: list[Any] = []
+    has_attachments = False
+    for env in batch:
+        raw = env.payload.get("attachments")
+        if isinstance(raw, list):
+            has_attachments = True
+            attachments.extend(raw)
+    if has_attachments:
+        payload["attachments"] = attachments
+
+    has_quotes_list = any(isinstance(env.payload.get("quotes"), list) for env in batch)
+    single_quotes = [env.payload["quote"] for env in batch if env.payload.get("quote") is not None]
+    if has_quotes_list:
+        merged_quotes: list[Any] = []
+        for env in batch:
+            raw_quotes = env.payload.get("quotes")
+            if isinstance(raw_quotes, list):
+                merged_quotes.extend(raw_quotes)
+            raw_quote = env.payload.get("quote")
+            if raw_quote is not None:
+                merged_quotes.append(raw_quote)
+        payload["quotes"] = merged_quotes
+    elif len(single_quotes) > 1:
+        payload["quotes"] = single_quotes
+        payload["quote"] = single_quotes[0]
+    elif len(single_quotes) == 1:
+        payload["quote"] = single_quotes[0]
+
+    if payload.get("quote_ref") is None:
+        for env in batch[1:]:
+            if env.payload.get("quote_ref") is not None:
+                payload["quote_ref"] = env.payload["quote_ref"]
+                break
+
+    return replace(primary, payload=payload)

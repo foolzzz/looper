@@ -28,6 +28,10 @@ running user turn; disabled by default, configured only through ``mid_turn_input
 ``manager.mid_turn_input.on_demand``: a separate key; on (with ``enabled`` off) only messages sent with
 ``delivery=steer`` may join a running turn. Default off; configured only through ``mid_turn_steer.get/update``.
 
+``manager.inbound_coalesce.enabled`` and ``manager.inbound_coalesce.window_ms``: whether rapid consecutive messages
+from the same sender in the same chat within a short window (1500 ms default, 100..5000 ms) are combined into one
+Manager turn; disabled by default, configured only through ``inbound_coalesce.get/update``.
+
 ``ledger.enabled``: whether the ledger records what waits for the user, what was decided and who does what
 (on by default, an explicit stored false turns it off). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
 second copy. Turning it on names the enabled bots that have no operator id.
@@ -97,6 +101,12 @@ MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
 MID_TURN_ON_DEMAND_KEY = "manager.mid_turn_input.on_demand"
 DEFAULT_MID_TURN_ON_DEMAND = False
+INBOUND_COALESCE_ENABLED_KEY = "manager.inbound_coalesce.enabled"
+DEFAULT_INBOUND_COALESCE_ENABLED = False
+INBOUND_COALESCE_WINDOW_MS_KEY = "manager.inbound_coalesce.window_ms"
+DEFAULT_INBOUND_COALESCE_WINDOW_MS = 1500
+INBOUND_COALESCE_WINDOW_MS_RANGE = (100, 5000)
+INBOUND_COALESCE_FIELDS = ("enabled", "window_ms")
 OUTBOUND_ENABLED_KEY = "channels.outbound.enabled"
 DEFAULT_OUTBOUND_ENABLED = False
 OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_in_flight=4)
@@ -175,6 +185,8 @@ _task_manager_direct_sandbox = DEFAULT_TASK_MANAGER_DIRECT_SANDBOX
 _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
+_inbound_coalesce_enabled = DEFAULT_INBOUND_COALESCE_ENABLED
+_inbound_coalesce_window_ms = DEFAULT_INBOUND_COALESCE_WINDOW_MS
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
@@ -429,6 +441,75 @@ async def update_mid_turn_steer(value: bool | None) -> dict[str, bool]:
     return mid_turn_steer_view()
 
 
+def checked_inbound_coalesce_window_ms(value: Any) -> int:
+    """Validate a coalescing window in milliseconds (``100..5000``)."""
+    low, high = INBOUND_COALESCE_WINDOW_MS_RANGE
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"window_ms must be an integer from {low} to {high}")
+    return value
+
+
+def inbound_coalesce_enabled() -> bool:
+    return _inbound_coalesce_enabled
+
+
+def inbound_coalesce_window_ms() -> int:
+    return _inbound_coalesce_window_ms
+
+
+def inbound_coalesce_snapshot() -> dict[str, Any]:
+    return {"enabled": _inbound_coalesce_enabled, "window_ms": _inbound_coalesce_window_ms}
+
+
+def set_inbound_coalesce(enabled: bool, window_ms: int | None = None) -> None:
+    """Apply coalescing settings in memory (``load`` and ``update_inbound_coalesce`` store them; tests use directly)."""
+    global _inbound_coalesce_enabled, _inbound_coalesce_window_ms
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be true or false")
+    if window_ms is not None:
+        window_ms = checked_inbound_coalesce_window_ms(window_ms)
+    _inbound_coalesce_enabled = enabled
+    if window_ms is not None:
+        _inbound_coalesce_window_ms = window_ms
+
+
+def checked_inbound_coalesce(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate operator-only inbound coalescing controls before confirmation or write."""
+    if unknown := [key for key in body if key not in INBOUND_COALESCE_FIELDS]:
+        raise ValueError(f"unknown inbound_coalesce setting {unknown[0]!r}")
+    if not body:
+        raise ValueError(f"give at least one of {', '.join(INBOUND_COALESCE_FIELDS)} (null: the default)")
+    values: dict[str, Any] = {}
+    if "enabled" in body:
+        value = body["enabled"]
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("enabled must be true, false or null")
+        values["enabled"] = value
+    if "window_ms" in body:
+        value = body["window_ms"]
+        values["window_ms"] = None if value is None else checked_inbound_coalesce_window_ms(value)
+    return values
+
+
+async def update_inbound_coalesce(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist operator-only inbound coalescing controls; null restores the default."""
+    values = checked_inbound_coalesce(body)
+    stored: dict[str, str | None] = {}
+    enabled = _inbound_coalesce_enabled
+    window_ms = _inbound_coalesce_window_ms
+    if "enabled" in values:
+        value = values["enabled"]
+        stored[INBOUND_COALESCE_ENABLED_KEY] = None if value is None else ("true" if value else "false")
+        enabled = DEFAULT_INBOUND_COALESCE_ENABLED if value is None else value
+    if "window_ms" in values:
+        value = values["window_ms"]
+        stored[INBOUND_COALESCE_WINDOW_MS_KEY] = None if value is None else str(value)
+        window_ms = DEFAULT_INBOUND_COALESCE_WINDOW_MS if value is None else value
+    await db_settings.put_settings(stored)
+    set_inbound_coalesce(enabled, window_ms)
+    return inbound_coalesce_snapshot()
+
+
 def delivery_enabled() -> bool:
     return _delivery_enabled
 
@@ -598,6 +679,7 @@ async def load() -> bool:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
             MID_TURN_INPUT_KEY, MID_TURN_ON_DEMAND_KEY,
+            INBOUND_COALESCE_ENABLED_KEY, INBOUND_COALESCE_WINDOW_MS_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
             session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
             session_routing.MAX_RESIDENT_KEY,
@@ -636,6 +718,16 @@ async def load() -> bool:
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
+    raw_coalesce_window = stored.get(INBOUND_COALESCE_WINDOW_MS_KEY)
+    coalesce_window = DEFAULT_INBOUND_COALESCE_WINDOW_MS
+    if raw_coalesce_window is not None:
+        try:
+            coalesce_window = checked_inbound_coalesce_window_ms(int(raw_coalesce_window))
+        except (ValueError, TypeError):
+            logger.warning("Ignoring invalid %s %r; using default %d ms",
+                           INBOUND_COALESCE_WINDOW_MS_KEY, raw_coalesce_window, DEFAULT_INBOUND_COALESCE_WINDOW_MS)
+            coalesce_window = DEFAULT_INBOUND_COALESCE_WINDOW_MS
+    set_inbound_coalesce(stored.get(INBOUND_COALESCE_ENABLED_KEY) == "true", coalesce_window)
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
