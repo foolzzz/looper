@@ -675,6 +675,8 @@ class DesktopService:
             binding_hash = body.get("binding_hash")
             if not isinstance(confirmation_id, str) or not isinstance(binding_hash, str):
                 return "forbidden", {"reason": "invalid_confirmation"}
+            if not self._preflight_audit_writable():
+                return "audit_unavailable", {"reason": "audit_unavailable"}
             conf = self.policy.approve_confirmation(state.session_id, confirmation_id, binding_hash)
             if conf is None:
                 return "forbidden", {"reason": "confirmation_invalid_or_expired"}
@@ -691,6 +693,7 @@ class DesktopService:
                 result="ok",
                 screenshots=[],
             ):
+                conf.confirmed = False
                 return "audit_unavailable", {"reason": "audit_write_failed"}
             self._touch(state)
             return "ok", {
@@ -1080,10 +1083,11 @@ class DesktopService:
                 (w for w in windows if normalize_bundle_id(w.get("bundle_id")) == normalize_bundle_id(target_bundle)),
                 None,
             )
-            if matched is not None:
-                target_window_id = int(matched.get("window_id", 0))
-                if isinstance(matched.get("bounds"), Mapping):
-                    capture_bounds = matched["bounds"]
+            if matched is None:
+                return "bad_request", {"reason": "window_not_found", "bundle_id": target_bundle}
+            target_window_id = int(matched.get("window_id", 0))
+            if isinstance(matched.get("bounds"), Mapping):
+                capture_bounds = matched["bounds"]
 
         if target_bundle is not None:
             if self.policy.is_browser_bundle(target_bundle):
@@ -1098,7 +1102,7 @@ class DesktopService:
             return "desktop_unavailable", {"reason": "screen_recording_not_trusted", "health": health}
 
         # Full-desktop screenshot (target_window_id is None): exclude browsers, forbidden apps, AND ungranted apps.
-        exclude_ungranted = target_window_id is None and target_bundle is None
+        exclude_ungranted = target_window_id is None
 
         seq = self._next_seq(state)
         shot_saved = True

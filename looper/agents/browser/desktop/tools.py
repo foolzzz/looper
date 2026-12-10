@@ -573,7 +573,8 @@ class DesktopToolRunner:
             }
         body: dict[str, Any] = {"bundle_id": req.bundle_id, "scope": req.scope}
         if req.scope == "control":
-            body["turn_id"] = req.turn_id or self.session.turn_id
+            # Grant control for the currently active turn so cross-turn operator approvals take effect immediately.
+            body["turn_id"] = self.session.turn_id
         resp = self.session.client.request("grant", body)
         if resp.code != "ok":
             return _error_from_response(resp)

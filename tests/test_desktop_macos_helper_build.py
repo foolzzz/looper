@@ -37,14 +37,18 @@ def test_macos_swift_helper_compiles_caches_and_self_checks_silently(tmp_path: P
     assert "kAXTrustedCheckOptionPrompt" not in source_text
     assert "AXIsProcessTrustedWithOptions" not in source_text
     assert "CGRequestScreenCaptureAccess" not in source_text
-    # - P2-4: Uses RTLD_DEFAULT (not dlopen(nil)) and validates CFGetTypeID before AXValue cast.
+    # - Uses RTLD_DEFAULT (not dlopen(nil)) and validates CFGetTypeID before AXValue cast.
     assert "dlopen(nil" not in source_text
     assert "AXValueGetTypeID()" in source_text
-    # - P1-5: Foreground fallback hit-tests coordinates and observe targets specific window_id.
+    # - Foreground fallbacks verify live hit-test/frontmost ownership, observe targets window_id,
+    #   and screenshot fails closed on missing window_id and passes explicit captureBounds.
     assert "verifyForegroundHit(" in source_text
+    assert "verifyForegroundKeyboardTarget(" in source_text
     assert "_AXUIElementGetWindow" in source_text
+    assert 'error": "window_not_found"' in source_text
+    assert "captureWindowArray(windowIds: includedIds, bounds: captureBounds)" in source_text
 
-    # P1-3: Symlink hardening for state_dir, bin_dir, binary, and hash_file.
+    # Symlink hardening for state_dir, bin_dir, binary, and hash_file.
     real_dir = tmp_path / "real-target"
     real_dir.mkdir()
     sym_state = tmp_path / "symlink-state"

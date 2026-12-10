@@ -119,11 +119,18 @@ def test_browser_three_way_exclusion_write_observe_and_screenshot_masking(tmp_pa
         assert hit_browser.code == "browser_app"
         assert drv.applied_actions == []
 
-        # 4. Screenshot refuses browser target directly, and masks browser + AXSecureTextField rects on desktop capture.
+        # Screenshot refuses browser target directly, and masks browser + AXSecureTextField rects on desktop capture.
         assert client.request("screenshot", {"bundle_id": "com.google.Chrome"}).code == "browser_app"
-        # Screenshot by window_id alone (without bundle_id) still resolves browser/forbidden/unknown!
+        # Screenshot by window_id alone (without bundle_id) still resolves browser/forbidden/unknown.
         assert client.request("screenshot", {"window_id": 202}).code == "browser_app"
         assert client.request("screenshot", {"window_id": 99999}).code == "bad_request"
+        # Screenshot by granted bundle_id with no visible window fails closed with bad_request (never captures desktop).
+        assert client.request("grant", {"bundle_id": "com.apple.TextEdit", "scope": "read"}).code == "ok"
+        before_shot_calls = len(drv.screenshot_calls)
+        missing_win = client.request("screenshot", {"bundle_id": "com.apple.TextEdit"})
+        assert missing_win.code == "bad_request"
+        assert missing_win.body["reason"] == "window_not_found"
+        assert len(drv.screenshot_calls) == before_shot_calls
 
         shot = client.request("screenshot", {"bundle_id": "com.example.Notes", "window_id": 101})
         assert shot.code == "ok"
@@ -618,7 +625,7 @@ def test_capability_expired_and_prompt_injection_fencing(tmp_path: Path) -> None
 
 
 def test_press_confirmation_bypass_and_coordinate_fail_closed(tmp_path: Path) -> None:
-    # P0-1: press on activating role NEVER downgrades to READ even with SAFE_NAVIGATION_KEYS.
+    # Press on an activating role never downgrades to READ even with SAFE_NAVIGATION_KEYS.
     assert classify_ax_effect("AXButton", "press", key="Tab") is ActionEffect.ACTIVATE
     assert classify_ax_effect("AXCheckBox", "press", key="Escape") is ActionEffect.ACTIVATE
     assert classify_ax_effect("AXTextField", "press", key="Tab") is ActionEffect.READ
@@ -640,7 +647,7 @@ def test_press_confirmation_bypass_and_coordinate_fail_closed(tmp_path: Path) ->
         )
         assert bad_key.code == "bad_request"
 
-        # Pressing Tab on AXButton (e2) requires confirmation and NEVER activates it without confirmation.
+        # Pressing Tab on AXButton (e2) requires confirmation and never activates it without confirmation.
         tab_btn = client.request(
             "act", {"action": "press", "observation_id": obs_id, "ref": "e2", "key": "Tab", "turn_id": "t1"}
         )
@@ -658,7 +665,7 @@ def test_press_confirmation_bypass_and_coordinate_fail_closed(tmp_path: Path) ->
         assert e1_state is not None and e1_state.get("_last_nav_key") == "Tab"
         assert "_press_count" not in e1_state
 
-        # P0-5: Coordinate-click fails closed on bool, non-finite, empty desktop (hit_test=None), or wrong window.
+        # Coordinate-click fails closed on bool, empty desktop (hit_test=None), or wrong window.
         for bad_coords in ({"x": True, "y": 10.0}, {"x": 10.0, "y": False}):
             res = client.request(
                 "act",
@@ -672,6 +679,50 @@ def test_press_confirmation_bypass_and_coordinate_fail_closed(tmp_path: Path) ->
         )
         assert miss.code == "forbidden"
         assert miss.body["reason"] == "coordinate_no_window"
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
+
+
+def test_confirm_grant_rolls_back_when_audit_write_fails(tmp_path: Path) -> None:
+    svc, drv, sock = _make_service(tmp_path)
+    try:
+        client = DesktopClient(sock)
+        assert client.open_session().code == "ok"
+        assert client.request("grant", {"bundle_id": "com.example.Notes", "scope": "read"}).code == "ok"
+        assert client.request(
+            "grant", {"bundle_id": "com.example.Notes", "scope": "control", "turn_id": "t1"}
+        ).code == "ok"
+        obs_id = client.request("observe", {"bundle_id": "com.example.Notes"}).body["observation_id"]
+
+        need = client.request(
+            "act", {"action": "click", "observation_id": obs_id, "ref": "e2", "turn_id": "t1"}
+        )
+        assert need.code == "forbidden" and need.body["reason"] == "confirmation_required"
+        cid = need.body["confirmation_id"]
+        bhash = need.body["binding_hash"]
+
+        class _FailingWriteStore:
+            def check_writable(self) -> bool:
+                return True
+
+            def record_action(self, record: dict[str, Any]) -> None:
+                raise OSError("audit write failure")
+
+        svc.db_store = _FailingWriteStore()
+        failed_confirm = client.request(
+            "grant", {"scope": "confirm", "confirmation_id": cid, "binding_hash": bhash}
+        )
+        assert failed_confirm.code == "audit_unavailable"
+
+        # Confirmation MUST have been rolled back (confirmed == False), so restoring audit still refuses act.
+        svc.db_store = None
+        replay = client.request(
+            "act", {"action": "click", "observation_id": obs_id, "ref": "e2", "turn_id": "t1", "confirmation_id": cid}
+        )
+        assert replay.code == "forbidden"
+        assert replay.body["reason"] == "confirmation_required"
+        assert drv.applied_actions == []
     finally:
         svc.close()
         sock.unlink(missing_ok=True)

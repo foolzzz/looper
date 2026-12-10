@@ -497,6 +497,27 @@ private final class HelperState {
         return nil
     }
 
+    private func verifyForegroundKeyboardTarget(
+        expectedPid: Int32,
+        extraBrowsers: Set<String>,
+        extraForbidden: Set<String>
+    ) -> [String: Any]? {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            return ["ok": false, "code": "forbidden", "error": "no frontmost application"]
+        }
+        let bid = frontmost.bundleIdentifier ?? ""
+        if isBrowserBundle(bid, extra: extraBrowsers) {
+            return ["ok": false, "code": "browser_app", "error": "frontmost application is a browser"]
+        }
+        if isForbiddenBundle(bid, extra: extraForbidden) {
+            return ["ok": false, "code": "forbidden", "error": "frontmost application is forbidden"]
+        }
+        if expectedPid > 0 && frontmost.processIdentifier != expectedPid {
+            return ["ok": false, "code": "forbidden", "error": "frontmost application does not match target pid"]
+        }
+        return nil
+    }
+
     func act(params: [String: Any]) -> [String: Any] {
         guard AXIsProcessTrusted() else {
             return ["ok": false, "code": "desktop_unavailable", "error": "accessibility permission not granted"]
@@ -581,6 +602,13 @@ private final class HelperState {
                 if !allowForeground {
                     return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
                 }
+                if let denied = verifyForegroundKeyboardTarget(
+                    expectedPid: pid,
+                    extraBrowsers: extraBrowsers,
+                    extraForbidden: extraForbidden
+                ) {
+                    return denied
+                }
                 if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
                    let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
                     down.post(tap: .cghidEventTap)
@@ -596,6 +624,13 @@ private final class HelperState {
                     return ["ok": true, "result": ["ok": true, "changed": true]]
                 }
                 return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
+            }
+            if let denied = verifyForegroundKeyboardTarget(
+                expectedPid: pid,
+                extraBrowsers: extraBrowsers,
+                extraForbidden: extraForbidden
+            ) {
+                return denied
             }
             if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
                let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
@@ -654,22 +689,23 @@ private final class HelperState {
             if excludeIds.contains(wid) {
                 return ["ok": false, "code": "forbidden", "error": "target window is excluded"]
             }
-            if let win = windows.first(where: { UInt32(($0["window_id"] as? Int) ?? 0) == wid }) {
-                let bid = (win["bundle_id"] as? String) ?? ""
-                if isBrowserBundle(bid, extra: extraBrowsers) || ((win["is_browser"] as? Bool) ?? false) {
-                    return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
-                }
-                if isForbiddenBundle(bid, extra: extraForbidden) || ((win["is_forbidden"] as? Bool) ?? false) {
-                    return ["ok": false, "code": "forbidden", "error": "forbidden application"]
-                }
-                if let b = win["bounds"] as? [String: Double] {
-                    captureBounds = CGRect(
-                        x: b["x"] ?? 0.0,
-                        y: b["y"] ?? 0.0,
-                        width: max(b["width"] ?? 1.0, 1.0),
-                        height: max(b["height"] ?? 1.0, 1.0)
-                    )
-                }
+            guard let win = windows.first(where: { UInt32(($0["window_id"] as? Int) ?? 0) == wid }) else {
+                return ["ok": false, "code": "bad_request", "error": "window_not_found"]
+            }
+            let bid = (win["bundle_id"] as? String) ?? ""
+            if isBrowserBundle(bid, extra: extraBrowsers) || ((win["is_browser"] as? Bool) ?? false) {
+                return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+            }
+            if isForbiddenBundle(bid, extra: extraForbidden) || ((win["is_forbidden"] as? Bool) ?? false) {
+                return ["ok": false, "code": "forbidden", "error": "forbidden application"]
+            }
+            if let b = win["bounds"] as? [String: Double] {
+                captureBounds = CGRect(
+                    x: b["x"] ?? 0.0,
+                    y: b["y"] ?? 0.0,
+                    width: max(b["width"] ?? 1.0, 1.0),
+                    height: max(b["height"] ?? 1.0, 1.0)
+                )
             }
             captured = captureSingleWindow(windowId: wid)
         } else {
@@ -682,7 +718,7 @@ private final class HelperState {
                     includedIds.append(wid)
                 }
             }
-            captured = captureWindowArray(windowIds: includedIds)
+            captured = captureWindowArray(windowIds: includedIds, bounds: captureBounds)
         }
 
         guard let image = captured else {
@@ -757,7 +793,7 @@ private func captureSingleWindow(windowId: CGWindowID) -> CGImage? {
     return fn(.null, optionIncluding, windowId, imageBoundsIgnoreFraming)?.takeRetainedValue()
 }
 
-private func captureWindowArray(windowIds: [CGWindowID]) -> CGImage? {
+private func captureWindowArray(windowIds: [CGWindowID], bounds: CGRect) -> CGImage? {
     guard !windowIds.isEmpty,
           let sym = dlsym(rtldDefault, "CGWindowListCreateImageFromArray") else {
         return nil
@@ -767,7 +803,7 @@ private func captureWindowArray(windowIds: [CGWindowID]) -> CGImage? {
     let cfArray = numbers.withUnsafeBufferPointer { buf -> CFArray in
         return CFArrayCreate(kCFAllocatorDefault, UnsafeMutablePointer(mutating: buf.baseAddress), buf.count, nil)
     }
-    return fn(.null, cfArray, 0)?.takeRetainedValue()
+    return fn(bounds, cfArray, 0)?.takeRetainedValue()
 }
 
 private func maskCGImage(_ image: CGImage, rects: [CGRect], captureBounds: CGRect) -> CGImage? {

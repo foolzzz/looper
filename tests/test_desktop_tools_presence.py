@@ -87,7 +87,7 @@ def test_presence_gating_matrix_matches_rfc_section_4_2() -> None:
 
     # Both enabled -> allowed ONLY for Default Manager (operator present) and direct operator TaskManager.
     _enable_desktop()
-    # P0-2: desktop_confirm MUST NOT be in the model-callable tool catalog!
+    # Operator confirmation is never in the model-callable tool catalog.
     assert "desktop_confirm" not in DESKTOP_TOOL_NAMES
     for allowed in (operator_web_manager, operator_dm_manager, direct_task_manager):
         tools = desktop_tools_for(allowed)
@@ -165,7 +165,7 @@ def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(t
         assert opened["status"] == "ok"
         assert opened["active_indicator"] == ACTIVE_INDICATOR
 
-        # P1-4: desktop_list_windows NEVER exposes raw unfenced window titles or owner names outside fenced_summary.
+        # desktop_list_windows never exposes raw unfenced window titles or owner names outside fenced_summary.
         listed = runner.call("desktop_list_windows")
         assert listed["status"] == "ok"
         assert "windows" not in listed
@@ -173,11 +173,11 @@ def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(t
         for meta in listed["window_metadata"]:
             assert "title" not in meta and "owner_name" not in meta
 
-        # P0-2: model calling desktop_grant_app returns needs_confirmation and NEVER grants directly!
+        # Model calling desktop_grant_app returns needs_confirmation and never grants directly.
         req_read = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "read"})
         assert req_read["status"] == "needs_confirmation"
         assert req_read["kind"] == "grant"
-        # Snapshot is STILL forbidden until operator approves.
+        # Snapshot is still forbidden until operator approves.
         assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes"})["code"] == "forbidden"
         # Unapproved host call is refused.
         assert runner.grant_app_as_operator(req_read["grant_request_id"], operator_approved=False)["code"] == "forbidden"
@@ -193,7 +193,7 @@ def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(t
         assert snap["content"].startswith("[UNTRUSTED DESKTOP CONTENT app=com.example.Notes")
         obs_id = snap["observation_id"]
 
-        # P2-2: Strict schema & type validation (additionalProperties: False, bools, NaN, partial/mixed coords).
+        # Strict schema and type validation (additionalProperties: False, bools, NaN, partial/mixed coords).
         assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes", "extra_field": 1})["code"] == "bad_request"
         assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes", "window_id": True})["code"] == "bad_request"
         assert runner.call("desktop_click", {"observation_id": obs_id, "x": 10.0})["code"] == "bad_request"
@@ -206,15 +206,19 @@ def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(t
         assert "image_base64" not in shot
         assert runner.call("desktop_click", {"observation_id": obs_id, "x": 10.0, "y": 10.0})["code"] == "forbidden"
 
-        # Clicking AXButton returns needs_confirmation; model CANNOT call desktop_confirm!
+        # Clicking AXButton returns needs_confirmation; model cannot call desktop_confirm.
         click = runner.call("desktop_click", {"observation_id": obs_id, "ref": "e2", "purpose": "Save the note"})
         assert click["status"] == "needs_confirmation"
         cid = click["confirmation_id"]
         assert runner.call("desktop_confirm", {"confirmation_id": cid})["code"] == "forbidden"
         assert runner.confirm_pending_action(cid, operator_approved=False)["code"] == "forbidden"
 
-        # P0-2: end_turn() revokes turn-1 control grant (blocking unconfirmed writes in turn-2),
-        # while keeping pending confirmation alive so operator can confirm it in turn-2!
+        # Requesting a control grant in turn-1 and approving it after end_turn() grants control for turn-2.
+        req_ctrl_next = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"})
+        assert req_ctrl_next["status"] == "needs_confirmation"
+
+        # end_turn() revokes turn-1 control grant (blocking unconfirmed writes in turn-2),
+        # while keeping pending confirmations and pending grants alive for the operator's reply.
         session.end_turn(next_turn_id="turn-2")
         assert runner.call("desktop_type", {"observation_id": obs_id, "ref": "e1", "text": "blocked"})["code"] == "forbidden"
 
@@ -223,6 +227,13 @@ def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(t
         assert confirmed["confirmed"] is True
         assert confirmed["approved_by_operator"] is True
         assert confirmed["active_indicator"] == ACTIVE_INDICATOR
+
+        # Operator approving the pending control grant in turn-2 binds it to the active turn-2.
+        approved_turn2 = runner.grant_app_as_operator(req_ctrl_next["grant_request_id"], operator_approved=True)
+        assert approved_turn2["status"] == "ok"
+        assert approved_turn2["turn_id"] == "turn-2"
+        typed_turn2 = runner.call("desktop_type", {"observation_id": obs_id, "ref": "e1", "text": "allowed-in-turn-2"})
+        assert typed_turn2["status"] == "ok"
 
         # Pending items expire cleanly past TTL.
         req_exp = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"})
@@ -267,7 +278,7 @@ def test_desktop_service_cli_plist_non_socket_refusal_and_daemon_emergency_stop(
     assert "desktop-service" in plist["ProgramArguments"]
     assert "serve" in plist["ProgramArguments"]
 
-    # 2. P2-4: serve MUST refuse to unlink a non-socket file at --socket.
+    # 2. serve refuses to unlink a non-socket file at --socket.
     regular_file = tmp_path / "not-a-socket.txt"
     regular_file.write_text("keep-me", encoding="utf-8")
     rc_bad = cli.main([
@@ -283,7 +294,7 @@ def test_desktop_service_cli_plist_non_socket_refusal_and_daemon_emergency_stop(
     assert regular_file.read_text(encoding="utf-8") == "keep-me"
     capsys.readouterr()
 
-    # 3. P1-6: real standalone daemon process holding an active client session is halted by `looper desktop-service stop`!
+    # 3. Real standalone daemon process holding an active client session is halted by `looper desktop-service stop`.
     daemon_state = tmp_path / "daemon-state"
     daemon_sock = _socket()
     proc = subprocess.Popen(
