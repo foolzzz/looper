@@ -124,6 +124,7 @@ def test_task_manager_run_suite_preserves_model_and_gates_claude_check(
 
     monkeypatch.setattr(task_manager_eval, "private_tmpdir_missing", lambda: [])
     monkeypatch.setattr(task_manager_eval, "tool_names", lambda: {t.name for t in task_manager_eval.TOOLS})
+    monkeypatch.setattr(tm_cases, "blocker", lambda case, tools: None)
     monkeypatch.setattr(task_manager_eval, "resolve_credential", lambda choice: ("ANTHROPIC_API_KEY", "sk-test"))
     monkeypatch.setattr(task_manager_eval.Ledger, "check_approval", lambda self: None)
     monkeypatch.setattr(task_manager_eval.Ledger, "approve", lambda self: None)
