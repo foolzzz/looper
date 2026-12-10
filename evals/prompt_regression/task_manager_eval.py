@@ -1165,8 +1165,8 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         if operator_login and total_cap_usd is None:
             total_cap_usd = OPERATOR_TOTAL_CAP_USD
         total = positive("--total-cap-usd", total_cap_usd)
-        for model in {c.model for c in plan}:
-            positive("--case-budget-usd" if model == cases.SONNET else "--opus-case-budget-usd", budgets[model])
+        for case_model in {c.model for c in plan}:
+            positive("--case-budget-usd" if case_model == cases.SONNET else "--opus-case-budget-usd", budgets[case_model])
         if ledger_path is None:
             raise BudgetRefusal("real mode needs --ledger: the approval's one spend ledger, kept across output "
                                 "directories")
@@ -1181,7 +1181,8 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
         opus = sum(row["subtotal_usd"] for row in reserved if row["model"] == cases.OPUS)
         if opus + ledger.spent(cases.OPUS) > opus_cap_usd:
             raise BudgetRefusal(f"the Opus runs exceed the Opus cap {opus_cap_usd:g}")
-        claude_bin = check_real_claude(claude_bin)
+        if not (agent or register):
+            claude_bin = check_real_claude(claude_bin)
         ledger.approve()
         ledger.announce()
         later = (f"re-run list, not reserved now (each run reserves at its own start and is skipped when it does not "

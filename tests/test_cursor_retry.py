@@ -21,6 +21,7 @@ from looper.agents.tiers import worker
 from test_agent_planner_worker import _step_envelope, _worker_row
 from test_cursor_agent import CURSOR, _launch, _prompt, cursor_tmpdirs  # noqa: F401
 from test_ttadk_cursor_agent import _cursor_script
+from tests.time_scale_support import time_scale
 
 RETRY_LINE = "Cursor's CLI gave up after reconnecting; retried once"
 SIGNATURE = "RetriableError: WritableIterable is closed\nError: command failed unexpectedly."
@@ -465,8 +466,6 @@ def test_worker_exit_waits_respect_run_timeout(blocked, tmp_path, monkeypatch, a
     work.mkdir()
 
     async def run():
-        from tests.time_scale_support import time_scale
-
         entered = asyncio.Event()
         entered_at: float | None = None
         wait = worker.ProcessRun.wait
@@ -506,7 +505,6 @@ def test_worker_exit_waits_respect_run_timeout(blocked, tmp_path, monkeypatch, a
         margin = (2.0 if blocked == "stderr-eof" else 1.0) * scale
         assert asyncio.get_running_loop().time() - entered_at < 1.0 + margin
 
-    from tests.time_scale_support import time_scale
     asyncio.run(asyncio.wait_for(run(), 1.0 + 6.0 * time_scale()))
     assert len(calls.read_text().splitlines()) == (2 if blocked == "stderr-eof" else 1)
     assert agent_db.start_record.await_count == agent_db.finish_record.await_count == 1

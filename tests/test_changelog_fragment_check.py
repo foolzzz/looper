@@ -310,15 +310,13 @@ def _div_chain(node: ast.AST) -> list[ast.AST]:
 def _is_repo_root_base(node: ast.AST) -> bool:
     """True when ``node`` refers to a repository-root constant or ``Path(__file__)`` expression."""
     if isinstance(node, ast.Name):
-        return node.id.isupper() and "ROOT" in node.id
+        return node.id == "__file__" or (node.id.isupper() and "ROOT" in node.id)
     if isinstance(node, ast.Attribute):
-        return node.attr.isupper() and "ROOT" in node.attr
+        return (node.attr.isupper() and "ROOT" in node.attr) or _is_repo_root_base(node.value)
     if isinstance(node, ast.Subscript):
         return _is_repo_root_base(node.value)
     if isinstance(node, ast.Call):
         return _is_repo_root_base(node.func) or any(_is_repo_root_base(arg) for arg in node.args)
-    if isinstance(node, ast.Name) and node.id == "__file__":
-        return True
     return any(isinstance(child, ast.Name) and child.id == "__file__" for child in ast.walk(node))
 
 
@@ -393,6 +391,12 @@ def test_unguarded_fragment_reader_guard_detects_direct_reads_and_allows_fallbac
     assert _unguarded_fragment_reads('def test_x():\n    return open("changes/feat.md").read()\n') == [
         (2, "changes/feat.md")
     ]
+    assert _unguarded_fragment_reads(
+        'def test_x():\n    return (Path(__file__).resolve().parents[1] / "changes" / "feat.md").read_text()\n'
+    ) == [(2, "changes/feat.md")]
+    assert _unguarded_fragment_reads(
+        'def test_x():\n    return (Path(__file__).parent.parent / "changes" / "feat.md").read_text()\n'
+    ) == [(2, "changes/feat.md")]
     assert _unguarded_fragment_reads('def test_x():\n    return (ROOT / "changes" / "README.md").read_text()\n') == []
     assert _unguarded_fragment_reads('def test_x(tmp_path):\n    return (tmp_path / "changes" / "feat.md").read_text()\n') == []
     assert _unguarded_fragment_reads(
