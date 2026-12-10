@@ -385,13 +385,17 @@ def _git_dir_warning(warnings: Sequence[ref_links.Finding]) -> str:
     return "Warning: Looper ran git anyway in the work directory: " + " ".join(said)
 
 
+def _has_git_marker(work_dir: str | Path) -> bool:
+    here = Path(work_dir).resolve()
+    return any(os.path.lexists(place / ".git") for place in (here, *here.parents))
+
+
 async def _git_dir_refusal(work_dir: str | Path, warnings: list[ref_links.Finding] | None = None) -> str | None:
     """The full walk at the start and end of a step: why ``work_dir``'s git directory is refused (``REF_REASONS``),
     else None; what the walk only warns about is added to ``warnings``. Any other outcome of the check is left to the
     git commands themselves. A directory with no ``.git`` at or above it starts no process."""
     try:
-        here = Path(work_dir).resolve()
-        if not any(os.path.lexists(place / ".git") for place in (here, *here.parents)):
+        if not await asyncio.to_thread(_has_git_marker, work_dir):
             return None
         inspection = await git_safe.check_repository_async(work_dir)
         if warnings is not None and inspection is not None:
@@ -1425,7 +1429,7 @@ class WorkerPool:
                 source=self.agent_address, target=planner_address(candidate.hold.task_id),
                 message_type=MessageType.TASK_RESUME, payload={"ended_run_id": candidate.run_id}))
         try:
-            shutil.rmtree(candidate.run_dir)
+            await asyncio.to_thread(shutil.rmtree, candidate.run_dir)
         except OSError:
             # Keeper, record and grant are closed; leftover files must not hold the step forever.
             logger.warning("ended candidate run=%s left files for the next startup sweep", candidate.run_id,
@@ -1636,7 +1640,7 @@ class WorkerPool:
                                runtime_id=launch.profile.runtime.id, runtime_type=launch.profile.runtime.type)
             if seat is not None:
                 reminders = self._room_reminders(task_id, seat)
-                for line in (run_dir / keeper.STDIN).read_text().splitlines():
+                for line in (await file_io.read_text(run_dir / keeper.STDIN)).splitlines():
                     message = json.loads(line)
                     reminder_id = message.get("uuid")
                     if isinstance(reminder_id, str) and reminder_id.startswith(REMINDER_PREFIX):
@@ -1683,7 +1687,7 @@ class WorkerPool:
         try:
             if handle is not None:
                 await handle.end()
-            if run_dir.exists():
+            if await asyncio.to_thread(run_dir.exists):
                 record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
                 if record is None:
                     record = await asyncio.to_thread(
@@ -1709,7 +1713,7 @@ class WorkerPool:
             if handle is not None:
                 await asyncio.to_thread(handle.release)
             else:
-                shutil.rmtree(run_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
             return True
         except Exception:
             # Preserve the detach marker and identity until expiry confirms all cleanup succeeded.
@@ -2399,7 +2403,7 @@ class WorkerPool:
             problem = "No work directory for this step; set the task's work directory"
         else:
             try:
-                Path(work_dir).mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(Path(work_dir).mkdir, parents=True, exist_ok=True)
             except OSError as exc:
                 problem = f"Cannot create work directory {reported_files.prompt_name(work_dir)}: {exc}"
         git_warnings: list[ref_links.Finding] = []
@@ -2418,16 +2422,16 @@ class WorkerPool:
         if payload.get("verification") is True and not is_verify:
             verification_source = work_dir
             pending = self._verification_pending(parent_task_id, work_dir)
-            for marker in sorted(pending.glob("*.json")):
-                original = json.loads(marker.read_text())
+            for marker in await asyncio.to_thread(lambda: sorted(pending.glob("*.json"))):
+                original = await file_io.read_json(marker)
                 restored = await asyncio.to_thread(_restore_verification, original["work_dir"],
                                                    Path(original["backup"]))
                 if not restored and await asyncio.to_thread(self._discard_verification_checkout,
                         original["work_dir"], Path(original["backup"])):
-                    marker.unlink(missing_ok=True)
+                    await file_io.unlink(marker, missing_ok=True)
                     continue  # Seed a fresh private checkout below, including after a restart.
                 if restored:
-                    marker.unlink()
+                    await file_io.unlink(marker, missing_ok=False)
                 error = "Verification changed the code: previous baseline restoration " + (
                     "completed; retry verification" if restored else "failed; repair required")
                 return {"status": "failed", "failure": "verification_changed_code", "error": error,
@@ -2444,7 +2448,7 @@ class WorkerPool:
                         backup = self._verification_backup(parent_task_id, worker_id, work_dir)
                         work_dir = await asyncio.to_thread(_verification_checkout, work_dir,
                             backup, (*execution.link_paths, *(execution.verification_paths or ())))
-                        copied = json.loads((backup / "runtime-paths.json").read_text())
+                        copied = await file_io.read_json(backup / "runtime-paths.json")
                         await self._activity(parent_task_id, worker_id, "phase",
                             "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"), category=db_activity.ActivityCategory.PROGRESS)
                     verification = await asyncio.to_thread(_verification_baseline, work_dir,
@@ -2453,7 +2457,8 @@ class WorkerPool:
                 verification = {"git": True, "error": "git_snapshot_unavailable"}
             if verification.get("error"):
                 backup = self._verification_backup(parent_task_id, payload.get("task_id"), work_dir)
-                changed = verification["error"] == "verification_baseline_changed" and (backup / "baseline.json").exists()
+                changed = (verification["error"] == "verification_baseline_changed"
+                           and await asyncio.to_thread((backup / "baseline.json").exists))
                 if changed:
                     verification["restored"] = await self._restore_verification_baseline(
                         parent_task_id, payload.get("task_id"), work_dir, verification_source)
@@ -3993,12 +3998,11 @@ class WorkerPool:
         backup = self._verification_backup(task_id, step_id, work_dir)
         marker = self._verification_pending(task_id, source) / f"{backup.name}.json"
         # Persist before attempting restoration, so a crash cannot make a new step trust this dirty tree.
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"work_dir": work_dir, "backup": str(backup)}))
+        await file_io.write_json_atomic(marker, {"work_dir": work_dir, "backup": str(backup)}, parents=True)
         restored = await asyncio.to_thread(_restore_verification, work_dir, backup)
         if restored or await asyncio.to_thread(self._discard_verification_checkout, work_dir, backup):
             # A failed private rollback still fails this run; the next verification reseeds from the source.
-            marker.unlink(missing_ok=True)
+            await file_io.unlink(marker, missing_ok=True)
         return restored
 
     @staticmethod

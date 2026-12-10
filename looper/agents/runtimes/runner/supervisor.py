@@ -185,6 +185,49 @@ class _Generation:
     diagnostics: deque[bytes] = field(default_factory=deque, repr=False)
 
 
+def _prepare_lease_dirs(
+    root: Path, gen_dir: Path, kind: str, key: str,
+    state_dir: Path | str | None, owner_name: str | None,
+) -> tuple[Path, Path, Path, Path]:
+    directory = _private(gen_dir / "sessions" / key)
+    try:
+        if state_dir is not None:
+            resolved_state = Path(state_dir)
+            resolved_state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resolved_state = _private(resolved_state)
+        elif owner_name is not None:
+            resolved_state = _private(_private(_private(root / "state") / kind) / owner_name)
+        else:
+            resolved_state = _private(directory / "native")
+        return directory, _private(directory / "home"), resolved_state, _private(directory / "agent")
+    except BaseException:
+        shutil.rmtree(directory)
+        raise
+
+
+def _allocate_generation_dir(root: Path, kind: str, current_number: int) -> tuple[int, Path, Path]:
+    root.parent.mkdir(parents=True, exist_ok=True)
+    _private(root)
+    numbers = [int(m[1]) for path in root.iterdir()
+               if (m := re.fullmatch(re.escape(kind) + r"-([0-9]+)", path.name))]
+    number = max([current_number, *numbers])
+    while True:
+        number += 1
+        directory = root / f"{kind}-{number}"
+        try:
+            directory.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
+    try:
+        _private(directory / "sessions")
+        tmp = _private(directory / "tmp")
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return number, directory, tmp
+
+
 class RunnerSupervisor:
     def __init__(self, runtime_root: Path, commands: Mapping[str, Sequence[str | Path]], *,
                  session_cap: int = 4,
@@ -303,22 +346,13 @@ class RunnerSupervisor:
                     if self._stopped or generation.failed or generation.bridge._error:
                         raise RunnerUnavailable("runner generation is unavailable; resume was lost")
                     key = uuid.uuid4().hex
-                    directory = _private(generation.directory / "sessions" / key)
-                    try:
-                        if state_dir is not None:
-                            state_dir = Path(state_dir)
-                            state_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                            state_dir = _private(state_dir)
-                        elif owner_name is not None:
-                            state_dir = _private(_private(_private(self.root / "state") / kind) / owner_name)
-                        else:
-                            state_dir = _private(directory / "native")
-                        lease = RunnerLease(generation.bridge, generation.directory.name, key, directory,
-                            _private(directory / "home"), state_dir, _private(directory / "agent"),
-                            self, generation)
-                    except BaseException:
-                        shutil.rmtree(directory)
-                        raise
+                    directory, home_dir, resolved_state, agent_dir = await asyncio.to_thread(
+                        _prepare_lease_dirs, self.root, generation.directory, kind, key, state_dir, owner_name)
+                    if self._stopped or generation.failed or generation.bridge._error:
+                        await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+                        raise RunnerUnavailable("runner generation is unavailable; resume was lost")
+                    lease = RunnerLease(generation.bridge, generation.directory.name, key, directory,
+                        home_dir, resolved_state, agent_dir, self, generation)
                     generation.leases.add(lease)  # Opening counts, before releasing the kind lock.
                     if generation.idle is not None:
                         generation.idle.cancel()
@@ -329,23 +363,9 @@ class RunnerSupervisor:
             await asyncio.shield(backoff)
 
     async def _start(self, kind: str, state: _Kind) -> _Generation:
-        self.root.parent.mkdir(parents=True, exist_ok=True)
-        _private(self.root)
-        numbers = [int(m[1]) for path in self.root.iterdir()
-                   if (m := re.fullmatch(re.escape(kind) + r"-([0-9]+)", path.name))]
-        state.number = max([state.number, *numbers])
-        while True:
-            state.number += 1
-            directory = self.root / f"{kind}-{state.number}"
-            try:
-                directory.mkdir(mode=0o700)
-                break
-            except FileExistsError:
-                continue
+        state.number, directory, tmp = await asyncio.to_thread(_allocate_generation_dir, self.root, kind, state.number)
         generation = None
         try:
-            _private(directory / "sessions")
-            tmp = _private(directory / "tmp")
             environment = {k: v for k, v in os.environ.items() if k in _ENV}
             environment.update(self._env.get(kind, {}))
             environment.update(HOME=str(directory), TMPDIR=str(tmp))
@@ -643,7 +663,7 @@ class RunnerSupervisor:
         finally:
             if closed or generation.failed:
                 try:
-                    shutil.rmtree(lease.directory)
+                    await asyncio.to_thread(shutil.rmtree, lease.directory)
                 finally:
                     generation.leases.discard(lease)
                     self._idle(generation)

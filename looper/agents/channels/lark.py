@@ -29,6 +29,7 @@ from typing import Any, Literal
 from ..bus import MessageBus
 from .. import card_actions
 from .. import chat_attachments as files
+from .. import file_io
 from ..chat_attachments import Attachment, AttachmentKind, AttachmentState, TooLarge
 from ..message import (
     MessageEnvelope,
@@ -2994,7 +2995,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Download ``refs`` into the message's attachment directory; ``keep``: add to what is there."""
         deadline = monotonic() + _DOWNLOAD_MESSAGE_SECONDS
         try:
-            directory = files.message_dir(self._runtime_root, self.channel_id, message_id, keep=keep)
+            directory = await asyncio.to_thread(
+                files.message_dir, self._runtime_root, self.channel_id, message_id, keep=keep)
         except (OSError, ValueError):
             directory = None
         attachments = []
@@ -3013,11 +3015,12 @@ class LarkChannelAdapter(ChannelAdapter):
                     item = replace(item, reason="could not be saved")
                 else:
                     maximum = files.IMAGE_MAX_BYTES if kind is AttachmentKind.IMAGE else files.FILE_MAX_BYTES
-                    part.unlink(missing_ok=True)  # a kept directory may hold one a stopped earlier read left
+                    await file_io.unlink(part, missing_ok=True)  # a kept directory may hold one a stopped earlier read left
                     await asyncio.wait_for(self._transport.download(ref.message_id or message_id, ref, part,
                                                                     max_bytes=maximum), min(30, remaining))
-                    item = files.accept(part, index=ref.index, kind=kind, name=ref.name,
-                                        source=self.channel_type, max_bytes=maximum)
+                    item = await asyncio.to_thread(
+                        files.accept, part, index=ref.index, kind=kind, name=ref.name,
+                        source=self.channel_type, max_bytes=maximum)
             except TooLarge:
                 item = replace(item, state=AttachmentState.TOO_LARGE)
             except TimeoutError:
@@ -3029,7 +3032,7 @@ class LarkChannelAdapter(ChannelAdapter):
             finally:
                 if part is not None:
                     try:
-                        part.unlink(missing_ok=True)
+                        await file_io.unlink(part, missing_ok=True)
                     except OSError:
                         logger.warning("%s: could not remove an attachment partial file", self.channel_id, exc_info=True)
             logger.info("%s: attachment %s message=%s index=%d kind=%s size=%s reason=%s", self.channel_id,

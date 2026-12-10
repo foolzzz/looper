@@ -55,14 +55,11 @@ def worker_enabled(project: Mapping[str, Any] | None, *, is_verify: bool = False
     return not is_verify and (project or {}).get("subagents") == "on"
 
 
-async def kept_explorer_records(runtime_root: Path, pool: Any) -> dict[str, int]:
-    """Delegate persisted explorer keepers to SpawnService before the Worker startup sweep."""
-    from ..keeper import RUNS_DIR
-    rows = await pool.fetch("SELECT s.child_record_id,s.child_process,r.agent_id FROM agent_spawns s "
-        "JOIN llm_records r ON r.id=s.child_record_id WHERE s.kind='explorer' AND s.state='asking' "
-        "AND s.child_process->>'kept'='true' AND r.run_kind='explorer' AND r.status='running'")
+def _match_kept_explorer_records(
+    runtime_root: Path, runs_dir: str, rows: list[Mapping[str, Any]],
+) -> dict[str, int]:
     owned = {}
-    root = (runtime_root / RUNS_DIR).resolve()
+    root = (runtime_root / runs_dir).resolve()
     for row in rows:
         identity = row["child_process"]
         if isinstance(identity, str):
@@ -74,6 +71,17 @@ async def kept_explorer_records(runtime_root: Path, pool: Any) -> dict[str, int]
         if directory.parent == root and directory.name == row["agent_id"]:
             owned[directory.name] = row["child_record_id"]
     return owned
+
+
+async def kept_explorer_records(runtime_root: Path, pool: Any) -> dict[str, int]:
+    """Delegate persisted explorer keepers to SpawnService before the Worker startup sweep."""
+    from ..keeper import RUNS_DIR
+    rows = await pool.fetch("SELECT s.child_record_id,s.child_process,r.agent_id FROM agent_spawns s "
+        "JOIN llm_records r ON r.id=s.child_record_id WHERE s.kind='explorer' AND s.state='asking' "
+        "AND s.child_process->>'kept'='true' AND r.run_kind='explorer' AND r.status='running'")
+    if not rows:
+        return {}
+    return await asyncio.to_thread(_match_kept_explorer_records, runtime_root, RUNS_DIR, rows)
 
 
 async def _never(call):

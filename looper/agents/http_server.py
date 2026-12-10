@@ -2364,39 +2364,22 @@ class AgentHTTPServer:
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
         query: Mapping[str, str] | None = None, local: bool = False,
     ) -> None:
-        page = path in ("/", "/index.html")
-        file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
-
-        try:
-            # is_file() reports an embedded NUL as missing and raises only for an
-            # overlong name, so resolve before the dashboard-page fallback.
-            resolved = file_path.resolve()
-            static_resolved = self._static_dir.resolve()
-            if not file_path.is_file():
-                index_path = self._static_dir / "index.html"
-                if index_path.is_file():
-                    file_path = index_path
-                    resolved = index_path.resolve()
-                    page = True
-                elif (check := self._dashboard_assets_check) is not None:
-                    await self._sign_in_response(
-                        writer, HTTP_503,
-                        '<!doctype html><html lang="en"><meta charset="utf-8">'
-                        '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                        "<title>Looper dashboard unavailable</title>"
-                        "<h1>Looper dashboard unavailable</h1>"
-                        f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
-                    )
-                    return
-                else:
-                    writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                    await writer.drain()
-                    return
-            if not resolved.is_relative_to(static_resolved):
-                writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                await writer.drain()
+        status, file_path, resolved, page = await asyncio.to_thread(_resolve_static_file, self._static_dir, path)
+        if status == "missing":
+            if (check := self._dashboard_assets_check) is not None:
+                await self._sign_in_response(
+                    writer, HTTP_503,
+                    '<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    "<title>Looper dashboard unavailable</title>"
+                    "<h1>Looper dashboard unavailable</h1>"
+                    f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
+                )
                 return
-        except (OSError, ValueError):
+            writer.write(_json_response(HTTP_404, {"error": "not found"}))
+            await writer.drain()
+            return
+        if status != "ok" or file_path is None or resolved is None:
             writer.write(_json_response(HTTP_404, {"error": "not found"}))
             await writer.drain()
             return
@@ -2450,3 +2433,26 @@ class AgentHTTPServer:
                 for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
                     del self._static_cache[stale_key]
         return data
+
+
+def _resolve_static_file(static_dir: Path, path: str) -> tuple[str, Path | None, Path | None, bool]:
+    page = path in ("/", "/index.html")
+    file_path = static_dir / ("index.html" if path == "/" else path.lstrip("/"))
+    try:
+        # is_file() reports an embedded NUL as missing and raises only for an
+        # overlong name, so resolve before the dashboard-page fallback.
+        resolved = file_path.resolve()
+        static_resolved = static_dir.resolve()
+        if not file_path.is_file():
+            index_path = static_dir / "index.html"
+            if index_path.is_file():
+                file_path = index_path
+                resolved = index_path.resolve()
+                page = True
+            else:
+                return ("missing", None, None, False)
+        if not resolved.is_relative_to(static_resolved):
+            return ("outside", None, None, False)
+    except (OSError, ValueError):
+        return ("error", None, None, False)
+    return ("ok", file_path, resolved, page)

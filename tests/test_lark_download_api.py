@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,7 @@ import pytest
 from lark_platform_fake import FakeLarkPlatform
 from looper.agents import chat_attachments
 from looper.agents.bus import MessageBus
+from looper.agents.channels import lark_api
 from looper.agents.channels.allowlist import SenderAllowlist
 from looper.agents.channels.lark_api import LarkApi, LarkApiError
 from looper.agents.channels.lark_bot import make_adapter
@@ -105,3 +109,147 @@ def test_json_resource_is_preserved_and_existing_file_is_not_overwritten(tmp_pat
                 await api.aclose()
 
     asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_download_cancellation_during_open_closes_stream_and_unlinks_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    opened_streams: list[object] = []
+    real_open = os.open
+    real_fdopen = os.fdopen
+    real_helper = lark_api._open_download_part
+
+    def blocking_open(path, flags, mode=0o777):
+        if Path(path).name == "1.part":
+            entered.set()
+            assert release.wait(5)
+        return real_open(path, flags, mode)
+
+    def tracking_fdopen(fd, mode="r", *args, **kwargs):
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        opened_streams.append(stream)
+        return stream
+
+    def tracking_helper(part: Path, cancelled: threading.Event | None = None):
+        try:
+            return real_helper(part, cancelled)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(lark_api.os, "open", blocking_open)
+    monkeypatch.setattr(lark_api.os, "fdopen", tracking_fdopen)
+    monkeypatch.setattr(lark_api, "_open_download_part", tracking_helper)
+
+    async def run() -> None:
+        async with FakeLarkPlatform() as fake:
+            fake.resources[("om_resource", "img_resource")] = (PNG, "image/png")
+            api = LarkApi(fake.app_id, "test-secret", base_url=fake.base_url)
+            part = tmp_path / "1.part"
+            try:
+                task = asyncio.create_task(
+                    api.download("om_resource", "img_resource", "image", part, max_bytes=1024)
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                release.set()
+                assert await asyncio.to_thread(finished.wait, 5)
+                if lark_api._CLEANUP_TASKS:
+                    await asyncio.gather(*list(lark_api._CLEANUP_TASKS))
+                assert len(opened_streams) == 1
+                assert opened_streams[0].closed
+                assert not part.exists()
+            finally:
+                release.set()
+                await api.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_download_fdopen_failure_closes_fd_and_unlinks_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened_fds: list[int] = []
+    real_open = os.open
+
+    def tracking_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        if Path(path).name == "1.part":
+            opened_fds.append(fd)
+        return fd
+
+    def failing_fdopen(fd, mode="r", *args, **kwargs):
+        raise OSError("synthetic fdopen failure")
+
+    monkeypatch.setattr(lark_api.os, "open", tracking_open)
+    monkeypatch.setattr(lark_api.os, "fdopen", failing_fdopen)
+
+    async def run() -> None:
+        async with FakeLarkPlatform() as fake:
+            fake.resources[("om_resource", "img_resource")] = (PNG, "image/png")
+            api = LarkApi(fake.app_id, "test-secret", base_url=fake.base_url)
+            part = tmp_path / "1.part"
+            try:
+                with pytest.raises(OSError, match="synthetic fdopen failure"):
+                    await api.download("om_resource", "img_resource", "image", part, max_bytes=1024)
+                assert len(opened_fds) == 1
+                with pytest.raises(OSError) as stat_err:
+                    os.fstat(opened_fds[0])
+                assert stat_err.value.errno == errno.EBADF
+                assert not part.exists()
+            finally:
+                await api.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_download_cancellation_after_open_returns_triggers_abandoned_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    opened_streams: list[object] = []
+    real_helper = lark_api._open_download_part
+
+    def racing_open(part: Path, cancelled: threading.Event | None = None):
+        entered.set()
+        assert release.wait(5)
+        # Simulate cancellation arriving after the cancelled check already passed.
+        stream = real_helper(part, cancelled=None)
+        opened_streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(lark_api, "_open_download_part", racing_open)
+
+    async def run() -> None:
+        async with FakeLarkPlatform() as fake:
+            fake.resources[("om_resource", "img_resource")] = (PNG, "image/png")
+            api = LarkApi(fake.app_id, "test-secret", base_url=fake.base_url)
+            part = tmp_path / "1.part"
+            try:
+                task = asyncio.create_task(
+                    api.download("om_resource", "img_resource", "image", part, max_bytes=1024)
+                )
+                assert await asyncio.to_thread(entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                release.set()
+                for _ in range(100):
+                    if opened_streams and opened_streams[0].closed and not part.exists() and not lark_api._CLEANUP_TASKS:
+                        break
+                    await asyncio.sleep(0.01)
+                if lark_api._CLEANUP_TASKS:
+                    await asyncio.gather(*list(lark_api._CLEANUP_TASKS))
+                assert len(opened_streams) == 1
+                assert opened_streams[0].closed
+                assert not part.exists()
+            finally:
+                release.set()
+                await api.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 8))

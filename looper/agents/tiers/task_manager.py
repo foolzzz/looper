@@ -539,7 +539,9 @@ class TaskManagerAgent:
                     raise Refused(RefuseReason.MCP_LAUNCHER_UNSAFE, str(exc)) from exc
                 if run.library.mcp_config and run.library.mcp_config != library.mcp_config:
                     self.mcp_files.add(run.library.mcp_config)
-                self.mcp_fingerprints = operator_mcp.fingerprints(run.library, allowed, self._mcp_cwd().resolve())
+                mcp_cwd = self._mcp_cwd()
+                self.mcp_fingerprints = await asyncio.to_thread(
+                    lambda: operator_mcp.fingerprints(run.library, allowed, mcp_cwd.resolve()))
             else:
                 self.mcp_fingerprints = {}
             return run
@@ -770,7 +772,8 @@ class TaskManagerAgent:
             raise RuntimeError("the direct session has no private temporary directory")
         work_dir = Path(reopened.work_dir)
         shared = task_manager_sandbox.shared_write_roots(env)
-        private_dir = (self.pool.runtime_root / "task-managers" / self.task_id / "mcp-cwd").resolve()  # as launch wrapped it
+        private_dir = await asyncio.to_thread(
+            (self.pool.runtime_root / "task-managers" / self.task_id / "mcp-cwd").resolve)  # as launch wrapped it
         expected = task_manager_readback.Expected(
             private_dir=private_dir,
             pins=task_manager_sandbox.pins(work_dir, allowed_domains=self.allowed_domains, read_deny=self.read_deny,

@@ -331,11 +331,11 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                                    detail=f"its runtime does not start: {exc}")
         finally:
             if cwd is None:
-                shutil.rmtree(directory, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
             if session_dir is not None:
                 from .kept_run import KeptRunState
                 if not (keeper is not None and 'handle' in locals() and handle.state is KeptRunState.DETACHED):
-                    shutil.rmtree(session_dir, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, session_dir, ignore_errors=True)
     result, record_id = finished.result, recorder.record_id
     recorded: float | None = None
     try:
