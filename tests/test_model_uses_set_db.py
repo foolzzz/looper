@@ -678,16 +678,14 @@ print("1.5.25")
     monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
 
+    from looper.agents.runtimes import agy_login
+
     expected = {
-        "manager": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
-        "manager.background": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
-        "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
-        "background_model": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
-        "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
-        "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
+        "manager.background": ["read_only_not_enforced"],
+        "gate": ["read_only_not_enforced"],
         "consult": ["read_only_not_enforced", "consult_fork_unsupported"],
         "explorer": ["read_only_not_enforced"],
-        "task_manager": ["runtime_lacks_resident_session", "runtime_lacks_resume", "not_claude_code"],
+        "task_manager": ["not_claude_code"],
         **{key: ["runtime_lacks_no_tools"] for key in (
             "processor.subscription", "processor.extraction", "processor.intent_recognition",
             "processor.leads_backfill", "leads_check", "advisor", "advice_check",
@@ -702,7 +700,7 @@ print("1.5.25")
             True, "agy-login", "oauth", "agy")
         assert provider["login"]["state"] == "unknown"
         assert next(row for row in registry["runtimes"] if row["runtime_id"] == "rt-agy")["version"] == "1.5.25"
-        assert provider["suggested_models"] == []
+        assert provider["suggested_models"] == list(agy_login.SUGGESTED_MODELS)
         assert not [row for row in registry["models"] if row["provider_id"] == provider["provider_id"]]
         parser = loopercli.build_parser(api_v1.document())
         args = parser.parse_args([
@@ -723,22 +721,26 @@ print("1.5.25")
         operation = args._generated
         assert operation.path == "/api/v1/profiles/create"
         profile = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["profile"]
-        assert set(profile["roles"]) == {"worker", "reviewer"}
+        assert set(profile["roles"]) == {"manager", "planner", "worker", "reviewer"}
         profile_id = profile["profile_id"]
         for use in REGISTRY:
-            if use.id in ("worker", "reviewer"):
+            if use.id in ("manager", "planner", "worker", "reviewer"):
                 outcome = await _call("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
                 assert outcome["status"] == "applied"
             elif use.follows is None or use.id in {"manager.background", "gate"}:
                 refused = await _refused("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
                 assert refused.details["reasons"] == expected[use.id]
         listed = {row["id"]: row for row in (await list_uses())["uses"]}
-        assert set(listed) == set(expected) | {"worker", "reviewer"}
+        assert set(listed) == set(expected) | {
+            "manager", "manager.handoff", "background_model", "planner", "worker", "reviewer",
+        }
         for use_id, row in listed.items():
             option = next(p for p in row["compatible_profiles"] if p["profile_id"] == profile_id)
             assert option["reasons"] == expected.get(use_id, []), use_id
             assert option["compatible"] == (use_id not in expected)
-        assert await _role_rows(pool) == [("reviewer", profile_id), ("worker", profile_id)]
+        assert await _role_rows(pool) == [
+            ("manager", profile_id), ("planner", profile_id), ("reviewer", profile_id), ("worker", profile_id),
+        ]
 
     run_db(check, monkeypatch)
 
