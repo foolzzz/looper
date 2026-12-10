@@ -2,15 +2,80 @@
 import asyncio
 from datetime import timedelta
 import json
+import logging
 
 import pytest
 from telegram import Bot
 
-from looper.agents.channels import outbound
+from looper.agents.channels import lark_cli, outbound
+from looper.agents.channels.lark_transport import CliTransport
 from looper.agents.supervisor import cancel_tasks
 from looper.agents.channels.telegram_request import GatedRequest, TelegramOutboxTransport
 from looper.db import channel_outbox as db
 from tests.db_support import run_db
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "deadline"])
+def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, interrupt):
+    async def check(pool):
+        reading = asyncio.Event()
+        writing, finish_write = asyncio.Event(), asyncio.Event()
+        sends = []
+
+        async def run_json(argv, **kwargs):
+            sends.append(argv)
+            return {"data": {"message_id": "om_sent", "chat_id": "oc_test", "thread_id": "omt_test"}}
+
+        async def remember(chat_id, thread_id):
+            reading.set()
+            await asyncio.Event().wait()
+
+        mark_sent = db.mark_sent
+
+        async def persist_receipt(row_id, external_id):
+            writing.set()
+            await finish_write.wait()
+            await mark_sent(row_id, external_id)
+
+        monkeypatch.setattr(lark_cli, "run_json", run_json)
+        if interrupt == "stop":
+            monkeypatch.setattr(db, "mark_sent", persist_receipt)
+        else:
+            monkeypatch.setattr(outbound, "DELIVERY_DEADLINE", 1)
+        transport = CliTransport()
+        transport.on_thread_activity = remember
+        gateway = outbound.Gateway("channel-lark")
+        outbox = outbound.Outbox("channel-lark", transport, gateway, protocol="lark")
+        send = asyncio.create_task(outbox.send(
+            "send", "oc_test", {"text": "example"}, None, "stable-key", "notify"))
+        stopping = None
+        try:
+            async with asyncio.timeout(5):
+                await reading.wait()
+                if interrupt == "stop":
+                    worker, = outbox._workers
+                    stopping = asyncio.create_task(outbox.stop())
+                    await writing.wait()
+                    worker.cancel()
+                    await asyncio.wait({worker})
+                    finish_write.set()
+                    await stopping
+                    with pytest.raises(asyncio.CancelledError):
+                        await send
+                else:
+                    receipt = await send
+                    assert receipt.success and receipt.external_ids == ("om_sent",)
+                row, = await pool.fetch("SELECT state, external_id FROM channel_outbox")
+                assert (row["state"], row["external_id"]) == ("sent", "om_sent")
+                assert len(sends) == 1
+        finally:
+            finish_write.set()
+            if stopping is not None:
+                await stopping
+            await outbox.stop()
+            await asyncio.gather(send, return_exceptions=True)
+
+    run_db(check, monkeypatch, timeout=10)
 
 
 @pytest.mark.parametrize(
@@ -337,3 +402,90 @@ def test_committed_telegram_message_id_survives_restart(monkeypatch):
             await restarted.stop()
 
     run_db(check, monkeypatch, timeout=5)
+
+
+def _telegram_stop_logs(caplog):
+    records = []
+    for record in caplog.records:
+        if record.name != outbound.__name__ or record.levelno != logging.INFO:
+            continue
+        message = record.getMessage()
+        if 'telegram' not in message:
+            continue
+        if 'waiting' in message or 'wait ended' in message or 'timed out' in message:
+            records.append(record)
+    return records
+
+
+@pytest.mark.parametrize('case', ['settles', 'times_out', 'idle'])
+def test_telegram_stop_logs_the_in_flight_wait(monkeypatch, caplog, case):
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+
+    caplog.set_level(logging.INFO, logger=outbound.__name__)
+    if case == 'times_out':
+        monkeypatch.setattr(outbound, 'TELEGRAM_STOP_WAIT_SECONDS', 0.2)
+
+    async def check(pool):
+        now = await pool.fetchval("SELECT clock_timestamp() + interval '10 seconds'")
+        channel = 'channel-telegram'
+        gateway = outbound.Gateway(channel)
+        entered = asyncio.Event()
+        response = asyncio.Event()
+
+        async def telegram_request(url, *, request_data, **kwargs):
+            assert url.endswith('/sendMessage')
+            entered.set()
+            await response.wait()
+            return 200, json.dumps({'ok': True, 'result': {
+                'message_id': 41, 'date': 0, 'chat': {'id': 123, 'type': 'private'},
+            }}).encode()
+
+        request = GatedRequest(gateway, enabled=lambda: True, inner=telegram_request)
+        bot = Bot('123:test', request=request, get_updates_request=request)
+        transport = TelegramOutboxTransport(lambda: bot)
+        box = outbound.Outbox(channel, transport, gateway, protocol='telegram', clock=lambda: now)
+        adapter = TelegramChannelAdapter(allowlist=SenderAllowlist(channel, frozenset({'123'})),
+                                         bot_token='123:test')
+        adapter._channel_outbox = box
+        adapter._requests = (request,)
+
+        async def submit():
+            return await box.send('send', '123', {'text': 'hello'}, None, 'stable-key', 'notify')
+
+        try:
+            await box.start()
+            if case == 'idle':
+                await adapter.stop()
+                return
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(submit())
+                await entered.wait()
+                stopping = tasks.create_task(adapter.stop())
+                await asyncio.sleep(0)
+                if case == 'settles':
+                    response.set()
+                await stopping
+        finally:
+            await request.shutdown()
+
+    run_db(check, monkeypatch, timeout=5)
+    records = _telegram_stop_logs(caplog)
+    if case == 'idle':
+        assert records == []
+        return
+    assert [record.msg for record in records] == [
+        'telegram stop: waiting up to %.1f s for %d in-flight send(s) to settle',
+        'telegram stop wait ended after %.2f s: %d settled, %d still in flight' if case == 'settles'
+        else 'telegram stop wait timed out after %.2f s: %d settled, %d still in flight',
+    ]
+    start, end = records
+    assert start.levelno == logging.INFO and end.levelno == logging.INFO
+    for banned in ('finished', 'timed out', 'drained', 'wait ended'):
+        assert banned not in start.getMessage()
+    assert 'waiting' in start.getMessage() and 'telegram' in start.getMessage()
+    assert start.args[1] == 1
+    expected_grace = 0.2 if case == 'times_out' else outbound.TELEGRAM_STOP_WAIT_SECONDS
+    assert start.args[0] == pytest.approx(expected_grace, abs=0.05)
+    assert end.args[1:] == ((1, 0) if case == 'settles' else (0, 1))
+    assert ('wait ended' if case == 'settles' else 'timed out') in end.getMessage()

@@ -15,7 +15,9 @@ from looper.agents.ops.clients import ClientOps
 from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clients  # noqa: F401
 from tests.test_operator_auth import TOKEN
 
-_VIEW = {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False}
+_VIEW = {"stop_enabled": False, "completion_turns": "dm_only", "completion_turns_is_default": True,
+         "research_order": False, "research_order_is_default": True,
+         "ledger_enabled": False, "ledger_enabled_is_default": True}
 _IMPACT = (
     "Turning it on makes /status a code snapshot for the operator only: Telegram stops asking the model, "
     "and Lark and console /status stop being ordinary messages. status_card.get starts working. "
@@ -100,7 +102,7 @@ def test_the_switch_is_not_a_chat_setting(settings) -> None:
         await chat_settings.load()
         assert chat_settings.FIELDS == ("stop_enabled", "completion_turns", "research_order", "ledger_enabled")
         assert await chat_settings.settings_view() == _VIEW
-        assert await chat_settings.update({"research_order": False}) == _VIEW
+        assert await chat_settings.update({"research_order": False}) == {**_VIEW, "research_order_is_default": False}
         assert settings[1] == [{"manager.research_order": "false"}]
         with pytest.raises(ValueError, match="unknown setting"):
             chat_settings.checked({"status_card_enabled": True})
@@ -222,8 +224,11 @@ def test_get_conflicts_while_off_and_returns_the_snapshot_while_on(tmp_path, mon
             card = answer["result"]
             assert card["text"].startswith("截至 ")
             assert "recent" not in card and "lanes" not in json.dumps(card)
-            assert {section["name"] for section in card["sections"]} >= {"manager", "tasks", "schedules"}
-            assert "waiting" not in {section["name"] for section in card["sections"]}
+            assert {section["name"] for section in card["sections"]} >= {"manager", "tasks", "schedules", "waiting"}
             assert "reminders" not in {section["name"] for section in card["sections"]}
+            settings[0]["attention.enabled"] = "false"
+            status, _, answer = await _send(server, "POST /api/v1/status_card/get", _bearer(TOKEN), "{}")
+            assert status == 200, answer
+            assert "waiting" not in {section["name"] for section in answer["result"]["sections"]}
 
     asyncio.run(check())

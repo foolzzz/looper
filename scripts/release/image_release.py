@@ -13,6 +13,7 @@ say so.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -25,7 +26,7 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 REPOSITORY = "foolzzz/looper"
 OWNER = "foolzzz"
@@ -343,14 +344,241 @@ def _error_kind_for_status(status: int, body: bytes) -> tuple[str, str]:
     return "query", f"GitHub API query failed (HTTP {status})"
 
 
-def _next_link(headers: Mapping[str, str], allowed_prefix: str) -> str | None:
-    for part in _header(headers, "link").split(","):
+def _forbidden_url_character(url: str) -> bool:
+    """True when the raw URL contains whitespace or an ASCII control character.
+
+    ``urlsplit`` drops those characters, so a check after parsing can accept a
+    string that is not the URL the transport will request.
+    """
+    return any(ord(character) < 32 or ord(character) == 127 or character.isspace() for character in url)
+
+
+def _ascii_repository_id(value: str) -> bool:
+    return bool(value) and value[0] != "0" and all("0" <= character <= "9" for character in value)
+
+
+def _canonical_path_segments(path: str) -> tuple[str, ...] | None:
+    """Decoded path segments, or None when a segment is empty, ``.`` or ``..``."""
+    if not path.startswith("/"):
+        return None
+    segments: list[str] = []
+    for raw in path.split("/")[1:]:
+        if raw in {"", ".", ".."}:
+            return None
+        segment = unquote(raw)
+        if segment in {"", ".", ".."} or any(
+            ord(character) < 32 or ord(character) == 127 or character.isspace() or character in {"/", "%", "\\"}
+            for character in segment
+        ):
+            return None
+        segments.append(segment)
+    return tuple(segments)
+
+
+@dataclass(frozen=True)
+class _GitHubCollection:
+    """Parsed owner/repository or package identity, plus the collection tail."""
+
+    form: str
+    owner: str = ""
+    repository: str = ""
+    repository_id: str = ""
+    package_type: str = ""
+    package_name: str = ""
+    tail: tuple[str, ...] = ()
+
+
+def _collection_from_segments(segments: tuple[str, ...]) -> _GitHubCollection | None:
+    if len(segments) >= 3 and segments[0] == "repos":
+        return _GitHubCollection("named", owner=segments[1], repository=segments[2], tail=segments[3:])
+    if len(segments) >= 2 and segments[0] == "repositories" and _ascii_repository_id(segments[1]):
+        return _GitHubCollection("numeric", repository_id=segments[1], tail=segments[2:])
+    if len(segments) >= 5 and segments[0] == "users" and segments[2] == "packages":
+        return _GitHubCollection(
+            "package",
+            owner=segments[1],
+            package_type=segments[3],
+            package_name=segments[4],
+            tail=segments[5:],
+        )
+    return None
+
+
+def _api_origin_reason(url: str) -> str | None:
+    if _forbidden_url_character(url):
+        return "the link contains whitespace or a control character"
+    parsed = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        return "the link carries userinfo credentials"
+    if parsed.fragment:
+        return "the link carries a fragment"
+    if parsed.scheme != "https":
+        return "the link is not https"
+    if parsed.netloc != urlsplit(API).netloc:
+        return "the link host is not the GitHub API host"
+    return None
+
+
+def _parse_github_collection(url: str) -> tuple[_GitHubCollection | None, str | None]:
+    origin = _api_origin_reason(url)
+    if origin is not None:
+        return None, origin
+    segments = _canonical_path_segments(urlsplit(url).path)
+    if segments is None:
+        return None, "the link path is not canonical"
+    collection = _collection_from_segments(segments)
+    if collection is None:
+        return None, "the link is not a repository or package collection"
+    return collection, None
+
+
+def _same_collection_reason(
+    candidate: _GitHubCollection,
+    collection: _GitHubCollection,
+    pinned_repository_id: str | None,
+) -> str | None:
+    if candidate.tail != collection.tail:
+        return "the link addresses a different collection"
+    if candidate.form == "package" or collection.form == "package":
+        if (
+            candidate.form != collection.form
+            or candidate.owner != collection.owner
+            or candidate.package_type != collection.package_type
+            or candidate.package_name != collection.package_name
+        ):
+            return "the link addresses a different package"
+        return None
+    if candidate.form == "named" and collection.form == "named":
+        if candidate.owner != collection.owner or candidate.repository != collection.repository:
+            return "the link addresses a different repository"
+        return None
+    if candidate.form == "numeric" and collection.form == "numeric":
+        if candidate.repository_id != collection.repository_id:
+            return "the link addresses a different repository"
+        return None
+    # GitHub rewrites a named repository URL to /repositories/<id>/... on the
+    # next page. That id must be the one the repository endpoint returned for
+    # this owner and name. Later pages keep the pinned id.
+    if candidate.form == "numeric" and collection.form == "named":
+        if pinned_repository_id is None:
+            return "the link addresses a different repository because its id was not resolved"
+        if candidate.repository_id != pinned_repository_id:
+            return (
+                "the link addresses a different repository "
+                f"{candidate.repository_id}, not the named repository {pinned_repository_id}"
+            )
+        return None
+    return "the link addresses a different repository"
+
+
+def _pagination_refusal(url: str, collection_url: str, pinned_repository_id: str | None) -> str | None:
+    candidate, candidate_reason = _parse_github_collection(url)
+    if candidate is None:
+        return candidate_reason
+    base, base_reason = _parse_github_collection(collection_url)
+    if base is None:
+        return base_reason
+    return _same_collection_reason(candidate, base, pinned_repository_id)
+
+
+def _numeric_repository_id(url: str) -> str | None:
+    collection, reason = _parse_github_collection(url)
+    if reason is not None or collection is None or collection.form != "numeric":
+        return None
+    return collection.repository_id
+
+
+def _repository_endpoint(collection: _GitHubCollection) -> str:
+    owner = quote(collection.owner, safe="")
+    repository = quote(collection.repository, safe="")
+    return f"{API}/repos/{owner}/{repository}"
+
+
+def _canonical_repository_id(value: object) -> str | None:
+    """Digit string for a GitHub repository id. The API field is an integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    text = str(value)
+    if not _ascii_repository_id(text):
+        return None
+    return text
+
+
+def _resolve_named_repository_id(
+    transport: Transport,
+    collection: _GitHubCollection,
+    request_headers: Mapping[str, str],
+    link: str,
+) -> str:
+    """Read this owner/name's id from the repository endpoint. Never guess it."""
+    identity = f"{collection.owner}/{collection.repository}"
+    try:
+        status, _response_headers, payload = _get_json(transport, _repository_endpoint(collection), request_headers)
+    except ReleaseFailure as exc:
+        raise ReleaseFailure(
+            exc.kind,
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: {exc}",
+        ) from exc
+    if status != 200:
+        body = json.dumps(payload).encode() if payload is not None else b""
+        kind, message = _error_kind_for_status(status, body)
+        raise ReleaseFailure(
+            kind,
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: {message}",
+        )
+    repository_id = _canonical_repository_id(payload.get("id")) if isinstance(payload, dict) else None
+    if repository_id is None:
+        raise ReleaseFailure(
+            "query",
+            f"refusing a pagination link {link!r}: cannot resolve repository {identity}: "
+            "the repository endpoint returned no id",
+        )
+    return repository_id
+
+
+def _repository_id_for_numeric_page(
+    url: str,
+    collection_url: str,
+    pinned_repository_id: str | None,
+    transport: Transport,
+    request_headers: Mapping[str, str],
+) -> str | None:
+    """Resolve the named repository before accepting its first numeric page."""
+    if pinned_repository_id is not None:
+        return pinned_repository_id
+    candidate, candidate_reason = _parse_github_collection(url)
+    if candidate_reason is not None or candidate is None:
+        return None
+    base, base_reason = _parse_github_collection(collection_url)
+    if base_reason is not None or base is None:
+        return None
+    if candidate.form != "numeric" or base.form != "named" or candidate.tail != base.tail:
+        return None
+    return _resolve_named_repository_id(transport, base, request_headers, url)
+
+
+def _next_link(
+    response_headers: Mapping[str, str],
+    collection_url: str,
+    pinned_repository_id: str | None,
+    transport: Transport,
+    request_headers: Mapping[str, str],
+) -> str | None:
+    for part in _header(response_headers, "link").split(","):
         if 'rel="next"' not in part:
             continue
         url = part.split(";", 1)[0].strip().strip("<>")
-        if url.startswith(allowed_prefix):
-            return url
-        raise ReleaseFailure("query", "refusing a pagination link outside the GitHub API")
+        pinned = _repository_id_for_numeric_page(
+            url,
+            collection_url,
+            pinned_repository_id,
+            transport,
+            request_headers,
+        )
+        reason = _pagination_refusal(url, collection_url, pinned)
+        if reason is not None:
+            raise ReleaseFailure("query", f"refusing a pagination link {url!r}: {reason}")
+        return url
     return None
 
 
@@ -367,9 +595,8 @@ def _get_json(transport: Transport, url: str, headers: Mapping[str, str]) -> tup
 
 def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *, what: str) -> list:
     pages: list = []
-    allowed = url.split("?", 1)[0]
-    # Pagination stays on the same collection URL, which may grow a query string.
-    allowed_prefix = allowed.rsplit("/", 1)[0] + "/"
+    collection_url = url
+    pinned_repository_id = _numeric_repository_id(url)
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -378,9 +605,10 @@ def _collect_pages(transport: Transport, url: str, headers: Mapping[str, str], *
         if not isinstance(payload, list):
             raise ReleaseFailure("query", f"{what}: expected a JSON list")
         pages.extend(payload)
-        url = _next_link(response_headers, allowed_prefix) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id, transport, headers) or ""
         if not url:
             return pages
+        pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id
     raise ReleaseFailure("query", f"{what}: pagination did not finish")
 
 
@@ -838,6 +1066,7 @@ def publish_verified_index(
     tag: str,
     accepted: Mapping[str, str],
     transport: Transport,
+    github_username: str,
     github_token: str,
 ) -> str:
     """Assign ``tag`` to ``manifest`` only after the accepted digests match.
@@ -854,17 +1083,23 @@ def publish_verified_index(
     if not isinstance(index, dict):
         raise ReleaseFailure("query", "image index is not an object")
     bind_accepted_index(index=index, accepted=accepted)
+    if not github_username.strip():
+        raise ReleaseFailure("auth", "GITHUB_ACTOR is empty")
     if not github_token:
         raise ReleaseFailure("auth", "GH_TOKEN is empty")
+    credentials = base64.b64encode(f"{github_username}:{github_token}".encode()).decode("ascii")
     token_url = f"https://{REGISTRY}/token?service={REGISTRY}&scope=repository:{REPOSITORY}:pull,push"
     token_result = transport.send(
         "GET",
         token_url,
-        {"Accept": "application/json", "Authorization": f"Bearer {github_token}"},
+        {"Accept": "application/json", "Authorization": f"Basic {credentials}"},
     )
     if token_result.status != 200:
-        kind = "auth" if token_result.status in {401, 403} else "query"
-        raise ReleaseFailure(kind, f"registry token request failed (HTTP {token_result.status})")
+        if token_result.status in {401, 403}:
+            raise ReleaseFailure(
+                "auth", f"registry refused the token request for the push scope (HTTP {token_result.status})"
+            )
+        raise ReleaseFailure("query", f"registry token request failed (HTTP {token_result.status})")
     try:
         token_payload = json.loads(token_result.body.decode("utf-8"))
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -894,23 +1129,23 @@ def publish_verified_index(
     return expected
 
 
-def push_failure_text() -> str:
-    """Guidance printed when a registry push fails. Matches the release manual."""
-    return "\n".join(
-        [
-            "The image push failed before the version tag could be verified.",
-            "",
+def push_failure_text(kind: str | None = None) -> str:
+    """Print only the guidance supported by the failure kind."""
+    lines = ["The image push failed before the version tag could be verified.", ""]
+    if kind == "permission":
+        lines.extend([
             PACKAGE_SETTINGS_PATH,
             "",
             REPOSITORY_LINK_CHECK,
             "",
             "Check that Actions access for this repository is allowed to publish the package.",
-            "Authentication failures, query failures and network failures are separate errors.",
             "",
-            RERUN_STEPS,
-            "",
-        ]
-    )
+        ])
+    elif kind == "auth":
+        lines.extend(["This is an authentication-style failure during the registry token exchange.", ""])
+    if kind is None:
+        lines.extend([RERUN_STEPS, ""])
+    return "\n".join(lines)
 
 
 def accepted_digests(payload: Mapping[str, object]) -> dict[str, str]:
@@ -1181,7 +1416,8 @@ def _download_artifact_zip(
 
 def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) -> list:
     found: list = []
-    allowed_prefix = f"{API}/repos/{REPOSITORY}/actions/artifacts"
+    collection_url = url
+    pinned_repository_id = _numeric_repository_id(url)
     for _ in range(30):
         status, response_headers, payload = _get_json(transport, url, headers)
         if status != 200:
@@ -1191,9 +1427,10 @@ def _artifact_pages(transport: Transport, url: str, headers: Mapping[str, str]) 
         if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
             raise ReleaseFailure("query", "artifact list is not an object")
         found.extend(payload["artifacts"])
-        url = _next_link(response_headers, allowed_prefix) or ""
+        url = _next_link(response_headers, collection_url, pinned_repository_id, transport, headers) or ""
         if not url:
             return found
+        pinned_repository_id = _numeric_repository_id(url) or pinned_repository_id
     raise ReleaseFailure("query", "artifact list pagination did not finish")
 
 
@@ -1822,6 +2059,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _run(args)
     except ReleaseFailure as exc:
+        if args.command == "publish-index" and exc.kind in {"auth", "permission"}:
+            print(push_failure_text(exc.kind), file=sys.stderr, end="")
         return _fail(exc)
 
 
@@ -1967,12 +2206,14 @@ def _run(args: argparse.Namespace) -> int:
             tag=args.tag,
             accepted=accepted_digests(accepted_payload),
             transport=UrllibTransport(),
+            github_username=os.environ.get("GITHUB_ACTOR", ""),
             github_token=os.environ.get("GH_TOKEN", ""),
         )
         print(digest)
         return 0
     if args.command == "push-failure":
-        print(push_failure_text(), end="")
+        # This command explains a failed image push, so it uses the permission kind.
+        print(push_failure_text("permission"), end="")
         return 0
     if args.command == "decide-latest":
         state = _load_state_file(args.state)

@@ -28,7 +28,7 @@ BINDING = {"channel_id": "channel-telegram", "chat_id": "-10042", "manager_id": 
            "chat_name": None, "manager_name": "Example Manager", "manager_enabled": False,
            "manager_deleted": False, "allowed_senders": [], "sender_policy": "listed",
            "default_scope": None, "effective_default_scope": "chat_only", "legacy_allowed": False,
-           "suggested_scope": None}  # the four scope/risk fields the operations member adds to every binding
+           "suggested_scope": None, "pool_managers": []}  # scope/risk and capability pool fields on every binding
 SEEN = {"chat_id": "-10042", "name": None, "count": None, "last_at": None, "binding": BINDING,
         "effective_manager_id": "manager", "effective_manager_name": "Example Manager",
         "effective_manager_enabled": False, "effective_manager_deleted": False}

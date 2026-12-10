@@ -80,3 +80,13 @@ test('a non-string field and an outer field are dropped, not copied through', ()
   const settled = settledError({ kind: { leak: key }, message: { leak: key } });
   assert.deepEqual(settled, { kind: '', message: '' });
 });
+
+test('sessionMaxTokens bounds output reservation so compaction always keeps a positive message budget', async () => {
+  const { sessionMaxTokens, DEFAULT_SESSION_MAX_TOKENS } = await import('./src/session.ts');
+  assert.equal(DEFAULT_SESSION_MAX_TOKENS, 32000);
+  assert.equal(sessionMaxTokens(131072), 32000);
+  assert.equal(sessionMaxTokens(655360), 32000);
+  assert.equal(sessionMaxTokens(65536), 16384);
+  assert.equal(sessionMaxTokens(null), 32000);
+  assert.ok(131072 - sessionMaxTokens(131072) > 0);
+});

@@ -1,12 +1,14 @@
 """The Manager's T1 tools (Manager tools RFC, section 7): the overview, tasks, and changing them.
 
 Each tool calls the code the dashboard's API calls (``projects``, the
-TaskRouter's messages, ``db.task_changes``), so the two check alike. A task
-the Manager creates is ready, not started; Looper adds its configuration and
-the question whether to start it to the Manager's reply (in a group chat only
-the question: the configuration is the operator's). With ``start`` (the operator's own turn only) the one
-confirmation covers the start too: the task is created and started in the same call. A new project, and
-cancelling a task, are ``high``: the user confirms them first.
+TaskRouter's messages, ``db.task_changes``), so the two check alike. Without
+``start``, a task the Manager creates is ready, not started; Looper adds its
+configuration and the question whether to start it to the Manager's reply (in a
+group chat only the question: the configuration is the operator's). With
+``start`` (the operator's own direct turn only), an existing project's task is
+created and started in one call, and for a new project the one confirmation
+covers the start too. A new project, and cancelling a task, are ``high``: the
+user confirms them first.
 """
 
 from __future__ import annotations
@@ -89,8 +91,13 @@ def _via(turn: Turn) -> str:
 
 
 def _request_error(exc: RequestError) -> OpError:
+    if exc.code is not None:
+        try:
+            return OpError(ErrorCode(exc.code), str(exc), details=exc.details)
+        except ValueError:
+            pass
     code = {HTTP_404: ErrorCode.NOT_FOUND, HTTP_409: ErrorCode.CONFLICT}.get(exc.status, ErrorCode.INVALID)
-    return OpError(code, str(exc))
+    return OpError(code, str(exc), details=exc.details)
 
 
 async def _task(task_id: str) -> dict[str, Any]:
@@ -414,6 +421,10 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     _placement_in_scope(call, placement)
     name, project, work_dir = placement.name, placement.project, placement.work_dir
     profiles = await _merged_profiles(template, arguments)
+    if arguments.get("profiles"):
+        from ..mode_selection import check_manager_choices
+
+        await check_manager_choices(turn, {role: profiles[role] for role in arguments["profiles"]})
     fallbacks: list[str] = []
     roles = await _template_roles(template, project, fallbacks) if template is not None and project is not None else []
     requirement = arguments["requirement"].strip()
@@ -462,6 +473,7 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     try:
         result = await create_task_core(
             data, task_fields=row, profiles=profiles, roles=roles,
+            profiles_chosen_by_role=tuple(arguments.get("profiles") or ()) if turn.channel != API_CHANNEL else (),
             template_name=template.name if template is not None else None,
             lock_manager=True, named=placement.named, visible_to=call.scope.tasks.manager_id,
             task_filter=call.scope.tasks,
@@ -605,8 +617,13 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
         return {"task_id": task_id, "started": True}
     try:
         trusted_reset = call.confirmation.get("failure_reset_operator") is True
-        await control_task(task_id, action, call.platform.bus, call.manager_address, by=by,
-            **({"operator_actor": str(call.confirmation["failure_reset_actor"])} if trusted_reset else {}))
+        expected_run_no = call.arguments.get("expected_run_no") if action == "stop" else None
+        await control_task(
+            task_id, action, call.platform.bus, call.manager_address, by=by,
+            expected_run_no=expected_run_no,
+            task_router=getattr(call.platform, "task_router", None),
+            **({"operator_actor": str(call.confirmation["failure_reset_actor"])} if trusted_reset else {}),
+        )
     except RequestError as exc:
         raise _request_error(exc) from None
     if action == "stop":
@@ -676,10 +693,17 @@ async def _update(call: Call) -> dict[str, Any]:
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, f"work_dir: {exc}") from None
     changed: list[str] = []
+    if own_agents.get("profiles") and call.turn.channel != API_CHANNEL:
+        from ..mode_selection import check_manager_choices, strict_active
+
+        if await strict_active():
+            await check_manager_choices(call.turn, await _profile_choices(own_agents["profiles"], clearing=True),
+                                        task_id=task_id)
     if own_agents:
         # As the task page sets them: one check and one write (projects.set_task_agents).
         try:
-            await set_task_agents(task_id, own_agents)
+            await set_task_agents(task_id, own_agents, **({"profiles_chosen_by_role": True}
+                                  if own_agents.get("profiles") and call.turn.channel != API_CHANNEL else {}))
         except RequestError as exc:
             raise _request_error(exc) from None
         changed.extend(own_agents)
@@ -805,9 +829,11 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="looper_task_create",
-        description="Create a task, ready and not started, once the user confirmed it. A project that does not "
-                    "exist is created only after the user confirms it too (the answer is needs_confirmation). "
-                    "Looper adds the task's configuration and the question whether to start it to your reply.",
+        description="Create a task (and with start=true, start it in the same call). For a clear operator request on "
+                    "an unambiguous existing project and directory with no destructive or external side effects, call "
+                    "with start=true in one turn; leave start out when the user asks not to start. A project that does "
+                    "not exist is created only after the user confirms it (the answer is needs_confirmation). Looper "
+                    "adds the task's configuration (and start question when left ready) to your reply.",
         schema={
             "type": "object", "required": ["requirement", "title", "project"], "additionalProperties": False,
             "properties": {
@@ -830,11 +856,11 @@ TOOLS: tuple[Tool, ...] = (
                 "goal_id": {"type": "string", "description": "A short kebab-case id for the task's goal."},
                 "profiles": {**_PROFILES_SCHEMA, "description": "An Agent Profile (id or name) the user chose for "
                                                                 "some of the task's roles."},
-                "start": {"type": "boolean", "description": "true only when the user asked to start the task "
-                                                            "too: ask once (\"创建并启动 …？\") instead of the create "
-                                                            "question, and after their yes it is created and started "
-                                                            "in this call, with no start question. Leave it out "
-                                                            "otherwise."},
+                "start": {"type": "boolean", "description": "true to create and start the task in this call (default "
+                                                            "for a clear operator request on an unambiguous existing "
+                                                            "project/directory, or after confirming a new project to "
+                                                            "create and start). Leave it out or false when the user "
+                                                            "asks to create without starting."},
             },
         },
         risk=Risk.WRITE, run=_create, escalate=_new_project,

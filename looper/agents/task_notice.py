@@ -18,11 +18,15 @@ final status from the Manager as before; the dashboard shows the task.
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..db import tasks as db_tasks
 from .acceptance_result import ResultEvidence
@@ -31,8 +35,23 @@ from .message import builtin_channel_id, is_lark, parse_channel_id
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
+# A stored step summary longer than this is not sent inline with the end notice; the notice states its length.
+LONG_RESULT_CHARS = 4000
+# Reading that summary must not hold the completion. Past this, the notice is the one with no stored result.
+LONG_RESULT_READ_SECONDS = 2
+# One completion turn may read several tasks. The whole read, not each task, stops after this.
+# Fact lines already added stay; a task not finished is sent as if it had no stored result.
+LONG_RESULT_TURN_SECONDS = 5
+PLANNER_NOTE_LEAD = "规划者的说明："
+_VERIFIED_SUMMARY = (
+    "SELECT result->>'summary' FROM task_steps WHERE task_id = $1 AND status = 'verified' "
+    "ORDER BY step_index DESC LIMIT 1"
+)
+_DELIVERED_HEADING = "## Delivered"
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
+
+logger = logging.getLogger(__name__)
 # The start of the second section of a Markdown summary: a heading line after the first line.
 _NEXT_SECTION = re.compile(r"\n(?=#{1,6} )")
 
@@ -156,6 +175,91 @@ def ends_task(status: str | None) -> bool:
     return isinstance(status, str) and status in db_tasks.PLANNER_END_STATUSES
 
 
+def long_result_fact(count: int, *, link: str | None, task_id: str) -> str:
+    """One code-written line: the stored result's length, that this message did not carry it, and where it is.
+
+    ``link`` is an address the reader can open. Without one, the line names the Looper task page together with
+    ``task_id`` and carries no address.
+    """
+    if link:
+        return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在任务页：{link}"
+    return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{task_id}）。"
+
+
+def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
+                          lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """``text`` with the fact line inserted, or ``text`` itself when there is nothing to say.
+
+    ``stored`` of None, not a string, or at most ``LONG_RESULT_CHARS`` returns ``text`` unchanged. Otherwise the fact
+    line goes immediately after a ``## Delivered`` heading line, or after the first line when there is none, and
+    ``lead`` follows it when ``lead`` is not None. Notice callers keep the default ``PLANNER_NOTE_LEAD``. A completion
+    turn passes ``lead=None``, so only the fact line is inserted: the rest of ``text`` is the manager's reply.
+    Everything already in ``text`` stays, in order.
+    """
+    if not isinstance(stored, str) or len(stored) <= LONG_RESULT_CHARS:
+        return text
+    lines = text.split("\n")
+    inserted = [long_result_fact(len(stored), link=link, task_id=task_id)]
+    if lead is not None:
+        inserted.append(lead)
+    for index, line in enumerate(lines):
+        if line == _DELIVERED_HEADING:
+            lines[index + 1:index + 1] = inserted
+            return "\n".join(lines)
+    lines[1:1] = inserted
+    return "\n".join(lines)
+
+
+def chat_fact_link(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
+    """The address a chat fact line may carry: ``task_link_line`` only when ``base`` is absolute ``http`` or ``https``.
+
+    A group chat still gets an address only from a public dashboard base. Any other base yields None, and the fact
+    line names the task page with the task id instead of an address a chat client cannot open.
+    """
+    if not isinstance(base, str) or not (base.startswith("http://") or base.startswith("https://")):
+        return None
+    return task_link_line(base, task_id, channel, group=group)
+
+
+def web_fact_link(base: str, task_id: str) -> str:
+    """The task page a web fact line names. A site-relative address is usable there."""
+    return task_link(base, task_id)
+
+
+async def load_verified_summary(task_id: str) -> str | None:
+    """The last verified step's stored summary. None when that step has none, or the read cannot finish.
+
+    The read is the last verified step itself (highest ``step_index``, status verified), not an earlier step whose
+    summary happens to be non-empty. It gives up after ``LONG_RESULT_READ_SECONDS``.
+    """
+    from ..db.connection import PoolNotInitializedError, get_pool
+
+    try:
+        async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
+            row = await get_pool().fetchrow(_VERIFIED_SUMMARY, task_id)
+    except (PoolNotInitializedError, TimeoutError):
+        return None
+    except Exception:
+        logger.warning("task %s: cannot read the stored step summary", task_id, exc_info=True)
+        return None
+    if row is None:
+        return None
+    text = row[0]
+    return text if isinstance(text, str) and text else None
+
+
+async def annotate_long_result(text: str, task_id: str, *, link: str | None,
+                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """The built notice or reply, with the long-result fact when this task's last verified summary is long.
+
+    ``lead`` defaults to ``PLANNER_NOTE_LEAD``. ``None`` inserts the fact line alone.
+    """
+    if not task_id:
+        return text
+    return with_long_result_fact(
+        text, await load_verified_summary(task_id), link=link, task_id=task_id, lead=lead)
+
+
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:
     """What a web chat session is told when its task ended: the summary (clipped to 2,000 characters around a
     marker that keeps its tail, the delivery summary appended once after it), or that the task was cancelled."""
@@ -189,20 +293,22 @@ def lead(summary: str | None) -> str:
 def notice_text(task_id: str, name: str, status: str, summary: str | None, *, channel: NotifyChannel,
                 dashboard_url: str = "", extra: str | None = None, delivery_summary: str | None = None,
                 group: bool = False, evidence: ResultEvidence | None = None) -> str:
-    """What ended and how, the start of its summary (or closing note), ``extra`` (where a worktree task's work is),
-    and the link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the
-    requirement; the task id when both are empty. In a group chat (``group``) the whole summary, which the people
-    there cannot open the task page to read, and the link only to a public dashboard (``task_link_line``)."""
+    """What ended and how, its summary (or closing note), ``extra`` (where a worktree task's work is), and the
+    link to the task, as Markdown for ``channel``. ``name`` is what the user asked for, else the requirement; the
+    task id when both are empty. Group chats and direct chats at or below ``LONG_RESULT_CHARS`` carry the whole
+    summary; longer direct summaries clip to ``lead(summary)``. Links are omitted for loopback addresses and for
+    non-public dashboards in group chats (``task_link_line``)."""
     flat = " ".join(name.split())
     shown = (flat if len(flat) <= NAME_CHARS else f"{flat[:NAME_CHARS]}…") or task_id
     head = "✅ 任务完成" if db_tasks.task_group(status) is db_tasks.TaskGroup.COMPLETED else "❌ 任务失败"
     lines = [f"{head} · {shown}"]
-    if group:
-        # The persisted summary already ends with the delivery summary, which follows once below.
-        whole = (summary or "").strip()
-        if evidence is not None:
-            whole = whole.replace("\n\n" + evidence.section, "")
-        text = whole.removesuffix(delivery_summary).rstrip() if delivery_summary else whole
+    whole = (summary or "").strip()
+    if evidence is not None:
+        whole = whole.replace("\n\n" + evidence.section, "")
+    if delivery_summary:
+        whole = whole.removesuffix(delivery_summary).rstrip()
+    if group or len(whole) <= LONG_RESULT_CHARS:
+        text = whole
     else:
         text = lead(summary)
     if text:
@@ -218,43 +324,192 @@ def notice_text(task_id: str, name: str, status: str, summary: str | None, *, ch
     return "\n".join(lines)
 
 
+def _is_loopback(base: str) -> bool:
+    """Whether ``base`` points at a loopback or local-only address a remote/mobile chat client cannot open."""
+    if not isinstance(base, str) or not base:
+        return False
+    try:
+        host = (urlsplit(base).hostname or "").strip().rstrip(".").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "0.0.0.0", "::"} or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_loopback)
+
+
 def task_link_line(base: str, task_id: str, channel: NotifyChannel, *, group: bool) -> str | None:
     """The line linking ``task_id``'s page in a message to ``channel``; None in a group chat when ``base`` is not a
-    public address: the people there cannot open the server's own."""
+    public address, or in any remote chat when ``base`` is a loopback address."""
     if group and not is_public(base):
+        return None
+    if _is_loopback(base):
         return None
     return link_line(task_link(base, task_id), channel)
 
 
+_OPEN_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _open_fence(line: str) -> tuple[str, str, int] | None:
+    """If ``line`` opens a fenced code block, return ``(open_line, char, length)``."""
+    match = _OPEN_FENCE_RE.match(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return line.strip(), marker[0], len(marker)
+
+
+def _closes_fence(line: str, char: str, length: int) -> bool:
+    """Whether ``line`` is a valid closing fence for ``(char, length)``."""
+    match = _OPEN_FENCE_RE.match(line)
+    if not match:
+        return False
+    marker, rest = match.group(1), match.group(2)
+    return marker[0] == char and len(marker) >= length and rest.strip() == ""
+
+
 def split_message(text: str, limit: int = GROUP_MESSAGE_CHARS) -> list[str]:
     """``text`` as messages of at most ``limit`` characters, in order, cut between lines (a single line longer than
-    ``limit`` is cut where it must be). A cut inside a code fence closes the fence and reopens it in the next
-    message, so each renders on its own."""
+    ``limit`` is cut where it must be). A cut inside a code fence closes the fence with its matching delimiter and
+    reopens it in the next message, so each renders on its own without exceeding ``limit``."""
     if len(text) <= limit:
         return [text]
-    room = limit - len("\n```")  # for the fence a cut inside one closes
     parts: list[str] = []
     current: list[str] = []
     size = 0
-    fence: str | None = None  # the opening line of the fence the next line is in
+    fence: tuple[str, str, int] | None = None  # (open_line, char, length)
+    fence_has_body = False
+
+    def closing_of(active: tuple[str, str, int]) -> str:
+        return active[1] * active[2]
+
+    def reopen_line(active: tuple[str, str, int]) -> str:
+        open_line, char, length = active
+        closing = char * length
+        if len(open_line) + 1 + 1 + 1 + len(closing) <= limit:
+            return open_line
+        if len(closing) + 1 + 1 + 1 + len(closing) <= limit:
+            return closing
+        return ""
 
     def flush() -> None:
-        nonlocal current, size
+        nonlocal current, size, fence_has_body
+        if not current:
+            return
         if fence is not None:
-            current.append("```")
+            reopened = reopen_line(fence)
+            if not fence_has_body:
+                if len(current) == 1:
+                    return
+                # Drop the empty opening fence from the end of this part and start the next part with it.
+                opening = current.pop()
+                parts.append("\n".join(current))
+                current, size = [opening], len(opening)
+                return
+            current.append(closing_of(fence))
+            parts.append("\n".join(current))
+            current, size = ([reopened], len(reopened)) if reopened else ([], 0)
+            fence_has_body = False
+            return
         parts.append("\n".join(current))
-        current, size = ([fence] if fence is not None else []), (len(fence) if fence is not None else 0)
+        current, size = [], 0
 
     for line in text.split("\n"):
-        for piece in [line[i:i + room] for i in range(0, len(line), room)] or [""]:
-            if current and size + 1 + len(piece) > room:
+        if fence is None:
+            opened = _open_fence(line)
+            if opened is not None:
+                closing = closing_of(opened)
+                if current and size + 1 + len(line) + 1 + 1 + 1 + len(closing) > limit:
+                    flush()
+                if len(line) + 1 + 1 + 1 + len(closing) <= limit:
+                    size += len(line) + (1 if current else 0)
+                    current.append(line)
+                    fence = opened
+                    fence_has_body = False
+                    continue
+            remaining = line
+            while True:
+                if current and size + 1 + len(remaining) > limit:
+                    flush()
+                if len(remaining) <= limit:
+                    size += len(remaining) + (1 if current else 0)
+                    current.append(remaining)
+                    break
+                piece, remaining = remaining[:limit], remaining[limit:]
+                size += len(piece) + (1 if current else 0)
+                current.append(piece)
                 flush()
+            continue
+
+        _open_line, char, length = fence
+        closing = closing_of(fence)
+        if _closes_fence(line, char, length):
+            if current and size + 1 + len(line) > limit:
+                if fence_has_body:
+                    current.append(closing)
+                    parts.append("\n".join(current))
+                elif len(current) > 1:
+                    current.pop()
+                    parts.append("\n".join(current))
+                current, size = [], 0
+            else:
+                size += len(line) + (1 if current else 0)
+                current.append(line)
+            fence = None
+            fence_has_body = False
+            continue
+
+        max_body = limit - (1 + len(closing))
+        reopened = reopen_line(fence)
+        piece_limit = max(1, max_body - (len(reopened) + 1 if reopened else 0))
+        remaining = line
+        while True:
+            if not remaining:
+                if current and size + 1 > max_body:
+                    flush()
+                size += 1 if current else 0
+                current.append("")
+                fence_has_body = True
+                break
+            avail = (max_body - size - 1) if current else max_body
+            if len(remaining) <= avail:
+                size += len(remaining) + (1 if current else 0)
+                current.append(remaining)
+                fence_has_body = True
+                break
+            if current and len(remaining) <= piece_limit and (fence_has_body or len(current) > 1):
+                flush()
+                continue
+            take = avail if avail > 0 else 0
+            if take == 0:
+                flush()
+                avail = (max_body - size - 1) if current else max_body
+                take = max(1, min(len(remaining), avail))
+            piece, remaining = remaining[:take], remaining[take:]
             size += len(piece) + (1 if current else 0)
             current.append(piece)
-        if line.lstrip().startswith("```"):
-            fence = None if fence is not None else line.strip()
-    if current and (len(current) > 1 or current[0] != fence):
-        parts.append("\n".join(current))
+            fence_has_body = True
+            if remaining:
+                flush()
+
+    if current:
+        if fence is not None:
+            if fence_has_body:
+                current.append(closing_of(fence))
+                parts.append("\n".join(current))
+            elif len(current) > 1:
+                current.pop()
+                parts.append("\n".join(current))
+        else:
+            parts.append("\n".join(current))
     return parts
 
 

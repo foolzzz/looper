@@ -112,7 +112,7 @@ def test_binding_crud_filters_and_idempotency_have_closed_enriched_readback(tmp_
                 "bot_name": "Example bot", "chat_name": None, "manager_name": "Review",
                 "manager_enabled": True, "manager_deleted": False, "allowed_senders": [], "sender_policy": "listed",
                 "default_scope": None, "effective_default_scope": "chat_only", "legacy_allowed": False,
-                "suggested_scope": None}
+                "suggested_scope": None, "pool_managers": []}
             assert (await call("manager_chat_bindings.put", _binding()))[1]["result"]["binding"] == first
             for filters in ({}, {"channel_id": BOT}, {"manager_id": TARGET},
                             {"channel_id": BOT, "manager_id": TARGET}):

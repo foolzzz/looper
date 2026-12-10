@@ -22,28 +22,33 @@ from .startup_gate import OutboundStartupGate
 
 _T = TypeVar("_T")
 # The reply part whose transport call is in progress on this task. Unset for every other send.
-_transport_accepted: ContextVar[Callable[[], None] | None] = ContextVar("looper_transport_accepted", default=None)
+_transport_accepted: ContextVar[tuple[Callable[[], None], Callable[[str | None], None] | None] | None] = (
+    ContextVar("looper_transport_accepted", default=None)
+)
 
 
 def current_transport_receipt() -> Callable[[], None] | None:
-    return _transport_accepted.get()
+    receipt = _transport_accepted.get()
+    return receipt[0] if receipt is not None else None
 
 
-def note_transport_accepted() -> None:
+def note_transport_accepted(external_id: str | None = None) -> None:
     """Record the armed reply part once the transport has accepted it.
 
     Call it synchronously after that acceptance and before any later await. A stop during the later await then
     keeps the part, so a restart does not send it again. A send with nothing armed records nothing.
     """
-    record = current_transport_receipt()
-    if record is not None:
+    if receipt := _transport_accepted.get():
+        record, record_external_id = receipt
+        if record_external_id is not None:
+            record_external_id(external_id)
         record()
 
 
 @contextmanager
-def transport_receipt(record: Callable[[], None]):
+def transport_receipt(record: Callable[[], None], *, record_external_id: Callable[[str | None], None] | None = None):
     """Arm ``record`` for the send inside this block. The transport calls ``note_transport_accepted``."""
-    token = _transport_accepted.set(record)
+    token = _transport_accepted.set((record, record_external_id))
     try:
         yield
     finally:
@@ -206,9 +211,9 @@ class DeliveryReceipt:
     pending: bool = False
 
     @classmethod
-    def uncertain(cls, channel: str) -> DeliveryReceipt:
-        return cls(channel, False, outcome=PostOutcome.UNKNOWN,
-                   error="delivery interrupted before receipt")
+    def uncertain(cls, channel: str, *, error: str | None = None, external_id: str | None = None) -> DeliveryReceipt:
+        return cls(channel, False, external_id=external_id, outcome=PostOutcome.UNKNOWN,
+                   error=error or "delivery interrupted before receipt")
 
     @property
     def result(self) -> PostOutcome:
@@ -292,6 +297,7 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
+    plain_text: bool = False
 
     @property
     def result(self) -> PostOutcome:

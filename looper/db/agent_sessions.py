@@ -30,7 +30,7 @@ async def get_session(
     pool = pool or get_pool()
     row = await pool.fetchrow(
         "SELECT session_id, session_totals, runtime_type, provider_id, profile_id, clean_start, "
-        "selected_profile_id, pending_handoff "
+        "selected_profile_id, pending_handoff, context_tokens "
         "FROM agent_sessions WHERE agent_id = $1", agent_id,
     )
     if row is None:
@@ -42,6 +42,8 @@ async def get_session(
              "selected_profile_id": row["selected_profile_id"]}
     if row["pending_handoff"] is not None:
         saved["pending_handoff"] = row["pending_handoff"]
+    if row["context_tokens"] is not None:
+        saved["context_tokens"] = row["context_tokens"]
     return saved
 
 
@@ -66,20 +68,22 @@ async def manager_sessions_selecting(
 
 
 async def select_profile(
-    agent_id: str, profile_id: str | None, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
+    agent_id: str, profile_id: str | None, *, operator: bool = False,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> None:
     """Set the Agent Profile the user chose for ``agent_id``'s current session (None: follow Settings).
 
-    Writes only ``selected_profile_id``; with no row yet, inserts one without a session.
+    Writes the choice and its source; with no row yet, inserts one without a session.
     """
     pool = pool or get_pool()
     await pool.execute(
         """
-        INSERT INTO agent_sessions (agent_id, selected_profile_id, updated_at)
-        VALUES ($1, $2, now())
-        ON CONFLICT (agent_id) DO UPDATE SET selected_profile_id = EXCLUDED.selected_profile_id, updated_at = now()
+        INSERT INTO agent_sessions (agent_id, selected_profile_id, selected_profile_by_operator, updated_at)
+        VALUES ($1, $2, $3, now())
+        ON CONFLICT (agent_id) DO UPDATE SET selected_profile_id = EXCLUDED.selected_profile_id,
+            selected_profile_by_operator = EXCLUDED.selected_profile_by_operator, updated_at = now()
         """,
-        agent_id, profile_id,
+        agent_id, profile_id, operator if profile_id is not None else None,
     )
 
 
@@ -115,7 +119,12 @@ async def save_session(
             SET session_id = EXCLUDED.session_id, session_totals = EXCLUDED.session_totals,
                 runtime_type = EXCLUDED.runtime_type, provider_id = EXCLUDED.provider_id,
                 profile_id = EXCLUDED.profile_id, clean_start = EXCLUDED.clean_start,
-                pending_handoff = EXCLUDED.pending_handoff, updated_at = now()
+                pending_handoff = EXCLUDED.pending_handoff,
+                context_tokens = CASE WHEN agent_sessions.session_id IS DISTINCT FROM EXCLUDED.session_id
+                                      THEN NULL ELSE agent_sessions.context_tokens END,
+                last_turn_cost_usd = CASE WHEN agent_sessions.session_id IS DISTINCT FROM EXCLUDED.session_id
+                                          THEN NULL ELSE agent_sessions.last_turn_cost_usd END,
+                updated_at = now()
             """,
             agent_id, session_id, json.dumps(dict(session_totals)), runtime_type, provider_id, profile_id,
             clean_start, pending_handoff,

@@ -94,7 +94,7 @@ _USE = _object({
     "setting_scope": {"type": "string", "enum": [item.value for item in SettingScope],
                       "description": "Where a selection is saved. follow means the use cannot be switched."},
     "edit_reason": {"type": ["string", "null"], "enum": [None, *(item.value for item in EditReason)],
-                    "description": "A handoff requires the previous session as author because it owns the history."},
+                    "description": "Why a follow-scoped use cannot be switched directly (for example, requires_previous_session_author or catalog_bound)."},
     "override_profile_id": {**_NULL_STR, "description": "The explicitly pinned per-use Profile, if any."},
     "requires_source_binding": {**_BOOL, "description": "The selected Profile must match the concrete source"
                                 " session's runtime and provider. The launch verifies that match."},
@@ -115,13 +115,12 @@ _USE = _object({
 _SET_SUMMARY = "Set the global Agent Profile of one model use, refusing a profile that cannot run it."
 _SET_DESCRIPTION = (
     _SET_SUMMARY
-    + " Consult, manager.background and gate pin independent Profiles; consult's runtime and provider must match the"
-    + " source session at launch, and manager.background/gate require enforced read-only."
+    + " Consult, manager.background, gate and the four processor.* uses pin independent Profiles; consult's runtime"
+    + " and provider must match the source session at launch, and manager.background/gate require enforced read-only."
     + " Role-scoped uses write the same layer as agent_settings.update_role."
-    + " The processor's four uses share one role layer: a profile has to run all of them."
-    + " Refusals are typed in details.reason: unknown_use, follows_other_use, requires_previous_session_author, unknown_profile,"
-    + " incompatible_profile (details.reasons are the typed incompatibilities)."
-    + " Consult, manager.background, gate and outbound_check require the operator."
+    + " Refusals are typed in details.reason: unknown_use, follows_other_use, requires_previous_session_author,"
+    + " catalog_bound, unknown_profile, incompatible_profile (details.reasons are the typed incompatibilities)."
+    + " Consult, manager.background, gate, outbound_check and chat_router require the operator."
     + " A change that would invalidate confirmed subscriptions answers status needs_acknowledgement with"
     + " affected_subscriptions and writes nothing until acknowledge_invalidation is true."
     + " Runs already started keep the profile they started with."
@@ -129,8 +128,7 @@ _SET_DESCRIPTION = (
 _CLEAR_SUMMARY = "Clear the global Agent Profile of one model use so it inherits again or uses its built-in one."
 _CLEAR_DESCRIPTION = (
     _CLEAR_SUMMARY
-    + " It removes the per-use pin (consult, manager.background, gate) or the use's role-layer choice;"
-    + " memory_retro needs an explicit Profile."
+    + " It removes the per-use pin (consult, manager.background, gate, processor.*) or the use's role-layer choice."
     + " The refusals, operator requirements and acknowledgement of"
     + " invalidated subscriptions are those of model_uses.set."
 )

@@ -48,7 +48,11 @@ for turn, line in zip(TURNS, sys.stdin):
     answers = []
     for name, arguments in turn:
         text = json.dumps(arguments).replace('<confirmation>', named.group(1) if named else '')
-        result = rpc('tools/call', {'name': name, 'arguments': json.loads(text.replace('<task id>', last_task))})
+        parsed = json.loads(text.replace('<task id>', last_task))
+        call_id = f'toolu_{next(ids)}'
+        print(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': call_id, 'name': f'mcp__looper__{name}', 'input': parsed}]}}), flush=True)
+        result = rpc('tools/call', {'name': name, 'arguments': parsed, '_meta': {'claudecode/toolUseId': call_id}})
         text = result['result']['content'][0]['text']
         try:
             answer = json.loads(text)

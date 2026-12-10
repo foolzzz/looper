@@ -52,7 +52,9 @@ def upgrade_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return _manifest().to_dict()
 
     def run(argv, *, env=None):
-        assert argv[:3] == [host.executable, "-I", "-c"], "ownership must be checked before git"
+        if argv[:3] != [host.executable, "-I", "-c"]:
+            # A checkout dry run resolves the dependency decision and stops there. This fixture has no git history.
+            return subprocess.CompletedProcess(argv, 1, "", "preview fixture has no checkout history")
         if "sysconfig" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0,
                 json.dumps([str(checkout / ".venv"), str(checkout), str(checkout)]), "")
@@ -327,9 +329,15 @@ def test_cli_upgrade_dry_run_rfc_examples(upgrade_host, monkeypatch, capsys, cha
     reasons = {"NOOP": "No component or adoption contract changed.",
                "WEB_ONLY": "Only web changed; the control plane can keep running.",
                "FULL": "Keeper mode is off; control-plane changes require a full drain."}
-    assert output == (f"plan       {expected}\ntarget     1.0.0\n"
-                      "running    1.0.0 (loaded 2026-10-30T00:00:00+00:00)\n"
-                      f"changed    {changed_component or 'none'}\nreason     {reasons[expected]}\n")
+    body = (f"plan       {expected}\ntarget     1.0.0\n"
+            "running    1.0.0 (loaded 2026-10-30T00:00:00+00:00)\n"
+            f"changed    {changed_component or 'none'}\nreason     {reasons[expected]}\n")
+    if expected == "FULL":
+        head, _, decision = output.removesuffix("\n").rpartition("\n")
+        assert head + "\n" == body
+        assert decision.startswith("dependency sync would run: the dependency check failed (")
+    else:
+        assert output == body
     assert targets == [(host.cwd, "candidate")]
     assert len(requests) == 1
 
@@ -473,10 +481,13 @@ def test_upgrade_preview_uses_running_keeper_mode_and_unit(
             assert [line for line in output.splitlines() if line.startswith("reason")] == [
                 "reason     the systemd unit predates KillMode=process: reinstall the service so runs are kept across restarts"]
     else:
-        assert output == "\n".join((
+        text = output.removesuffix("\n")
+        head, _, decision = text.rpartition("\n")
+        assert head == "\n".join((
             "plan       FULL", "target     1.0.0", "running    1.0.0 (loaded 2026-10-30T00:00:00+00:00)",
             "changed    control_plane",
             "reason     Keeper mode is off; control-plane changes require a full drain."))
+        assert decision.startswith("dependency sync would run: the dependency check failed (")
 
 
 def test_upgrade_preview_refuses_unsupported_live_keeper(upgrade_host, monkeypatch):
@@ -698,7 +709,8 @@ def test_upgrade_rejects_malformed_adoption_data(upgrade_host, monkeypatch, fiel
 
 
 # Captured from the dry-run text before ended-run lines existed. A FULL plan with nothing in
-# progress, and every CONTROL_PLANE plan, must stay byte-identical to these strings.
+# progress, and every CONTROL_PLANE plan, keeps this plan text byte-identical. A checkout plan
+# that syncs dependencies then adds one dependency-sync line.
 _FULL_ZERO_RUNS = (
     "plan       FULL\n"
     "target     1.0.0\n"
@@ -727,6 +739,16 @@ def _dry_run(monkeypatch, capsys):
     return captured.out
 
 
+def _plan_then_sync(output: str, plan: str) -> str:
+    """The plan text stays byte-identical; a checkout dependency plan then says whether the sync will run."""
+    text = output.removesuffix("\n")
+    assert text.startswith(plan)
+    rest = text[len(plan):]
+    decision, _, tail = rest.partition("\n")
+    assert decision.startswith("dependency sync would run: the dependency check failed (")
+    return tail
+
+
 def test_full_and_control_plane_dry_run_stay_byte_identical_without_runs_to_end(
         upgrade_host, monkeypatch, capsys):
     host, _ = upgrade_host
@@ -734,10 +756,10 @@ def test_full_and_control_plane_dry_run_stay_byte_identical_without_runs_to_end(
         "keepers": {"mode": "off"},
         "drain": {"phase": "serving", "waiting": {"runs": []}},
     }
-    assert _dry_run(monkeypatch, capsys) == _FULL_ZERO_RUNS
+    assert _plan_then_sync(_dry_run(monkeypatch, capsys), _FULL_ZERO_RUNS) == ""
 
     host.get_status = lambda *args, **kwargs: {"keepers": {"mode": "on"}}
-    assert _dry_run(monkeypatch, capsys) == _CONTROL_PLANE
+    assert _plan_then_sync(_dry_run(monkeypatch, capsys), _CONTROL_PLANE) == ""
 
 
 def test_control_plane_dry_run_does_not_list_in_progress_runs(upgrade_host, monkeypatch, capsys):
@@ -750,7 +772,7 @@ def test_control_plane_dry_run_does_not_list_in_progress_runs(upgrade_host, monk
          "since": (now - timedelta(seconds=40)).isoformat(), "keepable": False},
     ]}}}
     output = _dry_run(monkeypatch, capsys)
-    assert output == _CONTROL_PLANE
+    assert _plan_then_sync(output, _CONTROL_PLANE) == ""
     assert "task-keep" not in output and "task-plain" not in output
 
 
@@ -771,7 +793,7 @@ def test_full_dry_run_lists_keepable_and_non_keepable_runs(upgrade_host, monkeyp
     }
     output = _dry_run(monkeypatch, capsys)
     assert output.startswith(_FULL_ZERO_RUNS)
-    lines = output[len(_FULL_ZERO_RUNS):].splitlines()
+    lines = _plan_then_sync(output, _FULL_ZERO_RUNS).splitlines()
     assert lines[2:] == ["total      2", _ENDED_RUN_SENTENCE]
     assert [line.split(" running=", 1)[0] for line in lines[:2]] == [
         'run        task="task-keep" step="build" role="worker"',

@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 STDERR_DRAIN_SEC = 1.0  # how long a turn waits for stderr to close after its process exited
+STDOUT_DRAIN_SEC = 1.5  # how long a turn drains stdout/exit after a final result or process exit
 # How long a turn waits for its tree to be ended: the grace, the reap and a second.
 # How much of a turn's stderr is kept for the log when it ends without a result.
 _STDERR_TAIL = 4_000
@@ -76,6 +77,17 @@ async def _exited(process: asyncio.subprocess.Process) -> None:
     the exit status is set as soon as the child is reaped, whatever the pipes do."""
     while process.returncode is None:
         await asyncio.sleep(0.01)
+
+
+def _close_pipes(process: asyncio.subprocess.Process) -> None:
+    """Release pipe readers when a surviving descendant keeps inherited pipes open past the drain window."""
+    transport = getattr(process, "_transport", None)
+    if transport is None or not hasattr(transport, "get_pipe_transport"):
+        return
+    for fd in (0, 1, 2):
+        pipe = transport.get_pipe_transport(fd)
+        if pipe is not None:
+            pipe.close()
 
 
 def _end_bound() -> float:
@@ -289,6 +301,7 @@ class PerTurnSession(ABC):
         capped: CapStop | None = None
         failure: Exception | None = None
         sent = False
+        pipes_hung = False
         try:
             assert process.stdin is not None and process.stdout is not None
             try:
@@ -300,25 +313,84 @@ class PerTurnSession(ABC):
                     cancel.sent()
             except (BrokenPipeError, ConnectionResetError):
                 logger.warning("%s: %s closed stdin before the message was sent", self._label, self.runtime_label)
-            async for event in stream.events(process.stdout):
-                if event.get("type") == "system" and event.get("subtype") == "init":
-                    session_started = True
-                    self._session = stream.session_id or self._session
-                    self._session_initialized()
-                if cancel.requested:  # read on only for what the turn spent
-                    # The stop's tree.end() owns discovery and cleanup; buffered output must not delay it.
-                    continue
-                await on_event(event)
-                if not cancel.requested:
-                    await tree.refresh()
-                if cancel.requested:
-                    continue
-                if stop is not None and (capped := stop()) is not None:
-                    await self._end_tree(process, tree)
-                    break
-                if event.get("type") == "result":
-                    result = event
-            await _exited(process)
+            loop = asyncio.get_running_loop()
+            events = aiter(stream.events(process.stdout))
+            exited = asyncio.create_task(_exited(process))
+            drain_deadline: float | None = None
+            pipes_closed = False
+            try:
+                while True:
+                    next_event = asyncio.create_task(anext(events))
+                    try:
+                        if drain_deadline is None:
+                            if exited.done():
+                                drain_deadline = loop.time() + STDOUT_DRAIN_SEC
+                            else:
+                                done, _ = await asyncio.wait({next_event, exited}, return_when=asyncio.FIRST_COMPLETED)
+                                if next_event not in done:
+                                    drain_deadline = loop.time() + STDOUT_DRAIN_SEC
+                        if not next_event.done() and drain_deadline is not None:
+                            remaining = max(0.0, drain_deadline - loop.time())
+                            done, _ = await asyncio.wait({next_event}, timeout=remaining)
+                            if (not done and process.returncode is not None and not pipes_closed
+                                    and result is None and not cancel.requested):
+                                # Main process exited while a descendant holds pipes open; close pipe readers so
+                                # EOF-synthesizing streams (e.g. DSH) can emit their final result without hanging.
+                                pipes_hung = True
+                                _close_pipes(process)
+                                pipes_closed = True
+                                done, _ = await asyncio.wait({next_event}, timeout=min(0.2, STDOUT_DRAIN_SEC))
+                            if not done:
+                                pipes_hung = True
+                                next_event.cancel()
+                                await asyncio.gather(next_event, return_exceptions=True)
+                                break
+                        try:
+                            event = next_event.result()
+                        except StopAsyncIteration:
+                            break
+                    except BaseException:
+                        if not next_event.done():
+                            next_event.cancel()
+                            await asyncio.gather(next_event, return_exceptions=True)
+                        raise
+                    if event.get("type") == "system" and event.get("subtype") == "init":
+                        session_started = True
+                        self._session = stream.session_id or self._session
+                        self._session_initialized()
+                    if cancel.requested:  # read on only for what the turn spent
+                        # The stop's tree.end() owns discovery and cleanup; buffered output must not delay it.
+                        continue
+                    await on_event(event)
+                    if not cancel.requested:
+                        await tree.refresh()
+                    if cancel.requested:
+                        continue
+                    if stop is not None and (capped := stop()) is not None:
+                        await self._end_tree(process, tree)
+                        break
+                    if event.get("type") == "result":
+                        result = event
+                        if drain_deadline is None:
+                            drain_deadline = loop.time() + STDOUT_DRAIN_SEC
+            finally:
+                if not exited.done():
+                    exited.cancel()
+                await asyncio.gather(exited, return_exceptions=True)
+                aclose = getattr(events, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+            if process.returncode is None:
+                wait_sec = (_end_bound() if cancel.requested else
+                            (max(0.0, drain_deadline - loop.time()) if drain_deadline is not None else STDOUT_DRAIN_SEC))
+                try:
+                    async with asyncio.timeout(wait_sec):
+                        await _exited(process)
+                except TimeoutError:
+                    pipes_hung = True
         except BaseException as exc:
             await self._end_tree(process, tree)
             if not (cancel.requested and isinstance(exc, Exception)):  # a stopped turn's closed pipe is not a failure
@@ -338,8 +410,11 @@ class PerTurnSession(ABC):
                 errors = stderr_bytes.decode("utf-8", errors="replace")
         stderr.cancel()
         await asyncio.gather(stderr, return_exceptions=True)
-        if self._end_task is not None:  # the turn returns only once the stop has cleaned its process tree up
+        if self._end_task is not None or pipes_hung or process.returncode is None:
+            if process.returncode is not None and pipes_hung:
+                _close_pipes(process)
             await self._end_tree(process, tree)
+            _close_pipes(process)
         self._process = None
         if cancel.requested:
             usage = getattr(stream, "usage_so_far", Usage)()

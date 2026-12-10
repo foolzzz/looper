@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from ..db import system_settings
+from . import attention
 from .ops import ErrorCode, OpError
 
 KEY = "manager.idle_checks.enabled"
@@ -23,9 +24,11 @@ PREREQUISITES = (DELIVERY_KEY, ATTENTION_KEY, LANES_KEY)
 
 
 async def settings(db=None) -> Mapping[str, bool]:
-    """The switch and its three prerequisites, each ``True`` only for a stored ``true``."""
+    """The switch and its three prerequisites (``attention.enabled`` inherits its default when unset)."""
     stored = await system_settings.get_settings([KEY, *PREREQUISITES], pool=db)
-    return {key: stored.get(key) == "true" for key in (KEY, *PREREQUISITES)}
+    result = {key: stored.get(key) == "true" for key in (KEY, *PREREQUISITES)}
+    result[ATTENTION_KEY] = attention.is_enabled_value(stored.get(ATTENTION_KEY))
+    return result
 
 
 async def enabled(db=None) -> bool:

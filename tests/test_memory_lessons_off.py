@@ -10,6 +10,7 @@ import pkgutil
 from pathlib import Path
 
 import pytest
+from looper.agents.agent_settings import AgentType
 
 REVISION = "189fbcc490e76e294fe86a10f8d993bb4a1673c4"
 FIXTURE = Path(__file__).parent / "fixtures" / "memory_lessons_off.json"
@@ -71,7 +72,7 @@ def recorded_surfaces(root=ROOT):
         resolved = ResolvedModel(spec, provider, Endpoint(provider.id, protocol, ""))
         profile = ResolvedAgentProfile("synthetic-profile", "Synthetic", RuntimeSpec("rt", runtime_name, runtime_name,
             runtime.default_executable, runtime.capabilities), spec.id, "low", resolved_model=resolved)
-        launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), use_id="task_manager")
+        launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
         result[f"argv:{runtime_name}"] = _hash(runtime.launch_args(launch))
     for role, contract in (("worker", system_prompt.WORK_CONTRACT), ("reviewer", system_prompt.review_contract())):
         prompt = system_prompt.build_system_prompt(harness=Harness("Work carefully.", Layer.BUILTIN),

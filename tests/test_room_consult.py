@@ -147,7 +147,7 @@ def test_dsh_consult_verifies_the_process_exit(monkeypatch: pytest.MonkeyPatch, 
 
 
 def _pi_launch(**kwargs: Any) -> Any:
-    from looper.agents.agent_settings import AgentSettings, Launch
+    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.profile_registry import CatalogModel, LegacyProviderSpec as ProviderSpec, RuntimeSpec
     from tests.runtime_model_helpers import resolved_profile
     from looper.agents.runtimes import ApiProtocol, AuthKind, Capability
@@ -158,6 +158,7 @@ def _pi_launch(**kwargs: Any) -> Any:
             protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}), base_url="https://pi.example.invalid/v1",
             catalog=(CatalogModel("selected", input_usd_per_mtok=1, output_usd_per_mtok=2,
                                   cache_read_usd_per_mtok=0, cache_write_usd_per_mtok=0),)), "selected")
+    kwargs.setdefault("role", AgentType.TASK_MANAGER)
     return Launch(AgentSettings(profile=profile), **kwargs, use_id=launch_use_id(kwargs.get("role")))
 
 

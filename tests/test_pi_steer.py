@@ -18,6 +18,7 @@ from looper.agents.runtimes import Capability, RuntimeUnsupported, StreamChannel
 from looper.agents.runtimes import pi_steer
 from looper.agents.runtimes.pi_steer import PiChannel
 from tests.test_pi_runtime import PI, _launch, _provider
+from tests.time_scale_support import time_scale
 
 
 _RPC = r"""
@@ -203,19 +204,27 @@ def _records(tmp_path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-async def _run(tmp_path: Path, scenario: str) -> list[dict[str, Any]]:
+async def _run(tmp_path: Path, scenario: str, *, prompt_timeout_after_assistant: float | None = None) -> list[dict[str, Any]]:
     process = await asyncio.create_subprocess_exec(
         sys.executable, '-u', '-c', _RPC, scenario, str(tmp_path / 'requests.jsonl'),
         cwd=tmp_path, env={**os.environ, 'HOME': str(tmp_path)},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     channel = PiChannel(process, model='test-model', cwd=str(tmp_path))
     events: list[dict[str, Any]] = []
+    armed_short_timeout = False
 
     async def consume() -> None:
+        nonlocal armed_short_timeout
         # Exactly the Worker order: start must return before any stdout consumption.
-        await asyncio.wait_for(channel.start('model prompt'), 1)
+        await asyncio.wait_for(channel.start('model prompt'), 1 * time_scale())
         async for event in channel.events():
             events.append(event)
+            if (prompt_timeout_after_assistant is not None and not armed_short_timeout
+                    and event['type'] == 'assistant'):
+                # Arm the short prompt-ack deadline only after the child has emitted its usage event,
+                # so startup and scheduling latency never race the timeout behavior under test.
+                armed_short_timeout = True
+                channel._deadline = asyncio.get_running_loop().time() + prompt_timeout_after_assistant
             if scenario == 'retry' and event.get('event', {}).get('type') == 'auto_retry_start':
                 assert not any(e['type'] == 'result' for e in events)
                 (tmp_path / 'requests.jsonl.continue').touch()
@@ -224,8 +233,8 @@ async def _run(tmp_path: Path, scenario: str) -> list[dict[str, Any]]:
                 channel.end_input()
 
     try:
-        await asyncio.wait_for(consume(), 4)
-        await asyncio.wait_for(process.wait(), 1)
+        await asyncio.wait_for(consume(), 4 * time_scale())
+        await asyncio.wait_for(process.wait(), 1 * time_scale())
         assert process.stderr is not None
         assert await process.stderr.read() == b''
         return events
@@ -289,10 +298,11 @@ def test_startup_and_protocol_failures_are_explicit(tmp_path: Path, scenario: st
                                      'usage_parse_error', 'fast_rejected', 'fast_timeout'])
 def test_rpc_failures_preserve_accumulated_model_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                      scenario: str) -> None:
-    # Only the timeout scenario waits for the short deadline: the others fail on what the process says, and a short
-    # deadline would race a loaded machine's process startup.
-    monkeypatch.setattr(pi_steer, '_PROMPT_TIMEOUT_SEC', 0.15 if scenario == 'fast_timeout' else 10.0)
-    events = asyncio.run(_run(tmp_path, scenario))
+    # Keep the startup/prompt deadline generous until fast_timeout emits its usage event, then arm the 0.15 s
+    # acknowledgement deadline so child startup latency cannot race the timeout behavior under test.
+    monkeypatch.setattr(pi_steer, '_PROMPT_TIMEOUT_SEC', 10.0)
+    events = asyncio.run(_run(tmp_path, scenario,
+                              prompt_timeout_after_assistant=0.15 if scenario == 'fast_timeout' else None))
     result, = [event for event in events if event['type'] == 'result']
     assert result['is_error'] is True
     assert result['session_id'] == 'rpc-session'
@@ -310,8 +320,9 @@ def test_ack_deadlines_include_silent_and_busy_stdout(tmp_path: Path, monkeypatc
     # Only the deadline under test is short: process startup must not race the other one under load.
     setup_only = scenario.startswith('setup')
     monkeypatch.setattr(pi_steer, '_SETUP_TIMEOUT_SEC', 0.15 if setup_only else 10.0)
-    monkeypatch.setattr(pi_steer, '_PROMPT_TIMEOUT_SEC', 10.0 if setup_only else 0.15)
-    events = asyncio.run(_run(tmp_path, scenario))
+    monkeypatch.setattr(pi_steer, '_PROMPT_TIMEOUT_SEC', 0.15 if scenario == 'prompt_timeout' else 10.0)
+    events = asyncio.run(_run(tmp_path, scenario,
+                              prompt_timeout_after_assistant=0.15 if scenario == 'fast_timeout' else None))
     result, = [event for event in events if event['type'] == 'result']
     assert result['is_error'] is True
     assert 'timed out' in ' '.join(result['errors'])

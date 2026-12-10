@@ -205,6 +205,11 @@ class ReadyWhen(str, Enum):
     CHECKS_FINISHED = "checks_finished"
     NEW_COMMENTS = "new_comments"
 
+    @property
+    def needs_baseline(self) -> bool:
+        """Whether readiness compares against a prior snapshot instead of current PR state."""
+        return self in (ReadyWhen.HEAD_CHANGED, ReadyWhen.NEW_COMMENTS)
+
 
 class CheckResult(str, Enum):
     READY = "ready"
@@ -302,6 +307,14 @@ def open_times(spec: WaitSpec, opened_at: datetime) -> tuple[datetime, datetime,
     """The earliest time, deadline and first check time of a wait opened at ``opened_at``."""
     due_at = max(opened_at + timedelta(seconds=spec.not_before_seconds or 0), spec.not_before or opened_at)
     return due_at, opened_at + timedelta(seconds=spec.max_wait_seconds), opened_at if spec.check else None
+
+
+def next_check_time(spec: WaitSpec, limits: WaitLimits, *, now: datetime, due_at: datetime) -> datetime:
+    """When a checked wait runs again: ``now + every``, anchored to ``due_at`` while ``now`` is still before it."""
+    every = effective_every(spec, limits)
+    assert every is not None
+    candidate = now + timedelta(seconds=every)
+    return min(candidate, due_at) if now < due_at else candidate
 
 
 def _duration(seconds: int) -> str:

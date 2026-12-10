@@ -65,7 +65,7 @@ def test_same_type_roundtrip_owners_missing_secret_targets_and_readonly_preview(
         await pool.execute("INSERT INTO channel_secrets (channel_id, bot_token) VALUES "
                            "('channel-telegram-2', '222:synthetic-first'), ('channel-telegram-3', '333:synthetic-second')")
         exported = await _export(pool, secrets=True)
-        assert exported["format"] == transfer.V4_FORMAT
+        assert exported["format"] == transfer.FORMAT
         assert [row["channel_id"] for row in exported["channels"] if row["channel_id"].endswith(("-2", "-3"))] == [
             "channel-telegram-2", "channel-telegram-3"]
         assert "synthetic-first" not in json.dumps(exported) and "synthetic-second" not in json.dumps(exported)
@@ -275,7 +275,7 @@ def test_duplicate_final_actual_app_identity_rejects_atomically(monkeypatch: pyt
 
 
 @pytest.mark.parametrize("version", ["loopx-config/v1", "looper-config/v1", "looper-config/v2", "looper-config/v3",
-                                     None, "looper-config/v5", "unknown"])
+                                     None, "looper-config/v6", "unknown"])
 def test_unsupported_file_formats_require_the_bridge_before_bot_admission(version: str | None, tmp_path: Any) -> None:
     path = tmp_path / "unsupported.json"
     document = _document(_bot())
@@ -286,8 +286,8 @@ def test_unsupported_file_formats_require_the_bridge_before_bot_admission(versio
     path.write_text(json.dumps(document))
     with pytest.raises(transfer.ConfigFileError, match="v2.13.165") as refused:
         transfer.read_file(path)
-    assert "required format looper-config/v4" in str(refused.value)
-    assert "upgrade" in str(refused.value) and "export v4" in str(refused.value)
+    assert "required format looper-config/v5" in str(refused.value)
+    assert "upgrade" in str(refused.value) and "export v5" in str(refused.value)
 
 
 def test_import_checks_stored_actual_identity_and_never_partially_writes_manager(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -353,7 +353,7 @@ def test_old_v4_backup_defaults_builtin_owners_to_manager(monkeypatch: pytest.Mo
     async def test(pool: Any) -> None:
         await _run(pool, {"format": transfer.V4_FORMAT, "managers": [_manager("manager-first")]})
         document = await _export(pool)
-        assert document["format"] == transfer.V4_FORMAT
+        assert document["format"] == transfer.FORMAT
         for channel in document["channels"]:
             del channel["manager_id"]  # The exporter before Manager bots omitted built-in owners in v4.
         path = tmp_path / "backup.json"

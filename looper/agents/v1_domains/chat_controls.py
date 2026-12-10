@@ -46,7 +46,9 @@ _MISSING_BOT = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR},
 _MAX_RESIDENT = {"type": "integer", "minimum": chat_settings.session_routing.MAX_RESIDENT_RANGE[0],
                  "maximum": chat_settings.session_routing.MAX_RESIDENT_RANGE[1]}
 CHAT_SETTINGS = _object({"stop_enabled": _BOOL, "completion_turns": COMPLETION_TURNS,
-                         "completion_turns_is_default": _BOOL, "research_order": _BOOL, "ledger_enabled": _BOOL})
+                         "completion_turns_is_default": _BOOL, "research_order": _BOOL,
+                         "research_order_is_default": _BOOL, "ledger_enabled": _BOOL,
+                         "ledger_enabled_is_default": _BOOL})
 SESSION_ROUTING = _object({"session_routing_enabled": _BOOL, "max_resident": _MAX_RESIDENT,
                           "group_turns_isolated": _BOOL, "group_isolation_reason": _NULL_STR})
 SESSION_ROUTING_UPDATED = _object({**SESSION_ROUTING["properties"], "missing_operator_ids": _array(_MISSING_BOT),
@@ -146,7 +148,10 @@ async def impact(server, operation, arguments, principal, headers):
                           "up; its process starts again."))
     if "ledger_enabled" in values:
         value = values["ledger_enabled"]
-        enabled = False if value is None else value
+        from ...db import ledger as db_ledger
+
+        enabled = db_ledger.DEFAULT_ENABLED if value is None else value
+        default = " (built-in default)" if value is None else ""
         if enabled:
             from ..channels.operator_ids import missing
 
@@ -154,10 +159,10 @@ async def impact(server, operation, arguments, principal, headers):
             listed = ("" if not names else
                       " These bots have no My ID, so a decision in their direct chats is recorded as relayed until "
                       "Settings → Channels has one: " + ", ".join(names) + ".")
-            changes.append("Set ledger.enabled to true? Waiting items, decisions and who does what start being "
-                           "recorded, and the default Manager gains the ledger tools." + listed)
+            changes.append("Set ledger.enabled to true" + default + "? Waiting items, decisions and who does what "
+                           "start being recorded, and the default Manager gains the ledger tools." + listed)
         else:
-            changes.append(f"Set ledger.enabled to false{' (built-in default)' if value is None else ''}? "
+            changes.append(f"Set ledger.enabled to false{default}? "
                            "New items stop being recorded. Items already recorded stay.")
     if "session_routing_enabled" in values:
         value = values["session_routing_enabled"]

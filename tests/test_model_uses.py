@@ -41,19 +41,20 @@ _SONNET = ("claude-code/sonnet-5-5", "claude-code", "claude-sonnet-5-5", None)
 _FABLE = ("claude-code/fable-5-2", "claude-code", "claude-fable-5-2", "high")
 _HAIKU = ("claude-code/haiku-5-5", "claude-code", "claude-haiku-5-5", None)
 _BUILTIN = {
-    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS,
+    "manager": _OPUS, "manager.background": _OPUS, "manager.handoff": _OPUS, "background_model": _OPUS,
     "planner": _OPUS, "worker": _OPUS, "reviewer": _OPUS, "consult": _OPUS, "gate": _OPUS,
     "processor.subscription": _OPUS, "processor.extraction": _OPUS,
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
-    "advisor": _FABLE, "leads_check": _HAIKU, "memory_retro": _OPUS,
+    "advisor": _FABLE, "leads_check": _HAIKU, "chat_router": _HAIKU, "memory_retro": _SONNET,
 }
 _NO_TOOLS = frozenset({Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED})
 _REQUIRES = {
     "manager": frozenset({Requirement.RESIDENT_SESSION}),
     "manager.background": frozenset({Requirement.RESIDENT_SESSION}),
     "manager.handoff": frozenset({Requirement.RESIDENT_SESSION}),
+    "background_model": frozenset(),
     "planner": frozenset({Requirement.RESIDENT_SESSION}),
     "worker": frozenset(), "reviewer": frozenset(),
     "consult": frozenset({Requirement.READ_ONLY_ENFORCED}),
@@ -64,11 +65,13 @@ _REQUIRES = {
     "processor.intent_recognition": _NO_TOOLS, "processor.leads_backfill": _NO_TOOLS,
     "leads_check": _NO_TOOLS, "advisor": _NO_TOOLS, "advice_check": _NO_TOOLS,
     "outbound_check": _NO_TOOLS, "memory_draft": _NO_TOOLS, "memory_retro": _NO_TOOLS,
+    "chat_router": _NO_TOOLS,
     "gate": frozenset({Requirement.RESIDENT_SESSION}),
 }
 _GROUPS = {
     "manager": Group.CONVERSATION, "manager.background": Group.CONVERSATION,
-    "manager.handoff": Group.CONVERSATION,
+    "manager.handoff": Group.CONVERSATION, "background_model": Group.CONVERSATION,
+    "chat_router": Group.CONVERSATION,
     "planner": Group.TASK_EXECUTION, "worker": Group.TASK_EXECUTION, "reviewer": Group.TASK_EXECUTION,
     "consult": Group.TASK_EXECUTION, "explorer": Group.TASK_EXECUTION, "task_manager": Group.TASK_EXECUTION,
     "gate": Group.TASK_EXECUTION,
@@ -81,6 +84,7 @@ _GROUPS = {
 _FOLLOWS = {
     "manager.background": Follows.MANAGER,
     "manager.handoff": Follows.PREVIOUS_SESSION,
+    "background_model": Follows.ACTIVE_PROFILE_CATALOG,
     "consult": Follows.SEAT,
     "gate": Follows.PLANNER,
 }
@@ -92,10 +96,9 @@ _SIDE_EFFECTS = {
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "processor.subscription": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "processor.extraction": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.intent_recognition": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.leads_backfill": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "leads_check": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "outbound_check": frozenset({SideEffect.OPERATOR_ONLY}),
+    "chat_router": frozenset({SideEffect.OPERATOR_ONLY}),
 }
 
 _BY_ID = {use.id: use for use in REGISTRY}
@@ -130,11 +133,11 @@ def _legacy(runtime_type: str, protocols: frozenset | None = None,
 def test_every_agent_type_is_registered_or_listed_as_not_calling_a_model() -> None:
     assert set(DOES_NOT_CALL_MODEL) == set(AgentType) - {use.role for use in REGISTRY}
     assert all(reason.strip() for reason in DOES_NOT_CALL_MODEL.values())
-    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 20
+    assert len({use.id for use in REGISTRY}) == len(REGISTRY) == 22
     assert {use.id for use in REGISTRY} == set(_BUILTIN)
     assert [use.id for use in REGISTRY] == [
-        "manager", "manager.background", "manager.handoff", "planner", "worker", "reviewer", "consult",
-        "explorer", "task_manager", "processor.subscription", "processor.extraction",
+        "manager", "manager.background", "manager.handoff", "background_model", "chat_router", "planner", "worker",
+        "reviewer", "consult", "explorer", "task_manager", "processor.subscription", "processor.extraction",
         "processor.intent_recognition", "processor.leads_backfill", "leads_check", "advisor",
         "advice_check", "outbound_check", "memory_draft", "memory_retro", "gate"]
 
@@ -152,7 +155,7 @@ def test_an_unset_installation_keeps_todays_builtin_profile() -> None:
         assert use.group is _GROUPS[use.id]
         assert use.follows is _FOLLOWS.get(use.id)
         assert use.side_effects == _SIDE_EFFECTS.get(use.id, frozenset())
-        assert use.no_default is (use.id == "memory_retro")
+        assert use.no_default is False
     processors = [use for use in REGISTRY if use.id.startswith("processor.")]
     assert len(processors) == 4
     assert len({use.role for use in processors}) == 1
@@ -230,12 +233,49 @@ def test_a_seat_hides_the_profile_when_the_two_seats_differ() -> None:
 
 def test_a_profile_error_is_the_problem() -> None:
     settings = _settings()
-    message = "memory_retro requires an explicit profile in Settings → Roles"
+    message = "synthetic profile error"
     settings[AgentType.MEMORY_RETRO] = replace(settings[AgentType.MEMORY_RETRO], profile_error=message)
     view = assemble_use(_BY_ID["memory_retro"], settings, (), ())
-    assert view["no_default"] is True and "runnable" not in view and view["problem"] == message
+    assert view["no_default"] is False and "runnable" not in view and view["problem"] == message
     assert (view["profile"]["name"], view["profile"]["model"], view["profile"]["effort"]) == (
-        "claude-code/opus", "opus", None)
+        "claude-code/sonnet-5-5", "claude-sonnet-5-5", None)
+
+
+def test_background_model_resolves_catalog_field_and_falls_back_to_profile_model() -> None:
+    from looper.agents.profile_registry import Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel
+    from looper.agents.runtimes import VendorType, adapter
+
+    default_view = assemble_use(_BY_ID["background_model"], _settings(), (), ())
+    assert default_view["follows"] == "active_profile_catalog"
+    assert default_view["setting_scope"] == "follow"
+    assert default_view["edit_reason"] == "catalog_bound"
+    assert default_view["profile"]["model"] == "opus"
+
+    runtime = adapter("claude-code")
+    provider = ProviderSpec("prov-bg", "bg", VendorType.CUSTOM, AuthKind.API_KEY, api_key=None)
+    model = ModelSpec("model-bg", provider.id, "claude-opus-5", ApiProtocol.ANTHROPIC_MESSAGES,
+                      background_model="claude-haiku-5-5")
+    resolved = ResolvedModel(model, provider, Endpoint(provider.id, ApiProtocol.ANTHROPIC_MESSAGES, "https://example.invalid/v1"))
+    profile = ResolvedAgentProfile(
+        "prof-bg", "bg-profile",
+        RuntimeSpec("rt-bg", "claude-code", "claude-code", capabilities=runtime.capabilities),
+        model.id, resolved_model=resolved,
+    )
+    view = assemble_use(_BY_ID["background_model"], _installed(profile, AgentType.MANAGER), (), ())
+    assert view["profile"]["model"] == "claude-haiku-5-5"
+    assert view["profile"]["profile_id"] == "prof-bg"
+    from looper.agents import mode_selection
+    assert mode_selection._target_use_id("background_model") is None
+
+
+def test_task_manager_launch_refuses_role_none() -> None:
+    from looper.agents.agent_settings import Launch, LaunchRoleError
+
+    settings = _settings()[AgentType.TASK_MANAGER]
+    ok = Launch(settings, role=AgentType.TASK_MANAGER, use_id="task_manager")
+    assert ok.role is AgentType.TASK_MANAGER
+    with pytest.raises(LaunchRoleError):
+        Launch(settings, role=None, use_id="task_manager")
 
 
 def test_explorer_dsh_compatibility_follows_the_active_launch_mode(monkeypatch) -> None:
@@ -249,9 +289,9 @@ def test_explorer_dsh_compatibility_follows_the_active_launch_mode(monkeypatch) 
     assert assemble_use(explorer, settings, catalog, ())["compatible_profiles"][0]["compatible"]
     monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
     view = assemble_use(explorer, settings, catalog, ())
-    assert "runtime_lacks_cli_command" in view["problem"]
+    assert view["problem"] is None
     assert view["compatible_profiles"] == [{"profile_id": profile.id, "name": profile.name,
-                                            "compatible": False, "reasons": ["runtime_lacks_cli_command"]}]
+                                            "compatible": True, "reasons": []}]
     assert assemble_use(_BY_ID["worker"], settings, catalog, ())["compatible_profiles"][0]["compatible"]
 
 
@@ -726,67 +766,90 @@ def test_every_switchable_use_round_trips_set_list_clear_on_a_stub_store(monkeyp
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from looper.agents import agent_settings, model_use_settings, model_uses
+    from looper.agents import agent_settings, model_use_settings, model_uses, processor_provider_notice
     from looper.agents.ops import ErrorCode, OpError
+    from looper.db import model_use_profiles
 
     stub_profile = SimpleNamespace(id="stub-profile", runtime=SimpleNamespace(type="claude-code"))
     monkeypatch.setattr(model_use_settings, "_check_compatible", AsyncMock(return_value=stub_profile))
     monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
     monkeypatch.setattr(model_use_settings, "_role_profile_id", AsyncMock(return_value=None))
     monkeypatch.setattr(model_uses, "manager_restricted_session_warning", AsyncMock(return_value=None))
+    monkeypatch.setattr(processor_provider_notice, "snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(processor_provider_notice, "notices", AsyncMock(return_value={}))
 
     saved: list[tuple[str, dict]] = []
+    pinned: list[tuple[str, str | None]] = []
 
     async def fake_update_role(role, data, **kwargs):
         saved.append((role, data))
         return {}
 
+    async def fake_set_pin(use_id, profile_id, **kwargs):
+        pinned.append((use_id, profile_id))
+
+    async def fake_clear_pin(use_id, **kwargs):
+        pinned.append((use_id, None))
+
     monkeypatch.setattr(agent_settings, "update_role", fake_update_role)
+    monkeypatch.setattr(model_use_profiles, "set_profile", fake_set_pin)
+    monkeypatch.setattr(model_use_profiles, "clear_profile", fake_clear_pin)
 
     async def fake_list_uses():
         return {"uses": [
-            {"id": use.id, "layer": "role", "profile": {"profile_id": "stub-profile"}}
+            {"id": use.id, "layer": None if use.independent else "role", "profile": {"profile_id": "stub-profile"}}
             for use in REGISTRY if use.follows is None]}
 
     monkeypatch.setattr(model_use_settings, "list_uses", AsyncMock(side_effect=fake_list_uses))
 
     async def check() -> None:
         switchable = [use for use in REGISTRY if use.follows is None]
-        assert len(switchable) == 16
+        assert len(switchable) == 17
         for use in switchable:
             saved.clear()
+            pinned.clear()
             # The operator path: a non-operator's task Manager choice runs a profile-table precheck this stub store
             # cannot serve; its typed refusal has its own case below.
             chosen = await model_use_settings.set_use(use.id, "stub-profile", operator=True)
             assert chosen["status"] == "applied" and chosen["affected_subscriptions"] == 0
             assert chosen["use"]["id"] == use.id and chosen["use"]["profile"]["profile_id"] == "stub-profile"
-            assert saved == [(use.role.value, {"profile_id": "stub-profile"})]
+            if use.independent:
+                assert pinned == [(use.id, "stub-profile")] and saved == []
+            else:
+                assert saved == [(use.role.value, {"profile_id": "stub-profile"})] and pinned == []
             cleared = await model_use_settings.clear_use(use.id)
             assert cleared["status"] == "applied" and cleared["use"]["id"] == use.id
-            assert saved[-1] == (use.role.value, {"profile_id": None})
+            if use.independent:
+                assert pinned[-1] == (use.id, None)
+            else:
+                assert saved[-1] == (use.role.value, {"profile_id": None})
 
         # A change that invalidates confirmed subscriptions writes nothing until acknowledged. Only the
         # processor uses and the leads check bind confirmations; a plain role such as worker never asks.
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=2))
         saved.clear()
+        pinned.clear()
         waiting = await model_use_settings.set_use("processor.subscription", "stub-profile")
         assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 2
-        assert saved == []
+        assert saved == [] and pinned == []
         acknowledged = await model_use_settings.set_use(
             "processor.subscription", "stub-profile", acknowledge=True)
-        assert acknowledged["status"] == "applied" and saved == [
-            ("processor", {"profile_id": "stub-profile"})]
+        assert acknowledged["status"] == "applied" and pinned == [("processor.subscription", "stub-profile")]
         monkeypatch.setattr(model_use_settings, "affected_subscriptions", AsyncMock(return_value=0))
 
         derived = [use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW]
-        assert {use.id for use in derived} == {"manager.handoff"}
+        assert {use.id for use in derived} == {"manager.handoff", "background_model"}
+        expected_reasons = {
+            "manager.handoff": "requires_previous_session_author",
+            "background_model": "catalog_bound",
+        }
         for use in derived:
-            for write in (lambda: model_use_settings.set_use(use.id, "stub-profile"),
-                          lambda: model_use_settings.clear_use(use.id)):
+            for write in (lambda u=use: model_use_settings.set_use(u.id, "stub-profile"),
+                          lambda u=use: model_use_settings.clear_use(u.id)):
                 with pytest.raises(OpError) as caught:
                     await write()
                 assert caught.value.code is ErrorCode.INVALID
-                assert caught.value.details == {"reason": "requires_previous_session_author"}
+                assert caught.value.details == {"reason": expected_reasons[use.id]}
 
         with pytest.raises(OpError) as unknown:
             await model_use_settings.set_use("not-a-use", "stub-profile")
@@ -830,15 +893,22 @@ def test_the_real_registry_partitions_into_switchable_and_derived_uses() -> None
     role = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.ROLE)
     independent = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.USE)
     derived = tuple(use for use in REGISTRY if use.setting_scope is SettingScope.FOLLOW)
-    assert (len(role), len(independent), len(derived)) == (16, 3, 1)
-    assert [use.id for use in independent] == ["manager.background", "consult", "gate"]
-    assert [use.id for use in derived] == ["manager.handoff"]
+    assert (len(role), len(independent), len(derived)) == (13, 7, 2)
+    assert [use.id for use in independent] == [
+        "manager.background", "consult", "processor.subscription", "processor.extraction",
+        "processor.intent_recognition", "processor.leads_backfill", "gate",
+    ]
+    assert [use.id for use in derived] == ["manager.handoff", "background_model"]
     for use in (*role, *independent):
         assert model_use_settings._settable(use.id) is use
+    expected_reasons = {
+        "manager.handoff": "requires_previous_session_author",
+        "background_model": "catalog_bound",
+    }
     for use in derived:
         with pytest.raises(OpError) as caught:
             model_use_settings._settable(use.id)
-        assert caught.value.details == {"reason": "requires_previous_session_author"}
+        assert caught.value.details == {"reason": expected_reasons[use.id]}
 
 
 @pytest.mark.parametrize("use_id", ["manager.background", "gate"])

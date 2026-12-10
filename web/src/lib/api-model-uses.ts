@@ -1,14 +1,11 @@
 import type { ProviderNotice, SettingWarning } from "@/lib/api";
 import { callV1, V1Error } from "@/lib/v1";
 
-export type ModelUseGroup =
-  | "conversation"
-  | "task_execution"
-  | "message_processing"
-  | "review_advice"
-  | "memory";
+export type ModelUseFollows = "manager" | "previous_session" | "seat" | "planner" | "active_profile_catalog";
 
-export type ModelUseFollows = "manager" | "previous_session" | "seat" | "planner";
+export type ModelUseSettingScope = "role" | "use" | "follow";
+
+export type ModelUseEditReason = "follows_other_use" | "requires_previous_session_author" | "catalog_bound";
 
 export type ModelUseGlobalLayer = "builtin" | "system" | "role";
 
@@ -72,6 +69,9 @@ export interface ModelUseItem {
   layers: string[];
   requires: string[];
   follows: ModelUseFollows | null;
+  setting_scope?: ModelUseSettingScope;
+  edit_reason?: ModelUseEditReason | null;
+  override_profile_id?: string | null;
   side_effects: string[];
   no_default: boolean;
   profile: ModelUseProfile | null;

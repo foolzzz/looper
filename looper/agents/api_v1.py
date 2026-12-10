@@ -38,6 +38,8 @@ STATUS: dict[ErrorCode, str] = {
     ErrorCode.BLOCKED: "403 Forbidden",
     ErrorCode.NOT_FOUND: "404 Not Found",
     ErrorCode.CONFLICT: "409 Conflict",
+    ErrorCode.TASK_ACTIVE: "400 Bad Request",
+    ErrorCode.TASK_RUN_CHANGED: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",
     ErrorCode.TASK_MANAGER_OFF: "409 Conflict",
     ErrorCode.MID_TURN_INPUT_OFF: "409 Conflict",
@@ -226,13 +228,21 @@ _CONFIG_PROPERTIES = {
         "model": _object({"provider": _STR, "name": _STR, "protocol": {"const": "openai-chat", "type": "string"}}, closed=True)},
         closed=True))}, [], closed=True),
 }
-CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v4"},
+_CONFIG_MODES = _object({
+    "active": _NULL_STR,
+    "custom": _array(_object({
+        "name": _STR, "assignments": {"type": "object", "additionalProperties": _NULL_STR},
+    }, ["name", "assignments"], closed=True)),
+}, closed=True)
+CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v5"},
+                           "modes": _CONFIG_MODES,
                            "managers": _array(MANAGER_CONFIG), "channels": _array(BOT_CONFIG)},
                           ["format"], closed=True)
 # Imports may overlay an existing template; exports still require its complete identity.
 _IMPORT_MANAGERS = _array(_manager_config({**TEMPLATE_CONFIG, "required": ["key"]}))
 CONFIG_IMPORT_DOCUMENT = {
-    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS},
+    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS,
+                                     "format": {**_STR, "enum": ["looper-config/v4", "looper-config/v5"]}},
 }
 
 RESULTS: dict[str, dict[str, Any]] = {
@@ -329,6 +339,12 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 request.pop("required", None)
             risk = "read" if action in tool.read_actions else tool.risk.value
             operation_id = f"{base}.{action}"
+            if operation_id == "task_control.stop":
+                request["properties"]["expected_run_no"] = {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional active run number to stop; refuses with 409 task_run_changed if a newer run is active.",
+                }
             operations.append(Operation(
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
@@ -595,9 +611,10 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
                 "OpError": _object({"status": {"const": "error"}, "error": _object({
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
                     "details": _object({"manager_id": _STR, "state": _STR, "phase": _NULL_STR,
-                                        "method": _NULL_STR, "current_version": _INT, "requested_runtime": _STR,
-                                        "supported": _STR, "reason": _STR, "reasons": _array(_STR),
-                                        "affected_uses": _array(_STR)}, [], closed=True)}, ["code", "message"])}),
+                                        "method": _NULL_STR, "current_version": _INT, "current_run_no": _INT,
+                                        "requested_runtime": _STR, "supported": _STR, "reason": _STR,
+                                        "reasons": _array(_STR), "affected_uses": _array(_STR)},
+                                       [], closed=True)}, ["code", "message"])}),
                 "OpOk": _object({"status": {"const": "ok"}, "result": _OBJ, "notes": _array(_STR)},
                                 ["status", "result"]),
                 "OpNeedsConfirmation": _object({

@@ -80,12 +80,23 @@ def _input(items, target):
     return result
 
 
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def _usage(value):
     if not isinstance(value, dict):
         return _UNKNOWN, None
-    total, output = value.get('input_tokens'), value.get('output_tokens')
-    details = value.get('input_tokens_details') or {}
-    read, write = details.get('cached_tokens'), details.get('cache_write_tokens')
+    total, output = _count(value.get('input_tokens')), _count(value.get('output_tokens'))
+    raw_details = value.get('input_tokens_details')
+    details = raw_details if isinstance(raw_details, dict) else {}
+    read = _count(details.get('cached_tokens'))
+    if 'cache_write_tokens' in details:
+        write = _count(details.get('cache_write_tokens'))
+    elif read is not None:
+        write = 0
+    else:
+        write = None
     uncached = total - read - write if all(v is not None for v in (total, read, write)) else None
     complete = uncached is not None and output is not None and uncached >= 0
     return RequestUsage(max(0, uncached) if uncached is not None else None, output, read, write, complete), total

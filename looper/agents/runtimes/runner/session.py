@@ -153,13 +153,6 @@ class RunnerSession:
         return entry.report if entry is not None else None
 
     @property
-    def last_turn_tools(self) -> list[str] | None:
-        """The built-in tool names the runner's last accepted prompt reported (None: none sent)."""
-        lease = self._lease
-        entry = lease.bridge.sessions.get(lease.session_id) if lease and lease.session_id else None
-        return entry.turn_tools if entry is not None else None
-
-    @property
     def started(self) -> bool:
         return (self._descriptor is not None and not self._closing and
                 (self._resume_lost or self._lease is not None and self._lease.valid

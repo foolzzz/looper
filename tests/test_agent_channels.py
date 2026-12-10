@@ -238,6 +238,58 @@ class TestWebChannelAdapter:
         )
         assert WebChannelAdapter._envelope_to_sse_event(env)["payload"]["outcome"] == "stopped"
 
+    def test_close_sse_stream_respects_active_consumer_refcount_and_eviction_protection(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from looper.agents.channels import web as web_mod
+
+        async def _run() -> None:
+            adapter = WebChannelAdapter()
+
+            # Unattached stream is removed immediately; closing an unknown id is a no-op.
+            idle_cid = await adapter.begin_reply(None, None)
+            assert idle_cid in adapter._sse_queues
+            adapter.close_sse_stream(idle_cid)
+            assert idle_cid not in adapter._sse_queues
+            adapter.close_sse_stream("nonexistent-correlation-id")
+
+            # Two concurrent/nested consumers on the same correlation_id track refcount = 2.
+            cid = await adapter.begin_reply(None, None)
+            c1 = adapter.iter_sse_events(cid, timeout=5.0, heartbeat=0.02)
+            c2 = adapter.iter_sse_events(cid, timeout=5.0, heartbeat=0.02)
+            assert (await asyncio.wait_for(anext(c1), 1))["kind"] == "heartbeat"
+            assert (await asyncio.wait_for(anext(c2), 1))["kind"] == "heartbeat"
+            assert adapter._active_sse_consumers[cid] == 2
+
+            # close_sse_stream must not evict while both consumers are active.
+            adapter.close_sse_stream(cid)
+            assert cid in adapter._sse_queues
+
+            # Closing the first consumer decrements refcount to 1 and keeps the queue alive.
+            await c1.aclose()
+            assert adapter._active_sse_consumers[cid] == 1
+            assert cid in adapter._sse_queues
+            adapter.close_sse_stream(cid)
+            assert cid in adapter._sse_queues
+
+            # Eviction pressure past AWAITING_MAX evicts idle queues but protects the active stream.
+            monkeypatch.setattr(web_mod, "AWAITING_MAX", 2)
+            idle1 = await adapter.begin_reply(None, None)
+            idle2 = await adapter.begin_reply(None, None)
+            assert cid in adapter._sse_queues
+            assert idle1 not in adapter._sse_queues
+            assert idle2 in adapter._sse_queues
+
+            # Closing the last consumer drops refcount to 0 and cleans up both maps.
+            await c2.aclose()
+            assert cid not in adapter._active_sse_consumers
+            assert cid not in adapter._sse_queues
+            adapter.close_sse_stream(cid)  # idempotent after cleanup
+            adapter.close_sse_stream(idle2)
+            assert idle2 not in adapter._sse_queues
+
+        asyncio.run(_run())
+
 
 class TestTelegramAdapter:
     def test_split_message_long(self) -> None:
@@ -630,10 +682,21 @@ class TestTelegramAllowlist:
         from looper.agents import chat_settings
         from looper.agents.channels.telegram import _BOT_COMMANDS, bot_commands
 
-        assert "stop" not in dict(bot_commands())  # off by default
+        assert "stop" not in dict(bot_commands())  # off in the pre-default-on baseline
         monkeypatch.setattr(chat_settings, "_stop_enabled", True)
         assert "stop" in dict(bot_commands())
         assert [n for n, _ in bot_commands()] == [n for n, _ in _BOT_COMMANDS]
+
+    def test_the_menu_lists_stop_by_default_under_shipped_defaults(
+        self, monkeypatch: pytest.MonkeyPatch, shipped_defaults: None,
+    ) -> None:
+        from looper.agents import chat_settings
+        from looper.agents.channels.telegram import _BOT_COMMANDS, bot_commands
+
+        assert "stop" in dict(bot_commands())
+        assert [n for n, _ in bot_commands()] == [n for n, _ in _BOT_COMMANDS]
+        monkeypatch.setattr(chat_settings, "_stop_enabled", False)
+        assert "stop" not in dict(bot_commands())
 
     def test_the_menu_and_help_share_one_list(self) -> None:
         from looper.agents import chat_commands

@@ -326,27 +326,30 @@ def _check_role(role: AgentType) -> None:
 
 
 async def chosen_profile(project_id: str | None = None, schedule_id: str | None = None, *,
-                         wait: bool = False, role: AgentType = AgentType.PROCESSOR) -> dict[str, Any]:
+                         wait: bool = False, role: AgentType = AgentType.PROCESSOR,
+                         use_id: str | None = None) -> dict[str, Any]:
     """The Agent Profile a processor run (or ``role``'s) in ``project_id`` for ``schedule_id`` would use
     (``profile_id``, ``name``, ``model``, ``effort``, ``runtime``, ``provider``), the layer it comes from
     (``source``), the managed hooks its runtime has (``managed_hooks``: they see the messages; None for none) and why
     it cannot run (``problem``, None when it can); login checks are cached unless ``wait``. The leads check's comes
     from its role layer alone, whatever the project and schedule."""
     _check_role(role)
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait)
+    resolved_use = use_id if use_id is not None else ("processor.subscription" if role is AgentType.PROCESSOR else "leads_check")
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait, use_id=resolved_use)
     view = settings.view()["profile"]
     hooks = await _read_managed_hooks(settings)
-    problem = _problem(settings, role) or (
+    problem = _problem(settings, role, use_id=resolved_use) or (
         _managed_refusal(hooks) if hooks is not None and await _refuses_managed_hooks() else None)
     return {**view["value"], "source": view["source"], "managed_hooks": hooks.view() if hooks is not None else None,
             "problem": problem}
 
 
 async def run_facts(project_id: str | None, schedule_id: str | None, *,
-                    role: AgentType = AgentType.PROCESSOR) -> dict[str, Any]:
+                    role: AgentType = AgentType.PROCESSOR, use_id: str | None = None) -> dict[str, Any]:
     """``profile_facts`` of the settings a run (of the processor, or ``role``) would launch with now."""
     _check_role(role)
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False)
+    resolved_use = use_id if use_id is not None else ("processor.subscription" if role is AgentType.PROCESSOR else "leads_check")
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False, use_id=resolved_use)
     hooks = await _read_managed_hooks(settings)
     return profile_facts(settings, hooks.view() if hooks is not None else None)
 
@@ -415,7 +418,7 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
     started = time.monotonic()
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id)
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, use_id=use_id)
     config = await _role(role)
     deadline = started + timeout_s
     prepared = _RetryPrepared(settings, config, await _read_managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
@@ -484,10 +487,18 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
     settings = (_prepared.settings if _prepared is not None else
-                await load_agent_settings(role, project_id, schedule_id=schedule_id))
+                await load_agent_settings(role, project_id, schedule_id=schedule_id, use_id=use_id))
     if problem := _problem(settings, role, use_id=use_id):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)
+    from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+    source = source_for(settings)
+    if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+        try:
+            await check_choice(use_id, settings.profile.id, source, role=role, task_id=None)
+        except OutsideModelMode as exc:
+            return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc))
     hooks = _prepared.hooks if _prepared is not None else await _read_managed_hooks(settings)
     if hooks is not None and await _refuses_managed_hooks():
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=_managed_refusal(hooks))

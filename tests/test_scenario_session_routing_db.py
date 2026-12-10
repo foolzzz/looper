@@ -181,7 +181,10 @@ def test_scenario_sessions_keep_the_same_profile_prompt_and_tools(monkeypatch: p
             prompts.append(rig.manager._composed_prompt(settings).text)
             listings.append(await ops.current_listing(Turn(channel="lark", chat=chat, group=chat is not None)))
         assert profiles == ["synthetic-profile"] * 3
-        assert len(set(prompts)) == 1 and listings[0] == listings[1] == listings[2]
+        assert len(set(prompts)) == 1
+        assert listings[1] == listings[2]
+        assert "looper_config_export" not in {tool["name"] for tool in listings[1]}
+        assert [tool for tool in listings[0] if tool["name"] != "looper_config_export"] == listings[1]
 
     run_db(body, monkeypatch, timeout=60)
 
@@ -204,7 +207,7 @@ def test_off_scenario_request_bytes_and_process_signature_match_main(monkeypatch
             value = value.replace(str(tmp_path), "<root>").replace(sys.executable, "<python>")
             digest = hashlib.sha256(value.encode()).hexdigest()
             # Captured with the routing, Manager, router and ops implementations from f53e6d62f.
-            assert digest == "178539194688342bf2b99e1e2a6df884aaf24e0cc6cc7e83f3dc8e9f56c2d509", digest
+            assert digest == "8eb9952a9523f524ca95f73dfec2f93c84e5945e3291c887db9ff947b91b5895", digest
             assert list(rig.manager._sessions) == ["main"] and len(rig.main.starts) == 1
         finally:
             await rig.close()

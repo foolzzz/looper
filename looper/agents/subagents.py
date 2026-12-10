@@ -28,9 +28,10 @@ from .agent_settings import Access, AgentType, Launch, load_agent_settings
 from .model_uses import Incompatibility, cli_command_problem
 from .run_usage import CostStatus, cost_status
 from .runtimes import ReadOnly, ReadOnlyNotEnforced
-from .spawn import ChildFailure, ChildResult, ChildRun, MIN_RUN_USD, SpawnKind, SpawnParent
+from .spawn import ChildFailure, ChildRun, MIN_RUN_USD, SpawnKind, SpawnParent
 
 logger = logging.getLogger(__name__)
+SLOT_WAIT_FALLBACK_SEC = 5.0  # fallback wake interval while waiting on an in-process task concurrency slot
 
 
 class RefusalReason(StrEnum):
@@ -39,6 +40,7 @@ class RefusalReason(StrEnum):
     BRIEF = "brief"
     SCOPE = "scope"
     PROFILE = "profile"
+    OUTSIDE_MODEL_MODE = "outside_model_mode"
     READ_ONLY_NOT_ENFORCED = ReadOnlyNotEnforced.reason
     NO_CHECKOUT = "no_checkout"
     LIMIT_RUN = "limit_run"
@@ -127,9 +129,59 @@ class SpawnService:
         self._handles: dict[int, Any] = {}
         self._children: dict[int, asyncio.Task] = {}
         self._homes: dict[int, str] = {}
+        self._active_spawns: dict[str, set[int]] = {}
+        self._cancelling_spawns: dict[str, dict[int, int]] = {}
+        self._slot_events: dict[str, asyncio.Event] = {}
 
     def owner_of(self, spawn_id: int) -> str | None:
         return self._homes.get(spawn_id)
+
+    def _slot_event(self, task_id: str) -> asyncio.Event:
+        event = self._slot_events.get(task_id)
+        if event is None:
+            event = asyncio.Event()
+            self._slot_events[task_id] = event
+        return event
+
+    def _notify_slot_released(self, task_id: str) -> None:
+        event = self._slot_events.pop(task_id, None)
+        if event is not None:
+            event.set()
+
+    def _has_active(self, task_id: str) -> bool:
+        return bool(self._active_spawns.get(task_id) or self._cancelling_spawns.get(task_id))
+
+    def _is_cancelling(self, task_id: str, spawn_id: int) -> bool:
+        return spawn_id in self._cancelling_spawns.get(task_id, ())
+
+    def _mark_active(self, task_id: str, spawn_id: int) -> None:
+        self._active_spawns.setdefault(task_id, set()).add(spawn_id)
+
+    def _clear_active(self, task_id: str, spawn_id: int) -> None:
+        active = self._active_spawns.get(task_id)
+        if active is not None:
+            active.discard(spawn_id)
+            if not active:
+                self._active_spawns.pop(task_id, None)
+        if not self._is_cancelling(task_id, spawn_id):
+            self._notify_slot_released(task_id)
+
+    def _mark_cancelling(self, task_id: str, spawn_id: int) -> None:
+        cancelling = self._cancelling_spawns.setdefault(task_id, {})
+        cancelling[spawn_id] = cancelling.get(spawn_id, 0) + 1
+
+    def _clear_cancelling(self, task_id: str, spawn_id: int) -> None:
+        cancelling = self._cancelling_spawns.get(task_id)
+        if cancelling is not None and spawn_id in cancelling:
+            remaining = cancelling[spawn_id] - 1
+            if remaining <= 0:
+                cancelling.pop(spawn_id, None)
+            else:
+                cancelling[spawn_id] = remaining
+            if not cancelling:
+                self._cancelling_spawns.pop(task_id, None)
+        if not self._is_cancelling(task_id, spawn_id):
+            self._notify_slot_released(task_id)
 
     async def admit(self, caller: Spawner, brief: Any, *, key: str, kind: str = "explorer",
                     profile: str | None = None, budget_usd: float | None = None,
@@ -187,6 +239,13 @@ class SpawnService:
             if chosen is None:
                 raise Refused(RefusalReason.PROFILE, "profile is not allowed by the project")
             profile = chosen["id"]
+            from .mode_selection import ChoiceSource, OutsideModelMode, check_choice
+
+            source = ChoiceSource.PLANNER if caller.role == "planner" else ChoiceSource.ROLE
+            try:
+                await check_choice("explorer", profile, source, task_id=caller.parent.task_id, pool=self.pool)
+            except OutsideModelMode as exc:
+                raise Refused(RefusalReason.OUTSIDE_MODEL_MODE, str(exc)) from exc
         settings = await load_agent_settings(AgentType.EXPLORER, task["project_id"], profile_id=profile)
         from .projects import choosable_profiles
         allowed, restricted = await choosable_profiles(task["project_id"], pool=self.pool)
@@ -248,7 +307,8 @@ class SpawnService:
                 raise Refused(RefusalReason.BREAKER, "three consecutive explorers failed")
             return await agent_spawns.create(kind="explorer", task_id=caller.parent.task_id,
                 step_id=caller.parent.step_id, parent_record_id=caller.parent.record_id, brief=brief,
-                inputs={"work_dir": str(caller.work_dir.resolve()), "parent_budget_usd": caller.budget_usd},
+                inputs={"work_dir": str(caller.work_dir.resolve()), "parent_budget_usd": caller.budget_usd,
+                        **({"profile_source": source.value} if profile is not None else {})},
                 budget_usd=budget, state=SpawnState.QUEUED, idempotency_key=key,
                 spawner=caller.seat or caller.role, profile_id=settings.profile.id, delivery=delivery.value,
                 parent_spend_known=caller.spent_usd is not None, pool=conn)
@@ -276,7 +336,8 @@ class SpawnService:
             raise ValueError("unknown explorer spawn")
         if row["state"] != SpawnState.QUEUED.value:
             return row
-        directory = Path(row["inputs"]["work_dir"])
+        source_directory = Path(row["inputs"]["work_dir"])
+        directory = source_directory
         checkout = None
         child_task = None
         record_id = None
@@ -289,6 +350,11 @@ class SpawnService:
                                                  step_id=row["step_id"], profile_id=row["profile_id"])
             if settings.error or settings.profile_error:
                 raise ValueError(settings.error or settings.profile_error)
+            from .mode_selection import ChoiceSource, check_choice
+
+            source = ChoiceSource(row["inputs"]["profile_source"]) if row["inputs"].get("profile_source") else None
+            if source is not None:
+                await check_choice("explorer", settings.profile.id, source, task_id=row["task_id"], pool=self.pool)
             role = await role_configs.get_config("explorer", pool=self.pool) or {}
             if not role.get("enabled", True):
                 raise ValueError("the explorer role is disabled")
@@ -297,14 +363,9 @@ class SpawnService:
                     failure_class="environment", failure_cause="profile",
                     detail=problem.value, pool=self.pool)
                 return failed or await agent_spawns.get(spawn_id, pool=self.pool)
-            knowledge = await load_knowledge(self.runtime_root, project, str(directory),
+            knowledge = await load_knowledge(self.runtime_root, project, str(source_directory),
                                              notes=ProjectExecution.from_row(project).notes_on)
             launch = Launch(settings, role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer")
-            if launch.read_only_mode is ReadOnly.TOOLS:
-                git_jail.add_workspace_root(self.runtime_root)
-                checkout = await asyncio.to_thread(explorer_checkout.prepare, directory,
-                    self.runtime_root / ".local" / "explorers" / str(spawn_id))
-                directory = checkout.cwd
             step = dict(await self.pool.fetchrow("SELECT * FROM task_steps WHERE id = $1", row["step_id"]) or {})
             system = build_explorer_prompt(settings, project=project, task_id=row["task_id"],
                 requirement=task_row["requirement"], step=step, knowledge=knowledge, role_config=role)
@@ -313,72 +374,149 @@ class SpawnService:
                 timeout_s=role.get("timeout_seconds") or EXPLORER_TIMEOUT_SEC,
                 max_turns=role.get("max_turns") or EXPLORER_MAX_TURNS, use_id="explorer",
                 role=AgentType.EXPLORER)
-            self._homes[spawn_id] = child.agent_id
-            if admission.enabled():
+
+            async def _wait_for_slot(wake: asyncio.Event) -> dict[str, Any] | None:
+                self._homes.pop(spawn_id, None)
                 try:
-                    # Check the task class before joining an account queue. The
-                    # locked launch below must still re-check after admission.
+                    async with asyncio.timeout(SLOT_WAIT_FALLBACK_SEC):
+                        await wake.wait()
+                except TimeoutError:
+                    pass
+                latest_row = await agent_spawns.get(spawn_id, pool=self.pool)
+                if latest_row is None or latest_row["state"] != SpawnState.QUEUED.value:
+                    return latest_row
+                return None
+
+            while True:
+                wake = self._slot_event(row["task_id"])
+                self._homes[spawn_id] = child.agent_id
+                skip_checkout = False
+                if admission.enabled():
+                    try:
+                        # Check the task class before joining an account queue. The
+                        # locked launch below must still re-check after admission.
+                        limit = await self.pool.fetchval("SELECT max_concurrency FROM task_concurrency_limits WHERE task_id=$1 AND role='subagent'", row["task_id"]) or 4
+                        active = await self.pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id=$1 AND kind='explorer' AND state IN ('asking','cancelling')", row["task_id"])
+                    except Exception:
+                        logger.exception("Explorer %s task-class pre-check failed; skipping account admission", spawn_id)
+                    else:
+                        if active >= limit:
+                            if self._has_active(row["task_id"]):
+                                if (done_row := await _wait_for_slot(wake)) is not None:
+                                    return done_row
+                                continue
+                            return await agent_spawns.get(spawn_id, pool=self.pool)
+                        parent_owner, lane = await admission.parent_for(row["parent_record_id"])
+
+                        async def on_wait(message):
+                            from ..db import activity
+                            await activity.insert_activity(task_id=row["task_id"], worker=child.agent_id,
+                                kind="subagent_wait", category=activity.ActivityCategory.PROGRESS, summary=f"Explorer {spawn_id}: {message}",
+                                metadata={"spawn_id": spawn_id, **(admission.wait_metadata(child.agent_id) or {})}, pool=self.pool)
+
+                        admission_stack = AsyncExitStack()
+                        grant = await admission_stack.enter_async_context(admission.slot(
+                            launch.profile.provider.id, lane, owner=child.agent_id, parent=parent_owner,
+                            borrow_parent=False, on_wait=on_wait, task_id=row["task_id"]))
+                elif launch.read_only_mode is ReadOnly.TOOLS or self._has_active(row["task_id"]):
+                    # Pre-check task concurrency before preparing an isolated checkout so queued
+                    # explorers do not clone and delete the repository on every retry.
                     limit = await self.pool.fetchval("SELECT max_concurrency FROM task_concurrency_limits WHERE task_id=$1 AND role='subagent'", row["task_id"]) or 4
                     active = await self.pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id=$1 AND kind='explorer' AND state IN ('asking','cancelling')", row["task_id"])
-                except Exception:
-                    logger.exception("Explorer %s task-class pre-check failed; skipping account admission", spawn_id)
-                else:
                     if active >= limit:
-                        return await agent_spawns.get(spawn_id, pool=self.pool)
-                    _, lane = await admission.parent_for(row["parent_record_id"])
+                        if self._has_active(row["task_id"]):
+                            if (done_row := await _wait_for_slot(wake)) is not None:
+                                return done_row
+                            continue
+                        task_status = await self.pool.fetchval("SELECT status FROM tasks WHERE id=$1", row["task_id"])
+                        subagents_on = await self.pool.fetchval("SELECT subagents FROM projects WHERE id=$1", task_row["project_id"])
+                        if task_status in ACTIVE_STATUSES and subagents_on == "on":
+                            return await agent_spawns.get(spawn_id, pool=self.pool)
+                        skip_checkout = True
 
-                    async def on_wait(message):
-                        from ..db import activity
-                        await activity.insert_activity(task_id=row["task_id"], worker=child.agent_id,
-                            kind="subagent_wait", category=activity.ActivityCategory.PROGRESS, summary=f"Explorer {spawn_id}: {message}",
-                            metadata={"spawn_id": spawn_id, **(admission.wait_metadata(child.agent_id) or {})}, pool=self.pool)
+                if launch.read_only_mode is ReadOnly.TOOLS and not skip_checkout:
+                    if admission.enabled():
+                        limit = await self.pool.fetchval("SELECT max_concurrency FROM task_concurrency_limits WHERE task_id=$1 AND role='subagent'", row["task_id"]) or 4
+                        active = await self.pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id=$1 AND kind='explorer' AND state IN ('asking','cancelling')", row["task_id"])
+                        if active >= limit:
+                            if admission_stack is not None:
+                                if grant is not None:
+                                    grant.reported = True
+                                await admission_stack.aclose()
+                                admission_stack, grant = None, None
+                            if self._has_active(row["task_id"]):
+                                if (done_row := await _wait_for_slot(wake)) is not None:
+                                    return done_row
+                                continue
+                            return await agent_spawns.get(spawn_id, pool=self.pool)
+                    git_jail.add_workspace_root(self.runtime_root)
+                    checkout = await asyncio.to_thread(explorer_checkout.prepare, source_directory,
+                        self.runtime_root / ".local" / "explorers" / str(spawn_id))
+                    directory = checkout.cwd
 
-                    admission_stack = AsyncExitStack()
-                    grant = await admission_stack.enter_async_context(admission.slot(
-                        launch.profile.provider.id, lane, owner=child.agent_id, on_wait=on_wait, task_id=row["task_id"]))
-            claimed = asyncio.Event()
-            launch_ready = asyncio.Event()
-            async with agent_spawns.task_lock(row["task_id"], pool=self.pool) as conn:
-                latest = await agent_spawns.get(spawn_id, pool=conn)
-                if latest["state"] != "queued":
-                    return latest
-                task_status = await conn.fetchval("SELECT status FROM tasks WHERE id=$1", row["task_id"])
-                subagents_on = await conn.fetchval("SELECT subagents FROM projects WHERE id=$1 FOR UPDATE", task_row["project_id"])
-                if task_status not in ACTIVE_STATUSES or subagents_on != "on":
-                    moved = await agent_spawns.move(spawn_id, SpawnState.CANCELLED, expect=SpawnState.QUEUED,
-                        cancel_reason=CancelReason.TASK_ENDED.value, pool=conn)
-                    return moved or await agent_spawns.get(spawn_id, pool=conn)
-                limit = await conn.fetchval("SELECT max_concurrency FROM task_concurrency_limits WHERE task_id=$1 AND role='subagent'", row["task_id"]) or 4
-                active = await conn.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id=$1 AND kind='explorer' AND state IN ('asking','cancelling')", row["task_id"])
-                if active >= limit:
-                    return latest
-                async def on_record(value):
-                    nonlocal record_id
-                    record_id = value
-                    # Claim before OS launch: a crash in the process/identity gap
-                    # must recover as an interrupted run, never launch it again.
-                    await agent_spawns.move(spawn_id, SpawnState.ASKING, expect=SpawnState.QUEUED,
-                        child_record_id=value, child_process={"run_id": child.agent_id}, pool=conn)
-                    claimed.set()
-                    # Do not start until the claim's transaction is committed.
-                    await launch_ready.wait()
-                async def on_process(identity):
-                    if not await agent_spawns.record_process(spawn_id, identity, pool=self.pool):
-                        raise RuntimeError("explorer cancelled before its first input")
-                child_task = asyncio.create_task(spawn.run_child(child,
-                    parent=SpawnParent(row["task_id"], row["step_id"], row["parent_record_id"]),
-                    settings=settings, cap_usd=row["budget_usd"], runtime_root=self.runtime_root,
-                    claude_bin=self.claude_bin, cwd=directory, on_record=on_record, on_process=on_process,
-                    keeper=self.keeper, on_handle=lambda handle: self._handles.__setitem__(spawn_id, handle),
-                    on_stale=self.on_stale))
-                self._children[spawn_id] = child_task
-                wait_started = asyncio.create_task(claimed.wait())
-                try:
-                    await asyncio.wait((child_task, wait_started), return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    wait_started.cancel()
-                    await asyncio.gather(wait_started, return_exceptions=True)
-            launch_ready.set()
+                claimed = asyncio.Event()
+                launch_ready = asyncio.Event()
+                slot_full = False
+                async with agent_spawns.task_lock(row["task_id"], pool=self.pool) as conn:
+                    latest = await agent_spawns.get(spawn_id, pool=conn)
+                    if latest["state"] != "queued":
+                        return latest
+                    task_status = await conn.fetchval("SELECT status FROM tasks WHERE id=$1", row["task_id"])
+                    subagents_on = await conn.fetchval("SELECT subagents FROM projects WHERE id=$1 FOR UPDATE", task_row["project_id"])
+                    if task_status not in ACTIVE_STATUSES or subagents_on != "on":
+                        moved = await agent_spawns.move(spawn_id, SpawnState.CANCELLED, expect=SpawnState.QUEUED,
+                            cancel_reason=CancelReason.TASK_ENDED.value, pool=conn)
+                        return moved or await agent_spawns.get(spawn_id, pool=conn)
+                    limit = await conn.fetchval("SELECT max_concurrency FROM task_concurrency_limits WHERE task_id=$1 AND role='subagent'", row["task_id"]) or 4
+                    active = await conn.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id=$1 AND kind='explorer' AND state IN ('asking','cancelling')", row["task_id"])
+                    if active >= limit:
+                        if self._has_active(row["task_id"]):
+                            slot_full = True
+                        else:
+                            return latest
+                    else:
+                        async def on_record(value):
+                            nonlocal record_id
+                            record_id = value
+                            # Claim before OS launch: a crash in the process/identity gap
+                            # must recover as an interrupted run, never launch it again.
+                            await agent_spawns.move(spawn_id, SpawnState.ASKING, expect=SpawnState.QUEUED,
+                                child_record_id=value, child_process={"run_id": child.agent_id}, pool=conn)
+                            self._mark_active(row["task_id"], spawn_id)
+                            claimed.set()
+                            # Do not start until the claim's transaction is committed.
+                            await launch_ready.wait()
+                        async def on_process(identity):
+                            if not await agent_spawns.record_process(spawn_id, identity, pool=self.pool):
+                                raise RuntimeError("explorer cancelled before its first input")
+                        child_task = asyncio.create_task(spawn.run_child(child,
+                            parent=SpawnParent(row["task_id"], row["step_id"], row["parent_record_id"]),
+                            settings=settings, cap_usd=row["budget_usd"], runtime_root=self.runtime_root,
+                            claude_bin=self.claude_bin, cwd=directory, on_record=on_record, on_process=on_process,
+                            keeper=self.keeper, on_handle=lambda handle: self._handles.__setitem__(spawn_id, handle),
+                            on_stale=self.on_stale, **({"choice_source": source} if source else {})))
+                        self._children[spawn_id] = child_task
+                        wait_started = asyncio.create_task(claimed.wait())
+                        try:
+                            await asyncio.wait((child_task, wait_started), return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            wait_started.cancel()
+                            await asyncio.gather(wait_started, return_exceptions=True)
+                if slot_full:
+                    if admission_stack is not None:
+                        if grant is not None:
+                            grant.reported = True
+                        await admission_stack.aclose()
+                        admission_stack, grant = None, None
+                    if checkout is not None:
+                        await asyncio.to_thread(explorer_checkout.remove, checkout)
+                        checkout = None
+                        directory = source_directory
+                    if (done_row := await _wait_for_slot(wake)) is not None:
+                        return done_row
+                    continue
+                launch_ready.set()
+                break
             result = await child_task
             current = await agent_spawns.get(spawn_id, pool=self.pool)
             expected = SpawnState(current["state"])
@@ -389,10 +527,13 @@ class SpawnService:
                     failure_cause="budget" if result.failure is ChildFailure.BUDGET else "profile",
                     detail=result.detail, pool=self.pool)
             if expected is SpawnState.ASKING:
-                await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=expected,
+                moved = await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=expected,
                     child_record_id=result.record_id, result={"child": {"output": result.output,
                     "cost_usd": result.cost_usd, "failure": result.failure.value if result.failure else None,
                     "detail": result.detail}}, pool=self.pool)
+                if moved is None:
+                    return await agent_spawns.get(spawn_id, pool=self.pool)
+                self._clear_active(row["task_id"], spawn_id)
                 return await self.finish(spawn_id)
             return current
         except spawn.ChildDetached:
@@ -417,12 +558,16 @@ class SpawnService:
                     failure_cause="start_failure", detail=detail[:1000], pool=self.pool)
             if current["state"] == "asking":
                 await self._end_process(current)
-                await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=SpawnState.ASKING,
+                moved = await agent_spawns.move(spawn_id, SpawnState.FINISHING, expect=SpawnState.ASKING,
                     result={"child": {"failure": ChildFailure.RUNTIME.value, "detail": str(exc)[:1000]}},
                     pool=self.pool)
+                if moved is None:
+                    return await agent_spawns.get(spawn_id, pool=self.pool)
+                self._clear_active(row["task_id"], spawn_id)
                 return await self.finish(spawn_id)
             raise
         finally:
+            self._clear_active(row["task_id"], spawn_id)
             if admission_stack is not None:
                 if grant is not None and record_id is None:
                     # An unstarted run cannot prove that the account's quota recovered.
@@ -468,8 +613,10 @@ class SpawnService:
         finished = await agent_spawns.move(spawn_id, state, expect=SpawnState.FINISHING,
             spent_usd=float(cost) if _number(cost) else row["budget_usd"], result=result,
             failure_class=failure_class, failure_cause=cause, detail=detail or None, pool=self.pool)
-        if finished and self.stop_parent and row["inputs"].get("parent_budget_usd") is not None:
-            await self.enforce_parent_budget(row["parent_record_id"], row["inputs"]["parent_budget_usd"])
+        if finished:
+            self._notify_slot_released(row["task_id"])
+            if self.stop_parent and row["inputs"].get("parent_budget_usd") is not None:
+                await self.enforce_parent_budget(row["parent_record_id"], row["inputs"]["parent_budget_usd"])
         return finished or await agent_spawns.get(spawn_id, pool=self.pool)
 
     async def enforce_parent_budget(self, parent_record_id: int, cap: float, spent_usd: float | None = None) -> None:
@@ -512,29 +659,43 @@ class SpawnService:
         if state is SpawnState.QUEUED:
             moved = await agent_spawns.move(spawn_id, SpawnState.CANCELLED, expect=state,
                                             cancel_reason=reason.value, pool=self.pool)
-            if moved and admission.enabled():
+            if moved:
                 running = self._running.get(spawn_id)
                 if running is not None and running is not asyncio.current_task() and not running.done():
                     running.cancel()
                     await asyncio.gather(running, return_exceptions=True)
             return moved or await agent_spawns.get(spawn_id, pool=self.pool)
-        if state is SpawnState.ASKING:
-            row = await agent_spawns.move(spawn_id, SpawnState.CANCELLING, expect=state,
-                                           cancel_reason=reason.value, pool=self.pool)
-            if row is None:
-                return await agent_spawns.get(spawn_id, pool=self.pool)
-        await self._end_process(row)
-        cost = 0.0
-        if row["child_record_id"]:
-            await llm_records.end_record_interrupted(row["child_record_id"], "explorer cancelled", pool=self.pool)
-            record = await llm_records.get_record(row["child_record_id"], pool=self.pool)
-            known_cost = record.get("cost_usd")
-            cost = float(known_cost) if known_cost is not None else (row["budget_usd"] if (row.get("child_process") or {}).get("pid") else 0)
-            # The spawn cancellation and the recorded runtime outcome settle independently.
-            # A runtime that already ended keeps its final bill and status.
-        moved = await agent_spawns.move(spawn_id, SpawnState.CANCELLED, expect=SpawnState.CANCELLING,
-                                        spent_usd=cost, cancel_reason=row["cancel_reason"], pool=self.pool)
-        return moved or await agent_spawns.get(spawn_id, pool=self.pool)
+        task_id = row["task_id"]
+        self._mark_cancelling(task_id, spawn_id)
+        clear_active = state is SpawnState.CANCELLING
+        try:
+            if state is SpawnState.ASKING:
+                row = await agent_spawns.move(spawn_id, SpawnState.CANCELLING, expect=state,
+                                               cancel_reason=reason.value, pool=self.pool)
+                if row is None:
+                    latest = await agent_spawns.get(spawn_id, pool=self.pool)
+                    if latest is None or SpawnState(latest["state"]) in FINISHED:
+                        clear_active = True
+                    return latest
+                clear_active = True
+            await self._end_process(row)
+            cost = 0.0
+            if row["child_record_id"]:
+                await llm_records.end_record_interrupted(row["child_record_id"], "explorer cancelled", pool=self.pool)
+                record = await llm_records.get_record(row["child_record_id"], pool=self.pool)
+                known_cost = record.get("cost_usd")
+                cost = float(known_cost) if known_cost is not None else (row["budget_usd"] if (row.get("child_process") or {}).get("pid") else 0)
+                # The spawn cancellation and the recorded runtime outcome settle independently.
+                # A runtime that already ended keeps its final bill and status.
+            moved = await agent_spawns.move(spawn_id, SpawnState.CANCELLED, expect=SpawnState.CANCELLING,
+                                            spent_usd=cost, cancel_reason=row["cancel_reason"], pool=self.pool)
+            if moved:
+                self._notify_slot_released(task_id)
+            return moved or await agent_spawns.get(spawn_id, pool=self.pool)
+        finally:
+            self._clear_cancelling(task_id, spawn_id)
+            if clear_active:
+                self._clear_active(task_id, spawn_id)
 
     async def cascade(self, *, reason: CancelReason, task_id: str | None = None,
                       parent_record_id: int | None = None, step_id: str | None = None) -> None:
@@ -635,6 +796,7 @@ class SpawnService:
             logger.warning("cannot adopt explorer %s", row["id"], exc_info=True)
             return False
         self._handles[row["id"]] = handle
+        self._mark_active(row["task_id"], row["id"])
         task = asyncio.create_task(self._collect_kept(row, handle, recorder, launch, manifest, admitted=admitted))
         self._running[row["id"]] = task
         return True
@@ -650,8 +812,11 @@ class SpawnService:
             self._children[row["id"]] = child
             finished = await child
             failure = "timeout" if finished.timed_out else None
-            await agent_spawns.move(row["id"], SpawnState.FINISHING, expect=SpawnState.ASKING,
+            moved = await agent_spawns.move(row["id"], SpawnState.FINISHING, expect=SpawnState.ASKING,
                 result={"child": {"failure": failure}}, pool=self.pool)
+            if moved is None:
+                return await agent_spawns.get(row["id"], pool=self.pool)
+            self._clear_active(row["task_id"], row["id"])
             return await self.finish(row["id"])
         except spawn.ChildDetached:
             return await agent_spawns.get(row["id"], pool=self.pool)
@@ -663,6 +828,7 @@ class SpawnService:
             await self.cancel(row["id"], reason=CancelReason.SERVER)
             raise
         finally:
+            self._clear_active(row["task_id"], row["id"])
             if admitted:
                 try:
                     await admission.release(manifest["run_id"])
@@ -674,7 +840,9 @@ class SpawnService:
                 if handle.state is not KeptRunState.DETACHED:
                     import shutil
                     home = self.runtime_root / ".local" / "explorer-homes" / manifest["run_id"]
+                    checkout_dir = self.runtime_root / ".local" / "explorers" / str(row["id"])
                     await asyncio.to_thread(shutil.rmtree, home, True)
+                    await asyncio.to_thread(shutil.rmtree, checkout_dir, True)
             finally:
                 self._handles.pop(row["id"], None)
                 self._running.pop(row["id"], None)

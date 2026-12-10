@@ -20,6 +20,12 @@ const writes: { url: string; body: Record<string, unknown> }[] = [];
 const settle = async () => { for (let n = 0; n < 15; n++) await act(async () => { await Promise.resolve(); }); };
 const button = (label: string) => [...host.querySelectorAll("button")].find(item => item.textContent === label)!;
 const input = () => host.querySelector('textarea')!;
+const autoStartToggle = () => host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+async function setAutoStart(checked: boolean) {
+  if (autoStartToggle().checked === checked) return;
+  act(() => autoStartToggle().click());
+  await settle();
+}
 async function send(text: string) {
   act(() => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input(), text);
@@ -77,10 +83,51 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-it.each(["draft", "init"])("appends two %s messages through requirement_update and restores the server text and version on reload", async status => {
+it.each(["draft", "init"])("shows immediate optimistic feedback on send and starts a %s task in 1 step by default", async status => {
+  const initial = status === "init" ? "Existing requirement\n\n" : "";
+  task = { ...task, status, requirement: initial.trim() };
+  let finishWrite!: () => void;
+  releaseWrite = () => new Promise<void>(resolve => { finishWrite = resolve; });
+  await show();
+  expect(autoStartToggle().checked).toBe(true);
+  await send("Ship the feature");
+  // Immediate optimistic feedback is visible and composer is cleared before the write completes.
+  const optimistic = host.querySelector("[data-draft-optimistic]");
+  expect(optimistic?.textContent).toContain("Ship the feature");
+  expect(optimistic?.textContent).toContain("正在保存需求…");
+  expect(input().value).toBe("");
+  act(() => finishWrite());
+  await settle();
+  expect(writes.map(w => w.url)).toEqual(["/api/v1/tasks/requirement_update", "/api/v1/ops/task_control/start"]);
+  expect(writes[0].body).toEqual({ task_id: "task-draft", requirement: `${initial}Ship the feature`, expected_version: 1 });
+  expect(task.status).toBe("running");
+  expect(host.querySelector('[aria-label="需求草稿"]')).toBeNull();
+});
+
+it("keeps the saved requirement and reports start refusal if 1-step start fails", async () => {
+  const origFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    if (String(path).includes("task_control")) {
+      writes.push({ url: String(path), body: JSON.parse(String(init?.body ?? "{}")) });
+      return new Response(JSON.stringify({ status: "error", error: { code: "conflict", message: "Concurrency cap reached" } }), { status: 409 });
+    }
+    return origFetch(path, init);
+  }));
+  await show();
+  await send("Saved before start error");
+  expect(writes.map(w => w.url)).toEqual(["/api/v1/tasks/requirement_update", "/api/v1/ops/task_control/start"]);
+  expect(host.querySelector('[aria-label="需求草稿"]')?.textContent).toContain("Saved before start error");
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("需求已保存，但启动任务失败");
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("Concurrency cap reached");
+  expect(input().value).toBe("");
+  expect(button("开始").disabled).toBe(false);
+});
+
+it.each(["draft", "init"])("appends two %s messages through requirement_update when auto-start is unchecked and restores on reload", async status => {
   const initial = status === "init" ? "Existing requirement\n\n" : "";
   task = { ...task, status, requirement: initial.trim() };
   await show();
+  await setAutoStart(false);
   expect(input().disabled).toBe(false);
   if (status === "draft") {
     expect(button("开始")).toBeUndefined();
@@ -130,6 +177,7 @@ it("unlocks an uncertain save and can confirm it by readback without repeating t
 it.each(["draft", "init"])("reloads a %s two-tab conflict, keeps unsent text and appends to the latest version on resend", async status => {
   task = { ...task, status, requirement: "Original" };
   await show();
+  await setAutoStart(false);
   releaseWrite = async () => {
     releaseWrite = undefined;
     task = { ...task, requirement: "Original\n\nOther tab", requirement_versions: [{ version: 2, text: "Original\n\nOther tab" }] };
@@ -146,10 +194,12 @@ it.each(["draft", "init"])("reloads a %s two-tab conflict, keeps unsent text and
   expect(input().value).toBe("");
 });
 
-it.each(["draft", "init"])("enables the %s requirement composer and explains the separate Start action", async status => {
+it.each(["draft", "init"])("enables the %s requirement composer and explains the separate Start action when auto-start is unchecked", async status => {
   task = { ...task, status, requirement: "Saved requirement", requirement_versions: [{ version: 4, text: "Saved requirement" }] };
   await show();
   expect(input().disabled).toBe(false);
+  expect(host.textContent).toContain("发送后将保存需求并立即开始任务。");
+  await setAutoStart(false);
   expect(taskConversationHint("zh", "before_start")).toBe("继续发送会追加到需求。点击「开始」后，这个任务的规划者才会启动。");
   expect(taskConversationHint("en", "before_start")).toBe("Further messages append to the requirement. This task's Planner starts only after you click Start.");
   expect(host.textContent).toContain(taskConversationHint("zh", "before_start"));
@@ -255,6 +305,7 @@ it.each(["draft", "init"])("confirms %s Start with server readback without remou
 it.each(["draft", "init"])("appends to a fresh %s requirement and blocks double-send and Start while saving", async status => {
   task = { ...task, status, requirement: "Initial requirement" };
   await show();
+  await setAutoStart(false);
   task = { ...task, requirement: "Edited in the details panel" };
   let finish!: () => void;
   releaseWrite = () => new Promise<void>(resolve => { finish = resolve; });
@@ -273,6 +324,7 @@ it.each(["draft", "init"])("appends to a fresh %s requirement and blocks double-
 
 it.each([false, true])("restores composer focus after saving unless the user moved it (moved=%s)", async moved => {
   await show();
+  await setAutoStart(false);
   let finish!: () => void;
   releaseWrite = () => new Promise<void>(resolve => { finish = resolve; });
   act(() => input().focus());

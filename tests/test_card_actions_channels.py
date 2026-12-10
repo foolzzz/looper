@@ -213,6 +213,22 @@ def test_startup_stop_resumes_unsent_reply_parts(
             if channel == "telegram":
                 adapter, bot = _telegram(tmp_path)
                 bot.send_message = telegram_send
+                if first_attempt and body in {"split", "notice", "group-notice"} and interrupt_at == 1:
+                    # Pause before the unsent chunk enters send_message (pre-send gate), so restart resumes it.
+                    from looper.agents.channels.startup_gate import OutboundStartupGate
+
+                    gate = OutboundStartupGate()
+                    gate.release()
+                    original_wait = gate.wait
+
+                    async def wait_before_chunk(caller: str) -> None:
+                        if len(sends) == interrupt_at:
+                            reached.set()
+                            await asyncio.Event().wait()
+                        await original_wait(caller)
+
+                    gate.wait = wait_before_chunk  # type: ignore[method-assign]
+                    adapter.outbound_gate = gate
             else:
                 adapter = lark.LarkChannelAdapter(
                     allowlist=SenderAllowlist("channel-lark_bot", frozenset({ASKER})),
@@ -254,13 +270,84 @@ def test_startup_stop_resumes_unsent_reply_parts(
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("body", ["split", "notice", "group-notice"])
+def test_telegram_tracked_in_flight_cancel_does_not_replay_chunk(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    """Cancelling an ordinary tracked Telegram send while a chunk is in flight leaves that chunk uncertain on restart."""
+    from looper.agents import chat_settings
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    monkeypatch.setattr(card_actions, "bind", AsyncMock())
+    chat = "99"
+    chunk = "x" * 4000
+    text = f"{chunk}y"
+    if body == "split":
+        envelope = _reply("channel-telegram", chat, [CARD.to_dict()])
+        envelope.payload["text"] = f"{text}\n\n{BLOCK}"
+    else:
+        notice = Notice(NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, chat, group=body == "group-notice"),
+                        text, channel_id="channel-telegram")
+        envelope = MessageEnvelope.create(source=manager_address("manager"),
+                                          target=channel_address("telegram", "channel-telegram"),
+                                          message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+    envelope.payload["autonomous"] = True
+
+    async def main() -> None:
+        sends: list[str] = []
+        in_flight = asyncio.Event()
+
+        async def telegram_send(*, text: str, **kwargs: Any) -> Any:
+            if first_attempt and len(sends) == 1:
+                in_flight.set()
+                await asyncio.Event().wait()
+            sends.append(text)
+            return SimpleNamespace(message_id=len(sends))
+
+        def adapter_for(bus: MessageBus) -> Any:
+            adapter, bot = _telegram(tmp_path)
+            bot.send_message = telegram_send
+            adapter._bus = bus
+            return adapter
+
+        first_attempt = True
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        first = asyncio.create_task(adapter_for(bus).deliver(envelope))
+        try:
+            async with asyncio.timeout(5):
+                await in_flight.wait()
+        finally:
+            bus.mark_send_returned()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            await bus.shutdown()
+        assert len(sends) == 1
+
+        first_attempt = False
+        restarted = MessageBus(tmp_path)
+        try:
+            await restarted.start()
+            (pending,) = restarted.journal.undelivered()
+            receipt = await adapter_for(restarted).deliver(pending)
+            assert not receipt.success
+            assert receipt.result is PostOutcome.UNKNOWN
+            assert len(sends) == 1  # neither chunk 0 nor the interrupted chunk 1 is replayed
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
 @pytest.mark.parametrize("channel", ["lark", "telegram"])
 def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str) -> None:
     """A stop after the transport accepted a part, before that send's await returns, must not resend it.
 
-    The transport records the part and then waits (Lark thread bookkeeping, or a Telegram send whose result a
-    cancellation discards). Restart reads the accepted part from the journal and does not send it again.
+    Lark returns the accepted result when its thread bookkeeping is cancelled. An interrupted Telegram send
+    still leaves an accepted part in the journal that restart can resume.
     """
     from looper.agents import chat_settings
     from looper.agents.channels import lark_cli
@@ -318,7 +405,9 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
             deliver_task = asyncio.create_task(adapter.deliver(envelope))
             try:
                 async with asyncio.timeout(5):
-                    await asyncio.gather(deliver_task, return_exceptions=True)
+                    result, = await asyncio.gather(deliver_task, return_exceptions=True)
+                    if channel == "lark":
+                        assert result.success
             finally:
                 bus.mark_send_returned()
                 await bus.shutdown()
@@ -326,6 +415,9 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
 
         restarted = MessageBus(tmp_path)
         try:
+            if channel == "lark":
+                assert restarted.journal.undelivered() == []
+                return
             (pending,) = restarted.journal.undelivered()
             assert pending.metadata["answer_delivery"]["next_part"] >= 1
             adapter._bus = restarted
@@ -340,7 +432,7 @@ def test_a_cancel_after_transport_acceptance_does_not_resend_the_part(
 
 def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Transport ack, then cancel before the later record, then restart: the fallback text is sent once and kept."""
+    """Thread bookkeeping cancellation leaves the fallback delivered, even if restart precedes bus settlement."""
     from looper.agents import chat_settings
     from looper.agents.channels import lark_cli
     from looper.agents.channels.answer_delivery import journal_answer
@@ -382,7 +474,7 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
             deliver_task = asyncio.create_task(adapter.deliver(envelope))
             try:
                 async with asyncio.timeout(5):
-                    await asyncio.gather(deliver_task, return_exceptions=True)
+                    assert (await deliver_task).success
             finally:
                 await bus.shutdown()
         assert sends == [BLOCK]
@@ -390,13 +482,10 @@ def test_lark_card_text_fallback_accepted_by_the_transport_is_not_sent_twice(
         restarted = MessageBus(tmp_path)
         try:
             (pending,) = restarted.journal.undelivered()
-            state = pending.metadata["answer_delivery"]
-            assert state.get("card_fallback") is True
-            assert state.get("next_part", 0) >= 1
+            assert pending.metadata["answer_delivery"]["card_index"] == 1
             adapter._bus = restarted
             with journal_answer(restarted):
-                receipt = await adapter.deliver(pending)
-            assert receipt.success
+                assert (await adapter.deliver(pending)).success
             assert sends == [BLOCK]
             settle_sent(restarted, pending)
             await restarted.wait_for_delivered()
@@ -497,8 +586,11 @@ def test_restart_after_channel_acceptance(tmp_path: Path, monkeypatch: pytest.Mo
         await bus.publish(envelope)
         adapter._bus = bus
         try:
-            with pytest.raises(asyncio.CancelledError):
-                await adapter.deliver(envelope)
+            if scenario in {"text", "notice", "fallback"}:
+                assert (await adapter.deliver(envelope)).success
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await adapter.deliver(envelope)
         finally:
             bus.mark_send_returned()
             await bus.shutdown()

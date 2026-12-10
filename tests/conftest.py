@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -812,12 +813,16 @@ class _PlanStore:
                 continue  # a closed gate stays as it closed
             row = {"task_id": task_id, "first_reply_at": None, "reminders": 0, **(stored or {}), **dict(gate)}
             if stored is not None:
+                if "gate_id" in stored:
+                    row["gate_id"] = stored["gate_id"]
                 if gate["state"] == "open" and stored["state"] == "discussing":
                     row["state"] = "discussing"
                 row["delivered_through"] = max(stored["delivered_through"], gate["delivered_through"])
                 row["turns"] = max(stored.get("turns") or 0, gate.get("turns") or 0)
                 row["opened_at"] = stored["opened_at"] or gate["opened_at"]
                 row["closed_at"] = stored.get("closed_at") or gate.get("closed_at")
+            elif "gate_id" not in row:
+                row["gate_id"] = next(self._ids)
             self.gates[task_id][gate["step_id"]] = row
         for message in gate_messages:
             self.gate_messages.append({"id": next(self._ids), "task_id": task_id, "author": None, "via": "",
@@ -1170,29 +1175,113 @@ def _clean_dsh_key_handoff() -> Iterator[None]:
     clear_dsh_key_handoff()
 
 
+def _assert_dsh_handoff_cleared_after_teardown(item: pytest.Item) -> None:
+    """The check on the other side of ``_clean_dsh_key_handoff``'s yield.
+
+    A test stashes the handoff it left armed. This runs after fixture teardown, so removing that fixture's
+    ``autouse`` leaves the handoff in place and fails the test. Nothing here prints a key, a token or an environment.
+    """
+    state = getattr(item, "_dsh_handoff_leftover", None)
+    if not state:
+        return
+    del item._dsh_handoff_leftover
+    handoff = sys.modules.get("looper.agents.dsh_key_handoff")
+    if handoff is None or handoff._keys or handoff._timers:
+        raise AssertionError("a DSH key handoff outlived the test")
+    if any(not timer.finished.is_set() for timer in state["timers"]):
+        raise AssertionError("a DSH key handoff timer was not cancelled")
+    for env in state["envs"]:
+        try:
+            _child, fd = handoff.take(env)
+        except RuntimeError as exc:
+            if "not registered" not in str(exc):
+                raise
+            continue
+        if fd is not None:
+            os.close(fd)
+        raise AssertionError("a DSH key handoff could still be taken after the test")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    """Fixture teardown, including ``_clean_dsh_key_handoff``, finishes before the leftover-handoff check."""
+    yield
+    _assert_dsh_handoff_cleared_after_teardown(item)
+
+
 @pytest.fixture(autouse=True)
 def _chat_stop_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts with the chat's settings at their defaults (``chat_settings``: stopping a reply, completion
-    turns, the delivery layer and the morning brief off), whatever an earlier one set."""
+    """Every test starts with the chat's settings at their pre-default-on baseline (``chat_settings``: stopping a
+    reply, completion turns, the delivery layer and the morning brief off), whatever an earlier one set."""
     from looper.agents import chat_settings, persona, session_routing
 
     monkeypatch.setattr(session_routing, "_scenario_routing", {})
 
-    monkeypatch.setattr(chat_settings, "_stop_enabled", chat_settings.DEFAULT_STOP_ENABLED)
-    # Pinned to the earlier behaviour (off): the suite's notice paths assume it; the real default is pinned in
-    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py.
+    # Stopping a reply ships on by default; keep the pre-default-on baseline here so legacy unbound
+    # ``ManagerOps.begin_turn`` tests do not trip turn-binding enforcement, and restore via ``shipped_defaults``.
+    monkeypatch.setattr(chat_settings, "_stop_enabled", False)
+    # Completion turns ship dm_only. The suite's notice paths assume the earlier off; the real default is pinned in
+    # tests/test_chat_settings_db.py and tests/test_completion_default_on_db.py. The six Manager-context switches
+    # also ship on; this fixture keeps the earlier off, and shipped_defaults restores them.
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.OFF)
     monkeypatch.setattr(chat_settings, "_completion_turns_explicit", False)
-    monkeypatch.setattr(chat_settings, "_metrics_enabled", chat_settings.DEFAULT_METRICS_ENABLED)
+    monkeypatch.setattr(chat_settings, "_metrics_enabled", False)
+    monkeypatch.setattr(chat_settings, "_research_order", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_enabled", False)
     monkeypatch.setattr(chat_settings, "_delivery_enabled", chat_settings.DEFAULT_DELIVERY_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_enabled", chat_settings.DEFAULT_MORNING_BRIEF_ENABLED)
     monkeypatch.setattr(chat_settings, "_morning_brief_time", chat_settings.DEFAULT_MORNING_BRIEF_TIME)
     monkeypatch.setattr(chat_settings, "_morning_brief_cutoff", None)
+    monkeypatch.setattr(chat_settings, "_morning_brief_task_sections",
+                        chat_settings.DEFAULT_MORNING_BRIEF_TASK_SECTIONS)
     monkeypatch.setattr(persona, "_current", persona.Persona())
     monkeypatch.setattr(persona, "_warned", None)
     monkeypatch.setattr(chat_settings, "_turn_context_enabled", False)
+    monkeypatch.setattr(chat_settings, "_turn_context_explicit", False)
+    monkeypatch.setattr(chat_settings, "_research_order_explicit", False)
+    monkeypatch.setattr(chat_settings, "_delivery_guard_explicit", False)
+    monkeypatch.setattr(chat_settings, "_metrics_explicit", False)
     monkeypatch.setattr(chat_settings, "_timezone", None)
     monkeypatch.setattr(chat_settings, "_reply_language", "zh-CN")
+
+
+def _pre_default_on_switches() -> tuple[tuple[Any, str], ...]:
+    from looper.agents import chat_settings
+    from looper.agents.tiers import state_view
+    from looper.db import ledger
+
+    return ((chat_settings, "DEFAULT_STOP_ENABLED"),
+            (chat_settings, "DEFAULT_RESEARCH_ORDER"), (chat_settings, "DEFAULT_METRICS_ENABLED"),
+            (chat_settings, "DEFAULT_DELIVERY_GUARD_ENABLED"), (chat_settings, "DEFAULT_TURN_CONTEXT_ENABLED"),
+            (state_view, "DEFAULT_ENABLED"), (ledger, "DEFAULT_ENABLED"))
+
+
+@pytest.fixture(autouse=True)
+def _pre_default_on_world(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[Any, str], bool]:
+    """Default-on switches (reply stop, stable context, turn context, research order, delivery guard, ledger, metrics)
+    ship on by default. A test written against the old default (off) sees an empty settings table the way an explicit
+    stored ``false`` made it behave, which the default-on change promises is unchanged. Returns the shipped values;
+    tests of the shipped default use the ``shipped_defaults`` fixture."""
+    shipped: dict[tuple[Any, str], bool] = {}
+    for module, name in _pre_default_on_switches():
+        shipped[(module, name)] = getattr(module, name)
+        monkeypatch.setattr(module, name, False)
+    return shipped
+
+
+@pytest.fixture
+def shipped_defaults(monkeypatch: pytest.MonkeyPatch,
+                     _pre_default_on_world: dict[tuple[Any, str], bool]) -> None:
+    """The default-on switches at their shipped values (an empty settings table turns them on)."""
+    from looper.agents import chat_settings
+
+    for (module, name), value in _pre_default_on_world.items():
+        monkeypatch.setattr(module, name, value)
+    for attr, name in (("_stop_enabled", "DEFAULT_STOP_ENABLED"),
+                       ("_metrics_enabled", "DEFAULT_METRICS_ENABLED"), ("_research_order", "DEFAULT_RESEARCH_ORDER"),
+                       ("_delivery_guard_enabled", "DEFAULT_DELIVERY_GUARD_ENABLED"),
+                       ("_turn_context_enabled", "DEFAULT_TURN_CONTEXT_ENABLED")):
+        monkeypatch.setattr(chat_settings, attr, getattr(chat_settings, name))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1690,3 +1779,114 @@ def _runner_join_bound_is_normal():
     turn.reset_service_shutdown()
     yield
     turn.reset_service_shutdown()
+
+
+def _enclosing_git_toplevel(path: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    return Path(result.stdout.strip()).resolve()
+
+
+def checkout_looper_artifacts(repo_root: Path) -> tuple[dict[str, str], set[str]] | None:
+    """Return ``(refs_under_looper, commits_authored_by_looper_localhost)`` for ``repo_root``, or ``None`` if git
+    cannot be queried (for example on timeout under heavy runner load)."""
+    refs: dict[str, str] = {}
+    commits: set[str] = set()
+    try:
+        ref_run = subprocess.run(
+            ["git", "-C", str(repo_root), "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/looper/"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if ref_run.returncode != 0:
+            return None
+        for line in ref_run.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                refs[parts[0]] = parts[1]
+        log_run = subprocess.run(
+            ["git", "-C", str(repo_root), "log", "--all", "--author=looper@localhost", "--format=%H"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if log_run.returncode != 0:
+            return None
+        commits = {line.strip() for line in log_run.stdout.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return refs, commits
+
+
+_ENCLOSING_CHECKOUT = _enclosing_git_toplevel(Path(__file__).resolve().parents[1])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_step_workspaces_from_enclosing_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from resolving ``step_workspaces`` to the enclosing repository checkout."""
+    if _ENCLOSING_CHECKOUT is None:
+        return
+    from looper.agents import step_workspaces
+
+    def _resolves_to_enclosing_checkout(directory: Path) -> bool:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return False
+        for candidate in (resolved, *resolved.parents):
+            if candidate == _ENCLOSING_CHECKOUT:
+                return True
+            if (candidate / ".git").exists():
+                return False
+        return False
+
+    def _guarded_in_repository(directory: Path) -> bool:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            return False
+        for candidate in (resolved, *resolved.parents):
+            if candidate == _ENCLOSING_CHECKOUT:
+                return False
+            if (candidate / ".git").exists():
+                return True
+        return False
+
+    orig_git = step_workspaces._git
+
+    async def _guarded_git(cwd: str | Path, *args: str, **kwargs: Any) -> Any:
+        if _resolves_to_enclosing_checkout(Path(cwd)):
+            raise AssertionError(
+                f"test invoked step_workspaces._git against the enclosing repository checkout ({_ENCLOSING_CHECKOUT}): "
+                f"git {' '.join(args)}"
+            )
+        return await orig_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(step_workspaces, "_in_repository", _guarded_in_repository)
+    monkeypatch.setattr(step_workspaces, "_git", _guarded_git)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _guard_enclosing_checkout_against_looper_git_artifacts() -> Iterator[None]:
+    """Fail the suite if any test creates a new ``refs/heads/looper/*`` ref or ``looper@localhost`` commit
+    in the checkout the suite ran from."""
+    if _ENCLOSING_CHECKOUT is None:
+        yield
+        return
+    before = checkout_looper_artifacts(_ENCLOSING_CHECKOUT)
+    yield
+    after = checkout_looper_artifacts(_ENCLOSING_CHECKOUT)
+    if before is None or after is None:
+        return
+    before_refs, before_commits = before
+    after_refs, after_commits = after
+    new_refs = sorted(ref for ref, oid in after_refs.items() if before_refs.get(ref) != oid)
+    new_commits = sorted(after_commits - before_commits)
+    assert not new_refs and not new_commits, (
+        f"test suite mutated the enclosing checkout ({_ENCLOSING_CHECKOUT}): "
+        f"new refs/heads/looper/*={new_refs}, new looper@localhost commits={new_commits}"
+    )

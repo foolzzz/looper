@@ -324,15 +324,6 @@ async def manager_of(task_ids: Collection[str], *, pool: asyncpg.Pool | asyncpg.
     return {row["id"]: row["manager_id"] for row in rows}
 
 
-async def project_of(task_ids: Collection[str], *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> dict[str, str]:
-    """The current project of each task (a task that does not exist is left out)."""
-    if not task_ids:
-        return {}
-    pool = pool or get_pool()
-    rows = await pool.fetch("SELECT id, project_id FROM tasks WHERE id = ANY($1::text[])", list(task_ids))
-    return {row["id"]: row["project_id"] for row in rows}
-
-
 async def direct_chat_of(channel_id: str, person: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None
                          ) -> str | None:
     """The direct chat ``person`` (a Lark open_id) talks to the bot ``channel_id`` in, as their latest task asked for
@@ -517,15 +508,21 @@ async def get_task_with_steps(task_id: str, *, pool: asyncpg.Pool | None = None)
 async def delete_task(
     task_id: str,
     *,
-    pool: asyncpg.Pool | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> bool:
     pool = pool or get_pool()
-    await pool.execute("DELETE FROM task_steps WHERE task_id = $1", task_id)
-    await pool.execute("DELETE FROM activity WHERE task_id = $1", task_id)
-    await pool.execute("DELETE FROM task_plans WHERE task_id = $1", task_id)
-    await pool.execute("DELETE FROM agent_sessions WHERE agent_id = $1", planner_agent_id(task_id))
-    result = await pool.execute("DELETE FROM tasks WHERE id = $1", task_id)
-    return result == "DELETE 1"
+    async with _connection(pool) as conn:
+        own = not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            exists = await conn.fetchval("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+            if exists is None:
+                return False
+            await conn.execute("DELETE FROM task_steps WHERE task_id = $1", task_id)
+            await conn.execute("DELETE FROM activity WHERE task_id = $1", task_id)
+            await conn.execute("DELETE FROM task_plans WHERE task_id = $1", task_id)
+            await conn.execute("DELETE FROM agent_sessions WHERE agent_id = $1", planner_agent_id(task_id))
+            result = await conn.execute("DELETE FROM tasks WHERE id = $1", task_id)
+            return result == "DELETE 1"
 
 
 async def _restore_template_roles(conn: asyncpg.Connection, task_id: str) -> None:
@@ -591,26 +588,19 @@ async def reset_task_for_restart(
     False and runs them after committing.
     """
     pool = pool or get_pool()
-    if expected_status is None:
-        if not keep_steps:
-            async with pool.acquire() as conn, conn.transaction():
-                await _clear_restart_plan(conn, task_id)
-        result = await pool.execute(_RESET_FOR_RESTART, task_id)
-        if notify:
-            await _task_ended(task_id)  # the previous attempt's explorers end with it, however briefly it is `pending`
-        return result == "UPDATE 1"
-
     async with _connection(pool) as conn:
         own = not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
-            current = await conn.fetchval(
-                "SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE", task_id)
-            if current != expected_status:
+            row = await conn.fetchrow("SELECT status FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+            if row is None or (expected_status is not None and row["status"] != expected_status):
                 updated = False
             else:
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
-                result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
+                if expected_status is None:
+                    result = await conn.execute(_RESET_FOR_RESTART, task_id)
+                else:
+                    result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
                 updated = result == "UPDATE 1"
         if updated and notify and own:
             await _task_ended(task_id)

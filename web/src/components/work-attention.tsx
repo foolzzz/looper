@@ -217,37 +217,49 @@ export function WorkAttention({ hidden = false }: { hidden?: boolean }) {
   const nothing = phase === "ready" && sections.length > 0 && summary?.total === 0
     && sections.every((section) => section.state === "ok" && section.count === 0);
 
+  const collapsed = phase === "off" || phase === "unsupported";
+
   return (
     <aside
       aria-label="需要你处理"
+      data-attention-collapsed={collapsed ? "true" : undefined}
       hidden={hidden || undefined}
       inert={hidden || undefined}
       className={hidden
         ? "hidden"
-        : "flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0"}
+        : collapsed
+          ? "shrink-0 w-full border-t border-border xl:w-auto xl:max-w-xs xl:flex-none xl:border-l xl:border-t-0"
+          : "flex min-h-0 w-full flex-1 flex-col overflow-y-auto border-t border-border xl:w-80 xl:flex-none xl:shrink-0 xl:border-l xl:border-t-0"}
     >
-      <div className="space-y-3 p-4">
-        <h2 className="text-sm font-semibold">需要你处理</h2>
-        {phase === "loading" && !summary && (
-          <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-            正在读取待办…
+      {collapsed ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+          <h2 className="text-xs font-semibold text-muted-foreground">需要你处理</h2>
+          <p role="status" className="text-xs text-muted-foreground">
+            {phase === "off" ? "待办汇总未开启" : "此服务器尚不支持待办汇总"}
           </p>
-        )}
-        {phase === "off" && <p role="status" className="text-sm text-muted-foreground">待办汇总未开启</p>}
-        {phase === "unsupported" && <p role="status" className="text-sm text-muted-foreground">此服务器尚不支持待办汇总</p>}
-        {phase === "error" && (
-          <div role="alert" className="space-y-2 text-sm text-destructive [overflow-wrap:anywhere]">
-            <p>待办读取失败</p>
-            {error && <p>{text(error)}</p>}
-            <Button type="button" variant="outline" size="sm" onClick={retry}>重试</Button>
-          </div>
-        )}
-        {nothing && <p role="status" className="text-sm text-muted-foreground">暂时没有需要你处理的事</p>}
-        {phase !== "off" && phase !== "unsupported" && sections.map((section) => (
-          <SectionView key={section.kind} section={section} onRetry={retry} />
-        ))}
-      </div>
+        </div>
+      ) : (
+        <div className="space-y-3 p-4">
+          <h2 className="text-sm font-semibold">需要你处理</h2>
+          {phase === "loading" && !summary && (
+            <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+              正在读取待办…
+            </p>
+          )}
+          {phase === "error" && (
+            <div role="alert" className="space-y-2 text-sm text-destructive [overflow-wrap:anywhere]">
+              <p>待办读取失败</p>
+              {error && <p>{text(error)}</p>}
+              <Button type="button" variant="outline" size="sm" onClick={retry}>重试</Button>
+            </div>
+          )}
+          {nothing && <p role="status" className="text-sm text-muted-foreground">暂时没有需要你处理的事</p>}
+          {sections.map((section) => (
+            <SectionView key={section.kind} section={section} onRetry={retry} />
+          ))}
+        </div>
+      )}
     </aside>
   );
 }

@@ -136,11 +136,12 @@ def test_release_workflows_test_the_head_before_publication():
 
     release = yaml.load((workflows / "release.yml").read_text(), Loader=yaml.BaseLoader)
     assert release["permissions"]["actions"] == release["permissions"]["pull-requests"] == "read"
-    steps = release["jobs"]["release"]["steps"]
-    tag_check = next(index for index, step in enumerate(steps) if step.get("name") == "Check the tag")
-    gate_step = steps[tag_check + 1]
-    assert "if" not in gate_step and "continue-on-error" not in gate_step
-    assert gate_step["run"] == 'python scripts/release/check_installed_tests.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
+    for job_name in ("release", "prepare"):
+        steps = release["jobs"][job_name]["steps"]
+        tag_check = next(index for index, step in enumerate(steps) if step.get("name") == "Check the tag")
+        gate_step = steps[tag_check + 1]
+        assert "if" not in gate_step and "continue-on-error" not in gate_step
+        assert _trusted_gate_run(gate_step["run"]), job_name
 
 
 @pytest.mark.parametrize("branch", ["codex/release-1.2.3", "Codex/Release-1.2.3", "codex/feature"])
@@ -155,10 +156,17 @@ def test_release_branch_matches_installed_workflow(branch):
 
 
 _GATE_NAME = "Require installed runtime tests at the release PR head"
-_GATE_RUN = (
-    'python scripts/release/check_installed_tests.py '
-    '"$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"'
-)
+_TRUSTED_GATE = "release-tools/scripts/release/check_installed_tests.py"
+_GATE_MISSING = "cannot read scripts/release/check_installed_tests.py from the workflow revision"
+_GATE_NO_FALLBACK = "refusing to fall back to the tag checkout"
+
+
+def _trusted_gate_run(run: str) -> bool:
+    if f'script="{_TRUSTED_GATE}"' not in run or 'python "$script"' not in run:
+        return False
+    if _GATE_MISSING not in run or _GATE_NO_FALLBACK not in run:
+        return False
+    return re.search(r"python3?\s+scripts/release/check_installed_tests\.py", run) is None
 _STATUS_CALLS = ("always()", "failure()", "cancelled()")
 _SUCCESS_NEED = re.compile(r"^needs\.([A-Za-z0-9_-]+)\.result == 'success'$")
 
@@ -220,7 +228,7 @@ def _has_gate(job):
     for step in job.get("steps") or []:
         if (
             step.get("name") == _GATE_NAME
-            and step.get("run") == _GATE_RUN
+            and _trusted_gate_run(str(step.get("run") or ""))
             and "if" not in step
             and "continue-on-error" not in step
         ):
@@ -268,7 +276,7 @@ def _assert_gate_follows_the_tag_check(job):
     tag_at = names.index("Check the tag")
     gate = steps[tag_at + 1]
     assert gate["name"] == _GATE_NAME
-    assert gate["run"] == _GATE_RUN
+    assert _trusted_gate_run(gate["run"])
     assert "if" not in gate and "continue-on-error" not in gate
     body_at = names.index("Check the release body")
     assert tag_at + 1 < body_at

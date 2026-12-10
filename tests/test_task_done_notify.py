@@ -91,7 +91,7 @@ class TestTheNotice:
         assert (len(delivery) > 600) is long
         if long:
             assert len(delivery) == 709
-        summary = '## Delivered\n' + 'Result ' * 100 + '\n\n## Details\nDetails\n\n' + delivery
+        summary = '## Delivered\n' + 'Result ' * 600 + '\n\n## Details\nDetails\n\n' + delivery
         envelope = _status('task-n1', status, summary)
         envelope.payload['delivery_summary'] = delivery
         (passed,) = _passed_on(router, envelope)
@@ -108,7 +108,7 @@ class TestTheNotice:
         _task(router, channel="channel-telegram", notify=TELEGRAM_CHAT)
         (passed,) = _passed_on(router, _status("task-n1", "completed", FINAL_RESULT))
         assert Notice.from_payload(passed["notice"]) == Notice(NotifyChannel.TELEGRAM, TELEGRAM_CHAT, (
-            "✅ 任务完成 · 给 calc 加上除法\n## Delivered\ncalc.py with add and its tests\n"
+            f"✅ 任务完成 · 给 calc 加上除法\n{FINAL_RESULT}\n"
             f"{DASHBOARD}/#tasks/task-n1"), channel_id="channel-telegram")
 
     @pytest.mark.parametrize("target", [LARK_USER])
@@ -121,9 +121,8 @@ class TestTheNotice:
         notice = Notice.from_payload(passed["notice"])
         assert notice is not None and (notice.channel, notice.target) == (NotifyChannel.LARK, target)
         link = f"{DASHBOARD}/#tasks/task-n1"
-        assert notice.text == ("❌ 任务失败 · 给 calc 加上除法\n## Why it ended\n"
-                               f"A step failed and the Planner could not go on.\n[{link}]({link})")
-        assert notice.text.count("任务失败") == 1 and "## Done" not in notice.text
+        assert notice.text == f"❌ 任务失败 · 给 calc 加上除法\n{note}\n[{link}]({link})"
+        assert notice.text.count("任务失败") == 1
 
     @pytest.mark.parametrize(("title", "goal_id", "name"), [
         ("给 calc 加上除法", "calc-division", "给 calc 加上除法"),
@@ -437,10 +436,13 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
         channel._bus = bus
         channel._running = True
         notice_delivered = asyncio.Event()
+        first_reply_delivered = asyncio.Event()
         real_deliver = channel.deliver
 
         async def deliver(envelope: MessageEnvelope) -> Any:
             receipt = await real_deliver(envelope)
+            if envelope.message_type is MessageType.AGENT_REPLY:
+                first_reply_delivered.set()
             if envelope.message_type is MessageType.CHAT_NOTICE:
                 notice_delivered.set()
             return receipt
@@ -463,6 +465,7 @@ def _run_a_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner_claude:
         pumping = asyncio.ensure_future(pump())
         await say("build calc", 1)
         await h.until(lambda: agent_db.store.ready)
+        await asyncio.wait_for(first_reply_delivered.wait(), timeout=30)
         await say("开始", 2)
         await h.until(lambda: router._tasks and not router._planners
                       and next(iter(router._tasks.values())).status == "completed", timeout=30)
@@ -508,7 +511,7 @@ def test_a_lark_task_ends_with_one_markdown_notice_after_its_progress(
     link = f"{DASHBOARD}/#tasks/{task_id}"
     # The notice is the task's last message, after every progress message, sent once and as Markdown.
     assert sends[-1][-4:] == ["--user-id", OPEN_ID, "--markdown",
-                              f"✅ 任务完成 · 给 calc 加上加法\n## Delivered\ncalc.py with add and its tests\n[{link}]({link})"]
+                              f"✅ 任务完成 · 给 calc 加上加法\n{FINAL_RESULT}\n[{link}]({link})"]
     progress = [i for i, argv in enumerate(sends) if argv[-1].startswith("进度更新")]
     assert progress and all(argv[-1] != sends[-1][-1] for argv in sends[:-1])
     assert any(argv[-1].startswith("任务已分解为 1 个步骤") for argv in sends if "--chat-id" in argv)
@@ -536,11 +539,14 @@ def test_a_lark_group_task_is_answered_and_told_in_the_group(
     # Each message was seen at once, and its status message and answer reply to it.
     assert sorted(argv[6] for argv in calls if argv[:3] == ["im", "reactions", "create"]) == ["om_in1", "om_in2"]
     replies = [argv for argv in calls if "+messages-reply" in argv]
-    assert {argv[5] for argv in replies} == {"om_in1", "om_in2"}
-    assert [argv[6] for argv in replies] == ["--text", "--markdown", "--text", "--markdown"]
+    assert [argv[5] for argv in replies] == ["om_in1", "om_in2"]
+    assert [argv[6] for argv in replies] == ["--text", "--text"]
+    # Single-bubble finalization: each turn's status reply is edited in place with the final Markdown answer.
+    edits = [argv for argv in calls if "+messages-edit" in argv and argv[6] == "--markdown"]
+    assert [argv[5] for argv in edits] == ["om_r0001", "om_r0002"]
     # The answers show the group the question whether to start the task, never its configuration; once it started,
     # nothing is added.
-    answers = {argv[5]: argv[7] for argv in replies if argv[6] == "--markdown"}
+    answers = {"om_in1": edits[0][7], "om_in2": edits[1][7]}
     assert answers["om_in1"].endswith(f"\n\n{GROUP_START_QUESTION}")
     assert not any(word in answer for answer in answers.values()
                    for word in ("任务已创建", "- 目录：", "- 项目：", "- Planner：", START_QUESTION))
@@ -573,7 +579,7 @@ def test_a_telegram_task_ends_with_one_notice_after_its_progress(tmp_path: Path,
     ((task_id, chat),) = _run_a_task(tmp_path, monkeypatch, planner_claude, agent_db, telegram, say).items()
     assert chat == NotifyTarget(TargetKind.CHAT, "7")
     texts = [sent["text"] for sent in bot.sent]
-    assert texts[-1] == f"✅ 任务完成 · 给 calc 加上加法\n## Delivered\ncalc.py with add and its tests\n{DASHBOARD}/#tasks/{task_id}"
+    assert texts[-1] == f"✅ 任务完成 · 给 calc 加上加法\n{FINAL_RESULT}\n{DASHBOARD}/#tasks/{task_id}"
     assert bot.sent[-1]["chat_id"] == 7 and bot.sent[-1]["parse_mode"] == "MarkdownV2"
     assert any(text.startswith("进度更新") for text in texts[:-1])
     assert sum("Delivered" in text for text in texts) == 1

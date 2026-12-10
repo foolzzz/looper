@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.claude_cli import ClaudeRunRecorder
 from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
@@ -31,7 +31,7 @@ def _codex_launch() -> Launch:
     profile = ResolvedAgentProfile("profile-codex", "Example Codex", RuntimeSpec(
         "rt-codex", "Codex", "codex", "codex", CodexRuntime.capabilities), model.id, "low",
         resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @pytest.mark.parametrize("message", TRANSPORT_MESSAGES)

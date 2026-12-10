@@ -36,10 +36,10 @@ import { formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 const ROLES: readonly string[] = [
-  "manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_retro", "task_manager"];
-/** The roles another run starts (the advisor's, the leads check's): only their own row chooses their profile, else
- *  their built-in one. */
-const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_retro"];
+  "manager", "planner", "worker", "reviewer", "explorer", "processor", "advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router", "task_manager"];
+/** The roles another run starts (the advisor's, the leads check's, memory drafts): only their own row chooses their
+ *  profile, else their built-in one. */
+const SPAWNED: readonly string[] = ["advisor", "advice_check", "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router"];
 const showsLayer = (role: string) => ROLES.includes(role);
 /** The task Manager has a profile layer but no role configuration row that its launch reads (no Enabled switch,
  *  prompt, turns or timeout), so its row is made from the settings, not from `roles.list`. */
@@ -60,8 +60,8 @@ function rank(role: string) {
 // --- The role prompt ---
 
 /** The role prompt: one text, the role layer of the agent's system prompt. */
-function RolePromptEditor({ id, value, onChange, processor, spawned = false, retro = false, outbound = false }: {
-  id: string; value: string; onChange: (v: string) => void; processor: boolean; spawned?: boolean; retro?: boolean; outbound?: boolean;
+function RolePromptEditor({ id, value, onChange, processor, spawned = false, retro = false, memoryDraft = false, explorer = false, outbound = false }: {
+  id: string; value: string; onChange: (v: string) => void; processor: boolean; spawned?: boolean; retro?: boolean; memoryDraft?: boolean; explorer?: boolean; outbound?: boolean;
 }) {
   const lineCount = value.split("\n").length;
 
@@ -84,6 +84,14 @@ function RolePromptEditor({ id, value, onChange, processor, spawned = false, ret
           </>
         ) : retro ? (
           <>This role reads only a finished task journal and same-project lessons, then replies privately with evidenced lessons.</>
+        ) : memoryDraft ? (
+          <>This role runs privately with no tools to draft a memory note from the supplied context.</>
+        ) : explorer ? (
+          <>
+            This text is the role layer for read-only local project exploration. At launch Looper replaces the
+            runtime&apos;s own prompt with this prompt and the exploration request; a run&apos;s history page shows
+            that whole prompt.
+          </>
         ) : spawned ? (
           <>
             This text is the role layer. At launch Looper follows it with the reply format, in place of the
@@ -269,8 +277,30 @@ function RoleConfigForm({
           <p className="text-[11px] text-muted-foreground">
             {config.role === "memory_retro"
               ? "It reads the finished task journal in an empty directory and can only reply. Its Agent Profile needs a runtime that can run without tools."
+              : config.role === "memory_draft"
+              ? "It runs privately in an empty directory to draft a memory note and can only reply. Its Agent Profile needs a runtime that can run without tools."
+              : config.role === "chat_router"
+              ? "It runs privately in an empty directory to route an ambiguous multi-manager chat message and can only reply. Its Agent Profile needs a runtime that can run without tools."
               : <>It sees only the Planner&apos;s request, in an empty directory, and can only reply. Its Agent Profile needs
                 a runtime that can run without tools; a project turns consults on in its settings (Advisor).</>}
+          </p>
+        </div>
+      ) : config.role === "explorer" ? (
+        <div className="space-y-1">
+          <span className="text-xs font-medium text-muted-foreground">Permissions</span>
+          <p className="text-sm">Read-only local exploration: read-only workspace tools, no file edits, no MCP or web tools</p>
+          <p className="text-[11px] text-muted-foreground">
+            Runs in a fresh local-reading session without MCP servers, web tools or native subagents. Its Agent Profile
+            needs a runtime that enforces read-only mode.
+          </p>
+        </div>
+      ) : config.role === "planner" ? (
+        <div className="space-y-1">
+          <span className="text-xs font-medium text-muted-foreground">Permissions</span>
+          <p className="text-sm">Read-only orchestration: plans tasks and delegates file changes to Workers</p>
+          <p className="text-[11px] text-muted-foreground">
+            Plans and decides steps without modifying files directly; file edits are carried out by Workers. Its
+            runtime enforces read-only tools where supported, and Looper checks the workspace after each turn.
           </p>
         </div>
       ) : (
@@ -281,8 +311,8 @@ function RoleConfigForm({
             <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">--dangerously-skip-permissions</code>
           </p>
           <p className="text-[11px] text-muted-foreground">
-            The same for every Looper agent with tools; the role prompt says what this agent is for. Lark and
-            Telegram pass on only the senders listed in Settings → Channels.
+            Full workspace tool access for this role; the role prompt says what this agent is for. Lark and Telegram
+            pass on only the senders listed in Settings → Channels.
           </p>
         </div>
       )}
@@ -310,6 +340,8 @@ function RoleConfigForm({
         processor={config.role === "processor"}
         spawned={SPAWNED.includes(config.role)}
         retro={config.role === "memory_retro"}
+        memoryDraft={config.role === "memory_draft"}
+        explorer={config.role === "explorer"}
         outbound={config.role === "outbound_check"}
       />
 
@@ -336,16 +368,19 @@ function RoleConfigForm({
 // --- The page ---
 
 /** What each role does, in a few words, on its row. */
-const ROLE_JOBS: Record<AgentRole, string> = {
+const ROLE_JOBS: Record<string, string> = {
   manager: "talks with you and creates tasks",
   planner: "plans each task and decides every step",
   worker: "carries out one step",
   reviewer: "checks a step's result",
+  explorer: "reads a project without changing it (read-only local tools)",
   processor: "turns messages others wrote into what its instructions ask, with no tools",
   advisor: "answers the Planner's checked request about a hard step, with no tools",
   advice_check: "checks the Planner's request before it goes to the advisor, with no tools",
   leads_check: "checks each extracted lead and intent against its messages before it is stored, with no tools",
-  memory_retro: "distills evidenced project lessons after tasks finish, with no tools; choose an explicit profile",
+  memory_draft: "drafts a memory note in a private run, with no tools",
+  memory_retro: "distills evidenced project lessons after tasks finish, with no tools",
+  chat_router: "routes an ambiguous multi-manager chat message in a private run, with no tools",
   outbound_check: "只读动作及触发上下文，不带工具；判断是否由操作者要求",
 };
 
@@ -380,10 +415,10 @@ function sharedSummary(effective: EffectiveSettings, roles: number, registry: Re
 function roleSummary(role: string, effective: EffectiveSettings | undefined, registry: Registry | null) {
   const parts = [role === "task_manager"
     ? "runs one task's resident for the operator, on Claude Code"
-    : ROLE_JOBS[role as AgentRole]];
+    : ROLE_JOBS[role] ?? ""].filter(Boolean);
   if (effective) {
     const own = effective.profile.source === "role";
-    const from = own ? "own" : role === "task_manager" || SPAWNED.includes(role) ? "built-in" : "shared";
+    const from = own ? "own" : role === "task_manager" || role === "explorer" || SPAWNED.includes(role) ? "built-in" : "shared";
     parts.push(`${effectiveProfileText(effective, registry)} (${from})`);
     const cannot = cannotRun(role, effective, registry);
     if (cannot) parts.push(cannot);
@@ -414,6 +449,7 @@ export function RolesSection({ sub }: { sub: string }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<{ role: string; text: string } | null>(null);
+  const [systemWarnings, setSystemWarnings] = useState<SettingWarning[]>([]);
   const [roleWarnings, setRoleWarnings] = useState<{ role: string; warnings: SettingWarning[] } | null>(null);
   // A link to a row (an Agent Profile's "used by") opens it, also while the page is showing.
   const row = useCollapsibleRows(sub.split("/")[0], !loading);
@@ -487,30 +523,53 @@ export function RolesSection({ sub }: { sub: string }) {
             id={`roles-${SHARED}`}
             {...row(SHARED)}
             name="Shared defaults"
-            summary={sharedSummary(settings.system.effective, configs.filter((c) => !SPAWNED.includes(c.role)).length, registry)}
+            summary={sharedSummary(settings.system.effective, configs.filter((c) => !SPAWNED.includes(c.role) && c.role !== "explorer").length, registry)}
           >
-            {(marks) => (
-              <LayerSettingsForm
-                idPrefix="roles-system"
-                layer="system"
-                roles={[...TOOL_ROLES]}
-                values={settings.system.values}
-                effective={settings.system.effective}
-                limits={settings.limits}
-                onDirtyChange={marks.layer}
-                onSave={async (changes) => {
-                  const next = await updateSystemSettings(changes);
-                  setSettings(next);
-                  return next.system.values;
-                }}
-                harnessHint={
-                  <>
-                    Every agent&apos;s working principles, boundaries and tone, placed before its role prompt. Empty: the
-                    built-in harness.
-                  </>
-                }
-              />
-            )}
+            {(marks) => {
+              const processorEffective = roleLayer(settings, "processor")?.effective;
+              const processorInheritedMismatch =
+                processorEffective && processorEffective.profile.source === "system"
+                  ? cannotRun("processor", processorEffective, registry)
+                  : null;
+              return (
+                <div className="space-y-3">
+                  {systemWarnings.length > 0 && <SettingWarnings warnings={systemWarnings} />}
+                  {systemWarnings.length === 0 && processorInheritedMismatch && (
+                    <div role="status" className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+                      <p className="font-medium">Processor inherits this shared default, which {processorInheritedMismatch}.</p>
+                      <p className="mt-1 text-muted-foreground">
+                        Set a separate Agent Profile on{" "}
+                        <a href="#settings/roles/processor" className="text-primary underline-offset-2 hover:underline">
+                          Processor
+                        </a>{" "}
+                        if you use subscriptions or lead extraction.
+                      </p>
+                    </div>
+                  )}
+                  <LayerSettingsForm
+                    idPrefix="roles-system"
+                    layer="system"
+                    roles={[...TOOL_ROLES]}
+                    values={settings.system.values}
+                    effective={settings.system.effective}
+                    limits={settings.limits}
+                    onDirtyChange={marks.layer}
+                    onSave={async (changes) => {
+                      const next = await updateSystemSettings(changes);
+                      setSettings(next);
+                      setSystemWarnings(next.warnings ?? []);
+                      return next.system.values;
+                    }}
+                    harnessHint={
+                      <>
+                        Every agent&apos;s working principles, boundaries and tone, placed before its role prompt. Empty: the
+                        built-in harness.
+                      </>
+                    }
+                  />
+                </div>
+              );
+            }}
           </CollapsibleRow>
         )}
 
@@ -547,17 +606,12 @@ export function RolesSection({ sub }: { sub: string }) {
                         <div>
                           <h3 id={`role-layer-${config.role}`} className="text-xs font-semibold">Overrides for this role</h3>
                           <p className="mt-1 text-xs text-muted-foreground">
-                            {config.role === "task_manager"
+                            {config.role === "task_manager" || config.role === "explorer"
                               ? "An empty profile uses this role's built-in profile. The shared defaults do not choose it."
                               : SPAWNED.includes(config.role)
                               ? "Empty fields use this role's built-in defaults: the shared defaults do not apply to it."
                               : "Empty fields use the shared defaults."}
                           </p>
-                          {config.role === "memory_retro" && layer.effective.profile.source === "builtin" && (
-                            <p className="mt-1 text-xs text-warning">
-                              No built-in model is selected yet. Choose an Agent Profile for this role before running retrospectives.
-                            </p>
-                          )}
                         </div>
                         {runs}
                       </div>

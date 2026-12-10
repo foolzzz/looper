@@ -310,5 +310,85 @@ describe("Work page shell", () => {
     expect(name).toBeTruthy();
     expect(host.querySelector(`#${name}`)!.textContent).toBe("查找任务");
   });
+
+  it("caches task_conversations/get across task switches without flashing availability check", async () => {
+    handler = (url, method, body) => {
+      if (url.includes("task_conversations/get")) {
+        return { status: 200, body: { status: "ok", result: { enabled: true, manager_answers: false } } };
+      }
+      return workHandler(url, method, body);
+    };
+    function Switcher() {
+      const [sub, setSub] = useState("task/t-b1");
+      return (
+        <>
+          <button type="button" onClick={() => setSub("task/t-a1")}>切换到 A</button>
+          <WorkPage sub={sub} onNavigate={setSub} />
+        </>
+      );
+    }
+    await render(<Switcher />);
+    expect(calls.filter(c => c.url.includes("task_conversations/get"))).toHaveLength(1);
+    expect(host.textContent).not.toContain("正在检查对话可用性");
+
+    const switchBtn = [...host.querySelectorAll("button")].find(b => b.textContent === "切换到 A")!;
+    await act(async () => { switchBtn.click(); });
+    // Even before async effects settle, switching tasks reuses the cached global mode without flashing.
+    expect(host.textContent).not.toContain("正在检查对话可用性");
+    await settle();
+    expect(calls.filter(c => c.url.includes("task_conversations/get"))).toHaveLength(1);
+    expect(host.querySelector('[aria-label="当前任务"] h1')?.textContent).toBe("Alpha wait");
+  });
+
+  it("loads WorkTaskManagerModel snapshot in task mode and degrades silently on read failure", async () => {
+    vi.stubGlobal("matchMedia", vi.fn(() => ({
+      matches: true,
+      media: "",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
+    let failProfile = false;
+    handler = (url, method, body) => {
+      if (url.includes("task_conversations/get")) {
+        return { status: 200, body: { status: "ok", result: { enabled: true, manager_answers: true } } };
+      }
+      if (url.includes("operator_chat/messages")) {
+        return { status: 200, body: { status: "ok", result: { messages: [], has_more: false, next_before: null, turn_state: "idle" } } };
+      }
+      if (url.includes("task_manager_profile_get")) {
+        if (failProfile) return { status: 500, body: { status: "error", error: { code: "internal", message: "boom" } } };
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              task_id: body.task_id,
+              override_profile_id: "profile-opus",
+              effective: { profile_id: "profile-opus", model: "claude-opus", runtime: "claude_code", provider: "anthropic", effort: null },
+              source: "task",
+              choices: [
+                { profile_id: "profile-opus", label: "Opus", model: "claude-opus", runtime: "claude_code" },
+              ],
+            },
+          },
+        };
+      }
+      return workHandler(url, method, body);
+    };
+
+    await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
+    const section = host.querySelector('[aria-label="任务管家模型"]');
+    expect(section).not.toBeNull();
+    expect(section?.textContent).toContain("claude-opus");
+
+    // On profile fetch failure, WorkPage degrades silently without rendering an error alert.
+    failProfile = true;
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
+    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    expect(host.textContent).not.toContain("boom");
+  });
 });
 

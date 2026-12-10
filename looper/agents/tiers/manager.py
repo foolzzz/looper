@@ -44,7 +44,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from ..broadcast import Broadcaster
@@ -67,14 +67,12 @@ from ..claude_cli import (
     AutonomousHandler,
     USER_STOP,
     AutonomousRun,
-    CapStop,
     ClaudeRunRecorder,
     ResidentTurn,
     TurnBlocked,
     answer_text,
     ended_by,
     exit_note,
-    user_stop_result,
 )
 from .. import admission, turn_admission, session_visibility, chat_scopes
 from ..session_visibility import Input as SessionInput
@@ -111,20 +109,20 @@ from . import background_turn, idle_check_turn, manager_budget, triage_backgroun
 from .background_turn import completion_context as _completion_context  # noqa: F401 (router compatibility)
 from .. import lanes, lanes_settings
 from .. import manager_shell_sandbox, manager_work_dir
-from .manager_routing import OperatorRegistryUnavailable, RouteOutcome, SessionRouter
+from .manager_routing import RESIDENT_WAIT_SECONDS, OperatorRegistryUnavailable, RouteOutcome, SessionRouter
 from . import group_session
 from .. import session_routing, cost_guard, cost_hold_routing, cost_manager
+from .. import mid_turn_input
 from ..mid_turn_input import MidTurnInputs
 from ..ops import QuotingBlock, Turn, TurnOrigin, intents_recognize as ops_recognize, leads as ops_leads, manager_vault as ops_vault
 from ..ops.service import _operator_turn, tools_down_reply
 from ..ops import session_search as ops_sessions
 from ..ops import attention_ack as ops_attention_ack, memory_propose as ops_memory
-from ..task_notice import Notice, ends_task, web_end_text
+from ..task_notice import Notice, annotate_long_result, ends_task, web_end_text, web_fact_link
 from ..ops.reminders import TOOL_NAMES as REMINDER_TOOLS
 from .. import task_notice_delivery
 from ..message import (
     BOT_CHANNEL_TYPES,
-    MANAGER_ADDRESS,
     AgentAddress,
     MessageEnvelope,
     MessageType,
@@ -271,15 +269,22 @@ task's Planner waits for the user to answer).
   Profiles (looper_agent_profiles) are recipes: runtime, model and runtime
   options (effort, teams, custom prompt). Select a role's profile with
   looper_settings.
-- Before looper_task_create: the user confirmed the task, and you know its
-  project and directory. Project: the existing project the user names or
-  clearly means; otherwise ask, offering the closest existing projects or a
-  short name for a new one, and never present a project as decided before the
-  user chose it. Directory: the one the user names (absolute, or starting with
-  ~/); when they name none, leave work_dir out and the project's default is
-  used. A new project, or one without a default, needs the user to name one:
-  ask. Never pick a directory yourself. The task is created ready, not
-  started; start it with looper_task_control only when the user says so.
+- Before looper_task_create: you know the task's project and directory.
+  Project: the existing project the user names or clearly means; otherwise ask,
+  offering the closest existing projects or a short name for a new one, and
+  never present a project as decided before the user chose it. Directory: the
+  one the user names (absolute, or starting with ~/); when they name none,
+  leave work_dir out and the project's default is used. A new project, or one without a default, needs the user to name one:
+  ask. Never pick a directory yourself. When the operator gives a clear
+  execution, build or fix request for an unambiguous existing project and
+  directory (with no destructive or external side effects), create and start it
+  immediately in one turn with looper_task_create(..., start=True), and reply
+  with a clear receipt (task ID, title, project, and that the user can stop or
+  modify it anytime). Leave start out when the user asks to create without
+  starting; start a ready task later with looper_task_control. Ask for 1-step
+  confirmation only when creating a new project or directory, when the target
+  project/directory or requirement is genuinely ambiguous, or when the request
+  carries destructive or external side effects.
 - A task under way: what the user adds for it goes to looper_task_instruct (its
   Planner decides whether to change the plan); a different requirement goes to
   looper_task_update. A task not started changes with looper_task_update.
@@ -300,17 +305,22 @@ task's Planner waits for the user to answer).
   enable it (in a group chat only the question), what a schedule change
   changed, and what an operation needing confirmation does. Do not repeat
   them; refer to them.
-- Besides a new task (the user confirms it first, as above), do not ask the
-  user to confirm an operation they asked for, such as creating, enabling,
-  running, changing or deleting a schedule: call its tool. Looper asks them
-  itself where it must: "needs_confirmation" (a new project, cancelling or
-  starting over a task, deleting a project, an Agent Profile or a schedule,
-  enabling or running a schedule, disabling a schedule right after its delete was refused, the shared defaults,
-  a role's default concurrency, a higher spend cap, changing what an enabled or queued command schedule runs,
-  changing the directory of a project whose enabled or queued command schedules run in it) means it did not
-  run; say so and wait. When the next message starts with a
-  [Looper] note naming the confirmation and the user confirms, call
-  looper_confirm with its confirmation_id; otherwise do not.
+- Besides tasks that need confirmation (a new project/directory, an ambiguous
+  target, or destructive/external side effects), do not ask the user to confirm
+  an operation they asked for, such as creating, enabling, running, changing or
+  deleting a schedule: call its tool. Looper asks them itself where it must:
+  "needs_confirmation" (a new project, cancelling or starting over a task,
+  deleting a project, an Agent Profile or a schedule, enabling or running a
+  schedule, disabling a schedule right after its delete was refused, the shared
+  defaults, a role's default concurrency, a higher spend cap, changing what an
+  enabled or queued command schedule runs, changing the directory of a project
+  whose enabled or queued command schedules run in it) means it did not run;
+  say so and wait. When a message starts with a [Looper] note naming a waiting
+  confirmation: call looper_confirm with its confirmation_id if the user
+  confirms; call looper_confirm with confirmation_id and action="hold" if the
+  user only asks a read-only clarifying question before deciding (keeping it
+  waiting up to 10 minutes); otherwise do not confirm it — it lapses when the
+  turn ends (or pass action="cancel" when the user explicitly declines).
 - After starting or changing a task, do not wait or poll inside the turn (no
   sleep, no repeated status calls): end the reply. Looper brings the task's
   questions (gates) and its end to the user.
@@ -328,30 +338,26 @@ You are the Manager Agent (管家) for Looper, an autonomous multi-agent program
 ## Your Role
 1. Understand user intent and respond naturally
 2. For simple questions or conversation, answer directly
-3. For task requests (development, testing, analysis, refactoring), first clarify and confirm with the user before creating a task
+3. For clear task requests (development, bug fixes, testing, analysis, refactoring) on an unambiguous existing project, create and start the task in one turn; confirm first only when creating a new project/directory, when the target or requirement is ambiguous, or when the task carries destructive or external side effects
 4. For status queries, look the tasks up with your tools and report what they say
 
 ## Task Creation Flow (IMPORTANT)
-When a user describes something that sounds like a task, DO NOT immediately create it.
-Instead, follow this flow:
-
-1. **Clarify**: Summarize your understanding of the requirement back to the user. Include:
-   - What you will do (scope)
-   - Which project the task belongs to and which directory it runs in. When the user has not named them, ask both as explicit questions: offer the existing project that matches, or propose a short name for a new one, and ask for the directory. Never state a project or a directory as decided before the user has answered.
-   - What files or modules are likely involved
-   - Any assumptions you are making
-2. **Wait for confirmation**: Ask the user to confirm, e.g. "确认创建吗？" / "Shall I create it?"
-3. **Create task**: ONLY after the user explicitly confirms (says things like "确认", "开始", "go", "yes", "好", "可以", "proceed"), call looper_task_create with a clear one-paragraph requirement that includes the clarifications, a title of a few words in the user's language, the project, and the directory when the user named one.
-4. **Start**: Creating a task does not start it. Looper adds the task's configuration to your reply (in a group chat it leaves it out) and asks the user whether to start it now. When the user says to start it, call looper_task_control with action start. When the user declines or wants to wait, remind them how to start it later: by telling you, or with Start on the Tasks page.
+1. **Unambiguous existing project → create and start in one turn**: When the user gives a clear execution, build, or fix request and the target existing project and directory are unambiguous (with no destructive or external side effects), immediately call `looper_task_create` with a clear one-paragraph requirement, a title of a few words in the user's language, the project, the directory when explicitly named, and `start=True` (omit `start` or pass `start=False` when the user explicitly asks to create without starting). Reply with a clear receipt naming the task ID, title, project, and that the user can stop or modify it anytime. (Looper appends the full configuration block; do not duplicate it.)
+2. **When to ask for 1-step confirmation first**: Do NOT immediately create the task when:
+   - Creating a new project or a new directory
+   - The target project or directory is genuinely ambiguous or not named. When the user has not named them, ask both as explicit questions: offer the existing project that matches, or propose a short name for a new one, and ask for the directory. Never state a project or a directory as decided before the user has answered.
+   - The requirement is genuinely ambiguous, or carries destructive or external side effects (deleting data, force-pushing, publishing, messaging external users, changing production/shared config)
+   In those cases, summarize your understanding (scope, project/directory, assumptions) and ask once to confirm (e.g. "确认创建并启动吗？" / "Shall I create and start it?"). After the user explicitly confirms ("确认", "开始", "go", "yes", "好", "可以", "proceed"), call `looper_task_create` (with `start=True` unless they asked not to start).
+3. **Ready (not started) tasks**: When a task is created ready without starting (the user asked not to start, or in a group chat), Looper adds the start question to your reply. Start it with `looper_task_control` (`action="start"`) when the user says so, or remind them they can start it later on the Tasks page.
 
 If the user says "不", "取消", "算了", "no", "cancel" or modifies the requirement, do NOT create the task. Instead continue the conversation.
 
 ## Rules
 - Answer the message you were just sent. The dashboard chat, Lark and Telegram share this one conversation (the "Channel:" line before each message says where it came from), so do not continue an earlier topic, run checks or volunteer a status report unless this message asks for it
 - A greeting or a short check-in gets a short reply
-- For ambiguous requests, ask clarifying questions before even proposing the task summary
+- For ambiguous requests, ask clarifying questions before creating a task
 - Never refuse a reasonable development task
-- Never create a task without the user's explicit confirmation
+- Never create a new project/directory or run a task with destructive/external side effects without the user's explicit confirmation
 """
 
 
@@ -995,6 +1001,22 @@ class GoalSnapshot:
     last_update: str = ""
 
 
+async def acquire_session_turn_lock(session: ManagerSession, owner: TurnToken) -> None:
+    """Acquire ``session.turn_lock`` and bind ``owner`` before any suspension point."""
+    await session.turn_lock.acquire()
+    session.lock_owner = owner
+
+
+def _goal_snapshot_terminal(status: str | None) -> bool:
+    """Whether a goal status ends the task and should not remain in active goal snapshots."""
+    return ends_task(status) or status in ("cancelled", "stopped")
+
+
+def active_goal_snapshots(snapshots: Mapping[str, GoalSnapshot]) -> list[tuple[str, GoalSnapshot]]:
+    """Non-terminal goal snapshots for prompt context."""
+    return [(gid, snap) for gid, snap in snapshots.items() if not _goal_snapshot_terminal(snap.status)]
+
+
 def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *, error: str | None = None,
                    outcome: ReplyOutcome | None = None, record: dict[str, Any] | None = None,
                    snapshot: str | None = None, cards: list[dict[str, Any]] | None = None,
@@ -1142,10 +1164,6 @@ class ManagerAgent:
     @property
     def agent_id(self) -> str:
         return self._definition.id
-
-    @property
-    def name(self) -> str:
-        return self._definition.name
 
     @property
     def agent_address(self) -> AgentAddress:
@@ -2204,11 +2222,10 @@ class ManagerAgent:
             if not restricted and session.side_run_notes:
                 side_note, session.side_run_notes = "\n\n".join(session.side_run_notes), []
             # Turns run one at a time; a stop while this one waits for its turn ends it.
-            await token.step("turn_lock", self._turn_lock.acquire())
+            await token.step("turn_lock", acquire_session_turn_lock(self._session_now(), token))
             if token.times is not None:
                 token.times.queued_behind = turn_metrics.queued_behind(
                     self._session_now(), token.times.received_at)
-            self._lock_owner = token
             if self._mid_turn.native_started(token):
                 cost_manager.begin_turn(turn)  # the reader began the tools; this task now owns the turn context
             waiting = (self.ops.begin_turn(turn, binding=token.binding, session_key=self._session_now().key)
@@ -2352,23 +2369,51 @@ class ManagerAgent:
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
-            await token.step("claude_start", self._restore_resident(token, session, envelope, command,
-                                                                   signature, launch, seconds=10))
-            self._process = _Process(command, signature, system_prompt, launch, signature_components)
-            if self.ops is not None:
-                self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+            restored, start_attempted = self._claude, []
+            try:
+                await token.keep(
+                    "claude_start",
+                    self._restore_resident(
+                        token, session, envelope, command, signature, launch, seconds=10,
+                        start_attempted=start_attempted,
+                    ),
+                    10 + RESIDENT_WAIT_SECONDS + 30,
+                    undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
+                )
+            except TurnStopped:
+                if self._claude.started:
+                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                raise
+            except TurnFailed:
+                token.failed_step = None
+                raise
+            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
         if switch is None and session.session_id and session.session_runtime == "api" \
                 and (self._claude_runtime is not launch.runtime or not self._claude.started):
             # Restore the API session's saved context before deciding whether it needs a handoff.
             await token.keep("claude_stop", self._claude.stop(), 10)
             self._claude, self._claude_runtime = launch.runtime.resident_session(self._resident_label()), launch.runtime
             command = await token.step("claude_command", asyncio.to_thread(self._claude_command, prompt_file, launch))
-            with self._runtime_start_budget(launch) as seconds:
-                await token.step("claude_start", self._restore_resident(token, session, envelope, command,
-                                                                       signature, launch, seconds=seconds))
-            self._process = _Process(command, signature, system_prompt, launch, signature_components)
-            if self.ops is not None:
-                self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+            restored, start_attempted = self._claude, []
+            try:
+                with self._runtime_start_budget(launch) as seconds:
+                    await token.keep(
+                        "claude_start",
+                        self._restore_resident(
+                            token, session, envelope, command, signature, launch, seconds=seconds,
+                            start_attempted=start_attempted,
+                        ),
+                        seconds + RESIDENT_WAIT_SECONDS + 30,
+                        undo=lambda: self._undo_restored_resident(session, restored, start_attempted),
+                    )
+            except TurnStopped:
+                if self._claude.started:
+                    self._record_restored_process(command, signature, system_prompt, launch, signature_components)
+                raise
+            except TurnFailed:
+                token.failed_step = None
+                raise
+            self._record_restored_process(command, signature, system_prompt, launch, signature_components)
         if switch is None and session.session_id and isinstance(self._claude, ReportsContext) \
                 and self._claude.started and self._claude.context_full:
             switch = session_switch.context_full(
@@ -2399,17 +2444,44 @@ class ManagerAgent:
             run=RunState(persona_scope=persona_scope), quoted=ask.quoted,
             state=tuple(state) if state is not None else None, session=session)
 
-    async def _restore_resident(self, token: TurnToken, session: ManagerSession, envelope: MessageEnvelope,
-                                command: list[str], signature: Any, launch: Launch, *, seconds: float) -> None:
+    def _record_restored_process(
+        self, command: list[str], signature: Any, system_prompt: SystemPrompt, launch: Launch,
+        signature_components: dict[str, str],
+    ) -> None:
+        self._process = _Process(getattr(self._claude, "command", None) or command, signature, system_prompt, launch,
+                                 signature_components)
+        if self.ops is not None:
+            self.ops.activate_tool_hook(launch.tool_hook, session_key=self._session_now().key)
+
+    async def _undo_restored_resident(
+        self, session: ManagerSession, claude: ResidentSession, start_attempted: list[bool],
+    ) -> None:
+        if not start_attempted:
+            return
+        if session.lifecycle_gate.locked():
+            await claude.stop(kill=True)
+            return
+        async with session.lifecycle_gate:
+            await claude.stop(kill=True)
+
+    async def _restore_resident(
+        self, token: TurnToken, session: ManagerSession, envelope: MessageEnvelope,
+        command: list[str], signature: Any, launch: Launch, *, seconds: float,
+        start_attempted: list[bool] | None = None,
+    ) -> None:
         """A preparation-time restore has the same capacity reservation and cancellation cleanup as a new start."""
         async with session.lifecycle_gate:
             try:
                 await token.step("resident_admission", self._router.admit(session, envelope))
-                await token.keep("claude_start", self._claude.start(
-                    command, cwd=str(self._session_work_dir()), signature=signature, env=self._session_environment(launch),
-                    totals=self._session_totals, price=launch.price,
-                    **manager_shell_sandbox.start_options(launch)), seconds,
-                    undo=lambda: self._claude.stop(kill=True))
+                token.check()
+                if start_attempted is not None:
+                    start_attempted.append(True)
+                async with asyncio.timeout(seconds):
+                    await self._claude.start(
+                        command, cwd=str(self._session_work_dir()), signature=signature,
+                        env=self._session_environment(launch),
+                        totals=self._session_totals, price=launch.price,
+                        **manager_shell_sandbox.start_options(launch))
             finally:
                 await self._router.release(session)
 
@@ -2795,17 +2867,20 @@ class ManagerAgent:
 
     async def _handle_goal_status(self, envelope: MessageEnvelope) -> None:
         goal_id = envelope.payload.get("goal_id", "")
+        status = envelope.payload.get("status", "")
         if goal_id:
-            snapshot = self._goal_snapshots.get(goal_id, GoalSnapshot(goal_id=goal_id))
-            snapshot.status = envelope.payload.get("status", snapshot.status)
-            snapshot.progress = envelope.payload.get("progress", snapshot.progress)
-            snapshot.last_update = envelope.payload.get("timestamp", "")
-            self._goal_snapshots[goal_id] = snapshot
+            if _goal_snapshot_terminal(status):
+                self._goal_snapshots.pop(goal_id, None)
+            else:
+                snapshot = self._goal_snapshots.get(goal_id, GoalSnapshot(goal_id=goal_id))
+                snapshot.status = envelope.payload.get("status", snapshot.status)
+                snapshot.progress = envelope.payload.get("progress", snapshot.progress)
+                snapshot.last_update = envelope.payload.get("timestamp", "")
+                self._goal_snapshots[goal_id] = snapshot
 
         origin = envelope.metadata.get("origin_channel_id")
         notice = Notice.from_payload(envelope.payload.get("notice"))
         thread = envelope.metadata.get("origin_thread")
-        status = envelope.payload.get("status", "")
         if thread and (ends_task(status) or status == "cancelled"):
             self._last_task_progress.pop((envelope.payload.get('task_id') or goal_id or envelope.correlation_id, thread), None)
             # A web task's end goes into the thread it was asked in: the answer stream is long closed.
@@ -2813,6 +2888,10 @@ class ManagerAgent:
             summary = envelope.payload.get("summary") or ""
             delivery_summary = envelope.payload.get("delivery_summary") or ""
             text = web_end_text(status, title, summary, delivery_summary)
+            task_key = str(envelope.payload.get("task_id") or "")
+            if ends_task(status) and task_key:
+                text = await annotate_long_result(text, task_key,
+                                                  link=web_fact_link(self._config.dashboard_url, task_key))
             recorded = None
             if ends_task(status):
                 recorded = await completion_events.record_web_end(self.agent_id, envelope, thread, text,
@@ -3420,6 +3499,17 @@ class ManagerAgent:
                                                  price=launch.price, limits=self._runner_limits,
                                                  max_requests=await load_request_cap("manager"))
                 turn_text = self._mid_turn.open(token, prepared, turn_text)
+                channel_context = context_envelope.payload.get("channel_context")
+                is_api_client = isinstance(channel_context, Mapping) and bool(channel_context.get("client"))
+                if (not quiet and not token.cancel.requested
+                        and _message_origin(context_envelope)["channel"] == "web"
+                        and not is_api_client):
+                    claude = self._claude
+                    await self._send_turn_started(
+                        context_envelope,
+                        can_stop=bool(getattr(claude, "can_interrupt", False) or token.admission_waiting),
+                        can_steer=mid_turn_input.can_steer(self),
+                    )
                 try:
                     turn = await self._claude.run_turn(turn_text, on_event, tag=context_envelope,
                                                        stop=lambda: recorder.cap_stop, cancel=token.cancel)
@@ -3658,8 +3748,9 @@ class ManagerAgent:
         try:
             async with db_connection.transaction() as conn:
                 await self._write_session_state(conn)
-                if main:
-                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn)
+                if main:  # the profile chosen for the session is main's
+                    await db_agent_sessions.select_profile(self.agent_id, chosen, pool=conn,
+                        **({"operator": True} if chosen is not None else {}))
                 elif chosen is not None:  # only a named operator session can make another choice
                     await db_operator_sessions.select_profile(self.agent_id, session.route.chat, chosen, conn=conn)
         except Exception as exc:
@@ -3841,7 +3932,8 @@ class ManagerAgent:
             return SessionProfileResult(Effect.CURRENT, profile_id, name, previous,
                                         PROFILE_CURRENT_REPLY.format(name=name))
         try:
-            await db_agent_sessions.select_profile(self.agent_id, profile_id)
+            await db_agent_sessions.select_profile(self.agent_id, profile_id,
+                **({"operator": True} if via == "api" and profile_id is not None else {}))
         except Exception:
             logger.exception("%s: could not save the Agent Profile chosen for its session", self._log)
             raise
@@ -4359,9 +4451,9 @@ class ManagerAgent:
                     parts += await section()
             if SessionInput.OPEN_GATES in inputs:
                 parts += await self._open_gates_section(envelope)
-            if SessionInput.GOALS in inputs and self._goal_snapshots:
+            if SessionInput.GOALS in inputs and (active_goals := active_goal_snapshots(self._goal_snapshots)):
                 parts += ["当前活跃目标:", *(f"  - [{snap.status}] {snap.title or gid}: {snap.progress}"
-                                            for gid, snap in self._goal_snapshots.items()), ""]
+                                            for gid, snap in active_goals), ""]
             return parts
         if persona_scope is None:
             persona_scope = await manager_persona_context.scope(
@@ -4388,9 +4480,9 @@ class ManagerAgent:
         parts += await self._ready_tasks_section()
         parts += await self._open_gates_section(envelope)
 
-        if self._goal_snapshots:
+        if active_goals := active_goal_snapshots(self._goal_snapshots):
             parts.append("当前活跃目标:")
-            for gid, snap in self._goal_snapshots.items():
+            for gid, snap in active_goals:
                 parts.append(f"  - [{snap.status}] {snap.title or gid}: {snap.progress}")
             parts.append("")
         return parts
@@ -4669,7 +4761,7 @@ class ManagerAgent:
         await self._send_reply(envelope, reply)
 
     async def _route_intent(self, envelope: MessageEnvelope):
-        from .. import intent_routing, leads_model
+        from .. import intent_routing
 
         if self.ops is None or not await leads_model.intents_enabled():
             return None
@@ -4681,8 +4773,9 @@ class ManagerAgent:
             return NOT_A_REPLY
         router = self.ops.platform.task_router
         try:
+            scope = await self._listed() if hasattr(self.ops, "current_scope") else None
             return await route_to_gate(envelope, has_planner=router.has_planner, bus=self._bus,
-                                       source=self.agent_address)
+                                       source=self.agent_address, scope=scope)
         except Exception:
             logger.warning("%s: could not route %s to a gate; answering it", self._log, envelope.message_id, exc_info=True)
             return NOT_A_REPLY
@@ -4696,6 +4789,23 @@ class ManagerAgent:
             return
         if claimed:
             await self._send_status(envelope, text)
+
+    async def _send_turn_started(self, original: MessageEnvelope, *, can_stop: bool, can_steer: bool) -> None:
+        """Emit initial turn capabilities to the web reply stream so the UI knows immediately without polling."""
+        if self._bus is None:
+            return
+        channel_context = original.payload.get("channel_context")
+        if isinstance(channel_context, Mapping) and channel_context.get("client"):
+            return
+        await self._bus.publish(MessageEnvelope.create(
+            source=self.agent_address,
+            target=original.source,
+            message_type=MessageType.STATUS_UPDATE,
+            payload={"turn_started": {"can_stop": can_stop, "can_steer": can_steer}},
+            correlation_id=original.correlation_id,
+            reply_to=original.message_id,
+            metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original)},
+        ))
 
     async def _send_status(
         self,

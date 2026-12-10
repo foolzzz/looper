@@ -360,3 +360,58 @@ def test_idle_checks_are_kept_ninety_days(monkeypatch, tmp_path):
             "running", "silent"]
 
     run_scheduled(test, monkeypatch, tmp_path)
+
+
+def test_prune_expired_scheduled_tasks_skips_active_worktrees_and_unremoved_step_workspaces(monkeypatch, tmp_path):
+    async def test(env: ScheduleEnv) -> None:
+        old = env.clock.now - timedelta(days=90)
+        await env.pool.execute("INSERT INTO projects (id, name) VALUES ('project-wt', 'WT project')")
+        await env.pool.execute(
+            "INSERT INTO schedules (id, project_id, name, cron, timezone, requirement, kind) "
+            "VALUES ('sched-wt', 'project-wt', 'WT', '0 9 * * *', 'UTC', 'Check', 'agent')"
+        )
+        for tid, status in (
+            ("t-active-wt", "failed"),
+            ("t-unremoved-sw", "failed"),
+            ("t-cleanable", "completed"),
+        ):
+            await env.pool.execute(
+                "INSERT INTO tasks (id, project_id, schedule_id, requirement, status, created_at, updated_at, completed_at) "
+                "VALUES ($1, 'project-wt', 'sched-wt', 'Check', $2, $3, $3, $3)",
+                tid, status, old,
+            )
+        # 1. Active task worktree -> must NOT be pruned.
+        await env.pool.execute(
+            "INSERT INTO task_worktrees (task_id, repo_dir, path, branch, base_commit, state) "
+            "VALUES ('t-active-wt', '/repo', '/wt/active', 'looper/t-active-wt', 'abc123', 'active')"
+        )
+        # 2. Unremoved step workspace -> must NOT be pruned.
+        await env.pool.execute(
+            "INSERT INTO task_steps (id, task_id, step_index, instruction, status) "
+            "VALUES ('s-unremoved', 't-unremoved-sw', 0, 'step', 'failed')"
+        )
+        await env.pool.execute(
+            "INSERT INTO step_workspaces (task_id, step_id, repo_dir, target_branch, path, branch, base_commit, state, merge_error) "
+            "VALUES ('t-unremoved-sw', 's-unremoved', '/repo', 'main', '/wt/step', 'looper/s-unremoved', 'abc123', 'unmerged', 'conflict')"
+        )
+        # 3. Removed task worktree + removed step workspace -> safe to prune.
+        await env.pool.execute(
+            "INSERT INTO task_worktrees (task_id, repo_dir, path, branch, base_commit, state, removed_at) "
+            "VALUES ('t-cleanable', '/repo', '/wt/clean', 'looper/t-cleanable', 'abc123', 'removed', $1)", old
+        )
+        await env.pool.execute(
+            "INSERT INTO task_steps (id, task_id, step_index, instruction, status) "
+            "VALUES ('s-clean', 't-cleanable', 0, 'step', 'completed')"
+        )
+        await env.pool.execute(
+            "INSERT INTO step_workspaces (task_id, step_id, repo_dir, target_branch, path, branch, base_commit, state, removed_at) "
+            "VALUES ('t-cleanable', 's-clean', '/repo', 'main', '/wt/step-clean', 'looper/s-clean', 'abc123', 'merged', $1)", old
+        )
+
+        async with env.pool.acquire() as conn, conn.transaction():
+            deleted = await housekeeping._prune_expired_scheduled_tasks(conn, env.clock.now - timedelta(days=30))
+        assert deleted == 1
+        remaining = sorted(row["id"] for row in await env.pool.fetch("SELECT id FROM tasks WHERE schedule_id = 'sched-wt'"))
+        assert remaining == ["t-active-wt", "t-unremoved-sw"]
+
+    run_scheduled(test, monkeypatch, tmp_path)

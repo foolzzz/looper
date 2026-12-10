@@ -68,7 +68,16 @@ interface ManagerDraft {
   scope_project_ids: string[];
   task_policy: TaskPolicy;
   idle_timeout_seconds: string;
+  routing_aliases: string;
+  routing_hint: string;
   enabled: boolean;
+}
+
+function parseAliases(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((item) => item.trim().replace(/^#/, "").trim().toLowerCase())
+    .filter(Boolean);
 }
 
 function draftOf(manager: ManagerInfo | null): ManagerDraft {
@@ -83,6 +92,8 @@ function draftOf(manager: ManagerInfo | null): ManagerDraft {
     scope_project_ids: [...(manager?.scope_project_ids ?? [])],
     task_policy: manager?.task_policy ?? "free",
     idle_timeout_seconds: String(manager?.idle_timeout_seconds ?? 1800),
+    routing_aliases: (manager?.routing_aliases ?? []).join(", "),
+    routing_hint: manager?.routing_hint ?? "",
     enabled: manager?.enabled ?? true,
   };
 }
@@ -153,13 +164,20 @@ function ManagerForm({
             || (idleTimeout !== 0 && (idleTimeout < 60 || idleTimeout > 86400)))) {
           throw new Error("Idle timeout must be 0 (off) or a whole number from 60 to 86400 seconds.");
         }
+        const aliases = parseAliases(draft.routing_aliases);
+        const routingHint = draft.routing_hint.trim();
         if (!manager) {
-          const { key, scope_project_ids, ...rest } = draft;
+          const { key, scope_project_ids, routing_aliases: _rawAliases, routing_hint: _rawHint, ...rest } = draft;
           await createManager({ key: key.trim(), ...rest,
             ...(draft.task_scope === "projects" ? { scope_project_ids } : {}),
+            ...(aliases.length ? { routing_aliases: aliases } : {}),
+            ...(routingHint ? { routing_hint: routingHint } : {}),
             name, description, idle_timeout_seconds: idleTimeout });
         } else if (fixed) {
-          await updateManager(manager.id, { name, description });
+          const changes: ManagerFields = { name, description };
+          if (aliases.join(",") !== (manager.routing_aliases ?? []).join(",")) changes.routing_aliases = aliases;
+          if (routingHint !== (manager.routing_hint ?? "")) changes.routing_hint = routingHint;
+          await updateManager(manager.id, changes);
         } else {
           const changes: ManagerFields = {};
           if (name !== manager.name) changes.name = name;
@@ -175,6 +193,8 @@ function ManagerForm({
           }
           if (draft.task_policy !== manager.task_policy) changes.task_policy = draft.task_policy;
           if (idleTimeout !== manager.idle_timeout_seconds) changes.idle_timeout_seconds = idleTimeout;
+          if (aliases.join(",") !== (manager.routing_aliases ?? []).join(",")) changes.routing_aliases = aliases;
+          if (routingHint !== (manager.routing_hint ?? "")) changes.routing_hint = routingHint;
           if (draft.enabled !== manager.enabled) changes.enabled = draft.enabled;
           await updateManager(manager.id, changes);
         }
@@ -221,6 +241,18 @@ function ManagerForm({
         <div className="space-y-1">
           <label htmlFor={`${id}-description`} className={LABEL}>Description</label>
           <Input id={`${id}-description`} value={draft.description} onChange={(e) => set({ description: e.target.value })} />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-routing-aliases`} className={LABEL}>Routing aliases</label>
+          <Input id={`${id}-routing-aliases`} value={draft.routing_aliases}
+                 onChange={(e) => set({ routing_aliases: e.target.value })}
+                 placeholder="e.g. qa, review" spellCheck={false} autoCapitalize="none" />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-routing-hint`} className={LABEL}>Routing hint</label>
+          <Input id={`${id}-routing-hint`} value={draft.routing_hint}
+                 onChange={(e) => set({ routing_hint: e.target.value })}
+                 placeholder="What messages should route to this Manager" />
         </div>
       </div>
       {fixed ? (

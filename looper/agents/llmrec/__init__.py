@@ -48,31 +48,38 @@ class OwnerMode(StrEnum):
     HANDOVER = 'handover'
 
 
-def process_alive(pid: int, start_time: str) -> bool | None:
-    """Match a live process's birth time; None means its identity could not be checked."""
+def check_process_identity(pid: int, start_time: str) -> tuple[bool | None, str | None]:
+    """Match a live process's birth time; return ``(alive, reason)`` where ``alive is None`` means identity could not
+    be checked and ``reason`` names why."""
     if type(pid) is not int or pid <= 0 or not isinstance(start_time, str) or not start_time:
-        return None
+        return None, "invalid process identity arguments"
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return False
+        return False, None
     except PermissionError:
         pass  # ps may still be able to identify it.
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, f"os.kill failed: {exc}"
     try:
         # Keep lstart last, as when proc_tree._start_time records the identity.
         result = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True,
             text=True, timeout=2, check=False, env={**child_env.inherited(), "LC_ALL": "C", "TZ": "UTC"})
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"ps failed: {exc}"
     if result.returncode != 0:
-        return None
+        detail = (result.stderr or "").strip()
+        return None, f"ps exited {result.returncode}: {detail}" if detail else f"ps exited {result.returncode}"
     fields = result.stdout.split()
     started = " ".join(fields[1:])
     if not re.fullmatch(r'[A-Za-z]{3} [A-Za-z]{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}', started):
-        return None
-    return not fields[0].startswith("Z") and started == " ".join(start_time.split())
+        return None, "ps output could not be parsed"
+    return not fields[0].startswith("Z") and started == " ".join(start_time.split()), None
+
+
+def process_alive(pid: int, start_time: str) -> bool | None:
+    """Match a live process's birth time; None means its identity could not be checked."""
+    return check_process_identity(pid, start_time)[0]
 
 
 class SkipReason(StrEnum):

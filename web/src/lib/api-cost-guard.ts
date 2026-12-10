@@ -70,6 +70,7 @@ export type CostGuardView = {
   recent: CostGuardObservation[];
   recommended_daily_usd: number | null;
   recommended_daily_equivalent_usd: number | null;
+  pending_terminal_writes?: number;
   problem: string | null;
   holds?: CostGuardUsageHold[];
   unanswered_pushes?: CostGuardUnanswered;

@@ -47,15 +47,6 @@ class IntentVia(StrEnum):
     ON_REQUEST = "on_request"
 
 
-class OutputKind(StrEnum):
-    """What a subscription makes of its window (``subscriptions.output_kind``)."""
-
-    PUSH = "push"
-    LEADS = "leads"
-    INTENTS = "intents"
-    TRIAGE = "triage"
-
-
 class SearchMode(StrEnum):
     """How a search matches its words (``leads.search_mode``; assistant search RFC, section 4): every word as written
     (``words``, the default), or any word by its Chinese character pairs, its English word starts and, with pg_trgm,

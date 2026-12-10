@@ -702,3 +702,40 @@ asyncio.run(main())
         assert replayed == []
     else:
         assert replayed == [message_id]
+
+
+def test_shutdown_waits_for_cancelled_delivered_write_even_without_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bus that was never started still drains in-flight delivered marks before shutdown returns,
+    so temporary directory cleanup cannot race a late write into agent-bus/."""
+    import shutil
+
+    async def run() -> None:
+        root = tmp_path / "ephemeral"
+        root.mkdir()
+        bus = MessageBus(root)
+        envelope = _user()
+        await bus.publish(envelope)
+        entered = threading.Event()
+        release = threading.Event()
+        real = MessageJournal.mark_delivered
+
+        def held(self: MessageJournal, message_id: str) -> None:
+            entered.set()
+            release.wait(5)
+            real(self, message_id)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered", held)
+        marking = asyncio.create_task(bus.settle_handled(envelope))
+        await asyncio.to_thread(entered.wait, 5)
+        marking.cancel()
+        await asyncio.gather(marking, return_exceptions=True)
+
+        shutdown = asyncio.create_task(bus.shutdown())
+        await asyncio.sleep(0.1)
+        assert not shutdown.done()
+        release.set()
+        await shutdown
+        shutil.rmtree(root)
+        assert not root.exists()
+
+    _run(run())

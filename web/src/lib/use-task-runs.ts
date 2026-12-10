@@ -7,6 +7,7 @@ function asRecord(run: TaskRunRow): LlmRecord {
   const profile = run.profile.name || run.profile.source || run.runtime.name || run.runtime.type;
   return {
     id: run.id,
+    mode_selection: run.mode_selection,
     agent_id: run.agent_id,
     task_id: null,
     session_id: null,

@@ -352,3 +352,49 @@ def test_a_long_log_excerpt_and_a_copied_request_are_returned() -> None:
     hits = lint(copied, material=material, secrets=())
     assert [(h.category, h.field) for h in hits] == [("verbatim", "*")]
     assert describe(hits) == [describe(hits)[0]] and "the request as a whole" in describe(hits)[0]
+
+
+@pytest.mark.parametrize("text", [
+    "Calling POST /api/v1/tasks returns 409 under concurrent updates.",
+    "Clients poll GET /v1/users/profile and PUT /api/items/123.",
+    "Handlers for DELETE /api/v1/tasks/{id}/runs/latest and PATCH /api/v2/settings race.",
+    "Probes send HEAD /v1/health/live and OPTIONS /api/v1/cors.",
+    "Clients call GET /api/v1/tasks?limit=10 and GET /api/v1/items?status=open#top.",
+])
+def test_http_method_uri_routes_are_exempt_from_local_path_lint(text: str) -> None:
+    request = parse_request(_request(problem=text))
+    assert [h for h in lint(request, secrets=()) if h.category == "local_path"] == []
+
+
+@pytest.mark.parametrize("text", [
+    "GET /Users/alice/project/config fails to open.",
+    "POST /home/bob/data/export times out.",
+    "DELETE /tmp/build/output races with cleanup.",
+    "PUT /var/log/service/app hangs.",
+    "PATCH /etc/nginx/conf/site reloads slowly.",
+    "POST /api/v1/tasks reads /tmp/cache/state on every call.",
+    "GET /api/v1/files?path=/Users/alice/secret fails with 500.",
+    "POST /api/v1/export?dest=~/private/keys/id_rsa returns 403.",
+    "GET /api/v1/open?file=C:\\Users\\alice\\secret.txt fails.",
+    "GET /api/v1/tasks#section=/var/log/internal stalls.",
+    "GET /api/v1/foo/../../etc/passwd fails.",
+])
+def test_real_host_paths_stay_caught_even_with_http_methods_present(text: str) -> None:
+    request = parse_request(_request(problem=text))
+    hits = [h for h in lint(request, secrets=()) if h.category == "local_path"]
+    assert len(hits) == 1, hits
+    matched = text[hits[0].start:hits[0].end]
+    assert "/api/v1/tasks" not in matched and "/api/v1/files" not in matched and "/api/v1/export" not in matched
+
+
+def test_lint_diagnostics_include_line_and_column_without_echoing_matched_text() -> None:
+    artifact = "line one ok\nline two ok\n    /Users/alice/secret\n"
+    request = parse_request(_request(artifacts=[{"kind": "pseudocode", "content": artifact}]))
+    hits = lint(request, secrets=())
+    assert len(hits) == 1
+    hit = hits[0]
+    assert (hit.category, hit.field, hit.line, hit.column) == ("local_path", "artifacts[0].content", 3, 5)
+    assert hit.view()["line"] == 3 and hit.view()["column"] == 5
+    told = " ".join(describe(hits))
+    assert "artifacts[0].content (characters" in told and "line 3, col 5" in told
+    assert "/Users/alice/secret" not in told and "alice" not in told

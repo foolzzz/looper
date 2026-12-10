@@ -637,6 +637,16 @@ class MessageBus:
             if settle and _journaled(envelope):
                 await self._journal.mark_delivered_async(envelope.message_id)
 
+    def reply(self, envelope: MessageEnvelope) -> bool:
+        """Resolve a pending ``request()`` future directly without journaling or enqueueing into any agent inbox."""
+        if not envelope.reply_to:
+            return False
+        future = self._reply_futures.pop(envelope.reply_to, None)
+        if future is None or future.done():
+            return False
+        future.set_result(envelope)
+        return True
+
     async def request(
         self,
         envelope: MessageEnvelope,
@@ -746,6 +756,7 @@ class MessageBus:
                 if self._save_reply_parts and (self._reply_parts or self._reply_part_stages):
                     await self._journal.run_exclusive(
                         self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
+                await self._journal.wait_for_writes()
                 self._started = False
                 self._sent_during_shutdown.clear()
                 self._failed_settlements.clear()
@@ -756,5 +767,10 @@ class MessageBus:
                 await self._journal.run_exclusive(self._journal.close_delivered)
             finally:
                 if self._journal_executor is not None:
-                    self._journal_executor.shutdown(wait=False)
+                    executor = self._journal_executor
                     self._journal_executor = None
+                    try:
+                        await asyncio.to_thread(executor.shutdown, wait=True)
+                    except asyncio.CancelledError:
+                        executor.shutdown(wait=False)
+                        raise

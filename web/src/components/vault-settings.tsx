@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleOff } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -26,6 +27,7 @@ export function VaultSettingsSection() {
   const [rulesFile, setRulesFile] = useState("");
   const [profileSource, setProfileSource] = useState("关于我.md");
   const [saving, setSaving] = useState(false);
+  const [probing, setProbing] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
 
@@ -59,6 +61,19 @@ export function VaultSettingsSection() {
     const timer = setTimeout(() => setSaved(false), 2000);
     return () => clearTimeout(timer);
   }, [saved]);
+
+  const testConnection = async () => {
+    setProbing(true);
+    setError("");
+    try {
+      const value = await fetchVaultSettings({ probe: true });
+      setSettings((current) => current ? { ...current, probe: value.probe ?? null } : value);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setProbing(false);
+    }
+  };
 
   const save = async (body: Parameters<typeof updateVaultSettings>[0]) => {
     setSaving(true);
@@ -126,13 +141,21 @@ export function VaultSettingsSection() {
             <span className="min-w-0">{status}</span>
           </p>
           {settings.backend === "obs-srv" && (
-            <p className="break-words text-xs text-muted-foreground">
-              {settings.obs_srv_scope === "whole_vault"
-                ? "Scope: the whole vault, including personal areas."
-                : settings.obs_srv_scope === "root" && settings.obs_srv_root
-                  ? `Scope: the folder ${settings.obs_srv_root} only.`
-                  : "Scope: not configured. Choose a folder, or the whole vault, and save."}
-            </p>
+            <div className="space-y-1 text-xs text-muted-foreground">
+              {settings.obs_srv_url && (
+                <p className="break-all">
+                  Backend address:{" "}
+                  <code className="font-mono text-foreground">{settings.obs_srv_url}</code>
+                </p>
+              )}
+              <p className="break-words">
+                {settings.obs_srv_scope === "whole_vault"
+                  ? "Scope: the whole vault, including personal areas."
+                  : settings.obs_srv_scope === "root" && settings.obs_srv_root
+                    ? `Scope: the folder ${settings.obs_srv_root} only.`
+                    : "Scope: not configured. Choose a folder, or the whole vault, and save."}
+              </p>
+            </div>
           )}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-backend`} className="text-xs font-medium text-muted-foreground">Backend</label>
@@ -202,6 +225,8 @@ export function VaultSettingsSection() {
                 </p>
               )}
             </div>
+            <ObsSrvProbe id={id} settings={settings} token={token} probing={probing} disabled={saving || probing}
+                         onTest={() => void testConnection()} />
           </>)}
           <div className="space-y-1.5">
             <label htmlFor={`${id}-writable`} className="text-xs font-medium text-muted-foreground">Writable folders</label>
@@ -238,6 +263,61 @@ export function VaultSettingsSection() {
       )}
       {settings && !loadError && <ResidentProfileSwitch />}
     </Card>
+  );
+}
+
+/** Drop a token the operator just typed. The stored token is not in the page. */
+function redactToken(text: string, token: string): string {
+  const secret = token.trim();
+  if (!secret || !text.includes(secret)) return text;
+  const cleaned = text.split(secret).join("").replace(/\s+/g, " ").trim();
+  return cleaned || "The connection check failed.";
+}
+
+function ObsSrvProbe({ id, settings, token, probing, disabled, onTest }: {
+  id: string;
+  settings: VaultSettings;
+  token: string;
+  probing: boolean;
+  disabled: boolean;
+  onTest: () => void;
+}) {
+  const probe = settings.probe ?? null;
+  const canTest = settings.configured && settings.backend === "obs-srv";
+  const failed = probe !== null && !probe.ok;
+  const passed = probe !== null && probe.ok;
+  const probeError = failed ? redactToken(probe.problem ?? "", token) || "The connection check failed." : "";
+  const ProbeIcon = failed ? AlertTriangle : passed ? CheckCircle2 : CircleOff;
+  return (
+    <div aria-labelledby={`${id}-probe`} className="space-y-2 rounded-md border border-border bg-muted/30 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p id={`${id}-probe`} className="text-xs font-medium text-foreground">Connection check</p>
+        <Badge variant={passed ? "success" : failed ? "destructive" : "outline"}>
+          {passed ? "Connected" : failed ? "Failed" : "Not tested"}
+        </Badge>
+      </div>
+      <p role={failed ? "alert" : "status"}
+         className={`flex items-start gap-2 break-words text-xs ${failed ? "text-destructive" : "text-muted-foreground"}`}>
+        <ProbeIcon aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span className="min-w-0">
+          {failed
+            ? probeError
+            : passed
+              ? `Connected${settings.obs_srv_url ? ` to ${settings.obs_srv_url}` : ""}. Token and vault accepted.`
+              : "Not tested yet. Checks the saved obs-srv connection without saving form edits."}
+        </span>
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" size="sm" disabled={disabled || !canTest} onClick={onTest}>
+          {probing ? "Testing…" : "Test connection"}
+        </Button>
+        {!canTest && (
+          <span className="text-xs text-muted-foreground">
+            Save a valid obs-srv configuration first to test the connection.
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 

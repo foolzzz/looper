@@ -14,7 +14,7 @@ import pytest
 
 from looper import child_env
 from looper.agents import task_manager_sandbox
-from looper.agents.agent_settings import Access, AgentSettings, Launch
+from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
 from looper.agents.outbound_hook import ToolHook
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
@@ -22,6 +22,7 @@ from tests.launch_test_support import launch_use_id
 
 
 def launch(**fields):
+    fields.setdefault("role", AgentType.TASK_MANAGER)
     return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 

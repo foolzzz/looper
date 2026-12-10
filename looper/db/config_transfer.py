@@ -16,7 +16,7 @@ from typing import Any
 import asyncpg
 
 ROLES = ("manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check",
-         "outbound_check", "memory_draft")
+         "outbound_check", "memory_draft", "memory_retro", "chat_router")
 
 
 def _json(value: Any) -> Any:

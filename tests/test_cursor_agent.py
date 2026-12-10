@@ -19,7 +19,7 @@ import pytest
 
 from fake_claude import fake_claude
 from looper import child_env
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (
@@ -75,7 +75,7 @@ def _launch(*, executable: str = "cursor-agent", library: AgentLibrary | None = 
         # Adapter inputs can predate the registry's credential validation; its launch gate must still refuse them.
         profile = LegacyAgentProfile(profile.id, profile.name, profile.runtime,
                                      dataclasses.replace(resolved.binding_provider(), env=provider_env), model_name)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _prompt(root: Path, text: str = "LOOPER PROMPT") -> Path:
@@ -504,6 +504,7 @@ else:
     if mode not in ("stderr-without-result", "init-without-result"):
         assert finish["output_text"] == final and finish["metadata"]["routed_model"] == "Grok 4.7"
         assert finish['metadata']['model_reported'] == 'Grok 4.7'
+        assert 'models_reported' not in finish['metadata']
         if mode == "recorded-report":
             messages = [call.kwargs["summary"] for call in agent_db.insert_activity.await_args_list
                         if call.kwargs["kind"] == "text"]

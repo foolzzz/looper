@@ -280,3 +280,77 @@ def test_coco_registration_warms_the_model_catalog_off_the_event_loop(tmp_path, 
     finally:
         coco_login.forget_probe()
         coco_login.forget_models()
+
+
+def test_registered_coco_defers_catalog_warm_and_deduplicates_targets(tmp_path, monkeypatch):
+    from looper.agents.runtimes import ttadk
+
+    adapter = runtimes.adapter("coco")
+    store = _RuntimeStore()
+    _install(monkeypatch, [adapter], store)
+    target = tmp_path / "operator-auth.json"
+    target.write_text("stand-in login")
+    monkeypatch.setattr(coco_login, "login_file", lambda: target)
+    monkeypatch.setattr(coco_login, "recorded_problem", AsyncMock(return_value=None))
+    calls = tmp_path / "calls"
+    executable = fake_claude(tmp_path / "coco", (
+        "import sys\nfrom pathlib import Path\n"
+        f"with Path({str(calls)!r}).open('a') as stream: stream.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:] == ['login', 'status']: print('Logged in using Trae')\n"
+        "elif sys.argv[1:] == ['models', '--json']: print('[{\"name\": \"GPT-5.5\"}]')\n"
+        "else: raise AssertionError(sys.argv)\n"
+    ))
+    monkeypatch.setattr(ttadk, "tool_command", lambda tool: executable)
+    monkeypatch.setattr(shutil, "which", lambda name: executable if name in {"coco", "ttadk"} else None)
+    run_process = subprocess.run
+
+    def off_loop(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return run_process(*args, **kwargs)
+        pytest.fail("deferred catalog warm must run off the event loop")
+
+    monkeypatch.setattr(subprocess, "run", off_loop)
+    coco_login.forget_probe()
+    coco_login.forget_models()
+
+    async def run():
+        await store.insert("rt-coco", {"name": "coco", "type": "coco", "executable": executable,
+            "launcher": "native", "version": "0.214.1", "capabilities": [], "probe_error": None})
+        await store.insert("rt-ttadk-coco", {"name": "ttadk-coco", "type": "coco", "executable": "",
+            "launcher": "ttadk", "version": "1.0 / 0.214.1", "capabilities": [], "probe_error": None})
+
+        deferred: list[tuple[str, Launcher]] = []
+        assert await registry.register_found_runtimes(defer_warm=deferred) == []
+        # Startup critical path did not spawn coco or populate the catalog yet.
+        assert not calls.exists()
+        assert coco_login.cached_models(executable) is None
+        assert len(deferred) == 2
+
+        await registry.warm_deferred_runtimes(deferred)
+        assert coco_login.cached_models(executable) == {"gpt-5.5": "GPT-5.5"}
+        # Both rows resolve to the same native executable, so each probe ran once.
+        commands = calls.read_text().splitlines()
+        assert commands.count("login status") == 1
+        assert commands.count("models --json") == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        coco_login.forget_probe()
+        coco_login.forget_models()
+
+
+def test_register_found_runtimes_preserves_two_arg_detected_runtime_call(monkeypatch):
+    adapter = _adapter("alpha", delay=0)
+    store = _RuntimeStore()
+    _install(monkeypatch, [adapter], store)
+
+    async def detected(a, launcher):
+        assert a is adapter and launcher is Launcher.NATIVE
+        return {"name": "alpha", "type": "alpha", "executable": "", "launcher": launcher.value,
+                "version": "alpha 1.0", "capabilities": ["run"], "probe_error": None}
+
+    monkeypatch.setattr(registry, "_detected_runtime", detected)
+    assert asyncio.run(registry.register_found_runtimes()) == ["alpha"]

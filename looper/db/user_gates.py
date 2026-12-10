@@ -17,7 +17,7 @@ types and states are ``agents.user_gates``'s.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -30,6 +30,27 @@ WAITING = ("open", "discussing")
 CLOSED = ("passed", "cancelled", "skipped")
 # The supplement a message that reached a gate as it closed becomes.
 LATE_VIA = "gate_late"
+
+
+class AlreadyClaimed(Exception):
+    """The action card was already handled (or expired) before the gate message could be written."""
+
+_UPDATE = f"""
+UPDATE task_user_gates
+SET topic = $2, agenda = $3::jsonb, findings = $4,
+    state = CASE WHEN $5 = 'open' AND state = 'discussing' THEN 'discussing'
+                 ELSE $5 END,
+    summary = $6::jsonb, resolution = $7, ended_by_user = $8,
+    plan_change = $9::jsonb,
+    purpose = CASE WHEN purpose <> 'discussion' THEN purpose
+                   ELSE $17 END,
+    delivered_through = GREATEST(delivered_through, $10),
+    turns = GREATEST(turns, $11), failures = $14,
+    failed_through = $15, failed_at = $16,
+    opened_at = COALESCE(opened_at, $12),
+    closed_at = COALESCE(closed_at, $13), updated_at = now()
+WHERE step_id = $1 AND state NOT IN {CLOSED!r}
+"""
 
 _WRITE = f"""
 INSERT INTO task_user_gates (step_id, task_id, topic, agenda, findings, state, summary, resolution, ended_by_user,
@@ -136,14 +157,33 @@ async def write(conn: asyncpg.Connection, task_id: str, gates: Sequence[Mapping[
     ``role``, ``kind``, ``text``), on ``conn`` in the caller's transaction, after the gates' steps. A closed gate's
     messages that no turn had become supplements of the task (``_keep_late``)."""
     if gates:
-        await conn.executemany(_WRITE, [
-            (gate["step_id"], task_id, gate["topic"], _json(gate.get("agenda") or []), gate.get("findings") or "",
-             gate["state"], _json(gate.get("summary")), gate.get("resolution") or "",
-             bool(gate.get("ended_by_user")), _json(gate.get("plan_change")), int(gate.get("delivered_through") or 0),
-             int(gate.get("turns") or 0), gate.get("opened_at"), gate.get("closed_at"), int(gate.get("failures") or 0),
-             int(gate.get("failed_through") or 0), gate.get("failed_at"), gate.get("purpose") or "discussion")
-            for gate in gates
-        ])
+        existing = {
+            row["step_id"]
+            for row in await conn.fetch(
+                "SELECT step_id FROM task_user_gates WHERE step_id = ANY($1::text[])",
+                [gate["step_id"] for gate in gates],
+            )
+        }
+        to_update = []
+        to_insert = []
+        for gate in gates:
+            common = (
+                gate["topic"], _json(gate.get("agenda") or []), gate.get("findings") or "",
+                gate["state"], _json(gate.get("summary")), gate.get("resolution") or "",
+                bool(gate.get("ended_by_user")), _json(gate.get("plan_change")),
+                int(gate.get("delivered_through") or 0), int(gate.get("turns") or 0),
+                gate.get("opened_at"), gate.get("closed_at"), int(gate.get("failures") or 0),
+                int(gate.get("failed_through") or 0), gate.get("failed_at"),
+                gate.get("purpose") or "discussion",
+            )
+            if gate["step_id"] in existing:
+                to_update.append((gate["step_id"], *common))
+            else:
+                to_insert.append((gate["step_id"], task_id, *common))
+        if to_update:
+            await conn.executemany(_UPDATE, to_update)
+        if to_insert:
+            await conn.executemany(_WRITE, to_insert)
     if messages:
         await conn.executemany(_ADD_MESSAGE.replace("RETURNING *", ""), [_message_args(task_id, m) for m in messages])
     for gate in gates:
@@ -201,6 +241,27 @@ async def get(task_id: str, label: str, *, pool: asyncpg.Pool | asyncpg.Connecti
     return _gate(row) if row else None
 
 
+async def get_by_gate_id(gate_id: int, *, pool: asyncpg.Pool | asyncpg.Connection | None = None
+                         ) -> dict[str, Any] | None:
+    """The gate whose stable short id is ``gate_id``, with its task and chat routing columns; None when absent."""
+    pool = pool or get_pool()
+    row = await pool.fetchrow(
+        _GATES.replace(
+            "FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id",
+            ", p.name AS project_name, t.status AS task_status, t.title AS task_title, t.goal_id AS task_goal_id, "
+            "t.requirement AS task_requirement, t.project_id, t.origin_channel_id, t.origin_thread, t.chat_id, "
+            "t.chat_kind, t.chat_mention, t.chat_group, t.schedule_id, "
+            "sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat, "
+            "t.manager_id AS task_manager_id FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id "
+            "JOIN tasks t ON t.id = g.task_id LEFT JOIN projects p ON p.id = t.project_id "
+            "LEFT JOIN schedules sc ON sc.id = t.schedule_id",
+        )
+        + " WHERE g.gate_id = $1",
+        gate_id,
+    )
+    return _gate(row) if row else None
+
+
 async def gate_state(step_id: str, *, pool: asyncpg.Pool | None = None) -> str | None:
     """The gate's current state; None when it no longer exists."""
     pool = pool or get_pool()
@@ -236,11 +297,15 @@ async def thread(step_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None
 
 async def add_user_message(
     task_id: str, label: str, message: Mapping[str, Any], *, pool: asyncpg.Pool | None = None,
+    claim_card: Callable[[asyncpg.Connection], Awaitable[Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Add the user's ``message`` (``kind`` ``message`` or ``end``, ``text``, ``via`` and optionally ``author``,
     ``agenda_item``, ``option``, ``channel``, ``chat``, ``external_id``) to the gate labelled ``label``, when it
     waits for the user: an open one becomes ``discussing``, and its first message is stamped. Returns the gate
-    (None: no such gate) and the message (None: the gate does not wait, so nothing was added)."""
+    (None: no such gate) and the message (None: the gate does not wait, so nothing was added).
+
+    When ``claim_card`` is provided, it runs in the same transaction as the gate update and message insert so a
+    failed write rolls back the card claim and a duplicate press raises ``AlreadyClaimed`` without writing twice."""
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
@@ -254,39 +319,53 @@ async def add_user_message(
             "WHERE step_id = $1 AND state = ANY($2::text[]) RETURNING step_id", row["step_id"], list(WAITING))
         if gate is None:
             return await get(task_id, label, pool=conn), None
+        if claim_card is not None and not await claim_card(conn):
+            raise AlreadyClaimed()
         added = await conn.fetchrow(_ADD_MESSAGE, *_message_args(
             task_id, {**message, "step_id": row["step_id"], "role": "user"}))
         return await get(task_id, label, pool=conn), dict(added)
 
 
+# The reminder backoff after a gate opens, as multiples of the project's ``gate_reminder_hours``: the first reminder
+# after one interval, the second after two, the third after four, then no more. Each is anchored to the gate's open
+# time, so the send times do not drift, and the gate stays in Needs you and the morning brief until it is answered.
+REMINDER_BACKOFF_FACTORS = (1, 2, 4)
+MAX_REMINDERS = len(REMINDER_BACKOFF_FACTORS)
+
+
 async def due_reminders(*, pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
     """The gates that wait for the user (none of the user's messages waits for the Planner, but those a turn failed
-    on), in a running task, whose project reminds (``gate_reminder_hours``, NULL 24, not 0), for longer than that
-    since the latest of their opening, the last message the user or the Planner wrote in them and their last
-    reminder."""
+    on), in a running task, whose project reminds (``gate_reminder_hours``, NULL 24, not 0), and whose next backoff
+    point since the gate opened has passed: one interval, then two, then four, at most ``MAX_REMINDERS`` reminders."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         """
         SELECT g.*, s.step_key, t.project_id, COALESCE(p.gate_reminder_hours, 24) AS reminder_hours,
-               GREATEST(g.opened_at, g.last_reminded_at,
-                        (SELECT max(m.created_at) FROM task_user_gate_messages m
-                         WHERE m.step_id = g.step_id AND m.role IN ('user', 'planner'))) AS quiet_since
+               g.opened_at AS quiet_since
         FROM task_user_gates g
         JOIN task_steps s ON s.id = g.step_id
         JOIN tasks t ON t.id = g.task_id
         LEFT JOIN projects p ON p.id = t.project_id
         WHERE g.state = ANY($1::text[]) AND t.status = ANY($2::text[]) AND t.completed_at IS NULL
           AND COALESCE(p.gate_reminder_hours, 24) > 0
+          AND g.reminders < $3
           AND NOT EXISTS (SELECT 1 FROM task_user_gate_messages m WHERE m.step_id = g.step_id AND m.role = 'user'
                           AND m.id > GREATEST(g.delivered_through, g.failed_through))
-          AND GREATEST(g.opened_at, g.last_reminded_at,
-                       (SELECT max(m.created_at) FROM task_user_gate_messages m
-                        WHERE m.step_id = g.step_id AND m.role IN ('user', 'planner')))
-              + make_interval(hours => COALESCE(p.gate_reminder_hours, 24)) <= now()
+          AND g.opened_at + make_interval(
+                  hours => COALESCE(p.gate_reminder_hours, 24)
+                  * CASE g.reminders WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE 4 END) <= now()
         ORDER BY g.opened_at
         """,
-        list(WAITING), list(ACTIVE_STATUSES))
+        list(WAITING), list(ACTIVE_STATUSES), MAX_REMINDERS)
     return [_gate(row) for row in rows]
+
+
+async def last_user_message_at(step_id: str, *, pool: asyncpg.Pool | None = None) -> datetime | None:
+    """When the user last wrote in the gate on ``step_id``; None when they never did. The delivery layer's
+    recent-reply rule reads it for a reminder that is no longer blocking."""
+    pool = pool or get_pool()
+    return await pool.fetchval(
+        "SELECT max(created_at) FROM task_user_gate_messages WHERE step_id = $1 AND role = 'user'", step_id)
 
 
 async def record_reminder(step_id: str, task_id: str, text: str, *, pool: asyncpg.Pool | None = None) -> None:
@@ -341,8 +420,11 @@ async def record_failure(
 # The messages of the Planner's and Looper's not yet handled, oldest first, each with its gate and its task: where
 # the gate's chat is (the task's origin and recorded target), and what the message's text is made of.
 _UNPOSTED = """
-SELECT m.*, g.state, g.topic, g.agenda, g.findings, g.summary, g.resolution, g.plan_change, g.opened_at,
-       g.failures, s.step_key, t.status AS task_status, t.title, t.goal_id, t.requirement, t.origin_channel_id,
+SELECT m.*, g.gate_id, g.state, g.topic, g.agenda, g.findings, g.summary, g.resolution, g.plan_change, g.opened_at,
+       g.failures,
+       (SELECT count(*) FROM task_user_gate_messages r WHERE r.step_id = m.step_id AND r.kind = 'reminder'
+        AND r.id <= m.id) AS reminder_ordinal,
+       s.step_key, t.status AS task_status, t.title, t.goal_id, t.requirement, t.origin_channel_id,
        t.chat_id AS task_chat_id, t.chat_kind, t.chat_mention, t.chat_group, t.schedule_id,
        sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat
 FROM task_user_gate_messages m
@@ -462,17 +544,22 @@ async def open_gates(limit: int, *, chat: tuple[str, str] | None = None, dashboa
 
         origins = [chat[0]]
         base = len(args)
-        where += (f" AND ((t.schedule_id IS NULL AND t.origin_channel_id = ANY(${base + 1}::text[]) AND "
-                  f"t.chat_id = ${base + 2} AND t.chat_id <> '' AND t.chat_kind = ANY(${base + 3}::text[])) OR "
-                  f"(t.schedule_id IS NOT NULL AND 'channel-' || sc.notify_channel = ANY(${base + 1}::text[]) "
-                  f"AND sc.notify_chat = ${base + 2}) OR (${base + 4}::boolean AND "
-                  f"((t.schedule_id IS NOT NULL AND sc.notify_channel IS NULL) OR "
-                  f"(t.schedule_id IS NULL AND NOT (COALESCE(t.origin_channel_id, '') ~ ${base + 5}::text)))))")
-        args += [origins, chat[1], [kind.value for kind in TargetKind], dashboard, CHANNEL_ID_PATTERN]
+        if chat[0] == "channel-web":
+            where += (f" AND t.origin_channel_id = 'channel-web' AND "
+                      f"(t.origin_thread = ${base + 1} OR (${base + 1} = 'session-main' AND t.origin_thread IS NULL))")
+            args.append(chat[1])
+        else:
+            where += (f" AND ((t.schedule_id IS NULL AND t.origin_channel_id = ANY(${base + 1}::text[]) AND "
+                      f"t.chat_id = ${base + 2} AND t.chat_id <> '' AND t.chat_kind = ANY(${base + 3}::text[])) OR "
+                      f"(t.schedule_id IS NOT NULL AND 'channel-' || sc.notify_channel = ANY(${base + 1}::text[]) "
+                      f"AND sc.notify_chat = ${base + 2}) OR (${base + 4}::boolean AND "
+                      f"((t.schedule_id IS NOT NULL AND sc.notify_channel IS NULL) OR "
+                      f"(t.schedule_id IS NULL AND NOT (COALESCE(t.origin_channel_id, '') ~ ${base + 5}::text)))))")
+            args += [origins, chat[1], [kind.value for kind in TargetKind], dashboard, CHANNEL_ID_PATTERN]
     rows = await pool.fetch(
         _GATES.replace("FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id",
                        ", p.name AS project_name, t.title AS task_title, t.goal_id AS task_goal_id, "
-                       "t.requirement AS task_requirement, t.origin_channel_id, t.chat_id, t.chat_kind, t.chat_mention, t.chat_group, "
+                       "t.requirement AS task_requirement, t.origin_channel_id, t.origin_thread, t.chat_id, t.chat_kind, t.chat_mention, t.chat_group, "
                        "t.schedule_id, sc.notify_channel AS schedule_notify_channel, sc.notify_chat AS schedule_notify_chat, "
                        "t.manager_id AS task_manager_id FROM task_user_gates g JOIN task_steps s ON s.id = g.step_id "
                        "JOIN tasks t ON t.id = g.task_id LEFT JOIN projects p ON p.id = t.project_id "

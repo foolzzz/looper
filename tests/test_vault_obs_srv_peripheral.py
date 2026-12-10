@@ -160,6 +160,21 @@ def test_a_rejected_token_and_an_unreachable_service_are_a_failed_probe(monkeypa
     assert down["ok"] is False and "unreachable" in down["problem"]
 
 
+@pytest.mark.parametrize("via", ["stored", "file"])
+def test_probe_redacts_a_stored_or_file_token_echoed_in_an_error(monkeypatch, tmp_path, fake, via):
+    token_file = tmp_path / "token"
+    token_file.write_text(f"{TOKEN}\n")
+    raw = {"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url,
+           **({"obs_srv_token": TOKEN} if via == "stored" else {"obs_srv_token_file": str(token_file)})}
+    config = vault.check_config(raw)
+    monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
+    fake.respond = lambda route, body: (401, {"error": {"code": "unauthorized", "message": f"bad bearer {TOKEN}"}})
+    probed = asyncio.run(vault.settings_view(probe=True))["probe"]
+    assert probed["ok"] is False
+    assert TOKEN not in probed["problem"]
+    assert "[redacted]" in probed["problem"]
+
+
 def test_the_files_backend_has_nothing_to_probe(monkeypatch, tmp_path):
     config = vault.check_config({"path": str(tmp_path), "writable": []})
     monkeypatch.setattr(vault, "load_any", AsyncMock(return_value=(config, None)))
@@ -256,6 +271,31 @@ def test_status_is_unhealthy_when_the_obs_srv_probe_fails(monkeypatch, tmp_path)
     assert "knowledge vault for the Manager: off: obs-srv rejected the token" in text
     code, text = _status(monkeypatch, tmp_path, _REMOTE)  # a server that does not probe
     assert code == claude_code_entry.EMPTY and "probe: not probed" in text
+
+
+def test_status_reports_unattended_vault_writes(monkeypatch, tmp_path):
+    """The deploy readback prints enabled or disabled and the typed reason from knowledge_vault.get."""
+    code, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "unattended_writes": {"enabled": False, "reason": "no_generated_folders"}})
+    assert code == claude_code_entry.EMPTY
+    assert "unattended vault writes: disabled (no_generated_folders)" in text
+    code, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "probe": {"ok": True, "problem": None},
+        "unattended_writes": {"enabled": True, "reason": "registered"}})
+    assert code == claude_code_entry.OK
+    assert "unattended vault writes: enabled (registered)" in text
+    _, text = _status(monkeypatch, tmp_path, _REMOTE)
+    assert "unattended vault writes: unknown" in text
+    _, text = _status(monkeypatch, tmp_path, {**_REMOTE, "unattended_writes": {"enabled": "yes", "reason": 3}})
+    assert "unattended vault writes: unknown" in text
+
+
+def test_an_undefined_unattended_reason_prints_unknown(monkeypatch, tmp_path):
+    """A reason outside the five ``knowledge_vault.get`` values is not shown as a real state."""
+    _, text = _status(monkeypatch, tmp_path, {
+        **_REMOTE, "unattended_writes": {"enabled": True, "reason": "not-a-reason"}})
+    assert "unattended vault writes: unknown" in text
+    assert "not-a-reason" not in text
 
 
 def test_status_of_a_files_vault_is_unchanged(monkeypatch, tmp_path):

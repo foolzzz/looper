@@ -69,7 +69,9 @@ interface ChatMessage {
 const STORAGE_SESSION_KEY = "looper-chat-session-id";
 // The named dashboard session open in the Manager chat; its thread id (`op-…`) is the chat's session selector.
 const OPERATOR_SESSION_KEY = "looper-chat-operator-session";
-const messagesKey = (sessionId: string) => `looper-chat-messages-${sessionId}`;
+const MESSAGES_KEY_PREFIX = "looper-chat-messages-";
+const messagesKey = (sessionId: string) => `${MESSAGES_KEY_PREFIX}${sessionId}`;
+const STICK_TO_BOTTOM_PX = 80;
 const stagedKey = (sessionId: string) => `looper-chat-staged-${sessionId}`;
 const draftKey = (managerId: string, sessionId: string) => `looper-chat-draft:${managerId}:${sessionId}`;
 // The server's running turn is asked again this often while the page waits for it to end.
@@ -178,33 +180,36 @@ function AgentRunsView({
   title,
   pollMs,
   reloadKey,
+  active = true,
 }: {
   agentId: string;
   limit: number;
   title?: string;
   pollMs?: number;
   reloadKey?: unknown;
+  active?: boolean;
 }) {
   const [runs, setRuns] = useState<LlmRecordSummary[] | null>(null);
   const [open, setOpen] = useState(!title);
 
   useEffect(() => {
-    let active = true;
+    if (!active) return;
+    let mounted = true;
     const load = () =>
       fetchLlmRecords({ agent_id: agentId, limit })
         .then((next) => {
-          if (active) setRuns(next);
+          if (mounted) setRuns(next);
         })
         .catch(() => {
-          if (active) setRuns((prev) => prev ?? []);
+          if (mounted) setRuns((prev) => prev ?? []);
         });
     load();
     const timer = pollMs ? setInterval(load, pollMs) : undefined;
     return () => {
-      active = false;
+      mounted = false;
       clearInterval(timer);
     };
-  }, [agentId, limit, pollMs, reloadKey]);
+  }, [agentId, limit, pollMs, reloadKey, active]);
 
   const list =
     runs === null ? (
@@ -310,9 +315,139 @@ function loadMessages(sessionId: string): ChatMessage[] {
   }
 }
 
+function oldestCachedMessagesKey(excludeKey: string): string | null {
+  let oldestKey: string | null = null;
+  let oldestTime = Infinity;
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || key === excludeKey || !key.startsWith(MESSAGES_KEY_PREFIX)) continue;
+      let latest = 0;
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) ?? "[]");
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const last = parsed[parsed.length - 1];
+          if (last && typeof last.timestamp === "number" && Number.isFinite(last.timestamp)) {
+            latest = last.timestamp;
+          }
+        }
+      } catch {
+        latest = 0;
+      }
+      if (latest < oldestTime) {
+        oldestTime = latest;
+        oldestKey = key;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return oldestKey;
+}
+
 function saveMessages(sessionId: string, messages: ChatMessage[]) {
-  const toSave = messages.map(({ streaming: _streaming, steerState: _steerState, ...rest }) => rest);
-  localStorage.setItem(messagesKey(sessionId), JSON.stringify(toSave));
+  const key = messagesKey(sessionId);
+  const payload = JSON.stringify(
+    messages.map(({ streaming: _streaming, steerState: _steerState, ...rest }) => rest),
+  );
+  try {
+    localStorage.setItem(key, payload);
+    return;
+  } catch {
+    // Fall through to evict older cached chat sessions until storage has space.
+  }
+  let maxEvictions = 0;
+  try {
+    maxEvictions = localStorage.length;
+  } catch {
+    return;
+  }
+  for (let attempt = 0; attempt < maxEvictions; attempt += 1) {
+    const victim = oldestCachedMessagesKey(key);
+    if (!victim) return;
+    try {
+      localStorage.removeItem(victim);
+    } catch {
+      return;
+    }
+    try {
+      localStorage.setItem(key, payload);
+      return;
+    } catch {
+      // Keep evicting older caches until storage has room or none remain.
+    }
+  }
+}
+
+export function mergeChatMessagesById(prev: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
+  if (incoming.length === 0) return prev;
+  if (prev.length === 0) return incoming;
+  const prevById = new Map(prev.map((m) => [m.id, m]));
+  const incomingIndexById = new Map(incoming.map((m, idx) => [m.id, idx]));
+  const mergedIncoming = incoming.map((m) => {
+    const existing = prevById.get(m.id);
+    if (!existing) return m;
+    return {
+      ...m,
+      content: existing.streaming && !m.content ? existing.content : m.content,
+      streaming: existing.streaming && !m.content,
+      outcome: existing.outcome ?? m.outcome,
+      steerState: existing.steerState,
+    };
+  });
+
+  // Track the nearest following message in prev that also appears in incoming.
+  const nextAnchor = new Array<number>(prev.length);
+  let seenNext = mergedIncoming.length;
+  for (let i = prev.length - 1; i >= 0; i -= 1) {
+    const idx = incomingIndexById.get(prev[i].id);
+    if (idx !== undefined) {
+      seenNext = idx;
+    }
+    nextAnchor[i] = seenNext;
+  }
+
+  // Place each local-only message (out-of-window older rows, mid-thread ephemerals, or unsaved optimistic rows)
+  // into the slot bounded by its surrounding server anchors and ordered by timestamp.
+  const buckets: ChatMessage[][] = Array.from({ length: mergedIncoming.length + 1 }, () => []);
+  let prevAnchor = -1;
+  let lastLocalSlot = 0;
+  let prevWasLocal = false;
+
+  for (let i = 0; i < prev.length; i += 1) {
+    const m = prev[i];
+    const incomingIdx = incomingIndexById.get(m.id);
+    if (incomingIdx !== undefined) {
+      prevAnchor = incomingIdx;
+      prevWasLocal = false;
+      continue;
+    }
+    const lower = Math.max(prevAnchor + 1, prevWasLocal ? lastLocalSlot : 0);
+    const upper = Math.max(lower, nextAnchor[i]);
+    let slot = upper;
+    if (Number.isFinite(m.timestamp)) {
+      for (let s = lower; s < upper; s += 1) {
+        const candidateTs = mergedIncoming[s].timestamp;
+        if (Number.isFinite(candidateTs) && candidateTs > m.timestamp) {
+          slot = s;
+          break;
+        }
+      }
+    }
+    buckets[slot].push(m);
+    lastLocalSlot = slot;
+    prevWasLocal = true;
+  }
+
+  const out: ChatMessage[] = [];
+  for (let s = 0; s < mergedIncoming.length; s += 1) {
+    if (buckets[s].length > 0) out.push(...buckets[s]);
+    out.push(mergedIncoming[s]);
+  }
+  if (buckets[mergedIncoming.length].length > 0) {
+    out.push(...buckets[mergedIncoming.length]);
+  }
+  return out;
 }
 
 /** The hash query for an open agent and read-only conversation; the Manager and no conversation are left out. */
@@ -361,6 +496,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const [taskOpen, setTaskOpen] = useState<Record<string, boolean>>({});
   const [plannerActivity, setPlannerActivity] = useState<ActivityEvent[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const forceScrollRef = useRef(true);
+  const lastScrollHeightRef = useRef(0);
+  const sendGenRef = useRef(0);
+  const keepAlive = active || sending;
   // The Manager and session shown now; a late answer is applied only when it was asked for these.
   const currentRef = useRef({ managerId: target.id, sessionId });
   currentRef.current = { managerId: target.id, sessionId };
@@ -491,10 +631,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   }, []);
 
   useEffect(() => {
+    if (!keepAlive) return;
     fetchRoleConfigs().then(setRoleConfigs).catch(() => {});
     // Keeps statuses current, and stops input once a viewed Planner ends.
     return startPolling(refreshTargets, TARGETS_POLL_MS);
-  }, [refreshTargets]);
+  }, [keepAlive, refreshTargets]);
 
   const managers = useMemo(() => {
     const rows = targets.filter((t) => t.kind === "manager");
@@ -520,24 +661,33 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
 
   // A Planner's own record is its activity; show it above the chat with it.
   useEffect(() => {
-    setPlannerActivity([]);
-    if (target.kind !== "planner" || !target.task_id) return;
+    if (target.kind !== "planner" || !target.task_id) {
+      setPlannerActivity([]);
+      return;
+    }
+    if (!keepAlive) return;
     const taskId = target.task_id;
+    let mounted = true;
     const load = () =>
       fetchTaskActivity(taskId, 0, 1000)
-        .then(({ activity }) => setPlannerActivity(activity.filter((ev) => activityBelongsTo(ev, `planner-${taskId}`))))
+        .then(({ activity }) => {
+          if (mounted) setPlannerActivity(activity.filter((ev) => activityBelongsTo(ev, `planner-${taskId}`)));
+        })
         .catch(() => {});
     load();
     const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, [target]);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, [target, keepAlive]);
 
   // The gates of an open Planner's task that wait for the user, re-read on the targets cadence: answers go on the task
   // page, as what is written in this thread stays a supplement.
   const [waitingGates, setWaitingGates] = useState<{ taskId: string; gates: UserGate[] } | null>(null);
   const plannerTaskId = target.kind === "planner" ? target.task_id : undefined;
   useEffect(() => {
-    if (!plannerTaskId) return;
+    if (!plannerTaskId || !keepAlive) return;
     let alive = true;
     const load = () =>
       fetchTaskDetail(plannerTaskId)
@@ -553,12 +703,12 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       alive = false;
       clearInterval(timer);
     };
-  }, [plannerTaskId]);
+  }, [plannerTaskId, keepAlive]);
   const gatesWaiting = plannerTaskId && waitingGates?.taskId === plannerTaskId ? waitingGates.gates : [];
 
   // The conversation list, while the Manager is shown: re-read on the targets cadence and after each answer.
   useEffect(() => {
-    if (target.kind !== "manager" || sending) return;
+    if (target.kind !== "manager" || sending || !active) return;
     const controller = new AbortController();
     const refresh = () => refreshConversations(currentManagerId, controller.signal);
     const stop = startPolling(refresh, TARGETS_POLL_MS);
@@ -566,7 +716,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       controller.abort();
       stop();
     };
-  }, [target.kind, currentManagerId, sending, refreshConversations]);
+  }, [target.kind, currentManagerId, sending, active, refreshConversations]);
   const shownConversations = conversations?.managerId === currentManagerId ? conversations.rows : null;
 
   // A Lark or Telegram conversation is read-only here: its newest messages, re-read on the same cadence.
@@ -580,7 +730,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   // Manager it falls back to), never under the one shown before the agents are listed.
   const targetSettled = wantTarget === target.id || (targetsLoaded && !targets.some((t) => t.id === wantTarget));
   useEffect(() => {
-    if (target.kind !== "manager" || !wantConversation || !targetSettled) return;
+    if (target.kind !== "manager" || !wantConversation || !targetSettled || !keepAlive) return;
     let alive = true;
     const controller = new AbortController();
     const managerId = currentManagerId;
@@ -617,7 +767,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       controller.abort();
       stop();
     };
-  }, [target.kind, currentManagerId, wantConversation, targetSettled]);
+  }, [target.kind, currentManagerId, wantConversation, targetSettled, keepAlive]);
   const openedHere = opened?.id === wantConversation && opened.managerId === currentManagerId ? opened : null;
   const knownConversation =
     target.kind === "manager" && wantConversation && targetSettled
@@ -635,7 +785,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const conversationOwner = conversationUnread ? openedHere?.owner ?? null : null;
   const viewingId = viewing?.session_id;
   useEffect(() => {
-    if (!viewingId) return;
+    if (!viewingId || !keepAlive) return;
     let alive = true;
     const controller = new AbortController();
     const managerId = currentRef.current.managerId;
@@ -655,7 +805,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewingId]);
+  }, [viewingId, keepAlive]);
 
   // The web thread to continue; the address names it too, so it is kept by a link, a refresh, Back and Forward.
   // The conversation in the address that is already applied (or chosen here), so the address is applied once.
@@ -778,61 +928,121 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, wantTarget, target.id, targets, targetsLoaded]);
 
-  const scrollToBottom = useCallback(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_TO_BOTTOM_PX;
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
   }, []);
 
-  useEffect(scrollToBottom, [messages, scrollToBottom]);
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    forceScrollRef.current = true;
+    lastScrollHeightRef.current = 0;
+  }, [sessionId, viewingId]);
+
+  const scrollToBottom = useCallback((instant = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const nearNow = el.scrollHeight - el.scrollTop - el.clientHeight <= STICK_TO_BOTTOM_PX;
+    const nearBefore = lastScrollHeightRef.current === 0
+      || lastScrollHeightRef.current - el.scrollTop - el.clientHeight <= STICK_TO_BOTTOM_PX;
+    const shouldScroll = forceScrollRef.current || (stickToBottomRef.current && (nearNow || nearBefore));
+    forceScrollRef.current = false;
+    if (shouldScroll) {
+      if (instant) {
+        el.scrollTop = el.scrollHeight;
+      } else if (typeof el.scrollTo === "function") {
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      stickToBottomRef.current = true;
+    }
+    lastScrollHeightRef.current = el.scrollHeight;
+  }, []);
+
+  useEffect(() => {
+    scrollToBottom(messages.some((m) => m.streaming));
+  }, [messages, scrollToBottom]);
   // A read-only conversation opens at its newest message, and follows when one arrives (not on every re-read).
   const viewingShown = viewingMessages ? `${viewingMessages.id}:${viewingMessages.rows.length}` : "";
-  useEffect(scrollToBottom, [viewingShown, scrollToBottom]);
-
-  // Load messages from DB on mount (or a session or Manager change). A Manager's thread is read Manager-scoped, which
-  // also confirms it is this Manager's before it is shown, followed or watched.
   useEffect(() => {
-    dbLoadedRef.current = false;
+    scrollToBottom(false);
+  }, [viewingShown, scrollToBottom]);
+
+  // Load messages from DB on mount (or a session or Manager change), and catch up missed autonomous messages when
+  // returning to an active Chat page after watchChat was paused while hidden.
+  const loadedThreadRef = useRef<{ managerId: string; sessionId: string } | null>(null);
+  useEffect(() => {
+    if (!keepAlive) return;
     if (!sessionId) {
+      loadedThreadRef.current = null;
       setMessages([]);
       dbLoadedRef.current = true;
       return;
     }
+    const requested = { managerId: currentRef.current.managerId, sessionId };
+    const isCatchUp =
+      loadedThreadRef.current?.managerId === requested.managerId &&
+      loadedThreadRef.current?.sessionId === requested.sessionId;
+    if (isCatchUp && viewing) return;
+    if (!isCatchUp) dbLoadedRef.current = false;
     let alive = true;
     let retry: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
-    const requested = { managerId: currentRef.current.managerId, sessionId };
     const fresh = () =>
       alive &&
       requested.managerId === currentRef.current.managerId &&
       requested.sessionId === currentRef.current.sessionId;
     const owner = target.kind === "manager" ? requested.managerId : undefined;
-    const load = () => fetchChatMessages(sessionId, controller.signal, owner).then((dbMsgs) => {
-      if (!fresh()) return;
-      if (owner) setOwnedThread(requested);
-      if (dbMsgs.length > 0) {
-        setMessages(fromDb(dbMsgs));
-      } else {
+    const load = () => {
+      const sentAtStart = sendGenRef.current;
+      return fetchChatMessages(sessionId, controller.signal, owner).then((dbMsgs) => {
+        if (!fresh()) return;
+        loadedThreadRef.current = requested;
+        if (owner) setOwnedThread(requested);
+        if (dbMsgs.length > 0) {
+          const incoming = fromDb(dbMsgs);
+          if (isCatchUp || sendGenRef.current !== sentAtStart) {
+            setMessages((prev) => mergeChatMessagesById(prev, incoming));
+          } else {
+            setMessages(incoming);
+          }
+        } else if (!isCatchUp) {
+          const local = loadMessages(requested.sessionId);
+          if (local.length > 0) {
+            if (sendGenRef.current !== sentAtStart) setMessages((prev) => mergeChatMessagesById(prev, local));
+            else setMessages(local);
+          }
+        }
+        dbLoadedRef.current = true;
+      }).catch((err) => {
+        if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
+        if (err instanceof ForeignConversationError) {
+          // The stored thread is another Manager's: this Manager starts a new one instead of continuing it.
+          const freshId = newSessionId();
+          setReplacedThread({ managerId: requested.managerId, sessionId: freshId });
+          switchWebSession(freshId);
+          return;
+        }
+        if (isCatchUp) return;
+        // Whose thread it is stays unknown, so a Manager's cached copy is not shown; the check is tried again.
+        if (owner) {
+          retry = setTimeout(load, TURN_POLL_MS);
+          return;
+        }
         const local = loadMessages(requested.sessionId);
-        if (local.length > 0) setMessages(local);
-      }
-      dbLoadedRef.current = true;
-    }).catch((err) => {
-      if (!fresh() || (err instanceof Error && err.name === "AbortError")) return;
-      if (err instanceof ForeignConversationError) {
-        // The stored thread is another Manager's: this Manager starts a new one instead of continuing it.
-        const fresh = newSessionId();
-        setReplacedThread({ managerId: requested.managerId, sessionId: fresh });
-        switchWebSession(fresh);
-        return;
-      }
-      // Whose thread it is stays unknown, so a Manager's cached copy is not shown; the check is tried again.
-      if (owner) {
-        retry = setTimeout(load, TURN_POLL_MS);
-        return;
-      }
-      const local = loadMessages(requested.sessionId);
-      if (local.length > 0) setMessages(local);
-      dbLoadedRef.current = true;
-    });
+        if (local.length > 0) {
+          if (sendGenRef.current !== sentAtStart) setMessages((prev) => mergeChatMessagesById(prev, local));
+          else setMessages(local);
+        }
+        dbLoadedRef.current = true;
+      });
+    };
     load();
     return () => {
       alive = false;
@@ -840,13 +1050,13 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, target.id]);
+  }, [sessionId, target.id, keepAlive]);
 
   // What the Manager's Claude says on its own (after background work it started
   // ends) answers no message, so no message's stream carries it: it arrives on
   // the open chat's own stream and shows as a message of its own.
   useEffect(() => {
-    if (target.kind !== "manager" || !sessionId || !threadOwned) return;
+    if (target.kind !== "manager" || !sessionId || !threadOwned || !keepAlive) return;
     const managerId = target.id;
     return watchChat(sessionId, (m) => {
       // An event that arrives after a switch is another Manager's or another thread's.
@@ -870,11 +1080,11 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
             ],
       );
     }, managerId);
-  }, [sessionId, target.kind, target.id, threadOwned]);
+  }, [sessionId, target.kind, target.id, threadOwned, keepAlive]);
 
-  // Keep localStorage as cache
+  // Keep localStorage as cache; skip intermediate writes while a reply is streaming.
   useEffect(() => {
-    if (sessionId && messages.length > 0) {
+    if (sessionId && messages.length > 0 && !messages.some((m) => m.streaming)) {
       saveMessages(sessionId, messages);
     }
   }, [messages, sessionId]);
@@ -986,10 +1196,13 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     stagedRef.current = readStaged(sessionId);
     setStagedState(stagedRef.current);
     setNotice("");
+  }, [sessionId, target.kind, target.id]);
+
+  useEffect(() => {
     stopPoll();
     setServerTurn(null);
-    // A Manager's turn is followed only on a thread confirmed as its own.
-    if (!threadOwned || !threadOpen) return;
+    // A Manager's turn is followed only on a thread confirmed as its own while active.
+    if (!threadOwned || !threadOpen || !keepAlive) return;
     let alive = true;
     const isCurrent = () => alive;
     void syncTurnRef.current(sessionId, isCurrent);
@@ -999,9 +1212,10 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
+      stopPoll();
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [sessionId, target.kind, target.id, threadOwned, threadOpen]);
+  }, [sessionId, target.kind, target.id, threadOwned, threadOpen, keepAlive]);
 
   const serverTurnHere = serverTurn && serverTurn.sid === sessionId ? serverTurn : null;
   const replying = sending || serverTurnHere !== null;
@@ -1060,6 +1274,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
 
   const handleSteer = (text: string, rollback: SteerRollback) => {
     if (!text.trim() || !canSend || !isDefaultManager) return;
+    sendGenRef.current += 1;
+    stickToBottomRef.current = true;
+    forceScrollRef.current = true;
     const sid = sessionId;
     const managerId = target.id;
     const steerId = randomId();
@@ -1187,6 +1404,9 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
   const handleSend = async (text: string, newSessionProfileId?: string) => {
     if (!text.trim() || !canSend) return;
 
+    sendGenRef.current += 1;
+    stickToBottomRef.current = true;
+    forceScrollRef.current = true;
     const sid = sessionId;
     const managerId = target.id;
     // The previous send is cancelled before this turn's bubbles, as it was before the hook.
@@ -1272,6 +1492,15 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
                 void sendRef.current(joinStaged(list));
               } else pullStagedToDraft();
             }
+            break;
+          }
+          case "turn.started": {
+            const payload = event.payload as { can_stop?: boolean; can_steer?: boolean };
+            setTurnCap({
+              ids: [userMsg.id],
+              canInterrupt: payload.can_stop === true,
+              canSteer: payload.can_steer === true,
+            });
             break;
           }
           case "agent.phase":
@@ -1605,6 +1834,7 @@ export function ChatPage({ query, onQuery, active = true }: { active?: boolean; 
             title="Claude runs"
             pollMs={current.can_send ? TARGETS_POLL_MS : undefined}
             reloadKey={sending}
+            active={keepAlive}
           />
         )}
 
