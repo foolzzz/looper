@@ -18,7 +18,7 @@ from typing import Any
 
 from .. import git_safe
 from ...db import activity, tasks
-from .. import outbound_hook, projects, task_conversations_settings
+from .. import outbound_hook, projects, research, task_conversations_settings
 from ..message import task_manager_address
 from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
 from ..runtimes.api.tools import invalid_arguments, object_arguments, tool_outcome
@@ -150,6 +150,8 @@ class TaskManagerOps:
         task = await tasks.get_task(grant.task_id) if grant else None
         if task is None:
             return []
+        if research.is_research(task):
+            return [tool.listing() for tool in TOOLS if tool.risk is Risk.READ]
         direct = tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
         return [tool.listing() for tool in TOOLS if direct or tool.risk is Risk.READ]
 
@@ -163,6 +165,9 @@ class TaskManagerOps:
             if tool is None:
                 raise OpError(ErrorCode.NOT_FOUND, f"unknown tool: {name}")
             checked = check_arguments(tool.schema, arguments)
+            task = await tasks.get_task(grant.task_id)
+            if research.is_research(task) and tool.risk is not Risk.READ:
+                raise OpError(ErrorCode.FORBIDDEN, research.WRITE_REFUSAL)
             if tool.risk is Risk.WRITE:
                 if not grant.in_turn:
                     raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")

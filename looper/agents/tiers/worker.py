@@ -67,7 +67,7 @@ from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
 from ..memory_model import format_id
 from .. import keeper, kept_dirs, output_gate
-from .. import worker_interruption
+from .. import research, worker_interruption
 from .. import worker_confinement
 from ..keeper.client import KeeperGone
 from ..keeper.protocol import ErrorCode, KeeperError
@@ -1595,7 +1595,8 @@ class WorkerPool:
                     agent, project_id, task_id, step_id=step_id,
                     profile_id=profile_id,
                     task_role=(task_role.key, task_role.version) if task_role is not None else None)
-                launch = Launch(settings, role=agent, use_id=agent.value)
+                launch = Launch(settings, role=agent, use_id=agent.value,
+                                access=await research.access_for(task_id, agent))
                 if settings.profile_error or (launch.runtime.type, launch.profile.provider.id, launch.model,
                                               launch.profile.runtime.launcher.value) != (
                         manifest["runtime_type"], consume["provider_id"], consume["model"], consume["launcher"]):
@@ -2570,8 +2571,19 @@ class WorkerPool:
             return {**_severity_verdict(_verify_failed(problem)), "refused": "same_runtime"}
         profile_runtime = ADAPTERS.get(agent_settings.profile.runtime.type)
         hosted = profile_runtime is not None and profile_runtime.hosts_runs
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
-                        use_id="reviewer" if is_verify else "worker")
+        # A research task's runs are lowered to local reading (``research.task_access``), or do not start.
+        research_access = await research.access_for(parent_task_id, agent)
+        try:
+            launch = Launch(agent_settings, library, knowledge,
+                            role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                            use_id="reviewer" if is_verify else "worker", access=research_access)
+        except RuntimeUnsupported as exc:
+            problem = f"cannot start the research task's {agent.value}: {exc}"[:500]
+            logger.error("worker %s: %s", worker_id, problem)
+            await self._activity(parent_task_id, worker_id, "error", problem, category=db_activity.ActivityCategory.PROGRESS)
+            result = _verify_failed(problem) if is_verify else {"status": "failed", "error": problem}
+            return await self._control_failure(result, failures.start_failure(exc),
+                                               provider_id=agent_settings.resolved_model.provider.id)
         runtime = launch.runtime
         acp_settings = None
         if runtime.type == "acp":
@@ -2619,8 +2631,9 @@ class WorkerPool:
                 await self._activity(parent_task_id, worker_id, "error",
                                      f"Warning: {unavailable} is unavailable ({type(exc).__name__}: {exc}); this "
                                      "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
-                        use_id="reviewer" if is_verify else "worker")
+        launch = Launch(agent_settings, library, knowledge,
+                        role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                        use_id="reviewer" if is_verify else "worker", access=research_access)
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
 

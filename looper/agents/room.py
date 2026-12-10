@@ -555,7 +555,7 @@ class RoomService:
         if task is None:
             raise OpError(ErrorCode.NOT_FOUND, f"no task {task_id}")
         project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
-        execution = ProjectExecution.from_row(project)
+        execution = ProjectExecution.for_task(project, task)
         if not execution.room_on:
             raise OpError(ErrorCode.FORBIDDEN, "this task's project has turned its agent room off")
         if live and task.get("status") not in db_tasks.ACTIVE_STATUSES:
@@ -575,7 +575,7 @@ class RoomService:
         if task is None:
             return False
         project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
-        return ProjectExecution.from_row(project).room_on
+        return ProjectExecution.for_task(project, task).room_on
 
     def _in_flight(self, seat: Seat) -> int:
         pool = self.worker_pool
@@ -819,7 +819,7 @@ class RoomService:
         if task is None:
             raise OpError(ErrorCode.NOT_FOUND, f"no task {task_id}")
         project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
-        execution = ProjectExecution.from_row(project)
+        execution = ProjectExecution.for_task(project, task)
         async with db_room.task_transaction(task_id) as conn:
             await db_room.consult_lock(conn, task_id)
             if not execution.room_on:

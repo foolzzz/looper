@@ -22,6 +22,7 @@ from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
 from ..agent_settings import Access, AgentType, Launch
+from .. import research
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
 from ..project_execution import ProjectExecution
@@ -479,8 +480,9 @@ class TaskManagerAgent:
         except task_workspaces.TaskWorkspaceError as exc:
             raise Refused(RefuseReason.WORKSPACE, str(exc)) from exc
         _check_cancel(cancel)
+        # A research task's Manager never writes: it is always the orchestrated one, with research access.
         direct = (tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
-                  and reopened.mode is task_workspaces.ReopenMode.WRITE)
+                  and reopened.mode is task_workspaces.ReopenMode.WRITE and not research.is_research(task))
         self.mode = "direct" if direct else "orchestrated"
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
         # The OS shell sandbox, its network allowlist and read denies are Claude Code launch inputs: a session a runner
@@ -520,7 +522,8 @@ class TaskManagerAgent:
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
             run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
-                         access=Access.FULL if direct else Access.READ_ONLY, tool_hook=hook)
+                         access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
+                                 or Access.READ_ONLY), tool_hook=hook)
             if direct:
                 allowed = task_conversations_settings.manager_mcp()
                 try:
@@ -704,8 +707,10 @@ class TaskManagerAgent:
         if self.token is None:
             self.token = self.pool.ops.issue(self.task_id)
         self.mcp_fingerprints = {}
+        task = await tasks.get_task(self.task_id)
         return Launch(settings=settings, library=EMPTY_LIBRARY, role=AgentType.TASK_MANAGER, use_id="task_manager",
-                      access=Access.FULL if direct else Access.READ_ONLY)
+                      access=Access.FULL if direct else (
+                          research.task_access(task, AgentType.TASK_MANAGER) or Access.READ_ONLY))
 
     def _expected_tools(self) -> list[str]:
         return sorted(RUN_TOOLS if self.mode == "direct" else READ_ONLY_TOOLS)

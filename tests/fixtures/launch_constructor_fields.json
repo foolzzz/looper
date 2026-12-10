@@ -189,6 +189,7 @@
       ],
       "keywords": {
         "role": "AgentType.PLANNER",
+        "access": "access",
         "read_dirs": "tuple((step.workspace.path for step in plan.steps if step.isolated and step.workspace is not None))"
       },
       "use_id": "'gate' if kind is TurnKind.GATE else 'planner'"
@@ -212,7 +213,7 @@
         "settings": "settings",
         "library": "library",
         "role": "AgentType.TASK_MANAGER",
-        "access": "Access.FULL if direct else Access.READ_ONLY",
+        "access": "Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER) or Access.READ_ONLY",
         "tool_hook": "hook"
       },
       "use_id": "'task_manager'"
@@ -223,7 +224,7 @@
         "settings": "settings",
         "library": "EMPTY_LIBRARY",
         "role": "AgentType.TASK_MANAGER",
-        "access": "Access.FULL if direct else Access.READ_ONLY"
+        "access": "Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER) or Access.READ_ONLY"
       },
       "use_id": "'task_manager'"
     }
@@ -234,7 +235,8 @@
         "settings"
       ],
       "keywords": {
-        "role": "agent"
+        "role": "agent",
+        "access": "await research.access_for(task_id, agent)"
       },
       "use_id": "agent.value"
     },
@@ -245,7 +247,8 @@
         "knowledge"
       ],
       "keywords": {
-        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER"
+        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER",
+        "access": "research_access"
       },
       "use_id": "'reviewer' if is_verify else 'worker'"
     },
@@ -256,7 +259,8 @@
         "knowledge"
       ],
       "keywords": {
-        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER"
+        "role": "AgentType.REVIEWER if is_verify else AgentType.WORKER",
+        "access": "research_access"
       },
       "use_id": "'reviewer' if is_verify else 'worker'"
     }
