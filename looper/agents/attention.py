@@ -1,9 +1,9 @@
 """What needs the operator ("needs you"): one read-only summary, gathered by code from what Looper already keeps.
 It calls no model and stores nothing.
 
-Off until the system setting ``attention.enabled`` is ``true`` (no row is off). While it is off, ``attention.summary``
-(``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it, and ``/todo`` is an
-ordinary message: no prompt, tool list or command line changes either way.
+On by default (``attention.enabled``: an absent row inherits on; an explicit ``false`` turns it off). While it is off,
+``attention.summary`` (``POST /api/v1/attention/summary``) answers ``conflict``, the dashboard shows no page for it,
+and ``/todo`` is an ordinary message: no prompt, tool list or command line changes either way.
 
 The sections, in this order (``KINDS``):
 
@@ -57,6 +57,7 @@ from .ops import OpError
 logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
+DEFAULT_ENABLED = True
 KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
 SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
@@ -81,17 +82,23 @@ _status_checks: StatusChecks | None = None
 _catchup_checks: CatchupChecks | None = None
 
 
+def is_enabled_value(raw: str | None) -> bool:
+    """Resolve a stored ``attention.enabled`` value: absent inherits ``DEFAULT_ENABLED`` (on)."""
+    return DEFAULT_ENABLED if raw is None else raw == "true"
+
+
 async def enabled() -> bool:
-    """Whether the summary is on (``attention.enabled`` is ``true``)."""
-    return (await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY) == "true"
+    """Whether the summary is on (on by default; an explicit ``false`` turns it off)."""
+    return is_enabled_value((await db_settings.get_settings([ENABLED_KEY])).get(ENABLED_KEY))
 
 
 async def update(value: bool | None) -> dict[str, bool]:
-    """Persist the operator's choice; null removes the row and restores off."""
+    """Persist the operator's choice; null removes the row and restores the default (on)."""
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({ENABLED_KEY: None if value is None else str(value).lower()})
-    logger.info("attention setting updated enabled=%s reset=%s", value is True, value is None)
+    effective = DEFAULT_ENABLED if value is None else value
+    logger.info("attention setting updated enabled=%s reset=%s", effective, value is None)
     return {"enabled": await enabled()}
 
 
@@ -382,8 +389,10 @@ async def _vault_commits(_: Any, limit: int = SHOWN) -> Read:
     rows = await vault_commit_attention.pending()
     if not rows:
         return NotRead.OFF
-    items = [_item(row["key"], "知识库提交受阻", context=Path(row["repo"]).name, since=row["since"],
-                   branch=row["branch"], worktree=row["worktree"], reason=row["reason"], commit=row["commit"])
+    items = [_item(row["key"], "知识库提交需确认" if row.get("orphaned") else "知识库提交受阻",
+                   context=Path(row["repo"]).name if row.get("repo") else (row.get("candidate") or "vault"),
+                   since=row["since"], branch=row["branch"], worktree=row["worktree"], reason=row["reason"],
+                   commit=row["commit"])
              for row in rows]
     return items[:limit], len(items)
 
@@ -705,6 +714,8 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
     if kind == "task_manager_refs":
         return f"- 【{context}】{facts['count']} 个分支或标签被改：" + "、".join(_plain(name) for name in facts["refs"][:5])
     if kind == "vault_commits":
+        if not facts.get("branch"):
+            return f"- {context}：{_plain(facts['reason'])}（提交 {_plain(facts['commit'])}）"
         return f"- {context}：{_plain(facts['reason'])}；保留分支 {_plain(facts['branch'])}，工作区 {_plain(facts['worktree'])}"
     if kind == "host_holds":
         return (f"- 【{context}】{title}（原因 {_plain(facts['reason'])}"

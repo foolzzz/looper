@@ -39,12 +39,34 @@ async def record(result: CommitResult, *, repo: Path, db: Any = None) -> None:
         "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", key, value)
 
 
+async def record_orphaned_commit(*, commit: str, candidate: str, repo: Path | None, db: Any = None) -> None:
+    """Persist an operator attention notice when a memory commit landed after its candidate disappeared."""
+    if not commit:
+        return
+    repo_text = str(repo) if repo is not None else ""
+    key = _PREFIX + hashlib.sha256(f"{repo_text}\0orphaned\0{candidate}\0{commit}".encode()).hexdigest()
+    value = json.dumps({
+        "repo": repo_text,
+        "branch": "",
+        "worktree": "",
+        "commit": commit,
+        "candidate": candidate,
+        "reason": f"candidate_deleted_after_commit: {candidate} was removed while commit {commit} landed",
+        "orphaned": True,
+    })
+    await (db or connection.get_pool()).execute(
+        "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", key, value)
+
+
 NO_LOCAL_REPOSITORY = "no local vault repository: the recorded directory is not available on this machine"
 
 
 def _pending(value: dict[str, Any], *, local: bool = True) -> bool | None:
     """True when the branch still needs the operator, False when handled, None when there is no local repository
     to ask (the obs-srv backend, or the recorded directory is gone): git is not run and the notice stays."""
+    if value.get("orphaned"):
+        return True
     repo = Path(value["repo"])
     if not local or not repo.is_dir():
         return None

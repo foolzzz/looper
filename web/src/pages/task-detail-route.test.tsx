@@ -554,4 +554,35 @@ describe("TaskDetailRoute", () => {
     expect(container.textContent).toContain("Restarted run's message");
     expect(container.textContent).not.toContain("Previous run's message");
   });
+
+  it("disables the top-bar Stop button while pending and does not render the stale Agent Timeline", async () => {
+    let finishStop!: () => void;
+    let stopCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/tasks/detail") {
+        return Response.json({ status: "ok", result: { ...detail("task-a"), status: "running", group: "in_progress" } });
+      }
+      if (url === "/api/v1/ops/task_control/stop") {
+        stopCalls += 1;
+        return new Promise<Response>((resolve) => {
+          finishStop = () => resolve(Response.json({ status: "ok", result: { task_id: "task-a", stopped: true } }));
+        });
+      }
+      return Response.json(answer(url, init));
+    }));
+    await show("task-a");
+    expect(container.textContent).not.toContain("Agent Timeline");
+
+    const stopBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "Stop")!;
+    expect(stopBtn.disabled).toBe(false);
+    await act(async () => { stopBtn.click(); });
+    expect(stopCalls).toBe(1);
+    expect(stopBtn.disabled).toBe(true);
+    await act(async () => { stopBtn.click(); });
+    expect(stopCalls).toBe(1);
+    await act(async () => { finishStop(); });
+    await settle();
+    expect(stopBtn.disabled).toBe(false);
+  });
 });

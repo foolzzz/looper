@@ -179,11 +179,12 @@ async def directory_dependents(project_id: str, *, pool: Db | None = None) -> li
     return [{**row, "queued": row["id"] in queued} for row in rows if row["enabled"] or row["id"] in queued]
 
 
-async def _set_overrides(conn: asyncpg.Connection, schedule_id: str, profiles: Mapping[str, str]) -> None:
+async def _set_overrides(conn: asyncpg.Connection, schedule_id: str, profiles: Mapping[str, str], *,
+                         profile_chosen_by: str | None = None) -> None:
     await conn.execute("DELETE FROM schedule_profile_overrides WHERE schedule_id = $1", schedule_id)
     await conn.executemany(
-        "INSERT INTO schedule_profile_overrides (schedule_id, role, profile_id) VALUES ($1, $2, $3)",
-        [(schedule_id, role, profile_id) for role, profile_id in profiles.items()],
+        "INSERT INTO schedule_profile_overrides (schedule_id, role, profile_id, profile_chosen_by) VALUES ($1, $2, $3, $4)",
+        [(schedule_id, role, profile_id, profile_chosen_by) for role, profile_id in profiles.items()],
     )
 
 
@@ -217,7 +218,8 @@ async def owner_error(conn: asyncpg.Connection, manager_id: str, *, enabled: boo
 
 async def create_schedule(conn: asyncpg.Connection, *, project_id: str, fields: Mapping[str, Any],
                           profiles: Mapping[str, str], task_limits: Mapping[str, int] | None = None,
-                          created_via: str = "dashboard", manager_id: str = "manager") -> str:
+                          created_via: str = "dashboard", manager_id: str = "manager",
+                          profile_chosen_by: str | None = None) -> str:
     """A new schedule, disabled; its id."""
     if error := await owner_error(conn, manager_id, enabled=False, template_key=fields.get("template_key"),
                                   creates_tasks=fields.get("kind") != "subscription"):
@@ -231,14 +233,15 @@ async def create_schedule(conn: asyncpg.Connection, *, project_id: str, fields: 
         f"{placeholders})",
         schedule_id, project_id, created_via, manager_id, *values,
     )
-    await _set_overrides(conn, schedule_id, profiles)
+    await _set_overrides(conn, schedule_id, profiles, profile_chosen_by=profile_chosen_by)
     await _set_task_limits(conn, schedule_id, task_limits or {})
     return schedule_id
 
 
 async def update_schedule(conn: asyncpg.Connection, schedule_id: str, fields: Mapping[str, Any], *,
                           profiles: Mapping[str, str] | None = None,
-                          task_limits: Mapping[str, int] | None = None, snooze_days: int = 30) -> None:
+                          task_limits: Mapping[str, int] | None = None, snooze_days: int = 30,
+                          profile_chosen_by: str | None = None) -> None:
     """Set ``fields`` (any of ``FIELDS``, ``enabled``, ``enabled_at``, ``rule_changed_at`` and ``next_fire_at``),
     and the profile overrides and the task limits when given (each replaces what the schedule had).
 
@@ -262,7 +265,7 @@ async def update_schedule(conn: asyncpg.Connection, schedule_id: str, fields: Ma
         schedule_id, *values,
     )
     if profiles is not None:
-        await _set_overrides(conn, schedule_id, profiles)
+        await _set_overrides(conn, schedule_id, profiles, profile_chosen_by=profile_chosen_by)
     if task_limits is not None:
         await _set_task_limits(conn, schedule_id, task_limits)
 

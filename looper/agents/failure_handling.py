@@ -460,10 +460,6 @@ class FailureHandlingService:
         self._quota_deadlines[task_id] = deadline
         return deadline
 
-    async def clear_quota_deadline(self, task_id):
-        await (self.pool or get_pool()).execute('DELETE FROM task_quota_waits WHERE task_id=$1', task_id)
-        self._quota_deadlines.pop(task_id, None)
-
     async def operator_reset(self, task_id, *, operator, actor='operator'):
         return await store.operator_reset(task_id, operator=operator, actor=actor, pool=self.pool)
 

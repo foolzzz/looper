@@ -70,6 +70,8 @@ class ErrorCode(str, Enum):
     FORBIDDEN = "forbidden"
     UNAUTHORIZED = "unauthorized"  # /api/v1 without a valid client token (the Manager never sees it)
     CONFLICT = "conflict"  # the target's state does not allow it (an ended task, a task not started)
+    TASK_ACTIVE = "task_active"  # the task is still active or stopping; wait before deleting
+    TASK_RUN_CHANGED = "task_run_changed"  # expected_run_no no longer matches the task's active run
     REQUIREMENT_CHANGED = "requirement_changed"  # a conditional requirement edit has an obsolete version
     TASK_MANAGER_OFF = "task_manager_off"  # tasks.conversations.manager_answers is off: no message goes to a task Manager
     MID_TURN_INPUT_OFF = "mid_turn_input_off"  # delivery=steer while mid-turn input is off: nothing was stored or sent
@@ -86,6 +88,7 @@ class ErrorCode(str, Enum):
 
 class ErrorDetails(TypedDict, total=False):
     current_version: int
+    current_run_no: int
     manager_id: str
     state: str
     phase: str | None
@@ -94,6 +97,7 @@ class ErrorDetails(TypedDict, total=False):
     supported: str
     reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
     reasons: list[str]  # the profile's typed incompatibilities for the use
+    allowed_profile_ids: list[str]
     affected_uses: list[str]  # the use points a refused shared default would break
 
 

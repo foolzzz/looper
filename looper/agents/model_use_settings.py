@@ -40,9 +40,13 @@ def _settable(use_id: str) -> ModelUse:
         raise OpError(ErrorCode.NOT_FOUND, f"no model use {use_id!r}; model_uses.list names them",
                       details={"reason": "unknown_use"})
     if (reason := use.edit_reason) is not None:
-        message = (f"{use.id} follows {use.follows.value}"
-                   if reason is EditReason.FOLLOWS_OTHER_USE
-                   else "The previous Manager session holds the history and must author its handoff")
+        if reason is EditReason.FOLLOWS_OTHER_USE:
+            message = f"{use.id} follows {use.follows.value}"
+        elif reason is EditReason.CATALOG_BOUND:
+            message = (f"{use.id} is bound to the active profile's CatalogModel.background_model; "
+                       "change it on the model's catalog entry in Settings → Providers / Models")
+        else:
+            message = "The previous Manager session holds the history and must author its handoff"
         raise OpError(
             ErrorCode.INVALID, message, details={"reason": reason.value})
     return use
@@ -93,34 +97,60 @@ async def _check_compatible(use: ModelUse, profile_id: str) -> Any:
     return profile
 
 
-async def affected_subscriptions(role: AgentType, new: Any | None) -> int:
-    """How many confirmed subscriptions a change of ``role``'s global profile to ``new`` (None: cleared) invalidates.
+async def affected_subscriptions(
+    role: AgentType, new: Any | None, *, pool=None, use_id: str | None = None,
+) -> int:
+    """How many confirmed subscriptions a change of ``role``'s global profile (or a per-use processor pin) to ``new``
+    (None: cleared) invalidates.
 
-    A confirmation binds the processor's profile id (``subscriptions.config_version``), and an extraction with
-    ``check_items`` binds the leads check's. A subscription whose schedule or project picked its own profile keeps
-    its version and is not counted. Only the roles a confirmation binds can count.
+    A confirmation binds the subscription's processor profile id (``subscriptions.config_version``:
+    ``processor.subscription`` for push subscriptions and ``processor.extraction`` for extractions), and an extraction
+    with ``check_items`` binds the leads check's. A subscription whose schedule or project picked its own profile keeps
+    its version and is not counted. Only the roles/uses a confirmation binds can count.
     """
     from ..db import agent_setting_layers
     from ..db.connection import get_pool
 
     if role is AgentType.PROCESSOR:
-        extra = ""
+        if use_id == "processor.subscription":
+            extra = " AND s.output_kind = 'push'"
+        elif use_id == "processor.extraction":
+            extra = " AND s.output_kind <> 'push'"
+        elif use_id is not None:
+            return 0
+        else:
+            extra = ""
     elif role is AgentType.LEADS_CHECK:
         extra = " AND s.check_items"
     else:
         return 0
-    rows = await get_pool().fetch(
-        "SELECT s.schedule_id, sch.project_id FROM subscriptions s JOIN schedules sch ON sch.id = s.schedule_id "
+    conn = pool or get_pool()
+    rows = await conn.fetch(
+        "SELECT s.schedule_id, sch.project_id, s.output_kind "
+        "FROM subscriptions s JOIN schedules sch ON sch.id = s.schedule_id "
         "WHERE s.target_confirmed_at IS NOT NULL AND s.target_confirmed_version IS NOT NULL" + extra)
+    if not rows:
+        return 0
+    pins = await model_use_profiles.selections(conn=conn) if role is AgentType.PROCESSOR else {}
     count = 0
     for row in rows:
         project_id = row["project_id"]
         schedule_id = row["schedule_id"] if role is AgentType.PROCESSOR else None
         layers = index_layers(
-            await agent_setting_layers.list_layers(project_id, schedule_id=schedule_id), project_id)
+            await agent_setting_layers.list_layers(project_id, schedule_id=schedule_id, pool=conn), project_id)
         before = resolve(role, layers, project_id)
         if before.profile_source not in _GLOBAL:
             continue
+        if role is AgentType.PROCESSOR and use_id is not None:
+            before_id = pins.get(use_id) or before.profile.id
+            after_id = new.id if new is not None else before.profile.id
+            if after_id != before_id:
+                count += 1
+            continue
+        if role is AgentType.PROCESSOR:
+            sub_use = "processor.subscription" if row["output_kind"] == "push" else "processor.extraction"
+            if sub_use in pins:
+                continue
         after_layers = {**layers, (Layer.ROLE, role): replace(layers.get((Layer.ROLE, role), EMPTY_LAYER),
                                                               profile=new)}
         if resolve(role, after_layers, project_id).profile.id != before.profile.id:
@@ -137,6 +167,12 @@ async def _result(use: ModelUse, status: str, count: int, notices: Mapping[str, 
 async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal: str,
                  operator: bool) -> dict[str, Any]:
     if use.independent:
+        count = 0
+        if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
+            count = await affected_subscriptions(use.role, new, use_id=use.id)
+        if count and not acknowledge:
+            return await _result(use, NEEDS_ACKNOWLEDGEMENT, count)
+        before_notice = await processor_provider_notice.snapshot() if use.role is AgentType.PROCESSOR else None
         if new is None:
             await model_use_profiles.clear_profile(use.id)
         else:
@@ -145,8 +181,10 @@ async def _write(use: ModelUse, new: Any | None, *, acknowledge: bool, principal
             except ForeignKeyViolationError:
                 raise OpError(ErrorCode.NOT_FOUND, f"Agent Profile {new.id!r} no longer exists",
                               details={"reason": "unknown_profile"}) from None
-        logger.info("model use %s: profile pin %s, by %s", use.id, new.id if new is not None else None, principal)
-        return await _result(use, APPLIED, 0)
+        logger.info("model use %s: profile pin %s, %d subscription confirmations invalidated, by %s",
+                    use.id, new.id if new is not None else None, count, principal)
+        notices = await processor_provider_notice.notices(before_notice) if before_notice is not None else None
+        return await _result(use, APPLIED, count, notices)
     count = 0
     if SideEffect.INVALIDATES_SUBSCRIPTIONS in use.side_effects:
         count = await affected_subscriptions(use.role, new)

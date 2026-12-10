@@ -47,6 +47,7 @@ from .agent_settings import Access, AgentSettings, AgentType, Launch
 from .system_prompt import SystemPrompt
 
 if TYPE_CHECKING:
+    from .mode_selection import ChoiceSource
     from .runtimes import RuntimeAdapter
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ class SpawnKind(str, Enum):
     ADVISOR = "advisor"
     MEMORY_RETRO = "memory_retro"
     MEMORY_DRAFT = "memory_draft"  # a private vault draft; never a row of agent_spawns
+    CHAT_ROUTER = "chat_router"  # a private multi-manager route classification; never a row of agent_spawns
     EXPLORER = "explorer"
     OUTBOUND = "outbound"  # a review of an outbound action (``outbound.review``); never a row of agent_spawns
 
@@ -72,6 +74,7 @@ _KINDS: Mapping[SpawnKind, tuple[Access, str, str]] = {
     SpawnKind.OUTBOUND: (Access.ADVISOR, "outbound_check", "looper-outbound"),
     SpawnKind.MEMORY_DRAFT: (Access.ADVISOR, "memory_draft", "looper-memory-draft"),
     SpawnKind.MEMORY_RETRO: (Access.ADVISOR, "memory_retro", "looper-memory-retro"),
+    SpawnKind.CHAT_ROUTER: (Access.ADVISOR, "chat_router", "looper-chat-router"),
     SpawnKind.EXPLORER: (Access.EXPLORE, "explorer", "looper-explorer"),
 }
 
@@ -221,7 +224,8 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                     cwd: Path | None = None,
                     on_process: Callable[[Mapping[str, Any]], Awaitable[None]] | None = None,
                     keeper: Any = None, on_handle: Callable[[Any], None] | None = None,
-                    on_stale: Callable[[str], None] | None = None) -> ChildResult:
+                    on_stale: Callable[[str], None] | None = None,
+                    choice_source: ChoiceSource | None = None) -> ChildResult:
     """Run ``child`` once with ``settings``, spending at most ``cap_usd`` (lowered by the layers' per-run cap), as the
     module's notes say; any reason it gives no output is in the result. ``on_record`` is told the run's record id
     once it has one."""
@@ -241,6 +245,15 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
     launch = Launch(replace(settings, max_budget_usd=cap), role=child.role, access=access, use_id=child.use_id)
     if problem := _problem(settings, launch, child.role.value if child.role is not None else run_kind):
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=problem)
+    from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+    effective_source = choice_source or source_for(settings)
+    if effective_source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+        try:
+            await check_choice(child.use_id, settings.profile.id, effective_source,
+                               role=child.role, task_id=parent.task_id)
+        except OutsideModelMode as exc:
+            return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail=str(exc))
     if child.kind is SpawnKind.EXPLORER and cwd is None:
         return ChildResult(None, failure=ChildFailure.UNAVAILABLE, detail="explorers require a read-only working directory")
     if child.kind is not SpawnKind.EXPLORER and cwd is not None:
@@ -272,7 +285,8 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                                          cwd=str(directory), input_text=input_text, step_id=parent.step_id,
                                          system_prompt=child.system_prompt, launch=launch, whole_process=True,
                                          run_kind=run_kind, parent_record_id=parent.record_id,
-                                         keep=typed_events if child.private else None, keep_output=not child.private)
+                                         keep=typed_events if child.private else None, keep_output=not child.private,
+                                         choice_source=choice_source)
             await recorder.start()
             if launch.explore and recorder.record_id is None:
                 return ChildResult(None, failure=ChildFailure.UNAVAILABLE,

@@ -7,7 +7,70 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 
-interface MorningBriefSettings { enabled: boolean; time: string; cutoff: string | { kind: "end_of_day" }; task_sections: boolean }
+interface MorningBriefTarget {
+  channel_id: string;
+  channel_type: string;
+  name: string;
+}
+
+interface MorningBriefDelivery {
+  ready: boolean;
+  targets: MorningBriefTarget[];
+  missing_operator_ids: MorningBriefTarget[];
+}
+
+interface MorningBriefSettings {
+  enabled: boolean;
+  time: string;
+  cutoff: string | { kind: "end_of_day" };
+  task_sections: boolean;
+  delivery?: MorningBriefDelivery;
+}
+
+function DeliveryReadiness({ delivery }: { delivery: MorningBriefDelivery }) {
+  if (delivery.ready) {
+    return (
+      <div role="status" className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+        <p className="font-medium text-foreground">
+          已就绪的投递目标：{delivery.targets.map((target) => `${target.name}（${target.channel_type}）`).join("、")}
+        </p>
+        {delivery.missing_operator_ids.length > 0 && (
+          <p className="mt-1">
+            另有未配置操作者 ID 的已启用机器人（{delivery.missing_operator_ids.map((target) => target.name).join("、")}），
+            如需推送请前往{" "}
+            <a href="#settings/channels" className="text-primary underline underline-offset-2">
+              Settings → Channels
+            </a>
+            。
+          </p>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div role="status" className="space-y-1 rounded-md border border-warning/50 bg-warning/10 px-3 py-2 text-xs text-foreground">
+      <p className="font-medium">
+        {delivery.missing_operator_ids.length > 0
+          ? "未找到可用的晨报投递目标：以下已启用机器人缺少操作者 ID，晨报会被静默跳过。"
+          : "未找到可用的晨报投递目标：尚未配置带操作者 ID 的 Telegram/飞书机器人，且无活跃的 Web 对话线程，晨报会被静默跳过。"}
+      </p>
+      {delivery.missing_operator_ids.length > 0 && (
+        <ul className="list-disc pl-5 text-muted-foreground">
+          {delivery.missing_operator_ids.map((target) => (
+            <li key={target.channel_id}>{target.name}（{target.channel_type}）</li>
+          ))}
+        </ul>
+      )}
+      <p className="text-muted-foreground">
+        请前往{" "}
+        <a href="#settings/channels" className="text-primary underline underline-offset-2">
+          Settings → Channels
+        </a>{" "}
+        配置操作者 ID。
+      </p>
+    </div>
+  );
+}
 
 /** Operator-only timing controls use the brief's own operations, separate from chat settings. */
 export function MorningBriefSettingsSection() {
@@ -59,6 +122,7 @@ export function MorningBriefSettingsSection() {
       未发送的摘要会并入下一工作日的晨报，不占每日主动消息额度。
     </p>
     {settings ? <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); save(); }}>
+      {settings.delivery && <DeliveryReadiness delivery={settings.delivery} />}
       <div className="flex min-h-11 items-center gap-3 text-sm">
         <Switch label="启用工作日晨报" checked={settings.enabled} disabled={saving || !!asking}
           onChange={(enabled) => { setSettings({ ...settings, enabled }); setSaved(false); }} />

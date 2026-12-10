@@ -65,6 +65,9 @@ async def can_dispatch(id: int, claim_token: UUID, *, pool: asyncpg.Pool | None 
         """, id, claim_token)
 
 
+NOTICE_MAX_REOPENS = 3
+
+
 def _row(record) -> dict[str, Any] | None:
     if record is None:
         return None
@@ -152,6 +155,32 @@ async def reopen_rejected(id: int, *, pool: asyncpg.Pool | None = None) -> dict[
     return row
 
 
+async def reopen_transient_notice(id: int, *, max_reopens: int = NOTICE_MAX_REOPENS,
+                                  pool: asyncpg.Pool | None = None) -> dict[str, Any]:
+    """Reopen one provably unsent notice part after transient retry exhaustion, bounded by ``max_reopens``.
+
+    Only ``source = 'notice'`` rows with ``state = 'failed'``, ``error_class = 'transient'``,
+    ``first_possible_at IS NULL``, and ``reopen_count < max_reopens`` are reopened. Answers, sent or
+    uncertain rows, rows that may have reached the platform, and rows at or past the bound stay unchanged.
+    """
+    pool = pool or get_pool()
+    await pool.execute("""
+        UPDATE channel_outbox
+        SET state='pending', next_attempt_at=now(), attempts=0, created_at=now(),
+            reopen_count=reopen_count + 1,
+            error_class=NULL, error=NULL, first_possible_at=NULL, claim_token=NULL, terminal_at=NULL
+        WHERE id=$1
+          AND source='notice'
+          AND state='failed'
+          AND error_class='transient'
+          AND first_possible_at IS NULL
+          AND reopen_count < $2
+        """, id, max_reopens)
+    row = await get(id, pool=pool)
+    assert row is not None
+    return row
+
+
 async def next_due(channel_id: str, now: datetime, *, expired_before: datetime | None = None, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     return _row(await (pool or get_pool()).fetchrow(f"""
         WITH stale AS (
@@ -215,10 +244,11 @@ async def retry_later(id: int, at: datetime, error_class: str, error: str, *, cl
                   at, error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool)
 
 
-async def mark_failed(id: int, error_class: str, error: str, *, claim_token: UUID | None = None,
-                      pool: asyncpg.Pool | None = None) -> None:
-    await _settle(id, "state='failed', error_class=$2, error=$3, sent_at=NULL, terminal_at=now()",
-                  error_class, error[:500], claim_token=claim_token, pool=pool)
+async def mark_failed(id: int, error_class: str, error: str, *, clear_possible: bool = False,
+                      claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> None:
+    await _settle(id, "state='failed', error_class=$2, error=$3, sent_at=NULL, terminal_at=now(), "
+                  "first_possible_at=CASE WHEN $4 THEN NULL ELSE first_possible_at END",
+                  error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool)
 
 
 async def mark_uncertain(id: int, error: str, *, claim_token: UUID | None = None,

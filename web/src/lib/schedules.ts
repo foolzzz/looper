@@ -55,8 +55,6 @@ export function scheduleNotifyOptions(kind: ScheduleKind = "agent", failures = 3
   ];
 }
 
-export const NOTIFY_OPTIONS = scheduleNotifyOptions();
-
 /** The roles a schedule may limit in each task it creates. */
 export const TASK_LIMIT_ROLES: TaskLimitRole[] = ["worker", "reviewer"];
 

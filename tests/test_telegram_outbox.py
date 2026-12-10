@@ -240,3 +240,143 @@ def test_telegram_body_requires_outbox_with_global_outbound_off(monkeypatch, fai
             await gateway.stop()
 
     run_db(check, monkeypatch)
+
+
+def test_telegram_notice_bounded_reopen_recovers_only_unsent_part_and_warns_past_bound(monkeypatch, caplog):
+    from looper.agents.channels import outbound
+    from looper.agents.channels.telegram_request import TelegramWriteError
+    from looper.db import channel_outbox as db
+
+    caplog.set_level('WARNING', logger='looper.agents.channels.outbound')
+
+    async def check(pool):
+        monkeypatch.setattr(outbound, 'MAX_RETRIES', 0)
+        monkeypatch.setattr(outbound, 'backoff', lambda *args: 0)
+        transport = AsyncMock()
+        calls = []
+
+        async def send(**body):
+            calls.append(body['text'])
+            if body['text'] == 'part-0':
+                return '100'
+            raise TelegramWriteError('connect timeout', outbound.ErrorClass.TRANSIENT)
+
+        transport.send.side_effect = send
+        box = outbound.Outbox('telegram-test', transport, outbound.Gateway('telegram-test'),
+                              protocol=outbound.OutboundProtocol.TELEGRAM)
+        try:
+            # Initial run: part-0 succeeds, part-1 exhausts retries with transient pre-send failure -> pending=True.
+            r0 = await box.send('send', '123', {'text': 'part-0'}, None, 'n:0', 'notice',
+                                reopen_transient=True, max_reopens=2)
+            r1 = await box.send('send', '123', {'text': 'part-1'}, None, 'n:1', 'notice',
+                                reopen_transient=True, max_reopens=2)
+            assert r0.success and r0.external_ids == ('100',)
+            assert not r1.success and r1.pending is True
+            row1 = await db.get((await pool.fetchval("SELECT id FROM channel_outbox WHERE idempotency_key='n:1'")))
+            assert row1['state'] == 'failed' and row1['first_possible_at'] is None and row1['reopen_count'] == 0
+
+            # Restart 1 (reopen_count -> 1): part-0 is NOT resent; part-1 reopens, fails again -> still pending.
+            r0_again = await box.send('send', '123', {'text': 'part-0'}, None, 'n:0', 'notice',
+                                      reopen_transient=True, max_reopens=2)
+            r1_again = await box.send('send', '123', {'text': 'part-1'}, None, 'n:1', 'notice',
+                                      reopen_transient=True, max_reopens=2)
+            assert r0_again.success and not r1_again.success and r1_again.pending is True
+            assert calls.count('part-0') == 1 and calls.count('part-1') == 2
+
+            # Restart 2 (reopen_count -> 2 == max_reopens): fails again -> settled (pending=False) + warning logged.
+            r1_final = await box.send('send', '123', {'text': 'part-1'}, None, 'n:1', 'notice',
+                                      reopen_transient=True, max_reopens=2)
+            assert not r1_final.success and r1_final.pending is False
+            assert calls.count('part-1') == 3
+            assert any('exhausted 2 reopens' in rec.message for rec in caplog.records)
+
+            # Restart 3: past bound, never resent again.
+            r1_capped = await box.send('send', '123', {'text': 'part-1'}, None, 'n:1', 'notice',
+                                       reopen_transient=True, max_reopens=2)
+            assert not r1_capped.success and r1_capped.pending is False
+            assert calls.count('part-1') == 3
+
+            # Verify a notice that succeeds on reopen completes cleanly without resending part-0.
+            ok_calls = []
+
+            async def flaky_then_ok(**body):
+                ok_calls.append(body['text'])
+                if len(ok_calls) == 1:
+                    raise TelegramWriteError('connect failed', outbound.ErrorClass.TRANSIENT)
+                return '200'
+
+            transport.send.side_effect = flaky_then_ok
+            first_try = await box.send('send', '123', {'text': 'recover-me'}, None, 'n:ok', 'notice',
+                                       reopen_transient=True, max_reopens=2)
+            assert not first_try.success and first_try.pending is True
+            recovered = await box.send('send', '123', {'text': 'recover-me'}, None, 'n:ok', 'notice',
+                                       reopen_transient=True, max_reopens=2)
+            assert recovered.success and recovered.external_ids == ('200',)
+            assert ok_calls == ['recover-me', 'recover-me']
+
+            # Answers keep today's rule: never reopened.
+            transport.send.side_effect = TelegramWriteError('connect failed', outbound.ErrorClass.TRANSIENT)
+            ans = await box.send('send', '123', {'text': 'ans'}, None, 'a:0', 'answer')
+            assert not ans.success and ans.pending is False
+        finally:
+            await box.stop()
+    run_db(check, monkeypatch, timeout=10)
+
+
+def test_telegram_outbox_preserves_plain_text_mode_across_restart(monkeypatch):
+    from looper.agents.channels import outbound
+    from looper.agents.channels.allowlist import SenderAllowlist
+    from looper.agents.channels.telegram import TelegramChannelAdapter
+    from looper.agents.channels.telegram_request import TelegramWriteError
+
+    async def check(pool):
+        monkeypatch.setattr(outbound, 'MAX_RETRIES', 0)
+        monkeypatch.setattr(outbound, 'backoff', lambda *args: 0)
+        sent_bodies: list[dict] = []
+        fail_chunk1_once = True
+
+        async def send(**body):
+            nonlocal fail_chunk1_once
+            sent_bodies.append({k: v for k, v in body.items() if k in {'text', 'parse_mode'}})
+            if body['text'].startswith('a') and body.get('parse_mode'):
+                raise TelegramWriteError('can not parse entities', outbound.ErrorClass.REJECTED)
+            if body['text'].startswith('b') and fail_chunk1_once:
+                fail_chunk1_once = False
+                raise TelegramWriteError('connect failed', outbound.ErrorClass.TRANSIENT)
+            return str(len(sent_bodies))
+
+        transport = AsyncMock()
+        transport.send.side_effect = send
+        adapter = TelegramChannelAdapter(bot_token='0:test', allowlist=SenderAllowlist('channel-telegram', frozenset({'1'})))
+        adapter._channel_outbox = outbound.Outbox('channel-telegram', transport, outbound.Gateway('channel-telegram'),
+                                                  protocol=outbound.OutboundProtocol.TELEGRAM)
+        adapter._split_message = lambda text, max_len=4000: text.split('|')  # type: ignore[method-assign]
+        try:
+            # First run: chunk 0 rejected as MarkdownV2 -> replaced as plain text (sent); chunk 1 fails transiently.
+            first = await adapter._outbox_messages(
+                '123', 'a-part|b-part', message_id='msg-plain', source=outbound.OutboxSource.NOTICE, formatted=True)
+            assert not first.success and first.pending is True
+            assert sent_bodies == [
+                {'text': 'a-part', 'parse_mode': 'MarkdownV2'},
+                {'text': 'a-part'},
+                {'text': 'b-part'},
+            ]
+
+            # Restart: new _outbox_messages call starts with formatted=True, reads chunk 0's plain_text=True receipt,
+            # skips chunk 0, and sends chunk 1 directly as plain text (no MarkdownV2 attempt).
+            restarted_box = outbound.Outbox('channel-telegram', transport, outbound.Gateway('channel-telegram'),
+                                            protocol=outbound.OutboundProtocol.TELEGRAM)
+            await adapter._channel_outbox.stop()
+            adapter._channel_outbox = restarted_box
+            second = await adapter._outbox_messages(
+                '123', 'a-part|b-part', message_id='msg-plain', source=outbound.OutboxSource.NOTICE, formatted=True)
+            assert second.success
+            assert sent_bodies == [
+                {'text': 'a-part', 'parse_mode': 'MarkdownV2'},
+                {'text': 'a-part'},
+                {'text': 'b-part'},
+                {'text': 'b-part'},
+            ]
+        finally:
+            await adapter._channel_outbox.stop()
+    run_db(check, monkeypatch, timeout=10)

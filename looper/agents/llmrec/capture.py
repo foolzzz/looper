@@ -137,6 +137,8 @@ def _anthropic(events):
         index = event.get('index')
         if kind == 'message_start':
             message = deepcopy(event['message'])
+            if isinstance(message, dict) and isinstance(message.get('usage'), dict):
+                message['usage'] = {k: v for k, v in message['usage'].items() if v is not None}
         elif kind == 'content_block_start':
             blocks[index] = deepcopy(event['content_block'])
         elif kind == 'content_block_delta':
@@ -153,8 +155,14 @@ def _anthropic(events):
             else:
                 raise ValueError('unknown content-block delta')
         elif kind == 'message_delta' and message is not None:
-            message.update(event.get('delta', {}))
-            message.setdefault('usage', {}).update(event.get('usage', {}))
+            delta = event.get('delta')
+            if isinstance(delta, dict):
+                message.update(delta)
+            usage = event.get('usage')
+            if isinstance(usage, dict):
+                if not isinstance(message.get('usage'), dict):
+                    message['usage'] = {}
+                message['usage'].update({k: v for k, v in usage.items() if v is not None})
         elif kind == 'error':
             error = event.get('error')
     if message is None:
@@ -175,15 +183,17 @@ def _anthropic(events):
 def _chat(events):
     body, choices = {}, {}
     for event in events:
-        for key in ('id', 'object', 'created', 'model', 'usage', 'system_fingerprint'):
-            if key in event:
+        for key in ('id', 'object', 'created', 'model', 'usage', 'system_fingerprint', 'error'):
+            if event.get(key) is not None:
                 body[key] = event[key]
-        for choice in event.get('choices', []):
+        for choice in (event.get('choices') or []):
             index = choice.get('index', 0)
             output = choices.setdefault(index, {'index': index, 'message': {}, 'finish_reason': None})
             if choice.get('finish_reason') is not None:
                 output['finish_reason'] = choice['finish_reason']
-            for key, value in choice.get('delta', {}).items():
+            for key, value in (choice.get('delta') or {}).items():
+                if value is None:
+                    continue
                 message = output['message']
                 if key == 'tool_calls':
                     calls = message.setdefault('tool_calls', [])
@@ -193,10 +203,11 @@ def _chat(events):
                             calls.append({'type': 'function', 'function': {}})
                         target = calls[at]
                         for field_name in ('id', 'type'):
-                            if field_name in call:
+                            if call.get(field_name) is not None:
                                 target[field_name] = call[field_name]
-                        for field_name, fragment in call.get('function', {}).items():
-                            target['function'][field_name] = target['function'].get(field_name, '') + fragment
+                        for field_name, fragment in (call.get('function') or {}).items():
+                            if isinstance(fragment, str):
+                                target['function'][field_name] = target['function'].get(field_name, '') + fragment
                 elif isinstance(value, str) and key != 'role':
                     message[key] = (message.get(key) or '') + value
                 else:
@@ -257,7 +268,12 @@ def tokens(path, body):
         details = usage.get('input_tokens_details')
         details = details if isinstance(details, dict) else {}
         cached = count(details.get('cached_tokens'))
-        written = count(details.get('cache_write_tokens'))
+        if 'cache_write_tokens' in details:
+            written = count(details.get('cache_write_tokens'))
+        elif cached is not None:
+            written = 0
+        else:
+            written = None
         incoming = count(usage.get('input_tokens'))
         return (max(0, incoming - cached - written) if all(value is not None for value in (incoming, cached, written)) else None,
                 count(usage.get('output_tokens')), cached, written, usage)
@@ -358,6 +374,9 @@ def build_capture(*, request_body, response_data, decoded_response=None, encodin
     result = assemble(capture.path, (capture.response_headers or {}).get('content-type'), decoded_response)
     capture.response_body, capture.response_raw = result.body, result.raw
     capture.record_gap = capture.record_gap or result.gap
+    if (capture.outcome == 'completed' and isinstance(capture.response_body, dict)
+            and capture.response_body.get('error') is not None):
+        capture.outcome = 'upstream_error'
     (capture.input_tokens, capture.output_tokens, capture.cache_read_tokens, capture.cache_write_tokens,
      capture.usage) = tokens(capture.path, capture.response_body)
     if capture.response_body is not None and len(canonical(capture.response_body)) > 4 * MIB:

@@ -176,6 +176,6 @@ def test_operator_cancel_control_has_explicit_user_origin(monkeypatch, tmp_path)
         envelope = ops._platform.bus.get_queue("task-router").get_nowait()
         assert envelope.message_type is MessageType.TASK_CANCEL
         assert envelope.payload == {"task_id": "task-cancel"}
-        assert envelope.metadata == {"cancel_by": "user"}
+        assert envelope.metadata == {"cancel_by": "user", "stop_run_no": 1}
 
     run_db(test, monkeypatch)

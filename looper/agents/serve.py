@@ -23,11 +23,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import os
 import signal
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -204,6 +205,7 @@ async def _lark_adapter(config: dict[str, Any], runtime_root: Path, *, channel_i
                         manager_running: Callable[[str], bool] | None = None,
                         same_bot_as: Callable[[str], str | None] | None = None,
                         resolve_chat: ChatResolver | None = None, stop_chat: ChatStop | None = None,
+                        fresh: bool = True,
                         raise_errors: bool = False) -> LarkChannelAdapter | None:
     """The Lark adapter, once lark-cli acts as the bot under the channel's profile and the allowlist was made for
     that app, and ``same_bot_as`` (given the app it acts as) names no running channel of that app; None (logged)
@@ -212,7 +214,7 @@ async def _lark_adapter(config: dict[str, Any], runtime_root: Path, *, channel_i
 
     if _sender_allowlist(channel_id, "lark", config) is None:
         return None
-    problem, bot = await lark_cli.check(config, fresh=True, **({"raise_errors": True} if raise_errors else {}))
+    problem, bot = await lark_cli.check(config, fresh=fresh, **({"raise_errors": True} if raise_errors else {}))
     if problem or bot is None:
         logger.error("%s not started: %s", channel_id, problem)
         if raise_errors:
@@ -262,6 +264,40 @@ async def _lark_bot_adapter(config: dict[str, Any], secret: str, runtime_root: P
                         resolve_chat=resolve_chat, stop_chat=stop_chat)
 
 
+def _lark_config_fingerprint(config: Mapping[str, Any]) -> str:
+    return json.dumps(dict(config), sort_keys=True, separators=(",", ":"), default=str)
+
+
+async def _probe_lark_identity(profile: str) -> tuple[Any | None, Any | None]:
+    from .channels import lark_cli
+
+    try:
+        found = await lark_cli.identity(profile or None, fresh=True)
+    except lark_cli.LarkCliError:
+        return None, None
+    return found, lark_cli._identities.get(profile)
+
+
+def _can_reuse_boot_lark_identity(row: Mapping[str, Any]) -> bool:
+    """Whether ``row``'s Lark identity was probed fresh in this boot for identical config and cache state."""
+    probe = row.get("_lark_probe")
+    if not isinstance(probe, tuple) or len(probe) != 4:
+        return False
+    probed_profile, probed_config, probed_identity, probed_cache = probe
+    config = row.get("config") or {}
+    profile_key = str(config.get("profile") or "")
+    if profile_key != probed_profile:
+        return False
+    if _lark_config_fingerprint(config) != probed_config:
+        return False
+    if not row.get("app_id") or row.get("app_id") != getattr(probed_identity, "app_id", None):
+        return False
+    from .channels import lark_cli
+
+    current_cache = lark_cli._identities.get(profile_key)
+    return probed_cache is not None and current_cache == probed_cache
+
+
 async def _enabled_bot_rows() -> list[dict[str, Any]]:
     """The enabled bot rows with their stored secret and ``clashes`` keys (``env_token``, ``app_id``), built-in rows
     first. Rows of one bot are all kept: ``_register_bots`` starts the first that can start, so a row that cannot
@@ -273,8 +309,30 @@ async def _enabled_bot_rows() -> list[dict[str, Any]]:
         if row["enabled"] and row["channel_type"] in BOT_TYPES:
             rows.append({**row, "config": row.get("config") or {},
                          "secret": await get_bot_token(row["channel_id"]) or ""})
-    return [{**r, "env_token": builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else "",
-             "app_id": await lark_app_id(r["channel_type"], r["config"])} for r in rows]
+    unique_lark: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if r["channel_type"] == "lark":
+            unique_lark.setdefault(str(r["config"].get("profile") or ""), r["config"])
+    lark_profiles = list(unique_lark)
+    probed = dict(zip(
+        lark_profiles,
+        await asyncio.gather(*(_probe_lark_identity(p) for p in lark_profiles)),
+    ))
+    result: list[dict[str, Any]] = []
+    for r in rows:
+        env_token = builtin_env_token(r["config"]) if r["channel_id"] == "channel-telegram" else ""
+        if r["channel_type"] == "lark":
+            profile_key = str(r["config"].get("profile") or "")
+            found, cache_entry = probed[profile_key]
+            app_id = (found.app_id or None) if found is not None else None
+            probe = (
+                (profile_key, _lark_config_fingerprint(r["config"]), found, cache_entry)
+                if found is not None and app_id else None
+            )
+            result.append({**r, "env_token": env_token, "app_id": app_id, "_lark_probe": probe})
+        else:
+            result.append({**r, "env_token": env_token, "app_id": await lark_app_id(r["channel_type"], r["config"])})
+    return result
 
 
 async def _register_bots(registry: ChannelRegistry, rows: list[dict[str, Any]], runtime_root: Path,
@@ -315,6 +373,7 @@ async def _register_bots(registry: ChannelRegistry, rows: list[dict[str, Any]], 
                     return same_bot_as(row, app_id)
 
                 adapter = await _lark_adapter(row["config"], runtime_root, same_bot_as=lark_same_bot_as,
+                                              fresh=retry or not _can_reuse_boot_lark_identity(row),
                                               raise_errors=True, **kwargs)
             elif (earlier := same_bot_as(row, row.get("app_id"))) is not None:
                 logger.error("%s not started: it is the same bot as %s", row["channel_id"], earlier)
@@ -393,6 +452,7 @@ async def seed_role_configs(pool: Any = None) -> None:
     from .outbound import OUTBOUND_ROLE_PROMPT, REVIEW_TIMEOUT_SEC as OUTBOUND_TIMEOUT_SEC
     from .memory_draft_role import ROLE_PROMPT as MEMORY_DRAFT_ROLE_PROMPT, TIMEOUT_SEC as MEMORY_DRAFT_TIMEOUT_SEC
     from .memory_retro_role import ROLE_PROMPT as MEMORY_RETRO_ROLE_PROMPT, TIMEOUT_SEC as MEMORY_RETRO_TIMEOUT_SEC
+    from .chat_router_role import ROLE_PROMPT as CHAT_ROUTER_ROLE_PROMPT, TIMEOUT_SEC as CHAT_ROUTER_TIMEOUT_SEC
     from .processor import PROCESSOR_ROLE_PROMPT, PROCESSOR_TIMEOUT_SEC
     from .tiers.manager import DEFAULT_SYSTEM_PROMPT
     from .tiers.planner import DEFAULT_SYSTEM_PROMPT as PLANNER_SYSTEM_PROMPT
@@ -480,6 +540,13 @@ async def seed_role_configs(pool: Any = None) -> None:
             "timeout_seconds": OUTBOUND_TIMEOUT_SEC,  # at most, per review
             # Its reply contract follows it.
             "system_prompt": OUTBOUND_ROLE_PROMPT,
+        },
+        {
+            "role": "chat_router",
+            "display_name": "Chat Router",
+            "timeout_seconds": CHAT_ROUTER_TIMEOUT_SEC,
+            "max_turns": 1,
+            "system_prompt": CHAT_ROUTER_ROLE_PROMPT,
         },
     ], pool=pool)
 
@@ -1120,6 +1187,9 @@ async def _run_agent_system_watched(
         logger.warning("the previous server exited after losing its control plane lock (%s; load per CPU %.2f then)",
                        overload_exit.kind, overload_exit.load_per_cpu)
     lease = None
+    manifest_prewarm: asyncio.Task[Any] | None = None
+    runtime_warm: asyncio.Task[None] | None = None
+    deferred_runtime_warms: list[Any] = []
     advisory_checks: asyncio.Task[None] | None = None
     delayed_carry_on: list[asyncio.Task[None]] = []
     control = None
@@ -1175,7 +1245,7 @@ async def _run_agent_system_watched(
 
     async def shut_down() -> None:
         from ..db import tasks as task_rows
-        from . import failure_handling, intent_rule_engine, managers_api
+        from . import failure_handling, intent_rule_engine, managers_api, vault_obs_srv
         from .llmrec.control import install
         from .room import stop_run_session_sweep
 
@@ -1184,6 +1254,7 @@ async def _run_agent_system_watched(
         runner_turn.begin_service_shutdown()
         stop_run_session_sweep()
         await stop_component(task_managers, "shutdown")
+        await cancel_tasks([manifest_prewarm, runtime_warm])
         await stop_advisory_checks(advisory_checks)
         if mode is ShutdownMode.DETACH_KEPT:
             await stop_component(worker_pool, "detach_kept", epoch=lease.epoch)
@@ -1234,6 +1305,10 @@ async def _run_agent_system_watched(
         await stop_component(bus, "shutdown")
         if control is not None:
             await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
+        try:
+            await vault_obs_srv.aclose()
+        except Exception:
+            logger.warning("failed to close obs-srv client during shutdown", exc_info=True)
         await close_pool()
         if lease is not None:
             await lease.release()
@@ -1242,7 +1317,7 @@ async def _run_agent_system_watched(
         logger.info("agent system stopped")
 
     async def clean_up_failed_start() -> None:
-        from . import managers_api
+        from . import managers_api, vault_obs_srv
         from .llmrec.control import install
         from .room import stop_run_session_sweep
 
@@ -1255,6 +1330,7 @@ async def _run_agent_system_watched(
                 await control.close(handover=mode is ShutdownMode.DETACH_KEPT)
             except Exception:
                 logger.warning("request recording proxy shutdown failed", exc_info=True)
+        await cancel_tasks([manifest_prewarm, runtime_warm])
         if advisory_checks is not None:
             await stop_advisory_checks(advisory_checks)
         try:
@@ -1271,6 +1347,10 @@ async def _run_agent_system_watched(
             if http_server is not None:
                 await http_server.stop()
         finally:
+            try:
+                await vault_obs_srv.aclose()
+            except Exception:
+                logger.warning("vault obs-srv client close failed", exc_info=True)
             try:
                 await close_pool()
             finally:
@@ -1290,6 +1370,9 @@ async def _run_agent_system_watched(
         # Open in this turn, before any await. Replay, adapters, HTTP, and cost notices all send after this.
         # A fallback that already opened the degraded gate makes this a no-op, so the log keeps that one reason.
         outbound_gate.release()
+        from .. import components
+
+        manifest_prewarm = asyncio.create_task(components.prepare_loaded_manifest(), name="code-manifest-prewarm")
 
         if ops.keeper_mode is KeeperMode.ON:
             with startup.measure("lease"):
@@ -1351,7 +1434,7 @@ async def _run_agent_system_watched(
         with startup.measure("runtimes"):
             from .profile_registry import register_found_runtimes
             try:
-                if found := await register_found_runtimes():
+                if found := await register_found_runtimes(defer_warm=deferred_runtime_warms):
                     logger.info("registered the built-in runtime(s) %s", ", ".join(found))
             except Exception:
                 logger.warning("could not register the runtimes found on PATH", exc_info=True)
@@ -1372,8 +1455,7 @@ async def _run_agent_system_watched(
 
         # Warm the interpreter's snapshot before kept adoption or HTTP startup can need it.
         with startup.measure("code_manifest"):
-            from .. import components
-            await components.prepare_loaded_manifest()
+            await manifest_prewarm
 
         # The tasks the previous server was running: they carry on once the agents are up, or are stopped now.
         with startup.measure("kept_scan"):
@@ -1443,13 +1525,32 @@ async def _run_agent_system_watched(
         # A Codex, Grok or coco login that forked in a run the previous server did not see end (before the session
         # directories it may be in are reclaimed).
         from .runtimes import coco_login, codex_login, grok_login
-        for login, label in ((codex_login, "Codex"), (grok_login, "Grok"), (coco_login, "coco")):
+
+        async def _inspect_login(login: Any, label: str) -> None:
             with startup.measure(f"{label.lower()}_login"):
                 try:
                     if problem := await login.inspect_at_start(runtime_root):
                         logger.warning("%s", problem)
                 except Exception:
                     logger.warning("could not inspect the %s homes for a forked login", label, exc_info=True)
+
+        login_tasks = [
+            asyncio.create_task(_inspect_login(login, label), name=f"login-inspect-{label.lower()}")
+            for login, label in ((codex_login, "Codex"), (grok_login, "Grok"), (coco_login, "coco"))
+        ]
+        try:
+            await asyncio.gather(*login_tasks)
+        except asyncio.CancelledError:
+            for task in login_tasks:
+                task.cancel()
+            drain_task = asyncio.gather(*login_tasks, return_exceptions=True)
+            while True:
+                try:
+                    await asyncio.shield(drain_task)
+                    break
+                except asyncio.CancelledError:
+                    pass
+            raise
 
         # Before any agent launches: remove the read-only copies of replaced or
         # deleted content that no running process mounts.
@@ -1490,6 +1591,8 @@ async def _run_agent_system_watched(
                 ownership.push_async_callback(supervisor.stop_all)
             assert outbound_gate is not None
             registry = ChannelRegistry(bus=bus)
+            if hasattr(registry, "configure_routing"):
+                registry.configure_routing(runtime_root=runtime_root, claude_bin=claude_bin)
             registry.outbound_gate = outbound_gate
             body_delivery.bind_channels(registry, bus=bus, dashboard_url=dashboard_url)
 
@@ -1612,6 +1715,10 @@ async def _run_agent_system_watched(
                                      confinement_host=WorkerConfinementHost(ops.path, ops.database_url, port))
             worker_pool.set_candidates(scan.candidates)
             worker_pool._ended_at_start.update(scan.ended)
+            if scan.finished_before_start:
+                worker_pool._finished_before_start = (
+                    getattr(worker_pool, "_finished_before_start", 0) + scan.finished_before_start
+                )
             if lease is not None:
                 task_router.adopter = worker_pool.adopt
             fence.worker_pool = worker_pool
@@ -1673,7 +1780,11 @@ async def _run_agent_system_watched(
 
             manager = fleet.default
             manager_ops = fleet.ops("manager")
-            managers_api.set_change_listener(fleet.apply)
+            async def _on_manager_change(manager_id: str) -> None:
+                registry.invalidate_manager_info()
+                await fleet.apply(manager_id)
+
+            managers_api.set_change_listener(_on_manager_change)
             platform = dataclasses.replace(platform, manager=manager, managers=fleet)
             from .ops.clients import ClientOps
             client_ops = ClientOps(platform)
@@ -1717,6 +1828,10 @@ async def _run_agent_system_watched(
                     room_ops.import_pending(candidate.grant)
 
             # --- HTTP Server ---
+            # Prepare the command runner before HTTP starts or degraded recovery attaches services.
+            if hasattr(scheduler, "prepare"):
+                await scheduler.prepare()
+            check_starting()
 
             if http_server is None:
                 http_server = AgentHTTPServer(
@@ -1791,6 +1906,11 @@ async def _run_agent_system_watched(
         advisory_checks = asyncio.create_task(_advisory_startup_checks(
             checks, database_check, claude_bin=claude_bin, lark_enabled=lark_enabled,
             projects_root=ops.projects_root), name="advisory-startup-checks")
+        if deferred_runtime_warms:
+            from .profile_registry import warm_deferred_runtimes
+
+            runtime_warm = asyncio.create_task(
+                warm_deferred_runtimes(deferred_runtime_warms), name="warm-registered-runtimes")
         manager_config.http_ready.set()
         tools_ready.set()
 

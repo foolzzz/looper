@@ -123,7 +123,7 @@ def register(self: ManagerAgent, origin_kind: TurnOrigin, context: MessageEnvelo
 
 async def turn(self: ManagerAgent, *, origin_kind: TurnOrigin, message: Message, metadata: dict[str, Any],
                target: MessageEnvelope, state: dict[str, Any]) -> str:
-    from .manager import Ask, Prepared, _CompletionNotTaken
+    from .manager import Ask, Prepared, _CompletionNotTaken, acquire_session_turn_lock
 
     context = target
     token = state.get("token") or register(self, origin_kind, context, state)
@@ -146,8 +146,7 @@ async def turn(self: ManagerAgent, *, origin_kind: TurnOrigin, message: Message,
     try:
         token.advance(TurnPhase.PREPARING)
         text = await token.step("background_input", message(token, context)) if callable(message) else message
-        await token.step("turn_lock", self._turn_lock.acquire())
-        self._lock_owner = token
+        await token.step("turn_lock", acquire_session_turn_lock(self._session_now(), token))
         self._running_token = token
         # Native input still owns its tools while this background turn waits.
         await token.keep("resident_settlement", self._settle_native_inputs(token), 60)

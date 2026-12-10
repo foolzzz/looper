@@ -240,3 +240,49 @@ def test_shared_snapshot_in_ignored_directory_excludes_local_state(workspace, tr
         assert frozen == head
         assert git(task, "ls-tree", "-r", "--name-only", frozen) == ".gitignore"
     assert (project / "secret.txt").read_text() == "ignored local state\n"
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Example")
+    git(repo, "config", "user.email", "dev@example.org")
+    git(repo, "commit", "--allow-empty", "-qm", "Initial")
+
+
+def test_inspect_empty_work_dir_never_resolves_cwd_checkout(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    monkeypatch.chdir(repo)
+    assert asyncio.run(ws.inspect("")) == ws.Unusable("the task directory is not in a git repository", repository=False)
+    assert asyncio.run(ws.inspect("   ")) == ws.Unusable("the task directory is not in a git repository", repository=False)
+    assert asyncio.run(ws.tree_state("")) is None
+
+
+def test_checkout_looper_artifacts_detects_new_branch_and_looper_commit(tmp_path, monkeypatch):
+    from tests.conftest import checkout_looper_artifacts
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    before = checkout_looper_artifacts(repo)
+    assert before == ({}, set())
+    before_refs, before_commits = before
+    (repo / "draft.txt").write_text("uncommitted change\n")
+    inspected = asyncio.run(ws.inspect(str(repo)))
+    assert isinstance(inspected, ws.Repo)
+    frozen = asyncio.run(ws.snapshot_review(inspected, task_id="task", step_key="work"))
+    workspace = ws.new_workspace(inspected, runtime_root=tmp_path / "runtime", workspace_id=1,
+                                 task_id="task", step_id="seat", step_key="seat", base=frozen, checkpointed=False)
+    asyncio.run(ws.ensure_worktree(workspace))
+    after = checkout_looper_artifacts(repo)
+    assert after is not None
+    after_refs, after_commits = after
+    assert "refs/heads/looper/task/seat-1" in after_refs
+    assert frozen in (after_commits - before_commits)
+
+    # A git timeout returns None instead of empty sets so the session guard avoids false positives.
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 10)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    assert checkout_looper_artifacts(repo) is None

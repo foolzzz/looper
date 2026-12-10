@@ -1218,9 +1218,7 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
     # The database-backed status API answers 503 (no JSON status) while serve is degraded; the unauthenticated
     # liveness route then carries the typed degraded body instead.
     degraded_body = host.get_degraded_health(state.port, address=address) if state.port and answer is None else None
-    # A serving process whose checks fail or warn is degraded: the API still answers (exit 0), but a Docker-hosted
-    # database may be why, so the Docker hint applies to this state too, not only when nothing answers. Named
-    # checks_degraded, not degraded, because ``degraded`` is the imported module that renders the liveness body.
+    # Failed checks can indicate a Docker database problem even when the API still answers (exit 0).
     checks_degraded = False
     if state.port is None:
         lines.append("api        unknown port")
@@ -1236,12 +1234,14 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
                      f"(the operator token in {path} was refused)")
     else:
         tasks = answer.get("tasks") or {}
-        failing = [check.get("label", "?") for check in answer.get("checks") or []
-                   if isinstance(check, dict) and check.get("status") in ("fail", "warn")]
+        checks = [check for check in answer.get("checks") or [] if isinstance(check, dict)]
+        failing = [check.get("label", "?") for check in checks if check.get("status") == "fail"]
+        warnings = [check.get("label", "?") for check in checks if check.get("status") == "warn"]
         checks_degraded = bool(failing)
         lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
-                     + (f"; check problems: {', '.join(failing)}" if failing else ""))
+                     + (f"; check problems: {', '.join(failing)}" if failing else "")
+                     + (f"; check warnings: {', '.join(warnings)}" if warnings else ""))
     lines.extend(_probe_status(host, label, state.runtime_root))
     # Degraded is the process answering, not a healthy service: keep the non-zero exit so monitors notice.
     code = 0 if state.running and answer is not None and degraded_body is None else 1
@@ -2161,7 +2161,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                   no_force: bool, turns_timeout: float = 180, preflight_wait: float = 0,
                   prepare: Callable[[], None] | None = None, address: str = "127.0.0.1",
                   online_backup: Callable[[], Path] | None = None,
-                  deferred: _DeferredInstall | None = None) -> str:
+                  deferred: _DeferredInstall | None = None,
+                  drain_runs: bool = False) -> str:
     from ..components import Manifest
     from ..upgrade import UpgradeKind
 
@@ -2171,6 +2172,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
     if not math.isfinite(preflight_wait) or preflight_wait < 0:
         raise ServiceError("--preflight-wait must be a non-negative finite number")
     control_plane = plan.kind == UpgradeKind.CONTROL_PLANE
+    drain_scope = "turns" if (control_plane and not drain_runs) else "runs"
+    turns_drain = drain_scope == "turns"
     token = operator_auth.read_token(root)
     if not token:
         raise ServiceError("the service operator token is missing")
@@ -2193,6 +2196,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
 
     report = {"plan": plan.kind.value, "reasons": list(plan.reasons), "drain_seconds": 0.0, "turns_wait_seconds": 0.0,
               "prepare_seconds": 0.0, "preflight_wait_seconds": 0.0, "gap_seconds": 0.0,
+              "stop_seconds": 0.0, "install_seconds": 0.0, "relaunch_seconds": 0.0, "startup_total": None,
               "interrupted": [], "kept_before": 0, "adopted": 0,
               "running_code_fingerprint": running.components["control_plane"],
               "installed_package_version": running.version, "status": "failed"}
@@ -2214,7 +2218,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             finally:
                 report["prepare_seconds"] = round(host.clock() - started, 3)
         if plan.kind in (UpgradeKind.FULL, UpgradeKind.CONTROL_PLANE):
-            if control_plane and no_force and preflight_wait > 0:
+            report["drain_scope"] = drain_scope
+            if turns_drain and no_force and preflight_wait > 0:
                 preflight_started = host.clock()
                 while True:
                     status = _upgrade_drain_status(host, port, token, address)
@@ -2241,7 +2246,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             # Mark the attempt first: a lost response may still have begun draining.
             draining = True
             status = host.system_operation(port, token, "drain", {
-                "scope": "turns" if plan.kind == UpgradeKind.CONTROL_PLANE else "runs",
+                "scope": drain_scope,
                 "timeout_seconds": drain_timeout}, address=address)
             while True:
                 phase = status.get("phase")
@@ -2249,8 +2254,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     raise ServiceError("drain was cancelled; deployment stopped")
                 runs = status.get("waiting", {}).get("runs", [])
                 now = host.clock()
-                passed = now - started >= drain_timeout or (not control_plane and status.get("deadline_passed"))
-                if control_plane:
+                passed = now - started >= drain_timeout or (not turns_drain and status.get("deadline_passed"))
+                if turns_drain:
                     report["kept_before"] = sum(row.get("keepable") is True for row in runs)
                     if any(row.get("keepable") is False for row in runs):
                         turns_started = None
@@ -2261,19 +2266,19 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     passed = passed or (turns_started is not None and turns_wait >= turns_timeout)
                 report["drain_seconds"] = round(now - started, 3)
                 if phase != "drained" and now >= next_summary:
-                    blockers = _drain_blockers(status, include_keepable=not control_plane)
+                    blockers = _drain_blockers(status, include_keepable=not turns_drain)
                     print(f"drain waiting ({report['drain_seconds']:.0f}s): {_drain_summary(blockers)}",
                           file=sys.stderr, flush=True)
                     next_summary = now + _DRAIN_SUMMARY_SECONDS
                 if passed and phase != "drained":
                     if no_force:
-                        report["blockers"] = _drain_blockers(status, include_keepable=not control_plane)
+                        report["blockers"] = _drain_blockers(status, include_keepable=not turns_drain)
                         raise ServiceError("drain deadline passed; --no-force cancelled deployment; "
                                            + _drain_summary(report["blockers"]))
                     report["interrupted"] = [
                         {"worker_id": row["worker_id"], "role": row["role"],
-                         "reason": "not_keepable" if control_plane else "deadline"}
-                        for row in runs if not control_plane or row.get("keepable") is False]
+                         "reason": "not_keepable" if turns_drain else "deadline"}
+                        for row in runs if not turns_drain or row.get("keepable") is False]
                     if control_plane:
                         report["cut_turns"] = [
                             {"agent_id": agent_id, "role": role}
@@ -2283,20 +2288,56 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     break
                 host.sleep(_POLL_SECONDS)
                 status = _upgrade_drain_status(host, port, token, address)
+            if turns_drain:
+                from . import kept_dirs
+                kept_dirs.clear_handoff(root)
             gap_started = host.clock()
             stop_attempted = True
             _stop_for_install(mgr, before, renew)
+            stop_finished = host.clock()
+            report["stop_seconds"] = round(stop_finished - gap_started, 3)
             stopped = True
+            handoff_reconciled = False
+            if turns_drain:
+                handoff = kept_dirs.read_handoff(root)
+                kept_dirs.clear_handoff(root)
+                if handoff is not None:
+                    detached_count = len(handoff.get("detached") or ())
+                    finishing_count = len(handoff.get("finishing") or ())
+                    unkept_other = sum(len(v) for v in (handoff.get("other") or {}).values())
+                    if unkept_other == 0:
+                        finished_before_stop = max(finishing_count, max(0, report["kept_before"] - detached_count))
+                        if finished_before_stop > 0:
+                            report["finished_before_stop"] = finished_before_stop
+                        report["kept_before"] = detached_count
+                        handoff_reconciled = True
+                    else:
+                        report["kept_before"] = max(report["kept_before"], detached_count + unkept_other)
+            install_started = host.clock()
             if installer:
                 expected = installer()
                 report["installed_package_version"] = target.version
+            install_finished = host.clock()
+            report["install_seconds"] = round(install_finished - install_started, 3)
             start_attempted = True
             serving = _start_and_wait(mgr, port, log_path, timeout, root, address)
             restart_started = True
+            serving_at = host.clock()
+            start_wait_seconds = max(0.0, serving_at - install_finished)
+            startup_total: float | None = None
             if isinstance(serving.status.get("startup_steps"), dict):
                 report["startup_steps"] = serving.status["startup_steps"]
-            report["gap_seconds"] = round(host.clock() - gap_started, 3)
-            if control_plane:
+                raw_total = serving.status["startup_steps"].get("total")
+                if (isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+                        and math.isfinite(raw_total) and raw_total >= 0):
+                    startup_total = round(float(raw_total), 3)
+            report["startup_total"] = startup_total
+            report["relaunch_seconds"] = round(
+                max(0.0, start_wait_seconds - startup_total) if startup_total is not None else start_wait_seconds,
+                3,
+            )
+            report["gap_seconds"] = round(serving_at - gap_started, 3)
+            if turns_drain:
                 adoption_deadline = host.clock() + 330
                 while True:
                     keepers = ((host.get_status(port, token, address) or {}).get("keepers") or {})
@@ -2306,7 +2347,16 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 report["adopted"] = keepers.get("adopted_at_start", 0)
                 report["failed_after_start"] = keepers.get("failed_after_start", {})
                 report["ended_at_start"] = keepers.get("ended_at_start", {})
-                if (report["adopted"] < report["kept_before"] or any(report["failed_after_start"].values())
+                finished_before_start = keepers.get("finished_before_start", 0)
+                if finished_before_start:
+                    report["finished_before_start"] = finished_before_start
+                # When handoff already reconciled kept_before down to detached_count, do not subtract
+                # finished_before_start a second time (a finishing run that left a completed dir was already excluded).
+                expected_adopted = (
+                    report["kept_before"] if handoff_reconciled
+                    else max(0, report["kept_before"] - finished_before_start)
+                )
+                if (report["adopted"] < expected_adopted or any(report["failed_after_start"].values())
                         or any(report["ended_at_start"].values())):
                     report["alerts"] = [{"level": "P1", "message":
                         f"adopted {report['adopted']} of {report['kept_before']} kept runs"}]
@@ -2513,7 +2563,7 @@ def _checkout_sync_environment(host: Host) -> Path:
 def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dry_run: bool = False,
             timeout: float = DEFAULT_START_TIMEOUT_SECONDS, drain_timeout: float = 1200, turns_timeout: float = 180,
             no_force: bool = False, preflight_wait: float = 0, backup_before_stop: bool = False,
-            skip_ops_check: bool = False, full_sync: bool = False) -> str:
+            skip_ops_check: bool = False, full_sync: bool = False, drain_runs: bool = False) -> str:
     """Compute a plan before mutating files; stop the old interpreter before a full install."""
     from .. import components
     from ..upgrade import UpgradeKind, UpgradePlan, decide, scan_keepers
@@ -2602,10 +2652,12 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                 f"running    {running.version} (loaded {running.loaded_at})",
                 "changed    " + (", ".join(plan.changed_components) or "none"),
                 *((f"keepers    on ({len(keepers)} live)",) if keeper_on else ()),
+                *(("drain      runs (wait for all active runs before stopping)",)
+                  if drain_runs and plan.kind == UpgradeKind.CONTROL_PLANE else ()),
                 *("reason     " + reason for reason in plan.reasons)]
             if not wheel and dependencies and sync_environment is not None:
                 lines.append(_sync_preview_line(host, source, sync_environment, full_sync=full_sync))
-            if plan.kind == UpgradeKind.FULL:
+            if plan.kind == UpgradeKind.FULL or (drain_runs and plan.kind == UpgradeKind.CONTROL_PLANE):
                 lines.extend(_full_dry_run_ended_run_lines(status))
             return "\n".join(lines)
         with ExitStack() as preparation:
@@ -2641,6 +2693,7 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                     prepared_web=prepared_web, prepared_dependencies=prepared_dependencies, deferred=deferred),
                 deferred=deferred, timeout=timeout, drain_timeout=drain_timeout, turns_timeout=turns_timeout,
                 no_force=no_force, preflight_wait=preflight_wait,
-                online_backup=online_backup if backup_before_stop else None)
+                online_backup=online_backup if backup_before_stop else None,
+                drain_runs=drain_runs)
     except (ValueError, KeyError, zipfile.BadZipFile) as exc:
         raise ServiceError(str(exc)) from exc

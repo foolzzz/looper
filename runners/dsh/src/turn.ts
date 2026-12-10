@@ -160,8 +160,11 @@ export function settle(record: Session, turn: Turn, failure?: Failure): Promise<
       else if (reason?.kind === 'max-tokens') error = { kind: 'OUTPUT_TRUNCATED', message: 'model response reached its output limit' };
       else if (reason?.kind === 'error') {
         const f = reason.error;
+        const contextOverflow = f.code === dsh.llm.CONTEXT_WINDOW_EXCEEDED_CODE
+          || ((f.status === 400 || f.status === 413) && typeof f.message === 'string'
+              && /exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|prompt is too long|maximum context length/i.test(f.message));
         const kind = f.status === 401 || f.status === 403 || ['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'].includes(f.code) ? 'PROVIDER_AUTH'
-          : f.code === dsh.llm.CONTEXT_WINDOW_EXCEEDED_CODE ? 'CONTEXT_OVERFLOW'
+          : contextOverflow ? 'CONTEXT_OVERFLOW'
             : f.status === 429 || f.status >= 500 || ['RATE_LIMIT', 'SERVER'].includes(f.code)
               || (f.status === undefined && ['TRANSPORT', 'TIMEOUT', 'STREAM_CLOSED'].includes(f.code)) ? 'PROVIDER_UNAVAILABLE' : 'INTERNAL_ERROR';
         error = { kind, message: f.message };

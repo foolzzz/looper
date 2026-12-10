@@ -25,7 +25,7 @@ def test_export_json_envelope_and_stream_failure(tmp_path, monkeypatch, caplog, 
     async def chunks(conn, **kwargs):
         if failure == "before":
             raise RuntimeError("snapshot failed")
-        yield '{"format":"looper-config/v4","catalog":['
+        yield '{"format":"looper-config/v5","catalog":['
         if failure == "after":
             raise RuntimeError("catalog failed")
         yield '{"name":"portable","files":[]}]}'
@@ -56,9 +56,9 @@ def test_export_json_envelope_and_stream_failure(tmp_path, monkeypatch, caplog, 
 
 
 @pytest.mark.parametrize(("body", "headers"), [
-    ('{"format":"looper-config/v4"}', {"Content-Type": "text/plain"}),
-    ('{"format":"looper-config/v4","runtime_root":"somewhere"}', {}),
-    ('{"format":"looper-config/v4"}', {"Content-Length": "1000"}),
+    ('{"format":"looper-config/v5"}', {"Content-Type": "text/plain"}),
+    ('{"format":"looper-config/v5","runtime_root":"somewhere"}', {}),
+    ('{"format":"looper-config/v5"}', {"Content-Length": "1000"}),
 ])
 def test_upload_refusals_are_typed_and_remove_private_files(tmp_path, body, headers):
     async def run():

@@ -40,6 +40,7 @@ def test_needs_you_notice_keeps_its_post_and_is_blocking_only_when_on(monkeypatc
             "channel": "channel-lark", "target": NotifyTarget(TargetKind.USER, LARK_USER),
             "text": "⏸ 需要你决定 · settings file\nstorage\n1. Which database?（选项：PostgreSQL / SQLite）\n"
                     "直接回复这条消息作答。\n[/#tasks/task-a](/#tasks/task-a)\n"
+                    "编号：G-1（私聊可直接回复「G-1 回答」或「/gate 回答」）\n"
                     "/gates 查看所有等你回答的关卡；/gate 编号 回答，/gate 编号 end 结束讨论",
             "reply_to": None, "key": "gate-1"}]
         rows = await pool.fetch("SELECT source, urgency, decision, counted, outcome FROM proactive_deliveries")

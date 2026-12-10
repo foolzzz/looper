@@ -53,9 +53,11 @@ def test_config_round_trip_matches_dashboard_and_refuses_client_imports(
             assert not new_export.get("managers")
             status, _, again = await request("/api/v1/config/import_preview", {"document": new_export})
             assert status == 200 and again["result"]["plan"]["changes"] == []
+            assert "modes" not in again["result"]["plan"]["counts"]
             status, _, applied = await request("/api/v1/config/import_apply", {"import_id": again["result"]["import_id"]})
             assert status == 200 and applied["result"]["plan"]["applied"]
             assert applied["result"]["plan"]["changes"] == []
+            assert "modes" not in applied["result"]["plan"]["counts"]
             assert await pool.fetchval("SELECT background FROM projects WHERE name='Portable'") == "context"
             # An API client reaches none of it.
             for path, body in (("/api/v1/config/export", {}), ("/api/v1/config/import_preview", {"document": document}),
@@ -85,6 +87,9 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
     root = tmp_path / "runtime"
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
     root.mkdir(mode=0o700)
     config = tmp_path / "server.toml"
     config.write_text(f'[database]\nurl = "{DSN}"\n[server]\nhost = "127.0.0.1"\nport = {port}\n')
@@ -131,7 +136,7 @@ def test_cli_commands_against_disposable_serve(tmp_path, monkeypatch, capsys):
             assert loopercli.main([*base, "config", "export", str(exported), *credentials]) == 0
             capsys.readouterr()
             document = json.loads(exported.read_text())
-            assert document["format"] == "looper-config/v4" and not document.get("managers")
+            assert document["format"] == "looper-config/v5" and not document.get("managers")
             assert any(role["role"] == "outbound_check" for role in document["settings"]["roles"])
             assert loopercli.main([*base, "config", "import", str(exported), *credentials]) == 0
             roundtrip = json.loads(capsys.readouterr().out)["result"]

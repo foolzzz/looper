@@ -342,7 +342,7 @@ class Guard:
         if only_if_needed and self.day == day and not self._finish_rebuild_pending:
             return
         rows = await store.history(now, pool=self.pool)
-        limits = await store.limits(pool=self.pool)
+        limits = await store.limits(now=now, pool=self.pool)
         spent, reserved, samples = defaultdict(float), defaultdict(float), defaultdict(list)
         records, scopes, recent, daily = {}, {}, deque(maxlen=20), defaultdict(lambda: defaultdict(float))
         persisted_tokens = set()
@@ -719,12 +719,16 @@ async def initialize(*, day_start, pool=None):
     await settings.load(pool=pool)
     _guard = Guard(settings.cached(), day_start=day_start, pool=pool)
     await cost_holds.initialize(pool=pool)
-    await refresh()
+    await _refresh_loaded(_guard)
 
 
 async def refresh():
     guard = current()
     await settings.load(pool=guard.pool)
+    await _refresh_loaded(guard)
+
+
+async def _refresh_loaded(guard: Guard):
     guard.config = settings.cached()
     if guard.config.mode is settings.Mode.OFF:
         # Disabling clears guard state, never any stored record.
@@ -758,6 +762,21 @@ async def _flush_problem(guard, alerts=()):
         await cost_alerts.flush(_problem_alerts(guard, alerts))
 
 
+def _rollback_queued(guard: Guard, reservation: Reservation | None, queued_key: tuple | None = None) -> None:
+    if reservation is None:
+        return
+    guard.abandon(reservation)
+    if queued_key is not None:
+        queue = guard._queued.get(queued_key)
+        if queue is not None:
+            try:
+                queue.remove(reservation)
+            except ValueError:
+                pass
+            if not queue:
+                guard._queued.pop(queued_key, None)
+
+
 async def before_run(*, launch, run_kind, task_id=None, schedule_id=None, step_id=None):
     guard = current()
     if guard.config.mode is settings.Mode.OFF:
@@ -765,6 +784,7 @@ async def before_run(*, launch, run_kind, task_id=None, schedule_id=None, step_i
     kind = RunKind(run_kind) if run_kind in RunKind._value2member_map_ else None
     if kind is None or launch is None:
         return None
+    reserved: Reservation | None = None
     try:
         # Window and failure reads stay outside the admission lock.
         hold, provider_id = await guard._usage_hold(launch, guard.clock(), background=kind in BACKGROUND)
@@ -786,6 +806,7 @@ async def before_run(*, launch, run_kind, task_id=None, schedule_id=None, step_i
                     if (reservation.currency is currency and reservation.usd == estimate
                             and reservation.profile_id == getattr(launch.profile, 'id', None)):
                         queued = reservation
+                        reserved = queued
                         break
                     guard.abandon(reservation)
             operator_override = False
@@ -807,34 +828,46 @@ async def before_run(*, launch, run_kind, task_id=None, schedule_id=None, step_i
             result = (Admission(reservation=queued) if queued is not None else
                       guard._admit(kind, scopes, currency, estimate, source, True, schedule_id,
                                    accounting_scopes=accounting_scopes))
+            reserved = result.reservation
             if result.decision is not Decision.ADMIT and operator_override:
                 # An operator's own conversation remains available, with its real reservation.
                 reservation = Reservation(estimate, currency, scopes, guard._recent[-1], guard.clock())
                 guard._pending[reservation.token] = reservation
                 for scope in scopes:
                     guard._reserved[*scope.key, currency] += estimate
+                reserved = reservation
                 result = replace(result, decision=Decision.ADMIT, reservation=reservation,
                                  alerts=tuple(a for a in result.alerts if a.kind is not cost_alerts.AlertKind.LIMIT))
             if result.reservation is not None:
                 result.reservation.model = getattr(launch, 'model', None)
             admission = guard._apply_hold(kind, result, hold, provider_id)
+            reserved = admission.reservation
     except (Denied, Held):
+        _rollback_queued(guard, reserved)
         raise
     except Exception:
+        _rollback_queued(guard, reserved)
         guard.problem = 'Run accounting failed; inspect the server log.'
         logger.exception('cost guard admission failed for %s', kind.value)
         # Accounting errors leave classification active; only its verdict and persisted audit can allow a send.
         await _flush_problem(guard)
         return None
-    await _flush_problem(guard, admission.alerts)
-    if admission.decision in (Decision.DENY, Decision.ASK):
-        reply = None if kind in BACKGROUND else '今天的花费已到上限，后台任务已暂停。请由操作者提高上限后继续。'
-        raise Denied(reply, admission=admission)
-    if admission.decision is Decision.HOLD:
-        from . import usage_windows
+    except BaseException:
+        _rollback_queued(guard, reserved)
+        raise
+    try:
+        await _flush_problem(guard, admission.alerts)
+        if admission.decision in (Decision.DENY, Decision.ASK):
+            reply = None if kind in BACKGROUND else '今天的花费已到上限，后台任务已暂停。请由操作者提高上限后继续。'
+            raise Denied(reply, admission=admission)
+        if admission.decision is Decision.HOLD:
+            from . import usage_windows
 
-        await usage_windows.notify_hold(admission.provider_id, hold)
-        raise Held(admission.until, admission.reason or '')
+            await usage_windows.notify_hold(admission.provider_id, hold)
+            raise Held(admission.until, admission.reason or '')
+    except BaseException:
+        _rollback_queued(guard, reserved)
+        raise
     return admission.reservation
 
 
@@ -879,11 +912,14 @@ async def finish(record_id, *, cost_usd=None, cost_source=None, model=None, unkn
 
 
 async def _schedule_launch(schedule):
+    from . import subscriptions
     from .agent_settings import AgentType, load_agent_settings, Launch
 
     role = AgentType.PROCESSOR if schedule['kind'] == 'subscription' else AgentType.PLANNER
-    settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'], wait=False)
-    use_id = "processor.subscription" if role is AgentType.PROCESSOR else "planner"
+    use_id = (subscriptions.subscription_use_id(schedule.get('subscription'))
+              if role is AgentType.PROCESSOR else 'planner')
+    settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'],
+                                         use_id=use_id, wait=False)
     return Launch(settings, role=role, use_id=use_id), role
 
 
@@ -992,6 +1028,8 @@ async def task_gate(task_id, run_kind, launch_estimate, *, reserve=False, step_i
     guard = current()
     if guard.config.mode is not settings.Mode.ENFORCE:
         return Admission()
+    queued_reservation: Reservation | None = None
+    queued_key: tuple | None = None
     try:
         kind = RunKind(run_kind)
         hold, provider_id = await guard._usage_hold(launch_estimate, guard.clock(), background=kind in BACKGROUND)
@@ -1011,14 +1049,27 @@ async def task_gate(task_id, run_kind, launch_estimate, *, reserve=False, step_i
             result = guard._apply_hold(kind, result, hold, provider_id)
             if result.reservation is not None:
                 result.reservation.profile_id = getattr(launch_estimate.profile, 'id', None)
-                guard._queued[task_id, kind, step_id].append(result.reservation)
-        await _flush_problem(guard, result.alerts)
+                result.reservation.dispatch_task_id = task_id
+                result.reservation.dispatch_step_id = step_id
+                queued_key = (task_id, kind, step_id)
+                guard._queued[queued_key].append(result.reservation)
+                queued_reservation = result.reservation
+        try:
+            await _flush_problem(guard, result.alerts)
+        except BaseException:
+            _rollback_queued(guard, queued_reservation, queued_key)
+            queued_reservation = None
+            raise
         return result
     except Exception:
+        _rollback_queued(guard, queued_reservation, queued_key)
         guard.problem = 'Task admission failed; existing task limits remain active.'
         logger.exception('cost guard task admission failed for %s', task_id)
         await _flush_problem(guard)
         return Admission(problem=guard.problem)
+    except BaseException:
+        _rollback_queued(guard, queued_reservation, queued_key)
+        raise
 
 
 async def release_queued(task_id):
@@ -1027,3 +1078,5 @@ async def release_queued(task_id):
         for reservation in list(guard._pending.values()):
             if reservation.dispatch_task_id == task_id:
                 guard.abandon(reservation)
+        for key in [k for k in guard._queued if k[0] == task_id]:
+            guard._queued.pop(key, None)

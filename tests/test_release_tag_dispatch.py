@@ -313,15 +313,25 @@ def test_request_error_keeps_receipt_and_names_it(invoke, tmp_path):
     assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
 
 
-def test_release_title_without_commit_matches_this_release(invoke):
-    """A main-branch dispatch titled exactly 'Release <tag>' is this release."""
+@pytest.mark.parametrize(("status", "conclusion"), [
+    ("queued", None), ("completed", "success"), ("completed", "failure"),
+])
+def test_manual_release_title_without_commit_does_not_suppress_dispatch(invoke, status, conclusion):
+    """A manual main-branch dispatch titled only 'Release <tag>' carries no verified commit and must not suppress dispatch."""
     entry, _, _ = invoke
-    manual = run(4, event="workflow_dispatch")
+    manual = run(4, event="workflow_dispatch", status=status, conclusion=conclusion)
     manual["display_title"] = f"Release {TAG}"
-    transport = script(listed(manual))
+    dispatched = run(5, event="workflow_dispatch")
+    transport = script(
+        listed(manual),
+        listed(manual),
+        (200, {"workflow_run_id": 5}),
+        listed(manual, dispatched),
+        listed(manual, dispatched),
+    )
     code, output = entry(transport)
-    assert code == 0 and "/runs/4" in output and "dispatched" in output
-    assert transport.calls == POLL
+    assert code == 0 and "/runs/5" in output and "dispatched" in output
+    assert transport.calls == [*POLL, *POLL, DISPATCH, *POLL, *POLL]
 
 
 @pytest.mark.parametrize("job", ["release", "prepare"])

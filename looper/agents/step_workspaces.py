@@ -310,7 +310,7 @@ async def tree_state(cwd: str | Path) -> dict[str, str] | None:
     (``changed_between``): its ``HEAD`` (under the key ``""``) and each path ``git status`` lists, untracked ones too
     and ignored ones not, with its status, size and modification time. Reads only: git takes no optional lock and
     writes no index. None when ``cwd`` is in no git checkout or git fails."""
-    if not Path(cwd).is_dir() or not _in_repository(Path(cwd)):
+    if not str(cwd).strip() or not Path(cwd).is_dir() or not _in_repository(Path(cwd)):
         return None
     try:
         toplevel = await _git(cwd, "rev-parse", "--show-toplevel", check=False)
@@ -388,6 +388,8 @@ def _in_repository(directory: Path) -> bool:
 
 async def inspect(work_dir: str) -> Repo | Unusable:
     """Whether the task directory can have step workspaces (the RFC's D1), and its repository if it can."""
+    if not work_dir or not work_dir.strip():
+        return Unusable("the task directory is not in a git repository", repository=False)
     directory = Path(work_dir)
     if not directory.is_dir() or not _in_repository(directory):
         return Unusable("the task directory is not in a git repository", repository=False)

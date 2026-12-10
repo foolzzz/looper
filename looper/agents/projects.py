@@ -30,6 +30,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Collection
 from typing import Any
 
 import asyncpg
@@ -77,16 +78,32 @@ _LEADING_BLANK_LINES = re.compile(r"\A(?:[ \t\r\f\v]*\n)+")
 class RequestError(Exception):
     """A request the API refuses, with the HTTP status to answer it with."""
 
-    def __init__(self, status: str, message: str) -> None:
+    def __init__(self, status: str, message: str, *, code: str | None = None,
+                 details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
+        self.details = details
 
 
 class _TaskActive(RequestError):
     """The task must finish stopping before deletion can take its workspace."""
 
     def __init__(self) -> None:
-        super().__init__(HTTP_400, "stop the task before deleting")
+        super().__init__(HTTP_400, "stop the task before deleting", code="task_active")
+
+
+class TaskRunChanged(RequestError):
+    """A stop addressed a run number that is no longer the task's active run."""
+
+    def __init__(self, task_id: str, expected_run_no: int, current_run_no: int | None) -> None:
+        actual = f"run {current_run_no}" if current_run_no is not None else "another run"
+        super().__init__(
+            HTTP_409,
+            f"task {task_id} is on {actual}, not run {expected_run_no}: stop did not affect the active run",
+            code="task_run_changed",
+            details={"current_run_no": current_run_no} if isinstance(current_run_no, int) else None,
+        )
 
 
 def check_requirement(text: str) -> str:
@@ -127,16 +144,6 @@ def project_background(raw: Any) -> str:
     if len(text) > BACKGROUND_MAX_CHARS:
         raise ValueError(f"a project background has at most {BACKGROUND_MAX_CHARS} characters, got {len(text)}")
     return text
-
-
-def json_object(body: bytes) -> dict[str, Any]:
-    try:
-        data = json.loads(body.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        raise RequestError(HTTP_400, "invalid JSON body") from None
-    if not isinstance(data, dict):
-        raise RequestError(HTTP_400, "body must be a JSON object")
-    return data
 
 
 def project_view(row: dict[str, Any], *, include_knowledge_dir: bool = False) -> dict[str, Any]:
@@ -524,7 +531,8 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
     task = await db_tasks.get_task(task_id)
     if task is None:
         raise RequestError(HTTP_404, "task not found")
-    if task.get("status", "") in db_tasks.ACTIVE_STATUSES:
+    if task.get("status", "") in db_tasks.ACTIVE_STATUSES or (
+            task_router is not None and task_router.has_planner(task_id)):
         raise _TaskActive()
     from .tiers.task_manager import current_pool
     if manager_pool := current_pool():
@@ -539,7 +547,8 @@ async def delete_task(task_id: str, runtime_root: Path | None, *,
             raise RequestError(HTTP_404, "task not found")
         if expected_project_id is not None and task["project_id"] != expected_project_id:
             return {"skipped": task_id}  # It moved after the project's snapshot; its checkout belongs there now.
-        if task["status"] in db_tasks.ACTIVE_STATUSES:
+        if task["status"] in db_tasks.ACTIVE_STATUSES or (
+                task_router is not None and task_router.has_planner(task_id)):
             raise _TaskActive()
         try:
             await step_workspaces.remove_task(task_id, pool=conn)
@@ -580,7 +589,7 @@ async def create_task_core(
     template_name: str | None = None, lock_manager: bool = False, named: bool | None = None,
     visible_to: str | None = None, task_filter: db_tasks.TaskFilter | None = None, show_configuration: bool = False,
     template_display: tuple[str, Sequence[tuple[str, str]]] | None = None,
-    conn: Any = None, draft: bool = False,
+    conn: Any = None, draft: bool = False, profiles_chosen_by_role: Collection[str] = (),
 ) -> dict[str, Any]:
     """Place, check and store a ready task for either entry point. Adapters supply channel/template metadata;
     console config, project fields and role overrides share the same persistence path."""
@@ -679,7 +688,8 @@ async def create_task_core(
             source, source_name = "workflow", definition.name
         created = await db_tasks.create_task(**task, project_id=project["id"], pool=conn)
         if selected_profiles:
-            await db_layers.set_profile_overrides(conn, task["task_id"], selected_profiles)
+            await db_layers.set_profile_overrides(conn, task["task_id"], selected_profiles,
+                                                 chosen_by_role=profiles_chosen_by_role)
         if selected_roles:
             from ..db import task_roles as db_roles
             from .tiers.journal import JournalKind, SUMMARY_MAX_CHARS, clip
@@ -1331,7 +1341,8 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
 
 
 async def check_task_control(task_id: str, action: str, *, pool: Any = None,
-                             start_pending: bool = False) -> dict[str, Any]:
+                             start_pending: bool = False,
+                             expected_run_no: int | None = None) -> dict[str, Any]:
     """The task when its state allows a control action, also used before asking for confirmation."""
     task = await db_tasks.get_task(task_id, **({"pool": pool} if pool is not None else {}))
     if task is None:
@@ -1340,6 +1351,8 @@ async def check_task_control(task_id: str, action: str, *, pool: Any = None,
     if action == "stop":
         if status not in db_tasks.ACTIVE_STATUSES and not (start_pending and status in (db_tasks.READY, db_tasks.DRAFT)):
             raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
+        if expected_run_no is not None and task.get("run_no") != expected_run_no:
+            raise TaskRunChanged(task_id, expected_run_no, task.get("run_no"))
     elif action == "cancel":
         if db_tasks.task_group(status) not in (db_tasks.TaskGroup.IN_PROGRESS, db_tasks.TaskGroup.NEEDS_YOU):
             raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be cancelled")
@@ -1355,17 +1368,42 @@ async def check_task_control(task_id: str, action: str, *, pool: Any = None,
 
 
 async def control_task(task_id: str, action: str, bus: MessageBus, source: AgentAddress, *,
-                       by: CancelBy = CancelBy.USER, operator_actor: str | None = None) -> None:
-    """Check a stop, cancel or restart and send it once to the TaskRouter."""
+                       by: CancelBy = CancelBy.USER, operator_actor: str | None = None,
+                       expected_run_no: int | None = None,
+                       task_router: Any = None) -> None:
+    """Check a stop, cancel or restart and send it once to the TaskRouter.
+
+    For ``stop``:
+    - When ``expected_run_no`` is given, stops only that run; a mismatch against the active run raises
+      :class:`TaskRunChanged` (409 ``task_run_changed``) without affecting the newer run.
+    - When ``expected_run_no`` is omitted, stops the task's current active run.
+    - When a live ``TaskRouter`` is running, ``stop`` waits for the router's outcome so a stop dropped
+      by a concurrent ``run_no`` bump or completion answers 409 instead of 200 ``stopped: true``.
+    """
     # Snapshot before reading the row. The router may finish the start while the read is in flight.
     start_pending = action == "stop" and bus.has_pending_task_start(task_id)
-    task = await check_task_control(task_id, action, start_pending=start_pending)
+    task = await check_task_control(task_id, action, start_pending=start_pending, expected_run_no=expected_run_no)
     message_type = {"stop": MessageType.TASK_STOP, "cancel": MessageType.TASK_CANCEL,
                     "restart": MessageType.TASK_RESTART, "start_over": MessageType.TASK_RESTART}[action]
     payload: dict[str, Any] = {"task_id": task_id}
-    metadata = {"cancel_by": by.value} if action == "cancel" else None
+    metadata = ({"cancel_by": by.value, **({STOP_RUN_NO: task["run_no"]} if "run_no" in task else {})}
+                if action == "cancel" else None)
     if action == "stop":
-        metadata = {STOP_RUN_NO: task["run_no"]}
+        target_run_no = expected_run_no if expected_run_no is not None else task["run_no"]
+        metadata = {STOP_RUN_NO: target_run_no}
+        if getattr(task_router, "_running", False):
+            metadata["reply_requested"] = True
+            envelope = MessageEnvelope.create(
+                source=source, target=TASK_ROUTER_ADDRESS, message_type=message_type, payload=payload,
+                metadata=metadata,
+            )
+            reply = await bus.request(envelope, timeout=30.0)
+            if reply.payload.get("stopped") is not True:
+                if reply.payload.get("reason") == "run_changed":
+                    raise TaskRunChanged(task_id, target_run_no, reply.payload.get("current_run_no"))
+                status = reply.payload.get("status") or "not active"
+                raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
+            return
     if action in ("restart", "start_over"):
         if operator_actor is not None:
             from .failure_handling import get_service
@@ -1670,7 +1708,8 @@ def _concurrency_limits(raw: Any, *, field: str = "concurrency") -> dict[str, in
     return limits
 
 
-async def set_task_agents(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+async def set_task_agents(task_id: str, data: dict[str, Any], *,
+                          profiles_chosen_by_role: bool = False) -> dict[str, Any]:
     """Change the task's own choices per role, together: ``profiles`` (an Agent Profile, by id or name, for its
     Planner, Workers or Reviewers) and ``concurrency`` (how many of its Workers or Reviewers run at once) and ``system_prompt_modes`` (append or replace); null drops
     the task's choice of that role, and its layers apply. 400 for a bad field, role or
@@ -1692,7 +1731,8 @@ async def set_task_agents(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
                                      "after a restart, can change its agents")
     profiles = await profile_choices(data.get("profiles"), clearing=True)
     try:
-        await db_layers.set_task_layer(task_id, profiles=profiles, limits=limits, modes=modes)
+        await db_layers.set_task_layer(task_id, profiles=profiles, limits=limits, modes=modes,
+                                       profiles_chosen_by_role=profiles_chosen_by_role)
     except asyncpg.ForeignKeyViolationError:
         raise RequestError(HTTP_404, "the task, or an Agent Profile it chose, was removed meanwhile") from None
     return {"task_id": task_id, "agents": await agents_view(task), **({"note": PROFILES_NOTE} if profiles else {})}
@@ -1751,6 +1791,7 @@ SOURCE_WORDS = {
     Layer.PLANNER_TASK: "规划者为本任务剩下的步骤所选",
     Layer.PLANNER_STEP: "规划者为这一步所选",
     Layer.TASK: "本任务",
+    Layer.LADDER_STRONG: "升级阶梯强模型",
 }
 START_QUESTION = "现在开始吗？回复「开始」就会启动；也可以稍后在 Tasks 页面点 Start。"
 

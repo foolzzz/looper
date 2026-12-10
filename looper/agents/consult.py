@@ -152,6 +152,9 @@ class ConsultService:
         self.runtime_root = runtime_root
         self.claude_bin = claude_bin
         self._running: set[asyncio.Task[Any]] = set()
+        self._by_task: dict[str, set[asyncio.Task[Any]]] = {}
+        self._consult_task: dict[int, str] = {}
+        self._cancelling_tasks: dict[str, int] = {}
         self._stopping = False
         self._recovered = False
         self._drain = drain
@@ -187,6 +190,7 @@ class ConsultService:
         if row is None:
             return FallbackReason.LIMIT
         if start:
+            self._consult_task[int(row["id"])] = task_id
             self._start(row["id"])
         return None
 
@@ -216,11 +220,24 @@ class ConsultService:
 
     def _start(self, consult_id: int) -> None:
         """Start a queued consult only after recovery has swept and requeued the previous server's consults."""
-        if self._stopping or not self._recovered:
+        task_id = self._consult_task.pop(int(consult_id), None)
+        if self._stopping or not self._recovered or (task_id is not None and task_id in self._cancelling_tasks):
             return
         task = asyncio.get_running_loop().create_task(self._run(consult_id))
         self._running.add(task)
-        task.add_done_callback(self._running.discard)
+        if task_id is not None:
+            self._by_task.setdefault(task_id, set()).add(task)
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            self._running.discard(done_task)
+            if task_id is not None:
+                bucket = self._by_task.get(task_id)
+                if bucket is not None:
+                    bucket.discard(done_task)
+                    if not bucket:
+                        self._by_task.pop(task_id, None)
+
+        task.add_done_callback(_done)
 
     async def resume_all(self) -> None:
         """At the server's start: sweep and requeue unfinished consults before any queued consult can start."""
@@ -239,6 +256,7 @@ class ConsultService:
             seat = (row["task_id"], row["seat"])
             if seat not in seats:
                 seats.add(seat)
+                self._consult_task[int(row["id"])] = row["task_id"]
                 self._start(row["id"])
 
     # --- Running ---
@@ -249,15 +267,29 @@ class ConsultService:
         row = await db_room.get_consult(consult_id)
         if row is None or row["state"] != "queued":
             return
+        task_id = row["task_id"]
+        if task_id in self._cancelling_tasks:
+            return
+        current = asyncio.current_task()
+        registered = False
+        if current is not None and current not in self._by_task.get(task_id, ()):
+            self._by_task.setdefault(task_id, set()).add(current)
+            registered = True
         try:
             await self._run_queued(row)
         finally:
-            if not self._stopping:
-                await self._next(row["task_id"], row["seat"])
+            if registered and current is not None:
+                bucket = self._by_task.get(task_id)
+                if bucket is not None:
+                    bucket.discard(current)
+                    if not bucket:
+                        self._by_task.pop(task_id, None)
+            if not self._stopping and task_id not in self._cancelling_tasks:
+                await self._next(task_id, row["seat"])
 
     async def _next(self, task_id: str, seat: str) -> None:
         """Start the seat's next queued consult, once none of its consults runs."""
-        if self._stopping:
+        if self._stopping or task_id in self._cancelling_tasks:
             return
         try:
             rows = [c for c in await db_room.consults(task_id) if c["seat"] == seat]
@@ -265,6 +297,7 @@ class ConsultService:
             logger.warning("task %s: cannot read the consults of %s", task_id, seat, exc_info=True)
             return
         if not any(c["state"] == "running" for c in rows) and (queued := [c for c in rows if c["state"] == "queued"]):
+            self._consult_task[int(queued[0]["id"])] = task_id
             self._start(queued[0]["id"])
 
     async def _run_queued(self, row: Mapping[str, Any]) -> None:
@@ -292,6 +325,8 @@ class ConsultService:
                 async with self.worker_pool.slot_for(wp):
                     if self._drain is not None and self._drain.draining:
                         continue
+                    if self._stopping or task_id in self._cancelling_tasks:
+                        return
                     # Admission and counting are synchronous; a drain during start_consult waits for it.
                     self._active_consults += 1
                     admitted = True
@@ -302,8 +337,17 @@ class ConsultService:
                     return
         except asyncio.CancelledError:
             if not self._stopping:
-                await asyncio.shield(self._give_up(consult_id, task_id, seat_name, FallbackReason.STOPPED,
-                                                   "its run was stopped"))
+                if task_id in self._cancelling_tasks:
+                    try:
+                        await asyncio.shield(db_room.move_consult(
+                            consult_id, "failed", expect=("queued", "running"),
+                            fallback_reason=FallbackReason.STOPPED.value, detail="its task stopped"))
+                    except Exception:
+                        logger.debug("task %s: could not mark cancelled consult %s stopped", task_id, consult_id,
+                                     exc_info=True)
+                else:
+                    await asyncio.shield(self._give_up(consult_id, task_id, seat_name, FallbackReason.STOPPED,
+                                                       "its run was stopped"))
             raise
         except _Failed as failed:
             await self._give_up(consult_id, task_id, seat_name, failed.reason, str(failed))
@@ -350,6 +394,15 @@ class ConsultService:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.error)
         if settings.profile_error:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
+        if override is None:
+            from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                try:
+                    await check_choice("consult", settings.profile.id, source, role=agent, task_id=task_id)
+                except OutsideModelMode as exc:
+                    raise _Failed(FallbackReason.RUNTIME_CANNOT, str(exc)) from exc
         before = metadata.get("profile") or {}
         if (settings.profile.runtime.type, settings.profile.provider.id) != (
                 (before.get("runtime") or {}).get("type"), (before.get("provider") or {}).get("id")):
@@ -616,8 +669,39 @@ class ConsultService:
         except Exception:
             logger.debug("could not note a consult", exc_info=True)
 
+    async def cancel_task(self, task_id: str) -> None:
+        """Cancel every queued or running consult for ``task_id`` before task teardown frees worker slots."""
+        self._cancelling_tasks[task_id] = self._cancelling_tasks.get(task_id, 0) + 1
+        for cid in [cid for cid, tid in self._consult_task.items() if tid == task_id]:
+            self._consult_task.pop(cid, None)
+        try:
+            while tasks := list(self._by_task.get(task_id, ())):
+                await cancel_tasks(tasks, again_after=RECANCEL_SEC)
+            try:
+                rows = await db_room.consults(task_id)
+            except Exception:
+                logger.debug("task %s: cannot read queued consults during cancel", task_id, exc_info=True)
+                rows = []
+            for row in rows:
+                if row.get("state") in ("queued", "running"):
+                    try:
+                        await db_room.move_consult(
+                            int(row["id"]), "failed", expect=("queued", "running"),
+                            fallback_reason=FallbackReason.STOPPED.value, detail="its task stopped")
+                    except Exception:
+                        logger.debug("task %s: cannot mark consult %s stopped", task_id, row.get("id"), exc_info=True)
+        finally:
+            remaining = self._cancelling_tasks.get(task_id, 1) - 1
+            if remaining <= 0:
+                self._cancelling_tasks.pop(task_id, None)
+            else:
+                self._cancelling_tasks[task_id] = remaining
+
     async def stop(self) -> None:
         self._stopping = True
+        consult_task = getattr(self, "_consult_task", None)
+        if consult_task is not None:
+            consult_task.clear()
         # A consult still ending its process after the reap grace is cancelled again.
         await cancel_tasks(list(self._running), again_after=RECANCEL_SEC)
 

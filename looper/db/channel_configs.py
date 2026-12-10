@@ -239,14 +239,3 @@ async def rejected_senders(channel_id: str, *, pool: asyncpg.Pool | None = None)
         "ORDER BY last_at DESC LIMIT $2", channel_id, REJECTED_KEPT,
     )
     return [dict(r) for r in rows]
-
-
-async def drop_config_keys(channel_type: str, keys: list[str], *, pool: asyncpg.Pool | None = None) -> list[str]:
-    """Remove ``keys`` from the configs of ``channel_type``'s channels; the ids of the channels that held one."""
-    pool = pool or get_pool()
-    rows = await pool.fetch(
-        "UPDATE channel_configs SET config = config - $2::text[], updated_at = now() "
-        "WHERE channel_type = $1 AND config ?| $2::text[] RETURNING channel_id",
-        channel_type, keys,
-    )
-    return [r["channel_id"] for r in rows]

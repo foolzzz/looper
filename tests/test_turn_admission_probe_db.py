@@ -105,6 +105,9 @@ def test_quota_probe_with_streamed_output_is_not_replayed(monkeypatch, tmp_path)
                 await until(lambda: any(e.message_type is MessageType.AGENT_REPLY for e in queue._queue),
                             "partial probe keeps normal failure behavior")
                 await until(lambda: not chat.manager.busy, "failed turn ended")
+                await until(lambda: user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()],
+                            "failed turn settled")
+                await chat.bus.wait_for_delivered()
                 assert len(chat.model.requests) == 1
                 assert not c.waiters and not c.running
                 assert c._state(PROVIDER).state is admission.AdmissionState.FROZEN
@@ -155,6 +158,9 @@ def test_quota_probe_with_a_tool_call_is_not_replayed(monkeypatch, tmp_path):
                             "tool probe failed in place or was incorrectly replayed")
                 assert any(e.message_type is MessageType.AGENT_REPLY for e in queue._queue)
                 await until(lambda: not chat.manager.busy, "failed turn ended")
+                await until(lambda: user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()],
+                            "failed turn settled")
+                await chat.bus.wait_for_delivered()
                 assert calls == ["looper_overview"]
                 assert len(chat.model.requests) == 4
                 assert not c.waiters and not c.running

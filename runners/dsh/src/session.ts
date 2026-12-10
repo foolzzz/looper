@@ -22,6 +22,12 @@ export type Session = {
   allowed: Set<string>; turn: Turn | null; activeRequest: string | null; closing: boolean;
 };
 export const SESSION_CAP = 32;
+export const DEFAULT_SESSION_MAX_TOKENS = 32000;
+export function sessionMaxTokens(contextWindow: number | null): number {
+  if (!contextWindow) return DEFAULT_SESSION_MAX_TOKENS;
+  // Cap output reservation at a quarter of the window so dsh-compaction-basic always has a positive message budget.
+  return Math.max(1024, Math.min(DEFAULT_SESSION_MAX_TOKENS, Math.floor(contextWindow / 4)));
+}
 export const sessions = new Map<string, Session>();
 const opening = new Set<string>(), loading = new Set<string>();
 const closing = new Map<string, Promise<void>>();
@@ -134,6 +140,7 @@ export async function compose(params: Record<string, any>, resumed: boolean): Pr
     try {
       connection = dsh.deepseek.resolveAdapterOptions({ baseURL: provider.base_url,
         reasoningEffort: provider.effort ?? 'high', models: [{ id: wireModel,
+          maxTokens: sessionMaxTokens(provider.context_window),
           ...(provider.context_window ? { contextWindow: provider.context_window } : {}) }] }, environment);
     } catch { throw new RpcError(-32602, 'invalid provider endpoint'); }
     const key = provider.api_key;

@@ -65,23 +65,50 @@ def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
     run_db(check, monkeypatch)
 
 
-def test_dsh_runner_refuses_explorer_before_starting(tmp_path, monkeypatch):
-    from looper.agents.runtimes import ADAPTERS
+def test_dsh_runner_admits_explorer_and_pi_runner_refuses_before_starting(tmp_path, monkeypatch):
+    import subprocess
+
+    from looper.agents.profile_registry import CatalogModel, LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
-    from tests.runtime_model_helpers import dsh_explorer_profile
+    from looper.agents.runtimes.pi import PiRuntime
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
+    from tests.runtime_model_helpers import dsh_explorer_profile, resolved_profile
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+
+    pi_model = CatalogModel("gpt-6-sol", input_usd_per_mtok=1, output_usd_per_mtok=2,
+                            cache_read_usd_per_mtok=3, cache_write_usd_per_mtok=4)
+    pi_provider = LegacyProviderSpec(
+        "prov-pi-exp", "Pi test", AuthKind.API_KEY, frozenset({ApiProtocol.OPENAI_RESPONSES}),
+        base_url="http://127.0.0.1:9/v1", api_key="synthetic-key", catalog=(pi_model,),
+    )
+    pi_profile = resolved_profile(
+        "profile-pi-exp", "pi/gpt-6-sol",
+        RuntimeSpec("rt-pi-exp", "pi", "pi", "", PiRuntime().capabilities),
+        pi_provider, pi_model.name,
+    )
 
     async def check(pool):
         service, parent = await setup(pool, tmp_path, monkeypatch)
         load = subagents.load_agent_settings
+        # DshRunnerRuntime unlocks Explorer via CLI delegation (explorer_run_command = True).
         load.return_value = replace(load.return_value, profile=dsh_explorer_profile())
-        queued = await service.admit(parent, brief(), key="queued-before-runner-mode")
         monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+        dsh_queued = await service.admit(parent, brief(), key="dsh-runner-explorer")
+        assert dsh_queued["state"] == "queued"
+
+        # PiRunnerRuntime still lacks explorer_run_command and refuses Explorer before starting.
+        load.return_value = replace(load.return_value, profile=pi_profile)
+        monkeypatch.setitem(ADAPTERS, "pi", PiRuntime())
+        queued = await service.admit(parent, brief(), key="queued-before-runner-mode")
+        monkeypatch.setitem(ADAPTERS, "pi", PiRunnerRuntime(None, pi=None))
         run_child = AsyncMock(side_effect=AssertionError("unsupported Explorer must not start"))
         monkeypatch.setattr(subagents.spawn, "run_child", run_child)
         with pytest.raises(subagents.Refused) as caught:
             await service.admit(parent, brief(), key="new")
         assert caught.value.reason.value == "runtime_lacks_cli_command"
-        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 1
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 2
         result = await service.run(queued["id"])
         assert result["state"] == "failed" and "runtime_lacks_cli_command" in result["detail"]
         assert result["child_record_id"] is None
@@ -410,4 +437,27 @@ def test_unknown_parent_spend_warns_during_child_settlement(tmp_path, monkeypatc
         assert "claude-haiku-5-5" in caplog.text and "parent spend cap" in caplog.text
         if metadata.get("unknown_price_models"):
             assert "other-unknown" in caplog.text
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("role", ["planner", "worker"])
+def test_strict_active_mode_refuses_explicit_explorer_before_reservation(tmp_path, monkeypatch, role):
+    from looper.agents import model_modes
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        await pool.execute("UPDATE llm_records SET run_kind=$1, agent_id=$2 WHERE id=$3",
+                           role, f"{role}-parent", parent.parent.record_id)
+        parent = replace(parent, role=role)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        with pytest.raises(subagents.Refused) as refused:
+            await service.admit(parent, brief(), key="outside", profile=model_modes.CLAUDE["worker"])
+        assert refused.value.reason is subagents.RefusalReason.OUTSIDE_MODEL_MODE
+        assert model_modes.CLAUDE["explorer"] in str(refused.value)
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 1
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 0
+        expected = "planner" if role == "planner" else "role"
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals WHERE task_id='t'") == expected
+
     run_db(check, monkeypatch)

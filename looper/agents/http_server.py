@@ -17,7 +17,6 @@ import mimetypes
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 import urllib.parse
@@ -146,7 +145,6 @@ def _serialize(obj: Any) -> Any:
 
 
 HTTP_200 = "200 OK"
-HTTP_201 = "201 Created"
 HTTP_303 = "303 See Other"
 HTTP_400 = "400 Bad Request"
 HTTP_401 = "401 Unauthorized"
@@ -1037,7 +1035,16 @@ class AgentHTTPServer:
             if "action" in data and operation.action:
                 return api_v1.error(ErrorCode.INVALID, "action is part of the path")
             arguments = {**data, "action": operation.action} if operation.action else data
-            answer = await self._call_v1(principal, session, operation.tool, arguments)
+            call_kwargs: dict[str, Any] = {}
+            if operation.operation_id == "task_control.stop":
+                from .ops import check_arguments
+                stop_schema = {
+                    **operation.request,
+                    "properties": {**operation.request["properties"], "action": {"const": "stop"}},
+                    "required": [*(operation.request.get("required") or ()), "action"],
+                }
+                call_kwargs["validator"] = lambda _schema, raw, _s=stop_schema: check_arguments(_s, raw)
+            answer = await self._call_v1(principal, session, operation.tool, arguments, **call_kwargs)
         elif operation.operation_id == "confirm":
             confirmation_id = data.get("confirmation_id")
             if not isinstance(confirmation_id, str) or not confirmation_id:
@@ -2125,17 +2132,6 @@ class AgentHTTPServer:
         except task_workspaces.TaskWorkspaceError as exc:
             raise projects.RequestError(
                 HTTP_409, f"the task's worktree was kept, so nothing is lost: {exc}") from None
-
-    # --- Task detail handlers ---
-
-    @staticmethod
-    async def _task_workspace(task: dict[str, Any]) -> dict[str, Any]:
-        return await projects.task_workspace_view(task)
-
-    @staticmethod
-    async def _task_workspaces(task_id: str, steps: list[dict[str, Any]], *,
-                               in_worktree: bool = False) -> dict[str, Any] | None:
-        return await projects.step_workspaces_view(task_id, steps, in_worktree=in_worktree)
 
     # --- Agent settings (the defaults every agent inherits) ---
 

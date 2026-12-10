@@ -34,6 +34,7 @@ from looper.agents.agent_settings import HARNESS_BOUNDARIES, WORKING_STYLE
 from looper.agents.ops.planner import ROLES_GUIDE
 from looper.agents.system_prompt import BOUNDARIES_LEAD, REVIEW_CONTRACT, WAITING_CONTRACT, WORK_CONTRACT
 from tests.db_support import DSN, complete_records
+from tests.time_scale_support import time_scale
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -198,21 +199,51 @@ def _log(state: Path, name: str, variant: str) -> list[dict[str, Any]]:
     return [row for row in rows if row["variant"] == variant]
 
 
-def _wait(api: Any, ids: dict[str, str], variants: tuple[str, ...], ended: tuple[str, ...]) -> dict[str, Any]:
-    deadline = time.monotonic() + 120
+def _log_tail(log_path: Path, limit: int = 3000) -> str:
+    return log_path.read_text(encoding="utf-8", errors="replace")[-limit:] if log_path.exists() else ""
+
+
+def _wait(api: Any, ids: dict[str, str], variants: tuple[str, ...], ended: tuple[str, ...],
+          log_path: Path) -> dict[str, Any]:
+    deadline = time.monotonic() + 120 * time_scale()
     while True:
         details = {variant: api.post("/api/v1/tasks/detail", {"task_id": ids[variant]})["result"] for variant in variants}
         if all(d["status"] in ended for d in details.values()):
             return details
-        assert time.monotonic() < deadline, {v: d["status"] for v, d in details.items()}
+        assert time.monotonic() < deadline, ({v: d["status"] for v, d in details.items()}, _log_tail(log_path))
         time.sleep(0.2)
 
 
-def _wait_left(api: Any, ids: dict[str, str], variants: tuple[str, ...], status: str) -> None:
-    deadline = time.monotonic() + 60
+def _wait_left(api: Any, ids: dict[str, str], variants: tuple[str, ...], status: str, log_path: Path) -> None:
+    deadline = time.monotonic() + 60 * time_scale()
     while any(api.post("/api/v1/tasks/detail", {"task_id": ids[variant]})["result"]["status"] == status for variant in variants):
-        assert time.monotonic() < deadline, f"{variants} stayed {status}"
+        assert time.monotonic() < deadline, (f"{variants} stayed {status}", _log_tail(log_path))
         time.sleep(0.05)
+
+
+def _wait_runs_settled(api: Any, ids: dict[str, str], first: dict[str, Any], variants: tuple[str, ...],
+                       log_path: Path) -> dict[str, Any]:
+    deadline = time.monotonic() + 30 * time_scale()
+    expected_role_agents = set((first.get("roles") or {}).get("run_roles") or {})
+    while True:
+        records = {
+            variant: api.post("/api/v1/runs/list", {"task_id": ids[variant], "limit": 500})["result"]["records"]
+            for variant in variants
+        }
+        targets = api.post("/api/v1/operator_chat/targets", {})["result"]["targets"]
+        settled = all(
+            bool(records[variant]) and all(row.get("status") != "running" for row in records[variant])
+            for variant in variants
+        )
+        role_ids_in_records = {row["agent_id"] for row in records.get("roles", [])}
+        role_ids_in_targets = {row["id"] for row in targets if row.get("task_id") == ids.get("roles")}
+        if settled and expected_role_agents <= role_ids_in_records and expected_role_agents <= role_ids_in_targets:
+            return {"records": records, "targets": targets}
+        assert time.monotonic() < deadline, (
+            {v: [(r.get("agent_id"), r.get("status")) for r in rows] for v, rows in records.items()},
+            _log_tail(log_path),
+        )
+        time.sleep(0.1)
 
 
 async def _layers(database_url: str, task_ids: list[str]) -> list[dict[str, Any]]:
@@ -258,17 +289,16 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
                 ids[variant] = api.post("/api/v1/tasks/create", {"requirement": f"build calc variant={variant}",
                                                               "project_id": project["project_id"]})["result"]["task_id"]
                 api.post("/api/v1/ops/task_control/start", {"task_id": ids[variant]})
-            first = _wait(api, ids, VARIANTS, ("completed", "failed", "stopped", "cancelled"))
+            first = _wait(api, ids, VARIANTS, ("completed", "failed", "stopped", "cancelled"), root / "serve.log")
             before = {variant: first[variant]["roles"] for variant in ("restart", "startover")}
             # Where the dashboard lists runs: the Runs page and a History page (their records), and the Chat page.
-            listed = {"records": {variant: api.post("/api/v1/runs/list", {"task_id": ids[variant], "limit": 500})["result"]["records"]
-                                  for variant in ("roles", "off")},
-                      "targets": api.post("/api/v1/operator_chat/targets", {})["result"]["targets"]}
+            listed = _wait_runs_settled(api, ids, first, ("roles", "off"), root / "serve.log")
             api.post("/api/v1/ops/task_control/restart", {"task_id": ids["restart"]})
             api.post("/api/v1/ops/task_control/start_over", {"task_id": ids["startover"]})
             # Until both left their failed state: waiting for an end at once would read the first run's.
-            _wait_left(api, ids, ("restart", "startover"), "failed")
-            again = _wait(api, ids, ("restart", "startover"), ("completed", "failed", "stopped", "cancelled"))
+            _wait_left(api, ids, ("restart", "startover"), "failed", root / "serve.log")
+            again = _wait(api, ids, ("restart", "startover"), ("completed", "failed", "stopped", "cancelled"),
+                          root / "serve.log")
         layers = asyncio.run(_layers(database_url, list(ids.values())))
     return {"first": first, "again": again, "before": before, "ids": ids, "state": state, "layers": layers,
             "listed": listed, "log": (root / "serve.log").read_text()}
@@ -301,64 +331,69 @@ def test_the_planner_defines_roles_with_its_tools_and_a_refused_definition_chang
 
 
 def test_a_role_step_runs_as_its_role_and_needs_both_reviews(ran: dict[str, Any]) -> None:
+    tail = ran["log"][-3000:]
     runs = [r for r in _runs(ran, "roles") if r[1] == "a"]
     # tester on sonnet; the built-in Reviewer first, then security, which fails the first attempt; then again.
     assert runs == [("work", "a", "tester", "sonnet"), ("review", "a", "builtin", "opus"),
                     ("review", "a", "security", "opus"), ("work", "a", "tester", "sonnet"),
-                    ("review", "a", "builtin", "opus"), ("review", "a", "security", "opus")]
+                    ("review", "a", "builtin", "opus"), ("review", "a", "security", "opus")], tail
     assert [r for r in _runs(ran, "roles") if r[1] == "b"] == [("work", "b", "builtin", "opus"),
-                                                               ("review", "b", "builtin", "opus")]
+                                                               ("review", "b", "builtin", "opus")], tail
     steps = {s["step_key"]: s for s in ran["first"]["roles"]["steps"]}
-    assert (steps["a"]["status"], steps["a"]["retries"], steps["a"]["role_version"]) == ("verified", 1, 2)
+    assert (steps["a"]["status"], steps["a"]["retries"], steps["a"]["role_version"]) == ("verified", 1, 2), tail
     stats = {r["id"]: r["stats"] for r in ran["first"]["roles"]["roles"]}
-    assert (stats["tester"]["runs"], stats["tester"]["contract_violations"]) == (2, 0)
-    assert stats["security"]["reviews"] == {"passed": 1, "not_passed": 1}
-    assert ran["first"]["roles"]["builtin_role_stats"]["reviewer"]["runs"] == 3
+    assert (stats["tester"]["runs"], stats["tester"]["contract_violations"]) == (2, 0), tail
+    assert stats["security"]["reviews"] == {"passed": 1, "not_passed": 1}, tail
+    assert ran["first"]["roles"]["builtin_role_stats"]["reviewer"]["runs"] == 3, tail
 
 
 def test_every_role_run_ends_with_the_boundaries_and_a_built_in_run_is_as_before(ran: dict[str, Any]) -> None:
+    tail = ran["log"][-3000:]
     boundaries = f"## Boundaries\n{BOUNDARIES_LEAD}\n{HARNESS_BOUNDARIES}"
     prompts = {(r["kind"], r["step"], r["who"]): r["prompt"] for r in _log(ran["state"], "runs.jsonl", "roles")}
     tester = [r["prompt"] for r in _log(ran["state"], "runs.jsonl", "roles") if r["who"] == "tester"]
-    assert TESTER in tester[0] and TESTER_V2 in tester[1]  # the retry ran the version current when it started
+    assert len(tester) >= 2, tail
+    assert TESTER in tester[0] and TESTER_V2 in tester[1], tail  # the retry ran the version current when it started
     for prompt, contract in ((tester[1], f"{WORK_CONTRACT}\n\n{WAITING_CONTRACT}"),
                              (prompts[("review", "a", "security")], REVIEW_CONTRACT)):
-        assert prompt.count("## Boundaries") == 1
-        assert prompt.index("## Task") < prompt.index(boundaries) < prompt.index(contract)
-        assert prompt.endswith(contract)
-    assert tester[1].startswith(TESTER_HARNESS) and WORKING_STYLE not in tester[1]
-    assert prompts[("review", "a", "security")].startswith(WORKING_STYLE)
+        assert prompt.count("## Boundaries") == 1, tail
+        assert prompt.index("## Task") < prompt.index(boundaries) < prompt.index(contract), tail
+        assert prompt.endswith(contract), tail
+    assert tester[1].startswith(TESTER_HARNESS) and WORKING_STYLE not in tester[1], tail
+    assert prompts[("review", "a", "security")].startswith(WORKING_STYLE), tail
     # Its role's checks decide the review role's verdict too; the built-in Reviewer is told nothing of the kind.
-    assert "You review it as the role security:" in prompts[("review", "a", "security")]
-    assert "You review it as the role" not in prompts[("review", "a", "builtin")]
+    assert "You review it as the role security:" in prompts[("review", "a", "security")], tail
+    assert "You review it as the role" not in prompts[("review", "a", "builtin")], tail
     for key in (("work", "b", "builtin"), ("review", "b", "builtin")):
-        assert prompts[key].startswith("## How you work") and BOUNDARIES_LEAD not in prompts[key]
+        assert prompts[key].startswith("## How you work") and BOUNDARIES_LEAD not in prompts[key], tail
     # Each run records the role and the version it ran as, and where its boundaries came from.
     roles_task = ran["ids"]["roles"]
     recorded = [(m["prompt_layers"].get("task_role") or {}).get("version") for m in ran["layers"]
                 if m["task_id"] == roles_task and m["agent_id"].startswith("worker-")]
-    assert sorted(recorded, key=lambda v: v or 0) == [None, 1, 2]
+    assert sorted(recorded, key=lambda v: v or 0) == [None, 1, 2], tail
     role_runs = [m for m in ran["layers"] if m["task_id"] == roles_task and m["prompt_layers"].get("task_role")]
-    assert {m["prompt_layers"]["boundaries"]["source"] for m in role_runs} == {"builtin"}
-    assert {m["outcome"] for m in ran["layers"] if m["task_id"] == roles_task} == {"completed", "passed", "not_passed"}
+    assert {m["prompt_layers"]["boundaries"]["source"] for m in role_runs} == {"builtin"}, tail
+    assert {m["outcome"] for m in ran["layers"] if m["task_id"] == roles_task} == {"completed", "passed", "not_passed"}, tail
 
 
 def test_a_role_run_loads_the_items_its_role_names_and_no_other_run_does(ran: dict[str, Any]) -> None:
+    tail = ran["log"][-3000:]
     roles_task = ran["ids"]["roles"]
     loaded = {(m["agent_id"], (m["prompt_layers"].get("task_role") or {}).get("version")):
               [item["name"] for item in (m.get("library") or {}).get("items") or [] if item["name"] != "looper"]
               for m in ran["layers"] if m["task_id"] == roles_task and m["agent_id"].startswith("worker-")}
     by_version = {version: names for (_, version), names in loaded.items()}
     # (The room's own MCP server, `looper`, is in every run's items.) tester v1 names the skill; v2 (the Planner's rewrite) names none, and the built-in Worker never loads it.
-    assert by_version == {1: ["role-notes"], 2: [], None: []}
+    assert by_version == {1: ["role-notes"], 2: [], None: []}, tail
     read = next(c["answer"]["result"] for c in _calls(ran, "roles") if c["tool"] == "looper_task_roles")
-    assert [item["name"] for item in read["role_items"]] == ["role-notes"]
-    assert read["roles"][0]["items"]  # tester v1, by the item's id
+    assert [item["name"] for item in read["role_items"]] == ["role-notes"], tail
+    assert read["roles"][0]["items"], tail  # tester v1, by the item's id
 
 
 def test_a_run_as_a_role_is_named_by_it_wherever_runs_are_listed_and_a_built_in_run_as_before(
     ran: dict[str, Any],
 ) -> None:
+    tail = ran["log"][-3000:]
     records = ran["listed"]["records"]["roles"]
     step_runs = [r for r in records if r["agent_id"].startswith(("worker-", "reviewer-"))]
     recorded = {r["agent_id"]: r["metadata"]["prompt_layers"].get("task_role") for r in step_runs}
@@ -366,19 +401,19 @@ def test_a_run_as_a_role_is_named_by_it_wherever_runs_are_listed_and_a_built_in_
     # Each run as a role names the role and the version it recorded; tester ran twice (v1, then v2), security
     # reviewed twice, and the built-in runs (Planner, Worker, Reviewer) have no task_role at all.
     assert named == {agent: {key: role[key] for key in ("id", "kind", "version")}
-                     for agent, role in recorded.items() if role}
+                     for agent, role in recorded.items() if role}, tail
     assert sorted((r["id"], r["kind"], r["version"]) for r in named.values()) == [
-        ("security", "review", 1), ("security", "review", 1), ("tester", "work", 1), ("tester", "work", 2)]
-    assert len(step_runs) > len(named) and all("task_role" not in r for r in records if r["agent_id"] not in named)
+        ("security", "review", 1), ("security", "review", 1), ("tester", "work", 1), ("tester", "work", 2)], tail
+    assert len(step_runs) > len(named) and all("task_role" not in r for r in records if r["agent_id"] not in named), tail
     # The task page's Agent Timeline reads the same names by agent id; a task without role runs gets none.
-    assert ran["first"]["roles"]["run_roles"] == named
-    assert "run_roles" not in ran["first"]["off"]
-    assert all("task_role" not in r for r in ran["listed"]["records"]["off"])
+    assert ran["first"]["roles"]["run_roles"] == named, tail
+    assert "run_roles" not in ran["first"]["off"], tail
+    assert all("task_role" not in r for r in ran["listed"]["records"]["off"]), tail
     # The Chat page's step agents: a role run names its role, a built-in one is as before.
     targets = {t["id"]: t for t in ran["listed"]["targets"] if t.get("task_id") in (ran["ids"]["roles"],
                                                                                    ran["ids"]["off"])}
-    assert {agent: t["task_role"] for agent, t in targets.items() if "task_role" in t} == named
-    assert {t["kind"] for t in targets.values() if "task_role" not in t} == {"planner", "worker", "reviewer"}
+    assert {agent: t["task_role"] for agent, t in targets.items() if "task_role" in t} == named, tail
+    assert {t["kind"] for t in targets.values() if "task_role" not in t} == {"planner", "worker", "reviewer"}, tail
 
 
 def test_where_the_switch_is_off_the_planner_has_no_role_tools_and_no_step_runs_as_a_role(ran: dict[str, Any]) -> None:

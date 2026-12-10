@@ -127,9 +127,11 @@ def looper() -> Iterator[FakeLooper]:
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("LOOPER_SESSION", "LOOPER_CLIENT_FILE", "XDG_CONFIG_HOME"):
+def _clean_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("LOOPER_SESSION", "LOOPER_CLIENT_FILE", "LOOPER_OPERATOR_TOKEN_FILE",
+                 "LOOPER_RUNTIME_ROOT", "XDG_CONFIG_HOME"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 def write_client_file(path: Path, url: str, token: str = TOKEN, mode: int = 0o600) -> Path:

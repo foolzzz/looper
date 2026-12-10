@@ -16,7 +16,7 @@ import pytest
 
 from looper import child_env
 from looper.agents import proc_tree, schedule_gate
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.channels import lark_cli
 from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, RegistryError, ResolvedModel, RuntimeSpec, builtin_resolved_profile,
@@ -137,7 +137,7 @@ def _launch(runtime: str, auth: str) -> Launch:
         if auth != "login":
             resolved = _api_key_model(runtime, auth, "opus")
             profile = replace(profile, model_id=resolved.model.id, resolved_model=resolved)
-        launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+        launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     elif runtime == "codex":
         launch = codex_launch(provider=_login_provider() if auth == "login" else _api_key_model(runtime, auth, "gpt-5.5"))
     elif runtime == "grok":
@@ -156,7 +156,7 @@ def _assert_environment(env: dict[str, str], visible: dict[str, str], runtime: s
             assert env[name] == value
     assert env["HOME"] == visible["HOME"]
     assert env["RUN_SETTING"] == "configured" and env["PROVIDER_SETTING"] == "bound"
-    assert env["LOOPER_AGENT_RUN"] == "agent"  # every runtime marks its run as an agent's (`looper ledger` refuses it)
+    assert env["LOOPER_AGENT_RUN"] == "task_manager"  # every runtime marks its run as an agent's (`looper ledger` refuses it)
     if auth != "login":
         key = ("ANTHROPIC_AUTH_TOKEN" if auth == "endpoint" else "ANTHROPIC_API_KEY") \
             if runtime == "claude-code" else "LOOPER_PROVIDER_API_KEY"
@@ -282,7 +282,7 @@ def test_dsh_child_uses_private_homes_and_explicit_binding(tmp_path, monkeypatch
     provider = replace(DSH_PROVIDER, env=overrides + (("PROVIDER_SETTING", "bound"), ("LOOPER_AGENT_TOKEN", token)))
     profile = resolved_profile("test", "test", RuntimeSpec("test", "test", dsh_policy.type),
                                replace(DSH_PROVIDER, env=(("PROVIDER_SETTING", "bound"),)), "deepseek-flash")
-    launch = _with_stored_env(Launch(AgentSettings(profile=profile, env=overrides + (("RUN_SETTING", "configured"),)), use_id="task_manager"),
+    launch = _with_stored_env(Launch(AgentSettings(profile=profile, env=overrides + (("RUN_SETTING", "configured"),)), role=AgentType.WORKER, use_id="worker"),
                               *overrides, ("LOOPER_AGENT_TOKEN", token))
     home = dsh.write_home(tmp_path / ".local", {"looper.yml": '{"apiKeyEnv":"DEEPSEEK_API_KEY"}\n',
                           "prompt.md": "A synthetic prompt with {{literal}} text.\n"}, owner="child")
@@ -336,7 +336,7 @@ def test_dsh_missing_binding_key_cannot_fall_back_to_project_dotenv(tmp_path, mo
                                replace(DSH_PROVIDER, api_key=None), "deepseek-flash")
     # The registry refuses a blank key; a row stored before that rule could still hold one.
     object.__setattr__(profile.resolved_model.provider, "api_key", key)
-    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     with pytest.raises(RuntimeUnsupported, match="API key") as failure:
         dsh.environment(launch, home)
     assert "synthetic-project-key" not in repr(failure.value)
@@ -397,7 +397,7 @@ def test_pi_main_and_nested_shell_keep_personal_config_and_server_secrets_out(
         "PI_OFFLINE": "1", "PI_TELEMETRY": "0", "PI_SKIP_VERSION_CHECK": "1"}
     assert not any(name.startswith(("PI_", "LOOPER_", "LOOPX_", "PROVIDER_")) and name != "LOOPER_AGENT_RUN"
                    for name in actual["shell"])
-    assert actual["shell"]["LOOPER_AGENT_RUN"] == "agent"  # the pi shell the agent runs commands in has it too
+    assert actual["shell"]["LOOPER_AGENT_RUN"] == "task_manager"  # the pi shell the agent runs commands in has it too
     assert os.environ["HOME"] == str(operator)
     assert all(path.read_bytes() == content for path, content in sentinels.items())
 
@@ -441,5 +441,5 @@ console.log(result.structuredContent.output);
     # This role marker makes `looper ledger` refuse agent writes; it carries no credentials or session data.
     # Keep it, while rejecting every other variable in these namespaces, including Pi's injected session metadata.
     assert {name: value for name, value in nested.items()
-            if name.startswith(("PI_", "LOOPER_", "LOOPX_", "PROVIDER_"))} == {child_env.AGENT_RUN_ENV: "agent"}
+            if name.startswith(("PI_", "LOOPER_", "LOOPX_", "PROVIDER_"))} == {child_env.AGENT_RUN_ENV: "task_manager"}
     assert not set(DROPPED) & nested.keys()

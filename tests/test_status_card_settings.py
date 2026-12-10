@@ -224,8 +224,11 @@ def test_get_conflicts_while_off_and_returns_the_snapshot_while_on(tmp_path, mon
             card = answer["result"]
             assert card["text"].startswith("截至 ")
             assert "recent" not in card and "lanes" not in json.dumps(card)
-            assert {section["name"] for section in card["sections"]} >= {"manager", "tasks", "schedules"}
-            assert "waiting" not in {section["name"] for section in card["sections"]}
+            assert {section["name"] for section in card["sections"]} >= {"manager", "tasks", "schedules", "waiting"}
             assert "reminders" not in {section["name"] for section in card["sections"]}
+            settings[0]["attention.enabled"] = "false"
+            status, _, answer = await _send(server, "POST /api/v1/status_card/get", _bearer(TOKEN), "{}")
+            assert status == 200, answer
+            assert "waiting" not in {section["name"] for section in answer["result"]["sections"]}
 
     asyncio.run(check())

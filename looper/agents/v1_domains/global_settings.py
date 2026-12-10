@@ -16,7 +16,8 @@ from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_valu
 
 _SETTING_WARNING = _object({
     "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
-                                          NO_SANDBOX_NOTICE_REASON]},
+                                          NO_SANDBOX_NOTICE_REASON,
+                                          agent_settings.DEFAULT_CANNOT_RUN_USES_REASON]},
     "message": _STR, "fixes": _array(_STR),
 }, closed=True)
 
@@ -164,15 +165,22 @@ async def layer_impact(place, values):
     return "\n".join(lines)
 
 
-def _require_outbound_operator(operation, arguments, principal):
+_OPERATOR_ONLY_ROLES = {
+    agent_settings.AgentType.OUTBOUND_CHECK.value: "Outbound check settings require operator identity",
+    agent_settings.AgentType.CHAT_ROUTER.value: "Chat router settings require operator identity",
+}
+
+
+def _require_operator_role(operation, arguments, principal):
     if (operation.operation_id in ("roles.update", "roles.reset_prompt", "agent_settings.update_role")
-            and arguments.get("role") == agent_settings.AgentType.OUTBOUND_CHECK.value
             and principal.kind != "operator"):
-        raise OpError(ErrorCode.FORBIDDEN, "Outbound check settings require operator identity")
+        reason = _OPERATOR_ONLY_ROLES.get(arguments.get("role"))
+        if reason is not None:
+            raise OpError(ErrorCode.FORBIDDEN, reason)
 
 
 async def impact(server, operation, arguments, principal, headers):
-    _require_outbound_operator(operation, arguments, principal)
+    _require_operator_role(operation, arguments, principal)
     if not operation.operation_id.startswith("agent_settings.update_"):
         return None
     await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["values"].get("profile_id"))
@@ -184,7 +192,7 @@ async def impact(server, operation, arguments, principal, headers):
 
 
 async def run(server, operation, arguments, principal, headers):
-    _require_outbound_operator(operation, arguments, principal)
+    _require_operator_role(operation, arguments, principal)
     name = operation.operation_id
     if name == "roles.list":
         return {"configs": [row for row in await role_configs.list_configs() if row["role"] in ROLE["enum"]]}

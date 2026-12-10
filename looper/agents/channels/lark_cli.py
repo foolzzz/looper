@@ -262,6 +262,11 @@ def edit_command(message_id: str, *, text: str | None = None, markdown: str | No
     return [*_base(profile), "im", "+messages-edit", "--as", "bot", "--message-id", message_id, *body]
 
 
+def delete_command(message_id: str, *, profile: str | None = None) -> list[str]:
+    """The lark-cli argv that recalls/deletes, as the bot, a message it sent (``om_...``)."""
+    return [*_base(profile), "api", "DELETE", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}", "--as", "bot"]
+
+
 def reaction_command(message_id: str, emoji: str = "Get", *, profile: str | None = None) -> list[str]:
     """The lark-cli argv that adds, as the bot, the reaction ``emoji`` (a Feishu emoji type) to a message
     (``om_...``). It needs the app's ``im:message.reactions:write_only`` scope."""

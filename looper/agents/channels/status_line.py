@@ -8,11 +8,13 @@ sends one status message (「⏳ 处理中：思考中 · 0s」), and later phas
 only when the text changed, with a growing gap after the first 30 seconds (a
 phase that arrives sooner is shown by one trailing edit), and at most
 ``MAX_PROGRESS_EDITS`` times; the last says it is still running, with the
-elapsed minutes, and is left until the answer. The
-answer goes as a new message, so the user is notified, and then the status
-message is edited a last time: 「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：…」
-when the turn failed. A failed send or edit is logged once and the line is
-left alone: it never turns into more messages. A reply the Manager sends on
+elapsed minutes, and is left until the answer. On Lark, a short single-bubble
+answer with no intervening chat activity may replace the status message in
+place; otherwise (and always on Telegram) the answer goes as a new message so
+the user is notified, and the status message is edited a last time:
+「✅ 完成 · 用时 Ns · 工具 N 次」, or 「❌ 出错：…」 when the turn failed.
+A failed send or edit is logged once and the line is left alone: it never turns
+into more messages. A reply the Manager sends on
 its own (``autonomous``) has no status message, and a phase that comes after
 its message's answer is ignored. What is tracked is bounded.
 
@@ -109,6 +111,7 @@ def phase_label(payload: Mapping[str, Any]) -> tuple[str, bool] | None:
 class _Line:
     chat: str
     started: float
+    opened_at: float
     label: str
     tools: int
     message_id: str | None = None
@@ -117,6 +120,7 @@ class _Line:
     last_edit: float = 0.0
     broken: bool = False  # a send or an edit failed: the line is left alone
     done: bool = False
+    has_progress: bool = False  # standalone task progress messages appeared after the status message
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     trailing: asyncio.Task[None] | None = None
@@ -150,7 +154,8 @@ class StatusLines:
         label, tool = phase
         line = self._open.get(correlation_id)
         if line is None:
-            line = _Line(chat=chat, started=self._clock(), label=label, tools=int(tool))
+            now = self._clock()
+            line = _Line(chat=chat, started=now, opened_at=now, label=label, tools=int(tool))
             self._open[correlation_id] = line
             while len(self._open) > OPEN_MAX:
                 _, dropped = self._open.popitem(last=False)
@@ -208,6 +213,82 @@ class StatusLines:
             line.edits += 1
             line.last_edit = self._clock()
 
+    def note_progress(self, correlation_id: str) -> None:
+        """Record that a standalone progress message was sent after this turn's status message."""
+        line = self._open.get(correlation_id)
+        if line is not None:
+            line.has_progress = True
+
+    def opened_at(self, correlation_id: str) -> float | None:
+        """Monotonic timestamp when ``correlation_id``'s open status message was opened, or None."""
+        line = self._open.get(correlation_id)
+        if line is None or line.broken or line.message_id is None:
+            return None
+        return line.opened_at
+
+    def replaceable(self, correlation_id: str, *, max_elapsed: float | None = None) -> bool:
+        """Whether this turn has an open, editable status message that can be replaced in place."""
+        line = self._open.get(correlation_id)
+        if (
+            line is None
+            or line.broken
+            or line.done
+            or line.has_progress
+            or line.message_id is None
+        ):
+            return False
+        if max_elapsed is not None and (self._clock() - line.opened_at) >= max_elapsed:
+            return False
+        return True
+
+    def _retire(self, correlation_id: str) -> None:
+        self._open.pop(correlation_id, None)
+        self._finished[correlation_id] = None
+        while len(self._finished) > FINISHED_MAX:
+            self._finished.popitem(last=False)
+
+    async def replace(
+        self,
+        correlation_id: str,
+        replace_fn: Callable[[str], Awaitable[None]],
+        *,
+        max_elapsed: float | None = None,
+        mark_broken: Callable[[Exception], bool] | None = None,
+    ) -> bool:
+        """Replace an open status message in place with the final answer; returns True on success.
+
+        Stops any pending trailing progress edit before running ``replace_fn(message_id)`` under
+        ``line.lock`` so a late edit cannot overwrite the final answer. On failure, returns False so
+        the caller can cleanly fall back to sending a new message.
+        """
+        if not self.replaceable(correlation_id, max_elapsed=max_elapsed):
+            return False
+        line = self._open.get(correlation_id)
+        if line is None:
+            return False
+        self._close(line)
+        if line.trailing is not None:
+            await asyncio.gather(line.trailing, return_exceptions=True)
+        async with line.lock:
+            if (
+                line.broken
+                or line.message_id is None
+                or (max_elapsed is not None and (self._clock() - line.opened_at) >= max_elapsed)
+            ):
+                return False
+            try:
+                await replace_fn(line.message_id)
+            except Exception as exc:
+                if mark_broken is not None and mark_broken(exc):
+                    line.broken = True
+                logger.warning(
+                    "%s: could not replace status message %s in place; falling back to new message: %s",
+                    self._channel, line.message_id, exc,
+                )
+                return False
+            self._retire(correlation_id)
+            return True
+
     async def finish(self, correlation_id: str, *, error: str | None = None, stopped: bool = False,
                      send_failed: bool = False) -> None:
         """The message ``correlation_id`` was answered: close its status message (done, stopped, or the error)."""
@@ -231,6 +312,17 @@ class StatusLines:
     def _close(line: _Line) -> None:
         line.done = True
         line.closed.set()
+
+    async def stop(self) -> None:
+        """Close tracked status lines and cancel any lingering trailing edit tasks."""
+        trailing: list[asyncio.Task[None]] = []
+        for line in self._open.values():
+            self._close(line)
+            if line.trailing is not None and not line.trailing.done():
+                trailing.append(line.trailing)
+        self._open.clear()
+        self._finished.clear()
+        await cancel_tasks(trailing)
 
     def tracked(self) -> int:
         return len(self._open)

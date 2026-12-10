@@ -859,7 +859,7 @@ async def _costs(call: Call) -> dict[str, Any]:
 # --- looper_config_export ---
 
 EXPORT_DIR = "exports"
-EXPORT_NOTE = ("The file uses looper-config/v4 and includes scenario Manager definitions and task templates "
+EXPORT_NOTE = ("The file uses looper-config/v5 and includes scenario Manager definitions and task templates "
                "when any exist. Secret values are placeholders: `loopercli config export <file> --include-secrets` includes them. "
                "Import with `loopercli config import <file>` (preview), then `loopercli config import --apply "
                "<import_id>` and `loopercli confirm <confirmation_id>`, or the dashboard's "
@@ -1031,7 +1031,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="looper_config_export",
-        description="Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario "
+        description="Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario "
                     "Manager definitions and task templates when any exist) to a file on "
                     "this machine, never with secrets; include_projects adds each project and its schedules.",
         schema={"type": "object", "additionalProperties": False,

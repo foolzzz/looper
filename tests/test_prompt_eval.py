@@ -713,6 +713,45 @@ def test_a_final_summary_needs_every_field_heading() -> None:
     assert metrics.final_summary({"result_summary": "calc is built"}) == 0
 
 
+def test_final_summary_fields_parses_sections_and_is_recorded_by_task_metrics(tmp_path: Path) -> None:
+    full = (
+        "## Delivered\nBuilt calc.py\n\n- supports add\n\n"
+        "## How to use\nRun `python calc.py`\n\n"
+        "## Verification\nRan `pytest tests/test_calc.py` (3 passed)\n\n"
+        "## Open issues\nnone\n"
+    )
+    assert metrics.final_summary_fields({"result_summary": full}) == {
+        "delivered": "Built calc.py\n\n- supports add",
+        "how_to_use": "Run `python calc.py`",
+        "verification": "Ran `pytest tests/test_calc.py` (3 passed)",
+        "open_issues": "none",
+    }
+    partial = "## Delivered\nOnly part\n\n## Open issues\nmissing verification"
+    assert metrics.final_summary_fields({"result_summary": partial}) == {
+        "delivered": "Only part",
+        "open_issues": "missing verification",
+    }
+    assert metrics.final_summary_fields({"result_summary": "calc is built"}) == {}
+    assert metrics.final_summary_fields({}) == {}
+
+    row = metrics.task_metrics(
+        detail={"status": "completed", "result_summary": full},
+        activity=[], records=[], events={}, changes={},
+        work_dir=tmp_path, check_problem=None, expect={}, now=0,
+    )
+    assert row["final_summary"] == 1
+    assert row["final_summary_fields"]["verification"] == "Ran `pytest tests/test_calc.py` (3 passed)"
+    assert row["final_summary_fields"]["open_issues"] == "none"
+
+    empty_row = metrics.task_metrics(
+        detail={"status": "completed", "result_summary": "plain text"},
+        activity=[], records=[], events={}, changes={},
+        work_dir=tmp_path, check_problem=None, expect={}, now=0,
+    )
+    assert empty_row["final_summary"] == 0
+    assert "final_summary_fields" not in empty_row
+
+
 def test_most_at_once_counts_overlapping_runs_but_not_touching_ones() -> None:
     assert metrics.most_at_once([(0.0, 10.0), (5.0, 12.0), (11.0, 20.0)]) == 2
     assert metrics.most_at_once([(0.0, 10.0), (10.0, 20.0)]) == 1
@@ -2919,10 +2958,13 @@ def test_task_cost_dialog_seeds_without_starting_an_agent(
 _DIALOG_CALLS = {
     "root_ask_project": [[]],
     "root_new_project": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
-    "confirm_create_start": [[], ["looper_task_create:ok"]],
+    "confirm_create_start": [["looper_task_create:ok"]],
     "new_project_create_start": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
                             ["looper_task_control:ok"]],
+    "confirm_declined_then_ok": [["looper_task_control:needs_confirmation"], [], ["looper_tasks:ok"], []],
+    "confirm_intervening_question": [["looper_task_control:needs_confirmation"], ["looper_confirm:ok"],
+                                     ["looper_task_control:ok"]],
     "schedules": [["looper_schedules:ok"], ["looper_schedules:ok"], ["looper_schedules:needs_confirmation"],
                   ["looper_schedules:ok"]],
     "schedule_create": [["looper_schedules:ok"], ["looper_schedules:needs_confirmation"], ["looper_schedules:ok"]],

@@ -408,7 +408,9 @@ def real_server(args):
     key = os.environ.get('DEEPSEEK_API_KEY')
     if not key:
         raise MeasurementError('L2 requires DEEPSEEK_API_KEY')
-    price = BUILTIN_PRICES[args.model]
+    price = BUILTIN_PRICES.get(args.model)
+    if price is None:
+        raise MeasurementError(f'no built-in price for model {args.model!r}; L2 budget reservation requires a priced model')
     rate = max(price.input_usd_per_mtok, price.cache_read_usd_per_mtok, price.cache_write_usd_per_mtok)
     state = {'reserved_usd': 0.0, 'requests': 0, 'errors': 0}
     lock = threading.Lock()
@@ -512,8 +514,8 @@ def parse_args(argv=None):
     parser.add_argument('--sample-interval', type=float, default=.05)
     parser.add_argument('--idle-settle', type=float, default=.2)
     parser.add_argument('--timeout', type=float, default=60)
-    # The density report prices its runs, so the choices are the DeepSeek models with a built-in price.
-    parser.add_argument('--model', choices=('deepseek-flash', 'deepseek-v4-pro'), default='deepseek-flash')
+    parser.add_argument('--model', default='deepseek-flash',
+                        help='model id sent to the endpoint (L2 --real requires a model with a built-in price)')
     parser.add_argument('--effort', choices=dsh.EFFORT_LEVELS, default='high')
     parser.add_argument('--dsh', default='dsh')
     parser.add_argument('--node', default='node')
@@ -521,6 +523,8 @@ def parse_args(argv=None):
     parser.add_argument('--real', action='store_true')
     parser.add_argument('--total-cap-usd', type=float)
     args = parser.parse_args(argv)
+    if not args.model.strip():
+        parser.error('--model must be non-empty')
     if args.steps < 1 or args.workers < 1 or args.workers > args.steps or args.workers > SESSION_CAP:
         parser.error('require 1 <= workers <= steps and workers <= session cap')
     if not 1 <= args.idle_sessions <= SESSION_CAP * MAX_RUNNERS_PER_KIND:
@@ -541,8 +545,9 @@ def main(argv=None):
         if args.real:
             with real_server(args) as (port, spending):
                 report = asyncio.run(measure(args, port))
+            price = BUILTIN_PRICES.get(args.model)
             report['budget'] = dict(total_cap_usd=args.total_cap_usd, **spending,
-                prices=BUILTIN_PRICES[args.model].view(), hard_billing_cap=False)
+                prices=price.view() if price is not None else None, hard_billing_cap=False)
         else:
             with MessagesServer([Reply(['density-ok'], hold=SampleWindow()) for _ in range(2*(args.steps+1))]) as server:
                 report = asyncio.run(measure(args, server.port))

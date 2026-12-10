@@ -16,10 +16,11 @@ import re
 import uuid as _uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from random import uniform as _reconnect_jitter
 from time import monotonic, time
@@ -42,7 +43,7 @@ from ..task_notice import Notice, NotifyTarget, TargetKind, split_message
 from .. import task_notice_delivery
 from ..ops.leads import for_group
 from .. import chat_settings
-from ..supervisor import RECANCEL_SEC, cancel_and_wait
+from ..supervisor import RECANCEL_SEC, cancel_and_wait, cancel_tasks
 from .allowlist import SenderAllowlist
 from .answer_delivery import (
     DirectAnswer, answer_journal, answer_uses_outbox, deliver_cards, first_line, journal_answer, outbox_answer,
@@ -53,8 +54,20 @@ from .base import (
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
-from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
-from . import lark_cli, lark_content, lark_quote
+from .chat_routing import (
+    ChatResolver,
+    RouteAction,
+    RouteDecision,
+    RouteLayer,
+    SenderPolicy,
+    format_multi_manager_reply,
+    load_manager_route_infos,
+    log_route,
+    observe_chat,
+    record_message_route_safe,
+    resolve_message_route,
+)
+from . import lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
     OutboundDeliveryError,
@@ -63,7 +76,7 @@ from .lark_transport import (
 )
 from .lark_inbox import CatchupDropReason, LarkInbox, history_event
 from .lark_quote import QuoteKind, QuoteRead, QuoteRef
-from .status_line import Reactions, StatusKind, StatusLines, status_kind
+from .status_line import OPEN_MAX as _STATUS_OPEN_MAX, Reactions, StatusKind, StatusLines, status_kind
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +94,7 @@ _OVERSIZED_FETCH_SECONDS = 20.0
 _OVERSIZED_FETCH_ATTEMPTS = 2
 _OVERSIZED_KEPT = 1_000  # message ids remembered, so one message is fetched or answered once
 _TOO_LARGE_REPLY = "这条消息太大，没有处理"
+_FETCH_FAILED_REPLY = "未能读取这条消息，没有处理"
 # Group messages in a thread, whose answers go in the thread: the latest ones kept.
 _THREAD_MESSAGES_KEPT = 1_000
 _DOWNLOAD_MESSAGE_SECONDS = 60.0
@@ -101,6 +115,13 @@ _BOT_SLOW_POLL_SECONDS = 5 * 60
 _BOT_POLL_LOG_SECONDS = 60 * 60
 _BOT_TURNS_PER_HOUR = 10
 _BOT_WINDOW_SECONDS = 60 * 60
+_INGRESS_DOWNLOAD_CONCURRENCY = 4
+_INGRESS_QUEUED_MAX = 16
+# Lark caps PUT/PATCH message content at 30 KB; leave headroom for UTF-8 and post envelope JSON.
+_SINGLE_BUBBLE_MAX_BYTES = 28_000
+# Only short, active turns with no intervening chat activity replace the status bubble in place.
+_SHORT_TURN_REPLACE_SECONDS = 15.0
+_CHAT_ACTIVITY_KEPT = 1_000
 
 
 _UNHANDLED_REASONS = {"too_old": "消息早于补收范围", "boundary_expired": "停机太久，补收起点已过期",
@@ -119,6 +140,76 @@ def unhandled_notice(records: list[dict[str, Any]]) -> str:
         span = when(record["oldest"]) if record["oldest"] == record["newest"] else f"{when(record['oldest'])} – {when(record['newest'])}"
         lines.append(f"- {name}：{count}，{span}（{_UNHANDLED_REASONS.get(record['reason'], record['reason'])}）")
     return "\n".join(lines)
+
+
+class CatchupIgnoreReason(str, Enum):
+    """Why a message counted in ``messages_found`` was intentionally ignored."""
+
+    DELETED = "deleted"
+    AFTER_WINDOW = "after_window"
+    NOT_MENTIONED = "not_mentioned"
+    OWN_MESSAGE = "own"
+    NOT_ADMITTED = "not_admitted"
+    SILENT_OR_CLOSED = "silent_or_closed"
+
+
+def _new_catchup_stats(*, include_chats: bool = True) -> dict[str, int]:
+    stats: dict[str, int] = {}
+    if include_chats:
+        stats["chats_scanned"] = 0
+    stats.update(
+        messages_found=0,
+        handled=0,
+        duplicates=0,
+        too_old=0,
+        failures=0,
+        interrupted=0,
+        ignored=0,
+        ignored_deleted=0,
+        ignored_after_window=0,
+        ignored_not_mentioned=0,
+        ignored_own=0,
+        ignored_not_admitted=0,
+        ignored_silent_or_closed=0,
+        unaccounted=0,
+        chat_failures=0,
+        threads_scanned=0,
+        thread_failures=0,
+        thread_roots_capped=0,
+    )
+    return stats
+
+
+def _record_ignored(stats: dict[str, int], reason: CatchupIgnoreReason) -> None:
+    stats["ignored"] = stats.get("ignored", 0) + 1
+    key = f"ignored_{reason.value}"
+    stats[key] = stats.get(key, 0) + 1
+
+
+def _check_catchup_accounting(stats: dict[str, int], *, channel_id: str) -> int:
+    """Enforce ``messages_found == handled + duplicates + too_old + failures + interrupted + ignored``."""
+    ignored_parts = sum(stats[f"ignored_{reason.value}"] for reason in CatchupIgnoreReason)
+    if stats["ignored"] != ignored_parts:
+        logger.warning(
+            "%s: lark_catchup ignored breakdown mismatch: ignored=%s sub_buckets=%s diff=%+d",
+            channel_id, stats["ignored"], ignored_parts, stats["ignored"] - ignored_parts,
+        )
+    accounted = (
+        stats["handled"]
+        + stats["duplicates"]
+        + stats["too_old"]
+        + stats["failures"]
+        + stats["interrupted"]
+        + stats["ignored"]
+    )
+    unaccounted = stats["messages_found"] - accounted
+    stats["unaccounted"] = unaccounted
+    if unaccounted != 0:
+        logger.warning(
+            "%s: lark_catchup accounting mismatch: messages_found=%s accounted=%s unaccounted=%s diff=%+d",
+            channel_id, stats["messages_found"], accounted, unaccounted, unaccounted,
+        )
+    return unaccounted
 
 
 def _history_messages(messages: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -257,6 +348,31 @@ _ROUTE_CACHE_MISMATCH_LOG = (
 )
 
 
+def _fits_single_bubble(text: str) -> bool:
+    """Whether ``text`` fits within Lark's 30 KB single-message edit limit (matching ``LarkApi._message`` JSON)."""
+    return len(json.dumps(text, ensure_ascii=True).encode("utf-8")) <= _SINGLE_BUBBLE_MAX_BYTES
+
+
+@dataclass
+class _PreparedIngress:
+    """Validated inbound message whose attachment download runs outside ``_ingress_lock``."""
+
+    event: dict[str, Any]
+    chat_id: str
+    group: bool
+    message_id: str
+    in_thread: bool
+    sender_open_id: str | None
+    sender_type: Any
+    bot: bool
+    manager_id: str
+    metadata: dict[str, Any]
+    text: str
+    inbound: lark_content.Inbound
+    stop: bool
+    ingress: dict[str, Any] | None
+
+
 @dataclass(frozen=True)
 class _ResolvedRoute:
     chat_id: str
@@ -306,6 +422,12 @@ class LarkChannelAdapter(ChannelAdapter):
         self._manager_running = manager_running
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
+        self._manager_info_loader: Any = None
+        self._route_lookup: Any = None
+        self._gate_lookup: Any = None
+        self._router_runner: Any = None
+        self._route_recorder: Any = None
+        self._operator_id_loader: Any = None
         self._backoff = backoff
         self._max_event_bytes = max_event_bytes
         self._oversized_seen: dict[str, None] = {}
@@ -342,19 +464,31 @@ class LarkChannelAdapter(ChannelAdapter):
         self._outbound_task: asyncio.Task[Any] | None = None
         self._collector_task: asyncio.Task[Any] | None = None
         self._catchup_task: asyncio.Task[Any] | None = None
+        self._catchup_pending_boundary: float | None = None
         self._catchup_retry_task: asyncio.Task[Any] | None = None
         self._catchup_status: dict[str, Any] = {"pending": 0, "dropped": 0, "windows": []}
+        self._last_catchup_stats: dict[str, int] | None = None
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bot_poll_task: asyncio.Task[Any] | None = None
         self._bot_poll_logged_at: float | None = None
         self._inbox: LarkInbox | None = None
         self._ingress_lock = asyncio.Lock()
+        self._chat_ingress_locks: dict[str, list[Any]] = {}
+        self._in_flight_messages: set[str] = set()
+        self._in_flight_ingress: int = 0
+        self._ingress_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         # correlation_id → lark chat_id for reply routing
         self._correlation_chat: dict[str, str] = {}
         # correlation_id → the group message it answers: its answer and status message reply to it
         self._group_message: dict[str, str] = {}
         self._thread_messages: dict[str, None] = {}  # the latest _THREAD_MESSAGES_KEPT, oldest first
+        # Monotonic per-chat message activity sequence (excluding status bubble open/progress edits)
+        # and the snapshot taken when each turn's status bubble opened.
+        self._chat_activity: dict[str, int] = {}
+        self._status_chat_seq: dict[str, tuple[str, int]] = {}
+        self._user_p2p_chat: dict[str, str] = {}
+        self._chat_stop_gen: dict[str, int] = {}
 
     @property
     def channel_type(self) -> str:
@@ -377,10 +511,12 @@ class LarkChannelAdapter(ChannelAdapter):
         self._transport.startup_gate = self.outbound_gate
         self._channel_outbox.startup_gate = self.outbound_gate
 
-        if self.channel_type == "lark":
+        if self.channel_type in ("lark", "lark_bot"):
             self._inbox = await LarkInbox.open(bus.runtime_root / ".local" / "lark" / self.channel_id / "inbox.sqlite3")
             if isinstance(self._transport.inner, CliTransport):
                 self._transport.inner.thread_inbox = self._inbox
+            if hasattr(self._transport.inner, "inbox"):
+                self._transport.inner.inbox = self._inbox
             boundary = self._inbox.boundary
             # Discovery itself can fail or be cancelled while live checkpoints advance.
             if boundary is not None:
@@ -390,6 +526,7 @@ class LarkChannelAdapter(ChannelAdapter):
             self._catchup_status = await self._inbox.catchup_status()
         else:
             boundary = None
+        if self.channel_type != "lark":
             if self._resolve_chat is not None and any(
                     (route := self._resolve_chat(self.channel_id, chat_id)).explicit
                     and (route.sender_policy == SenderPolicy.CHAT
@@ -409,18 +546,22 @@ class LarkChannelAdapter(ChannelAdapter):
             # Presses come over their own lark-cli subscription, supervised apart from the message stream.
             self._card_task = asyncio.create_task(self._card_supervisor())
         if self._inbox is not None:
-            self._catchup_task = asyncio.create_task(self._startup_catchup(boundary))
+            self._catchup_task = asyncio.create_task(self._run_catchup(boundary))
             self._heartbeat_task = asyncio.create_task(self._heartbeat())
-            self._bot_poll_task = asyncio.create_task(self._bot_poll_loop())
+            if self.channel_type == "lark":
+                self._bot_poll_task = asyncio.create_task(self._bot_poll_loop())
         logger.info("%s adapter started", self.channel_id)
 
     async def stop(self) -> None:
         # Cancellation during admission/download must not move the recovery boundary past that message.
         ready = getattr(self._transport, "consumer_started", None)
         clean = (not self._ingress_lock.locked()
+                 and self._in_flight_ingress == 0
+                 and not self._ingress_tasks
                  and ready is not None and ready.is_set())
         stopped_at = time()
         self._running = False
+        self._catchup_pending_boundary = None
         for task in (self._bot_poll_task, self._heartbeat_task, self._catchup_task, self._catchup_retry_task,
                      self._outbound_task, self._collector_task):
             if task:
@@ -430,22 +571,78 @@ class LarkChannelAdapter(ChannelAdapter):
                                       if task is self._collector_task else RECANCEL_SEC)
                 if not task.cancelled():
                     task.result()  # a loop that had failed still raises here
+        await cancel_tasks(tuple(self._ingress_tasks), again_after=RECANCEL_SEC)
         if self._card_task is not None:
             await cancel_and_wait(self._card_task, again_after=2 * _CONSUMER_STOP_GRACE_SEC + RECANCEL_SEC)
             self._card_task = None
         for press in tuple(self._card_tasks):
             await cancel_and_wait(press, again_after=RECANCEL_SEC)
+        await self._status.stop()
+        self._status_chat_seq.clear()
         await self._reactions.stop()
         await self._channel_outbox.stop()
         await self._transport.aclose()
         if isinstance(self._transport.inner, CliTransport):
             self._transport.inner.thread_inbox = None
+        if hasattr(self._transport.inner, "inbox"):
+            self._transport.inner.inbox = None
         if self._inbox is not None:
             if clean:
                 await self._inbox.checkpoint(stopped_at)
             await self._inbox.close()
             self._inbox = None
         logger.info("%s adapter stopped", self.channel_id)
+
+    def _bump_chat_stop_gen(self, chat_id: str) -> int:
+        gen = self._chat_stop_gen.pop(chat_id, 0) + 1
+        self._chat_stop_gen[chat_id] = gen
+        while len(self._chat_stop_gen) > _CHAT_ACTIVITY_KEPT:
+            del self._chat_stop_gen[next(iter(self._chat_stop_gen))]
+        return gen
+
+    def _note_chat_activity(self, chat_id: str | None) -> None:
+        """Record a non-status inbound or outbound message in ``chat_id``."""
+        if not chat_id:
+            return
+        seq = self._chat_activity.pop(chat_id, 0) + 1
+        self._chat_activity[chat_id] = seq
+        while len(self._chat_activity) > _CHAT_ACTIVITY_KEPT:
+            del self._chat_activity[next(iter(self._chat_activity))]
+
+    def _remember_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
+        if not user_id or not chat_id or not user_id.startswith("ou_") or not chat_id.startswith("oc_"):
+            return
+        self._user_p2p_chat.pop(user_id, None)
+        self._user_p2p_chat[user_id] = chat_id
+        while len(self._user_p2p_chat) > _CHAT_ACTIVITY_KEPT:
+            del self._user_p2p_chat[next(iter(self._user_p2p_chat))]
+
+    def _resolve_user_chat(self, user_id: str | None) -> str | None:
+        if not user_id:
+            return None
+        lookup = getattr(self._transport, "user_chat_id", None)
+        if callable(lookup):
+            chat_id = lookup(user_id)
+            if isinstance(chat_id, str) and chat_id:
+                self._remember_user_chat(user_id, chat_id)
+                return chat_id
+        return self._user_p2p_chat.get(user_id)
+
+    @asynccontextmanager
+    async def _chat_ingress_guard(self, chat_id: str) -> AsyncIterator[None]:
+        entry = self._chat_ingress_locks.get(chat_id)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._chat_ingress_locks[chat_id] = entry
+        lock, _ = entry
+        entry[1] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0 and self._chat_ingress_locks.get(chat_id) is entry:
+                del self._chat_ingress_locks[chat_id]
 
     def _resolve_route(self, envelope: MessageEnvelope, *, warn_mismatch: bool = False) -> _ResolvedRoute | None:
         """Resolve an outbound envelope's Lark destination: its ``reply_route`` is authoritative when present;
@@ -503,6 +700,35 @@ class LarkChannelAdapter(ChannelAdapter):
             return route.reply_in_thread
         return route.reply_to in self._thread_messages
 
+    def _is_multi_manager_chat(self, chat_id: str | None) -> bool:
+        if not chat_id or self._resolve_chat is None:
+            return False
+        try:
+            return len(self._resolve_chat(self.channel_id, chat_id).pool) > 1
+        except Exception:
+            return False
+
+    async def _multi_manager_name(self, chat_id: str | None, manager_id: str) -> str | None:
+        if not self._is_multi_manager_chat(chat_id):
+            return None
+        loader = self._manager_info_loader or load_manager_route_infos
+        try:
+            infos = await loader([manager_id])
+            info = infos.get(manager_id)
+            return info.name if info is not None else None
+        except Exception:
+            return None
+
+    async def _load_operator_id(self) -> str | None:
+        if self._operator_id_loader is not None:
+            return await self._operator_id_loader(self.channel_id)
+        from ..operator_identity import operator_sender_id
+
+        try:
+            return await operator_sender_id(self.channel_id)
+        except Exception:
+            return None
+
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
                   "progress" if envelope.message_type is MessageType.STATUS_UPDATE else "answer")
@@ -522,6 +748,37 @@ class LarkChannelAdapter(ChannelAdapter):
                     self._quote_deliveries[delivery.message_id] = delivery
                     while len(self._quote_deliveries) > _THREAD_MESSAGES_KEPT:
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
+            if (receipt.success and resolved is not None
+                    and envelope.source.agent_type == "manager"
+                    and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                    and self._is_multi_manager_chat(resolved.chat_id)):
+                sent_ids = [
+                    str(item["message_id"])
+                    for item in items
+                    if isinstance(item, dict) and item.get("message_id")
+                ]
+                if receipt.external_id and receipt.external_id not in sent_ids:
+                    sent_ids.append(receipt.external_id)
+                route_meta = envelope.metadata.get("reply_route")
+                thread_id = (
+                    (route_meta.get("thread_id") if isinstance(route_meta, dict) else None)
+                    or next(
+                        (str(item["thread_id"]) for item in items if isinstance(item, dict) and item.get("thread_id")),
+                        None,
+                    )
+                    or resolved.reply_to
+                )
+                recorder = self._route_recorder or record_message_route_safe
+                for mid in sent_ids:
+                    await recorder(
+                        self.channel_id,
+                        mid,
+                        resolved.chat_id,
+                        envelope.source.agent_id,
+                        direction="outbound",
+                        route_layer="outbound_reply",
+                        thread_id=thread_id,
+                    )
             return receipt
 
     @contextmanager
@@ -585,15 +842,22 @@ class LarkChannelAdapter(ChannelAdapter):
                         self._correlation_chat[corr_id] = resolved.chat_id
                         if resolved.reply_to is not None:
                             self._group_message[corr_id] = resolved.reply_to
+                    was_open = self._status.opened_at(corr_id) is not None
+                    seq_before = self._chat_activity.get(resolved.chat_id, 0)
                     token = _ACTIVE_STATUS_ROUTE.set(resolved)
                     try:
                         await self._status.update(corr_id, corr_id, envelope.payload)
                     finally:
                         _ACTIVE_STATUS_ROUTE.reset(token)
+                    if not was_open and self._status.opened_at(corr_id) is not None:
+                        self._status_chat_seq[corr_id] = (resolved.chat_id, seq_before)
+                        while len(self._status_chat_seq) > _STATUS_OPEN_MAX:
+                            del self._status_chat_seq[next(iter(self._status_chat_seq))]
                 case StatusKind.PROGRESS:
                     # Task progress leaves the status line alone and does not populate live routing caches.
                     # Online non-thread progress keeps main's chat send; only explicit thread progress or
                     # post-restart recovery (correlation absent from live cache) replies to the parent message.
+                    self._status.note_progress(corr_id)
                     text = str(envelope.payload["text"])
                     use_reply = (
                         resolved.from_route
@@ -625,6 +889,7 @@ class LarkChannelAdapter(ChannelAdapter):
                             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
                                                    outcome=(PostOutcome.REJECTED if exc.refused
                                                             else PostOutcome.UNKNOWN))
+                        self._note_chat_activity(resolved.chat_id)
                         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
                     group = (
                         False if (resolved.from_route and resolved.reply_to is None)
@@ -643,6 +908,13 @@ class LarkChannelAdapter(ChannelAdapter):
         text = self._format_reply(envelope)
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
+        if (envelope.source.agent_type == "manager"
+                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                and self._is_multi_manager_chat(resolved.chat_id)):
+            receipt_kwargs = {**receipt_kwargs, "return_id": True}
+            manager_name = await self._multi_manager_name(resolved.chat_id, envelope.source.agent_id)
+            if manager_name:
+                text = format_multi_manager_reply(text, manager_name, multi_manager=True)
 
         in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
@@ -658,7 +930,49 @@ class LarkChannelAdapter(ChannelAdapter):
         # so a restart continues at the first part whose send had not returned.
         progress = None if journal is not None else ReplyProgress(self._bus, envelope)
         body = DeliveryReceipt(self.channel_type, True)
-        if text and not in_cards:
+        is_normal_reply = (
+            not envelope.payload.get("autonomous")
+            and not envelope.payload.get("error")
+            and envelope.payload.get("outcome") != "stopped"
+        )
+        fits_single_bubble = bool(text) and _fits_single_bubble(text)
+        status_entry = self._status_chat_seq.get(corr_id)
+        no_intervening_activity = (
+            status_entry is not None
+            and status_entry[0] == resolved.chat_id
+            and self._chat_activity.get(resolved.chat_id, 0) == status_entry[1]
+        )
+        can_replace_status = (
+            fits_single_bubble
+            and not cards
+            and not in_cards
+            and is_normal_reply
+            and not envelope.metadata.get("answer_delivery")
+            and (progress is None or not progress.resumed("text"))
+            and hasattr(self._transport.inner, "edit")
+            and no_intervening_activity
+            and self._status.replaceable(corr_id, max_elapsed=_SHORT_TURN_REPLACE_SECONDS)
+        )
+        replaced_id: str | None = None
+        if can_replace_status:
+
+            async def _replace_status(message_id: str) -> None:
+                nonlocal replaced_id
+                self._quote_deliveries.pop(message_id, None)
+                await self._transport.edit(message_id, markdown=text)
+                replaced_id = message_id
+
+            if await self._status.replace(
+                corr_id,
+                _replace_status,
+                max_elapsed=_SHORT_TURN_REPLACE_SECONDS,
+                mark_broken=lambda exc: isinstance(exc, LarkCliError) and exc.code in MESSAGE_GONE_CODES,
+            ):
+                self._status_chat_seq.pop(corr_id, None)
+                body = DeliveryReceipt(self.channel_type, True, external_id=replaced_id)
+                if progress is not None:
+                    progress.sent("text")
+        if text and not in_cards and replaced_id is None:
             if progress is not None and progress.resumed("text"):
                 self._transport.skip_message_part()
             else:
@@ -724,6 +1038,7 @@ class LarkChannelAdapter(ChannelAdapter):
         if receipt.success and not receipt.pending and note is not None:
             note(envelope.message_id)
         if not envelope.payload.get("autonomous"):
+            self._status_chat_seq.pop(corr_id, None)
             await self._status.finish(corr_id, error=envelope.payload.get("error"),
                                       stopped=envelope.payload.get("outcome") == "stopped",
                                       send_failed=not receipt.success)
@@ -762,7 +1077,10 @@ class LarkChannelAdapter(ChannelAdapter):
                         raise
                     # The receipt checkpoint already advanced this answer past its accepted part.
                     receipt = DeliveryReceipt(self.channel_type, True)
-            return await answer.complete(receipt)
+            completed = await answer.complete(receipt)
+            if completed.success:
+                self._note_chat_activity(chat_id)
+            return completed
 
         async def send():
             with self._transport.answer_body(first_line(text) if journal is not None else None, outbox=use_outbox):
@@ -773,7 +1091,10 @@ class LarkChannelAdapter(ChannelAdapter):
                         **receipt_kwargs)
                 return await self._send_message(chat_id, text, **receipt_kwargs)
 
-        return await outbox_answer(journal, envelope, self.channel_type, send) if journal is not None else await send()
+        result = await outbox_answer(journal, envelope, self.channel_type, send) if journal is not None else await send()
+        if result.success:
+            self._note_chat_activity(chat_id)
+        return result
 
     async def _reply(self, message_id: str, *, chat_id: str | None = None, reply_in_thread: bool | None = None,
                      **kwargs: Any) -> str | None:
@@ -846,6 +1167,7 @@ class LarkChannelAdapter(ChannelAdapter):
             progress, part = tracked
             progress.sent(part)
         await card_actions.bind(card, *sent)
+        self._note_chat_activity(chat_id)
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
     def _admits(self, sender: object, decision: RouteDecision | None, *, group: bool,
@@ -963,6 +1285,10 @@ class LarkChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=str(exc), parent_gone=bool(reply_to) and exc.code in MESSAGE_GONE_CODES,
                                outcome=PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN)
         await card_actions.bind(card, message_id, chat)
+        if target.kind is TargetKind.USER and chat:
+            self._remember_user_chat(target.id, chat)
+        resolved_chat = chat or (target.id if target.kind is TargetKind.CHAT else self._resolve_user_chat(target.id))
+        self._note_chat_activity(resolved_chat)
         return PostReceipt(True, external_ids=(message_id,) if message_id else ())
 
     async def _send_target(self, target: NotifyTarget, text: str, *,
@@ -1009,6 +1335,8 @@ class LarkChannelAdapter(ChannelAdapter):
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
                                    outcome=(PostOutcome.REJECTED if exc.refused
                                             else PostOutcome.UNKNOWN))
+        resolved_chat = target.id if target.kind is TargetKind.CHAT else self._resolve_user_chat(target.id)
+        self._note_chat_activity(resolved_chat)
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
     async def _turned_off(self, chat_id: str, group_message: str | None, *, manager_id: str,
@@ -1039,6 +1367,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 await self._reply(group_message, chat_id=chat_id, text=text)
             else:
                 await self._transport.send(chat_id=chat_id, text=text)
+            self._note_chat_activity(chat_id)
         except Exception as exc:
             outcome = "answer_failed"
             logger.warning("%s: could not tell chat %s that %s is turned off: %s", self.channel_id, chat_id,
@@ -1054,6 +1383,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 message_id = await self._metrics_id(self._transport.send(chat_id=chat_id, markdown=text, return_id=True))
             else:
                 await self._send_lark_message(chat_id, text)
+            self._note_chat_activity(chat_id)
             return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
         except Exception as exc:
             logger.warning("%s delivery failed: %s", self.channel_id, exc)
@@ -1089,10 +1419,10 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _notify(self, chat: str, text: str, *, idempotency_key: str | None = None) -> DeliveryReceipt:
         """Send ``text`` as the bot to a Lark user (open_id) or native chat (chat_id).
 
-        A caller that supplies ``idempotency_key`` keeps it for every try. With the outbound gateway off, one
-        part uses that key and a split message uses one derived key per part, so lark-cli receives
-        ``--idempotency-key``. With the gateway on, the key stays in the message scope and the gateway derives
-        its own, as a notify that did not name a key already did. A notify without a key is still one send.
+        Oversized messages are always split via ``split_message``. A caller that supplies ``idempotency_key``
+        keeps it for every try: with the outbound gateway off, a single chunk uses that key and a split message
+        uses one derived key per chunk, so lark-cli receives ``--idempotency-key``; with the gateway on, the
+        key stays in the message scope and the gateway derives its own per chunk.
         """
         from .outbound import derived_key
 
@@ -1105,7 +1435,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 destination = {"user_id": chat}
             else:
                 raise LarkCliError("notification target must be a Lark chat ID (oc_) or user open ID (ou_)")
-            parts = split_message(text) if idempotency_key else [text]
+            parts = split_message(text)
             gated = self._outbound_on()
             message_id = None
             for number, part in enumerate(parts):
@@ -1122,6 +1452,8 @@ class LarkChannelAdapter(ChannelAdapter):
             return DeliveryReceipt(channel=self.channel_type, success=False, error=str(exc),
                                    outcome=(PostOutcome.REJECTED if exc.refused
                                             else PostOutcome.UNKNOWN))
+        resolved_chat = chat if chat.startswith("oc_") else self._resolve_user_chat(chat)
+        self._note_chat_activity(resolved_chat)
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
 
     async def post(self, target: NotifyTarget, text: str, *, reply_to: str | None = None,
@@ -1157,6 +1489,8 @@ class LarkChannelAdapter(ChannelAdapter):
                                outcome=PostOutcome.REJECTED if exc.refused else PostOutcome.UNKNOWN)
         # Only a successful answer (lark-cli ``ok: true``, the Bot API's HTTP 200 with ``code`` 0) gets here: the message
         # was sent, and replies to it just cannot be routed when its id was not given.
+        resolved_chat = target.id if target.kind is TargetKind.CHAT else self._resolve_user_chat(target.id)
+        self._note_chat_activity(resolved_chat)
         return PostReceipt(True, external_ids=(message_id,) if message_id else ())
 
     async def edit_card(self, target: NotifyTarget, external_id: str, card: Any) -> PostReceipt:
@@ -1188,7 +1522,7 @@ class LarkChannelAdapter(ChannelAdapter):
             "active_conversations": len(self._correlation_chat),
         }
 
-        if self.channel_type == "lark":
+        if self.channel_type in ("lark", "lark_bot"):
             from ..attention import DELIVERY_WINDOW
 
             windows = [window for window in self._catchup_status["windows"]
@@ -1200,6 +1534,7 @@ class LarkChannelAdapter(ChannelAdapter):
                                "dropped": sum(w["state"] == "dropped" for w in windows)
                                           + sum(not record["window_keys"] for record in unhandled),
                                "windows": windows, **({"unhandled": unhandled} if unhandled else {})}
+            info["pending_sent_threads"] = self._inbox.pending_sent_threads if self._inbox is not None else 0
         if self._transport.kind is LarkTransportKind.CLI:
             info["lark_cli_available"] = self._transport.available()
         else:
@@ -1240,16 +1575,26 @@ class LarkChannelAdapter(ChannelAdapter):
                         and not message.get("deleted") and created.at <= end):
                     await self._inbox.remember_bot(chat_id, created.at)
                 if created.before(start) or (bots_only and created.before(time() - _CATCHUP_MAX_AGE)):
-                    stats["too_old"] += 1
                     await self._note_unhandled(unhandled, message, chat_id, page["chat_type"], created.at)
+                    stats["too_old"] += 1
                     continue
-                if message.get("deleted") or created.at > end:
+                if message.get("deleted"):
+                    _record_ignored(stats, CatchupIgnoreReason.DELETED)
+                    continue
+                if created.at > end:
+                    _record_ignored(stats, CatchupIgnoreReason.AFTER_WINDOW)
                     continue
                 event = history_event(message, chat_id, page["chat_type"])
-                if bots_only and (event.get("sender_type") not in {"app", "bot"}
-                                  or page["chat_type"] != "group" or not self._bot_mentions(event)
-                                  or self._own_message(event)):
-                    continue
+                if bots_only:
+                    if self._own_message(event):
+                        _record_ignored(stats, CatchupIgnoreReason.OWN_MESSAGE)
+                        continue
+                    if event.get("sender_type") not in {"app", "bot"}:
+                        _record_ignored(stats, CatchupIgnoreReason.NOT_ADMITTED)
+                        continue
+                    if page["chat_type"] != "group" or not self._bot_mentions(event):
+                        _record_ignored(stats, CatchupIgnoreReason.NOT_MENTIONED)
+                        continue
                 event["_catchup_created_at"] = created
                 outcome = await self._handle_lark_event(event)
                 if outcome == "duplicate":
@@ -1260,6 +1605,13 @@ class LarkChannelAdapter(ChannelAdapter):
                     stats["too_old"] += 1
                     if unhandled is not None and event.get("message_id"):
                         unhandled.setdefault(chat_id, {})[event["message_id"]] = created.at
+                elif outcome == "ignored":
+                    reason = event.get("_ignore_reason")
+                    if isinstance(reason, CatchupIgnoreReason):
+                        _record_ignored(stats, reason)
+            except asyncio.CancelledError:
+                stats["interrupted"] += 1
+                raise
             except Exception:
                 stats["failures"] += 1
                 logger.warning("%s: catch-up message failed", self.channel_id, exc_info=True)
@@ -1314,7 +1666,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 if terminal is not None:
                     await self._inbox.drop_window(chat_id, start, end, terminal)
                 else:
-                    stats["failures"] += 1
+                    stats["chat_failures"] = stats.get("chat_failures", 0) + 1
                 logger.warning("%s: catch-up thread discovery failed chat=%s", self.channel_id, chat_id, exc_info=True)
         skipped = len(candidates) - _CATCHUP_MAX_THREADS
         if skipped > 0:
@@ -1377,7 +1729,48 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _startup_catchup(self, boundary: float | None) -> None:
         await self._catch_up(boundary)
         if self._running and self._catchup_status["pending"]:
-            self._catchup_retry_task = asyncio.create_task(self._retry_catchup())
+            if self._catchup_retry_task is None or self._catchup_retry_task.done():
+                self._catchup_retry_task = asyncio.create_task(self._retry_catchup())
+
+    async def _run_catchup(self, boundary: float | None) -> None:
+        next_boundary: float | None = boundary
+        while self._running and self._inbox is not None:
+            try:
+                await self._startup_catchup(next_boundary)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("%s: catch-up pass failed", self.channel_id)
+            if not self._running or self._inbox is None or self._catchup_pending_boundary is None:
+                return
+            next_boundary = self._catchup_pending_boundary
+            self._catchup_pending_boundary = None
+
+    def _schedule_reconnect_catchup(self, boundary: float) -> None:
+        if self._inbox is None or not self._running:
+            return
+        if self._catchup_task is not None and not self._catchup_task.done():
+            # Coalesce overlapping reconnect triggers into at most one follow-up pass, keeping the earliest boundary.
+            if self._catchup_pending_boundary is None or boundary < self._catchup_pending_boundary:
+                self._catchup_pending_boundary = boundary
+            return
+        if self._catchup_pending_boundary is not None:
+            boundary = min(boundary, self._catchup_pending_boundary)
+            self._catchup_pending_boundary = None
+        self._catchup_task = asyncio.create_task(self._run_catchup(boundary))
+
+    async def _replay_pending_events(self) -> None:
+        if self._inbox is None or not self._running:
+            return
+        for event in await self._inbox.pending_events():
+            if not self._running:
+                break
+            try:
+                await self._handle_lark_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("%s: pending inbox replay failed", self.channel_id, exc_info=True)
 
     async def _retry_catchup(self) -> None:
         retry = 0
@@ -1391,8 +1784,7 @@ class LarkChannelAdapter(ChannelAdapter):
             retry += 1
 
     async def _catch_up(self, boundary: float | None) -> None:
-        stats = dict(chats_scanned=0, messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
-                     threads_scanned=0, thread_failures=0, thread_roots_capped=0)
+        stats = _new_catchup_stats(include_chats=True)
         pass_started = await self._inbox.begin_pass() if self._inbox is not None else time()
         expired = boundary is not None and time() - boundary > _CATCHUP_MAX_AGE
         unhandled: dict[str, dict[str, float]] = {}
@@ -1400,6 +1792,7 @@ class LarkChannelAdapter(ChannelAdapter):
         waiting_for_consumer = False
         try:
             assert self._inbox is not None
+            await self._replay_pending_events()
             if boundary is not None:
                 await self._inbox.defer_discovery(boundary - _CATCHUP_OVERLAP, time())
             await self._inbox.clamp_catchup(time() - _CATCHUP_MAX_AGE,
@@ -1441,7 +1834,7 @@ class LarkChannelAdapter(ChannelAdapter):
             seen_threads: set[str] = set()
             for chat_id, (start, end) in list(windows.items())[:_CATCHUP_MAX_CHATS]:
                 stats["chats_scanned"] += 1
-                failures = stats["failures"]
+                failures = stats["failures"] + stats["chat_failures"]
                 terminal = None
                 try:
                     async for page in self._history_pages(
@@ -1451,19 +1844,19 @@ class LarkChannelAdapter(ChannelAdapter):
                                                      unhandled=unhandled)
                     await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen_threads,
                                                 unhandled=unhandled)
-                    if failures == stats["failures"]:
+                    if failures == stats["failures"] + stats["chat_failures"]:
                         await self._inbox.complete(chat_id)
                         continue
                 except Exception as exc:
                     terminal = _terminal_history_failure(exc)
-                    stats["failures"] += 1
+                    stats["chat_failures"] += 1
                     logger.warning("%s: catch-up chat failed chat=%s", self.channel_id, chat_id, exc_info=True)
                 await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS, terminal)
             for thread_id, chat_id, start, end in thread_debts:
                 await self._catchup_thread(thread_id, chat_id, start=start, end=end, stats=stats, seen=seen_threads,
                                            unhandled=unhandled)
         except Exception as exc:
-            stats["failures"] += 1
+            stats["chat_failures"] += 1
             logger.warning("%s: catch-up discovery failed", self.channel_id, exc_info=True)
             if self._inbox is not None:
                 if discovering:
@@ -1472,6 +1865,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     for chat_id in await self._inbox.debts():
                         await self._inbox.fail_catchup(chat_id, _CATCHUP_MAX_ATTEMPTS)
         finally:
+            _check_catchup_accounting(stats, channel_id=self.channel_id)
+            self._last_catchup_stats = dict(stats)
             if self._inbox is not None:
                 await self._report_unhandled(pass_started, unhandled, expired)
                 self._catchup_status = await self._inbox.catchup_status()
@@ -1553,8 +1948,7 @@ class LarkChannelAdapter(ChannelAdapter):
             boundary = last_poll.setdefault(chat_id, now - interval)
             start = max(boundary - _CATCHUP_OVERLAP,
                         end - _CATCHUP_MAX_AGE)
-            stats = dict(messages_found=0, handled=0, duplicates=0, too_old=0, failures=0,
-                         threads_scanned=0, thread_failures=0, thread_roots_capped=0)
+            stats = _new_catchup_stats(include_chats=False)
             try:
                 seen: set[str] = set()
                 thread_activity = await self._inbox.has_thread_activity(chat_id, end - _CATCHUP_ROOT_MAX_AGE)
@@ -1570,13 +1964,15 @@ class LarkChannelAdapter(ChannelAdapter):
                                                            stats=stats, seen=seen, bots_only=True)
                 if thread_activity:
                     await self._catchup_threads(chat_id, start=start, end=end, stats=stats, seen=seen, bots_only=True)
-                if not stats["failures"] and not stats["thread_failures"]:
+                if not stats["failures"] and not stats["chat_failures"] and not stats["thread_failures"]:
                     last_poll[chat_id] = end
                 else:
-                    logger.warning("%s: bot poll failed chat=%s failures=%s thread_failures=%s",
-                                   self.channel_id, chat_id, stats["failures"], stats["thread_failures"])
+                    logger.warning("%s: bot poll failed chat=%s failures=%s chat_failures=%s thread_failures=%s",
+                                   self.channel_id, chat_id, stats["failures"], stats["chat_failures"], stats["thread_failures"])
             except Exception:
                 logger.warning("%s: bot poll failed chat=%s", self.channel_id, chat_id, exc_info=True)
+            finally:
+                _check_catchup_accounting(stats, channel_id=self.channel_id)
 
     async def _bot_poll_loop(self) -> None:
         if not hasattr(self._transport, "list_messages"):
@@ -1599,7 +1995,10 @@ class LarkChannelAdapter(ChannelAdapter):
             await asyncio.sleep(_HEARTBEAT_SECONDS)
             ready = getattr(self._transport, "consumer_started", None)
             if (self._inbox is not None
-                    and not self._ingress_lock.locked() and ready is not None and ready.is_set()):
+                    and not self._ingress_lock.locked()
+                    and self._in_flight_ingress == 0
+                    and not self._ingress_tasks
+                    and ready is not None and ready.is_set()):
                 try:
                     await self._inbox.checkpoint(time())
                 except Exception:
@@ -1608,9 +2007,13 @@ class LarkChannelAdapter(ChannelAdapter):
     async def _event_collector_loop(self) -> None:
         """Restart each ended or broken event stream after a delay."""
         failures = 0
+        reconnect_boundary: float | None = None
         while self._running:
             started = monotonic()
             self._stream_yielded = False
+            if reconnect_boundary is not None and self._inbox is not None:
+                self._schedule_reconnect_catchup(reconnect_boundary)
+                reconnect_boundary = None
             try:
                 await self._run_event_consumer()
             except asyncio.CancelledError:
@@ -1623,6 +2026,8 @@ class LarkChannelAdapter(ChannelAdapter):
             else:
                 if self._running and not self._backoff:
                     logger.warning("%s event consumer stopped; starting it again in %ss", self.channel_id, self._RESTART_SECONDS)
+            if self._running and self._inbox is not None and reconnect_boundary is None:
+                reconnect_boundary = self._inbox.boundary if self._inbox.boundary is not None else time()
             delay = self._RESTART_SECONDS
             if self._backoff:
                 if self._stream_yielded or monotonic() - started >= 6 * self._RESTART_SECONDS:
@@ -1635,24 +2040,178 @@ class LarkChannelAdapter(ChannelAdapter):
                 logger.warning("%s event consumer stopped; starting it again in %ss", self.channel_id, delay)
             await asyncio.sleep(delay)
 
+    def _may_have_attachments(self, event: dict[str, Any]) -> bool:
+        if event.get("type") != RECEIVE_EVENT:
+            return False
+        message_type = event.get("message_type")
+        content = event.get("content")
+        if not isinstance(message_type, str) or not isinstance(content, str):
+            return False
+        return bool(lark_content.parse(message_type, content, self._bot_mentions(event)).resources)
+
+    def _is_fast_stop_event(self, event: dict[str, Any]) -> bool:
+        if event.get("type") != RECEIVE_EVENT:
+            return False
+        bot_mentions = self._bot_mentions(event)
+        if event.get("chat_type") == "group" and not bot_mentions:
+            return False
+        message_type = event.get("message_type")
+        if message_type not in {"text", "post"}:
+            return False
+        content = event.get("content")
+        if not isinstance(content, str):
+            return False
+        inbound = lark_content.parse(message_type, content, bot_mentions)
+        if inbound.resources:
+            return False
+        from ..tiers.manager import is_stop_command
+
+        return is_stop_command(inbound.text)
+
+    async def _finalize_stopped_event(self, event: dict[str, Any]) -> None:
+        """Mark a pre-/stop queued event finished in the inbox without publishing it to the bus."""
+        if event.get("type") == RECEIVE_EVENT:
+            await self._finalize_ingress(event, handled=False)
+            return
+        message_id = event.get("message_id")
+        if self._inbox is not None and isinstance(message_id, str) and message_id:
+            await self._inbox.finish(message_id)
+
     async def _run_event_consumer(self) -> None:
         """Handle one event stream; a malformed event does not stop its connection."""
         events = self._transport.events()
+        download_slots = asyncio.Semaphore(_INGRESS_DOWNLOAD_CONCURRENCY)
+        queue_slots = asyncio.Semaphore(_INGRESS_QUEUED_MAX)
+        chat_tails: dict[str, asyncio.Task[Any]] = {}
+        chat_tasks: dict[str, list[tuple[int, asyncio.Task[Any]]]] = {}
+        stopped_tasks: set[asyncio.Task[Any]] = set()
+        cancelled = False
+
+        def _is_chat_stopped(chat_key: str, stop_gen: int) -> bool:
+            return bool(chat_key) and self._chat_stop_gen.get(chat_key, 0) > stop_gen
+
+        async def _run_queued_event(
+            chat_key: str,
+            prev: asyncio.Task[Any] | None,
+            item: dict[str, Any],
+            *,
+            oversized: bool,
+            has_attachments: bool,
+            stop_gen: int,
+        ) -> None:
+            current = asyncio.current_task()
+            try:
+                if has_attachments:
+                    await self._handle_lark_event(
+                        item,
+                        prev_task=prev,
+                        download_slots=download_slots,
+                        stop_gen=stop_gen,
+                    )
+                    return
+                if prev is not None:
+                    try:
+                        await prev
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                if _is_chat_stopped(chat_key, stop_gen):
+                    await self._finalize_stopped_event(item)
+                    return
+                if oversized:
+                    await self._handle_oversized(item, stop_gen=stop_gen)
+                else:
+                    await self._handle_lark_event(item, stop_gen=stop_gen)
+            except asyncio.CancelledError:
+                if current is not None and current in stopped_tasks:
+                    await self._finalize_stopped_event(item)
+                    return
+                raise
+            except Exception:
+                logger.debug("%s: skipping an invalid event", self.channel_id, exc_info=True)
+
+        def _cleanup_queued(done_task: asyncio.Task[Any], key: str) -> None:
+            self._ingress_tasks.discard(done_task)
+            stopped_tasks.discard(done_task)
+            if chat_tails.get(key) is done_task:
+                del chat_tails[key]
+            entries = chat_tasks.get(key)
+            if entries is not None:
+                remaining = [(gen, t) for gen, t in entries if t is not done_task]
+                if remaining:
+                    chat_tasks[key] = remaining
+                else:
+                    chat_tasks.pop(key, None)
+            queue_slots.release()
+
         try:
             async for event in events:
                 self._stream_yielded = True
                 if not self._running:
                     break
                 try:
-                    if event.get("type") == OVERSIZED_EVENT:
+                    event["_lark_consumer_received_at"] = monotonic()
+                    oversized = event.get("type") == OVERSIZED_EVENT
+                    raw_chat = event.get("chat_id")
+                    chat_key = raw_chat if isinstance(raw_chat, str) else ""
+                    if not oversized and self._is_fast_stop_event(event):
+                        gen_before = self._chat_stop_gen.get(chat_key, 0) if chat_key else 0
+                        outcome = await self._handle_lark_event(event, bump_stop_gen=True)
+                        if outcome == "handled" and chat_key:
+                            current_gen = self._chat_stop_gen.get(chat_key, 0)
+                            if current_gen > gen_before:
+                                for task_gen, pending_task in list(chat_tasks.get(chat_key, ())):
+                                    if task_gen < current_gen and not pending_task.done():
+                                        stopped_tasks.add(pending_task)
+                                        pending_task.cancel()
+                                        if chat_tails.get(chat_key) is pending_task:
+                                            del chat_tails[chat_key]
+                        continue
+                    prev = chat_tails.get(chat_key)
+                    if prev is not None and prev.done():
+                        prev = None
+                    has_attachments = not oversized and self._may_have_attachments(event)
+                    if has_attachments or prev is not None or (chat_key and chat_key in self._chat_ingress_locks):
+                        await queue_slots.acquire()
+                        stop_gen = self._chat_stop_gen.get(chat_key, 0) if chat_key else 0
+                        try:
+                            task = asyncio.create_task(
+                                _run_queued_event(
+                                    chat_key,
+                                    prev,
+                                    event,
+                                    oversized=oversized,
+                                    has_attachments=has_attachments,
+                                    stop_gen=stop_gen,
+                                )
+                            )
+                        except BaseException:
+                            queue_slots.release()
+                            raise
+                        chat_tails[chat_key] = task
+                        chat_tasks.setdefault(chat_key, []).append((stop_gen, task))
+                        self._ingress_tasks.add(task)
+                        task.add_done_callback(lambda done_task, key=chat_key: _cleanup_queued(done_task, key))
+                    elif oversized:
                         await self._handle_oversized(event)
                     else:
                         await self._handle_lark_event(event)
                 except Exception:
                     logger.debug("%s: skipping an invalid event", self.channel_id, exc_info=True)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if close := getattr(events, "aclose", None):
-                await close()
+            try:
+                if close := getattr(events, "aclose", None):
+                    await close()
+            finally:
+                if self._ingress_tasks:
+                    if cancelled or not self._running:
+                        await cancel_tasks(tuple(self._ingress_tasks), again_after=RECANCEL_SEC)
+                    else:
+                        await asyncio.gather(*tuple(self._ingress_tasks), return_exceptions=True)
 
     async def _card_press(self, event: dict[str, Any]) -> None:
         try:
@@ -1712,7 +2271,7 @@ class LarkChannelAdapter(ChannelAdapter):
         finally:
             await events.aclose()
 
-    async def _handle_oversized(self, marker: dict[str, Any]) -> None:
+    async def _handle_oversized(self, marker: dict[str, Any], *, stop_gen: int | None = None) -> None:
         """An event line over the cap: fetch the message by id and hand it to the normal inbound path, so a pasted long
         text still reaches the Manager. When that cannot be done, tell an admitted sender once and keep a
         content-free record for the operator (``_report_too_large``). Never raises into the stream."""
@@ -1727,10 +2286,19 @@ class LarkChannelAdapter(ChannelAdapter):
             self._oversized_seen[message_id] = None
             while len(self._oversized_seen) > _OVERSIZED_KEPT:
                 del self._oversized_seen[next(iter(self._oversized_seen))]
-        event = await self._fetch_oversized(message_id, chat_id, marker.get("chat_type") or "")
-        if event is not None and len(str(event.get("content") or "").encode()) <= self._max_event_bytes:
-            await self._handle_lark_event(event)
+        event, drop_reason, fetch_cause = await self._fetch_oversized(
+            message_id, chat_id, marker.get("chat_type") or "")
+        if stop_gen is not None and chat_id and self._chat_stop_gen.get(chat_id, 0) > stop_gen:
+            await self._finalize_stopped_event(event if event is not None else marker)
             return
+        if event is not None and len(str(event.get("content") or "").encode()) <= self._max_event_bytes:
+            await self._handle_lark_event(event, stop_gen=stop_gen)
+            return
+        if event is not None:
+            drop_reason = CatchupDropReason.TOO_LARGE
+            fetch_cause = ""
+        elif drop_reason is None:
+            drop_reason = CatchupDropReason.FETCH_FAILED
         sender = str(event["sender_id"] if event is not None else marker.get("sender_id") or "")
         group = (event["chat_type"] if event is not None else marker.get("chat_type")) == "group"
         # A group message is answered only when it is known to @-mention the bot (the fetched one tells).
@@ -1741,62 +2309,93 @@ class LarkChannelAdapter(ChannelAdapter):
             if not group and decision is not None:
                 decision = replace(decision, sender_policy=SenderPolicy.LISTED)
             answer = self._admits(sender, decision, group=group, log_refusal=False)
-        await self._report_too_large(message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group)
+        await self._report_too_large(
+            message_id, chat_id or (event or {}).get("chat_id") or "", size, bool(answer), group,
+            reason=drop_reason, cause=fetch_cause)
 
-    async def _fetch_oversized(self, message_id: str, chat_id: str, chat_type: str) -> dict[str, Any] | None:
-        """The message as a normal inbound event, read by id (one retry on a transient failure); None when it
-        cannot be read. The line's own prefix is only trusted for the ids and the chat type."""
+    async def _fetch_oversized(
+        self, message_id: str, chat_id: str, chat_type: str,
+    ) -> tuple[dict[str, Any] | None, CatchupDropReason | None, str]:
+        """The message as a normal inbound event, read by id (one retry on a transient failure); returns
+        ``(None, reason, cause)`` when it cannot be read so callers record the real failure reason instead of
+        ``too_large``. The line's own prefix is only trusted for the ids and the chat type."""
         read = getattr(self._transport, "get_message", None)
-        if not message_id or read is None:
-            return None
+        if not message_id:
+            return None, CatchupDropReason.FETCH_FAILED, "missing_message_id"
+        if read is None:
+            return None, CatchupDropReason.FETCH_FAILED, "no_reader"
         for attempt in range(_OVERSIZED_FETCH_ATTEMPTS):
             try:
                 async with asyncio.timeout(_OVERSIZED_FETCH_SECONDS + 2):
                     items = await read(message_id, timeout=_OVERSIZED_FETCH_SECONDS)
                     item = next((i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None)
-                    if item is None or item.get("deleted"):
-                        return None
+                    if item is None:
+                        return None, CatchupDropReason.FETCH_FAILED, "not_found"
+                    if item.get("deleted"):
+                        return None, CatchupDropReason.FETCH_FAILED, "deleted"
                     chat_id = chat_id or str(item.get("chat_id") or "")
                     if not chat_id:
-                        return None
+                        return None, CatchupDropReason.FETCH_FAILED, "missing_chat_id"
                     chat_type = chat_type or await self._transport._history_chat_type(chat_id)  # type: ignore[attr-defined]
-                    return history_event(CliTransport._history_message(item), chat_id, chat_type)
+                    return history_event(CliTransport._history_message(item), chat_id, chat_type), None, ""
             except (TimeoutError, LarkCliError) as exc:
-                if _terminal_history_failure(exc) is not None or attempt + 1 == _OVERSIZED_FETCH_ATTEMPTS:
+                terminal = _terminal_history_failure(exc)
+                if terminal is not None:
                     logger.warning("%s: could not fetch the over-cap message %s: %s", self.channel_id, message_id,
                                    exc or type(exc).__name__)
-                    return None
+                    return None, terminal, terminal.value
+                if attempt + 1 == _OVERSIZED_FETCH_ATTEMPTS:
+                    logger.warning("%s: could not fetch the over-cap message %s: %s", self.channel_id, message_id,
+                                   exc or type(exc).__name__)
+                    return None, CatchupDropReason.RETRY_EXHAUSTED, (
+                        "timeout" if isinstance(exc, TimeoutError) else "fetch_error")
             except Exception:
                 logger.warning("%s: could not fetch the over-cap message %s", self.channel_id, message_id,
                                exc_info=True)
-                return None
-        return None
+                return None, CatchupDropReason.FETCH_FAILED, "unexpected_error"
+        return None, CatchupDropReason.RETRY_EXHAUSTED, "fetch_error"
 
-    async def _report_too_large(self, message_id: str, chat_id: str, size: int, answer: bool, group: bool) -> None:
+    async def _report_too_large(
+        self, message_id: str, chat_id: str, size: int, answer: bool, group: bool,
+        *, reason: CatchupDropReason = CatchupDropReason.TOO_LARGE, cause: str = "",
+    ) -> None:
         """Keep a record for the operator (chat, time, size, message id; never the content) and, when allowed, tell
         the sender once."""
         if self._inbox is not None:
             now = time()
-            await self._inbox.drop_window(chat_id, now, now, CatchupDropReason.TOO_LARGE,
-                                          f"message_id={message_id or 'unknown'} size={size}")
+            note = f"message_id={message_id or 'unknown'} size={size}"
+            if cause:
+                note += f" cause={cause}"
+            await self._inbox.drop_window(chat_id, now, now, reason, note)
             self._catchup_status = await self._inbox.catchup_status()
         if not answer:
             return
+        text = _TOO_LARGE_REPLY if reason is CatchupDropReason.TOO_LARGE else _FETCH_FAILED_REPLY
         try:
             with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
                 if group and message_id:
-                    await self._reply(message_id, chat_id=chat_id, text=_TOO_LARGE_REPLY)
+                    await self._reply(message_id, chat_id=chat_id, text=text)
                 else:
-                    await self._transport.send(chat_id=chat_id, text=_TOO_LARGE_REPLY)
+                    await self._transport.send(chat_id=chat_id, text=text)
+                self._note_chat_activity(chat_id)
         except LarkCliError:
-            logger.warning("%s: could not tell the sender that a message was too large", self.channel_id,
-                           exc_info=True)
+            logger.warning("%s: could not tell the sender about an unhandled message (%s)", self.channel_id,
+                           reason.value, exc_info=True)
 
-    async def _handle_lark_event(self, event: dict[str, Any]) -> Literal["handled", "duplicate", "ignored", "too_old"]:
+    async def _handle_lark_event(
+        self,
+        event: dict[str, Any],
+        *,
+        prev_task: asyncio.Task[Any] | None = None,
+        download_slots: asyncio.Semaphore | None = None,
+        stop_gen: int | None = None,
+        bump_stop_gen: bool = False,
+    ) -> Literal["handled", "duplicate", "ignored", "too_old"]:
+        consumer_received_at = event.pop("_lark_consumer_received_at", None)
         metrics = None
         if chat_settings.metrics_enabled() and event.get("type") == RECEIVE_EVENT:
             metrics = {"received_at": event.get("_lark_stdout_read_at") or datetime.now(timezone.utc).isoformat(),
-                       "sender_name_lookup_ms": 0, "attachment_download_ms": 0}
+                       "sender_name_lookup_ms": 0, "attachment_download_ms": 0, "chat_queue_wait_ms": 0}
             if read_at := event.get("_lark_stdout_read_at"):
                 metrics["stdout_read_at"] = read_at
             # The consumer's create_time is a millisecond epoch string; never substitute receipt time.
@@ -1811,79 +2410,338 @@ class LarkChannelAdapter(ChannelAdapter):
             except (ValueError, OverflowError, OSError):
                 pass
         waiting = monotonic() if metrics is not None else None
-        async with self._ingress_lock:
-            if metrics is not None:
-                metrics["lock_wait_ms"] = round((monotonic() - waiting) * 1000)
-                metrics["lock_acquired_at"] = datetime.now(timezone.utc).isoformat()
-                event["_lark_ingress"] = metrics
-            try:
-                return await self._handle_locked_lark_event(event)
-            finally:
-                if metrics is not None:
-                    logger.info("lark_ingress %s", json.dumps({"channel_id": self.channel_id,
-                                "message_id": event.get("message_id"), **metrics}, separators=(",", ":")))
-
-    async def _handle_locked_lark_event(self, event: dict[str, Any]) -> Literal["handled", "duplicate", "ignored", "too_old"]:
         message_id = event.get("message_id")
-        if self._inbox is not None and message_id and await self._inbox.processed(message_id):
-            return "duplicate"
-        created = event.get("_catchup_created_at")
-        if (self._inbox is not None and event.get("type") == RECEIVE_EVENT
-                and created is None and event.get("sender_type") in {"app", "bot"} and event.get("chat_id")):
-            await self._inbox.remember_bot(event["chat_id"], time())
-        if self._own_message(event):
-            event["_bot_outcome"] = "own_message"
-            handled = False
-        elif event.get("chat_type") == "group" and not self._bot_mentions(event):
-            handled = False
-        elif created is not None and created.before(time() - _CATCHUP_MAX_AGE):
-            if self._inbox is not None:
-                await self._inbox.drop_window(event.get("chat_id") or "", created.at, created.at,
-                                              CatchupDropReason.STALE)
+        claimed = False
+        raw_chat = event.get("chat_id")
+        chat_key = raw_chat if isinstance(raw_chat, str) else ""
+        chat_guard = (
+            self._chat_ingress_guard(chat_key)
+            if chat_key and not self._is_fast_stop_event(event)
+            else nullcontext()
+        )
+
+        def _stopped() -> bool:
+            return stop_gen is not None and bool(chat_key) and self._chat_stop_gen.get(chat_key, 0) > stop_gen
+
+        try:
+            if download_slots is not None:
+                # Concurrent attachment prefetch path: prepare and download under download_slots without holding
+                # chat_guard, then serialize only the publish/finalize step behind prev_task and chat_guard.
+                async with self._ingress_lock:
+                    if metrics is not None and waiting is not None:
+                        metrics["lock_wait_ms"] = round((monotonic() - waiting) * 1000)
+                        metrics["lock_acquired_at"] = datetime.now(timezone.utc).isoformat()
+                        event["_lark_ingress"] = metrics
+                    if message_id and message_id in self._in_flight_messages:
+                        return "duplicate"
+                    if self._inbox is not None and message_id and await self._inbox.processed(message_id):
+                        return "duplicate"
+                    if message_id:
+                        self._in_flight_messages.add(message_id)
+                    self._in_flight_ingress += 1
+                    claimed = True
+                    if _stopped():
+                        return await self._finalize_ingress(event, handled=False)
+                    outcome, prepared = await self._prepare_locked_lark_event(event)
+                    if prepared is None:
+                        return outcome  # type: ignore[return-value]
+                attachments: list[Attachment] = []
+                if prepared.inbound.resources:
+                    async with download_slots:
+                        if _stopped():
+                            return await self._finalize_ingress(event, handled=False)
+                        attachments = await self._collect_attachments(
+                            prepared.message_id,
+                            prepared.inbound.resources,
+                            chat_id=prepared.chat_id,
+                            ingress=prepared.ingress,
+                        )
+                queue_wait_start = (
+                    monotonic()
+                    if prepared.inbound.resources
+                    else (consumer_received_at if isinstance(consumer_received_at, (int, float)) else monotonic())
+                )
+                if prev_task is not None:
+                    try:
+                        await prev_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                async with chat_guard:
+                    if metrics is not None:
+                        metrics["chat_queue_wait_ms"] = max(0, round((monotonic() - queue_wait_start) * 1000))
+                    if _stopped():
+                        return await self._finalize_ingress(event, handled=False)
+                    if attachments:
+                        attachments = await self._report_missing_attachments(
+                            prepared.message_id,
+                            attachments,
+                            chat_id=prepared.chat_id,
+                            group=prepared.group,
+                        )
+                    async with self._ingress_lock:
+                        if _stopped():
+                            return await self._finalize_ingress(event, handled=False)
+                        return await self._publish_prepared_event(prepared, attachments)
+
+            async with chat_guard:
+                if metrics is not None and isinstance(consumer_received_at, (int, float)):
+                    metrics["chat_queue_wait_ms"] = max(0, round((monotonic() - consumer_received_at) * 1000))
+                if _stopped():
+                    return await self._finalize_ingress(event, handled=False)
+                async with self._ingress_lock:
+                    if metrics is not None and waiting is not None:
+                        metrics["lock_wait_ms"] = round((monotonic() - waiting) * 1000)
+                        metrics["lock_acquired_at"] = datetime.now(timezone.utc).isoformat()
+                        event["_lark_ingress"] = metrics
+                    if message_id and message_id in self._in_flight_messages:
+                        return "duplicate"
+                    if self._inbox is not None and message_id and await self._inbox.processed(message_id):
+                        return "duplicate"
+                    if message_id:
+                        self._in_flight_messages.add(message_id)
+                    self._in_flight_ingress += 1
+                    claimed = True
+                    if _stopped():
+                        return await self._finalize_ingress(event, handled=False)
+                    outcome, prepared = await self._prepare_locked_lark_event(event)
+                    if prepared is None:
+                        return outcome  # type: ignore[return-value]
+                    if not prepared.inbound.resources:
+                        return await self._publish_prepared_event(prepared, [], bump_stop_gen=bump_stop_gen)
+
+                # Slow attachment downloads (up to 60 s / 20 MB) run outside _ingress_lock so concurrent
+                # messages in other chats and /stop are never blocked behind a large file download, while
+                # chat_guard preserves strict FIFO order within the same chat.
+                attachments = await self._download_attachments(
+                    prepared.message_id,
+                    prepared.inbound.resources,
+                    chat_id=prepared.chat_id,
+                    group=prepared.group,
+                    ingress=prepared.ingress,
+                )
+                async with self._ingress_lock:
+                    if _stopped():
+                        return await self._finalize_ingress(event, handled=False)
+                    return await self._publish_prepared_event(prepared, attachments)
+        finally:
+            if claimed:
+                self._in_flight_ingress = max(0, self._in_flight_ingress - 1)
                 if message_id:
-                    await self._inbox.finish(message_id)
-            return "too_old"
-        else:
-            handled = await self._process_lark_event(event)
+                    self._in_flight_messages.discard(message_id)
+            if metrics is not None:
+                logger.info("lark_ingress %s", json.dumps({"channel_id": self.channel_id,
+                            "message_id": event.get("message_id"), **metrics}, separators=(",", ":")))
+
+    async def _finalize_ingress(self, event: dict[str, Any], *, handled: bool) -> Literal["handled", "ignored"]:
+        message_id = event.get("message_id")
         if event.get("sender_type") in {"app", "bot"}:
             logger.info("lark_bot_message chat=%s bot_id=%s message_id=%s outcome=%s",
                         event.get("chat_id"), event.get("sender_id"), message_id,
                         "handled" if handled else event.get("_bot_outcome", "ignored"))
         if self._inbox is not None and message_id and event.get("type") == RECEIVE_EVENT:
             await self._inbox.finish(message_id, chat_id=event.get("chat_id") or "",
-                               thread_id=(event.get("thread_id") or "") if handled else "", at=time())
+                                     thread_id=(event.get("thread_id") or "") if handled else "", at=time())
         return "handled" if handled else "ignored"
 
+    async def _prepare_locked_lark_event(
+        self, event: dict[str, Any],
+    ) -> tuple[Literal["handled", "ignored", "too_old"] | None, _PreparedIngress | None]:
+        event.pop("_ignore_reason", None)
+        message_id = event.get("message_id")
+        created = event.get("_catchup_created_at")
+        if (self._inbox is not None and event.get("type") == RECEIVE_EVENT
+                and created is None and event.get("sender_type") in {"app", "bot"} and event.get("chat_id")):
+            await self._inbox.remember_bot(event["chat_id"], time())
+        if self._own_message(event):
+            event["_bot_outcome"] = "own_message"
+            event["_ignore_reason"] = CatchupIgnoreReason.OWN_MESSAGE
+            return await self._finalize_ingress(event, handled=False), None
+        if event.get("type") == RECEIVE_EVENT and created is None:
+            raw_chat = event.get("chat_id")
+            if isinstance(raw_chat, str):
+                self._note_chat_activity(raw_chat)
+                if event.get("chat_type") == "p2p" and isinstance(raw_sender := event.get("sender_id"), str):
+                    self._remember_user_chat(raw_sender, raw_chat)
+        if event.get("chat_type") == "group" and not self._bot_mentions(event):
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_MENTIONED
+            return await self._finalize_ingress(event, handled=False), None
+        if created is not None and created.before(time() - _CATCHUP_MAX_AGE):
+            if self._inbox is not None:
+                await self._inbox.drop_window(event.get("chat_id") or "", created.at, created.at,
+                                              CatchupDropReason.STALE)
+                if message_id:
+                    await self._inbox.finish(message_id)
+            return "too_old", None
+        with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=event.get("chat_id")):
+            result = await self._prepare_scoped_event(event)
+        if isinstance(result, _PreparedIngress):
+            return None, result
+        return await self._finalize_ingress(event, handled=bool(result)), None
+
     async def _process_lark_event(self, event: dict[str, Any]) -> bool | None:
+        """Process a single inbound event end to end without acquiring ``_ingress_lock`` (used by unit tests)."""
         with self._transport.message_scope(event.get("message_id") or str(_uuid.uuid4()),
                                            chat=event.get("chat_id")):
-            return await self._process_scoped_event(event)
+            result = await self._prepare_scoped_event(event)
+        if not isinstance(result, _PreparedIngress):
+            return result
+        attachments = (
+            await self._download_attachments(
+                result.message_id,
+                result.inbound.resources,
+                chat_id=result.chat_id,
+                group=result.group,
+                ingress=result.ingress,
+            )
+            if result.inbound.resources
+            else []
+        )
+        return await self._publish_prepared_event(result, attachments) == "handled"
 
-    async def _process_scoped_event(self, event: dict[str, Any]) -> bool | None:
-        """Publish text, rich posts and merged forwards to the Bus, with a reference to what they quote
-        (``payload["quote_ref"]``, read by the Manager), and answer other admitted message types. The event is
-        lark-cli's flat one: ``chat_id``,
-        ``chat_type`` (``p2p`` or ``group``), ``message_id``, ``message_type``, ``sender_id`` (the open_id),
-        ``sender_type``, ``mentions`` (each ``id``, an open_id, ``key`` and ``name``), ``content``, a text
-        message's text with each mention shown as ``@name``, for a reply ``reply_to`` and ``root_id``, and in a
-        thread ``thread_id``."""
+    async def _collect_attachments(
+        self,
+        message_id: str,
+        resources: tuple[lark_content.ResourceRef, ...],
+        *,
+        chat_id: str,
+        ingress: dict[str, Any] | None = None,
+    ) -> list[Attachment]:
+        """Download inbound message attachments outside ``_ingress_lock`` without sending replies."""
+        with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
+            downloading = monotonic() if ingress is not None else None
+            try:
+                return await self._collect(message_id, resources)
+            finally:
+                if ingress is not None and downloading is not None:
+                    ingress["attachment_download_ms"] = round((monotonic() - downloading) * 1000)
+
+    async def _report_missing_attachments(
+        self,
+        message_id: str,
+        attachments: list[Attachment],
+        *,
+        chat_id: str,
+        group: bool,
+    ) -> list[Attachment]:
+        if not any(item.state is not AttachmentState.SAVED for item in attachments):
+            return attachments
+        with self._transport.message_scope(message_id or str(_uuid.uuid4()), chat=chat_id):
+            try:
+                reply = _not_received(attachments)
+                if group:
+                    await self._reply(message_id, chat_id=chat_id, text=reply)
+                else:
+                    await self._transport.send(chat_id=chat_id, text=reply)
+                self._note_chat_activity(chat_id)
+                return [replace(item, told=True) if item.state is not AttachmentState.SAVED else item
+                        for item in attachments]
+            except LarkCliError:
+                logger.warning("%s: could not report attachments not received", self.channel_id, exc_info=True)
+                return attachments
+
+    async def _download_attachments(
+        self,
+        message_id: str,
+        resources: tuple[lark_content.ResourceRef, ...],
+        *,
+        chat_id: str,
+        group: bool,
+        ingress: dict[str, Any] | None = None,
+    ) -> list[Attachment]:
+        """Download inbound message attachments outside ``_ingress_lock``."""
+        attachments = await self._collect_attachments(
+            message_id, resources, chat_id=chat_id, ingress=ingress,
+        )
+        return await self._report_missing_attachments(
+            message_id, attachments, chat_id=chat_id, group=group,
+        )
+
+    async def _publish_prepared_event(
+        self, prepared: _PreparedIngress, attachments: list[Attachment], *, bump_stop_gen: bool = False,
+    ) -> Literal["handled", "ignored"]:
         assert self._bus is not None
-        import uuid as _uuid
+        correlation_id = str(_uuid.uuid4())
+        self._correlation_chat[correlation_id] = prepared.chat_id
+        context = {"chat_id": prepared.chat_id, "chat_type": "group" if prepared.group else "p2p",
+                   "sender_id": prepared.sender_open_id or "", "message_id": prepared.message_id}
+        if not prepared.group:
+            # A private chat records a person unless the sender is an app or a bot, including when the type is missing.
+            context["sender_kind"] = "bot" if prepared.bot else "person"
+        elif prepared.sender_type == "user":
+            context["sender_kind"] = "person"
+        elif prepared.bot:
+            context["sender_kind"] = "bot"
+        # What the message replies to: the message it answers and the first of its thread (a gate's messages).
+        for key in ("reply_to", "root_id", "thread_id"):
+            if isinstance(ref := prepared.event.get(key), str) and ref:
+                context[key] = ref
+        if prepared.group:
+            if prepared.message_id:
+                self._group_message[correlation_id] = prepared.message_id
+            looking_up = monotonic() if prepared.ingress is not None else None
+            try:
+                context["sender_name"] = await self._sender_name(prepared.sender_open_id or "")
+            finally:
+                if prepared.ingress is not None and looking_up is not None:
+                    prepared.ingress["sender_name_lookup_ms"] = round((monotonic() - looking_up) * 1000)
+        # What it quotes is read by the Manager, as it prepares the turn (``read_quote``); a /stop reads nothing.
+        quote_ref = None if prepared.stop else QuoteRef.received(
+            self.channel_id, prepared.event, forward=prepared.inbound.kind is lark_content.ContentKind.FORWARD)
+
+        reply_route: dict[str, Any] = {"chat_id": prepared.chat_id}
+        if prepared.group and prepared.message_id:
+            reply_route["reply_to"] = prepared.message_id
+            reply_route["reply_in_thread"] = prepared.in_thread
+        prepared.metadata["reply_route"] = reply_route
+
+        envelope = MessageEnvelope.create(
+            source=self._address,
+            target=manager_address(prepared.manager_id),
+            message_type=MessageType.USER_MESSAGE,
+            payload={
+                "text": prepared.text,
+                **({"attachments": [item.to_payload() for item in attachments]} if attachments else {}),
+                **({"quote_ref": quote_ref.to_payload()} if quote_ref is not None else {}),
+                "language": "zh",
+                "channel_context": context,
+            },
+            correlation_id=correlation_id,
+            metadata=prepared.metadata,
+        )
+        if created := prepared.event.get("_catchup_created_at"):
+            envelope = replace(envelope, timestamp=datetime.fromtimestamp(created.at, timezone.utc).isoformat())
+        await self._bus.publish(envelope)
+        if bump_stop_gen and prepared.stop and prepared.chat_id:
+            self._bump_chat_stop_gen(prepared.chat_id)
+        return await self._finalize_ingress(prepared.event, handled=True)
+
+    async def _prepare_scoped_event(self, event: dict[str, Any]) -> _PreparedIngress | bool | None:
+        """Validate, admit and route an inbound Lark event before optional attachment downloads and Bus publish.
+        The event is lark-cli's flat one: ``chat_id``, ``chat_type`` (``p2p`` or ``group``), ``message_id``,
+        ``message_type``, ``sender_id`` (the open_id), ``sender_type``, ``mentions`` (each ``id``, an open_id,
+        ``key`` and ``name``), ``content``, a text message's text with each mention shown as ``@name``, for a
+        reply ``reply_to`` and ``root_id``, and in a thread ``thread_id``."""
+        assert self._bus is not None
 
         if event.get("type", "") != RECEIVE_EVENT:
-            return
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+            return None
         chat_id = event.get("chat_id", "")
         sender_open_id = event.get("sender_id")
         group = event.get("chat_type") == "group"
         if not group and event.get("chat_type") != "p2p":
             logger.info("%s: ignored a message in a %s chat (%s)", self.channel_id, event.get("chat_type") or "unknown",
                         chat_id)
-            return
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+            return None
         bot_mentions = self._bot_mentions(event)
         if group and not bot_mentions:
             # Not addressed to the bot: nothing at all happens, not even a record of who wrote.
             logger.debug("%s: ignored a group message that does not @-mention the bot (%s)", self.channel_id, chat_id)
-            return
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_MENTIONED
+            return None
 
         # Before anything else: an unlisted sender is logged, recorded (who, where and when) and never answered.
         # The bot stream already decided admission before queueing; CLI events decide here.
@@ -1892,7 +2750,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     if admitted is not False and self._resolve_chat is not None else None)
         if not group and decision is not None:
             decision = replace(decision, sender_policy=SenderPolicy.LISTED)
-        bot = event.get("sender_type") in {"app", "bot"}
+        sender_type = event.get("sender_type")
+        bot = sender_type in ("app", "bot")
         log_refusal = True
         if bot:
             now = monotonic()
@@ -1913,7 +2772,8 @@ class LarkChannelAdapter(ChannelAdapter):
                     await self._on_rejected(sender_open_id, chat_id if group else None)
                 except Exception:
                     logger.warning("%s: could not record a rejected sender", self.channel_id, exc_info=True)
-            return
+            event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+            return None
 
         content = event.get("content")
         content = content if isinstance(content, str) else ""
@@ -1922,9 +2782,11 @@ class LarkChannelAdapter(ChannelAdapter):
         text = inbound.text
         if inbound.kind in (lark_content.ContentKind.TEXT, lark_content.ContentKind.RICH):
             if not content.strip():
-                return
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+                return None
             if not text.strip() and not (event.get("reply_to") or event.get("root_id")):
-                return
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+                return None
 
         message_id = event.get("message_id") or ""
         in_thread = bool(group and message_id and event.get("thread_id"))
@@ -1933,7 +2795,7 @@ class LarkChannelAdapter(ChannelAdapter):
             while len(self._thread_messages) > _THREAD_MESSAGES_KEPT:
                 del self._thread_messages[next(iter(self._thread_messages))]
         manager_id, explicit = self._manager_id, False
-        metadata = {"origin_channel_id": self.channel_id}
+        metadata: dict[str, Any] = {"origin_channel_id": self.channel_id}
         ingress = event.get("_lark_ingress")
         if ingress is not None:
             metadata["lark_ingress"] = ingress
@@ -1941,6 +2803,8 @@ class LarkChannelAdapter(ChannelAdapter):
             manager_id, explicit = decision.manager_id, decision.explicit
             silent = decision.action is RouteAction.SILENT
             if not silent:
+                if group and explicit:
+                    metadata["explicit_chat_binding"] = True
                 metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
                 metadata["channel_manager_id"] = self._manager_id
             await observe_chat(self.channel_id, chat_id, suppressed=silent)
@@ -1948,7 +2812,8 @@ class LarkChannelAdapter(ChannelAdapter):
                 if ingress is not None:
                     ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
                 log_route(logger, self.channel_id, chat_id, decision)
-                return
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
         from ..tiers.manager import is_stop_command
 
         if bot:
@@ -1959,18 +2824,19 @@ class LarkChannelAdapter(ChannelAdapter):
             if len(turns) >= _BOT_TURNS_PER_HOUR:
                 logger.warning("%s: bot turn limit chat=%s count=%s", self.channel_id, chat_id, len(turns) + 1)
                 event["_bot_outcome"] = "limited"
-                return
-        stop = is_stop_command(text)
-        if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
-                                  explicit=explicit, stop=stop):
-            return
-        if bot:
-            turns.append(now)
-        if ingress is not None:
-            ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
-        log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
-                  via_chat_senders=sender_open_id not in self._allowlist.ids)
+                event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
+                return None
         if inbound.kind is lark_content.ContentKind.UNSUPPORTED:
+            if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
+                                      explicit=explicit, stop=False):
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
+            if bot:
+                turns.append(now)
+            if ingress is not None:
+                ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+            log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
+                      via_chat_senders=sender_open_id not in self._allowlist.ids)
             logger.info("%s: answered an unsupported %s message in %s", self.channel_id,
                         message_type or "unknown", chat_id)
             reply = lark_content.UNSUPPORTED_REPLY.format(kind=message_type or "unknown")
@@ -1979,73 +2845,82 @@ class LarkChannelAdapter(ChannelAdapter):
                     await self._reply(message_id, chat_id=chat_id, text=reply)
                 else:
                     await self._transport.send(chat_id=chat_id, text=reply)
+                self._note_chat_activity(chat_id)
             except LarkCliError:
                 logger.warning("%s: could not answer an unsupported message in %s", self.channel_id,
                                chat_id, exc_info=True)
             return True
+        resolved_pool = None
+        if decision is not None and len(decision.pool) > 1:
+            operator_id = await self._load_operator_id()
+            reply_refs = [ref for ref in (event.get("reply_to"), event.get("root_id")) if isinstance(ref, str) and ref]
+            thread_key = event.get("thread_id") or event.get("root_id")
+            resolved_pool = await resolve_message_route(
+                channel_id=self.channel_id,
+                channel_type=self.channel_type,
+                chat_id=chat_id,
+                decision=decision,
+                text=text,
+                sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
+                group=group,
+                person=not bot,
+                reply_refs=reply_refs,
+                thread_id=thread_key if isinstance(thread_key, str) else None,
+                operator_id=operator_id,
+                managers_loader=self._manager_info_loader,
+                route_lookup=self._route_lookup,
+                gate_lookup=self._gate_lookup,
+                manager_running=self._manager_running,
+                router_runner=self._router_runner,
+            )
+            manager_id = resolved_pool.manager_id
+            text = resolved_pool.text
+            decision = replace(decision, manager_id=manager_id, route_layer=resolved_pool.route_layer)
+            metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
+            metadata["route_layer"] = resolved_pool.route_layer.value
+        stop = is_stop_command(text)
+        if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
+                                  explicit=explicit, stop=stop):
+            event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+            return None
+        if resolved_pool is not None and message_id and resolved_pool.route_layer is not RouteLayer.STOP_ACTIVE:
+            recorder = self._route_recorder or record_message_route_safe
+            thread_key = event.get("thread_id") or event.get("root_id")
+            await recorder(
+                self.channel_id,
+                message_id,
+                chat_id,
+                manager_id,
+                direction="inbound",
+                route_layer=resolved_pool.route_layer.value,
+                thread_id=thread_key if isinstance(thread_key, str) else None,
+            )
+        if bot:
+            turns.append(now)
+        if ingress is not None:
+            ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+        log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
+                  via_chat_senders=sender_open_id not in self._allowlist.ids,
+                  route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
+                  pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
+                  router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
         self._reactions.add(chat_id, message_id)  # the bot saw it; in the background, the Manager gets it now
-        downloading = monotonic() if ingress is not None else None
-        try:
-            attachments = await self._collect(message_id, inbound.resources) if inbound.resources else []
-        finally:
-            if ingress is not None and inbound.resources:
-                ingress["attachment_download_ms"] = round((monotonic() - downloading) * 1000)
-        if any(item.state is not AttachmentState.SAVED for item in attachments):
-            try:
-                reply = _not_received(attachments)
-                if group:
-                    await self._reply(message_id, chat_id=chat_id, text=reply)
-                else:
-                    await self._transport.send(chat_id=chat_id, text=reply)
-                attachments = [replace(item, told=True) if item.state is not AttachmentState.SAVED else item
-                               for item in attachments]
-            except LarkCliError:
-                logger.warning("%s: could not report attachments not received", self.channel_id, exc_info=True)
-        correlation_id = str(_uuid.uuid4())
-        self._correlation_chat[correlation_id] = chat_id
-        context = {"chat_id": chat_id, "chat_type": "group" if group else "p2p", "sender_id": sender_open_id or "",
-                   "message_id": message_id, "sender_kind": "bot" if bot else "person"}
-        # What the message replies to: the message it answers and the first of its thread (a gate's messages).
-        for key in ("reply_to", "root_id", "thread_id"):
-            if isinstance(ref := event.get(key), str) and ref:
-                context[key] = ref
-        if group:
-            if message_id:
-                self._group_message[correlation_id] = message_id
-            looking_up = monotonic() if ingress is not None else None
-            try:
-                context["sender_name"] = await self._sender_name(sender_open_id or "")
-            finally:
-                if ingress is not None:
-                    ingress["sender_name_lookup_ms"] = round((monotonic() - looking_up) * 1000)
-        # What it quotes is read by the Manager, as it prepares the turn (``read_quote``); a /stop reads nothing.
-        quote_ref = None if stop else QuoteRef.received(
-            self.channel_id, event, forward=inbound.kind is lark_content.ContentKind.FORWARD)
-
-        reply_route: dict[str, Any] = {"chat_id": chat_id}
-        if group and message_id:
-            reply_route["reply_to"] = message_id
-            reply_route["reply_in_thread"] = in_thread
-        metadata["reply_route"] = reply_route
-
-        envelope = MessageEnvelope.create(
-            source=self._address,
-            target=manager_address(manager_id),
-            message_type=MessageType.USER_MESSAGE,
-            payload={
-                "text": text,
-                **({"attachments": [item.to_payload() for item in attachments]} if attachments else {}),
-                **({"quote_ref": quote_ref.to_payload()} if quote_ref is not None else {}),
-                "language": "zh",
-                "channel_context": context,
-            },
-            correlation_id=correlation_id,
+        return _PreparedIngress(
+            event=event,
+            chat_id=chat_id,
+            group=group,
+            message_id=message_id,
+            in_thread=in_thread,
+            sender_open_id=sender_open_id,
+            sender_type=sender_type,
+            bot=bot,
+            manager_id=manager_id,
             metadata=metadata,
+            text=text,
+            inbound=inbound,
+            stop=stop,
+            ingress=ingress,
         )
-        if created := event.get("_catchup_created_at"):
-            envelope = replace(envelope, timestamp=datetime.fromtimestamp(created.at, timezone.utc).isoformat())
-        await self._bus.publish(envelope)
-        return True
 
     async def read_quote(self, ref: QuoteRef, *, after: int) -> QuoteRead:
         """What a message received here quotes (``QuoteRef.targets``), read as the bot within ``_QUOTE_SECONDS``,

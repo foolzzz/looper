@@ -663,7 +663,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     outputs:
       tests_started: ${{ steps.mark-tests-started.outputs.started }}
     env:
@@ -701,6 +701,7 @@ jobs:
           retention-days: 1
           overwrite: true
       - name: Run the macOS kernel tests
+        timeout-minutes: 12
         run: uv run --extra test python -m pytest -q -n auto --dist worksteal -rs -m darwin_kernel --junitxml=darwin-kernel-junit.xml -o junit_family=xunit1 -o junit_duration_report=total
       - name: Enforce zero skips and minimum test count
         if: always()

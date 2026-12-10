@@ -213,6 +213,22 @@ def test_startup_stop_resumes_unsent_reply_parts(
             if channel == "telegram":
                 adapter, bot = _telegram(tmp_path)
                 bot.send_message = telegram_send
+                if first_attempt and body in {"split", "notice", "group-notice"} and interrupt_at == 1:
+                    # Pause before the unsent chunk enters send_message (pre-send gate), so restart resumes it.
+                    from looper.agents.channels.startup_gate import OutboundStartupGate
+
+                    gate = OutboundStartupGate()
+                    gate.release()
+                    original_wait = gate.wait
+
+                    async def wait_before_chunk(caller: str) -> None:
+                        if len(sends) == interrupt_at:
+                            reached.set()
+                            await asyncio.Event().wait()
+                        await original_wait(caller)
+
+                    gate.wait = wait_before_chunk  # type: ignore[method-assign]
+                    adapter.outbound_gate = gate
             else:
                 adapter = lark.LarkChannelAdapter(
                     allowlist=SenderAllowlist("channel-lark_bot", frozenset({ASKER})),
@@ -248,6 +264,77 @@ def test_startup_stop_resumes_unsent_reply_parts(
             await restarted.wait_for_delivered()
             assert restarted.journal.undelivered() == []
             assert sends == expected
+        finally:
+            await restarted.shutdown()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("body", ["split", "notice", "group-notice"])
+def test_telegram_tracked_in_flight_cancel_does_not_replay_chunk(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    """Cancelling an ordinary tracked Telegram send while a chunk is in flight leaves that chunk uncertain on restart."""
+    from looper.agents import chat_settings
+    from looper.agents.channels.base import PostOutcome
+    from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
+
+    monkeypatch.setattr(chat_settings, "_outbound_enabled", False)
+    monkeypatch.setattr(card_actions, "bind", AsyncMock())
+    chat = "99"
+    chunk = "x" * 4000
+    text = f"{chunk}y"
+    if body == "split":
+        envelope = _reply("channel-telegram", chat, [CARD.to_dict()])
+        envelope.payload["text"] = f"{text}\n\n{BLOCK}"
+    else:
+        notice = Notice(NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, chat, group=body == "group-notice"),
+                        text, channel_id="channel-telegram")
+        envelope = MessageEnvelope.create(source=manager_address("manager"),
+                                          target=channel_address("telegram", "channel-telegram"),
+                                          message_type=MessageType.CHAT_NOTICE, payload=notice.payload())
+    envelope.payload["autonomous"] = True
+
+    async def main() -> None:
+        sends: list[str] = []
+        in_flight = asyncio.Event()
+
+        async def telegram_send(*, text: str, **kwargs: Any) -> Any:
+            if first_attempt and len(sends) == 1:
+                in_flight.set()
+                await asyncio.Event().wait()
+            sends.append(text)
+            return SimpleNamespace(message_id=len(sends))
+
+        def adapter_for(bus: MessageBus) -> Any:
+            adapter, bot = _telegram(tmp_path)
+            bot.send_message = telegram_send
+            adapter._bus = bus
+            return adapter
+
+        first_attempt = True
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        await bus.publish(envelope)
+        first = asyncio.create_task(adapter_for(bus).deliver(envelope))
+        try:
+            async with asyncio.timeout(5):
+                await in_flight.wait()
+        finally:
+            bus.mark_send_returned()
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            await bus.shutdown()
+        assert len(sends) == 1
+
+        first_attempt = False
+        restarted = MessageBus(tmp_path)
+        try:
+            await restarted.start()
+            (pending,) = restarted.journal.undelivered()
+            receipt = await adapter_for(restarted).deliver(pending)
+            assert not receipt.success
+            assert receipt.result is PostOutcome.UNKNOWN
+            assert len(sends) == 1  # neither chunk 0 nor the interrupted chunk 1 is replayed
         finally:
             await restarted.shutdown()
 

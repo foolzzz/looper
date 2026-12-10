@@ -115,16 +115,37 @@ def _calls(log: Path) -> list[list[str]]:
 
 
 def _answers(calls: list[list[str]]) -> dict[str, str]:
-    """Each case's answers (Markdown replies, or sends to the direct chat), and Looper's own text answers."""
+    """Each case's answers (Markdown replies/edits, or sends to the direct chat), and Looper's own text answers."""
     found: dict[str, list[str]] = {}
+    status_keys: dict[str, str] = {}
+    send_count = 0
+    reply_count = 0
     for argv in calls:
-        if "+messages-reply" not in argv and "+messages-send" not in argv:
+        is_reply = "+messages-reply" in argv
+        is_send = "+messages-send" in argv
+        is_edit = "+messages-edit" in argv
+        if not (is_reply or is_send or is_edit):
             continue
-        flag = "--markdown" if "--markdown" in argv else "--text"
-        body = argv[argv.index(flag) + 1]
-        if flag == "--text" and body.startswith("⏳"):
-            continue  # a status line
-        key = argv[argv.index("--message-id") + 1] if "--message-id" in argv else "om_e2"
+        if is_send:
+            send_count += 1
+        if is_reply:
+            reply_count += 1
+        if is_edit:
+            if "--markdown" not in argv:
+                continue
+            body = argv[argv.index("--markdown") + 1]
+            message_id = argv[argv.index("--message-id") + 1]
+            key = status_keys.get(message_id, "om_e2")
+        else:
+            if "--markdown" not in argv and "--text" not in argv:
+                continue
+            flag = "--markdown" if "--markdown" in argv else "--text"
+            body = argv[argv.index(flag) + 1]
+            key = argv[argv.index("--message-id") + 1] if "--message-id" in argv else "om_e2"
+            if flag == "--text" and body.startswith("⏳"):
+                status_id = f"om_r{reply_count:04d}" if is_reply else f"om_{send_count:04d}"
+                status_keys[status_id] = key
+                continue
         found.setdefault(key, []).append(body)
     return {key: "\n".join(bodies) for key, bodies in found.items()}
 

@@ -131,7 +131,11 @@ export function ManagerChatBindings({ manager, managers, bindings, snapshot, rel
   return (
     <section role="region" aria-label={`Chats for ${manager.name}`} className="mt-2 rounded-md border border-border">
       <h4 id={id} tabIndex={-1} className="px-3 py-2 text-sm font-medium">Chats</h4>
-      <p className="px-3 pb-2 text-[11px] text-muted-foreground">Scope applies once scoped routing is on for this Manager.</p>
+      <p className="px-3 pb-2 text-[11px] text-muted-foreground">
+        {manager.builtin
+          ? "Group members get Looper tools only with the Legacy scope."
+          : "Scope applies once scoped routing is on for this Manager."}
+      </p>
       {bindings.length > 0 && sets.status === "loading" && (
         <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">Loading capability sets…</p>
       )}
@@ -332,6 +336,7 @@ function ChatBindingRow({ binding: b, managers, snapshot, reload, onRemoved }: {
             {senderPolicy === "chat"
               ? "Anyone who can post in this chat, including other bots, can reach this Manager by mentioning the bot; the bot itself is excluded."
               : "Only the bot's allowed senders and this chat's extra senders can reach this Manager."}
+            {b.manager_id === "manager" && " In non-legacy bindings, members can chat without access to Looper tools. Built-in runtime tools remain available while group turns share the main session."}
           </p>
         </>}
         <Button size="sm" variant="outline" disabled={busy || (sendersUnchanged && senderPolicy === b.sender_policy)}

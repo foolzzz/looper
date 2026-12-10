@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.cost_guard import Guard
 from looper.agents.cost_guard_settings import Config, Mode
 from looper.agents.claude_cli import ClaudeRunRecorder
@@ -25,7 +25,7 @@ def _launch(runtime, vendor, auth, model, **prices):
     resolved = ResolvedModel(spec, provider, endpoint)
     profile = ResolvedAgentProfile("profile", "Profile", RuntimeSpec("runtime", runtime, runtime, runtime),
                                    spec.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @pytest.mark.parametrize(("runtime", "agent_id", "group", "reported"), [
@@ -229,7 +229,7 @@ def test_claude_code_alias_matching_reported_model_logs_no_difference(
     resolved = ResolvedModel(spec, provider, endpoint)
     profile = ResolvedAgentProfile("profile", "Profile", RuntimeSpec("runtime", "claude-code", "claude-code", "claude-code"),
                                    spec.id, resolved_model=resolved)
-    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
     async def test(pool):
         recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=[],

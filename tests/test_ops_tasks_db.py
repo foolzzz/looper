@@ -404,7 +404,7 @@ def test_cancelling_asks_first_and_only_a_running_task(monkeypatch: pytest.Monke
         assert done["status"] == "ok"
         sent = chat.sent()
         assert [(e.message_type, e.payload) for e in sent] == [(MessageType.TASK_CANCEL, {"task_id": "task-a"})]
-        assert sent[0].metadata == {"cancel_by": "manager"}
+        assert sent[0].metadata == {"cancel_by": "manager", "stop_run_no": 1}
         # A task whose user gate waits still runs, so it can be cancelled too.
         await pool.execute("UPDATE tasks SET status = 'waiting_user' WHERE id = 'task-r'")
         (waiting,) = await chat.say("也取消它", ("looper_task_control", {"task_id": "task-r", "action": "cancel"}))
@@ -911,3 +911,42 @@ def test_without_start_the_create_flow_and_texts_are_as_before(
         assert chat.turns[2].blocks[0].endswith(START_QUESTION)
 
     run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize("entry", ["task_create", "task_update", "settings", "schedule_create", "schedule_update"])
+def test_manager_tools_refuse_strict_mode_profile_choices(monkeypatch, tmp_path, entry):
+    from looper.agents import model_modes, schedules
+
+    async def check(pool):
+        project = await _project(pool, work_dir=str(tmp_path))
+        await _task(pool, "task-existing", "running", project)
+        chosen = model_modes.CLAUDE["explorer"]
+        profiles = {"worker": chosen}
+        schedule_fields = {"name": "mode-example", "requirement": "Inspect evidence", "cron": "0 9 * * *"}
+        if entry == "schedule_update":
+            await schedules.create_schedule(project["id"], schedule_fields)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+
+        tool, args = {
+            "task_create": ("looper_task_create", {"project": "calc", "title": "Evidence", "requirement": "Inspect evidence",
+                                                 "profiles": profiles}),
+            "task_update": ("looper_task_update", {"task_id": "task-existing", "profiles": profiles}),
+            "settings": ("looper_settings", {"action": "set", "role": "worker", "values": {"profile": chosen}}),
+            "schedule_create": ("looper_schedules", {"action": "create", "project": "calc",
+                                                    "fields": {**schedule_fields, "profiles": profiles}}),
+            "schedule_update": ("looper_schedules", {"action": "update", "schedule": "mode-example",
+                                                    "fields": {"profiles": profiles}}),
+        }[entry]
+        (answer,) = await _Chat(tmp_path).say("Choose a profile", (tool, args))
+        assert _error(answer) == "forbidden", answer
+        assert model_modes.CLAUDE["worker"] in answer["error"]["message"]
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals") == "role"
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 1
+        assert await pool.fetchval("SELECT count(*) FROM task_profile_overrides") == 0
+        assert await pool.fetchval("SELECT count(*) FROM schedules") == int(entry == "schedule_update")
+        assert await pool.fetchval("SELECT count(*) FROM schedule_profile_overrides") == 0
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE role='worker'") == model_modes.CLAUDE["worker"]
+
+    run_db(check, monkeypatch)

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -106,7 +106,8 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
             except ValueError:
                 return None
             kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-            return GateChat(channel, NotifyTarget(kind, chat))
+            group = chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+            return GateChat(channel, NotifyTarget(kind, chat, group=group))
         return dashboard
     channel = notify_channel(task.get("origin_channel_id"))
     if channel is not None:
@@ -144,7 +145,10 @@ def _dashboard_chat(raw: Any) -> GateChat | None:
     if not (isinstance(chat, str) and chat):
         return None
     kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-    return GateChat(channel, NotifyTarget(kind, chat))
+    group = value["group"] if isinstance(value.get("group"), bool) else (
+        chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+    )
+    return GateChat(channel, NotifyTarget(kind, chat, group=group))
 
 
 async def _stored_dashboard_chat() -> GateChat | None:
@@ -403,21 +407,27 @@ def _message(data: Mapping[str, Any], gate: Mapping[str, Any] | None, *, end: bo
             "agenda_item": item_id, "option": option}
 
 
-async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None) -> bool:
-    """Whether a Lark or Telegram user wrote as the operator: in a direct chat, with the operator's sender id
-    (``operator_identity.is_operator``). Not when the operator's id cannot be read: the message counts as outside
-    content, which only fences it."""
-    from .message import builtin_channel_id
-    from .operator_identity import is_operator, operator_sender_id
+async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None,
+                             principal_kind: object = None, bound: bool = False) -> bool:
+    """Whether a Lark or Telegram user wrote as the operator.
 
-    if group or not sender:
-        return False  # never the operator's own turn, whoever it is
+    A group text answer needs an explicit binding and the operator's person identity. A group gate button can
+    submit an answer under the card's own authorization, and its answer is stored as outside content. An
+    unavailable operator id also leaves the answer fenced."""
+    from .message import builtin_channel_id
+    from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
+
+    if not sender:
+        return False
     try:
         operator = await operator_sender_id(channel_id or builtin_channel_id(channel))
     except Exception:
         logger.warning("could not read the operator's sender id of %s; the message counts as someone else's",
                        channel_id or channel, exc_info=True)
         return False
+    if group:
+        return may_act_in_bound_group(
+            bound=bound, sender=sender, operator_id=operator, principal_kind=principal_kind)
     return is_operator(channel=channel, group=group, sender=sender, client_id=None, operator_id=operator)
 
 
@@ -425,6 +435,7 @@ async def post_message(
     task_id: str, label: str, data: Mapping[str, Any], *, has_planner: bool, bus: MessageBus, source: AgentAddress,
     via: str = VIA_DASHBOARD, end: bool = False, origin: Mapping[str, Any] | None = None,
     from_operator: bool | None = None,
+    claim_card: Callable[[Any], Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:
     """Add the user's message (``end``: their end of the discussion) to the task's gate ``label``, and wake its
     Planner when it runs (``has_planner``). ``origin`` is the channel message it is, when it came from one
@@ -444,7 +455,8 @@ async def post_message(
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     message = {**_message(data, current, end=end), "via": via, "from_operator": from_operator,
                **{key: origin.get(key) for key in ("author", "channel", "channel_id", "chat", "external_id") if origin}}
-    gate, added = await db_user_gates.add_user_message(task_id, label, message)
+    write_kwargs = {"claim_card": claim_card} if claim_card is not None else {}
+    gate, added = await db_user_gates.add_user_message(task_id, label, message, **write_kwargs)
     if gate is None:
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     if added is None:

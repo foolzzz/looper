@@ -279,6 +279,8 @@ def test_served_task_conversation_streams_a_tool_then_stop_reloads_history(monke
                 switches = _result(api.post("/api/v1/task_conversations/get", {}))
                 assert (switches["enabled"], switches["manager_answers"]) == (True, True)
                 settings = _result(api.post("/api/v1/chat_settings/get", {}))
+                assert settings["stop_enabled"] is True
+                settings = _result(api.post("/api/v1/chat_settings/update", {"stop_enabled": False}))
                 assert settings["stop_enabled"] is False
                 sent = _result(
                     api.post(

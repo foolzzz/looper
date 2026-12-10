@@ -540,7 +540,7 @@ def test_g1_a_disabled_value_other_than_true_counts_as_enabled():
 
 GOLDEN = {
     "worker": {
-        "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
+        "patch": "d7dc65538989fa909ccc10b5829f81a5f60d914eea791b1e934abae40d75ead5",
         "bootstrap": "9ea7a7c32ffe3b20af97bc5952350d3aa5ac63ba03ca9ef1d6737b3596bdf9d7",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "d06a348e70e7c6bc257635c8223a5d689361f6bdd3a93ff0ff64342c71fb32af",
@@ -550,7 +550,7 @@ GOLDEN = {
         "runner_blocks": "9515a54f8b279ff5cabb6220479ec651e69a4b738eaaec4ca2b07351dee18793",
     },
     "worker_without_bridge": {
-        "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
+        "patch": "d7dc65538989fa909ccc10b5829f81a5f60d914eea791b1e934abae40d75ead5",
         "bootstrap": "6b3cd272e9ed8dd68ddc691f1eb76f5370a8dabdfa835bf865988b1a7d620c39",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
@@ -560,7 +560,7 @@ GOLDEN = {
         "runner_blocks": "9515a54f8b279ff5cabb6220479ec651e69a4b738eaaec4ca2b07351dee18793",
     },
     "consult": {
-        "patch": "421685770eb211cf1d2b229fc43fc36d114f53d8871d177a93c1f508ad97de44",
+        "patch": "83c40f4714d6d050278f3a199a21e4b1481b7fa3b456dc5e9aa8024c40869375",
         "bootstrap": "1fcc89ebefe9cc2b0b924c269e0bc6fb93712033513da9e90b7cca74298bfcc7",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
@@ -623,3 +623,32 @@ def golden_actual(tmp_path: Path, name: str) -> dict[str, str]:
 @pytest.mark.parametrize("name", ["worker", "worker_without_bridge", "consult"])
 def test_existing_launches_are_byte_identical_to_the_previous_release(tmp_path, name):
     assert golden_actual(tmp_path, name) == GOLDEN[name]
+
+
+def test_dsh_session_max_tokens_leaves_positive_compaction_budget(tmp_path):
+    from looper.agents.failures import Evidence, FailureCause
+
+    assert dsh.session_max_output_tokens(131_072) == 32_768
+    assert dsh.session_max_output_tokens(655_360) == 163_840
+    assert dsh.session_max_output_tokens(1_000_000) == dsh.DSH_MAX_OUTPUT_TOKENS
+    assert dsh.session_max_output_tokens(1_048_576) == dsh.DSH_MAX_OUTPUT_TOKENS
+    assert dsh.session_max_output_tokens(65_536) == 16_384
+    assert dsh.session_max_output_tokens(None) == 32_000
+    worker = _run_launch(tmp_path)
+    patch = dsh._launch_patch(worker, tmp_path)
+    model_entry = next(row for row in patch if row["id"] == "llm-deepseek")["config"]["models"][0]
+    assert model_entry["maxTokens"] == dsh.session_max_output_tokens(worker.settings.resolved_model.model.context_window)
+
+    runtime = dsh.DshRuntime()
+    typed = runtime.failure_signal(
+        {"is_error": True, "runner": {"error_kind": "CONTEXT_OVERFLOW"}, "errors": ["too big"]}, Evidence())
+    assert typed is not None and typed.cause is FailureCause.CONTEXT
+    text = runtime.failure_signal(
+        {"is_error": True, "errors": ["request (661331 tokens) exceeds the available context size (655360 tokens)"]},
+        Evidence())
+    assert text is not None and text.cause is FailureCause.CONTEXT
+    # Model output text in "result" must never trigger a context overflow classification.
+    prose_only = runtime.failure_signal(
+        {"is_error": True, "result": "prompt is too long and maximum context length", "errors": ["network error"]},
+        Evidence())
+    assert prose_only is None

@@ -9,7 +9,7 @@ import logging
 import math
 import random
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, field
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 BACKOFF = (1, 2, 4, 8, 16)
 JITTER = 0.2
 MAX_RETRIES = 5
+NOTICE_MAX_REOPENS = 3
 BREAKER_FAILURES = 5
 BREAKER_WINDOW = 30
 BREAKER_OPEN = 60
@@ -51,6 +52,9 @@ STATE_WRITE_TIMEOUT = 5
 TELEGRAM_STOP_WAIT_SECONDS = 5
 # Leave time to cancel workers and close transports before the service backstop.
 STOP_CLEANUP_RESERVE_SECONDS = 0.1
+# Keep the last edit timestamp per message across completed flushes so edit intervals still apply
+# without retaining finished tasks or closures in Gateway._edits.
+_EDIT_HISTORY_MAX = 1000
 
 
 # None for ordinary traffic. A body send can reopen only the part it durably recorded as rejected.
@@ -147,6 +151,7 @@ class WriteKind(StrEnum):
     SEND = 'send'
     REPLY = 'reply'
     EDIT = 'edit'
+    DELETE = 'delete'
     REACT = 'react'
 
 
@@ -372,6 +377,7 @@ class Gateway:
         self._app_limits: _AppLimits | None = None
         self.counters = Counters()
         self._edits: dict[str, _Edit] = {}
+        self._edit_last_at: OrderedDict[str, float] = OrderedDict()
         self._outbox_wakes: WeakSet[asyncio.Event] = WeakSet()
 
     @property
@@ -472,6 +478,9 @@ class Gateway:
         tasks = [item.task for item in self._edits.values() if item.task is not None and not item.task.done()]
         await cancel_tasks(tasks)
         self._edits.clear()
+        edit_last_at = getattr(self, "_edit_last_at", None)
+        if edit_last_at is not None:
+            edit_last_at.clear()
 
     async def edit(self, message_id: str, call_with_text):
         if self.breaker.probe_in_flight or (self.breaker.state == 'open' and
@@ -479,26 +488,36 @@ class Gateway:
             raise CircuitOpen('outbound circuit is open')
         item = self._edits.get(message_id)
         if item is None:
-            item = self._edits[message_id] = _Edit(call_with_text)
+            item = self._edits[message_id] = _Edit(
+                call_with_text, last_at=self._edit_last_at.get(message_id, float('-inf')))
         item.call = call_with_text
         if item.task is None or item.task.done():
             async def flush():
-                delay = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
-                if delay > 0:
-                    await self.sleep(delay)
-                while True:
-                    call = item.call
-                    async def transmit():
-                        # Rate/slot waits must not shorten the interval between actual edits.
-                        remaining = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
-                        if remaining > 0:
-                            await self.sleep(remaining)
-                        item.last_at = self.clock()
-                        return await call()
-                    result = await self.write(WriteKind.EDIT, transmit)
-                    if item.call is call:
-                        return result
-                    await self.sleep(max(0, self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)))
+                try:
+                    delay = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
+                    if delay > 0:
+                        await self.sleep(delay)
+                    while True:
+                        call = item.call
+                        async def transmit():
+                            # Rate/slot waits must not shorten the interval between actual edits.
+                            remaining = self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)
+                            if remaining > 0:
+                                await self.sleep(remaining)
+                            item.last_at = self.clock()
+                            return await call()
+                        result = await self.write(WriteKind.EDIT, transmit)
+                        if item.call is call:
+                            return result
+                        await self.sleep(max(0, self.settings()['edit_interval_seconds'] - (self.clock() - item.last_at)))
+                finally:
+                    if item.last_at > float('-inf'):
+                        self._edit_last_at[message_id] = item.last_at
+                        self._edit_last_at.move_to_end(message_id)
+                        while len(self._edit_last_at) > _EDIT_HISTORY_MAX:
+                            self._edit_last_at.popitem(last=False)
+                    if self._edits.get(message_id) is item:
+                        del self._edits[message_id]
             item.task = asyncio.create_task(flush())
         return await asyncio.shield(item.task)
 
@@ -521,6 +540,7 @@ class Outbox:
         self._workers: set[asyncio.Task] = set()
         self._owned_waiters: set[int] = set()
         self._waiters: dict[int, asyncio.Future] = {}
+        self._waiter_reopen_max: dict[int, int] = {}
         self._transport_receipts: dict[str, set[Callable[[], None]]] = {}
         # Commits that must wake the scanner even if send() is cancelled after they land.
         self._rejected_updates: set[asyncio.Task] = set()
@@ -611,6 +631,8 @@ class Outbox:
             future.cancel()
         self._waiters.clear()
         self._owned_waiters.clear()
+        if (reopen_max := getattr(self, '_waiter_reopen_max', None)) is not None:
+            reopen_max.clear()
 
     async def _wake_if_pending(self, call):
         row = await call()
@@ -670,12 +692,24 @@ class Outbox:
         return await self.transport.send(**body)
 
     @staticmethod
-    def _receipt(row):
+    def _is_reopenable_transient_notice(row, max_reopens: int = NOTICE_MAX_REOPENS) -> bool:
+        return (
+            row.get('source') == OutboxSource.NOTICE
+            and row.get('state') == 'failed'
+            and row.get('error_class') == ErrorClass.TRANSIENT
+            and row.get('first_possible_at') is None
+            and int(row.get('reopen_count') or 0) < max_reopens
+        )
+
+    @staticmethod
+    def _receipt(row, *, can_reopen: bool = False, max_reopens: int = NOTICE_MAX_REOPENS):
         if row['state'] == 'superseded':
             return superseded_receipt()
         if row['state'] == 'sent':
+            body = row.get('body')
+            plain_text = isinstance(body, dict) and not body.get('parse_mode')
             return PostReceipt(True, external_ids=(row['external_id'],) if row['external_id'] else (),
-                               outcome=PostOutcome.SENT)
+                               outcome=PostOutcome.SENT, plain_text=plain_text)
         raw_error = row.get('error')
         try:
             detail = json.loads(raw_error) if raw_error else {}
@@ -683,18 +717,24 @@ class Outbox:
             detail = {}
         if not isinstance(detail, dict):
             detail = {}
+        pending = can_reopen and Outbox._is_reopenable_transient_notice(row, max_reopens)
         return PostReceipt(False, error=detail.get('message', raw_error),
                            parent_gone=detail.get('code') in MESSAGE_GONE_CODES,
                            outcome=PostOutcome.REJECTED if row.get('error_class') == ErrorClass.REJECTED
-                           else PostOutcome.UNKNOWN)
+                           else PostOutcome.UNKNOWN,
+                           pending=pending)
 
     async def send(self, kind, chat, body, reply_to, key, source, *, replace_rejected: bool = False,
-                   retry_rejected: bool = False, wait_for_terminal: bool = False, require_persistence: bool = False):
+                   retry_rejected: bool = False, wait_for_terminal: bool = False,
+                   require_persistence: bool = False,
+                   reopen_transient: bool = False, max_reopens: int = NOTICE_MAX_REOPENS):
         if WriteKind(kind) not in {WriteKind.SEND, WriteKind.REPLY}:
             raise ValueError('outbox only accepts sends and replies')
-        OutboxSource(source)
+        source_enum = OutboxSource(source)
         if replace_rejected and self.protocol != OutboundProtocol.TELEGRAM:
             raise ValueError('rejected body replacement is only supported for Telegram')
+        if reopen_transient and (self.protocol != OutboundProtocol.TELEGRAM or source_enum != OutboxSource.NOTICE):
+            raise ValueError('transient reopen is only supported for Telegram notices')
         if not isinstance(key, str) or not 1 <= len(key) <= 50:
             raise ValueError('idempotency key must contain 1 to 50 characters')
         row = dict(channel_id=self.channel_id, idempotency_key=key, kind=kind,
@@ -753,14 +793,24 @@ class Outbox:
             if row is None:
                 return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot verify rejected delivery',
                                    pending=wait_for_terminal)
+        if reopen_transient and self._is_reopenable_transient_notice(row, max_reopens):
+            failed_row = row
+            row = await self._commit_rejected_update(
+                lambda: self.db.reopen_transient_notice(failed_row['id'], max_reopens=max_reopens),
+                failure_log='outbound transient notice reopen failed; keeping notice pending')
+            if row is None:
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='cannot reopen transient notice',
+                                   pending=True)
         if row['state'] in {'sent', 'failed', 'uncertain', 'superseded'}:
-            return self._receipt(row)
+            return self._receipt(row, can_reopen=reopen_transient, max_reopens=max_reopens)
         # Begin the receipt timeout only once the worker is allowed to attempt delivery.
         if self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.channel_id}.outbox.{source}")
         future = self._waiters.setdefault(row['id'], asyncio.get_running_loop().create_future())
         if owner is not None:
             self._owned_waiters.add(row['id'])
+        if reopen_transient:
+            self._waiter_reopen_max[row['id']] = max_reopens
         self._wake.set()
         try:
             if self._task is None:
@@ -773,15 +823,17 @@ class Outbox:
             logger.exception('could not start or read the answer outbox; keeping it in the journal')
             return PostReceipt(False, pending=True)
         if current['state'] in {'sent', 'failed', 'uncertain', 'superseded'} and not future.done():
-            future.set_result(self._receipt(current))
+            future.set_result(self._receipt(current, can_reopen=reopen_transient, max_reopens=max_reopens))
             self._waiters.pop(row['id'], None)
             self._owned_waiters.discard(row['id'])
+            self._waiter_reopen_max.pop(row['id'], None)
         if wait_for_terminal:
             return await asyncio.shield(future)
         try:
             return await asyncio.wait_for(asyncio.shield(future), SEND_WAIT_SECONDS)
         except asyncio.TimeoutError:
-            return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='outbound delivery is still pending')
+            return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='outbound delivery is still pending',
+                               pending=reopen_transient)
 
     async def _run(self):
         while True:
@@ -1009,7 +1061,13 @@ class Outbox:
                     row.get('source') == OutboxSource.ANSWER and row['attempts'] > MAX_RETRIES)):
                 await self._persist(lambda: self.db.mark_uncertain(row['id'], error, **claim))
             elif error_class == ErrorClass.REJECTED or row['attempts'] > MAX_RETRIES:
-                await self._persist(lambda: self.db.mark_failed(row['id'], error_class, error, **claim))
+                clear_possible = (
+                    self.protocol == OutboundProtocol.TELEGRAM
+                    and error_class in (ErrorClass.TRANSIENT, ErrorClass.REJECTED, ErrorClass.RATE_LIMITED)
+                )
+                await self._persist(lambda: self.db.mark_failed(
+                    row['id'], error_class, error, **claim,
+                    **({'clear_possible': True} if clear_possible else {})))
             else:
                 self.gateway.record_backoff()
                 delay = backoff(row['attempts'], retry_after)
@@ -1027,6 +1085,21 @@ class Outbox:
         current = await self._persist(lambda: self.db.get(row['id']))
         if current['state'] in {'sent', 'failed', 'uncertain', 'superseded'}:
             self._owned_waiters.discard(row['id'])
+            max_reopens = getattr(self, '_waiter_reopen_max', {}).pop(row['id'], NOTICE_MAX_REOPENS)
+            is_telegram_notice = (
+                self.protocol == OutboundProtocol.TELEGRAM
+                and current.get('source') == OutboxSource.NOTICE
+            )
+            if (is_telegram_notice
+                    and current['state'] == 'failed'
+                    and current.get('error_class') == ErrorClass.TRANSIENT
+                    and current.get('first_possible_at') is None
+                    and int(current.get('reopen_count') or 0) >= max_reopens):
+                logger.warning(
+                    '%s: telegram notice outbox row %s (key=%s) exhausted %d reopens and will not be retried: %s',
+                    self.channel_id, current['id'], current['idempotency_key'],
+                    current['reopen_count'], current.get('error'),
+                )
             future = self._waiters.pop(row['id'], None)
             if future is not None and not future.done():
-                future.set_result(self._receipt(current))
+                future.set_result(self._receipt(current, can_reopen=is_telegram_notice, max_reopens=max_reopens))

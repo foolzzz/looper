@@ -321,6 +321,10 @@ def test_explicit_off_matches_each_frozen_item(monkeypatch, agent_db, tmp_path):
     assert [envelope["metadata"].pop("proactive")
             for envelope in actual["manager_completion_failed"]["envelopes"]] == [
         {"source": "task_notice", "source_ref": "synthetic-task", "manager_id": "manager"}]
+    # Web reply turns emit initial capabilities on turn start without changing failure handling.
+    turn_started = actual["manager_user_failed"]["envelopes"].pop(0)
+    assert turn_started["message_type"] == "status_update"
+    assert turn_started["payload"] == {"turn_started": {"can_stop": False, "can_steer": False}}
     assert actual.keys() == expected["items"].keys()
     for item, fields in expected["items"].items():
         assert actual[item].keys() == fields.keys(), item

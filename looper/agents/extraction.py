@@ -68,13 +68,14 @@ GROUP_LABEL = " · 全部消息"
 GROUP_REQUESTS_NOTE = """\
 ## Requests in group chats
 For chats marked 全部消息, messages that @-mention the user or were sent by the user still follow the scope
-above and all enabled Intent types. Only the other human messages use the following group rule instead of
-the user-only scope and type guidance above. Recognize development requests and bug reports in those messages
-regardless of whom they address (the group, a team, a named person, or nobody) and whether someone has accepted
-the work. Acceptance does not cancel the original request; do not make a separate intent for the acceptance.
-Use dev_task for a concrete requirement, change, scenario needing support or access request. Use bug_triage
-for reported broken behaviour, errors or incorrect data. A one-line bug report counts even with an @-mention
-of someone else, no explicit request to investigate, no detail and no link.
+above and all enabled Intent types (do not create an intent when the user (用户本人) volunteers for, claims, or
+states they are already taking on an alert or work themselves). Only the other human messages use the following
+group rule instead of the user-only scope and type guidance above. Recognize development requests and bug reports
+in those messages regardless of whom they address (the group, a team, a named person, or nobody) and whether
+someone has accepted the work. Acceptance does not cancel the original request; do not make a separate intent for
+the acceptance. Use dev_task for a concrete requirement, change, scenario needing support or access request. Use
+bug_triage for reported broken behaviour, errors or incorrect data. A one-line bug report counts even with an
+@-mention of someone else, no explicit request to investigate, no detail and no link.
 Exclude small talk, Q&A answers, agreement or echoes, and follow-ups, status updates or decisions with no new
 request or bug report. Merge messages raising the same matter into one intent with all their sources, or use
 same_as for a recent intent about that matter."""
@@ -111,8 +112,10 @@ INTENTS_INSTRUCTIONS = """\
 From the user's messages, find the things the user may need to act on, of the types listed below: something they
 are asked to do, or agreed to do, and alerts from the listed alert bots. Each m message was sent to the user in a
 direct chat, @-mentions the user in a group, was sent by the user, or comes from a listed alert bot. A message about
-someone else's work, an idea in passing or a question already answered is not one. Write the title and the summary
-in the language of the messages: what is asked, by whom, with the evidence given."""
+someone else's work, an idea in passing or a question already answered is not one. A message sent by the user
+(用户本人) claiming an alert or stating they are taking on or already handling work themselves (for example "I'll take
+this" / "我来看") is self-owned work, not an intent to raise for confirmation. Write the title and the summary in the
+language of the messages: what is asked, by whom, with the evidence given."""
 
 _REPLY_HEAD = """\
 ## Your reply

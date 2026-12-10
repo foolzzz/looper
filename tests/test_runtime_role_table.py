@@ -19,7 +19,7 @@ from looper.agents.agent_settings import AgentType
 from looper.agents.model_uses import _role_reasons
 from looper.agents.profile_registry import RegistryError, check_roles, servable_roles
 
-OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
+OPENED_ON_DSH = {"outbound_check", "memory_draft", "memory_retro", "processor", "leads_check", "chat_router"}
 # The second exception: the CLI path of DSH does not serve the task Manager (only the runner path does, see
 # ``test_the_runner_path_serves_the_task_manager_and_the_cli_path_does_not``).
 CLOSED_ON_DSH = {"task_manager"}
@@ -31,6 +31,7 @@ BEFORE = {
         "servable": ['reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_no_tools']),
         "explorer": ("Agent Profile 'p' cannot run the explorer: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'read_only_not_enforced']),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_no_tools']),
         "manager": ("Agent Profile 'p' cannot run the manager: the ACP reviewer (pilot) runtime runs only the reviewer", ['runtime_excludes_role', 'runtime_lacks_resident_session', 'runtime_lacks_role_capabilities']),
@@ -47,6 +48,7 @@ BEFORE = {
         "servable": ['worker', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'agy' (Agy) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'agy' (Agy) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'agy' (Agy) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": ("Agent Profile 'p' cannot run the explorer: its runtime cannot enforce read-only exploration", ['read_only_not_enforced']),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'agy' (Agy) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": ("Agent Profile 'p' cannot run the manager: its runtime 'agy' (Agy) lacks resident_session, resume, which a manager needs (resident_session, resume)", ['runtime_lacks_resident_session', 'runtime_lacks_resume']),
@@ -63,6 +65,7 @@ BEFORE = {
         "servable": ['manager'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_no_tools', 'runtime_lacks_role_capabilities']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_no_tools', 'runtime_lacks_role_capabilities']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_no_tools', 'runtime_lacks_role_capabilities']),
         "explorer": ("Agent Profile 'p' cannot run the explorer: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_role_capabilities', 'read_only_not_enforced']),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_no_tools', 'runtime_lacks_role_capabilities']),
         "manager": (None, []),
@@ -76,9 +79,10 @@ BEFORE = {
         "worker": ("Agent Profile 'p' cannot run the worker: the Model API (SDK) runtime runs only the manager", ['runtime_excludes_role', 'runtime_lacks_role_capabilities']),
     },
     "claude-code": {
-        "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer', 'processor', 'advisor', 'advice_check', 'leads_check', 'outbound_check', 'memory_draft', 'memory_retro'],
+        "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer', 'processor', 'advisor', 'advice_check', 'leads_check', 'outbound_check', 'memory_draft', 'memory_retro', 'chat_router'],
         "advice_check": (None, []),
         "advisor": (None, []),
+        "chat_router": (None, []),
         "explorer": (None, []),
         "leads_check": (None, []),
         "manager": (None, []),
@@ -95,6 +99,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'coco' (Coco (TRAE CLI)) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'coco' (Coco (TRAE CLI)) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'coco' (Coco (TRAE CLI)) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'coco' (Coco (TRAE CLI)) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),
@@ -111,6 +116,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'codex' (Codex) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'codex' (Codex) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'codex' (Codex) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'codex' (Codex) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),
@@ -127,6 +133,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'cursor-agent' (Cursor Agent) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'cursor-agent' (Cursor Agent) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'cursor-agent' (Cursor Agent) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": ("Agent Profile 'p' cannot run the explorer: its runtime cannot enforce read-only exploration", ['read_only_not_enforced']),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'cursor-agent' (Cursor Agent) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),
@@ -143,6 +150,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer', 'advisor', 'advice_check'],
         "advice_check": (None, []),
         "advisor": (None, []),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: the DSH runtime runs only the advice_check, advisor, explorer, manager, planner, reviewer, task_manager, worker", ['runtime_excludes_role']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: the DSH runtime runs only the advice_check, advisor, explorer, manager, planner, reviewer, task_manager, worker", ['runtime_excludes_role']),
         "manager": (None, []),
@@ -159,6 +167,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'grok' (Grok) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'grok' (Grok) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'grok' (Grok) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'grok' (Grok) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),
@@ -175,6 +184,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'omp' (OMP) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'omp' (OMP) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'omp' (OMP) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'omp' (OMP) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),
@@ -191,6 +201,7 @@ BEFORE = {
         "servable": ['manager', 'planner', 'worker', 'explorer', 'reviewer'],
         "advice_check": ("Agent Profile 'p' cannot run the advice_check: its runtime 'pi' (pi) lacks no_tools, which a advice_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "advisor": ("Agent Profile 'p' cannot run the advisor: its runtime 'pi' (pi) lacks no_tools, which a advisor needs (no_tools, run)", ['runtime_lacks_no_tools']),
+        "chat_router": ("Agent Profile 'p' cannot run the chat_router: its runtime 'pi' (pi) lacks no_tools, which a chat_router needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "explorer": (None, []),
         "leads_check": ("Agent Profile 'p' cannot run the leads_check: its runtime 'pi' (pi) lacks no_tools, which a leads_check needs (no_tools, run)", ['runtime_lacks_no_tools']),
         "manager": (None, []),

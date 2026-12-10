@@ -37,6 +37,12 @@ describe("Chat settings", () => {
   let puts: unknown[];
   let outbound: boolean;
   let outboundError: boolean;
+  let midTurnInput: boolean;
+  let midTurnOnDemand: boolean;
+  let midTurnError: boolean;
+  let midTurnInputUpdateError: boolean;
+  let midTurnSteerUpdateError: boolean;
+  let midTurnPuts: { operation: string; body: Record<string, unknown> }[];
   let metrics = false;
   let metricsError = false;
   let metricsPuts: unknown[];
@@ -55,6 +61,12 @@ describe("Chat settings", () => {
     puts = [];
     outbound = false;
     outboundError = false;
+    midTurnInput = false;
+    midTurnOnDemand = false;
+    midTurnError = false;
+    midTurnInputUpdateError = false;
+    midTurnSteerUpdateError = false;
+    midTurnPuts = [];
     metrics = false;
     metricsError = false;
     metricsPuts = [];
@@ -72,6 +84,30 @@ describe("Chat settings", () => {
           outbound = body.outbound_enabled;
         }
         return Response.json({ status: "ok", result: { outbound_enabled: outbound, send_qps: 5, write_qps: 15, edit_interval_seconds: 1, max_in_flight: 4 } });
+      }
+      if (path.startsWith("/api/v1/mid_turn_input/")) {
+        if (midTurnError) return Response.json({ status: "error", error: { code: "unavailable", message: "mid-turn unavailable" } }, { status: 503 });
+        if (path.endsWith("/update")) {
+          const body = JSON.parse(String(init?.body));
+          midTurnPuts.push({ operation: "mid_turn_input.update", body });
+          if (midTurnInputUpdateError) {
+            return Response.json({ status: "error", error: { code: "unavailable", message: "input save failed" } }, { status: 503 });
+          }
+          midTurnInput = Boolean(body.enabled);
+        }
+        return Response.json({ status: "ok", result: { enabled: midTurnInput } });
+      }
+      if (path.startsWith("/api/v1/mid_turn_steer/")) {
+        if (midTurnError) return Response.json({ status: "error", error: { code: "unavailable", message: "mid-turn unavailable" } }, { status: 503 });
+        if (path.endsWith("/update")) {
+          const body = JSON.parse(String(init?.body));
+          midTurnPuts.push({ operation: "mid_turn_steer.update", body });
+          if (midTurnSteerUpdateError) {
+            return Response.json({ status: "error", error: { code: "unavailable", message: "steer save failed" } }, { status: 503 });
+          }
+          midTurnOnDemand = Boolean(body.on_demand);
+        }
+        return Response.json({ status: "ok", result: { on_demand: midTurnOnDemand } });
       }
       if (path.startsWith("/api/v1/manager_metrics_settings/")) {
         if (path.endsWith("/update")) {
@@ -191,11 +227,11 @@ describe("Chat settings", () => {
     expect(container.querySelector("[role=alert]")?.textContent).toContain("Save failed");
   });
 
-  it("shows Stop off with an experimental note, and turns it on", async () => {
+  it("shows Stop with its default-on note, and toggles it", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const box = container.querySelector("input[type=checkbox]") as HTMLInputElement;
     expect(box.checked).toBe(false);
-    expect(container.textContent).toContain("Experimental");
+    expect(container.textContent).toContain("On by default");
     await act(async () => box.click());
     expect(puts).toEqual([{ stop_enabled: true }]);
     expect((container.querySelector("input[type=checkbox]") as HTMLInputElement).checked).toBe(true);
@@ -426,7 +462,8 @@ describe("Chat settings", () => {
     const name = container.querySelector('input[placeholder="管家"]') as HTMLInputElement;
     expect(container.textContent).toContain("管家人格");
     expect(container.textContent).toContain("合计 0/600");
-    expect(container.textContent).toContain("可保存默认管家的人格设置；目前尚未用于提示词，后续接入后生效。");
+    expect(container.textContent).toContain("设置默认管家的称呼、语气与备注；保存后会随对话上下文生效");
+    expect(container.textContent).not.toContain("目前尚未用于提示词");
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "管家");
       name.dispatchEvent(new Event("input", { bubbles: true }));
@@ -508,5 +545,64 @@ describe("Chat settings", () => {
     await act(async () => button("Restore default").click());
     expect(routingPuts).toEqual([{ max_resident: 5 }, { max_resident: null }]);
     expect(input.value).toBe("2");
+  });
+
+  it("reads and updates mid-turn input mode across off, on_demand and all via dedicated v1 ops", async () => {
+    await act(async () => root.render(<ChatSettingsSection />));
+    const select = () => container.querySelector("select[aria-label='Mid-turn input']") as HTMLSelectElement;
+    const choose = async (value: string) => act(async () => {
+      select().value = value;
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(select().value).toBe("off");
+    await choose("on_demand");
+    expect(midTurnPuts).toEqual([{ operation: "mid_turn_steer.update", body: { on_demand: true } }]);
+    expect(select().value).toBe("on_demand");
+    await choose("all");
+    expect(midTurnPuts.slice(1)).toEqual([
+      { operation: "mid_turn_input.update", body: { enabled: true } },
+      { operation: "mid_turn_steer.update", body: { on_demand: false } },
+    ]);
+    expect(select().value).toBe("all");
+    await choose("on_demand");
+    expect(midTurnPuts.slice(3)).toEqual([
+      { operation: "mid_turn_steer.update", body: { on_demand: true } },
+      { operation: "mid_turn_input.update", body: { enabled: false } },
+    ]);
+    expect(select().value).toBe("on_demand");
+    await choose("off");
+    expect(midTurnPuts.slice(5)).toEqual([{ operation: "mid_turn_steer.update", body: { on_demand: false } }]);
+    expect(select().value).toBe("off");
+    expect(puts).toEqual([]);
+  });
+
+  it("keeps chat settings usable when mid-turn settings fail to load and retries them alone", async () => {
+    midTurnError = true;
+    await act(async () => root.render(<ChatSettingsSection />));
+    expect(container.querySelector("select[aria-label='Mid-turn input']")).toBeNull();
+    expect(container.textContent).toContain("mid-turn unavailable");
+    const before = vi.mocked(fetch).mock.calls.length;
+    midTurnError = false;
+    const retry = [...container.querySelectorAll("button")].find((b) => b.textContent === "Retry mid-turn settings")!;
+    await act(async () => retry.click());
+    expect(vi.mocked(fetch).mock.calls.slice(before).map(([url]) => String(url)).sort())
+      .toEqual(["/api/v1/mid_turn_input/get", "/api/v1/mid_turn_steer/get"]);
+    expect((container.querySelector("select[aria-label='Mid-turn input']") as HTMLSelectElement).value).toBe("off");
+  });
+
+  it("preserves persisted mid-turn state and reports an error on partial mode-switch failure", async () => {
+    midTurnInput = true;
+    await act(async () => root.render(<ChatSettingsSection />));
+    const select = () => container.querySelector("select[aria-label='Mid-turn input']") as HTMLSelectElement;
+    expect(select().value).toBe("all");
+    midTurnInputUpdateError = true;
+    await act(async () => {
+      select().value = "on_demand";
+      select().dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(midTurnOnDemand).toBe(true);
+    expect(midTurnInput).toBe(true);
+    expect(select().value).toBe("all");
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("input save failed");
   });
 });

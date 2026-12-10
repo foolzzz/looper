@@ -22,7 +22,8 @@ import time
 
 from looper.db import connection, llm_records, plans, step_attempts, system_settings
 
-from .runner import DEFAULT_OUT_DIR, REPO_ROOT, EvalError, fresh_database, init_repository, running_server
+from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, EvalError, fresh_database, init_repository, register_agent,
+                     running_server, select_agent)
 
 HINT_TAIL = ("); the workspace may hold partial changes from that run. "
              "Check git status and the files you will touch before continuing, and do not repeat external side effects "
@@ -85,7 +86,7 @@ def _audit_entries(path):
     return _json_lines(path) if path.exists() else None
 
 
-async def _seed(url, work, *, enabled, model, budget, scenario="same_attempt"):
+async def _seed(url, work, *, enabled, model, budget, scenario="same_attempt", seed_profile=True):
     db = await connection.init_pool(url)
     try:
         await connection.ensure_schema(db)
@@ -105,11 +106,12 @@ async def _seed(url, work, *, enabled, model, budget, scenario="same_attempt"):
             old = await llm_records.start_record(agent_id="worker-before", task_id=TASK, pool=db)
             await step_attempts.worker_started(attempt, old, None, pool=db)
             await llm_records.end_record_interrupted(old, "not_adopted", pool=db)
-        await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) "
-                         "SELECT 'eval-worker','eval/worker','rt-claude-code',id FROM llm_models "
-                         "WHERE provider_id='prov-claude-subscription' AND name=$1 AND protocol='anthropic-messages'", model)
-        await db.execute("INSERT INTO agent_setting_layers(scope,role,profile_id,run_budget_usd) "
-                         "VALUES ('role','worker','eval-worker',$1)", budget)
+        if seed_profile:
+            await db.execute("INSERT INTO agent_profiles(id,name,runtime_id,model_id) "
+                             "SELECT 'eval-worker','eval/worker','rt-claude-code',id FROM llm_models "
+                             "WHERE provider_id='prov-claude-subscription' AND name=$1 AND protocol='anthropic-messages'", model)
+            await db.execute("INSERT INTO agent_setting_layers(scope,role,profile_id,run_budget_usd) "
+                             "VALUES ('role','worker','eval-worker',$1)", budget)
         return old, attempt
     finally:
         await connection.close_pool()
@@ -300,10 +302,10 @@ def _wait_for(condition, deadline, what):
         time.sleep(0.2)
 
 
-def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path, fixture, scenario="same_attempt"):
+def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, events_path, fixture, scenario="same_attempt",
+         agent=None, register=None):
     restart = scenario == "restart"
     work = _prepare(root, fixture, published=not restart)
-    old, attempt = asyncio.run(_seed(url, work, enabled=enabled, model=model, budget=budget, scenario=scenario))
     bin_dir = root / "bin"
     bin_dir.mkdir()
     for name in ("python", "python3"):
@@ -322,6 +324,15 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
     home = root / "home" if mode == "fake" else None
     if home:
         home.mkdir()
+    custom_agent = agent is not None or register is not None
+    if custom_agent:
+        with running_server(database_url=url, runtime_root=root / "runtime-setup", bin_dir=bin_dir, home=home,
+                            log_path=root / "setup.server.log",
+                            env={"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}) as api:
+            named = register_agent(api, register)["name"] if register is not None else agent
+            select_agent(api, agent=named, model=None, run_budget_usd=budget)
+    old, attempt = asyncio.run(_seed(url, work, enabled=enabled, model=model, budget=budget, scenario=scenario,
+                                     seed_profile=not custom_agent))
     with running_server(database_url=url, runtime_root=root / "runtime", bin_dir=bin_dir, home=home, log_path=log,
                         env={"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}) as api:
         deadline = time.monotonic() + timeout
@@ -378,10 +389,12 @@ def _arm(root, url, *, mode, enabled, model, budget, claude, timeout, log, event
             "cost_usd": sum(float(record["cost_usd"] or 0) for record in records)}
 
 
-def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None, case_budget_usd=None,
-        claude_bin=None, timeout=180, scenario="same_attempt"):
+def run(*, mode, admin_url, out_dir, model="sonnet", agent=None, register=None, reps=1, total_cap_usd=None,
+        case_budget_usd=None, claude_bin=None, timeout=180, scenario="same_attempt"):
     if mode not in ("fake", "real") or reps < 1 or scenario not in SCENARIOS:
         raise EvalError("mode must be fake/real, reps must be positive and the scenario known")
+    if agent and register is not None:
+        raise EvalError("--agent and --register-agent cannot be combined")
     named = SCENARIOS[scenario]
     if mode == "real":
         for name, value in (("total cap", total_cap_usd), ("case budget", case_budget_usd)):
@@ -390,7 +403,7 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
         if total_cap_usd < 2 * reps * case_budget_usd:
             raise EvalError("total cap must reserve the case budget for both arms of every repetition")
         claude_bin = shutil.which(str(claude_bin or "claude"))
-        if not claude_bin:
+        if not claude_bin and not agent and register is None:
             raise EvalError("real mode needs an installed Claude Code executable")
     out_dir = Path(out_dir).resolve()
     if mode == "real" and out_dir.is_relative_to(REPO_ROOT):
@@ -398,10 +411,11 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
     out_dir.mkdir(parents=True, exist_ok=True)
     rows, pairs = [], []
     path = out_dir / named["file"]
+    agent_name = agent or (register.get("agent", {}).get("name") if register else None)
 
     def checkpoint(error=None):
-        path.write_text(json.dumps({"case": named["case"], "mode": mode, "model": model, "reps": reps,
-            "runs": rows, "pairs": pairs, "outcome": "error" if error else "running",
+        path.write_text(json.dumps({"case": named["case"], "mode": mode, "model": model, "agent": agent_name,
+            "reps": reps, "runs": rows, "pairs": pairs, "outcome": "error" if error else "running",
             "aborted": str(error) if error else None, "cost_usd": sum(row["cost_usd"] for row in rows),
             "cost_coverage": "completed arms only; a failed arm may have unreported charges"}, indent=2) + "\n")
 
@@ -425,7 +439,7 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
                         row = _arm(root, url, mode=mode, enabled=enabled, model=model, budget=case_budget_usd,
                                    claude=claude_bin, timeout=timeout, log=out_dir / f"{rep}-{arm}.server.log",
                                    events_path=out_dir / "runtime" / f"{rep}-{arm}.events.jsonl", fixture=fixture,
-                                   scenario=scenario)
+                                   scenario=scenario, agent=agent, register=register)
                 except BaseException as exc:
                     checkpoint(exc)
                     raise
@@ -439,8 +453,8 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
             pairs.append({"rep": rep, **comparison, "diff": diff_path.name})
     summary = {arm: {"passed": sum(row["outcome"] == "pass" for row in rows if row["arm"] == arm), "total": reps}
                for arm in ("baseline", "treatment")}
-    result = {"case": named["case"], "mode": mode, "model": model, "reps": reps, "runs": rows, "pairs": pairs,
-              "summary": summary,
+    result = {"case": named["case"], "mode": mode, "model": model, "agent": agent_name, "reps": reps, "runs": rows,
+              "pairs": pairs, "summary": summary,
               "pass_rate_delta": (summary["treatment"]["passed"] - summary["baseline"]["passed"]) / reps,
               "input_scope": "Looper launch inputs: actual CLI system/user prompts, arguments, cwd and init tools; not provider request bodies",
               "total_cap_usd": total_cap_usd, "case_budget_usd": case_budget_usd,
@@ -451,11 +465,15 @@ def run(*, mode, admin_url, out_dir, model="sonnet", reps=1, total_cap_usd=None,
     return result, path
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["fake", "real"], default="fake")
     parser.add_argument("--pg-url", required=True, help="Disposable PostgreSQL server admin URL")
-    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--model", default="sonnet",
+                        help="Claude Code model (ignored with --agent or --register-agent)")
+    parser.add_argument("--agent", help="every role runs this registered agent, by name, instead")
+    parser.add_argument("--register-agent", type=Path, metavar="SPEC.json",
+                        help="register an agent from SPEC.json (runtime, provider, model, agent) and run every role on it")
     parser.add_argument("--reps", type=int, default=1)
     parser.add_argument("--total-cap-usd", type=float)
     parser.add_argument("--case-budget-usd", type=float)
@@ -464,9 +482,18 @@ def main():
     parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="same_attempt",
                         help="same_attempt: re-dispatch after a server restart; restart: operator stop, then restart")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR / "worker-interrupted")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.agent and args.register_agent:
+        parser.error("--agent and --register-agent cannot be combined")
+    register = json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None
     try:
-        result, path = run(mode=args.mode, admin_url=args.pg_url, out_dir=args.out_dir, model=args.model, reps=args.reps,
+        result, path = run(mode=args.mode, admin_url=args.pg_url, out_dir=args.out_dir, model=args.model,
+                           agent=args.agent, register=register, reps=args.reps,
                            total_cap_usd=args.total_cap_usd, case_budget_usd=args.case_budget_usd,
                            claude_bin=args.claude_bin, timeout=args.timeout, scenario=args.scenario)
     except EvalError as exc:

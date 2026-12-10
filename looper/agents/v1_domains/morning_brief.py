@@ -1,16 +1,24 @@
 """The morning brief's switches (``morning_brief.enabled``, ``morning_brief.time``, ``morning_brief.cutoff``,
 ``morning_brief.task_sections``): operator-only, separate from the chat settings clients see."""
 
-from .. import chat_settings
+from .. import chat_settings, morning_brief as brief_service
 from ..action_levels import ActionLevel
-from ..api_v1 import Operation, _BOOL, _object
+from ..api_v1 import Operation, _BOOL, _STR, _array, _object
 
 _TIME = {"type": ["string", "null"], "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"}
+_DELIVERY_TARGET = _object({"channel_id": _STR, "channel_type": _STR, "name": _STR}, closed=True)
+_DELIVERY = _object({
+    "ready": _BOOL,
+    "targets": _array(_DELIVERY_TARGET),
+    "missing_operator_ids": _array(_DELIVERY_TARGET),
+}, closed=True)
 VIEW = _object({"enabled": _BOOL, "time": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
                 "cutoff": {"oneOf": [{"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
                                      _object({"kind": {"const": "end_of_day"}}, closed=True)]},
                 "cutoff_source": {"type": "string", "enum": ["stored", "derived"]},
-                "task_sections": _BOOL},
+                "task_sections": _BOOL,
+                "delivery": _DELIVERY},
+               required=["enabled", "time", "cutoff", "cutoff_source", "task_sections"],
                closed=True)
 RESULTS = {}
 OPERATIONS = (
@@ -54,11 +62,16 @@ async def impact(server, operation, arguments, principal, headers):
                "The morning brief stops; nothing is sent for it."))
 
 
+async def _with_delivery(view: dict) -> dict:
+    status = await brief_service.delivery_status()
+    return {**view, "delivery": status} if status is not None else view
+
+
 async def run(server, operation, arguments, principal, headers):
     if operation.operation_id == "morning_brief.get":
-        return chat_settings.morning_brief_view()
+        return await _with_delivery(chat_settings.morning_brief_view())
     try:
-        return await chat_settings.update_morning_brief(arguments)
+        return await _with_delivery(await chat_settings.update_morning_brief(arguments))
     except ValueError as exc:
         from ..ops import ErrorCode, OpError
 

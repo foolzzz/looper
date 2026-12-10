@@ -51,14 +51,28 @@ def _frozen(items: list[tuple[str, Any]], baseline: dict[str, Any], root: Path) 
             "each": {name: _digest(current[name], root) if name in current else None for name in baseline["each"]}}
 
 
-def surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default") -> dict[str, Any]:
+def surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default",
+             omitted_tools: frozenset[str] = frozenset()) -> dict[str, Any]:
     """The current bytes of what ``BASELINE`` froze, from a turn's tool listing and system prompt; ``variant`` names
     the system prompt (``default``, or ``stable_context`` with the stable context switch on)."""
-    return {"tools": _frozen([(tool["name"], tool) for tool in tools], BASELINE["tools"], root),
+    expected_tools = BASELINE["tools"]
+    if omitted_tools:
+        expected_tools = {
+            "order": [name for name in expected_tools["order"] if name not in omitted_tools],
+            "each": {name: digest for name, digest in expected_tools["each"].items() if name not in omitted_tools},
+        }
+    return {"tools": _frozen([(tool["name"], tool) for tool in tools], expected_tools, root),
             "system": _frozen(sections(system), BASELINE["system"][variant], root)}
 
 
-def assert_main_surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default") -> None:
+def assert_main_surfaces(tools: list[dict[str, Any]], system: str, root: Path, *, variant: str = "default",
+                         omitted_tools: frozenset[str] = frozenset()) -> None:
     """The existing tools and system prompt sections are main's, byte for byte and in main's order."""
-    assert surfaces(tools, system, root, variant=variant) == {
-        "tools": BASELINE["tools"], "system": BASELINE["system"][variant]}
+    expected_tools = BASELINE["tools"]
+    if omitted_tools:
+        expected_tools = {
+            "order": [name for name in expected_tools["order"] if name not in omitted_tools],
+            "each": {name: digest for name, digest in expected_tools["each"].items() if name not in omitted_tools},
+        }
+    assert surfaces(tools, system, root, variant=variant, omitted_tools=omitted_tools) == {
+        "tools": expected_tools, "system": BASELINE["system"][variant]}

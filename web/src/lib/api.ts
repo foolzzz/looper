@@ -11,7 +11,15 @@ export interface SystemStatus {
   checks: SelfCheck[];
   /** True for a browser session (password or sign-in link), which can sign out. */
   can_sign_out: boolean;
-  drain?: { phase: "serving" | "draining" | "drained" };
+  drain?: {
+    phase: "serving" | "draining" | "drained";
+    scope?: "turns" | "runs" | null;
+    waiting?: {
+      runs?: unknown[];
+      manager_turns?: string[];
+      planner_turns?: string[];
+    };
+  };
   turn_binding?: TurnBindingStatus;
   managers?: { id: string; name: string; running: boolean; busy: boolean; healthy: boolean;
     sync: "pending" | "ok"; sync_error?: string; turn_binding: TurnBindingStatus }[];
@@ -615,9 +623,6 @@ export async function sendChat(
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
-
-/** How a Manager reply ended (the `outcome` of `answer.final`). */
-export type ChatReplyOutcome = "answered" | "failed" | "stopped" | "confirm";
 
 /** The Manager's running turn for a chat. */
 export interface ChatTurn {
@@ -1367,12 +1372,6 @@ export async function fetchProjects(): Promise<Project[]> {
   return (await fetchProjectsList()).projects;
 }
 
-export async function fetchAcceptanceChecks(projectId: string): Promise<AcceptanceChecksSettings> {
-  const result = await callV1<AcceptanceChecksSettings>("/api/v1/acceptance_checks/get", { project_id: projectId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
-}
-
 export async function updateAcceptanceChecks(projectId: string, mode: AcceptanceChecksMode): Promise<AcceptanceChecksSettings> {
   const result = await callV1<AcceptanceChecksSettings>("/api/v1/acceptance_checks/update",
     { project_id: projectId, acceptance_checks: mode });
@@ -1400,12 +1399,6 @@ export async function updateSandboxExemption(
 
 export type MemoryCloseoutMode = "off" | "on";
 export interface MemoryCloseoutSettings { memory_closeout: MemoryCloseoutMode }
-
-export async function getMemoryCloseout(projectId: string): Promise<MemoryCloseoutSettings> {
-  const result = await callV1<MemoryCloseoutSettings>("/api/v1/memory_closeout/get", { project_id: projectId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
-}
 
 export async function updateMemoryCloseout(projectId: string, mode: MemoryCloseoutMode): Promise<MemoryCloseoutSettings> {
   const result = await callV1<MemoryCloseoutSettings>("/api/v1/memory_closeout/update",
@@ -3437,8 +3430,20 @@ export async function fetchTaskConversation(
   return { events: data.rows, hasMore: data.has_more };
 }
 
+export interface RunModeSelection {
+  outside_mode: boolean;
+  mode_id: string;
+  use_id: string;
+  assigned_profile_id: string | null;
+  chosen_profile_id: string;
+  source: "planner" | "role" | "operator" | "user";
+  runtime_differs: boolean | null;
+  provider_differs: boolean | null;
+}
+
 /** One run of a task as `runs.for_task` answers: no prompts, metadata body or events. */
 export interface TaskRunRow {
+  mode_selection?: RunModeSelection | null;
   id: number;
   role: TaskRole | "explorer";
   agent_id: string;
@@ -3602,6 +3607,7 @@ export interface ProjectInstructionFile {
 export type FailureClass = "quota" | "transient" | "environment" | "judgment";
 
 export interface LlmRecord {
+  mode_selection?: RunModeSelection | null;
   id: number;
   agent_id: string;
   task_id: string | null;
@@ -3737,12 +3743,6 @@ export async function fetchRoleConfigs(): Promise<RoleConfig[]> {
   return result.configs;
 }
 
-export async function fetchRoleConfig(role: string): Promise<RoleConfig> {
-  const result = await callV1<RoleConfig>("/api/v1/roles/get", { role });
-  if ("status" in result) throw new V1Error(202, "unavailable", "Role unexpectedly needs confirmation.");
-  return result;
-}
-
 export async function updateRoleConfig(role: string, fields: Partial<RoleConfig>): Promise<RoleConfig> {
   const result = await callV1<RoleConfig>("/api/v1/roles/update", { role, fields });
   if ("status" in result) throw new V1Error(202, "unavailable", "Role update needs explicit confirmation.");
@@ -3763,6 +3763,7 @@ export async function fetchLlmRecords(params: {
   role?: string;
   limit?: number;
   offset?: number;
+  outside_mode?: boolean;
 }): Promise<LlmRecordSummary[]> {
   const result = await callV1<{ records: LlmRecordSummary[] }>("/api/v1/runs/list", params);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
@@ -3798,6 +3799,7 @@ export interface LlmrecSettings {
     gaps: number;
     gap_reasons: Record<string, number>;
     dropped: number;
+    skipped: number;
     write_errors: number;
   };
 }
@@ -4640,7 +4642,7 @@ export async function deleteAgentProfile(profileId: string): Promise<{ deleted: 
 export type SettingLayer = "builtin" | "system" | "role" | "project" | "role_project";
 /** Where a value came from: a layer, the selected profile itself (its effort), a task's choice of profile, or its
  * Planner's choice of its Workers' or Reviewers' profile, for the rest of the task or for one step. */
-export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager";
+export type SettingSource = SettingLayer | "session" | "profile" | "task" | "planner_task" | "planner_step" | "task_role" | "manager" | "ladder_strong";
 /** The roles a project's agents have: the Manager spans every project. */
 export type ProjectRole = Exclude<AgentRole, "manager">;
 
@@ -4916,7 +4918,7 @@ export type LibraryKind = "plugin" | "skill" | "mcp";
  * or an MCP server) or in a project. */
 export type ItemOrigin = "machine" | "upload" | "git" | "ui" | "project";
 export type AgentRole = "manager" | "planner" | "worker" | "reviewer" | "processor" | "advisor" | "advice_check"
-  | "leads_check" | "outbound_check" | "memory_retro";
+  | "leads_check" | "outbound_check" | "memory_retro" | "chat_router";
 /** The roles whose runs have tools: every role but the processor, which runs with none. */
 export const TOOL_ROLES: readonly AgentRole[] = ["manager", "planner", "worker", "reviewer"];
 /** An install's roles: the built-in ones with tools, and "task_role", the roles a task's Planner defines: such an
@@ -5319,12 +5321,6 @@ export async function fetchChannelConfigs(): Promise<ChannelConfig[]> {
   return result.configs;
 }
 
-export async function fetchChannelConfig(channelId: string): Promise<ChannelConfig> {
-  const result = await callV1<ChannelConfig>("/api/v1/channel_configs/get", { channel_id: channelId });
-  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
-  return result;
-}
-
 export async function updateChannelConfig(
   channelId: string,
   /** `bot_token`: omitted or the mask ("***") keeps the token; null or "" removes it. */
@@ -5663,6 +5659,8 @@ export interface ManagerInfo {
   scope_project_ids: string[];
   task_policy: TaskPolicy;
   idle_timeout_seconds: number;
+  routing_aliases?: string[];
+  routing_hint?: string;
   system_prompt: string | null;
   profile_id: string | null;
   profile_name: string | null;
@@ -5685,6 +5683,8 @@ export interface ManagerFields {
   scope_project_ids?: string[];
   task_policy?: TaskPolicy;
   idle_timeout_seconds?: number;
+  routing_aliases?: string[];
+  routing_hint?: string;
   enabled?: boolean;
 }
 

@@ -29,6 +29,8 @@ import time
 import uuid
 import weakref
 from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -157,12 +159,13 @@ class _Queues:
 
 
 class ResidentPool:
-    """All Managers' residents and reservations, serialized for scoped starts."""
+    """All Managers' residents, reservations and ephemeral side runs, serialized for capped starts."""
 
     def __init__(self) -> None:
         self.routers: weakref.WeakSet[SessionRouter] = weakref.WeakSet()
         self._condition: asyncio.Condition | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._side_runs: dict[str, SessionRouter | None] = {}
         self.waits: deque[tuple[str, float]] = deque(maxlen=256)
 
     @property
@@ -172,13 +175,101 @@ class ResidentPool:
             self._condition, self._loop = asyncio.Condition(), loop
         return self._condition
 
-    def count(self, exclude: ManagerSession) -> int:
-        return sum(1 for router in self.routers for session in router._agent._sessions.values()
-                   if session is not exclude and (session.claude.started or session.key in router._reservations))
+    def side_run_count(self, router: SessionRouter | None = None) -> int:
+        if router is None:
+            return len(self._side_runs)
+        return sum(1 for owner in self._side_runs.values() if owner is router or owner is None)
+
+    def count(self, exclude: ManagerSession | None = None) -> int:
+        sessions = sum(1 for router in self.routers for session in router._agent._sessions.values()
+                       if session is not exclude and (session.claude.started or session.key in router._reservations))
+        return sessions + len(self._side_runs)
 
     async def changed(self) -> None:
         async with self.condition:
             self.condition.notify_all()
+
+    async def _notify_routers(self, router: SessionRouter | None = None) -> None:
+        targets = list(self.routers)
+        if router is not None and router not in targets:
+            targets.append(router)
+        for item in targets:
+            async with item._resident:
+                item._resident.notify_all()
+
+    @asynccontextmanager
+    async def side_run_slot(
+        self,
+        key: str,
+        *,
+        router: SessionRouter | None = None,
+        wait_seconds: float = RESIDENT_WAIT_SECONDS,
+    ) -> AsyncIterator[None]:
+        """Acquire a bounded resident slot for an ephemeral side run (``manager.background`` or ``gate``).
+
+        Evicts the least-recently-active idle non-main session when at or over the cap, waits when busy
+        non-main sessions or other side runs hold the cap, and never deadlocks behind ``MAIN_SESSION`` alone.
+        """
+        from .manager import TurnFailed
+
+        deadline = time.monotonic() + wait_seconds
+        async with self.condition:
+            while True:
+                scoped = ((router is not None and session_routing.scoped(router._agent.agent_id))
+                          or (router is None and any(session_routing.scoped(r._agent.agent_id) for r in self.routers)))
+                if scoped or router is None:
+                    cap = session_routing.max_resident_total()
+                    routers = list(self.routers)
+                    active = self.count(exclude=None)
+                    other_sides = len(self._side_runs)
+                else:
+                    cap = session_routing.max_resident()
+                    routers = [router]
+                    sessions = sum(1 for r in routers for s in r._agent._sessions.values()
+                                   if s.claude.started or s.key in r._reservations)
+                    other_sides = self.side_run_count(router)
+                    active = sessions + other_sides
+                if active < cap:
+                    self._side_runs[key] = router
+                    break
+                victims = sorted(
+                    ((r, s) for r in routers for s in r._agent._sessions.values()
+                     if s.key != MAIN_SESSION and s.claude.started and s.retired is None and r.idle(s)),
+                    key=lambda item: item[1].last_activity,
+                )
+                stopped = False
+                for owner, victim in victims:
+                    if await owner._stop_idle(victim, notify=False):
+                        logger.info("%s: stopped the idle session %s for side run %s",
+                                    owner._agent._log, victim.key, key)
+                        stopped = True
+                        break
+                if stopped:
+                    continue
+                has_non_main = any(
+                    s.key != MAIN_SESSION and (s.claude.started or s.key in r._reservations)
+                    for r in routers for s in r._agent._sessions.values()
+                )
+                if not has_non_main and other_sides == 0:
+                    # Main sessions are never evicted; admit one side run so it cannot deadlock behind main.
+                    self._side_runs[key] = router
+                    break
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(remaining):
+                        await self.condition.wait()
+                except TimeoutError:
+                    logger.warning("side run %s: no resident slot became free within %.0f s", key, wait_seconds)
+                    raise TurnFailed(BUSY_REPLY, "resident_busy") from None
+        try:
+            yield
+        finally:
+            self._side_runs.pop(key, None)
+            async with self.condition:
+                self.condition.notify_all()
+            await self._notify_routers(router)
 
 
 pool = ResidentPool()
@@ -482,7 +573,7 @@ class SessionRouter:
             config = await chat_bindings.scope_config(channel, chat, self._agent.agent_id)
         except Exception as exc:
             raise IdentityUnavailable("cannot read the chat scope") from exc
-        resolved = chat_scopes.resolve(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
+        resolved = chat_scopes.resolve_scope(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
         scope = await self._session_scope(resolved)
         key = SessionKey(SessionKind.GROUP, channel, chat, scope_fingerprint=scope.fingerprint)
         await self.reconcile(channel, chat, config=config, operator_id=operator)
@@ -514,14 +605,14 @@ class SessionRouter:
 
         retired = []
         async with self._reconciling.setdefault((channel_id, chat), asyncio.Lock()):
-            resolutions = [chat_scopes.resolve(sender=None, sender_kind=kind, operator_id=None, config=config)
+            resolutions = [chat_scopes.resolve_scope(sender=None, sender_kind=kind, operator_id=None, config=config)
                            for kind in chat_scopes.PrincipalKind]
             if operator_id:
-                resolutions.append(chat_scopes.resolve(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
+                                                             operator_id=operator_id, config=config))
             for sender, override in config.overrides.items():
-                resolutions.append(chat_scopes.resolve(sender=sender, sender_kind=override.kind,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=sender, sender_kind=override.kind,
+                                                             operator_id=operator_id, config=config))
             reachable = {(await self._session_scope(resolved)).fingerprint for resolved in resolutions}
             try:
                 rows = await manager_sessions.active_for_chat(self._agent.agent_id, channel_id, chat)
@@ -961,7 +1052,8 @@ class SessionRouter:
             while True:
                 others = [s for s in agent._sessions.values() if s is not session
                           and (s.claude.started or s.key in self._reservations)]
-                if len(others) < session_routing.max_resident():
+                side_count = pool.side_run_count(self)
+                if len(others) + side_count < session_routing.max_resident():
                     self._reservations.add(session.key)
                     return
                 idle = sorted((s for s in others if s.key != MAIN_SESSION and self.idle(s)),
@@ -974,7 +1066,7 @@ class SessionRouter:
                 if stopped is not None:
                     logger.info("%s: stopped the idle session %s for %s", agent._log, stopped.key, session.key)
                     continue
-                if session.key == MAIN_SESSION or not any(s.key != MAIN_SESSION for s in others):
+                if session.key == MAIN_SESSION or (not any(s.key != MAIN_SESSION for s in others) and side_count == 0):
                     self._reservations.add(session.key)
                     return  # main never waits; nor does a session when only main holds a process
                 if not told and envelope is not None:
@@ -1036,7 +1128,8 @@ class SessionRouter:
         are woken."""
         started = [s for s in self._agent._sessions.values() if s.claude.started]
         over_cap = (pool.count(exclude=session) >= session_routing.max_resident_total()
-                    if session_routing.scoped(self._agent.agent_id) else len(started) > session_routing.max_resident())
+                    if session_routing.scoped(self._agent.agent_id)
+                    else len(started) + pool.side_run_count(self) > session_routing.max_resident())
         if session.key != MAIN_SESSION and session.claude.started \
                 and over_cap and self.idle(session):
             await self._stop_idle(session, notify=False)

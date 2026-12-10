@@ -27,13 +27,58 @@ class Checkout:
     cwd: Path
 
 
-def _git(directory: Path, *args: str, env: dict[str, str] | None = None) -> str:
+_MAX_SYMLINK_DEPTH = 40
+
+
+def _git(directory: Path, *args: str, env: dict[str, str] | None = None, strip: bool = True) -> str:
     try:
         result = git_safe.run(directory, *args, capture_output=True, text=True, check=True, timeout=30,
                               extra_env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         raise CheckoutError('cannot create explorer checkout') from exc
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
+
+
+def _validate_staged_symlinks(repo: Path, entries: list[str], *, env: dict[str, str]) -> list[str]:
+    """Allow relative symlinks whose resolved target stays strictly inside the checkout root."""
+    symlinks: dict[str, str] = {}
+    for entry in entries:
+        if not entry.startswith('120000 '):
+            continue
+        meta, sep, rel_path = entry.partition('\t')
+        parts = meta.split()
+        if not sep or not rel_path or len(parts) < 2:
+            raise CheckoutError('explorer snapshots cannot contain symbolic links outside the repository')
+        symlinks[rel_path] = _git(repo, 'cat-file', 'blob', parts[1], env=env, strip=False)
+    if not symlinks:
+        return []
+
+    def resolve_inside(base_parts: list[str], link_target: str, depth: int) -> list[str]:
+        if depth > _MAX_SYMLINK_DEPTH:
+            raise CheckoutError('explorer snapshots cannot contain symbolic links with cycles')
+        if not link_target or '\x00' in link_target or link_target.startswith('/') or os.path.isabs(link_target):
+            raise CheckoutError('explorer snapshots cannot contain symbolic links outside the repository')
+        stack = list(base_parts)
+        for part in link_target.split('/'):
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                if not stack:
+                    raise CheckoutError('explorer snapshots cannot contain symbolic links outside the repository')
+                stack.pop()
+                continue
+            stack.append(part)
+            candidate = '/'.join(stack)
+            if candidate in symlinks:
+                stack = resolve_inside(stack[:-1], symlinks[candidate], depth + 1)
+        if stack and stack[0] == '.git':
+            raise CheckoutError('explorer snapshots cannot contain symbolic links into repository metadata')
+        return stack
+
+    for rel_path, link_target in symlinks.items():
+        parent_parts = [part for part in rel_path.split('/')[:-1] if part]
+        resolve_inside(parent_parts, link_target, 0)
+    return list(symlinks)
 
 
 def prepare(work_dir: Path, target: Path) -> Checkout:
@@ -56,14 +101,18 @@ def prepare(work_dir: Path, target: Path) -> Checkout:
             except CheckoutError:
                 _git(repo, 'read-tree', '--empty', env=env)
             _git(repo, 'add', '-A', '--', '.', env=env)
-            # Inspect the staged snapshot before extraction, including dangling
-            # links and links to directories outside the source repository.
-            entries = _git(repo, 'ls-files', '--stage', '-z', env=env).split('\0')
-            if any(entry.startswith('120000 ') for entry in entries):
-                raise CheckoutError('explorer snapshots cannot contain symbolic links')
+            # Inspect the staged snapshot before extraction; allow only internal
+            # relative symlinks that cannot escape the isolated checkout root.
+            entries = _git(repo, 'ls-files', '--stage', '-z', env=env, strip=False).split('\0')
+            symlink_paths = _validate_staged_symlinks(repo, entries, env=env)
             tree = _git(repo, 'write-tree', env=env)
             _git(repo, 'read-tree', tree, env=env)
             _git(repo, 'checkout-index', '--all', f'--prefix={target}{os.sep}', env=env)
+            if symlink_paths:
+                resolved_target = target.resolve()
+                for rel_path in symlink_paths:
+                    if not (target / rel_path).resolve(strict=False).is_relative_to(resolved_target):
+                        raise CheckoutError('explorer snapshots cannot contain symbolic links outside the repository')
         return checkout
     except BaseException:
         remove(checkout)
