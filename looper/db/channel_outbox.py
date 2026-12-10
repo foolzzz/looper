@@ -38,6 +38,7 @@ class State(str, Enum):
 def _current(alias: str) -> str:
     return f"""(({alias}.task_id IS NULL AND {alias}.run_no IS NULL) OR EXISTS (
         SELECT 1 FROM tasks t WHERE t.id={alias}.task_id AND t.run_no={alias}.run_no
+          AND t.status NOT IN ('stopped', 'cancelled')
     ))"""
 
 
@@ -50,12 +51,37 @@ class BindingMismatch(Exception):
 
 
 async def supersede(id: int, *, pool: asyncpg.Pool | None = None) -> bool:
-    """Finish a stale active row without touching receipts that settled before restart."""
+    """Finish a stale active row that has not entered the platform, keeping settled or in-flight receipts."""
     return await (pool or get_pool()).fetchval(f"""
         UPDATE channel_outbox o SET {_STALE_SET}
-        WHERE o.id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+        WHERE o.id=$1
+          AND (o.state='pending' OR (o.state='sending' AND o.first_possible_at IS NULL))
+          AND NOT {_current('o')}
         RETURNING true
         """, id) is True
+
+
+async def cancel_task_run(
+    task_id: str,
+    run_no: int | None = None,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> list[int]:
+    """Retire unsent queued or pre-transport rows for a stopped or superseded task run.
+
+    Confirmed ('sent'), uncertain ('uncertain'), and already-in-flight rows
+    (state='sending' with first_possible_at set) are left untouched so an in-flight
+    platform call lands naturally and records its real receipt.
+    """
+    pool = pool or get_pool()
+    rows = await pool.fetch(f"""
+        UPDATE channel_outbox SET {_STALE_SET}
+        WHERE task_id = $1
+          AND ($2::integer IS NULL OR run_no = $2)
+          AND (state = 'pending' OR (state = 'sending' AND first_possible_at IS NULL))
+        RETURNING id
+        """, task_id, run_no)
+    return [int(r["id"]) for r in rows]
 
 
 async def can_dispatch(id: int, claim_token: UUID, *, pool: asyncpg.Pool | None = None) -> bool:
@@ -88,7 +114,7 @@ async def insert_or_get(row: Mapping[str, Any], *, pool: asyncpg.Pool | None = N
                    CASE WHEN current THEN 'pending' ELSE 'superseded' END,
                    CASE WHEN current THEN NULL ELSE now() END
             FROM (SELECT ($8::text IS NULL AND $9::integer IS NULL) OR EXISTS (
-                SELECT 1 FROM tasks WHERE id=$8 AND run_no=$9
+                SELECT 1 FROM tasks WHERE id=$8 AND run_no=$9 AND status NOT IN ('stopped', 'cancelled')
             ) AS current) binding
             ON CONFLICT (channel_id, idempotency_key) DO NOTHING
             """, row["channel_id"], row["idempotency_key"], Kind(row["kind"]).value, row["chat"],
@@ -214,9 +240,21 @@ async def mark_sending(id: int, *, claim_token: UUID | None = None, pool: asyncp
     return claimed
 
 
-async def _settle(id: int, updates: str, *args, claim_token: UUID | None, pool: asyncpg.Pool | None) -> None:
+async def _settle(
+    id: int,
+    updates: str,
+    *args,
+    claim_token: UUID | None,
+    pool: asyncpg.Pool | None,
+    allow_in_flight_receipt: bool = False,
+) -> None:
     pool = pool or get_pool()
     token = f"${len(args) + 2}"
+    in_flight_clause = (
+        f" OR (o.state='sending' AND o.claim_token={token} AND o.first_possible_at IS NOT NULL)"
+        if allow_in_flight_receipt
+        else ""
+    )
     changed = await pool.execute(f"""
         UPDATE channel_outbox o SET {updates}
         WHERE id=$1 AND state <> 'superseded' AND (
@@ -224,7 +262,7 @@ async def _settle(id: int, updates: str, *args, claim_token: UUID | None, pool: 
             OR ({_current('o')} AND (
                 (o.state='sending' AND o.claim_token={token})
                 OR (o.state='pending' AND {token}::uuid IS NULL)
-            ))
+            )){in_flight_clause}
         )
         """, id, *args, claim_token)
     if changed != "UPDATE 1":
@@ -234,7 +272,7 @@ async def _settle(id: int, updates: str, *args, claim_token: UUID | None, pool: 
 async def mark_sent(id: int, external_id: str | None, *, claim_token: UUID | None = None,
                     pool: asyncpg.Pool | None = None) -> None:
     await _settle(id, "state='sent', external_id=$2, sent_at=now(), error_class=NULL, error=NULL",
-                  external_id, claim_token=claim_token, pool=pool)
+                  external_id, claim_token=claim_token, pool=pool, allow_in_flight_receipt=True)
 
 
 async def retry_later(id: int, at: datetime, error_class: str, error: str, *, clear_possible: bool = False,
@@ -248,13 +286,14 @@ async def mark_failed(id: int, error_class: str, error: str, *, clear_possible: 
                       claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> None:
     await _settle(id, "state='failed', error_class=$2, error=$3, sent_at=NULL, terminal_at=now(), "
                   "first_possible_at=CASE WHEN $4 THEN NULL ELSE first_possible_at END",
-                  error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool)
+                  error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool,
+                  allow_in_flight_receipt=True)
 
 
 async def mark_uncertain(id: int, error: str, *, claim_token: UUID | None = None,
                          pool: asyncpg.Pool | None = None) -> None:
     await _settle(id, "state='uncertain', error_class='unknown', error=$2, sent_at=NULL, terminal_at=now()",
-                  error[:500], claim_token=claim_token, pool=pool)
+                  error[:500], claim_token=claim_token, pool=pool, allow_in_flight_receipt=True)
 
 
 async def mark_attempted(id: int, now: datetime, *, claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> datetime:

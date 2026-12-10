@@ -292,6 +292,9 @@ async def create_task(
         *([origin_session] if origin_session is not None else []),
         real_work, real_space,
     )
+    from ..agents.channels.outbound import clear_task_revocations
+
+    clear_task_revocations(task_id)
     return {"task_id": task_id, "created_at": now.isoformat()}
 
 
@@ -415,6 +418,15 @@ async def update_task_status(
         return False
     if keep_ended and result == "UPDATE 0" and await get_task(task_id, pool=pool):
         return False
+    if status in ("stopped", "cancelled") and result == "UPDATE 1":
+        from ..agents.channels.outbound import revoke_send_authorization
+        from . import channel_outbox
+
+        revoke_send_authorization(task_id, expected_run_no)
+        try:
+            await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
+        except Exception:
+            logger.debug("could not retire outbox rows on status=%s for task %s", status, task_id, exc_info=True)
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
         await _task_ended(task_id)
     return True
@@ -652,13 +664,15 @@ async def reset_task_for_restart(
     False and runs them after committing.
     """
     pool = pool or get_pool()
+    old_run_no: int | None = None
     async with _connection(pool) as conn:
         own = not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
-            row = await conn.fetchrow("SELECT status FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+            row = await conn.fetchrow("SELECT status, run_no FROM tasks WHERE id = $1 FOR UPDATE", task_id)
             if row is None or (expected_status is not None and row["status"] != expected_status):
                 updated = False
             else:
+                old_run_no = row["run_no"]
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
                 if expected_status is None:
@@ -666,6 +680,14 @@ async def reset_task_for_restart(
                 else:
                     result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
                 updated = result == "UPDATE 1"
+                if updated and old_run_no is not None:
+                    from . import channel_outbox
+
+                    await channel_outbox.cancel_task_run(task_id, old_run_no, pool=conn)
+        if updated:
+            from ..agents.channels.outbound import clear_task_stop_revocation
+
+            clear_task_stop_revocation(task_id, previous_run_no=old_run_no)
         if updated and notify and own:
             await _task_ended(task_id)
         return updated

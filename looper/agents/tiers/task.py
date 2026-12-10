@@ -976,6 +976,8 @@ class TaskRouter:
                 return
 
         self._end_planner_token(task_id)
+        cancel_run_no = row.get("run_no") if row is not None else (run_no if run_no is not None else getattr(task, "run_no", None))
+        await self._stop_step("revoke_sends", task_id, self._revoke_send_authorization(task_id, cancel_run_no))
         await self._stop_step("cancel_consults", task_id, self._cancel_room_consults(task_id))
         await self._stop_step("clear_failure_holds", task_id, self._clear_failure_holds(task_id))
         from .. import cost_guard
@@ -1045,6 +1047,9 @@ class TaskRouter:
         # Its Planner's token stops working before the task can show as stopped: a turn still running gets nothing
         # done through it from here on.
         self._end_planner_token(task_id)
+        stop_run_no = (row.get("run_no") if row is not None
+                       else (run_no if run_no is not None else getattr(self._tasks.get(task_id), "run_no", None)))
+        await self._stop_step("revoke_sends", task_id, self._revoke_send_authorization(task_id, stop_run_no))
         await self._stop_step("cancel_consults", task_id, self._cancel_room_consults(task_id))
         # Only the task's own Planner stops it at its model-request limit (``PlannerAgent._stop_at_request_cap``).
         at_request_cap = (envelope.payload.get("fail_kind") == db_tasks.FailKind.PLANNER_REQUEST_CAP.value
@@ -1110,6 +1115,19 @@ class TaskRouter:
         service = failure_handling.get_service()
         if service is not None and service.mode is failures.FailureTyping.ACT:
             await service.cancel_task(task_id)
+
+    @staticmethod
+    async def _revoke_send_authorization(task_id: str, run_no: int | None = None) -> None:
+        """Revoke in-process send authorization and retire unsent outbox rows for a stopped task."""
+        from ...db import channel_outbox as db_channel_outbox
+        from ...db.connection import PoolNotInitializedError
+        from ..channels.outbound import revoke_send_authorization
+
+        revoke_send_authorization(task_id, run_no)
+        try:
+            await db_channel_outbox.cancel_task_run(task_id, run_no)
+        except PoolNotInitializedError:
+            pass
 
     @staticmethod
     async def _clear_network_pause(task_id: str) -> None:

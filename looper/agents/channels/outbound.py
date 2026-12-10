@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import random
+import threading
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable
@@ -60,7 +61,88 @@ _EDIT_HISTORY_MAX = 1000
 # None for ordinary traffic. A body send can reopen only the part it durably recorded as rejected.
 body_post_retry: ContextVar[bool | None] = ContextVar("body_post_retry", default=None)
 body_owner: ContextVar[tuple[str, int] | None] = ContextVar("body_owner", default=None)
+body_deadline: ContextVar[float | None] = ContextVar("body_deadline", default=None)
 _platform_check: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("platform_check", default=None)
+
+# In-process send-authorization revocation and per-task transport-entry handover lock.
+# Serializes the final pre-transport check (e.g. subprocess.Popen) with concurrent stops/restarts.
+_auth_registry_lock = threading.Lock()
+_task_handoff_locks: dict[str, threading.Lock] = {}
+_revoked_runs: set[tuple[str, int]] = set()
+_stopped_tasks: set[str] = set()
+_live_outboxes: WeakSet[Any] = WeakSet()
+
+
+def _task_handoff_lock(task_id: str) -> threading.Lock:
+    with _auth_registry_lock:
+        lock = _task_handoff_locks.get(task_id)
+        if lock is None:
+            lock = _task_handoff_locks[task_id] = threading.Lock()
+        return lock
+
+
+@contextlib.contextmanager
+def send_handoff_lock(owner: tuple[str, int] | None):
+    """Serialize a task-bound transport launch (e.g. subprocess.Popen) against stop/restart revocation."""
+    if owner is None:
+        yield
+        return
+    lock = _task_handoff_lock(owner[0])
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _wake_live_outboxes() -> None:
+    for box in list(_live_outboxes):
+        try:
+            loop = getattr(box, "_loop", None)
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(box._wake.set)
+            else:
+                box._wake.set()
+        except Exception:
+            pass
+
+
+def revoke_send_authorization(task_id: str, run_no: int | None = None) -> None:
+    """Immediately revoke outbound send authorization for ``task_id`` (or its specific ``run_no``).
+
+    Acquires the task's handoff lock so any launch that has not yet entered transport sees the
+    revocation and aborts, while a launch already inside the platform finishes naturally.
+    """
+    with _task_handoff_lock(task_id):
+        with _auth_registry_lock:
+            if run_no is not None:
+                _revoked_runs.add((task_id, int(run_no)))
+            else:
+                _stopped_tasks.add(task_id)
+    _wake_live_outboxes()
+
+
+def clear_task_stop_revocation(task_id: str, *, previous_run_no: int | None = None) -> None:
+    """On restart to a new run: keep ``previous_run_no`` revoked and lift task-wide stop revocation."""
+    with _task_handoff_lock(task_id):
+        with _auth_registry_lock:
+            _stopped_tasks.discard(task_id)
+            if previous_run_no is not None:
+                _revoked_runs.add((task_id, int(previous_run_no)))
+    _wake_live_outboxes()
+
+
+def clear_task_revocations(task_id: str) -> None:
+    """Clear any in-memory revocations for a freshly created task id."""
+    with _task_handoff_lock(task_id):
+        with _auth_registry_lock:
+            _stopped_tasks.discard(task_id)
+            _revoked_runs.difference_update({pair for pair in _revoked_runs if pair[0] == task_id})
+
+
+def is_send_revoked(task_id: str, run_no: int) -> bool:
+    with _auth_registry_lock:
+        return task_id in _stopped_tasks or (task_id, int(run_no)) in _revoked_runs
 
 
 durable_post: ContextVar[bool] = ContextVar("durable_post", default=False)
@@ -95,16 +177,19 @@ async def authorize_send(
     and no outbox claim check is an ordinary message and is always authorized.
     """
     check = _platform_check.get()
+    bound = owner if owner is not None else body_owner.get()
+    if bound is not None and is_send_revoked(*bound):
+        raise SupersededDelivery
     if owner is None and check is not None:
         await check()
         return
-    bound = owner if owner is not None else body_owner.get()
     if bound is None:
         return
     task_id, run_no = bound
     if conn is not None:
         ok = await conn.fetchval(
-            "SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2 FOR SHARE",
+            "SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2 "
+            "AND status NOT IN ('stopped', 'cancelled') FOR SHARE",
             task_id, run_no,
         ) is not None
     else:
@@ -116,12 +201,14 @@ async def authorize_send(
 
 
 @contextlib.contextmanager
-def body_post(*, retry_rejected: bool, owner: tuple[str, int] | None = None):
+def body_post(*, retry_rejected: bool, owner: tuple[str, int] | None = None, deadline: float | None = None):
     token = body_post_retry.set(retry_rejected)
     binding = body_owner.set(owner)
+    budget = body_deadline.set(deadline)
     try:
         yield
     finally:
+        body_deadline.reset(budget)
         body_owner.reset(binding)
         body_post_retry.reset(token)
 
@@ -547,6 +634,8 @@ class Outbox:
         # Track claims from worker creation, including cancellations before _deliver starts.
         self._deliveries: dict[asyncio.Task, dict] = {}
         self._shutdown_writes: dict[asyncio.Task, int] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        _live_outboxes.add(self)
 
     async def start_if_needed(self):
         # Off only gates new inserts; persisted work keeps its delivery promise.
@@ -741,6 +830,8 @@ class Outbox:
                    chat=chat, body=body, reply_to=reply_to, source=source)
         owner = body_owner.get()
         if owner is not None:
+            if is_send_revoked(*owner):
+                return superseded_receipt()
             row["task_id"], row["run_no"] = owner
         try:
             row = await self.db.insert_or_get(row)
@@ -829,13 +920,22 @@ class Outbox:
             self._waiter_reopen_max.pop(row['id'], None)
         if wait_for_terminal:
             return await asyncio.shield(future)
+        wait_seconds: float = SEND_WAIT_SECONDS
+        deadline = body_deadline.get()
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='overall delivery budget exhausted',
+                                   pending=reopen_transient)
+            wait_seconds = min(wait_seconds, remaining)
         try:
-            return await asyncio.wait_for(asyncio.shield(future), SEND_WAIT_SECONDS)
+            return await asyncio.wait_for(asyncio.shield(future), wait_seconds)
         except asyncio.TimeoutError:
             return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='outbound delivery is still pending',
                                pending=reopen_transient)
 
     async def _run(self):
+        self._loop = asyncio.get_running_loop()
         while True:
             self._wake.clear()
             delay = None
@@ -975,6 +1075,9 @@ class Outbox:
             raise DeliveryExpired(reason)
         attempted_at = self.clock()
         owned = row.get('task_id') is not None
+        owner = (row['task_id'], row['run_no']) if owned else None
+        if owner is not None and is_send_revoked(*owner):
+            raise SupersededDelivery
         claim = self._claim(row)
         row['first_possible_at'] = await self._persist(
             lambda: self.db.mark_attempted(row['id'], attempted_at, **claim),
@@ -1003,14 +1106,19 @@ class Outbox:
                 return await self._call(row)
 
         async def check():
+            if owner is not None and is_send_revoked(*owner):
+                raise SupersededDelivery
             if not await self.db.can_dispatch(row['id'], row['claim_token']):
                 raise SupersededDelivery
 
         token = _platform_check.set(check if owned else None)
+        owner_token = body_owner.set(owner) if owned else None
         try:
             async with asyncio.timeout(max(0, remaining)):
                 return await call_platform()
         finally:
+            if owner_token is not None:
+                body_owner.reset(owner_token)
             _platform_check.reset(token)
 
     async def _deliver(self, row):

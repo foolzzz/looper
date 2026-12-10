@@ -51,4 +51,7 @@ async def write_delivery(task_id: str, payload: dict[str, Any], *,
 
 async def is_current_run(task_id: str, run_no: int) -> bool:
     return await get_pool().fetchval(
-        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2)", task_id, run_no)
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = $1 AND run_no = $2 "
+        "AND status NOT IN ('stopped', 'cancelled'))",
+        task_id, run_no,
+    )

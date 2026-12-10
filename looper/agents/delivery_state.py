@@ -6,6 +6,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any
 
@@ -14,6 +15,10 @@ PART_CHARS = 4000
 MAX_PARTS = 10
 MAX_CHARS = PART_CHARS * MAX_PARTS
 TELEGRAM_LIMIT = 4096
+# Overall wall-clock budget for delivering a long task result, plus the tail wind-down margin
+# during which no new parts or retries start so any in-flight part can land cleanly before the cap.
+DELIVERY_BUDGET_SECONDS: float = 300.0
+DELIVERY_WIND_DOWN_SECONDS: float = 30.0
 
 _STATES = ("delivered_full", "delivered_partial", "delivery_failed", "not_applicable")
 _DELIVERED_SECTION = re.compile(r"^## Delivered\n.*?(?=\n+(?=^## )|\Z)", re.MULTILINE | re.DOTALL)
@@ -57,6 +62,31 @@ class DeliveryRecord:
     notice_parts_sent: int = 0
     opening_parts: tuple[str, ...] = ()
     replaced: bool = False
+    started_at: str | None = None
+    budget_seconds: float | None = None
+    wind_down_seconds: float | None = None
+    budget_exhausted: bool = False
+
+    @property
+    def in_progress(self) -> bool:
+        """Whether this record represents an active, non-uncertain long-body delivery in flight."""
+        return bool(self.inflight and not self.uncertain and self.state is DeliveryState.DELIVERY_FAILED)
+
+    def remaining_budget_seconds(self, *, now: datetime | None = None) -> int | None:
+        """Whole seconds remaining until the overall delivery budget expires, or None if no budget is anchored."""
+        if self.started_at is None or self.budget_seconds is None:
+            return None
+        try:
+            started = datetime.fromisoformat(self.started_at)
+        except ValueError:
+            return None
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        current = now if now is not None else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        deadline = started + timedelta(seconds=max(0.0, float(self.budget_seconds)))
+        return max(0, math.ceil((deadline - current).total_seconds()))
 
     def to_json(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -88,6 +118,14 @@ class DeliveryRecord:
             payload["opening_parts"] = list(self.opening_parts)
         if self.replaced:
             payload["replaced"] = True
+        if self.started_at:
+            payload["started_at"] = self.started_at
+        if self.budget_seconds is not None:
+            payload["budget_seconds"] = self.budget_seconds
+        if self.wind_down_seconds is not None:
+            payload["wind_down_seconds"] = self.wind_down_seconds
+        if self.budget_exhausted:
+            payload["budget_exhausted"] = True
         return payload
 
     @classmethod
@@ -104,6 +142,8 @@ class DeliveryRecord:
         if state not in _STATES:
             return None
         failed = raw.get("failed_part")
+        budget_raw = raw.get("budget_seconds")
+        wind_down_raw = raw.get("wind_down_seconds")
         try:
             return cls(
                 DeliveryState(state),
@@ -123,6 +163,10 @@ class DeliveryRecord:
                 int(raw.get("notice_parts_sent") or 0),
                 tuple(raw.get("opening_parts") or ()),
                 bool(raw.get("replaced")),
+                raw.get("started_at") if isinstance(raw.get("started_at"), str) and raw.get("started_at") else None,
+                None if budget_raw is None else float(budget_raw),
+                None if wind_down_raw is None else float(wind_down_raw),
+                bool(raw.get("budget_exhausted")),
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -272,7 +316,41 @@ def user_visible(text: str, record: DeliveryRecord) -> str:
     return _append_fact(source, fact_line(record))
 
 
+def delivery_retry_after_seconds(record: DeliveryRecord | None, *, now: datetime | None = None) -> int | None:
+    """Single shared ``N`` seconds for dashboard, CLI, and chat channels while a long body is still delivering."""
+    if record is None or not record.in_progress:
+        return None
+    remaining = record.remaining_budget_seconds(now=now)
+    if remaining is not None:
+        return remaining
+    budget = record.budget_seconds if record.budget_seconds is not None else DELIVERY_BUDGET_SECONDS
+    return max(0, math.ceil(budget))
+
+
+def delivery_status_view(record: DeliveryRecord | None, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Structured delivery view shared across task detail API, CLI, and chat channels."""
+    if record is None:
+        return None
+    remaining = delivery_retry_after_seconds(record, now=now)
+    return {
+        "state": record.state.value,
+        "parts_sent": record.parts_sent,
+        "parts_total": record.parts_total,
+        "chars_sent": record.chars_sent,
+        "chars_total": record.chars_total,
+        "in_progress": record.in_progress,
+        "budget_seconds": record.budget_seconds,
+        "wind_down_seconds": record.wind_down_seconds,
+        "remaining_seconds": remaining,
+        "budget_exhausted": record.budget_exhausted,
+        "failed_message": record.failed_message,
+    }
+
+
 def failure_reason(record: DeliveryRecord) -> str:
+    if record.budget_exhausted:
+        which = record.failed_message or (f"part {record.failed_part}" if record.failed_part else "delivery")
+        return f"Long body delivery exceeded its time budget at {which}; the task is not complete"
     if record.failed_message:
         return f"Long body delivery failed at {record.failed_message}; the task is not complete"
     if record.failed_part:

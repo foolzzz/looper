@@ -16,7 +16,11 @@ OPERATIONS = (
         "Re-send the missing parts of a task's long body.", _DESCRIPTION,
         _object({"task_id": {"type": "string", "minLength": 1}}, ["task_id"], closed=True),
         _object({"task_id": _STR, "state": _STR, "parts_sent": _INT, "parts_total": _INT,
-                 "failed_message": {"type": ["string", "null"]}},
+                 "failed_message": {"type": ["string", "null"]},
+                 "budget_seconds": {"type": ["number", "null"]},
+                 "wind_down_seconds": {"type": ["number", "null"]},
+                 "remaining_seconds": {"type": ["integer", "null"]},
+                 "budget_exhausted": {"type": "boolean"}},
                 ["task_id", "state", "parts_sent", "parts_total"], closed=True),
         risk="high", confirms=True, operator_only=True, level=ActionLevel.EXTERNAL,
     ),
@@ -32,6 +36,7 @@ async def impact(server, operation, arguments, principal, headers):
 
 async def run(server, operation, arguments, principal, headers):
     from .. import body_delivery
+    from ..delivery_state import delivery_retry_after_seconds
 
     task_id = arguments["task_id"]
     try:
@@ -43,4 +48,7 @@ async def run(server, operation, arguments, principal, headers):
     except ValueError as exc:
         raise OpError(ErrorCode.INVALID, str(exc)) from None
     return {"task_id": task_id, "state": record.state.value, "parts_sent": record.parts_sent,
-            "parts_total": record.parts_total, "failed_message": record.failed_message}
+            "parts_total": record.parts_total, "failed_message": record.failed_message,
+            "budget_seconds": record.budget_seconds, "wind_down_seconds": record.wind_down_seconds,
+            "remaining_seconds": delivery_retry_after_seconds(record),
+            "budget_exhausted": record.budget_exhausted}

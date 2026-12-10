@@ -8,9 +8,12 @@ A part that may have been accepted is not asked again.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
 from ..db.connection import PoolNotInitializedError
 from . import delivery_state
@@ -208,15 +211,24 @@ async def _tell_operator(agent, record: DeliveryRecord) -> DeliveryRecord:
 
 
 async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior: DeliveryRecord | None = None,
-                  save: Save | None = None, run_no: int, manual: bool = False) -> DeliveryRecord:
+                  save: Save | None = None, run_no: int, manual: bool = False,
+                  budget_seconds: float | None = None, wind_down_seconds: float | None = None,
+                  clock: Callable[[], float] | None = None,
+                  wall_clock: Callable[[], datetime] | None = None) -> DeliveryRecord:
     """Send ``body`` and return the typed state. ``sender`` is awaited once per message, never gathered.
 
     ``run_no`` is this run's number. A previous run's record is not a reason to skip, even when the body matches:
     the user restarted, so this run's result is this run's delivery. ``manual`` re-sends failed or missing parts
     after automatic retries are exhausted, and still does not resend a sent or unconfirmed part.
+    An overall wall-clock budget (``budget_seconds``) with a tail wind-down margin (``wind_down_seconds``)
+    bounds the entire multi-part delivery chain.
     """
     try:
-        return await _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
+        return await _deliver(
+            agent, body, sender, final_text, prior, save, run_no, manual,
+            budget_seconds=budget_seconds, wind_down_seconds=wind_down_seconds,
+            clock=clock, wall_clock=wall_clock,
+        )
     except _ClaimLost:
         if manual:
             from ..db.task_delivery import is_current_run
@@ -226,7 +238,13 @@ async def deliver(agent, body: str, sender: Send, *, final_text: str = "", prior
         return _record(body, run_no=run_no, uncertain=True)
 
 
-async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual) -> DeliveryRecord:
+async def _deliver(
+    agent, body, sender, final_text, prior, save, run_no, manual, *,
+    budget_seconds: float | None = None,
+    wind_down_seconds: float | None = None,
+    clock: Callable[[], float] | None = None,
+    wall_clock: Callable[[], datetime] | None = None,
+) -> DeliveryRecord:
     from .channels import outbound
 
     slices = body_slices(body)
@@ -255,10 +273,21 @@ async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
         return bound
     sends = outbound.MAX_RETRIES + 1
     if (bound is not None and not manual and bound.state is DeliveryState.DELIVERY_FAILED
-            and bound.attempts >= sends and (bound.failed_part or bound.failed_message)):
+            and (bound.budget_exhausted or bound.attempts >= sends)
+            and (bound.failed_part or bound.failed_message)):
         if not bound.operator_notified:
             return await keep(await _tell_operator(agent, bound))
         return bound
+
+    mono = clock or time.monotonic
+    wall = wall_clock or (lambda: datetime.now(timezone.utc))
+    total_budget = max(0.0, float(delivery_state.DELIVERY_BUDGET_SECONDS if budget_seconds is None else budget_seconds))
+    wind_down = max(0.0, min(total_budget, float(
+        delivery_state.DELIVERY_WIND_DOWN_SECONDS if wind_down_seconds is None else wind_down_seconds)))
+    started_mono = mono()
+    hard_deadline = started_mono + total_budget
+    wind_down_at = started_mono + max(0.0, total_budget - wind_down)
+    started_at_iso = wall().isoformat()
 
     if bound is not None and bound.failed_part:
         start = bound.failed_part
@@ -276,11 +305,21 @@ async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
     attempts = bound.attempts if bound and not manual else 0
 
     def stamp(*, inflight: str | None = None, failed_part: int | None = None,
-              failed_message: str | None = None, uncertain: bool = False, replaced: bool = False) -> DeliveryRecord:
+              failed_message: str | None = None, uncertain: bool = False, replaced: bool = False,
+              budget_exhausted: bool = False) -> DeliveryRecord:
         record = _record(body, run_no=run_no, parts_sent=parts_sent, chars_sent=chars_sent, failed_part=failed_part,
                          uncertain=uncertain, inflight=inflight, failed_message=failed_message, notice_sent=notice_sent,
                          attempts=attempts)
-        return replace(record, notice_parts_sent=notice_parts_sent, opening_parts=opening_parts, replaced=replaced)
+        return replace(
+            record,
+            notice_parts_sent=notice_parts_sent,
+            opening_parts=opening_parts,
+            replaced=replaced,
+            started_at=started_at_iso,
+            budget_seconds=total_budget,
+            wind_down_seconds=wind_down,
+            budget_exhausted=budget_exhausted,
+        )
 
     async def one(name: str, text: str, *, failed_part: int | None = None) -> tuple[PartOutcome, DeliveryRecord]:
         """Claim the exact snapshot before asking the platform to send this message."""
@@ -288,25 +327,54 @@ async def _deliver(agent, body, sender, final_text, prior, save, run_no, manual)
         part: int | str = int(name.removeprefix("part:")) if name.startswith("part:") else name
         key = idempotency_key(agent._task_id, run_no, part)
         while True:
+            if outbound.is_send_revoked(agent._task_id, run_no):
+                return PartOutcome.SUPERSEDED, await keep(stamp(failed_part=failed_part, failed_message=name))
+            now_mono = mono()
+            if now_mono >= wind_down_at or now_mono >= hard_deadline:
+                exhausted = await keep(stamp(
+                    failed_part=failed_part, failed_message=name, budget_exhausted=True,
+                ))
+                return PartOutcome.FAILED, await keep(await _tell_operator(agent, exhausted))
             retry = expected is not None and expected.failed_message == name
             await keep(stamp(inflight=name, failed_message=name if retry else None, failed_part=failed_part))
+            send_remaining = max(0.001, hard_deadline - mono())
+            # Only pass the real monotonic deadline to outbound when using the real clock.
+            outbound_deadline = hard_deadline if clock is None else (time.monotonic() + send_remaining)
             try:
-                with outbound.body_post(retry_rejected=retry, owner=(agent._task_id, run_no)):
-                    outcome = _normalize(await sender(text, key=key))
+                with outbound.body_post(retry_rejected=retry, owner=(agent._task_id, run_no),
+                                        deadline=outbound_deadline):
+                    async with asyncio.timeout(send_remaining):
+                        outcome = _normalize(await sender(text, key=key))
+            except TimeoutError:
+                timed_out = await keep(stamp(
+                    inflight=name, uncertain=True, failed_message=name, failed_part=failed_part,
+                    budget_exhausted=True,
+                ))
+                return PartOutcome.UNCERTAIN, await keep(await _tell_operator(agent, timed_out))
             except Exception:
                 await keep(stamp(inflight=name, uncertain=True, failed_message=name, failed_part=failed_part))
                 raise
             if outcome is PartOutcome.SENT:
                 return outcome, stamp()
             if outcome in (PartOutcome.UNCERTAIN, PartOutcome.SUPERSEDED):
-                return outcome, await keep(stamp(inflight=name, uncertain=True, failed_message=name))
+                exhausted_flag = outcome is PartOutcome.UNCERTAIN and mono() >= hard_deadline
+                return outcome, await keep(stamp(
+                    inflight=name, uncertain=True, failed_message=name, budget_exhausted=exhausted_flag,
+                ))
             if outcome is PartOutcome.REPLACED:
                 return outcome, await keep(stamp(failed_part=failed_part, failed_message=name, replaced=True))
             attempts += 1
             failed = await keep(stamp(failed_part=failed_part, failed_message=name))
             if attempts >= sends:
                 return outcome, await keep(await _tell_operator(agent, failed))
-            await _pause(outbound.backoff(attempts))
+            delay = outbound.backoff(attempts)
+            active_remaining = wind_down_at - mono()
+            if active_remaining <= 0 or delay >= active_remaining:
+                exhausted = await keep(stamp(
+                    failed_part=failed_part, failed_message=name, budget_exhausted=True,
+                ))
+                return PartOutcome.FAILED, await keep(await _tell_operator(agent, exhausted))
+            await _pause(delay)
 
     if start == 1 and not notice_sent:
         for index in range(notice_parts_sent, len(opening_parts)):
@@ -420,6 +488,8 @@ async def resend_missing(task_id: str) -> DeliveryRecord:
     target = await db_tasks.get_task(task_id)
     if target is None:
         raise LookupError(task_id)
+    if target.get("status") in ("stopped", "cancelled"):
+        raise DeliverySuperseded("the task was stopped before its body could be re-sent")
     run_no = target["run_no"]
     row = await task_delivery.load_delivery_inputs(task_id)
     if row is None or row["run_no"] != run_no:
