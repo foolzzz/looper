@@ -191,7 +191,7 @@ def test_thread_question_replayed_after_restart_keeps_thread_for_answer_card_sta
                 "project_id": "proj-1",
                 "correlation_id": replayed_inbound.correlation_id,
                 "origin_channel_id": replayed_inbound.metadata["origin_channel_id"],
-                "origin_reply_route": route_meta["reply_route"],
+                "origin_reply_route": route_meta["reply_route"], "run_no": 1,
             })
             progress_meta = TaskRouter._report_metadata(replayed_inbound, task)
             progress_env = MessageEnvelope.create(
@@ -646,7 +646,7 @@ def test_non_thread_cli_argv_matches_main_for_phase_answer_card_and_progress(
                 "project_id": "proj-1",
                 "correlation_id": corr,
                 "origin_channel_id": "channel-lark",
-                "origin_reply_route": {"chat_id": chat_id, "reply_to": parent_id},
+                "origin_reply_route": {"chat_id": chat_id, "reply_to": parent_id}, "run_no": 1,
             })
             progress_route = TaskRouter._report_metadata(origin_env, old_task)["reply_route"]
         else:

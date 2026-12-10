@@ -35,7 +35,7 @@ def test_idempotency_ordering_and_terminal_states(monkeypatch):
         assert (await db.get(first["id"]))["attempts"] == 2
         assert (await db.next_due("channel-test", now))["id"] == second["id"]
         await db.mark_uncertain(second["id"], "delivery unknown")
-        assert await db.counts("channel-test") == {"pending": 0, "sending": 0, "sent": 1, "failed": 1, "uncertain": 1}
+        assert await db.counts("channel-test") == {"pending": 0, "sending": 0, "sent": 1, "failed": 1, "uncertain": 1, "superseded": 0}
     run_db(check, monkeypatch)
 
 
@@ -147,6 +147,159 @@ def test_upgrade_backfills_possible_delivery_conservatively(monkeypatch):
         await connection.ensure_schema(pool)
         assert await pool.fetchval("SELECT count(*) FROM schema_migrations WHERE name='channel_outbox'") == 1
     run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("owned_successor", [False, True])
+def test_restart_invalidates_pending_body_outbox_and_unblocks_chat(monkeypatch, owned_successor):
+    from looper.db import channel_outbox as db, tasks
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+        await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
+        old = await db.insert_or_get(row("old", task_id="t", run_no=1))
+        assert await tasks.reset_task_for_restart("t", keep_steps=True, expected_status="failed", notify=False)
+        assert (await tasks.get_task("t"))["run_no"] == 2
+        owner = {"task_id": "t", "run_no": 2} if owned_successor else {}
+        successor = await db.insert_or_get(row("successor", **owner))
+        now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        assert (await db.next_due("channel-test", now))["id"] == successor["id"]
+        assert await db.mark_sending(successor["id"])
+        stale = await db.get(old["id"])
+        assert stale["state"] == "superseded"
+        assert stale["terminal_at"] is not None
+        assert stale["sent_at"] is stale["claim_token"] is stale["error_class"] is None
+        assert (await db.counts("channel-test"))["superseded"] == 1
+
+    run_db(check, monkeypatch)
+
+
+def test_released_v2_15_68_outbox_queries_read_migrated_terminal_rows(monkeypatch):
+    import json
+    from pathlib import Path
+    from uuid import uuid4
+
+    from looper.db import channel_outbox as db, connection, tasks
+    from looper.db.migrations import channel_outbox_task_run
+
+    queries = json.loads((Path(__file__).parent / "fixtures/channel_outbox_v2_15_68_queries.json").read_text())
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+        await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
+        await pool.execute("""
+            DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run';
+            ALTER TABLE channel_outbox DROP COLUMN task_id, DROP COLUMN run_no;
+            ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_state_check;
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check
+                CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'uncertain'));
+            """)
+        async with pool.acquire() as conn:
+            assert await channel_outbox_task_run.pending(conn)
+            await connection.ensure_schema(conn)
+            assert not await channel_outbox_task_run.pending(conn)
+        sent = await db.insert_or_get(row("sent", task_id="t", run_no=1))
+        token = uuid4()
+        assert await db.mark_sending(sent["id"], claim_token=token)
+        await db.mark_sent(sent["id"], "message", claim_token=token)
+        stale = await db.insert_or_get(row("stale", task_id="t", run_no=1))
+        assert await tasks.reset_task_for_restart("t", keep_steps=True, expected_status="failed", notify=False)
+        now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        assert await db.next_due("channel-test", now) is None
+        assert await pool.fetchval(
+            "SELECT count(*) FROM schema_migrations WHERE name='channel_outbox_task_run'") == 1
+
+        read, = queries["get"]
+        scan, = queries["next_due"]
+        claim, = queries["mark_sending"]
+        unfinished, = queries["has_unfinished"]
+        next_attempt, = queries["next_attempt"]
+        recover, = queries["recover"]
+        insert = next(sql for sql in queries["insert_or_get"] if "INSERT INTO" in sql)
+        assert (await pool.fetchrow(read, stale["id"]))["state"] == "superseded"
+        assert (await pool.fetchrow(read, sent["id"]))["external_id"] == "message"
+        assert await pool.fetchrow(scan, "channel-test", now, None) is None
+        assert await pool.fetchval(claim, stale["id"], uuid4()) is None
+        assert not await pool.fetchval(unfinished, "channel-test")
+        assert await pool.fetchval(next_attempt, "channel-test", 900) is None
+        await pool.execute(recover, "channel-test", now, now - timedelta(hours=1), True)
+        await pool.execute(insert, "channel-test", "legacy", "send", "chat-a", None, "{}", "post")
+        old = await pool.fetchrow(scan, "channel-test", now, None)
+        assert (old["idempotency_key"], old["task_id"], old["run_no"]) == ("legacy", None, None)
+        assert (await pool.fetchrow(read, stale["id"]))["state"] == "superseded"
+
+    run_db(check, monkeypatch, migrate=True)
+
+
+def test_body_outbox_key_cannot_adopt_a_legacy_row(monkeypatch):
+    from looper.db import channel_outbox as db, tasks
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+        await tasks.create_task(task_id="t", requirement="Write", project_id="p")
+        original = await db.insert_or_get(row("collision"))
+        with pytest.raises(db.BindingMismatch):
+            await db.insert_or_get(row("collision", task_id="t", run_no=1))
+        assert (await db.get(original["id"]))["task_id"] is None
+
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("reopen", [True, False])
+def test_rejected_outbox_row_cannot_reopen_after_its_task_restarts(monkeypatch, reopen):
+    from uuid import uuid4
+
+    from looper.db import channel_outbox as db, tasks
+
+    async def check(pool):
+        await pool.execute("INSERT INTO projects (id, name) VALUES ('p', 'Project')")
+        await tasks.create_task(task_id="t", requirement="Write", project_id="p", status="failed")
+        old = await db.insert_or_get(row("rejected", task_id="t", run_no=1))
+        token = uuid4()
+        assert await db.mark_sending(old["id"], claim_token=token)
+        await db.mark_failed(old["id"], "rejected", "denied", claim_token=token)
+        assert await tasks.reset_task_for_restart("t", keep_steps=True, expected_status="failed", notify=False)
+        if reopen:
+            await db.reopen_rejected(old["id"])
+        else:
+            await db.replace_rejected_body(old["id"], {"text": "replacement"})
+        actual = await db.get(old["id"])
+        assert actual["state"] == "failed"
+        assert actual["body"] == old["body"]
+
+    run_db(check, monkeypatch)
+
+
+def test_channel_outbox_task_run_migration_records_marker_on_upgrade_only(monkeypatch):
+    from looper.db import connection
+    from looper.db.migrations import channel_outbox_task_run
+
+    async def check(pool):
+        # Fresh database: fresh_ddl already created the columns and constraints, so only the baseline marker is stored.
+        fresh_marker = await pool.fetchval(
+            "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+        assert fresh_marker == 0
+        async with pool.acquire() as conn:
+            assert await channel_outbox_task_run.pending(conn) is False
+            assert await channel_outbox_task_run.apply(conn, sql="", state="current") is False
+
+        # Upgrade database: columns, constraints and marker absent before ensure_schema.
+        await pool.execute("""
+            DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run';
+            ALTER TABLE channel_outbox DROP COLUMN task_id, DROP COLUMN run_no;
+            ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_state_check;
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_state_check
+                CHECK (state IN ('pending', 'sending', 'sent', 'failed', 'uncertain'));
+            """)
+        async with pool.acquire() as conn:
+            assert await channel_outbox_task_run.pending(conn) is True
+            await connection.ensure_schema(conn)
+            assert await channel_outbox_task_run.pending(conn) is False
+            upgrade_marker = await conn.fetchval(
+                "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+
+        assert upgrade_marker == 1
+
+    run_db(check, monkeypatch, migrate=True)
 
 
 def test_reopen_transient_notice_is_bounded_and_selective(monkeypatch):

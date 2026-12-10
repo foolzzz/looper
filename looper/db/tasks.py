@@ -203,6 +203,8 @@ def _task(row: Mapping[str, Any]) -> dict[str, Any]:
     # Admission only: who may later be issued a browser token. It is not part of the task JSON,
     # and a NULL value must not add a key.
     task.pop("initiator", None)
+    # Read through task_delivery. A null column is an old row and is not part of the task JSON.
+    task.pop("delivery", None)
     if "config" in task:
         task["config"] = _read_config(task["config"])
     for field in ("template", "workflow", "process_record", "research"):
@@ -316,6 +318,9 @@ async def create_task(
         *extra_params,
         real_work, real_space, json.dumps(dict(research)) if research is not None else None,
     )
+    from ..agents.channels.outbound import clear_task_revocations
+
+    clear_task_revocations(task_id)
     return {"task_id": task_id, "created_at": now.isoformat()}
 
 
@@ -399,6 +404,7 @@ async def update_task_status(
     pool: asyncpg.Pool | None = None,
     notify: bool = True,
     keep_ended: bool = False,
+    expected_run_no: int | None = None,
 ) -> bool:
     """Set the task's status; the fields given (not ``None``) are set too, and kept until a restart.
 
@@ -425,19 +431,85 @@ async def update_task_status(
             fail_kind = COALESCE($8, fail_kind),
             attempt_ended_at = COALESCE($9, attempt_ended_at),
             process_record = COALESCE($10::jsonb, process_record)
-        WHERE id = $1 AND NOT ($11 AND status IN ('stopped', 'cancelled') AND $2 NOT IN ('stopped', 'cancelled'))
+        WHERE id = $1 AND ($12::integer IS NULL OR run_no = $12)
+          AND NOT ($11 AND status IN ('completed', 'failed', 'stopped', 'cancelled') AND $2 <> status)
         """,
         task_id, status, planner_id, result_summary, error, now, completed_at,
         FailKind(fail_kind).value if fail_kind else None,
         attempt_ended_at,
         json.dumps(process_record, ensure_ascii=False) if process_record is not None else None,
-        keep_ended,
+        keep_ended, expected_run_no,
     )
+    if expected_run_no is not None and result != "UPDATE 1":
+        return False
     if keep_ended and result == "UPDATE 0" and await get_task(task_id, pool=pool):
         return False
+    if status in ("stopped", "cancelled") and result == "UPDATE 1":
+        from ..agents.channels.outbound import revoke_send_authorization
+        from . import channel_outbox
+
+        revoke_send_authorization(task_id, expected_run_no)
+        try:
+            in_tx = getattr(pool, "is_in_transaction", None)
+            if callable(in_tx) and in_tx():
+                async with pool.transaction():
+                    await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
+            else:
+                await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
+        except Exception:
+            logger.debug("could not retire outbox rows on status=%s for task %s", status, task_id, exc_info=True)
     if notify and status in ("completed", "failed", "cancelled", "stopped"):
         await _task_ended(task_id)
     return True
+
+
+async def settle_completion(
+    task_id: str,
+    *,
+    expected_run_no: int,
+    result_summary: str,
+    plan: Mapping[str, Any] | None = None,
+    process_record: Mapping[str, Any] | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> bool:
+    """Check the run, write the task result and write the completed plan row in one transaction.
+
+    When the task is missing, its run number differs, or it is already in a terminal non-completed
+    state (``stopped``, ``cancelled`` or ``failed``), neither ``tasks`` nor ``task_plans`` is written
+    and the result is ``False``.
+    """
+    from . import plans as db_plans
+
+    pool = pool or get_pool()
+    now = datetime.now(timezone.utc)
+    async with _connection(pool) as conn:
+        own = not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            updated = await conn.fetchval(
+                """
+                UPDATE tasks
+                SET status = 'completed',
+                    phase = 'completed',
+                    result_summary = $2,
+                    updated_at = $3,
+                    completed_at = COALESCE($3, completed_at),
+                    attempt_ended_at = COALESCE($3, attempt_ended_at),
+                    process_record = COALESCE($4::jsonb, process_record)
+                WHERE id = $1 AND run_no = $5
+                  AND status NOT IN ('stopped', 'cancelled', 'failed')
+                RETURNING id
+                """,
+                task_id, result_summary, now,
+                json.dumps(process_record, ensure_ascii=False) if process_record is not None else None,
+                expected_run_no,
+            )
+            if updated is None:
+                return False
+            if plan is not None:
+                await db_plans.write(
+                    conn, task_id, plan={**plan, "status": "completed", "run_no": expected_run_no},
+                )
+            return True
 
 
 async def update_task_phase(
@@ -445,12 +517,19 @@ async def update_task_phase(
     phase: str,
     *,
     pool: asyncpg.Pool | None = None,
-) -> None:
+    expected_run_no: int | None = None,
+) -> bool:
     pool = pool or get_pool()
-    await pool.execute(
-        "UPDATE tasks SET phase = $2, updated_at = now() WHERE id = $1",
-        task_id, phase,
+    result = await pool.execute(
+        "UPDATE tasks SET phase = $2, updated_at = now() WHERE id = $1 "
+        "AND ($3::integer IS NULL OR run_no = $3)",
+        task_id, phase, expected_run_no,
     )
+    return result == "UPDATE 1"
+
+
+async def get_task_run_no(task_id: str) -> int | None:
+    return await get_pool().fetchval("SELECT run_no FROM tasks WHERE id = $1", task_id)
 
 
 async def get_task(task_id: str, *, pool: asyncpg.Pool | None = None,
@@ -655,11 +734,13 @@ async def update_advice_check_profile(
     return result == "UPDATE 1"
 
 
+# ``delivery = NULL`` hides the previous run's claim on a pending task. The authority that a new run
+# delivers again is the run number and body hash checked in code, including when the body is unchanged.
 _RESET_FOR_RESTART = """
         UPDATE tasks
         SET status = 'pending', phase = 'pending', run_no = run_no + 1,
             error = NULL, completed_at = NULL, attempt_ended_at = NULL, fail_kind = NULL,
-            result_summary = NULL, process_record = NULL, updated_at = now()
+            result_summary = NULL, process_record = NULL, delivery = NULL, updated_at = now()
         WHERE id = $1
         """
 
@@ -682,13 +763,15 @@ async def reset_task_for_restart(
     False and runs them after committing.
     """
     pool = pool or get_pool()
+    old_run_no: int | None = None
     async with _connection(pool) as conn:
         own = not conn.is_in_transaction()
         async with conn.transaction() if own else nullcontext():
-            row = await conn.fetchrow("SELECT status FROM tasks WHERE id = $1 FOR UPDATE", task_id)
+            row = await conn.fetchrow("SELECT status, run_no FROM tasks WHERE id = $1 FOR UPDATE", task_id)
             if row is None or (expected_status is not None and row["status"] != expected_status):
                 updated = False
             else:
+                old_run_no = row.get("run_no")
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
                 if expected_status is None:
@@ -696,6 +779,14 @@ async def reset_task_for_restart(
                 else:
                     result = await conn.execute(_RESET_FOR_RESTART + " AND status = $2", task_id, expected_status)
                 updated = result == "UPDATE 1"
+                if updated and old_run_no is not None:
+                    from . import channel_outbox
+
+                    await channel_outbox.cancel_task_run(task_id, old_run_no, pool=conn)
+        if updated:
+            from ..agents.channels.outbound import clear_task_stop_revocation
+
+            clear_task_stop_revocation(task_id, previous_run_no=old_run_no)
         if updated and notify and own:
             await _task_ended(task_id)
         return updated

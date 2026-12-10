@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 import asyncpg
 
-from .connection import get_pool
+from .connection import _connection, get_pool
 
 
 async def last_user_message_at(chat_session: str) -> datetime | None:
@@ -19,6 +20,48 @@ async def last_user_message_at(chat_session: str) -> datetime | None:
     return await get_pool().fetchval(
         "SELECT max(created_at) FROM chat_messages WHERE split_part(session_id, '#', 1) = $1 AND role = 'user'",
         chat_session)
+
+
+async def _insert_message(
+    db: asyncpg.Pool | asyncpg.Connection,
+    *,
+    session_id: str,
+    message_id: str,
+    role: str,
+    content: str,
+    channel: str,
+    delivery_failure: str | None,
+    delivery_error: str | None,
+    provenance: tuple[str | None, str | None, str | None],
+    entry_kind: str | None,
+) -> None:
+    if entry_kind is None:
+        await db.execute(
+            """
+            INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at, delivery_failure,
+                                       delivery_error, manager_session, sender_kind, sender_name)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (session_id, message_id) DO UPDATE
+            SET content = EXCLUDED.content, delivery_failure = EXCLUDED.delivery_failure,
+                delivery_error = EXCLUDED.delivery_error
+            """,
+            session_id, message_id, role, content, channel,
+            datetime.now(timezone.utc), delivery_failure, delivery_error, *provenance,
+        )
+        return
+    await db.execute(
+        """
+        INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at, delivery_failure,
+                                   delivery_error, manager_session, sender_kind, sender_name, entry_kind)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (session_id, message_id) DO UPDATE
+        SET content = EXCLUDED.content, delivery_failure = EXCLUDED.delivery_failure,
+            delivery_error = EXCLUDED.delivery_error,
+            entry_kind = EXCLUDED.entry_kind
+        """,
+        session_id, message_id, role, content, channel,
+        datetime.now(timezone.utc), delivery_failure, delivery_error, *provenance, entry_kind,
+    )
 
 
 async def save_message(
@@ -34,6 +77,7 @@ async def save_message(
     sender_kind: str | None = None,
     sender_name: str | None = None,
     entry_kind: str | None = None,
+    task_run: tuple[str, int] | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> None:
     """Store a message; a Telegram or Lark answer its channel could not send with why (``delivery_failure``, a
@@ -42,35 +86,29 @@ async def save_message(
     ``entry_kind`` is ``message``, ``command`` or ``command_reply`` when the writer classified the row. A later
     save that omits it keeps the kind already stored. The column stays out of that statement, so a database that
     has not added it yet can still store the message.
+
+    When ``task_run`` is given (``(task_id, run_no)``), ``authorize_send`` checks the task run in the same
+    transaction before inserting, raising ``SupersededDelivery`` without writing when the run no longer matches.
     """
     pool = pool or get_pool()
     provenance = (manager_session, sender_kind, sender_name)
-    if entry_kind is None:
-        await pool.execute(
-            """
-            INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at, delivery_failure,
-                                       delivery_error, manager_session, sender_kind, sender_name)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            ON CONFLICT (session_id, message_id) DO UPDATE
-            SET content = EXCLUDED.content, delivery_failure = EXCLUDED.delivery_failure,
-                delivery_error = EXCLUDED.delivery_error
-            """,
-            session_id, message_id, role, content, channel,
-            datetime.now(timezone.utc), delivery_failure, delivery_error, *provenance,
-        )
+    if task_run is not None:
+        from ..agents.channels.outbound import authorize_send
+
+        async with _connection(pool) as conn:
+            own = not conn.is_in_transaction()
+            async with conn.transaction() if own else nullcontext():
+                await authorize_send(owner=task_run, conn=conn)
+                await _insert_message(
+                    conn, session_id=session_id, message_id=message_id, role=role, content=content,
+                    channel=channel, delivery_failure=delivery_failure, delivery_error=delivery_error,
+                    provenance=provenance, entry_kind=entry_kind,
+                )
         return
-    await pool.execute(
-        """
-        INSERT INTO chat_messages (session_id, message_id, role, content, channel, created_at, delivery_failure,
-                                   delivery_error, manager_session, sender_kind, sender_name, entry_kind)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT (session_id, message_id) DO UPDATE
-        SET content = EXCLUDED.content, delivery_failure = EXCLUDED.delivery_failure,
-            delivery_error = EXCLUDED.delivery_error,
-            entry_kind = EXCLUDED.entry_kind
-        """,
-        session_id, message_id, role, content, channel,
-        datetime.now(timezone.utc), delivery_failure, delivery_error, *provenance, entry_kind,
+    await _insert_message(
+        pool, session_id=session_id, message_id=message_id, role=role, content=content,
+        channel=channel, delivery_failure=delivery_failure, delivery_error=delivery_error,
+        provenance=provenance, entry_kind=entry_kind,
     )
 
 

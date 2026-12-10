@@ -2935,6 +2935,19 @@ class ManagerAgent:
         await self._link_turn_task(recorder, ops_turn)
 
     async def _handle_goal_status(self, envelope: MessageEnvelope) -> None:
+        run_no = envelope.payload.get("run_no")
+        if run_no is not None and envelope.payload.get("status") == "completed":
+            task_id = envelope.payload.get("task_id")
+            try:
+                current_run = await db_tasks.get_task_run_no(task_id)
+            except Exception:
+                logger.warning("task %s: discarded completion notice for run %r; cannot check current run",
+                               task_id, run_no)
+                return
+            if current_run != run_no:
+                logger.info("task %s: discarded completion notice for run %r; current run is %r",
+                            task_id, run_no, current_run)
+                return
         goal_id = envelope.payload.get("goal_id", "")
         status = envelope.payload.get("status", "")
         if goal_id:
@@ -2959,7 +2972,7 @@ class ManagerAgent:
             text = web_end_text(status, title, summary, delivery_summary)
             task_key = str(envelope.payload.get("task_id") or "")
             if ends_task(status) and task_key:
-                text = await annotate_long_result(text, task_key,
+                text = await annotate_long_result(text, task_key, expected_run_no=run_no,
                                                   link=web_fact_link(self._config.dashboard_url, task_key))
             recorded = None
             if ends_task(status):

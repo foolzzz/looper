@@ -608,6 +608,7 @@ def test_telegram_falls_back_to_plain_text_with_the_whole_page(
         stand_in = _Refusing()
         self = SimpleNamespace(_app=SimpleNamespace(bot=stand_in), _channel_outbox=stand_in, channel_id="telegram",
                                _redact=lambda text: text, _split_message=channel.TelegramChannelAdapter._split_message)
+        self._outbound_chunks = channel.TelegramChannelAdapter._outbound_chunks.__get__(self)
         self._outbox_messages = channel.TelegramChannelAdapter._outbox_messages.__get__(self)
         self._delivery_receipt = channel.TelegramChannelAdapter._delivery_receipt
         monkeypatch.setattr(channel.chat_settings, "outbound_enabled", lambda: gated)

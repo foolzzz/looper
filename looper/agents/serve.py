@@ -43,7 +43,7 @@ from .. import ops_config
 from ..ops_config import KeeperMode, OpsConfig
 from ..db import connection
 from .control_plane import ControlPlaneLease, EXIT_LOCK_LOST, LockHeld, LossKind
-from . import manager_shell_sandbox
+from . import body_delivery, manager_shell_sandbox
 from .broadcast import Broadcaster
 from .bus import MessageBus
 from .channels.allowlist import SenderAllowlist, allowlist_from_config, start_problem
@@ -1662,6 +1662,7 @@ async def _run_agent_system_watched(
             if hasattr(registry, "configure_routing"):
                 registry.configure_routing(runtime_root=runtime_root, claude_bin=claude_bin)
             registry.outbound_gate = outbound_gate
+            body_delivery.bind_channels(registry, bus=bus, dashboard_url=dashboard_url)
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
         await asyncio.sleep(0)
@@ -1713,7 +1714,7 @@ async def _run_agent_system_watched(
             advisor_alerts.configure(registry.notify)
             chat_scope_alerts.configure(registry.notify)
             from . import admission_notices
-            admission_notices.configure(registry.notify)
+            admission_notices.configure(registry.notify, receipt_sender=registry.post)
             # So does the daily note that skill proposals wait for the operator (names and reasons, never content).
             from . import skill_proposal_notice
             skill_proposal_notice.configure(registry.notify, dashboard_url=dashboard_url)
@@ -2122,6 +2123,9 @@ async def _run_agent_system_watched(
             else:
                 await clean_up_failed_start()
         finally:
+            body_delivery.bind_channels(None)
+            from . import admission_notices as _admission_notices
+            _admission_notices.configure(None)
             if shutdown_timer is not None:
                 shutdown_timer.cancel()
             for sig, previous in startup_signal_previous:

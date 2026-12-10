@@ -24,7 +24,8 @@ def _agent(tmp_path, monkeypatch, *, is_research):
     agent._remove_workspaces = AsyncMock()
     agent._process_record = AsyncMock(return_value=None)
     agent._research = is_research
-    monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+    agent._run_no = 1
+    monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
     monkeypatch.setattr(step_check_runs, "list_runs", AsyncMock(return_value=[]))
     return agent
 

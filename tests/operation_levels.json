@@ -481,6 +481,7 @@
  "tasks.activity_stream": "inside",
  "tasks.advisor_profile": "inside",
  "tasks.agents": "inside",
+ "tasks.body_resend": "external",
  "tasks.changes": "machine",
  "tasks.configure": "inside",
  "tasks.continue": "inside",

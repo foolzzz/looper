@@ -1,0 +1,24 @@
+{
+  "insert_or_get": [
+    "\n        INSERT INTO channel_outbox (channel_id, idempotency_key, kind, chat, reply_to, body, source)\n        VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)\n        ON CONFLICT (channel_id, idempotency_key) DO NOTHING\n        ",
+    "SELECT * FROM channel_outbox WHERE channel_id=$1 AND idempotency_key=$2"
+  ],
+  "get": [
+    "SELECT * FROM channel_outbox WHERE id=$1"
+  ],
+  "next_due": [
+    "\n        SELECT o.* FROM channel_outbox o\n        WHERE o.channel_id=$1 AND o.state='pending'\n          AND (o.next_attempt_at <= $2 OR o.created_at <= $3)\n          AND NOT EXISTS (SELECT 1 FROM channel_outbox prior\n              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat\n                AND (prior.state='sending' OR (prior.state='pending' AND prior.id < o.id)))\n        ORDER BY o.id LIMIT 1\n        "
+  ],
+  "mark_sending": [
+    "\n        UPDATE channel_outbox o SET state='sending',\n          attempts=attempts+CASE WHEN state='pending' THEN 1 ELSE 0 END, claim_token=$2\n        WHERE o.id=$1 AND (o.state='pending' OR\n          (o.state='sending' AND $2::uuid IS NOT NULL AND o.claim_token=$2))\n          AND NOT EXISTS (SELECT 1 FROM channel_outbox prior\n              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat AND prior.id<>o.id\n                AND (prior.state='sending' OR (prior.state='pending' AND prior.id<o.id)))\n        RETURNING TRUE\n        "
+  ],
+  "recover": [
+    "\n        UPDATE channel_outbox SET\n          state=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)\n                     THEN 'pending' ELSE 'uncertain' END,\n          next_attempt_at=$2, claim_token=NULL,\n          terminal_at=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)\n                           THEN NULL ELSE $2::timestamptz END,\n          error_class=CASE WHEN first_possible_at IS NULL THEN error_class ELSE 'unknown' END,\n          error=CASE WHEN first_possible_at IS NULL THEN error ELSE 'interrupted while sending' END,\n          attempts=CASE WHEN first_possible_at IS NULL AND state='sending'\n                        THEN greatest(attempts - 1, 0) ELSE attempts END\n        WHERE channel_id=$1 AND (state='sending' OR\n            (state='pending' AND first_possible_at IS NOT NULL AND (NOT $4 OR first_possible_at <= $3)))\n        "
+  ],
+  "has_unfinished": [
+    "SELECT EXISTS(SELECT 1 FROM channel_outbox WHERE channel_id=$1 AND state IN ('pending','sending'))"
+  ],
+  "next_attempt": [
+    "\n        SELECT min(least(o.next_attempt_at, o.created_at + $2 * interval '1 second')) FROM channel_outbox o\n        WHERE o.channel_id=$1 AND o.state='pending'\n          AND NOT EXISTS (SELECT 1 FROM channel_outbox prior\n              WHERE prior.channel_id=o.channel_id AND prior.chat=o.chat\n                AND (prior.state='sending' OR (prior.state='pending' AND prior.id < o.id)))\n        "
+  ]
+}
