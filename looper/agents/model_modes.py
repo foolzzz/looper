@@ -17,11 +17,12 @@ from .model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, affected_subscri
 from .model_uses import (
     REGISTRY, Follows, _parse_profile, _stored_overrides, count_overrides, counted_roles, incompatibilities, restricted_session_warning,
 )
-from .runtimes import ADAPTERS
+from .runtimes import ADAPTERS, ApiProtocol, VendorType
 from .runtimes.pricing import model_price
 from .ops import ErrorCode, OpError
-from .profile_registry import ModelSpec, RegistryError, ResolvedAgentProfile, entry_name, selection_lock
+from .profile_registry import PRICE_FIELDS, ModelSpec, RegistryError, ResolvedAgentProfile, entry_name, selection_lock
 
+BUILTIN_MODE_KEYS = ("claude", "deepseek", "gemini")
 SETTABLE = {use.id: use for use in REGISTRY if use.follows is None}
 _SONNET = "agent-claude-code-sonnet-5-5"
 _OPUS = "agent-claude-code-opus"
@@ -43,6 +44,38 @@ _DEEPSEEK_FLASH_NAMES = frozenset({"deepseek-flash[1m]", "deepseek-flash"})
 _DEEPSEEK_BACKGROUND_NAMES = frozenset({None, "deepseek-flash", "deepseek-flash[1m]"})
 _DEEPSEEK_ENDPOINT = "https://api.deepseek.com/anthropic"
 
+GEMINI_NEON_MODEL = "gemini-4-neon-high"
+GEMINI_CARBON_MODEL = "gemini-4-carbon-high"
+GEMINI_HYDROGEN_MODEL = "gemini-4-hydrogen-medium"
+GEMINI_NEON_PROFILE_NAME = f"agy/{GEMINI_NEON_MODEL}"
+GEMINI_CARBON_PROFILE_NAME = f"agy/{GEMINI_CARBON_MODEL}"
+GEMINI_HYDROGEN_PROFILE_NAME = f"agy/{GEMINI_HYDROGEN_MODEL}"
+_GEMINI_CANONICAL_MODELS: Mapping[str, str] = MappingProxyType({
+    GEMINI_NEON_PROFILE_NAME: GEMINI_NEON_MODEL,
+    GEMINI_CARBON_PROFILE_NAME: GEMINI_CARBON_MODEL,
+    GEMINI_HYDROGEN_PROFILE_NAME: GEMINI_HYDROGEN_MODEL,
+})
+_GEMINI_BY_USE: Mapping[str, str] = MappingProxyType({
+    "manager": GEMINI_NEON_PROFILE_NAME,
+    "planner": GEMINI_NEON_PROFILE_NAME,
+    "worker": GEMINI_NEON_PROFILE_NAME,
+    "reviewer": GEMINI_NEON_PROFILE_NAME,
+    "advisor": GEMINI_NEON_PROFILE_NAME,
+    "explorer": GEMINI_CARBON_PROFILE_NAME,
+    "task_manager": GEMINI_CARBON_PROFILE_NAME,
+    "advice_check": GEMINI_CARBON_PROFILE_NAME,
+    "outbound_check": GEMINI_CARBON_PROFILE_NAME,
+    "memory_draft": GEMINI_CARBON_PROFILE_NAME,
+    "memory_retro": GEMINI_CARBON_PROFILE_NAME,
+    "chat_router": GEMINI_HYDROGEN_PROFILE_NAME,
+    "leads_check": GEMINI_HYDROGEN_PROFILE_NAME,
+    "processor.subscription": GEMINI_HYDROGEN_PROFILE_NAME,
+    "processor.extraction": GEMINI_HYDROGEN_PROFILE_NAME,
+    "processor.intent_recognition": GEMINI_HYDROGEN_PROFILE_NAME,
+    "processor.leads_backfill": GEMINI_HYDROGEN_PROFILE_NAME,
+})
+GEMINI = MappingProxyType({key: _GEMINI_BY_USE[key] for key in SETTABLE})
+
 
 @dataclass(frozen=True)
 class Assignment:
@@ -58,6 +91,24 @@ class _DeepSeekCandidate:
 
 
 @dataclass(frozen=True)
+class _GeminiTierCandidate:
+    profile_name: str
+    model_name: str
+    model_id: str | None
+    needs_price_backfill: bool
+    profile_id: str | None
+    profile: ResolvedAgentProfile
+
+
+@dataclass(frozen=True)
+class _GeminiCandidate:
+    runtime_id: str
+    provider_id: str
+    needs_runtime_refresh: bool
+    tiers: Mapping[str, _GeminiTierCandidate]
+
+
+@dataclass(frozen=True)
 class Mode:
     key: str
     name: str
@@ -65,7 +116,7 @@ class Mode:
 
     @property
     def builtin(self) -> bool:
-        return self.key in ("claude", "deepseek")
+        return self.key in BUILTIN_MODE_KEYS
 
 
 def _deepseek_reasons(profile: ResolvedAgentProfile, name: str) -> list[str]:
@@ -152,8 +203,210 @@ def _deepseek_materialization_candidate(
     return _DeepSeekCandidate(runtime_row["id"], model_row["id"], parsed_profile)
 
 
+def _gemini_reasons(profile: ResolvedAgentProfile, name: str) -> list[str]:
+    expected_model = _GEMINI_CANONICAL_MODELS.get(name)
+    resolved = profile.resolved_model
+    model = resolved.model
+    reasons = []
+    if (expected_model is None
+            or profile.runtime.type != "agy"
+            or resolved.provider.vendor_type is not VendorType.AGY_LOGIN
+            or model.protocol is not ApiProtocol.OPENAI_RESPONSES
+            or model.name != expected_model
+            or profile.effort is not None
+            or profile.agent_teams):
+        reasons.append("binding_invalid")
+    try:
+        priced = model_price(profile.provider, profile.model).complete
+    except RegistryError:
+        priced = model_price(resolved, model.name).complete
+    if not priced:
+        reasons.append("prices_incomplete")
+    return reasons
+
+
+def _gemini_materialization_candidate(
+    runtimes: Sequence[Mapping[str, Any]],
+    providers: Sequence[Mapping[str, Any]],
+    models: Sequence[Mapping[str, Any]],
+    ids_by_name: Mapping[str, Sequence[str]],
+    profiles_by_id: Mapping[str, Any],
+) -> _GeminiCandidate | None:
+    native_agy = [
+        row for row in runtimes
+        if row.get("type") == "agy" and (row.get("launcher") or "native") == "native"
+    ]
+    runtime_row = next((row for row in native_agy if row.get("id") == "rt-agy"), None)
+    if runtime_row is None and len(native_agy) == 1:
+        runtime_row = native_agy[0]
+    if runtime_row is None:
+        return None
+    agy_providers = [
+        row for row in providers
+        if row.get("vendor_type") == VendorType.AGY_LOGIN.value
+        and row.get("auth") == "oauth"
+        and row.get("enabled") is True
+    ]
+    if len(agy_providers) != 1:
+        return None
+    provider_row = agy_providers[0]
+    endpoint = next(
+        (ep for ep in (provider_row.get("endpoints") or ())
+         if isinstance(ep, Mapping) and ep.get("protocol") == ApiProtocol.OPENAI_RESPONSES.value),
+        None,
+    )
+    if endpoint is None:
+        return None
+    provider_payload = {
+        key: provider_row[key]
+        for key in ("id", "name", "vendor_type", "auth", "oauth_runtime_type", "env", "max_concurrency", "builtin", "enabled")
+        if key in provider_row
+    }
+    expected_caps = sorted(c.value for c in ADAPTERS["agy"].capabilities)
+    stored_caps = set(runtime_row.get("capabilities") or ())
+    needs_runtime_refresh = not (set(expected_caps) <= stored_caps)
+    models_by_name = {
+        row["name"]: row
+        for row in models
+        if row.get("provider_id") == provider_row["id"] and row.get("protocol") == ApiProtocol.OPENAI_RESPONSES.value
+    }
+    tiers: dict[str, _GeminiTierCandidate] = {}
+    for profile_name, model_name in _GEMINI_CANONICAL_MODELS.items():
+        existing_ids = list(ids_by_name.get(profile_name, ()))
+        if len(existing_ids) > 1:
+            return None
+        existing_id = existing_ids[0] if existing_ids else None
+        if existing_id is not None:
+            existing_profile = profiles_by_id.get(existing_id)
+            if (not isinstance(existing_profile, ResolvedAgentProfile)
+                    or existing_profile.runtime.id != runtime_row["id"]
+                    or existing_profile.resolved_model.provider.id != provider_row["id"]
+                    or existing_profile.resolved_model.model.name != model_name
+                    or existing_profile.resolved_model.model.protocol is not ApiProtocol.OPENAI_RESPONSES
+                    or existing_profile.effort is not None
+                    or existing_profile.agent_teams):
+                # Do not override a conflicting operator profile under the canonical name.
+                continue
+            model_row = models_by_name.get(model_name)
+            if model_row is None:
+                continue
+            needs_price_backfill = all(model_row.get(field) is None for field in PRICE_FIELDS)
+            model_payload = {field: model_row[field] for field in ModelSpec.__dataclass_fields__ if field in model_row}
+            if needs_price_backfill:
+                for field in PRICE_FIELDS:
+                    model_payload[field] = 0.0
+            synthetic_row = {
+                "id": existing_id,
+                "name": profile_name,
+                "model_id": model_row["id"],
+                "effort": None,
+                "builtin": False,
+                "agent_teams": False,
+                "web_search": existing_profile.web_search,
+                "custom_prompt": existing_profile.custom_prompt,
+                "engine_options": {},
+                "fallback_profile_id": existing_profile.fallback_profile_id,
+                "runtime_id": runtime_row["id"],
+                "runtime_name": runtime_row["name"],
+                "runtime_type": runtime_row["type"],
+                "runtime_executable": runtime_row.get("executable") or "",
+                "runtime_launcher": runtime_row.get("launcher") or "native",
+                "runtime_version": runtime_row.get("version"),
+                "runtime_capabilities": expected_caps,
+                "provider_id": provider_row["id"],
+                "provider_name": provider_row["name"],
+                "provider": provider_payload,
+                "model": model_payload,
+                "endpoint": dict(endpoint),
+            }
+            parsed = _parse_profile(synthetic_row)
+            if not isinstance(parsed, ResolvedAgentProfile):
+                continue
+            tiers[profile_name] = _GeminiTierCandidate(
+                profile_name=profile_name,
+                model_name=model_name,
+                model_id=model_row["id"],
+                needs_price_backfill=needs_price_backfill,
+                profile_id=existing_id,
+                profile=parsed,
+            )
+            continue
+
+        model_row = models_by_name.get(model_name)
+        if model_row is not None:
+            model_id: str | None = model_row["id"]
+            needs_price_backfill = all(model_row.get(field) is None for field in PRICE_FIELDS)
+            model_payload = {field: model_row[field] for field in ModelSpec.__dataclass_fields__ if field in model_row}
+            if needs_price_backfill:
+                for field in PRICE_FIELDS:
+                    model_payload[field] = 0.0
+        else:
+            model_id = None
+            needs_price_backfill = False
+            model_payload = {
+                "id": f"virtual:{model_name}",
+                "provider_id": provider_row["id"],
+                "name": model_name,
+                "protocol": ApiProtocol.OPENAI_RESPONSES.value,
+                "context_window": None,
+                "input_usd_per_mtok": 0.0,
+                "output_usd_per_mtok": 0.0,
+                "cache_read_usd_per_mtok": 0.0,
+                "cache_write_usd_per_mtok": 0.0,
+                "efforts": None,
+                "background_model": None,
+                "chat_dialect": None,
+                "catalog_order": 0,
+                "builtin": False,
+            }
+        synthetic_row = {
+            "id": f"virtual:{profile_name}",
+            "name": profile_name,
+            "model_id": model_payload["id"],
+            "effort": None,
+            "builtin": False,
+            "agent_teams": False,
+            "web_search": True,
+            "custom_prompt": "",
+            "engine_options": {},
+            "fallback_profile_id": None,
+            "runtime_id": runtime_row["id"],
+            "runtime_name": runtime_row["name"],
+            "runtime_type": runtime_row["type"],
+            "runtime_executable": runtime_row.get("executable") or "",
+            "runtime_launcher": runtime_row.get("launcher") or "native",
+            "runtime_version": runtime_row.get("version"),
+            "runtime_capabilities": expected_caps,
+            "provider_id": provider_row["id"],
+            "provider_name": provider_row["name"],
+            "provider": provider_payload,
+            "model": model_payload,
+            "endpoint": dict(endpoint),
+        }
+        parsed = _parse_profile(synthetic_row)
+        if not isinstance(parsed, ResolvedAgentProfile):
+            continue
+        tiers[profile_name] = _GeminiTierCandidate(
+            profile_name=profile_name,
+            model_name=model_name,
+            model_id=model_id,
+            needs_price_backfill=needs_price_backfill,
+            profile_id=None,
+            profile=parsed,
+        )
+    if not tiers:
+        return None
+    return _GeminiCandidate(
+        runtime_id=runtime_row["id"],
+        provider_id=provider_row["id"],
+        needs_runtime_refresh=needs_runtime_refresh,
+        tiers=tiers,
+    )
+
+
 class Snapshot:
-    def __init__(self, rows, layers, present, overrides, *, runtimes=(), models=(), pins: Mapping[str, str] = ()):
+    def __init__(self, rows, layers, present, overrides, *, runtimes=(), providers=(), models=(),
+                 pins: Mapping[str, str] = ()):
         self.names = {row["id"]: row["name"] for row in rows}
         self.profiles = {row["id"]: _parse_profile(row) for row in rows}
         self.present = present
@@ -173,23 +426,39 @@ class Snapshot:
         ids_by_name: dict[str, list[str]] = {}
         for profile_id, name in self.names.items():
             ids_by_name.setdefault(name, []).append(profile_id)
-        self.deepseek_ids = ids_by_name
+        self.ids_by_name = ids_by_name
         self.deepseek_candidate = (
             _deepseek_materialization_candidate(runtimes, models, present)
             if not ids_by_name.get(DEEPSEEK_PROFILE_NAME) else None
+        )
+        self.gemini_candidate = _gemini_materialization_candidate(
+            runtimes, providers, models, ids_by_name, self.profiles,
         )
         deepseek = {}
         for key, name in DEEPSEEK.items():
             ids = ids_by_name.get(name, [])
             deepseek[key] = Assignment(ids[0] if len(ids) == 1 else None, name)
+        gemini = {}
+        for key, name in GEMINI.items():
+            ids = ids_by_name.get(name, [])
+            gemini[key] = Assignment(ids[0] if len(ids) == 1 else None, name)
         self.modes = {
             "claude": Mode("claude", "claude", {
                 key: Assignment(value, self.names.get(value, "")) for key, value in CLAUDE.items()
             }),
             "deepseek": Mode("deepseek", "deepseek", deepseek),
+            "gemini": Mode("gemini", "gemini", gemini),
         }
 
     def profile_for(self, assignment: Assignment, *, mode_key: str = ""):
+        if mode_key == "gemini" and self.gemini_candidate is not None:
+            tier = self.gemini_candidate.tiers.get(assignment.profile_name)
+            if tier is not None and (
+                assignment.profile_id is None
+                or self.gemini_candidate.needs_runtime_refresh
+                or tier.needs_price_backfill
+            ):
+                return tier.profile
         if assignment.profile_id is not None:
             return self.profiles.get(assignment.profile_id)
         if mode_key == "deepseek" and self.deepseek_candidate is not None:
@@ -250,7 +519,15 @@ class Snapshot:
                     if self.deepseek_candidate is not None:
                         profile = self.deepseek_candidate.profile
                     else:
-                        choices = self.deepseek_ids.get(assignment.profile_name, [])
+                        choices = self.ids_by_name.get(assignment.profile_name, [])
+                        reasons.append("profile_name_ambiguous" if choices else "profile_missing")
+                elif mode.key == "gemini":
+                    tier = (self.gemini_candidate.tiers.get(assignment.profile_name)
+                            if self.gemini_candidate is not None else None)
+                    if tier is not None:
+                        profile = tier.profile
+                    else:
+                        choices = self.ids_by_name.get(assignment.profile_name, [])
                         reasons.append("profile_name_ambiguous" if choices else "profile_missing")
                 elif not use.no_default:
                     reasons.append("unknown_profile")
@@ -258,6 +535,11 @@ class Snapshot:
                 reasons.append("profile_missing")
             elif (profile := self.profiles[assignment.profile_id]) is None:
                 reasons.append("binding_invalid")
+            elif mode.key == "gemini" and self.gemini_candidate is not None:
+                tier = self.gemini_candidate.tiers.get(assignment.profile_name)
+                if (tier is not None and tier.profile_id == assignment.profile_id
+                        and (self.gemini_candidate.needs_runtime_refresh or tier.needs_price_backfill)):
+                    profile = tier.profile
             if profile is not None:
                 reasons.extend(reason.value for reason in incompatibilities(use, profile, present=self.present))
                 if key == "task_manager" and assignment.profile_id is not None:
@@ -273,6 +555,11 @@ class Snapshot:
                 if mode.key == "deepseek":
                     if isinstance(profile, ResolvedAgentProfile):
                         reasons.extend(_deepseek_reasons(profile, assignment.profile_name))
+                    else:
+                        reasons.append("binding_invalid")
+                elif mode.key == "gemini":
+                    if isinstance(profile, ResolvedAgentProfile):
+                        reasons.extend(_gemini_reasons(profile, assignment.profile_name))
                     else:
                         reasons.append("binding_invalid")
                 if (isinstance(profile, ResolvedAgentProfile) and profile.runtime.type == "dsh"
@@ -300,11 +587,12 @@ async def snapshot(*, pool=None) -> Snapshot:
     pool = pool or get_pool()
     rows = await db.list_profiles(pool=pool)
     runtimes = await db.list_runtimes(pool=pool)
+    providers = await db.list_providers(pool=pool)
     models = await db.list_models(pool=pool)
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
     pins = await model_use_profiles.selections(conn=pool)
     state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool),
-                     runtimes=runtimes, models=models, pins=pins)
+                     runtimes=runtimes, providers=providers, models=models, pins=pins)
     state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
     state.strict = {row["mode_id"] for row in await pool.fetch("SELECT mode_id FROM model_mode_strict")}
     state.modes.update({mode.key: mode for mode in await stored_modes(pool)})
@@ -339,7 +627,7 @@ def _custom_name(name: str) -> str:
         name = entry_name(name, "Model mode")
     except RegistryError as exc:
         raise OpError(ErrorCode.INVALID, str(exc), details={"reason": "invalid_name"}) from None
-    if name.lower() in ("claude", "deepseek"):
+    if name.lower() in BUILTIN_MODE_KEYS:
         raise _invalid("name_conflict")
     return name
 
@@ -539,14 +827,79 @@ def _needs_acknowledgement(impact: dict) -> bool:
                 or impact["unchanged_overrides"]["total"])
 
 
+async def _materialize_gemini(conn, candidate: _GeminiCandidate) -> dict[str, str]:
+    """Atomically refresh Agy runtime capabilities, materialize missing Gemini 4 models/profiles,
+    and return ``{profile_name: profile_id}`` for every canonical tier."""
+    expected_caps = sorted(c.value for c in ADAPTERS["agy"].capabilities)
+    if candidate.needs_runtime_refresh:
+        await conn.execute(
+            "UPDATE agent_runtimes SET capabilities = $2, updated_at = now() "
+            "WHERE id = $1 AND capabilities IS DISTINCT FROM $2",
+            candidate.runtime_id,
+            expected_caps,
+        )
+    profile_ids: dict[str, str] = {}
+    zero_prices = {field: 0.0 for field in PRICE_FIELDS}
+    for profile_name, model_name in _GEMINI_CANONICAL_MODELS.items():
+        tier = candidate.tiers.get(profile_name)
+        if tier is None:
+            raise OpError(
+                ErrorCode.CONFLICT,
+                "the Gemini profile setup changed concurrently; retry switching modes",
+            )
+        model_id = tier.model_id
+        if model_id is None:
+            model_id = await db.insert_model(conn, {
+                "provider_id": candidate.provider_id,
+                "name": model_name,
+                "protocol": ApiProtocol.OPENAI_RESPONSES.value,
+                **zero_prices,
+            })
+        elif tier.needs_price_backfill:
+            await db.update_model(conn, model_id, zero_prices)
+        if tier.profile_id is not None:
+            profile_ids[profile_name] = tier.profile_id
+            continue
+        try:
+            profile_ids[profile_name] = await db.insert_profile({
+                "name": profile_name,
+                "runtime_id": candidate.runtime_id,
+                "model_id": model_id,
+                "effort": None,
+                "agent_teams": False,
+                "web_search": True,
+            }, pool=conn)
+        except asyncpg.UniqueViolationError:
+            winner_id = await conn.fetchval(
+                "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", profile_name)
+            if winner_id is None:
+                raise OpError(
+                    ErrorCode.CONFLICT,
+                    "the Gemini profile changed concurrently; retry switching modes",
+                ) from None
+            profile_ids[profile_name] = winner_id
+    return profile_ids
+
+
+def _gemini_needs_materialize(state: Snapshot) -> bool:
+    candidate = state.gemini_candidate
+    if candidate is None:
+        return False
+    return candidate.needs_runtime_refresh or any(
+        tier.profile_id is None or tier.model_id is None or tier.needs_price_backfill
+        for tier in candidate.tiers.values()
+    )
+
+
 async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
     _require_usable(await get_mode(key))
     async with selection_lock() as conn:
         state = await snapshot(pool=conn)
         mode = state.mode(key)
-        materialize = (key == "deepseek" and state.deepseek_candidate is not None
-                       and all(item.profile_id is None for item in mode.assignments.values()))
-        if materialize:
+        materialize_deepseek = (key == "deepseek" and state.deepseek_candidate is not None
+                                and all(item.profile_id is None for item in mode.assignments.values()))
+        materialize_gemini = key == "gemini" and _gemini_needs_materialize(state)
+        if materialize_deepseek:
             candidate = state.deepseek_candidate
             model_locked = await db.lock_model(conn, candidate.model_id)
             runtime_locked = await conn.fetchval(
@@ -557,7 +910,7 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                 "SELECT id FROM agent_profiles WHERE name = $1 FOR KEY SHARE", DEEPSEEK_PROFILE_NAME)
             state = await snapshot(pool=conn)
             mode = state.mode(key)
-            materialize = (
+            materialize_deepseek = (
                 model_locked is not None
                 and runtime_locked is not None
                 and state.deepseek_candidate is not None
@@ -565,11 +918,36 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                 and state.deepseek_candidate.model_id == candidate.model_id
                 and state.deepseek_candidate.runtime_id == candidate.runtime_id
             )
-            if (not materialize and state.deepseek_candidate is not None
+            if (not materialize_deepseek and state.deepseek_candidate is not None
                     and any(item.profile_id is None for item in mode.assignments.values())):
                 raise OpError(
                     ErrorCode.CONFLICT,
                     "the DeepSeek model changed concurrently; retry switching modes",
+                )
+        elif materialize_gemini:
+            g_candidate = state.gemini_candidate
+            assert g_candidate is not None
+            provider_locked = await db.lock_provider(conn, g_candidate.provider_id)
+            runtime_locked = await conn.fetchval(
+                "SELECT id FROM agent_runtimes WHERE id = $1 FOR UPDATE", g_candidate.runtime_id)
+            await conn.fetch(
+                "SELECT id FROM agent_profiles WHERE name = ANY($1::text[]) ORDER BY id FOR KEY SHARE",
+                sorted(_GEMINI_CANONICAL_MODELS))
+            state = await snapshot(pool=conn)
+            mode = state.mode(key)
+            materialize_gemini = (
+                provider_locked
+                and runtime_locked is not None
+                and state.gemini_candidate is not None
+                and state.gemini_candidate.runtime_id == g_candidate.runtime_id
+                and state.gemini_candidate.provider_id == g_candidate.provider_id
+                and _gemini_needs_materialize(state)
+            )
+            if (not materialize_gemini and state.gemini_candidate is not None
+                    and any(item.profile_id is None for item in mode.assignments.values())):
+                raise OpError(
+                    ErrorCode.CONFLICT,
+                    "the Gemini profile setup changed concurrently; retry switching modes",
                 )
         else:
             # Deleting a profile takes a row lock independently of the registry selection lock.
@@ -584,7 +962,7 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
         impact = await _impact(conn, state, mode, view)
         if not acknowledge and _needs_acknowledgement(impact):
             return {"status": NEEDS_ACKNOWLEDGEMENT, **impact, "mode": view}
-        if materialize and state.deepseek_candidate is not None:
+        if materialize_deepseek and state.deepseek_candidate is not None:
             try:
                 profile_id = await db.insert_profile({
                     "name": DEEPSEEK_PROFILE_NAME,
@@ -614,10 +992,15 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                 assignments = {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE}
             else:
                 assignments = {use_id: profile_id for use_id in SETTABLE}
+        elif materialize_gemini and state.gemini_candidate is not None:
+            profile_ids = await _materialize_gemini(conn, state.gemini_candidate)
+            refreshed = await snapshot(pool=conn)
+            _require_usable(await refreshed.view(refreshed.mode(key), pool=conn))
+            assignments = {use_id: profile_ids[profile_name] for use_id, profile_name in GEMINI.items()}
         else:
             assignments = {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE}
-        if key == "deepseek" and any(pid is None for pid in assignments.values()):
-            raise OpError(ErrorCode.CONFLICT, "the DeepSeek model changed concurrently; retry switching modes")
+        if key in ("deepseek", "gemini") and any(pid is None for pid in assignments.values()):
+            raise OpError(ErrorCode.CONFLICT, f"the {key} model changed concurrently; retry switching modes")
         await _apply_mode_assignments(conn, assignments)
         await _set_active(conn, key)
         updated = await snapshot(pool=conn)
@@ -657,7 +1040,7 @@ async def export_modes(conn, profile_names: dict[str, str]) -> dict:
     active = await conn.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
     names = {mode.key: mode.name for mode in modes}
     return {
-        "active": active if active in ("claude", "deepseek") else names.get(active),
+        "active": active if active in BUILTIN_MODE_KEYS else names.get(active),
         "custom": [{
             "name": mode.name,
             "assignments": {key: profile_names.get(item.profile_id, item.profile_name)

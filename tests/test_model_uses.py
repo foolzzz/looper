@@ -321,8 +321,9 @@ def test_incompatibility_reasons_are_typed() -> None:
     assert by_name["claude"] == {"profile_id": "claude", "name": "claude", "compatible": True, "reasons": []}
     assert by_name["codex"]["compatible"] is False
     assert by_name["codex"]["reasons"] == [Incompatibility.NOT_CLAUDE_CODE.value]
-    for runtime_type in ADAPTERS:
-        if runtime_type == "claude-code":
+    for runtime_type, adapter in ADAPTERS.items():
+        if adapter.task_manager_launch:
+            assert incompatibilities(_BY_ID["task_manager"], _legacy(runtime_type)) == (), runtime_type
             continue
         assert Incompatibility.NOT_CLAUDE_CODE in incompatibilities(
             _BY_ID["task_manager"], _legacy(runtime_type)), runtime_type
@@ -946,7 +947,8 @@ def test_background_and_gate_refuse_every_non_enforcing_runtime_class_in_catalog
             )
             degraded_reasons = selection_incompatibilities(use, degraded_profile)
             assert Incompatibility.READ_ONLY_NOT_ENFORCED in degraded_reasons, f"{rt_adapter.type} degraded"
-    assert {"acp", "agy", "api", "cursor-agent"} <= set(check_types)
+    assert {"acp", "api", "cursor-agent"} <= set(check_types)
+    assert "agy" not in check_types
 
 
 @pytest.mark.parametrize("use_id", ["manager.background", "gate"])

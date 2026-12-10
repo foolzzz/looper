@@ -678,19 +678,11 @@ print("1.5.25")
     monkeypatch.setattr(adapter("agy"), "default_executable", str(executable))
     monkeypatch.setattr("looper.agents.runtimes.agy.DEFAULT_EXECUTABLE", str(executable))
 
-    from looper.agents.runtimes import agy_login
+    from looper.agents import chat_settings
+    from looper.agents.runtimes import ROLE_CAPABILITIES, agy_login
 
-    expected = {
-        "manager.background": ["read_only_not_enforced"],
-        "gate": ["read_only_not_enforced"],
-        "consult": ["read_only_not_enforced", "consult_fork_unsupported"],
-        "explorer": ["read_only_not_enforced"],
-        "task_manager": ["not_claude_code"],
-        **{key: ["runtime_lacks_no_tools"] for key in (
-            "processor.subscription", "processor.extraction", "processor.intent_recognition",
-            "processor.leads_backfill", "leads_check", "advisor", "advice_check",
-            "outbound_check", "memory_draft", "memory_retro", "chat_router")},
-    }
+    monkeypatch.setattr(agy_login, "_status", None)
+    monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "not_required")
 
     async def check(pool):
         await profile_registry._detect(adapter("agy"))
@@ -721,26 +713,22 @@ print("1.5.25")
         operation = args._generated
         assert operation.path == "/api/v1/profiles/create"
         profile = (await _ok(operation.method, operation.path, loopercli.request_body(args, operation)))["profile"]
-        assert set(profile["roles"]) == {"manager", "planner", "worker", "reviewer"}
+        assert set(profile["roles"]) == set(ROLE_CAPABILITIES)
         profile_id = profile["profile_id"]
         for use in REGISTRY:
-            if use.id in ("manager", "planner", "worker", "reviewer"):
+            if use.follows is None or use.id in {"manager.background", "gate", "consult"}:
                 outcome = await _call("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
-                assert outcome["status"] == "applied"
-            elif use.follows is None or use.id in {"manager.background", "gate"}:
-                refused = await _refused("model_uses.set", {"use_id": use.id, "profile_id": profile_id})
-                assert refused.details["reasons"] == expected[use.id]
+                assert outcome["status"] == "applied", use.id
         listed = {row["id"]: row for row in (await list_uses())["uses"]}
-        assert set(listed) == set(expected) | {
-            "manager", "manager.handoff", "background_model", "planner", "worker", "reviewer",
-        }
         for use_id, row in listed.items():
             option = next(p for p in row["compatible_profiles"] if p["profile_id"] == profile_id)
-            assert option["reasons"] == expected.get(use_id, []), use_id
-            assert option["compatible"] == (use_id not in expected)
-        assert await _role_rows(pool) == [
-            ("manager", profile_id), ("planner", profile_id), ("reviewer", profile_id), ("worker", profile_id),
-        ]
+            assert option["reasons"] == [], use_id
+            assert option["compatible"] is True, use_id
+
+        # When task_manager_direct_sandbox is required, task_manager refuses Agy with the typed sandbox reason.
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "required")
+        refused = await _refused("model_uses.set", {"use_id": "task_manager", "profile_id": profile_id})
+        assert refused.details["reasons"] == ["sandbox_required_runtime_unsupported"]
 
     run_db(check, monkeypatch)
 

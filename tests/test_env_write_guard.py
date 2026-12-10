@@ -188,6 +188,8 @@ PROFILE_CALL_SITES = {
     ("db/config_transfer.py", "write_profile", "update_profile"): SERVICE,
     # One-click DeepSeek mode materialization creates dsh/deepseek-flash without any engine_options/plugins.
     ("agents/model_modes.py", "switch_mode", "db.insert_profile"): ("no_engine_options", "switch_mode"),
+    # One-click Gemini mode materialization creates canonical agy/gemini-4-* profiles without any engine_options/plugins.
+    ("agents/model_modes.py", "_materialize_gemini", "db.insert_profile"): ("no_engine_options", "_materialize_gemini"),
 }
 PROFILE_SQL_WRITERS = {"db/profile_registry.py", "db/seeds.sql"}
 PROFILE_SQL = re.compile(r"(INSERT\s+INTO|UPDATE)\s+agent_profiles\b")

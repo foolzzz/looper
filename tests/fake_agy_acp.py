@@ -114,9 +114,12 @@ def main() -> None:
                 output(id=message["id"], error={"code": -32000, "message": "Quota exceeded for this account"})
                 continue
             can_load = scenario != "no_load_session"
+            can_fork = scenario not in {"no_fork", "no_load_session"}
             sessions = {"resume": {}, "close": {}, "list": {}}
             if can_load:
                 sessions["load"] = {}
+            if can_fork:
+                sessions["fork"] = {}
             if scenario != "no_dirs":
                 sessions["additionalDirectories"] = {}
             output(id=message["id"], result={"protocolVersion": 2 if scenario == "v2" else 1,
@@ -132,6 +135,19 @@ def main() -> None:
                 turn_no = 0
                 _save_session(current_session, turn_no)
                 output(id=message["id"], result={"sessionId": current_session})
+        elif method == "session/fork":
+            sid = (message.get("params") or {}).get("sessionId", "")
+            if scenario == "fork_unsupported_err":
+                output(id=message["id"], error={"code": -32601, "message": "Method not found: session/fork"})
+            else:
+                saved = _load_session(sid)
+                if saved is None:
+                    output(id=message["id"], error={"code": -32002, "message": f"Session not found: {sid}"})
+                else:
+                    current_session = f"{sid}-fork"
+                    turn_no = saved
+                    _save_session(current_session, turn_no)
+                    output(id=message["id"], result={"sessionId": current_session})
         elif method == "session/load":
             sid = (message.get("params") or {}).get("sessionId", "")
             if scenario == "load_error":
