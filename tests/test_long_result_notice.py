@@ -99,6 +99,7 @@ def _origin_main():
     name = "origin_main_task_notice"
     spec = importlib.util.spec_from_loader(name, loader=None)
     module = importlib.util.module_from_spec(spec)
+    module.__package__ = "looper.agents"
     sys.modules[name] = module
     exec(compile(source, "origin/main/looper/agents/task_notice.py", "exec"), module.__dict__)
     return module
