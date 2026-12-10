@@ -1437,6 +1437,12 @@ class BrowserRuntime:
                     external_web=bool(profile["external_web"]),
                 )
                 if not check.allowed:
+                    try:
+                        await audit.update_action_result(
+                            pending.action_id, decision="expired", result=check.code, pool=self._pool
+                        )
+                    except Exception:
+                        pass
                     return _err(check.code, check.message)
             elif pending.tool == "browser_click" and current_snap is not None:
                 ref = str(pending.raw_arguments.get("ref") or "")
@@ -1449,6 +1455,12 @@ class BrowserRuntime:
                         external_web=bool(profile["external_web"]),
                     )
                     if not check.allowed:
+                        try:
+                            await audit.update_action_result(
+                                pending.action_id, decision="expired", result=check.code, pool=self._pool
+                            )
+                        except Exception:
+                            pass
                         return _err(check.code, check.message)
 
             from .policy import PolicyDecision, PolicyOutcome as PO

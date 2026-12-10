@@ -238,6 +238,14 @@ def test_snapshot_redacts_passwords_fences_untrusted_text_and_caps_length() -> N
 def test_validate_ref_rejects_css_injection_and_redact_select_secrets() -> None:
     from looper.agents.browser.policy import validate_ref
 
+    # role="link" without href (e.g. JS onclick button/div) must classify as ACTIVATE, not READ.
+    fake_link_btn = ElementFacts(ref="e1", role="link", tag="button", name="Delete Item", href="")
+    fake_link_div = ElementFacts(ref="e2", role="link", tag="div", name="Run Action", href="")
+    real_link = ElementFacts(ref="e3", role="link", tag="a", name="Docs", href="https://docs.internal.test/guide")
+    assert classify_effect("browser_click", element=fake_link_btn) is ActionEffect.ACTIVATE
+    assert classify_effect("browser_click", element=fake_link_div) is ActionEffect.ACTIVATE
+    assert classify_effect("browser_click", element=real_link) is ActionEffect.READ
+
     assert validate_ref("e1") == "e1"
     assert validate_ref("e42") == "e42"
     for bad in ("", "e0", "e-1", "1", "e1\"], input", "e1[type=password]", "[data-looper-ref=e1]", "e1\n", None):

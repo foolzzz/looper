@@ -84,7 +84,7 @@ class _Grant:
     review: tuple[Path, str, outbound_hook.Trusted] | None = None
     writes: list[outbound_hook.Write] = field(default_factory=list)
     notified: bool = False
-    browser_allowed: bool | None = None
+    browser_allowed: bool = False
     vision: bool = False
 
 
@@ -167,7 +167,7 @@ class TaskManagerOps:
         else:
             base = [tool.listing() for tool in TOOLS if direct or tool.risk is Risk.READ]
         if (
-            grant.browser_allowed is not False
+            grant.browser_allowed
             and optional_capabilities.browser_v1_enabled()
             and await optional_capabilities.task_browser_allowed(grant.task_id)
         ):
@@ -184,7 +184,7 @@ class TaskManagerOps:
             if optional_capabilities.is_browser_tool(name):
                 if grant is None:
                     raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
-                if grant.browser_allowed is False:
+                if not grant.browser_allowed:
                     raise OpError(
                         ErrorCode.FORBIDDEN,
                         "This task Manager runtime does not support browser path-deny isolation.",
@@ -203,7 +203,7 @@ class TaskManagerOps:
                     role="task_manager",
                     name=name,
                     raw_arguments=arguments,
-                    read_only=researching or not direct,
+                    read_only=researching or not direct or not grant.in_turn,
                     supports_vision=grant.vision,
                     runtime_root=runtime_root,
                 )

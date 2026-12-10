@@ -373,8 +373,8 @@ def classify_effect(
         role = element.role.lower()
         tag = element.tag.lower()
         input_type = element.input_type.lower()
-        # Links follow the navigation rule.
-        if role == "link" or (tag == "a" and bool(element.href)):
+        # Links with a real href follow the navigation rule; role="link" without href is a JS activator.
+        if (role == "link" or tag == "a") and bool(element.href):
             target = url or element.href
             return ActionEffect.NAVIGATE_QUERY if has_query(target) else ActionEffect.READ
         # Submit buttons or buttons inside forms.

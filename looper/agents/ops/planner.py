@@ -206,7 +206,7 @@ class _Grant:
     read_only: bool = False  # a memory closeout turn: list and run read tools only
     vault: VaultUsage = field(default_factory=VaultUsage)
     last_advisor_rejected: tuple[str, tuple[str, ...]] | None = None
-    browser_allowed: bool | None = None
+    browser_allowed: bool = False
     vision: bool = False
 
 
@@ -360,7 +360,7 @@ class PlannerOps:
             from . import optional_capabilities
 
             if (
-                grant.browser_allowed is not False
+                grant.browser_allowed
                 and optional_capabilities.browser_v1_enabled()
                 and await optional_capabilities.task_browser_allowed(grant.task_id)
             ):
@@ -400,7 +400,7 @@ class PlannerOps:
         from . import optional_capabilities
 
         if optional_capabilities.is_browser_tool(name):
-            if grant.browser_allowed is False:
+            if not grant.browser_allowed:
                 return _error(
                     ErrorCode.FORBIDDEN,
                     "This Planner runtime does not support browser path-deny isolation.",

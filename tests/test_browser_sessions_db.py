@@ -324,6 +324,7 @@ def test_security_regressions_press_links_redirects_redaction_and_5xx(
                 ElementFacts(ref="e4", role="textbox", tag="input", name="Password", input_type="password", in_form=True),
                 ElementFacts(ref="e5", role="textbox", tag="input", name="Notes", input_type="text", in_form=False),
                 ElementFacts(ref="e6", role="button", tag="button", name="Submit", in_form=True),
+                ElementFacts(ref="e7", role="link", tag="button", name="JS Action", href=""),
             ],
             active_ref=None,  # no focused element -> Enter fails closed to ACTIVATE (CONFIRM)
         )
@@ -404,6 +405,11 @@ def test_security_regressions_press_links_redirects_redaction_and_5xx(
         inv_focus = await runtime.operator_confirm(press_no_ref["confirmation_id"], "approve")
         assert inv_focus["ok"] is False and inv_focus["code"] == "confirmation_invalidated"
 
+        # role="link" without href (JS onclick button) classifies as ACTIVATE and requires confirmation.
+        fake_link_res = await runtime.call(caller, "browser_click", {"tab": tab, "ref": "e7"})
+        assert fake_link_res["ok"] is False and fake_link_res["code"] == "needs_confirmation"
+        assert fake_link_res["effect"] == "activate"
+
         # Un-snapshotted browser_navigate confirmation succeeds cleanly when operator approves!
         runtime._sessions[caller.owner_key].tab_snapshots.pop(tab, None)
         nav_ask = await runtime.call(
@@ -412,6 +418,21 @@ def test_security_regressions_press_links_redirects_redaction_and_5xx(
         assert nav_ask["ok"] is False and nav_ask["code"] == "needs_confirmation"
         nav_done = await runtime.operator_confirm(nav_ask["confirmation_id"], "approve")
         assert nav_done["ok"] is True and nav_done["url"] == "https://other.internal.test/do?delete=1"
+
+        # If host allowlist tightens before operator_confirm approves, confirmation fails AND marks DB audit expired!
+        back_home = await runtime.call(caller, "browser_navigate", {"tab": tab, "url": page.url})
+        assert back_home["ok"] is True
+        nav_ask2 = await runtime.call(
+            caller, "browser_navigate", {"tab": tab, "url": "https://other.internal.test/do?delete=2"}
+        )
+        assert nav_ask2["ok"] is False and nav_ask2["code"] == "needs_confirmation"
+        await audit.update_browser_profile({"allowed_hosts": ["app.internal.test"]}, pool=pool)
+        nav_denied = await runtime.operator_confirm(nav_ask2["confirmation_id"], "approve")
+        assert nav_denied["ok"] is False and nav_denied["code"] == "domain_not_allowed"
+        all_actions = await audit.list_actions(pool=pool)
+        tightened_row = next(a for a in all_actions if a["id"] == nav_ask2["action_id"])
+        assert tightened_row["decision"] == "expired" and tightened_row["result"] == "domain_not_allowed"
+        await audit.update_browser_profile({"allowed_hosts": ["app.internal.test", "other.internal.test"]}, pool=pool)
 
         # Redirect outside allowlist returning HTTP 503 still closes tab & returns domain_not_allowed (not site_error)!
         bad_500 = await runtime.call(caller, "browser_open", {"url": redirect_500.url})

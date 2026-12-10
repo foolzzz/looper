@@ -184,10 +184,14 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         assert await optional_capabilities.task_browser_allowed("task-op-off", pool=pool) is False
         assert await optional_capabilities.task_browser_allowed("task-null-on", pool=pool) is False
 
-        # Planner gets READ-ONLY browser tools (RFC D18).
+        # Planner gets READ-ONLY browser tools (RFC D18) only once runtime path-deny access is granted (fail-closed by default).
         platform = service.Platform(bus=None, task_router=None, runtime_root=tmp_path)
         pops = planner_ops.PlannerOps(platform, url="http://127.0.0.1:9/")
         ptok = pops.issue("task-op-on")
+        assert all("browser" not in t["name"] for t in await pops.listing(f"Bearer {ptok}"))
+        p_closed = await pops.call(f"Bearer {ptok}", "browser_status", {})
+        assert p_closed["status"] == "error" and p_closed["error"]["code"] == "forbidden"
+        pops.set_browser_access(ptok, allowed=True, vision=False)
         p_names = {t["name"] for t in await pops.listing(f"Bearer {ptok}")}
         assert browser_tools.READ_ONLY_TOOL_NAMES <= p_names
         assert "browser_click" not in p_names and "browser_fill" not in p_names
@@ -207,8 +211,9 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         p_denied = await pops.call(f"Bearer {ptok}", "browser_status", {})
         assert p_denied["status"] == "error" and p_denied["error"]["code"] == "forbidden"
 
-        # Non-operator task Planner gets ZERO browser tools.
+        # Non-operator task Planner gets ZERO browser tools even if granted runtime path-deny.
         ptok_sched = pops.issue("task-sched-on")
+        pops.set_browser_access(ptok_sched, allowed=True)
         assert all("browser" not in t["name"] for t in await pops.listing(f"Bearer {ptok_sched}"))
 
         # Worker gets all 12 tools (never browser_confirm); Reviewer gets READ-ONLY 8 tools.
@@ -254,7 +259,7 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         await _asyncio.sleep(0.05)
         assert "run:run-w1" not in runtime._sessions
 
-        # TaskManager in direct (init) mode gets browser tools for operator task in browser-enabled project.
+        # TaskManager in direct (init) mode: fail-closed until runtime grants path-deny access (hosted runners stay closed).
         from looper.agents import task_conversations_settings
 
         monkeypatch.setattr(task_conversations_settings, "manager_active", lambda: True)
@@ -264,11 +269,23 @@ def test_task_gating_requires_project_browser_and_operator_initiator_and_enforce
         )
         tm = tm_ops.TaskManagerOps(platform, url="http://127.0.0.1:9/")
         tmtok = tm.issue("task-tm-direct")
+        # Default / hosted grant: zero browser tools and forbidden on direct call.
+        assert all("browser" not in t["name"] for t in await tm.listing(f"Bearer {tmtok}"))
+        tm_hosted_refused = await tm.call(f"Bearer {tmtok}", "browser_status", {})
+        assert tm_hosted_refused["status"] == "error" and tm_hosted_refused["error"]["code"] == "forbidden"
+
+        # Once native Claude Code runtime grants path-deny access: all 12 tools appear.
+        tm.set_browser_access(tmtok, allowed=True, vision=False)
         tm_names = {t["name"] for t in await tm.listing(f"Bearer {tmtok}")}
         assert browser_tools.ALL_TOOL_NAMES <= tm_names
-        # Browser write tools on TaskManagerOps require grant.in_turn!
+        # Browser write tools and query-bearing navigations on TaskManagerOps require grant.in_turn!
         tm_out_of_turn = await tm.call(f"Bearer {tmtok}", "browser_click", {"tab": "tab-1", "ref": "e1"})
         assert tm_out_of_turn["status"] == "error" and tm_out_of_turn["error"]["code"] == "forbidden"
+        tm_query_out_of_turn = await tm.call(
+            f"Bearer {tmtok}", "browser_open", {"url": "https://docs.internal.test/page?action=mutate"}
+        )
+        assert tm_query_out_of_turn["status"] == "ok" and tm_query_out_of_turn["result"]["ok"] is False
+        assert tm_query_out_of_turn["result"]["code"] == "write_not_allowed"
 
     run_db(check, monkeypatch)
 

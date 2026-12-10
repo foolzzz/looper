@@ -727,6 +727,8 @@ class TaskManagerAgent:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED, "The task Manager's tools are unavailable on this server.")
         if self.token is None:
             self.token = self.pool.ops.issue(self.task_id)
+        # Hosted runtimes do not receive Claude Code path-deny rules, so browser tools stay closed.
+        self.pool.ops.set_browser_access(self.token, allowed=False)
         self.mcp_fingerprints = {}
         task = await tasks.get_task(self.task_id)
         return Launch(settings=settings, library=EMPTY_LIBRARY, role=AgentType.TASK_MANAGER, use_id="task_manager",
