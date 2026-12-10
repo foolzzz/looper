@@ -29,6 +29,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.darwin_kernel
 def test_macos_swift_helper_compiles_caches_and_self_checks_silently(tmp_path: Path) -> None:
     assert HELPER_SOURCE.is_file()
     source_text = HELPER_SOURCE.read_text(encoding="utf-8")
