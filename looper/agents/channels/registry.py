@@ -204,6 +204,12 @@ class ChannelRegistry:
     def mutation_lock(self, channel_id: str) -> asyncio.Lock:
         return self._mutation_locks.setdefault(channel_id, asyncio.Lock())
 
+    def configure_routing(self, *, runtime_root: Path | None = None, claude_bin: str = "claude") -> None:
+        """Configure L4 router execution context after construction."""
+        if runtime_root is not None:
+            self._runtime_root = runtime_root
+        self._claude_bin = claude_bin
+
     def bindings_changed(self, channel_id: str, snapshot: RoutingSnapshot) -> None:
         """Total, synchronous publication: no I/O, callbacks or adapter dependency."""
         self._routing[channel_id] = snapshot

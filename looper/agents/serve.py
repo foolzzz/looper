@@ -1590,7 +1590,9 @@ async def _run_agent_system_watched(
             if ownership is not None:
                 ownership.push_async_callback(supervisor.stop_all)
             assert outbound_gate is not None
-            registry = ChannelRegistry(bus=bus, runtime_root=runtime_root, claude_bin=claude_bin)
+            registry = ChannelRegistry(bus=bus)
+            if hasattr(registry, "configure_routing"):
+                registry.configure_routing(runtime_root=runtime_root, claude_bin=claude_bin)
             registry.outbound_gate = outbound_gate
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
