@@ -187,11 +187,17 @@ def test_channel_stop_command_cancels_api_manager_without_real_accounts(
                 await chat.bus.publish(message("/stop"))
                 await asyncio.wait_for(answering, 2)
                 queue = chat.bus.get_queue(source.agent_id)
-                replies = []
-                while not queue.empty():
-                    envelope = queue.get_nowait()
-                    if envelope.message_type == MessageType.AGENT_REPLY:
-                        replies.append(envelope.payload)
+                replies: list[dict[str, Any]] = []
+
+                def drain_replies() -> bool:
+                    while not queue.empty():
+                        envelope = queue.get_nowait()
+                        if envelope.message_type == MessageType.AGENT_REPLY:
+                            replies.append(envelope.payload)
+                    return (any(reply["text"] == "已停止当前回复。" for reply in replies)
+                            and any(reply.get("outcome") == "stopped" for reply in replies))
+
+                await until(drain_replies, timeout=5)
                 assert any(reply["text"] == "已停止当前回复。" for reply in replies)
                 assert any(reply.get("outcome") == "stopped" for reply in replies)
                 assert len(chat.model.requests) == 1
