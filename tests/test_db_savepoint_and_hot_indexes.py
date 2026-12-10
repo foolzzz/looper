@@ -331,7 +331,7 @@ def test_delete_task_and_reset_task_for_restart_use_single_for_update_transactio
     assert asyncio.run(tasks.reset_task_for_restart("t2", keep_steps=False, pool=restart_conn)) is True
     assert restart_conn.tx_count == 1
     assert events[0] == ("tx", "begin") and events[-1] == ("tx", "commit")
-    assert any("SELECT status FROM tasks WHERE id = $1 FOR UPDATE" in sql for _, sql in events)
+    assert any("SELECT status, run_no FROM tasks WHERE id = $1 FOR UPDATE" in sql for _, sql in events)
     assert any("DELETE FROM task_steps" in sql for _, sql in events)
     assert any("UPDATE tasks" in sql for _, sql in events)
     assert ended_calls == ["t2"]

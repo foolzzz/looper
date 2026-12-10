@@ -388,7 +388,8 @@ def test_restart_during_platform_send_allows_only_the_inflight_slice(monkeypatch
                 release.set()
                 assert (await pending).result is outbound.PostOutcome.SUPERSEDED
                 assert calls == ["x" * 4000]
-                assert await pool.fetchval("SELECT state FROM channel_outbox") == "superseded"
+                # An already-accepted in-flight slice records its true 'sent' receipt; an unaccepted retryable failure becomes 'superseded'.
+                assert await pool.fetchval("SELECT state FROM channel_outbox") == ("sent" if accepted else "superseded")
                 assert await pool.fetchval("SELECT count(*) FROM channel_outbox") == 1
                 later = await box.send("send", "7", {"chat_id": 7, "text": "valid"}, None, "next", "post")
                 assert later.success

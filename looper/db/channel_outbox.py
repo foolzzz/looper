@@ -299,7 +299,7 @@ async def _settle(
     claim_token: UUID | None,
     pool: asyncpg.Pool | None,
     allow_in_flight_receipt: bool = False,
-) -> None:
+) -> bool:
     pool = pool or get_pool()
     token = f"${len(args) + 2}"
     in_flight_clause = (
@@ -319,6 +319,8 @@ async def _settle(
         """, id, *args, claim_token)
     if changed != "UPDATE 1":
         await supersede(id, pool=pool)
+        return False
+    return True
 
 
 async def mark_sent(id: int, external_id: str | None, *, claim_token: UUID | None = None,
@@ -329,9 +331,14 @@ async def mark_sent(id: int, external_id: str | None, *, claim_token: UUID | Non
 
 async def retry_later(id: int, at: datetime, error_class: str, error: str, *, clear_possible: bool = False,
                       claim_token: UUID | None = None, pool: asyncpg.Pool | None = None) -> None:
-    await _settle(id, "state='pending', next_attempt_at=$2, error_class=$3, error=$4, sent_at=NULL, "
-                  "first_possible_at=CASE WHEN $5 THEN NULL ELSE first_possible_at END",
-                  at, error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool)
+    updated = await _settle(
+        id, "state='pending', next_attempt_at=$2, error_class=$3, error=$4, sent_at=NULL, "
+        "first_possible_at=CASE WHEN $5 THEN NULL ELSE first_possible_at END",
+        at, error_class, error[:500], clear_possible, claim_token=claim_token, pool=pool,
+    )
+    if not updated:
+        # The task stopped or restarted during a retryable failure: never leave the row stuck in 'sending'.
+        await mark_superseded(id, claim_token=claim_token, clear_possible=clear_possible, pool=pool)
 
 
 async def mark_failed(id: int, error_class: str, error: str, *, clear_possible: bool = False,

@@ -677,7 +677,7 @@ async def reset_task_for_restart(
             if row is None or (expected_status is not None and row["status"] != expected_status):
                 updated = False
             else:
-                old_run_no = row["run_no"]
+                old_run_no = row.get("run_no")
                 if not keep_steps:
                     await _clear_restart_plan(conn, task_id)
                 if expected_status is None:
