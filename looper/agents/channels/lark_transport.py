@@ -552,7 +552,7 @@ class CliTransport:
         from .base import note_transport_accepted
 
         inbox, on_activity = self.thread_inbox, self.on_thread_activity
-        if return_id or inbox is not None or on_activity is not None or user_id is not None:
+        if return_id or inbox is not None or on_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
             sent_id = lark_cli.sent_message_id(answer)
             # The platform has the message. Thread bookkeeping below is another await a stop can land on.
@@ -598,8 +598,17 @@ class CliTransport:
             if data.get("message_id") == sent_id:
                 capture_sent(data)
             return sent_id if return_id else None
-        await lark_cli.run(argv, keep_result=True)
+        raw = await lark_cli.run(argv, keep_result=True)
         note_transport_accepted()
+        if user_id and raw:
+            try:
+                answer = json.loads(raw)
+            except (ValueError, TypeError):
+                answer = None
+            if isinstance(answer, dict):
+                data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+                if isinstance(sent_chat := data.get("chat_id"), str) and sent_chat:
+                    self._note_user_chat(user_id, sent_chat)
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:

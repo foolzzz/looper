@@ -2115,10 +2115,15 @@ def test_cli_transport_user_id_send_captures_chat_id_without_return_id_or_inbox(
 ) -> None:
     from looper.agents.channels import lark_cli
 
-    async def fake_run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
-        return {"ok": True, "data": {"message_id": "om_cli_u1", "chat_id": "oc_dm_cli"}}
+    outputs = [
+        b'{"ok": true, "data": {"message_id": "om_cli_u1", "chat_id": "oc_dm_cli"}}',
+        b"",
+    ]
 
-    monkeypatch.setattr(lark_cli, "run_json", fake_run_json)
+    async def fake_run(argv: list[str], **kwargs: Any) -> bytes:
+        return outputs.pop(0)
+
+    monkeypatch.setattr(lark_cli, "run", fake_run)
 
     async def main() -> None:
         transport = CliTransport()
@@ -2126,5 +2131,8 @@ def test_cli_transport_user_id_send_captures_chat_id_without_return_id_or_inbox(
         res = await transport.send(user_id="ou_user_cli", text="hello", return_id=False)
         assert res is None
         assert transport.user_chat_id("ou_user_cli") == "oc_dm_cli"
+        # Empty stdout (e.g. minimal CLI stand-in) succeeds without raising.
+        assert await transport.send(user_id="ou_user_empty", text="hello", return_id=False) is None
+        assert transport.user_chat_id("ou_user_empty") is None
 
     asyncio.run(main())

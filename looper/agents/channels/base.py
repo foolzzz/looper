@@ -210,9 +210,9 @@ class DeliveryReceipt:
     pending: bool = False
 
     @classmethod
-    def uncertain(cls, channel: str) -> DeliveryReceipt:
-        return cls(channel, False, outcome=PostOutcome.UNKNOWN,
-                   error="delivery interrupted before receipt")
+    def uncertain(cls, channel: str, *, error: str | None = None, external_id: str | None = None) -> DeliveryReceipt:
+        return cls(channel, False, external_id=external_id, outcome=PostOutcome.UNKNOWN,
+                   error=error or "delivery interrupted before receipt")
 
     @property
     def result(self) -> PostOutcome:

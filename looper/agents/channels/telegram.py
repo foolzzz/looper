@@ -836,7 +836,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                     progress.finish_part(key, outcome)
                     if outcome is PostOutcome.UNKNOWN:
                         logger.warning("telegram delivery outcome unknown: %s", exc)
-                        return DeliveryReceipt.uncertain("telegram")
+                        return DeliveryReceipt.uncertain("telegram", error=redact(str(exc)), external_id=external_id)
                     logger.warning("telegram delivery failed: %s", exc)
                     return DeliveryReceipt(
                         channel="telegram",
