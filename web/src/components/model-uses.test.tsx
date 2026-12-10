@@ -188,6 +188,20 @@ function sampleList(): ModelUsesListResult {
         ],
       }),
       makeUse({
+        id: "advisor",
+        role: "advisor",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
+        id: "advice_check",
+        role: "advice_check",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
         id: "outbound_check",
         role: "outbound_check",
         group: "review_advice",
@@ -272,8 +286,8 @@ describe("Settings → 模型使用", () => {
 
     // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
     const switchable = sampleList().uses.filter((item) => item.follows === null);
-    expect(switchable).toHaveLength(6);
-    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
+    expect(switchable).toHaveLength(8);
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(8);
     for (const item of switchable) {
       const row = container.querySelector(`[data-model-use-id="${item.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).not.toBeNull();
@@ -423,9 +437,16 @@ describe("Settings → 模型使用", () => {
       expect.stringContaining("对话"),
       expect.stringContaining("任务执行"),
       expect.stringContaining("消息处理"),
-      expect.stringContaining("建议与审查"),
+      expect.stringContaining("平台功能"),
+      expect.stringContaining("对外审查"),
       expect.stringContaining("记忆"),
     ]);
+    const platformGroup = container.querySelector('section[data-model-use-group="platform_feature"]')!;
+    expect(platformGroup.textContent).toContain("advisor");
+    expect(platformGroup.textContent).toContain("advice_check");
+    expect(platformGroup.textContent).toContain("全局缺省 Agent Profile");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advisor"]')?.getAttribute("href")).toBe("#tasks");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advice_check"]')?.getAttribute("href")).toBe("#tasks");
     const conversation = container.querySelector('section[data-model-use-group="conversation"]')!;
     expect(conversation.textContent).toContain("manager");
     expect(conversation.textContent).toContain("manager.background");

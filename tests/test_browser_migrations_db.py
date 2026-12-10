@@ -453,7 +453,7 @@ async def _shape(conn):
     schema = await conn.fetchval("SELECT current_schema()")
     columns = [(_strip_schema(str(value), schema) if isinstance(value, str) else value) for row in await conn.fetch(
         "SELECT table_name, column_name, udt_name, is_nullable, column_default FROM information_schema.columns "
-        "WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position") for value in row]
+        "WHERE table_schema = current_schema() ORDER BY table_name, column_name") for value in row]
     # Keep row grouping: each row is five fields.
     grouped = [tuple(columns[index:index + 5]) for index in range(0, len(columns), 5)]
     constraints = [tuple(_strip_schema(str(value), schema) if isinstance(value, str) else value for value in row)

@@ -387,6 +387,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "ladder_settings.get", "ladder_settings.update",
         # Host-level heavy-work admission: operator-only, no Manager tool.
         "host_admission.get", "host_admission.update", "host_admission.release",
+        # Task-level advisor/advice_check profile and operator-only project default.
+        "tasks.advisor_profile", "advisor_project_default.get", "advisor_project_default.update",
         # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
         "process_confinement.get", "process_confinement.update",
         "project_sandbox.get", "project_sandbox.update"}
