@@ -388,7 +388,8 @@ def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
     monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=OP))
     monkeypatch.setattr(intent_routing.leads_model, "intents_enabled", AsyncMock(return_value=True))
     monkeypatch.setattr(intent_routing, "get_pool", lambda: SimpleNamespace(
-        fetchrow=AsyncMock(return_value={"id": 1, "state": "pending"})))
+        fetchrow=AsyncMock(return_value={"id": 1, "state": "pending"}),
+        fetchval=AsyncMock(return_value=True)))
     title, project = "Private intent", "Private project"
     build = AsyncMock(return_value={"task_id": "task-synthetic", "intent": {"title": title}})
     if outcome == "needs_directory":
@@ -413,13 +414,14 @@ def test_group_intent_receipt_omits_private_names(monkeypatch, outcome):
     ("looper_task_hold", {"action": "view", "task_id": "task-synthetic"}),
     ("looper_skill_propose", {"project": "sample", "action": "create", "name": "n", "description": "d",
                               "content": "c", "why": "w"}),
+    ("looper_config_export", {}),
 ])
 @pytest.mark.parametrize("entry", ["list", "call", "confirmed"])
 def test_private_tools_refused_in_group_at_each_entry(monkeypatch, tool_name, arguments, entry):
-    from looper.agents.ops import intents_recognize, reminders, skill_proposals, task_hold
+    from looper.agents.ops import config as ops_config, intents_recognize, reminders, skill_proposals, task_hold
 
     tools = {tool.name: tool for tool in (
-        intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL, skill_proposals.TOOL)}
+        intents_recognize.TOOL, *reminders.TOOLS, task_hold.TOOL, skill_proposals.TOOL, *ops_config.TOOLS)}
     tool = tools[tool_name]
     run = AsyncMock(return_value={"private": True})
     tool = replace(tool, run=run)
@@ -654,7 +656,7 @@ def test_group_revoke_receipt_names_only_this_chat(monkeypatch):
 
         revoke.reset_mock()
         other = await intent_routing.route(envelope("撤销 task-other", OP), platform=object())
-        assert other.action is None and other.reply == intent_routing._GROUP_UNAVAILABLE
+        assert other.action is None and other.reply == intent_routing.CROSS_CHAT_REPLY
         assert "task-other" not in other.reply and "已停止" not in other.reply
         revoke.assert_not_awaited()
 

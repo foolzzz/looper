@@ -121,15 +121,25 @@ async def route(envelope: MessageEnvelope, *, platform: Any) -> RouteResult | No
     if not _may_act(channel=channel, group=group, sender=sender, client_id=client_id, operator=operator,
                     kind=context.get("sender_kind"), bound=envelope.explicitly_bound_chat):
         return RouteResult(_FORBIDDEN)
-    # Build and reject both arrive here. A quoted message acts only when that thread is in this chat.
-    # An explicit id does not need a post in this chat.
+    # Build and reject both arrive here. In a group, both quoted messages and explicit ids act only when
+    # that intent belongs to this chat (has an intent_posts row here), so notices cannot leak to an
+    # unrelated group and every cross-chat refusal shares CROSS_CHAT_REPLY.
     if wrong_chat:
         return RouteResult(CROSS_CHAT_REPLY)
     if number is None:
-        return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
+        return RouteResult(CROSS_CHAT_REPLY if group else f"没有 {label} 这条意图。")
     row = await pool.fetchrow("SELECT * FROM intents WHERE id=$1", number)
     if row is None:
-        return RouteResult(_GROUP_UNAVAILABLE if group else f"没有 {label} 这条意图。")
+        return RouteResult(CROSS_CHAT_REPLY if group else f"没有 {label} 这条意图。")
+    if explicit and group:
+        chat = str(context.get("chat_id") or "")
+        owned = await pool.fetchval(
+            "SELECT EXISTS("
+            "SELECT 1 FROM intent_posts p LEFT JOIN intents m ON m.id = p.intent_id "
+            "WHERE p.channel_id = $1 AND p.chat = $2 AND (p.intent_id = $3 OR m.merged_into = $3))",
+            envelope.source.agent_id, chat, number)
+        if not owned:
+            return RouteResult(CROSS_CHAT_REPLY)
     # Preparation only reads. The Manager runs this action after its final stop check.
     return RouteResult(action=lambda: _execute(envelope, platform=platform, number=number, label=label,
         build=bool(build), argument=match.group(2), channel=channel, context=context, sender=sender, group=group))
@@ -252,7 +262,7 @@ async def _prepare_revoke(envelope, task_id, *, platform):
     if row is None:
         return None
     if group and not _same_chat(_typed_chat(row), _current_chat(envelope, group)):
-        return RouteResult(_GROUP_UNAVAILABLE)
+        return RouteResult(CROSS_CHAT_REPLY)
     async def execute():
         from .api_v1 import OPERATOR
         from .intent_rule_engine import revoke

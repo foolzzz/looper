@@ -41,7 +41,7 @@ from . import fake_lark
 from . import spend as spending
 from .group_dialogs import enable_channel
 from .runner import (DEFAULT_OUT_DIR, TURN_SETTLE_SEC, EvalError, fresh_database, install_claude, model_name,
-                     running_server, select_agent, settle_recorded_launches)
+                     register_agent, running_server, select_agent, settle_recorded_launches)
 
 SCHEMA = "looper-triage-eval/v1"
 OPERATOR = fake_lark.OPERATOR
@@ -226,7 +226,8 @@ def problems_of(case: Case, found: dict[str, Any], *, fake: bool) -> list[str]:
 
 def run_case(case: Case, root: Path, admin_url: str, *, mode: str, timeout: float, log_dir: Path,
              scope: Any = None, budget: float | None = None, claude: str | None = None,
-             model: str | None = None) -> dict[str, Any]:
+             model: str | None = None, agent: str | None = None,
+             register: dict[str, Any] | None = None) -> dict[str, Any]:
     started = time.monotonic()
     scenarios = root / "scenarios.json"
     scenarios.write_text(json.dumps({"manager": {}, "manager_contains": {
@@ -247,7 +248,8 @@ def run_case(case: Case, root: Path, admin_url: str, *, mode: str, timeout: floa
                             log_path=log_dir / f"{case.id}.log", home=home,
                             **({"turn_wait": TURN_SETTLE_SEC} if scope is not None else {})) as api:
             if mode == "real":
-                select_agent(api, agent=None, model=model)
+                named = register_agent(api, register)["name"] if register is not None else agent
+                select_agent(api, agent=named, model=None if named else model)
             for number, phrase in enumerate(case.batches, 1):
                 ids.append(hand_off(url, phrase, number))
                 deadline = time.monotonic() + timeout
@@ -270,10 +272,13 @@ async def _cost(conn) -> float:
 
 
 def run(*, mode: str, admin_url: str, out_dir: Path, cases: tuple[Case, ...] = CASES, model: str = "sonnet",
+        agent: str | None = None, register: dict[str, Any] | None = None,
         total_cap_usd: float | None = None, case_budget_usd: float | None = None, claude_bin: str | None = None,
         ledger: spending.SpendLedger | None = None, timeout: float = 120.0) -> tuple[dict[str, Any], Path]:
     if mode not in ("fake", "real"):
         raise EvalError("mode must be fake or real")
+    if agent and register is not None:
+        raise EvalError("--agent and --register-agent cannot be combined")
     if mode == "real":
         for name, value in (("total cap", total_cap_usd), ("case budget", case_budget_usd)):
             if value is None or not math.isfinite(value) or value <= 0:
@@ -281,7 +286,7 @@ def run(*, mode: str, admin_url: str, out_dir: Path, cases: tuple[Case, ...] = C
         if ledger is None:
             raise EvalError("real mode requires the approval's spend ledger (--ledger)")
         claude_bin = shutil.which(str(claude_bin or "claude"))
-        if not claude_bin:
+        if not claude_bin and not agent and register is None:
             raise EvalError("real mode needs an installed Claude Code executable")
         if not all(case.id in REAL_CASES for case in cases):
             raise EvalError(f"real mode runs only {', '.join(REAL_CASES)}")
@@ -299,7 +304,7 @@ def run(*, mode: str, admin_url: str, out_dir: Path, cases: tuple[Case, ...] = C
             scope = spending.SpendScope.open(ledger, case.id, 1, model) if ledger is not None and mode == "real" else None
             try:
                 row = run_case(case, root, admin_url, mode=mode, timeout=timeout, log_dir=logs, scope=scope,
-                               budget=case_budget_usd, claude=claude_bin, model=model)
+                               budget=case_budget_usd, claude=claude_bin, model=model, agent=agent, register=register)
             except EvalError as exc:
                 aborted = str(exc)
                 rows.append({"id": case.id, "outcome": "error", "problems": [aborted], "cost_usd": 0.0})
@@ -308,6 +313,7 @@ def run(*, mode: str, admin_url: str, out_dir: Path, cases: tuple[Case, ...] = C
                 scope.settle(row["cost_usd"], row["outcome"])
             rows.append(row)
     result = {"schema": SCHEMA, "mode": mode, "model": model_name(model) if mode == "real" else None,
+              "agent": agent or (register.get("agent", {}).get("name") if register else None),
               "started_at": stamp, "aborted": aborted, "cases": rows,
               "total_cost_usd": round(sum(r["cost_usd"] for r in rows), 6),
               "outcome": "pass" if rows and all(r["outcome"] == "pass" for r in rows) else "fail"}
@@ -316,11 +322,15 @@ def run(*, mode: str, admin_url: str, out_dir: Path, cases: tuple[Case, ...] = C
     return result, path
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--mode", choices=("fake", "real"), default="fake")
     parser.add_argument("--cases", help="comma-separated case ids (default: every case; real mode: triage_message)")
-    parser.add_argument("--model", default="sonnet", help="real mode: the Manager's Claude Code model")
+    parser.add_argument("--model", default="sonnet",
+                        help="real mode: the Manager's Claude Code model (ignored with --agent or --register-agent)")
+    parser.add_argument("--agent", help="real mode: every role runs this registered agent, by name, instead")
+    parser.add_argument("--register-agent", type=Path, metavar="SPEC.json",
+                        help="real mode: register an agent from SPEC.json (runtime, provider, model, agent) and run every role on it")
     parser.add_argument("--pg-url", default=os.environ.get("LOOPER_EVAL_DATABASE_URL")
                         or os.environ.get("LOOPER_TEST_DATABASE_URL"), help="a disposable PostgreSQL server's admin URL")
     parser.add_argument("--case-budget-usd", type=float, help="real mode: what one case may spend (required)")
@@ -329,7 +339,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude", help="real mode: the Claude Code executable (default: claude on PATH)")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds a batch may take to settle")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
+    if args.agent and args.register_agent:
+        parser.error("--agent and --register-agent cannot be combined")
+    register = json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None
     if not args.pg_url:
         parser.error("--pg-url (or LOOPER_EVAL_DATABASE_URL) is required")
     by_id = {case.id: case for case in CASES}
@@ -339,7 +357,8 @@ def main(argv: list[str] | None = None) -> int:
     ledger = spending.open_ledger(args.ledger, args.total_cap_usd) if args.mode == "real" and args.ledger else None
     try:
         result, path = run(mode=args.mode, admin_url=args.pg_url, out_dir=args.out_dir,
-                           cases=tuple(by_id[i] for i in ids), model=args.model, total_cap_usd=args.total_cap_usd,
+                           cases=tuple(by_id[i] for i in ids), model=args.model,
+                           agent=args.agent, register=register, total_cap_usd=args.total_cap_usd,
                            case_budget_usd=args.case_budget_usd, claude_bin=args.claude, ledger=ledger,
                            timeout=args.timeout)
     except EvalError as exc:

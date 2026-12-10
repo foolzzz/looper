@@ -160,6 +160,7 @@ function ChatBindings({ channelId, botManagerId, botManagerName }: Props) {
       <p className="text-xs text-muted-foreground">
         Chat observation starts after this upgrade; earlier chats may be missing. Bindings and Only bound chats apply immediately,
         to future messages. Already admitted turns and tasks keep their Manager. Sender allowlists apply unless the chat is open to everyone. Lark group @-mentions still apply.
+        Binding a group to the default Manager gives non-operator members chat-only access (no Looper tools unless a legacy scope is selected); unbound default-Manager groups keep legacy any-audience tool access.
       </p>
       {loading && <p role="status" className="text-xs text-muted-foreground">Loading chats…</p>}
       {loadError && <p role="alert" className="text-xs text-destructive">{loadError} Refresh chats to retry or confirm server state.</p>}

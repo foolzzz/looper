@@ -700,3 +700,100 @@ def test_tool_call_without_arguments_is_recorded_and_forwarded_unchanged(tmp_pat
             await proxy.close(grace_s=0)
             server.close()
     asyncio.run(check())
+
+
+def test_bodyless_non_model_probes_are_counted_in_skipped_and_balance_requests(tmp_path):
+    async def check():
+        sink = Sink()
+        sse = b''.join(('data: ' + json.dumps(e) + '\n\n').encode() for e in events())
+
+        async def upstream(reader, writer):
+            try:
+                head = await reader.readuntil(b'\r\n\r\n')
+                first_line = head.split(b'\r\n', 1)[0]
+                headers = dict(line.split(b':', 1) for line in head.split(b'\r\n')[1:] if b':' in line)
+                if b'Content-Length' in headers:
+                    await reader.readexactly(int(headers[b'Content-Length'].strip()))
+                if first_line.startswith(b'GET '):
+                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}')
+                else:
+                    writer.write(
+                        f'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len(sse)}\r\n\r\n'.encode()
+                        + sse
+                    )
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(upstream, '127.0.0.1', 0)
+        value = route(tmp_path, f'http://127.0.0.1:{server.sockets[0].getsockname()[1]}')
+        proxy = Proxy(tmp_path, sink=sink)
+        await proxy.start()
+        try:
+            async with httpx.AsyncClient() as client:
+                # Two body-less non-model probes (like GET /api/hello) + one model request.
+                assert (await client.get(f'http://127.0.0.1:{proxy.port}/r/{value.id}/api/hello')).status_code == 200
+                assert (await client.get(f'http://127.0.0.1:{proxy.port}/r/{value.id}/api/hello')).status_code == 200
+                resp = await client.post(
+                    f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                    headers={'authorization': 'Bearer test-key'},
+                    json={'model': 'haiku', 'messages': [], 'stream': True},
+                )
+                assert resp.status_code == 200
+                await captured(sink, 1)
+                stats = proxy.stats
+                assert stats['requests'] == 3
+                assert stats['recorded'] == 1
+                assert stats['skipped'] == 2
+                assert stats['gaps'] == 0 and stats['dropped'] == 0
+                assert stats['requests'] == stats['recorded'] + stats['gaps'] + stats['dropped'] + stats['skipped']
+                health = (await client.get(f'http://127.0.0.1:{proxy.port}/llmrec/health')).json()
+                assert health['skipped'] == 2
+                assert health['requests'] == health['recorded'] + health['gaps'] + health['dropped'] + health['skipped']
+        finally:
+            await proxy.close(grace_s=0)
+            server.close()
+    asyncio.run(check())
+
+
+def test_aborted_and_413_requests_increment_skipped_and_balance_requests(tmp_path, monkeypatch):
+    from looper.agents.llmrec import proxy as proxy_mod
+
+    monkeypatch.setattr(proxy_mod, 'MAX_REQUEST_BODY_BYTES', 64)
+
+    async def check():
+        sink = Sink()
+        value = route(tmp_path, 'http://127.0.0.1:1')
+        proxy = Proxy(tmp_path, sink=sink)
+        await proxy.start()
+        try:
+            # 1. Client disconnects before sending full body (before EndOfMessage).
+            reader, writer = await asyncio.open_connection('127.0.0.1', proxy.port)
+            writer.write(
+                f'POST /r/{value.id}/v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\npartial'.encode()
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+            # Wait briefly for proxy handler cleanup.
+            for _ in range(50):
+                if proxy.stats['skipped'] >= 1:
+                    break
+                await asyncio.sleep(0.02)
+
+            # 2. Request exceeding MAX_REQUEST_BODY_BYTES returns 413 and counts as skipped.
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f'http://127.0.0.1:{proxy.port}/r/{value.id}/v1/messages',
+                    content=b'x' * 128,
+                )
+                assert resp.status_code == 413
+                stats = proxy.stats
+                assert stats['requests'] == 2
+                assert stats['skipped'] == 2
+                assert stats['recorded'] == 0 and stats['gaps'] == 0 and stats['dropped'] == 0
+                assert stats['requests'] == stats['recorded'] + stats['gaps'] + stats['dropped'] + stats['skipped']
+        finally:
+            await proxy.close(grace_s=0)
+    asyncio.run(check())

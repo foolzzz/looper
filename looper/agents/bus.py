@@ -677,6 +677,7 @@ class MessageBus:
                 if self._save_reply_parts and (self._reply_parts or self._reply_part_stages):
                     await self._journal.run_exclusive(
                         self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
+                await self._journal.wait_for_writes()
                 self._started = False
                 self._sent_during_shutdown.clear()
                 self._pending_task_starts.clear()
@@ -685,5 +686,10 @@ class MessageBus:
                 self._reply_part_stages.clear()
             finally:
                 if self._journal_executor is not None:
-                    self._journal_executor.shutdown(wait=False)
+                    executor = self._journal_executor
                     self._journal_executor = None
+                    try:
+                        await asyncio.to_thread(executor.shutdown, wait=True)
+                    except asyncio.CancelledError:
+                        executor.shutdown(wait=False)
+                        raise

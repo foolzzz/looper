@@ -153,11 +153,11 @@ def _report_from_body(body):
     status, report, _ = _report_from_body_detail(body)
     return status, report
 
-def _launch(tmp_path, installation, manager, upstream, *, gateway=True, session="wgw1", **register):
+def _launch(tmp_path, installation, manager, upstream, *, gateway=True, session="wgw1", api_key=KEY, **register):
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     if gateway:
-        grant = manager.gateway.register(session, upstream=upstream.url, api_key=KEY, model=MODEL,
+        grant = manager.gateway.register(session, upstream=upstream.url, api_key=api_key, model=MODEL,
                                          tools=sdk.WORKER_TOOLS, turn_open=lambda: manager.turn_open(session),
                                          **register)
         composition = sdk.compose(root=manager.session_path(session), role="worker", route="deepseek-official",
@@ -169,7 +169,7 @@ def _launch(tmp_path, installation, manager, upstream, *, gateway=True, session=
         grant, secret = None, None
         composition = sdk.compose(root=manager.session_path(session), role="worker", route="deepseek-official",
                                   model=MODEL, base_url=upstream.url, workspace=workspace,
-                                  binding={sdk.KEY_ENV: KEY}, inherited=_inherited(installation))
+                                  binding={sdk.KEY_ENV: api_key}, inherited=_inherited(installation))
     process = manager.start(session, cwd=workspace, provider="deepseek-official", model=MODEL, role="worker",
                             composition=composition, executable=installation.dsh, secret=secret)
     return grant, SessionLog(composition.layout.root / "stderr.log"), process.pid
@@ -187,7 +187,7 @@ class RequestSummary:
     shape: str | None = None
 
 
-def _summarize_request(record, token):
+def _summarize_request(record, token, *, api_key=KEY):
     body = record.get("body")
     status, report, shape = _report_from_body_detail(body)
     tools = body.get("tools") if type(body) is dict else None
@@ -197,20 +197,21 @@ def _summarize_request(record, token):
             item["name"] if type(item) is dict and item.get("name") in sdk.WORKER_TOOLS else "unexpected"
             for item in tools
         ))
-    return RequestSummary(status, report, record.get("api_key") == KEY,
+    return RequestSummary(status, report, record.get("api_key") == api_key,
                           bool(token and token in json.dumps(record)), names, shape=shape)
 
 
 class MessagesServer(FullMessagesServer):
-    def __init__(self, replies):
+    def __init__(self, replies, *, api_key=KEY):
         self._token = None
+        self._api_key = api_key
         super().__init__(replies, reduce_request=self._summarize)
 
     def set_token(self, token):
         self._token = token
 
     def _summarize(self, record):
-        return _summarize_request(record, self._token)
+        return _summarize_request(record, self._token, api_key=self._api_key)
 
 
 def _probe_report(requests):
@@ -232,14 +233,14 @@ def _probe_shape(requests):
     return _report_from_body_detail(request.get("body"))[2]
 
 
-def decode_request_checks(grant, upstream):
+def decode_request_checks(grant, upstream, *, api_key=KEY):
     # The assertions compare the same predicates as the original integration
     # test. Reconstruct their operands with literals from the match flags.
     sentinel = "fixture-token-present"
-    rows = [row if isinstance(row, RequestSummary) else _summarize_request(row, grant.token)
+    rows = [row if isinstance(row, RequestSummary) else _summarize_request(row, grant.token, api_key=api_key)
             for row in upstream.requests]
     requests = [
-        {"api_key": KEY if row.key_matches else None,
+        {"api_key": api_key if row.key_matches else None,
          "token_match": sentinel if row.token_present else None}
         for row in rows
     ]
@@ -284,16 +285,18 @@ def run_probe_python(source):
     return _run_probe_cmd([sys.executable, "-I", "-c", source, str(_PROBE_SCRIPT)])
 
 
-def _probe_command(pid):
-    return (
-        shlex.join((sys.executable, "-I", str(_REPO_ROOT / _PROBE_SCRIPT), "--gateway-pid", str(pid), "--shell-pid"))
-        + ' "$$" 2>/dev/null'
-    )
+def _probe_command(pid, *, key_sha256: str | None = None):
+    args = [sys.executable, "-I", str(_REPO_ROOT / _PROBE_SCRIPT), "--gateway-pid", str(pid)]
+    if key_sha256 is not None:
+        args.extend(("--key-sha256", key_sha256))
+    args.append("--shell-pid")
+    return shlex.join(args) + ' "$$" 2>/dev/null'
 
 
-def queue_probe(upstream, command_builder, pid):
+def queue_probe(upstream, command_builder, pid, *, key_sha256: str | None = None):
     if isinstance(upstream, MessagesServer):
-        upstream.replies[0].append(tool("bash", {"description": "probe", "command": command_builder(pid)}))
+        command = command_builder(pid) if key_sha256 is None else command_builder(pid, key_sha256=key_sha256)
+        upstream.replies[0].append(tool("bash", {"description": "probe", "command": command}))
 
 
 def prompt_session(manager):

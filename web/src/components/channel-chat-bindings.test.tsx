@@ -316,3 +316,9 @@ it("adds and removes additional capability pool Managers with access badges", as
     pool_managers: [],
   });
 });
+
+it("explains the bound vs unbound default-Manager group member tool scope before binding", async () => {
+  await render("channel-lark");
+  expect(host.textContent).toContain("Binding a group to the default Manager gives non-operator members chat-only access");
+  expect(host.textContent).toContain("unbound default-Manager groups keep legacy any-audience tool access");
+});

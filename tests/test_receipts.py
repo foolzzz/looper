@@ -262,3 +262,19 @@ def test_the_switch_is_off_until_the_stored_value_is_true() -> None:
 def test_receipt_action_id_can_be_filled_in_after_the_row_is_written() -> None:
     receipt = replace(_done("日报"), action_id=7)
     assert receipt.action_id == 7 and render(receipt) == render(_done("日报"))
+
+
+def test_group_confirmation_header_and_receipt_render_stored_state() -> None:
+    header = receipts.group_confirmation_header(
+        "looper_task_gate_reply", {"task_id": "task-42", "gate": "approve", "text": "ignored message text"})
+    assert "task-42" in header and "approve" in header and "ignored message text" not in header
+
+    done = receipt_for(TOOL_ACTIONS["looper_task_control"]["cancel"],
+                       {"task_id": "task-42", "action": "cancel"}, {"task_id": "task-42"})
+    line = receipts.group_confirmation_receipt(
+        "looper_task_control", {"task_id": "task-42", "action": "cancel"}, "取消任务 task-42（修复登录）", done)
+    assert "task-42" in line and "修复登录" in line and line.startswith("✅ ")
+
+    plain = receipts.group_confirmation_receipt(
+        "looper_custom", {"task_id": "task-99", "gate": "g1"}, "Apply stored action on task-99")
+    assert "task-99" in plain and "g1" in plain and "Apply stored action" in plain

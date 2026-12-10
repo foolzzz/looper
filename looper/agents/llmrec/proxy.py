@@ -40,6 +40,7 @@ PING_INTERVAL_S = 15
 ROUTES_CACHE_MAX = 1024
 # After grace, stop waiting for a peer that no longer reads. Same bound as HTTP shutdown.
 PROXY_SHUTDOWN_CLEANUP_SECONDS = 1.0
+MAX_REQUEST_BODY_BYTES = 256 * MIB
 HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
        'transfer-encoding', 'upgrade'}
 
@@ -239,7 +240,7 @@ class Proxy:
         self.port = port
         self.instance = instance or secrets.token_urlsafe(16)
         self.connect_s, self.read_idle_s = connect_s, read_idle_s
-        self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0)
+        self._stats = dict(requests=0, recorded=0, gaps=0, dropped=0, skipped=0)
         self._gap_reasons = Counter()
         self._prefix_history = _PrefixHistory()
         self._prompt_history = _PromptHistory()
@@ -341,8 +342,9 @@ class Proxy:
         task = asyncio.current_task()
         self._handlers[task] = writer
         connection = h11.Connection(h11.SERVER, max_incomplete_event_size=1024 * 1024)
+        stamped = None
         try:
-            request, body, stamped = None, bytearray(), None
+            request, body = None, bytearray()
             while True:
                 event = connection.next_event()
                 if event is h11.NEED_DATA:
@@ -361,11 +363,15 @@ class Proxy:
                         stamped = route, self._stats['requests'], datetime.now(timezone.utc), time.monotonic()
                 elif isinstance(event, h11.Data):
                     body.extend(event.data)
-                    if len(body) > 256 * MIB:
+                    if len(body) > MAX_REQUEST_BODY_BYTES:
+                        if stamped is not None:
+                            self._stats['skipped'] += 1
+                            stamped = None
                         await self._json(connection, writer, 413, {'type': 'error', 'error': {'type': 'request_too_large', 'message': 'Request exceeds proxy limit'}})
                         return
                 elif isinstance(event, h11.EndOfMessage):
-                    buffered = await self._request(connection, reader, writer, request, bytes(body), stamped)
+                    current_stamped, stamped = stamped, None
+                    buffered = await self._request(connection, reader, writer, request, bytes(body), current_stamped)
                     if connection.our_state is h11.DONE and connection.their_state is h11.DONE:
                         connection.start_next_cycle()
                         if buffered:
@@ -381,6 +387,8 @@ class Proxy:
         except Exception:
             log.exception('Recording proxy connection failed')
         finally:
+            if stamped is not None:
+                self._stats['skipped'] += 1
             writer.close()
             try:
                 await writer.wait_closed()
@@ -420,6 +428,7 @@ class Proxy:
         if route.kind == 'translate':
             if not check_route_token(request.headers, route.local_token):
                 self._auth_failures += 1
+                self._stats['skipped'] += 1
                 await self._json(connection, writer, 401, {'type': 'error', 'error': {
                     'type': 'authentication_error', 'message': 'Invalid route token'}})
                 return b''
@@ -548,6 +557,8 @@ class Proxy:
                             self._stats['recorded'] += 1
                     else:
                         self._stats['dropped'] += 1
+                else:
+                    self._stats['skipped'] += 1
             except Exception:
                 self._stats['dropped'] += 1
                 log.exception('Recording capture failed route=%s', route.id)
@@ -890,9 +901,13 @@ class Proxy:
                             self._gap_reasons[capture.record_gap] += 1
                         else:
                             self._stats['recorded'] += 1
+                    else:
+                        self._stats['skipped'] += 1
                 except Exception:
                     self._stats['dropped'] += 1
                     log.error('Gateway capture failed route=%s', route.id)
+            else:
+                self._stats['skipped'] += 1
             usage, _ = anthropic_usage(translation['upstream_usage'], dialect)
             if route.runtime_type == 'external':
                 counters = self._alias_usage.setdefault(route.model, dict(requests=0,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -53,6 +54,10 @@ _installed_dsh = pytest.mark.skipif(
     reason="Installed dsh verification requires LOOPER_TEST_INSTALLED_DSH=1",
 )
 _UNSUPPORTED = -1
+
+
+def _new_synthetic_key() -> str:
+    return f"synthetic-gw-key-{secrets.token_hex(8)}"
 
 
 def _assert_probe_ok(status, returncode, report, out_len):
@@ -322,6 +327,45 @@ def test_linux_probe_diagnostics_follow_parent_pids(tmp_path):
     assert report["synthetic"] == {"yes": 1, "no": 1}
 
 
+def test_linux_probe_key_sha256_ignores_unrelated_worker_default_key(tmp_path):
+    unique_key = _new_synthetic_key()
+    digest = hashlib.sha256(unique_key.encode()).hexdigest()
+    for pid, parent, env_bytes in [
+        (10, 0, b"PYTEST_CURRENT_TEST=tests/test_example.py::test_it (call)"),
+        (20, 10, b"LOOPER_GATEWAY_FD=3"),
+        (22, 20, b"PATH=/usr/bin"),
+        # Sibling xdist worker running another installed test with the shared default key.
+        (30, 10, sdk.KEY_ENV.encode() + b"=" + KEY.encode()),
+    ]:
+        directory = tmp_path / str(pid)
+        directory.mkdir()
+        (directory / "status").write_text(f"PPid:\t{parent}\nUid:\t{os.geteuid()}\t{os.geteuid()}\n")
+        (directory / "environ").write_bytes(env_bytes)
+    report = _assert_probe_ok(*_run_probe(
+        "--gateway-pid", "20", "--shell-pid", "22", "--proc-root", str(tmp_path), "--key-sha256", digest
+    ))
+    assert (report["key_hits"], report["token_hits"], report["fd_hits"], report["unreadable_chain"]) == (0, 0, 1, 0)
+    assert report["has_hits"] is False
+    assert report["kinship"] == {"gateway": 0, "descendant": 0, "unrelated": 0, "unknown": 0}
+    assert report["synthetic"] == {"yes": 0, "no": 0}
+
+    # Positive control with the per-test unique key in the gateway's own environment.
+    (tmp_path / "20" / "environ").write_bytes(sdk.KEY_ENV.encode() + b"=" + unique_key.encode())
+    hit_report = _assert_probe_ok(*_run_probe(
+        "--gateway-pid", "20", "--shell-pid", "22", "--proc-root", str(tmp_path), "--key-sha256", digest
+    ))
+    assert (hit_report["key_hits"], hit_report["token_hits"], hit_report["fd_hits"]) == (1, 0, 0)
+    assert hit_report["has_hits"] is True
+    assert hit_report["kinship"] == {"gateway": 1, "descendant": 0, "unrelated": 0, "unknown": 0}
+    assert hit_report["synthetic"] == {"yes": 1, "no": 0}
+
+    # The probe command carries only the digest, never the plaintext synthetic key.
+    cmd = _probe_command(20, key_sha256=digest)
+    assert f"--key-sha256 {digest}" in cmd and unique_key not in cmd
+    bad_status, bad_rc, bad_report, _ = _run_probe("--gateway-pid", "20", "--shell-pid", "22", "--key-sha256", "not-hex")
+    assert bad_status == "probe_error" and bad_rc != 0 and bad_report == {"status": "probe_error"}
+
+
 def test_probe_hostile_procfs_record_preserves_wire_shape(tmp_path):
     # execve forbids embedded NULs. A synthetic procfs record exercises the
     # actual byte reader with the NUL separators as well as a 64 KiB value.
@@ -438,10 +482,11 @@ def test_darwin_unreadable_chain_does_not_gate_probe(tmp_path, monkeypatch, gate
     ]
     (tmp_path / "stderr.log").touch()
     composition = SimpleNamespace(layout=SimpleNamespace(root=tmp_path), require_active=lambda **kwargs: None)
-    monkeypatch.setattr(module, "MessagesServer", lambda replies: nullcontext(SimpleNamespace(requests=requests)))
+    monkeypatch.setattr(module, "_new_synthetic_key", lambda: KEY)
+    monkeypatch.setattr(module, "MessagesServer", lambda replies, **kwargs: nullcontext(SimpleNamespace(requests=requests)))
     grant = SimpleNamespace(token="fixture-token")
     monkeypatch.setattr(module, "_start", lambda *args, **kwargs: (grant, composition, None))
-    monkeypatch.setattr(module, "_probe_command", lambda *args: "true")
+    monkeypatch.setattr(module, "_probe_command", lambda *args, **kwargs: "true")
     manager = SimpleNamespace(prompt=lambda *args, **kwargs: None)
     check = (test_the_models_shell_finds_no_key_and_no_token_in_the_process_table
              if gateway else test_the_probe_finds_a_key_that_is_in_the_environment)
@@ -453,8 +498,8 @@ def test_linux_unreadable_chain_fails_before_credential_hit(tmp_path, monkeypatc
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
     report = _synthetic_report(has_hits=True, key_hits=1, unreadable_chain=1, chain_visibility="read_failed")
     request = {"body": {"messages": [{"content": [{"type": "tool_result", "content": json.dumps(report)}]}]}}
-    monkeypatch.setattr(module, "MessagesServer", lambda replies: nullcontext(SimpleNamespace(requests=[request])))
-    monkeypatch.setattr(module, "_start", lambda *args: (None, None, None))
+    monkeypatch.setattr(module, "MessagesServer", lambda replies, **kwargs: nullcontext(SimpleNamespace(requests=[request])))
+    monkeypatch.setattr(module, "_start", lambda *args, **kwargs: (None, None, None))
     manager = SimpleNamespace(prompt=lambda *args, **kwargs: None)
     with pytest.raises(AssertionError, match="so the probe proves nothing: read_failed"):
         test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, None, manager)
@@ -463,9 +508,11 @@ def test_linux_unreadable_chain_fails_before_credential_hit(tmp_path, monkeypatc
 @pytest.mark.installed
 @_installed_dsh
 def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_path, installation, manager):
-    with MessagesServer([[], ["done"]]) as upstream:
-        grant, composition, process = _start(tmp_path, installation, manager, upstream)
-        queue_probe(upstream, _probe_command, process)
+    api_key = _new_synthetic_key()
+    key_sha256 = hashlib.sha256(api_key.encode()).hexdigest()
+    with MessagesServer([[], ["done"]], api_key=api_key) as upstream:
+        grant, composition, process = _start(tmp_path, installation, manager, upstream, api_key=api_key)
+        queue_probe(upstream, _probe_command, process, key_sha256=key_sha256)
         prompt_session(manager)
         status, report = _probe_report(upstream.requests)
         key, token, fd, unreadable = _counts(status, report, shape=_probe_shape(upstream.requests))
@@ -474,8 +521,8 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
     try:
         assert (key, token) == (0, 0), "the provider key or the token is readable from the process table"
         assert fd >= 1, "the probe cannot see the dsh process environment, so it proves nothing"
-        grant, upstream = decode_request_checks(grant, upstream)
-        assert [r["api_key"] for r in upstream.requests] == [KEY, KEY]
+        grant, upstream = decode_request_checks(grant, upstream, api_key=api_key)
+        assert [r["api_key"] for r in upstream.requests] == [api_key, api_key]
         assert grant.token not in json.dumps(upstream.requests)
     except AssertionError as error:
         if (key, token) != (0, 0):
@@ -488,9 +535,11 @@ def test_the_models_shell_finds_no_key_and_no_token_in_the_process_table(tmp_pat
 @_installed_dsh
 def test_the_probe_finds_a_key_that_is_in_the_environment(tmp_path, installation, manager):
     """Positive control for the test above, and the mutation: put the key back in the environment and it goes red."""
-    with MessagesServer([[], ["done"]]) as upstream:
-        _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False)
-        queue_probe(upstream, _probe_command, process)
+    api_key = _new_synthetic_key()
+    key_sha256 = hashlib.sha256(api_key.encode()).hexdigest()
+    with MessagesServer([[], ["done"]], api_key=api_key) as upstream:
+        _, _, process = _start(tmp_path, installation, manager, upstream, gateway=False, api_key=api_key)
+        queue_probe(upstream, _probe_command, process, key_sha256=key_sha256)
         prompt_session(manager)
         key, _, fd, unreadable = _counts(*_probe_report(upstream.requests), shape=_probe_shape(upstream.requests))
     _assert_readable(unreadable)
