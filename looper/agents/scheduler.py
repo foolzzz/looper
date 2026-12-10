@@ -1337,6 +1337,7 @@ class Scheduler:
             workspace_dir=effective.work_dir, workspace_mode=effective.workspace_mode,
             manager_id=schedule["manager_id"],
             template=snapshot,
+            initiator="schedule",
             **advisor_fields,
         )
         if effective.profiles:

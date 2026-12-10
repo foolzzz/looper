@@ -170,7 +170,24 @@ def project_view(row: dict[str, Any], *, include_knowledge_dir: bool = False) ->
         **({"sandbox_exemption": row["sandbox_exemption"],
             "sandbox_exemption_reason": row["sandbox_exemption_reason"]}
            if row.get("sandbox_exemption") else {}),
+        # Omitted while off. Operator-only; not an agent-writable execution field.
+        **({"browser": True} if row.get("browser") else {}),
     }
+
+
+def project_browser_enabled(row: Mapping[str, Any] | None) -> bool:
+    """Whether ``row`` enables managed browser access for operator-initiated tasks."""
+    return bool(row and row.get("browser") is True)
+
+
+async def set_project_browser(project_id: str, enabled: bool) -> dict[str, Any]:
+    """Update a project's operator-only browser flag and return the updated flag state."""
+    if not isinstance(enabled, bool):
+        raise RequestError(HTTP_400, "browser must be a boolean")
+    updated = await db_projects.set_browser(project_id, enabled)
+    if not updated:
+        raise RequestError(HTTP_404, f"project {project_id!r} not found")
+    return {"project_id": project_id, "browser": enabled}
 
 
 def _project_fields(data: dict[str, Any], *, update: bool) -> dict[str, Any]:

@@ -328,3 +328,13 @@ async def set_advisor_default_profile(project_id: str, profile_id: str | None, *
         "UPDATE projects SET advisor_default_profile_id = $2, updated_at = now() WHERE id = $1",
         project_id, profile_id)
     return result == "UPDATE 1"
+
+
+async def set_browser(project_id: str, enabled: bool, *, pool: Any = None) -> bool:
+    """Store a project's operator-only managed browser switch (default false)."""
+    if not isinstance(enabled, bool):
+        raise ValueError("browser must be a boolean")
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET browser = $2, updated_at = now() WHERE id = $1",
+        project_id, enabled)
+    return result == "UPDATE 1"

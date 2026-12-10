@@ -2611,13 +2611,25 @@ class WorkerPool:
         room_on = execution.room_on
         subagents_on = subagent_ops.worker_enabled(project, is_verify=is_verify)
         vault_config = await vault.for_project(project) if parent_task_id else None
+        from ..ops import optional_capabilities
+        from ..runtimes import ImageInput
+
+        browser_on = (
+            bool(parent_task_id)
+            and optional_capabilities.browser_v1_enabled()
+            and await optional_capabilities.task_browser_allowed(parent_task_id)
+        )
         seat, room_text, vault_text = None, "", ""
-        if runtime.type != "acp" and self.room_ops is not None and parent_task_id and (room_on or vault_config is not None or subagents_on):
+        if runtime.type != "acp" and self.room_ops is not None and parent_task_id and (
+                room_on or vault_config is not None or subagents_on or browser_on):
             seat = run_seat(payload, is_verify=is_verify, run=worker_id)
             try:
                 mode = room_input(launch, is_verify=is_verify)
-                token = self.room_ops.issue(parent_task_id, seat, room=room_on, vault=vault_config, kept=kept, mode=mode,
-                                            **({"subagents": True} if subagents_on else {}))
+                token = self.room_ops.issue(
+                    parent_task_id, seat, room=room_on, vault=vault_config, kept=kept, mode=mode,
+                    **({"subagents": True} if subagents_on else {}),
+                    **({"browser": True, "vision": runtime.image_input is not ImageInput.NONE} if browser_on else {}),
+                )
                 if not hosted:
                     library = await self.room_ops.library_with_server(
                         library, self._runtime_root, token, worker_id, reconnect_seconds=120 if kept else None)
@@ -2629,7 +2641,8 @@ class WorkerPool:
                 if subagents_on:
                     room_text = "\n\n".join(part for part in (room_text, subagent_ops.WORKER_INSTRUCTIONS) if part)
             except Exception as exc:
-                unavailable = "the task's room" if room_on else "the knowledge vault" if vault_config else "subagents"
+                unavailable = ("the task's room" if room_on else "the knowledge vault" if vault_config
+                               else "subagents" if subagents_on else "managed browser")
                 logger.warning("worker %s: %s is unavailable", worker_id, unavailable, exc_info=True)
                 self.room_ops.revoke_run(worker_id)
                 seat, token = None, None

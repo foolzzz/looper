@@ -1005,6 +1005,27 @@ class AgentHTTPServer:
     async def _answer_v1(self, method: str, path: str, operation: api_v1.Operation | None,
                          headers: Mapping[str, str], body: bytes,
                          principal: api_v1.Principal) -> tuple[str, dict[str, Any]]:
+        if operation is None and method == "POST" and path == "/api/v1/system/capability_settings":
+            if principal.kind != "operator":
+                return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+            data = self._v1_body(body)
+            if data is None or data.get("capability") != "browser":
+                return api_v1.error(ErrorCode.INVALID, "capability must be 'browser'")
+            from .ops import optional_capabilities
+
+            action = data.get("action") or "get"
+            if action == "get":
+                return api_v1.OK, {"status": "ok", "result": optional_capabilities.browser_settings_view()}
+            if action == "update":
+                changes = data.get("changes")
+                if not isinstance(changes, dict):
+                    return api_v1.error(ErrorCode.INVALID, "changes must be a JSON object")
+                try:
+                    updated = await optional_capabilities.browser_settings_update(changes)
+                except ValueError as exc:
+                    return api_v1.error(ErrorCode.INVALID, str(exc))
+                return api_v1.OK, {"status": "ok", "result": updated}
+            return api_v1.error(ErrorCode.INVALID, "action must be 'get' or 'update'")
         if operation is None:
             other = api_v1.allowed_method(path)
             if other is not None:

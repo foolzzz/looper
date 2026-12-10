@@ -252,6 +252,7 @@ async def create_task(
     advisor_profile_reason: str | None = None,
     advice_check_profile_id: str | None = None,
     research: Mapping[str, Any] | None = None,
+    initiator: str | None = None,
     pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> dict[str, Any]:
     """Insert a task; ``schedule_id`` names the schedule that fired it, ``budget_usd`` its own spend cap.
@@ -287,6 +288,7 @@ async def create_task(
         ("advisor_profile_code", advisor_profile_code),
         ("advisor_profile_reason", advisor_profile_reason),
         ("advice_check_profile_id", advice_check_profile_id),
+        ("initiator", initiator),
     ):
         if val is not None:
             extra_columns.append(col)
@@ -330,6 +332,13 @@ async def set_work_dir(task_id: str, work_dir: str, *, pool: asyncpg.Pool | None
     await pool.execute(
         "UPDATE tasks SET work_dir = $2, work_dir_real = $3, updated_at = now() WHERE id = $1",
         task_id, work_dir, canonical_directory(work_dir))
+
+
+async def get_task_initiator(task_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
+    """Read ``tasks.initiator`` for admission checks; omitted from public task JSON."""
+    pool = pool or get_pool()
+    value = await pool.fetchval("SELECT initiator FROM tasks WHERE id = $1", task_id)
+    return str(value) if isinstance(value, str) else None
 
 
 async def active_workspaces(*, besides: str | None = None,

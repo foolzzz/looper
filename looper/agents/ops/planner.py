@@ -346,6 +346,10 @@ class PlannerOps:
                 tools += self._shown(grant, vault_ops.tools_for(config), researching=researching)
             if self.subagents is not None and await _subagents_on(grant.task_id):
                 tools += self._shown(grant, subagent_ops.TOOLS, researching=researching)
+            from . import optional_capabilities
+
+            if optional_capabilities.browser_v1_enabled() and await optional_capabilities.task_browser_allowed(grant.task_id):
+                tools += [tool.listing() for tool in optional_capabilities.task_browser_tools_for("planner")]
         return tools
 
     async def retry_safety(self, header: str | None) -> dict[str, str] | None:
@@ -378,6 +382,27 @@ class PlannerOps:
             return await self._vault_call(grant, name, raw)
         if name in subagent_ops.TOOL_NAMES and self.subagents is not None:
             return await self._subagent_call(grant, name, raw, call_id)
+        from . import optional_capabilities
+
+        if optional_capabilities.is_browser_tool(name):
+            try:
+                runtime_root = getattr(self._platform, "runtime_root", None)
+                result = await optional_capabilities.run_task_browser_tool(
+                    task_id=task_id,
+                    owner_key=f"planner:{task_id}",
+                    role="planner",
+                    name=name,
+                    raw_arguments=raw,
+                    read_only=True,
+                    runtime_root=runtime_root,
+                )
+            except OpError as exc:
+                return _error(exc.code, str(exc))
+            except Exception as exc:
+                logger.exception("task %s: the Planner's call of %s failed", task_id, name)
+                return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); try "
+                                                     "again later")
+            return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
         tool = self._tools.get(name)
         if tool is None:
             manager = name in {t.name for t in MANAGER_TOOLS}

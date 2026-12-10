@@ -235,7 +235,11 @@ async def run(server, operation, arguments, principal, headers):
         # can run on); a chosen profile's decision that counts is made again under the lock.
         await task_manager_settings.validate_task_manager_profile(profile_id)
         result = await answered(projects.create_task_core(
-            arguments, draft=True, task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+            arguments, draft=True, task_fields={
+                "manager_id": "manager",
+                "client_id": principal.client_id,
+                "initiator": "operator" if principal.kind == "operator" else "client",
+            }))
         if profile_id:
             try:
                 # Only the re-read and the write run under the registry lock a runtime move of the profile takes
@@ -258,7 +262,11 @@ async def run(server, operation, arguments, principal, headers):
                 "task_manager_profile": view}
     chosen = await answered(projects._profile_overrides(arguments.get("profile_overrides")))
     result = await answered(projects.create_task_core(
-        arguments, profiles=chosen, task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+        arguments, profiles=chosen, task_fields={
+            "manager_id": "manager",
+            "client_id": principal.client_id,
+            "initiator": "operator" if principal.kind == "operator" else "client",
+        }))
     stored = await tasks.get_task(result["task_id"])
     profiles = await agent_setting_layers.profile_overrides(result["task_id"])
     expected = {"requirement": arguments["requirement"].strip(), "config": arguments.get("config", {}),
