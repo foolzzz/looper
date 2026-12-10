@@ -58,6 +58,15 @@ _CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
 _SENDER_ID = re.compile((_FIELD % "sender_id").encode())
 
 
+def _check_downloaded_path(part: Path, saved: str) -> bool:
+    path = (part.parent / saved).resolve()
+    if path != part.resolve():
+        if path.is_relative_to(part.parent.resolve()) and path.is_file():
+            path.unlink()
+        return False
+    return True
+
+
 def event_line_cap(value: Any) -> int:
     """The configured ``max_event_bytes`` when it is an integer within bounds; otherwise the default, with one
     warning (a bad value never stops the channel)."""
@@ -672,10 +681,7 @@ class CliTransport:
         saved = data.get("saved_path") if isinstance(data, dict) else None
         if not isinstance(saved, str) or not saved:
             raise lark_cli.LarkCliError("lark-cli did not say where it saved the resource")
-        path = (part.parent / saved).resolve()
-        if path != part.resolve():
-            if path.is_relative_to(part.parent.resolve()) and path.is_file():
-                path.unlink()
+        if not await asyncio.to_thread(_check_downloaded_path, part, saved):
             raise lark_cli.LarkCliError("lark-cli saved the resource somewhere else")
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:
@@ -884,7 +890,7 @@ class GatedLarkTransport:
 
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
         from .base import current_transport_receipt
-        from .outbound import derived_key
+        from .outbound import body_post_retry, derived_key, durable_post
 
         if body.get("idempotency_key") is not None:
             try:
@@ -900,7 +906,11 @@ class GatedLarkTransport:
         await self._wait_for_startup(kind)
         scope = self._scope.get()
         enabled = scope.answer_outbox if scope is not None and scope.answer_outbox is not None else self._enabled()
-        if not enabled:
+        if durable_post.get() and self.outbox is None:
+            from .base import PostOutcome, PostReceipt
+
+            raise OutboundDeliveryError(PostReceipt(False, outcome=PostOutcome.UNKNOWN, error="outbox unavailable"))
+        if not enabled and not durable_post.get():
             return await direct()
         if scope is not None and not scope.durable:
             body["idempotency_key"] = body.get("idempotency_key") or derived_key(
@@ -917,9 +927,12 @@ class GatedLarkTransport:
         wait_for_terminal = scope.answer_preview is not None
         if wait_for_terminal:
             payload["answer_preview"] = scope.answer_preview
+        opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+        retry_rejected = True if durable_post.get() else body_post_retry.get()
+        if retry_rejected is not None:
+            opts.update(require_persistence=True, retry_rejected=retry_rejected)
         with self.outbox.track_transport_receipt(key, current_transport_receipt()):
-            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
-                                             **({"wait_for_terminal": True} if wait_for_terminal else {}))
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source, **opts)
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None

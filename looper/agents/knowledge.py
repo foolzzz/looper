@@ -61,6 +61,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import file_io
 from .operator_notes import OperatorNotes, load_notes
 from .reported_files import prompt_name
 
@@ -468,6 +469,10 @@ async def load_knowledge(runtime_root: Path, project: Mapping[str, Any] | None, 
     return replace(knowledge, notes=await load_notes(work_dir))
 
 
+def _needs_project_dir(project_dir: str, work_dir: str) -> bool:
+    return Path(project_dir).is_dir() and not _same_directory(project_dir, work_dir)
+
+
 async def _load_documents(runtime_root: Path, project: Mapping[str, Any] | None, work_dir: str) -> AgentKnowledge:
     from ..db import project_documents as db_documents
 
@@ -501,7 +506,7 @@ async def _load_documents(runtime_root: Path, project: Mapping[str, Any] | None,
     if stored.directory is not None:
         add_dirs.append(str(stored.directory))
     if (any(SourceKind(row["source_kind"]) is SourceKind.PATH for row in rows) and project_dir
-            and Path(project_dir).is_dir() and not _same_directory(project_dir, work_dir)):
+            and await asyncio.to_thread(_needs_project_dir, project_dir, work_dir)):
         add_dirs.append(project_dir)
     index = clipped_index(_index_entries(runtime_root, project, rows))
     return AgentKnowledge(index=index, documents=len(rows), add_dirs=tuple(add_dirs))
@@ -590,7 +595,7 @@ async def get_document(project_id: str, document_id: str, runtime_root: Path) ->
         return {"document": view, "content": None,
                 "content_error": f"{row['path']} is missing from the project's default directory"}
     try:
-        return {"document": view, "content": text_from_bytes(live.read_bytes(), str(row["path"]))}
+        return {"document": view, "content": text_from_bytes(await file_io.read_bytes(live), str(row["path"]))}
     except (KnowledgeError, OSError) as exc:
         return {"document": view, "content": None, "content_error": str(exc)}
 

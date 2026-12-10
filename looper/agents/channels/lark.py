@@ -29,6 +29,7 @@ from typing import Any, Literal
 from ..bus import MessageBus
 from .. import card_actions
 from .. import chat_attachments as files
+from .. import file_io
 from ..chat_attachments import Attachment, AttachmentKind, AttachmentState, TooLarge
 from ..message import (
     MessageEnvelope,
@@ -1466,6 +1467,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Send ``text`` as Markdown: a reply to the message ``reply_to`` (``om_...``) when given, which @-mentions
         nobody; else to ``target`` like an end notice (a user, or a group @-mentioning the requester). Lark sends one
         message per ``idempotency_key`` within an hour, so a post retried after a lost answer is not sent twice."""
+        from .outbound import SupersededDelivery, superseded_receipt
+
         text = files.redact(text, self._runtime_root)
         try:
             if reply_to:
@@ -1473,7 +1476,11 @@ class LarkChannelAdapter(ChannelAdapter):
                                                markdown=text, idempotency_key=idempotency_key, return_id=True)
             else:
                 message_id = await self._send_target(target, text, idempotency_key=idempotency_key, return_id=True)
+        except SupersededDelivery:
+            return superseded_receipt()
         except LarkCliError as exc:
+            if isinstance(exc, OutboundDeliveryError) and exc.receipt.result is PostOutcome.SUPERSEDED:
+                return exc.receipt
             # The error's text (lark-cli's own words, and whatever it printed) is in the receipt, not in the log.
             # Receipt parsing has a distinct type for metrics; keep the existing failed-post log classification.
             error_type = LarkCliError.__name__ if isinstance(exc, LarkCliOutputError) else type(exc).__name__
@@ -2988,7 +2995,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Download ``refs`` into the message's attachment directory; ``keep``: add to what is there."""
         deadline = monotonic() + _DOWNLOAD_MESSAGE_SECONDS
         try:
-            directory = files.message_dir(self._runtime_root, self.channel_id, message_id, keep=keep)
+            directory = await asyncio.to_thread(
+                files.message_dir, self._runtime_root, self.channel_id, message_id, keep=keep)
         except (OSError, ValueError):
             directory = None
         attachments = []
@@ -3007,11 +3015,12 @@ class LarkChannelAdapter(ChannelAdapter):
                     item = replace(item, reason="could not be saved")
                 else:
                     maximum = files.IMAGE_MAX_BYTES if kind is AttachmentKind.IMAGE else files.FILE_MAX_BYTES
-                    part.unlink(missing_ok=True)  # a kept directory may hold one a stopped earlier read left
+                    await file_io.unlink(part, missing_ok=True)  # a kept directory may hold one a stopped earlier read left
                     await asyncio.wait_for(self._transport.download(ref.message_id or message_id, ref, part,
                                                                     max_bytes=maximum), min(30, remaining))
-                    item = files.accept(part, index=ref.index, kind=kind, name=ref.name,
-                                        source=self.channel_type, max_bytes=maximum)
+                    item = await asyncio.to_thread(
+                        files.accept, part, index=ref.index, kind=kind, name=ref.name,
+                        source=self.channel_type, max_bytes=maximum)
             except TooLarge:
                 item = replace(item, state=AttachmentState.TOO_LARGE)
             except TimeoutError:
@@ -3023,7 +3032,7 @@ class LarkChannelAdapter(ChannelAdapter):
             finally:
                 if part is not None:
                     try:
-                        part.unlink(missing_ok=True)
+                        await file_io.unlink(part, missing_ok=True)
                     except OSError:
                         logger.warning("%s: could not remove an attachment partial file", self.channel_id, exc_info=True)
             logger.info("%s: attachment %s message=%s index=%d kind=%s size=%s reason=%s", self.channel_id,
@@ -3044,11 +3053,15 @@ class LarkChannelAdapter(ChannelAdapter):
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 with journal_answer(self._bus):
                     receipt = await self.deliver(envelope)
-                self.record_envelope_delivery(envelope, receipt)
-                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
-                # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                    settle_sent(self._bus, envelope)
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before post-processing or taking the next envelope. A cancellation during that wait still records
+                # the accepted delivery with the observer.
+                try:
+                    if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                        if (settlement := settle_sent(self._bus, envelope)) is not None:
+                            await settlement
+                finally:
+                    self.record_envelope_delivery(envelope, receipt)
                 if envelope.metadata.get("proactive"):
                     resolved = self._resolve_route(envelope)
                     chat = resolved.chat_id if resolved is not None else ""

@@ -308,7 +308,7 @@ def test_answer_card_text_fallback(tmp_path, monkeypatch, channel, enabled, succ
 
         def count_settle(*args):
             settle(*args)
-            original(*args)
+            return original(*args)
 
         monkeypatch.setattr(module, "settle_sent", count_settle)
         monkeypatch.setattr(outbound, "SEND_WAIT_SECONDS", .01)

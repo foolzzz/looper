@@ -301,9 +301,9 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
                 else:
                     reason = "turn_failed"
         if reason is None:
+            body = await _with_long_result_facts(self, rows, text)
             body = "\n\n".join(part for part in (
-                text, completion_events.link_block(rows, base=self._config.dashboard_url)) if part)
-            body = await _with_long_result_facts(self, rows, body)
+                body, completion_events.link_block(rows, base=self._config.dashboard_url)) if part)
             try:
                 outcome, error = await completion_events.send_reply(self._bus, self.agent_address, rows, body,
                                                                     metadata=state.get("chat_record"))
@@ -407,7 +407,9 @@ async def _with_long_result_facts(agent: Any, rows: list[dict[str, Any]], text: 
                 task_id = row.get("task_id")
                 if not isinstance(task_id, str) or not task_id:
                     continue
-                text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base), lead=None)
+                payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+                text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base),
+                                                  expected_run_no=payload.get("run_no"), lead=None)
     except TimeoutError:
         return text
     return text

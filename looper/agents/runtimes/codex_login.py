@@ -156,7 +156,7 @@ async def launch_problem() -> str | None:
         return f"the Codex login is unavailable since {problem.get('at') or '?'}: {problem.get('detail')}. " \
                f"To fix: {PROBLEM_FIX}"
     target = login_file()
-    if not target.is_file():
+    if not await asyncio.to_thread(target.is_file):
         return f"Codex is not logged in on this machine (no {target}): run `codex login`, or use an API key provider"
     return None
 

@@ -105,7 +105,10 @@ def test_bridge_normalization_preserves_evidence_and_matches_fresh(bridge_source
                           "chat_messages", "llm_model_migration_map", "agent_setting_layers", "agent_runtimes",
                           "agent_profiles", "llm_providers", "llm_provider_endpoints", "llm_models", "role_configs",
                           "api_sessions", "api_session_items", "chat_threads", "task_user_gates", "sequence_state"):
-                if table == "agent_setting_layers":
+                if table == "task_plans":
+                    run_by_task = {r["id"]: r.get("run_no") for r in after["tasks"]}
+                    assert after[table] == [{**r, "run_no": run_by_task.get(r["task_id"])} for r in before[table]]
+                elif table == "agent_setting_layers":
                     expected = [
                         {**r, "profile_chosen_by": None,
                          **({"harness_prompt": DEFAULT_HARNESS_PROMPT} if builtin_harness and r["scope"] == "system" else {})}

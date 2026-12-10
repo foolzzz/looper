@@ -25,6 +25,10 @@ _SECRET_FIELDS = frozenset({"key", "token", "secret", "password", "authorization
 _KEY_VALUE = re.compile(r"(?i)\b(?:sk-[\w-]+|gh[pousr]_[\w]+|github_pat_[\w]+|xox[abposr]-[\w-]+)\b")
 
 
+def _is_readable_dir(path: Path) -> bool:
+    return path.is_dir() and os.access(path, os.R_OK | os.X_OK)
+
+
 def _secret_name(name: str) -> bool:
     normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name).lower().lstrip("-")
     return (normalized in {"apikey", "accesstoken", "clientsecret", "authkey"}
@@ -182,7 +186,7 @@ class AcpRuntime(RuntimeAdapter):
             return "acp_reviewer.command executable is unavailable"
         if settings.config_dir:
             path = Path(settings.config_dir).expanduser()
-            if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+            if not await asyncio.to_thread(_is_readable_dir, path):
                 return "acp_reviewer.config_dir is not a readable directory"
         return None
 

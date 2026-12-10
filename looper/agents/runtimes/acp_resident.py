@@ -651,7 +651,8 @@ class AcpResidentSession:
         self._pending[number] = future
         try:
             await self._send({"id": number, "method": method, "params": params})
-            response = await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                response = await future
         finally:
             self._pending.pop(number, None)
         if "error" in response:
@@ -837,11 +838,13 @@ class AcpResidentSession:
                 )
 
             mcp_servers = [dict(server) for server in spec.mcp_servers]
+            is_new = False
             if self._session:
                 if not self._can_load:
                     raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
+                session = self._session
                 load_params: dict[str, Any] = {
-                    "sessionId": self._session,
+                    "sessionId": session,
                     "cwd": self._cwd,
                     "mcpServers": mcp_servers if spec.pass_mcp_on_load else [],
                 }
@@ -856,7 +859,6 @@ class AcpResidentSession:
                     if extra.get("login_required") or extra.get("api_error_status") == 429:
                         raise _SetupFatalError("session/load", {"error": exc.error}, extra) from None
                     raise AcpUnavailable(f"session/load failed: {exc}") from None
-                self._new_session = False
             else:
                 new_params: dict[str, Any] = {"cwd": self._cwd, "mcpServers": mcp_servers}
                 if spec.directories and self._can_add_directories:
@@ -866,23 +868,25 @@ class AcpResidentSession:
                 except AcpError as exc:
                     extra = self._classify_error({"error": exc.error}, "session/new")
                     raise _SetupFatalError("session/new", {"error": exc.error}, extra) from None
-                session = created.get("sessionId") if isinstance(created, Mapping) else None
-                if not isinstance(session, str) or not session:
+                created_id = created.get("sessionId") if isinstance(created, Mapping) else None
+                if not isinstance(created_id, str) or not created_id:
                     raise AcpUnavailable("session/new returned no session id")
-                self._session = session
-                self._new_session = True
+                session = created_id
+                is_new = True
 
             if spec.set_model and spec.model:
                 try:
                     await self._request(
                         "session/set_model",
-                        {"sessionId": self._session, "modelId": spec.model},
+                        {"sessionId": session, "modelId": spec.model},
                         timeout=SETUP_TIMEOUT_SEC,
                     )
                 except AcpError as exc:
                     extra = self._classify_error({"error": exc.error}, "session/set_model")
                     raise _SetupFatalError("session/set_model", {"error": exc.error}, extra) from None
 
+            self._session = session
+            self._new_session = is_new
             self._active = True
 
     async def _stderr_note(self) -> str:
@@ -890,7 +894,8 @@ class AcpResidentSession:
         if process is None or stderr is None or process.returncode is None:
             return ""
         with contextlib.suppress(Exception):
-            return f" (stderr: {len((await asyncio.wait_for(stderr, 2)).strip())} bytes)"
+            async with asyncio.timeout(2):
+                return f" (stderr: {len((await asyncio.shield(stderr)).strip())} bytes)"
         return ""
 
     # --- Turn execution & cancellation ---
@@ -972,7 +977,8 @@ class AcpResidentSession:
             "subtype": "error_during_execution",
             "is_error": True,
             "result": "",
-            "session_id": self._session,
+            "session_id": None,
+            "session_started": False,
             "usage_complete": False,
             "errors": [error_text],
         }
@@ -994,6 +1000,7 @@ class AcpResidentSession:
         from . import StopMethod
 
         assert self._spec is not None
+        self._denials = []
         try:
             await self._ensure()
         except BaseException as exc:
@@ -1081,9 +1088,19 @@ class AcpResidentSession:
         try:
             prompt_parts = await self._build_prompt_parts(text, new_session=new)
         except (OSError, UnicodeError) as exc:
+            code = await self._lost()
+            if new:
+                self._session = None
+                self._new_session = False
             error_result = self._setup_error_event(f"{spec.runtime_name} prompt_file is unreadable: {exc}")
             await on_event(error_result)
-            return ResidentTurn(error_result, 1, session_started=False, usage=Usage(), prompt_sent=False)
+            return ResidentTurn(
+                error_result,
+                code if code is not None else 1,
+                session_started=False,
+                usage=Usage(),
+                prompt_sent=False,
+            )
 
         started = time.monotonic()
         if self._tree is not None:
@@ -1230,8 +1247,9 @@ class AcpResidentSession:
             return None
         cancel.request()
         try:
-            await asyncio.wait_for(asyncio.shield(done), self._stop_bound() + 1)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(self._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
             logger.warning("%s: the stopped %s turn did not end in time", self._label, self.runtime_label)
             return StopMethod.KILL
         return done.result()
@@ -1263,6 +1281,7 @@ class AcpResidentSession:
         return None
 
     async def _abandon(self, session: str) -> None:
+        self._denials = []
         self._ended = False
         if await self._cancel(session) is None:
             self._ended = True
@@ -1271,7 +1290,8 @@ class AcpResidentSession:
         process = self._process
         if process is not None:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(process.wait(), 1)
+                async with asyncio.timeout(1):
+                    await process.wait()
         code = process.returncode if process is not None else None
         errors = await self._stderr_note()
         logger.warning("%s: the %s ACP turn ended without a result (exit code %s)%s", self._label, self.runtime_label, code, errors)
@@ -1307,6 +1327,8 @@ class FallbackAcpResidentSession:
         self._totals = Usage()
         self._autonomous: Callable[[Any], Awaitable[Any]] | None = None
         self._price: Price | None = None
+        self._turn_cancel: TurnCancel | None = None
+        self._done: asyncio.Future[StopMethod] | None = None
 
     @property
     def label(self) -> str:
@@ -1366,6 +1388,8 @@ class FallbackAcpResidentSession:
         autonomous: Callable[[Any], Awaitable[Any]] | None = None,
         price: Price | None = None,
     ) -> None:
+        if self._fallback_active or self._fallback.started:
+            await self._fallback.stop()
         self._command = list(command)
         self._cwd = cwd
         self._signature = signature
@@ -1422,20 +1446,73 @@ class FallbackAcpResidentSession:
         stop: Callable[[], CapStop | None] | None = None,
         cancel: TurnCancel | None = None,
     ) -> ResidentTurn:
-        if self._fallback_active:
-            return await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+        from ..claude_cli import ResidentTurn, user_stop_result
+        from . import StopMethod
+        from .cancel import TurnCancel
+
+        cancel = cancel or TurnCancel.never()
+        if cancel.requested:
+            return ResidentTurn(
+                user_stop_result(),
+                session_started=False,
+                usage=Usage(),
+                stopped=StopMethod.KILL,
+                prompt_sent=False,
+            )
+        self._turn_cancel = cancel
+        self._done = asyncio.get_running_loop().create_future()
+        turn: ResidentTurn | None = None
         try:
-            return await self._acp.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
-        except AcpUnavailable as exc:
-            await self._activate_fallback(str(exc))
-            # Notify the owner so it can rebind the turn before the per-turn bridge calls tools.
-            await on_event({"type": "system", "subtype": "transport", "transport": self.transport})
-            return await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+            if self._fallback_active:
+                turn = await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+            try:
+                turn = await self._acp.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+            except AcpUnavailable as exc:
+                await self._activate_fallback(str(exc))
+                if cancel.requested:
+                    turn = ResidentTurn(
+                        user_stop_result(),
+                        session_started=False,
+                        usage=Usage(),
+                        stopped=StopMethod.KILL,
+                        prompt_sent=False,
+                    )
+                    return turn
+                # Notify the owner so it can rebind the turn before the per-turn bridge calls tools.
+                await on_event({"type": "system", "subtype": "transport", "transport": self.transport})
+                if cancel.requested:
+                    turn = ResidentTurn(
+                        user_stop_result(),
+                        session_started=False,
+                        usage=Usage(),
+                        stopped=StopMethod.KILL,
+                        prompt_sent=False,
+                    )
+                    return turn
+                turn = await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+        finally:
+            done, self._done = self._done, None
+            self._turn_cancel = None
+            if done is not None and not done.done():
+                done.set_result(turn.stopped if turn is not None and turn.stopped else StopMethod.KILL)
 
     async def interrupt(self) -> StopMethod | None:
-        if self._fallback_active:
-            return await self._fallback.interrupt()
-        return await self._acp.interrupt()
+        from . import StopMethod
+
+        cancel, done = self._turn_cancel, self._done
+        if cancel is None or done is None:
+            return None
+        cancel.request()
+        try:
+            async with asyncio.timeout(self._acp._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
+            logger.warning("%s: the stopped %s turn did not end in time", self._label, self._acp.runtime_label)
+            return StopMethod.KILL
+        return done.result()
 
     async def try_stop_if_idle(self) -> bool:
         if self._fallback_active:

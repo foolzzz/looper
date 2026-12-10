@@ -364,7 +364,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return self._delivery_receipt(receipt)
         sent_id: str | None = None
         try:
-            for chunk in self._split_message(text, max_len=4000):
+            for chunk in self._outbound_chunks(text, idempotency_key):
                 msg = await self._app.bot.send_message(chat_id=int(chat), text=chunk)
                 sent_id = str(msg.message_id)
             return DeliveryReceipt(channel="telegram", success=True, external_id=sent_id)
@@ -393,15 +393,23 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f"not a Telegram message id: {reply_to!r}", outcome=PostOutcome.REJECTED)
         sent: list[str] = []
         text = self._redact(text)
-        if chat_settings.outbound_enabled():
+        from .outbound import SupersededDelivery, body_post_retry, durable_post, superseded_receipt
+
+        retry_rejected = True if durable_post.get() else body_post_retry.get()
+        if retry_rejected is not None and self._channel_outbox is None:
+            return PostReceipt(False, outcome=PostOutcome.REJECTED, error="body outbox unavailable")
+        if retry_rejected is not None or chat_settings.outbound_enabled():
             return await self._outbox_messages(str(chat), text, key=idempotency_key,
-                                               reply_to=reply, source=OutboxSource.POST)
+                                               reply_to=reply, source=OutboxSource.POST,
+                                               retry_rejected=retry_rejected)
         try:
-            for chunk in self._split_message(text, max_len=4000):
+            for chunk in self._outbound_chunks(text, idempotency_key):
                 extra = ({"reply_to_message_id": reply, "allow_sending_without_reply": True}
                          if reply is not None and not sent else {})
                 message = await self._app.bot.send_message(chat_id=chat, text=chunk, **extra)
                 sent.append(str(message.message_id))
+        except SupersededDelivery:
+            return superseded_receipt()
         except Exception as exc:
             error = redact(str(exc))
             logger.warning("telegram: a post to %s failed (%d of its messages sent): %s", target.id, len(sent),
@@ -761,7 +769,7 @@ class TelegramChannelAdapter(ChannelAdapter):
     async def _outbox_messages(self, chat: str, text: str, *, key: str | None = None,
                                message_id: str | None = None, reply_to: int | None = None,
                                source: OutboxSource, formatted: bool = False,
-                               wait_for_terminal: bool = False) -> PostReceipt:
+                               wait_for_terminal: bool = False, retry_rejected: bool | None = None) -> PostReceipt:
         from telegram.constants import ParseMode
 
         assert self._channel_outbox is not None
@@ -771,7 +779,7 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=f'not a Telegram chat id: {chat!r}', outcome=PostOutcome.REJECTED)
         seed = message_id or key or str(uuid4())
         sent: list[str] = []
-        for i, chunk in enumerate(self._split_message(text, max_len=4000)):
+        for i, chunk in enumerate(self._outbound_chunks(text, key)):
             part_key = key if key is not None and i == 0 else derived_key(self.channel_id, seed, i)
             body: dict[str, Any] = {'chat_id': chat_id, 'text': chunk}
             if formatted:
@@ -782,6 +790,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             if wait_for_terminal:
                 opts["wait_for_terminal"] = True
                 body["answer_preview"] = first_line(text)
+            if retry_rejected is not None:
+                opts.update(require_persistence=True, retry_rejected=retry_rejected)
             if source == OutboxSource.NOTICE:
                 opts["reopen_transient"] = True
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source, **opts)
@@ -795,7 +805,8 @@ class TelegramChannelAdapter(ChannelAdapter):
             sent.extend(receipt.external_ids)
             if not receipt.success:
                 # Any part already handed over may be in the chat, so the whole message is not asked again.
-                outcome = PostOutcome.UNKNOWN if sent else receipt.outcome
+                outcome = (PostOutcome.UNKNOWN if sent and receipt.result is not PostOutcome.SUPERSEDED
+                           else receipt.outcome)
                 return replace(receipt, external_ids=tuple(sent),
                                error=redact(receipt.error or 'delivery failed'), outcome=outcome)
         return PostReceipt(True, external_ids=tuple(sent))
@@ -1250,11 +1261,15 @@ class TelegramChannelAdapter(ChannelAdapter):
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 with journal_answer(self._bus):
                     receipt = await self.deliver(envelope)
-                self.record_envelope_delivery(envelope, receipt)
-                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
-                # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                    settle_sent(self._bus, envelope)
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before post-processing or taking the next envelope. A cancellation during that wait still records
+                # the accepted delivery with the observer.
+                try:
+                    if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                        if (settlement := settle_sent(self._bus, envelope)) is not None:
+                            await settlement
+                finally:
+                    self.record_envelope_delivery(envelope, receipt)
                 if envelope.metadata.get("proactive"):
                     route = envelope.metadata.get("reply_route")
                     route = route if isinstance(route, dict) else {}
@@ -1273,6 +1288,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 return envelope.payload.get("text", "")
             case _:
                 return ""
+
+    def _outbound_chunks(self, text: str, idempotency_key: str | None, *, max_len: int = 4000) -> list[str]:
+        """A body part already carries its ``(i/n)`` prefix and stays one message inside Telegram's 4,096 limit."""
+        if isinstance(idempotency_key, str) and idempotency_key.startswith("body:") and len(text) <= 4096:
+            return [text]
+        return self._split_message(text, max_len=max_len)
 
     @staticmethod
     def _split_message(text: str, *, max_len: int = 4000) -> list[str]:

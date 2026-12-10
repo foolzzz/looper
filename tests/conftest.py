@@ -680,6 +680,7 @@ _AGENT_DB_READS = (
     ("projects", "get_project", None),
     ("projects", "get_task_project", None),
     ("tasks", "list_tasks", []),
+    ("tasks", "get_task_run_no", 1),
     ("tasks", "active_workspaces", []),
     ("task_worktrees", "get", None),
     ("tasks", "others_active_in", False),
@@ -782,7 +783,7 @@ class _PlanStore:
 
     async def create_task(self, *, task_id: str, status: str = "pending", **row: Any) -> dict[str, Any]:
         if status == "init":
-            self.ready[task_id] = {"id": task_id, **{k: v for k, v in row.items() if k != "pool"}, "status": "pending"}
+            self.ready[task_id] = {"id": task_id, "run_no": 1, **{k: v for k, v in row.items() if k != "pool"}, "status": "pending"}
         return {"task_id": task_id, "created_at": datetime.now(timezone.utc).isoformat()}
 
     async def start_ready_task(self, task_id: str, **_: object) -> dict[str, Any] | None:
@@ -794,10 +795,21 @@ class _PlanStore:
         row = self.tasks.get(task_id)
         return copy.deepcopy(row) if row is not None else None
 
+    async def settle_completion(self, task_id: str, *, expected_run_no: int, result_summary: str,
+                                plan: Any = None, **_: object) -> bool:
+        if plan is not None:
+            self.plans[task_id] = json.loads(json.dumps(
+                {**dict(plan), "status": "completed", "run_no": expected_run_no}))
+        return True
+
     async def save(self, task_id: str, *, plan: Any = None, steps: Any = (), journal: Any = (), gates: Any = (),
                    gate_messages: Any = (), waits: Any = (), **_: object) -> None:
         if plan is not None:
-            self.plans[task_id] = json.loads(json.dumps(dict(plan)))
+            plan_row = dict(plan)
+            if plan_row.get("run_no") is None:
+                task_row = self.tasks.get(task_id) or self.ready.get(task_id) or {}
+                plan_row["run_no"] = task_row.get("run_no", 1)
+            self.plans[task_id] = json.loads(json.dumps(plan_row))
         for step in steps:
             kept = self.steps.setdefault(task_id, {}).get(step["id"], {}).get("started_at")
             row = json.loads(json.dumps({k: v for k, v in dict(step).items() if k != "started_at"}))
@@ -1555,7 +1567,10 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
             mock = AsyncMock(side_effect=_created_project)
         else:
             # Record creation returns an id; recovery returns the number of interrupted events.
-            mock = AsyncMock(return_value={"start_record": 1, "recover": 0}.get(function))
+            mock = AsyncMock(return_value={
+                "start_record": 1, "recover": 0,
+                "update_task_status": True, "update_task_phase": True, "settle_completion": True,
+            }.get(function))
         monkeypatch.setattr(importlib.import_module(f"looper.db.{module_name}"), function, mock)
         setattr(db, function, mock)
     for module_name, function, value in _AGENT_DB_READS:
@@ -1577,6 +1592,7 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         (tasks, "create_task", "create_task", store.create_task),
         (tasks, "get_task", "get_task", store.get_task),
         (tasks, "start_ready_task", "start_ready_task", store.start_ready_task),
+        (tasks, "settle_completion", "settle_completion", store.settle_completion),
         (step_workspaces, "next_workspace_id", "next_id", store.next_workspace_id),
         (step_workspaces, "save_workspace", "save", store.save_workspace),
         (step_workspaces, "list_workspaces", "list_for_task", store.list_workspaces),
@@ -1602,8 +1618,9 @@ def agent_db(monkeypatch: pytest.MonkeyPatch, stub_claude_on_path: Path) -> Simp
         yield None
 
     monkeypatch.setattr(db_connection, "transaction", _transaction)
-    # The Planner imports this one by name rather than through its module.
+    # The Planner imports these by name rather than through their module.
     monkeypatch.setattr(planner_module, "update_task_phase", db.update_task_phase)
+    monkeypatch.setattr(planner_module, "settle_completion", db.settle_completion)
     # Agent tests never ask the loop which waits are ready; that read stays off the real database and on the
     # in-memory rows (a copy, so a delivery cannot change the stored row before its save).
     db.for_planner = AsyncMock(side_effect=store.waits_for_planner)

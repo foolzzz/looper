@@ -147,8 +147,10 @@ def main() -> None:
                     turn_no = saved
                     output(id=message["id"], result={"sessionId": sid})
         elif method == "session/set_model":
-            if scenario == "model_error":
+            if scenario == "model_error" or (message.get("params") or {}).get("modelId") == "bad-model":
                 output(id=message["id"], error={"code": -32602, "message": "unknown model"})
+            elif scenario == "set_model_hang":
+                continue
             else:
                 output(id=message["id"], result={})
         elif method == "session/prompt":

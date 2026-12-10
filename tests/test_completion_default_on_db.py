@@ -13,10 +13,11 @@ import sys
 
 import pytest
 
-from looper.agents import chat_settings, task_notice
+from looper.agents import chat_settings
+from looper.agents.delivery_state import TRIGGER_CHARS
 from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
-from looper.agents.task_notice import LONG_RESULT_CHARS, Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
-from looper.db import projects, tasks
+from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind, web_end_text
+from looper.db import projects, task_delivery, tasks
 from tests.api_manager_support import _manager
 from tests.db_support import DSN, run_db
 from tests.test_completion_turn_db import (REPLY, THREAD, _dm_notice, _drain, _due, _end_and_tell, _events,
@@ -150,15 +151,17 @@ def test_an_expired_long_result_bound_still_sends_the_completion_turn(monkeypatc
     monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_TURN_SECONDS", 0.25)
     calls = {"n": 0}
 
-    async def slow(_task_id: str) -> str:
+    real_load = task_delivery.load_delivery_inputs
+
+    async def slow(task_id: str):
         calls["n"] += 1
         # The goal-status path reads once before the turn. The turn's own read is the one that expires.
         if calls["n"] == 1:
-            return "x" * 36000
+            return await real_load(task_id)
         await asyncio.sleep(2)
-        return "x" * 36000
+        return await real_load(task_id)
 
-    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", slow)
+    monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", slow)
 
     async def run(pool):
         async with _manager(pool, tmp_path, monkeypatch, [_text(REPLY)]) as chat:
@@ -277,10 +280,10 @@ def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(
                 await chat.manager._handle(_web_goal_status(task_id, title))
             (due,) = await _due(chat.bus)
 
-            real_load = task_notice.load_verified_summary
+            real_load = task_delivery.load_delivery_inputs
             read_order: list[str] = []
 
-            async def bounded_load(task_id: str) -> str | None:
+            async def bounded_load(task_id: str):
                 read_order.append(task_id)
                 if len(read_order) <= 2:
                     return await real_load(task_id)
@@ -288,7 +291,7 @@ def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(
                 return await real_load(task_id)
 
             monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_TURN_SECONDS", 0.25)
-            monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", bounded_load)
+            monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", bounded_load)
             await chat.manager._handle(due)
 
             (reply,) = _drain(chat.bus, "channel-web")
@@ -315,7 +318,7 @@ def test_three_task_completion_batch_expiry_drops_earliest_and_reverses_to_main(
 
 
 def test_completion_turn_with_short_stored_summary_is_byte_identical_to_origin_main(monkeypatch, tmp_path) -> None:
-    """Baseline contract for _tell_completion: at or below LONG_RESULT_CHARS, the outgoing body is
+    """Baseline contract for _tell_completion: at or below TRIGGER_CHARS, the outgoing body is
     byte-identical to what origin/main builds."""
     monkeypatch.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
     origin_main_completion = _origin_main_completion_events()
@@ -326,7 +329,7 @@ def test_completion_turn_with_short_stored_summary_is_byte_identical_to_origin_m
             await pool.execute(
                 "INSERT INTO task_steps (id, task_id, step_index, instruction, status, result) "
                 "VALUES ('step-short', 't1', 0, 'deliver', 'verified', $1::jsonb)",
-                json.dumps({"summary": "y" * LONG_RESULT_CHARS}))
+                json.dumps({"summary": "y" * TRIGGER_CHARS}))
             await _end_and_tell(chat, _goal_status())
             (reply,) = _drain(chat.bus, "channel-web")
             rows = await _events(pool)

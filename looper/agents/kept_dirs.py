@@ -335,17 +335,29 @@ def _remove_run_dir(path: Path) -> None:
                                "start's scan", path)
 
 
+def _scan_run_records(runs: Path, reserved_runs: Collection[str]) -> dict[Path, KeeperRecord | None] | None:
+    if not runs.exists():
+        return None
+    return {
+        path: KeeperRecord.read(path / STATE, diagnose=True)
+        for path in sorted(runs.iterdir())
+        if path.is_dir() and path.name not in reserved_runs
+    }
+
+
+def _read_grant(path: Path) -> tuple[dict | None, bool]:
+    grant_path = path / GRANT
+    return read_json(grant_path), grant_path.exists()
+
+
 async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
                         resumable: Collection[str] = (), pool=None,
                         reserved_runs: Collection[str] = ()) -> StartScan:
     scan = StartScan()
     runs = runtime_root / RUNS_DIR
-    if not runs.exists():
+    records = await asyncio.to_thread(_scan_run_records, runs, reserved_runs)
+    if records is None:
         return scan
-    records = {}
-    for path in sorted(runs.iterdir()):
-        if path.is_dir() and path.name not in reserved_runs:
-            records[path] = await asyncio.to_thread(KeeperRecord.read, path / STATE, diagnose=True)
     bad_files = {path for path, record in records.items() if record is None}
     for path in bad_files:
         records[path] = await asyncio.to_thread(_recover, path, runtime_root / proc_tree.RECORDS_DIR)
@@ -399,8 +411,8 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
                 hold = None
             reason = await asyncio.to_thread(
                 _candidate_reason, path, record, alive[path.name], epoch, manifest, hold, running)
-            grant = await asyncio.to_thread(read_json, path / GRANT)
-            if reason is None and (manifest.get("room_seat") or (path / GRANT).exists()):
+            grant, has_grant = await asyncio.to_thread(_read_grant, path)
+            if reason is None and (manifest.get("room_seat") or has_grant):
                 from .ops.room import validate_grant
 
                 try:
@@ -424,7 +436,7 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
     for path in records:
         if path in bad_files or verdicts.get(path, (None, None))[1] == Reason.BAD_FILES:
             try:
-                _quarantine(path, runtime_root)
+                await asyncio.to_thread(_quarantine, path, runtime_root)
             except OSError:
                 logger.warning("could not preserve rejected kept run=%s; leaving its directory in place",
                                path.name, exc_info=True)
@@ -436,7 +448,7 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
         if verdict == Verdict.CANDIDATE:
             continue
         if path not in unpreserved:
-            _remove_run_dir(path)
+            await asyncio.to_thread(_remove_run_dir, path)
         if verdict == Verdict.END:
             scan.ended[reason] += 1
         else:

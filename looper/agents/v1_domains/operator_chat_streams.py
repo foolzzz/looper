@@ -1,5 +1,6 @@
 """Operator dashboard chat delivery and its reply and open-thread streams."""
 
+import asyncio
 import base64
 import binascii
 import json
@@ -198,9 +199,9 @@ async def run(server, operation, arguments, principal, headers):
                 raise OpError(ErrorCode.INVALID, f"{name}: attachments exceed {WEB_TOTAL_MAX_BYTES} bytes")
             items.append((name, content))
         upload_id = uuid4().hex
-        saved = chat_attachments.store_upload(server._runtime_root, "web", upload_id, items)
+        saved = await asyncio.to_thread(chat_attachments.store_upload, server._runtime_root, "web", upload_id, items)
         if rejected := next((item for item in saved if item.state is not AttachmentState.SAVED), None):
-            shutil.rmtree(chat_attachments.root(server._runtime_root) / "web" / upload_id)
+            await asyncio.to_thread(shutil.rmtree, chat_attachments.root(server._runtime_root) / "web" / upload_id)
             raise OpError(ErrorCode.INVALID, f"{rejected.name}: {rejected.reason or rejected.state.value}")
         attachments = [item.to_payload() for item in saved]
     delivered = raw_text if target.agent_type == "task_manager" else text

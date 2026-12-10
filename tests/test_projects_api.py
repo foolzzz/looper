@@ -52,7 +52,7 @@ class _Store:
         self.tasks[task_id] = {
             "id": task_id, "requirement": "r", "goal_id": "", "status": status, "phase": "pending",
             "planner_id": None, "correlation_id": "", "work_dir": "/w", "project_id": project_id,
-            "created_at": NOW, "completed_at": None,
+            "created_at": NOW, "completed_at": None, "run_no": 1,
         }
 
     def _with_counts(self, row: dict[str, Any]) -> dict[str, Any]:

@@ -704,6 +704,22 @@ Manager has no tool for it. The dashboard shows the task page's 指标 card and 
   its retry even if the switch has since been turned off. Off, prompt/system text, tools, command and process
   signature retain their main-baseline bytes, and later messages remain separate turns. Dashboard controls and
   config-transfer support are not part of this change; operator API/CLI configuration is available now.
+- **Per-session inbound message coalescing** (`manager.inbound_coalesce.enabled`, default off;
+  `manager.inbound_coalesce.window_ms`, integer `100..5000`, default `1500`): operator-only `inbound_coalesce.get` and
+  `inbound_coalesce.update` operations configure whether rapid consecutive plain user messages from the same sender in
+  the same chat combine into a single Manager turn before model invocation. When enabled, `SessionRouter` routes user
+  messages through their session worker, waits up to `window_ms` after each eligible message (capped at 5 merged
+  messages or `3 * window_ms` total wait so continuous typing cannot starve a turn), joins non-empty texts with
+  `"\n\n"`, concatenates attachments and quotes in arrival order, and persists each individual user message in
+  `chat_messages`. Merging requires the exact same session, channel, `channel_id`, chat, sender, API `client_id` and
+  sender kind; different senders in a group chat and distinct web/API origins are never merged. Arrival of any
+  non-coalesceable item (slash commands such as `/stop`, `/status`, `/new`, `/help`, `/profile`, `/todo`, `/gates`,
+  `/gate`, structured gate or intent replies, `quote_ref`, `delivery="steer"`, a pre-stopped follow-up, another sender
+  or chat, completions, idle checks), a stop request on any message in the batch, session retirement, or shutdown wakes
+  the wait immediately without waiting out the remaining window, leaving any non-matching item at the front of the
+  queue in FIFO order. Absorbed `TurnToken`s are linked to the primary turn so `/stop` stops and settles the whole
+  batch cleanly, and absorbed bus envelopes are settled only after the combined turn finishes so a crash or shutdown
+  replays them cleanly. When off, the default path incurs zero wait and keeps exact single-message behavior.
 - **The default Manager's shell sandbox** (`manager_shell_sandbox.py`, `manager.shell_sandbox.enabled`, default
   off): an optional sandbox for the default Manager's shell, set by the operator-only operations
   `manager_shell_sandbox.get/update` (`enabled`; `allowed_domains`, default `["*"]`; null restores a default). It
@@ -2332,7 +2348,8 @@ Tools still list when Looper is stopped; calls return the reason without retryin
 
 ### What an agent may do
 
-The Manager, the Workers and the Reviewers have every tool but the ones that
+The Manager, the Workers and the Reviewers (those of a research task excepted,
+below) have every tool but the ones that
 reach the operator's other Claude Code sessions (above) and run without
 permission prompts (RFC decision 8): `permission_args()` in
 `looper/agents/claude_cli.py` is `--dangerously-skip-permissions`, and
@@ -2416,6 +2433,50 @@ commit it started from, and git shows its committed changes.
 
 The Planner's recommended role prompt says it runs read-only and which
 commands it may run.
+
+**Research tasks.** A research task only reads and reports. It carries an
+immutable marker, `tasks.research` (`{source, budget_usd, created_via}`),
+written with the row by `db.tasks.create_task` (which takes the marker's cap as
+the task's own spend cap) and refused any later change by a trigger, so no
+update, restart, move or import can set or clear it. The one entry point is
+`intents.research` ([Intents](#intents)). `research.task_access(task, role)` is the one
+place that lowers a launch, and every launch of an agent of the task goes
+through it:
+
+| Launch | Access |
+|---|---|
+| Planner, including its handoff, lessons and closeout turns and a restarted or resumed one (`tiers/planner.py` `_run_turn`) | `Access.RESEARCH`: `read_only`, no web tool, and Looper's own MCP server only (no installed item) |
+| The task Manager (`tiers/task_manager.py` `configure`; never the direct session) | `Access.RESEARCH` |
+| Worker, Reviewer, a role the Planner defined (`tiers/worker.py` `_prepare`, twice) and a kept run taken over after a restart (`tiers/worker.py`, adoption) | `Access.EXPLORE`: the local reading tools, no shell, web, MCP or child agents |
+| Explorers and consults | already `EXPLORE` and `CONSULT` |
+
+`Launch` itself refuses a research launch whose library holds anything but
+Looper's own server, a runtime that can only check afterwards
+(`ReadOnly.CHECK`), and a runtime that cannot leave the checkout's own
+configuration unread (the run fails with its profile cause).
+`Launch.no_web` drives the web switches of each runtime: Claude Code denies
+`WebFetch` and `WebSearch`, Codex and Grok turn web search off, DSH turns fetch
+and search off. On Looper's own server the Planner's and the task Manager's
+tools that are not `read` are omitted and refused (`research.WRITE_REFUSAL`):
+that covers changing a profile, a concurrency limit or a role, posting in the
+room, and rewriting the task requirement. A Claude Code research launch loads no project settings and no
+hooks. A Grok research launch does not trust the checkout, so it does not read
+the checkout's `.grok` configuration; the same command without that trust is
+what the resident session starts. The project's room, vault, advisor, explorers,
+lessons, operator notes, roles, wait commands, acceptance checks and step
+workspaces are off for the task (`ProjectExecution.researched`), so steps that
+would otherwise run in worktrees stay in the checkout: Looper does not commit
+a checkpoint there and does not create a step branch. The task stores no skill
+proposal, even when the project accepts them. Its end notice and its gate
+questions are not sent to a group chat; a direct chat still receives them. The
+task runs in its directory without a worktree, and its result is the Planner's
+`final`, which Looper writes to `<runtime_root>/research/<task id>.md` (mode
+0600). A Planner that completes the task after a restart, before any turn,
+still writes that file and does not close out into memory: it reads the stored
+marker. The Planner compares the work tree when it first starts and when the
+task completes and records an activity warning when it changed (a detection,
+not the guard: the guard is the access above), but only when no other task
+runs in the directory and this process recorded the tree at the start.
 
 Because the Manager can now run any command on this machine, Telegram and
 Lark pass on only the senders they list, and a channel without such a list
@@ -9052,6 +9113,9 @@ result field counts them; an info log records each intent id, former merge targe
 and transition reason without lead or message text.
 These operator controls add no UI or Manager tool, and change
 no agent prompt, tool list or launch command.
+The one exception to "leads never turn into work by themselves" is the
+operator's own request to research one (`intents.research`, see [Intents](#intents)):
+it makes a read-only research task and an intent, never a development task.
 
 ### Extraction subscriptions
 
@@ -9449,6 +9513,50 @@ restart them. The default Manager also has `looper_intents_recognize` only while
 both `intents.enabled` and `intents.on_request.enabled` are on, and only in the
 operator's own console or direct-chat turns. The dashboard page and extraction
 runs are delivered separately; CLI callers use the same operator API operations.
+
+**Research a lead (`intents.research`).** The operator can ask Looper to look
+into a message lead, or an existing intent, before anything is built. The
+operation is operator-only (an API client is refused) and its request is a
+closed schema: `lead_id` or `intent_id` or a short `query` that must find exactly
+one lead, an optional `project` id and `dry_run`; no field carries free text to
+the model. It is off until `intents.research.enabled` is true, and it also needs
+`leads.enabled` and `intents.enabled`. The switch and the per-task spend cap
+(`budget_usd`, default 3, 0.5–20) have their own operator-only operations,
+`intents.research_settings_get` and `intents.research_settings_put`, not
+`chat_settings`.
+
+One transaction makes the matter an intent (`intents.via = 'lead'` with
+`lead_id`, one per lead by a partial unique index; an existing intent is used
+as it is), creates the research task (`agents.research`; immutable marker,
+`in_place`, budget gate, untrusted-input mark, the project's default workflow
+not applied) and links it as `intents.research_task_id`. The task is started only
+after the commit. The matter is locked per lead (and per intent), so concurrent
+requests make one intent and one task. The requirement is assembled by code: a
+fixed instruction, then the lead's summary, the sources' chat, sender and time, at
+most 5 quotes of 300 characters and at most 4 related leads, in one fenced block
+whatever the fence switch says. The project is the explicit one, then the
+intent's own, then the chat's binding; it is never guessed (`needs_project`
+lists up to five recent ones). Research state is computed from the task
+(`none`, `running`, `ready` when it completed with a result, `failed`), not
+stored. The result is the Planner's `final` (`task_plans.final_summary`).
+
+Outcomes: `started` (`preview` for `dry_run`), `existing` (this matter already
+has a research task that runs or is ready; one that never started is started
+again; a failed one is researched again), `already_intent` (another unfinished
+intent covers the same messages: ask again with its id), `needs_project`,
+`choose` (the query found several leads), `not_found`, and `refused` with a
+reason: `off`, `lead_state` (the lead is inaccurate, superseded without a
+successor, or in an excluded chat), `intent_state` (the intent is already
+handled), `daily_cap` (10 started in the last 24 hours) or `busy` (2 research
+tasks running or ready at once; a request over the limit is refused, not
+queued). A superseded lead is researched as the lead that replaced it. A
+lead-made intent expires after 7 days, is never pushed, is not listed as waiting
+by the attention digest, and is not offered to the intents run as something to
+merge into. The task's origin is the operator's own direct chat when one is
+configured, so the generic end-of-task notice goes only there. Nothing in this
+operation builds a development task: that stays the separate, explicit
+`intents.build`. `intents.stats` adds `by_via` and a `research` block (started,
+cost P50 and P95, how many were built) once research is on or has made an intent.
 
 ### The ledger
 

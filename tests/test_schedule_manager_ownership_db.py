@@ -315,7 +315,7 @@ def test_task_reports_route_to_owner_with_existing_disabled_fallback(monkeypatch
         for kind, status in ((MessageType.TASK_ACCEPTED, "accepted"), (MessageType.GOAL_STATUS, "executing"),
                              (MessageType.GOAL_STATUS, "completed")):
             envelope = MessageEnvelope.create(source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS,
-                message_type=kind, payload={"task_id": task_id, "status": status, "summary": "Synthetic report"})
+                message_type=kind, payload={"task_id": task_id, "run_no": task.run_no, "status": status, "summary": "Synthetic report"})
             if kind == MessageType.TASK_ACCEPTED:
                 await router._handle_task_accepted(envelope)
             else:
