@@ -2651,12 +2651,9 @@ class WorkerPool:
                                      "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
         launch = Launch(agent_settings, library, knowledge,
                         role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
-                        use_id="reviewer" if is_verify else "worker", access=research_access,
-                        read_deny_paths=(
-                            optional_capabilities.browser_profile_deny_paths(self._runtime_root)
-                            if browser_on and token is not None
-                            else ()
-                        ))
+                        use_id="reviewer" if is_verify else "worker", access=research_access)
+        if browser_on and token is not None:
+            launch = replace(launch, read_deny_paths=optional_capabilities.browser_profile_deny_paths(self._runtime_root))
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
 
