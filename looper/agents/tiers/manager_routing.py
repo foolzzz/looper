@@ -258,7 +258,8 @@ class ResidentPool:
                 try:
                     if remaining <= 0:
                         raise TimeoutError
-                    await asyncio.wait_for(self.condition.wait(), remaining)
+                    async with asyncio.timeout(remaining):
+                        await self.condition.wait()
                 except TimeoutError:
                     logger.warning("side run %s: no resident slot became free within %.0f s", key, wait_seconds)
                     raise TurnFailed(BUSY_REPLY, "resident_busy") from None

@@ -37,8 +37,8 @@ CALL_SITES = {
     ("agents/v1_domains/project_settings.py", "run", "agent_settings.update_project"): _guarded("impact", "run"),
     # Writes ``{"profile_id": ...}`` alone (spied in test_model_uses_set_db): no env, endpoints or plugins to guard.
     ("agents/model_use_settings.py", "_write", "agent_settings.update_role"): ("profile_only", "_write"),
-    ("agents/model_modes.py", "_apply_role_layers", "agent_setting_layers.put_layer"):
-        ("profile_only", "_apply_role_layers"),
+    ("agents/model_modes.py", "_apply_mode_assignments", "agent_setting_layers.put_layer"):
+        ("profile_only", "_apply_mode_assignments"),
     ("agents/v1_domains/providers.py", "run", "profile_registry.create_provider"):
         ("operator_only", "provider_accounts."),
     ("agents/v1_domains/providers.py", "run", "profile_registry.update_provider"):

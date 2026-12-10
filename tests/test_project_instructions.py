@@ -31,13 +31,14 @@ from looper.agents.system_prompt import SystemPrompt
 LOOPER_PROMPT = "LOOPER PROMPT: the contract comes last."
 
 
-def _launch(runtime: str, provider: ProviderSpec | None = None, *, role: AgentType = AgentType.TASK_MANAGER) -> Launch:
+def _launch(runtime: str, provider: ProviderSpec | None = None, *, role: AgentType | None = None) -> Launch:
     provider = provider or ProviderSpec("prov-cpa", "cpa", AuthKind.API_KEY, frozenset({ApiProtocol.OPENAI_RESPONSES}),
                                         base_url="http://127.0.0.1:8317/v1", api_key="sk-test-0123456789")
     profile = resolved_profile(f"agent-{runtime}", f"{runtime}/gpt-5.5",
                            RuntimeSpec(f"rt-{runtime}", runtime, runtime, runtime, adapter(runtime).capabilities),
                            provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile), role=role, use_id=launch_use_id(role))
+    resolved_role = role or AgentType.WORKER
+    return Launch(AgentSettings(profile=profile), role=resolved_role, use_id=launch_use_id(resolved_role))
 
 
 def _repository(tmp_path: Path, **files: str) -> Path:
