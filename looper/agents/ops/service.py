@@ -79,7 +79,7 @@ from ..turn_context import SpeakerKind
 from . import (API_CHANNEL, Audience, Call, ErrorCode, OpError, QuotingBlock, RestrictedTool, Risk, Tool, Turn, TurnState,
                check_arguments)
 from .concurrency import TOOLS as CONCURRENCY_TOOLS
-from . import attention_ack as attention_ack_tools, client_policy, intents_recognize, prompt_fields
+from . import attention_ack as attention_ack_tools, client_policy, intents_recognize, optional_capabilities, prompt_fields
 from . import ledger as ledger_tools
 from . import reminders as reminder_tools
 from . import skill_proposals as skill_proposal_tools
@@ -455,11 +455,14 @@ class ManagerOps:
                   *(reminder_tools.TOOLS if await reminders_on() else ()),
                   *((intents_recognize.TOOL,) if await intents_recognize.enabled() else ()),
                   *((task_hold_tools.TOOL,) if act and scope.tool_scope is ManagerTools.ALL else ()),
-                  *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ())]
-        current = [tool for tool in scope.tools.values() if tool.name in _OPERATOR_TOOLS]
+                  *(attention_ack_tools.TOOLS if await attention_ack_tools.enabled() else ()),
+                  *(optional_capabilities.manager_browser_tools() if scope.tool_scope is ManagerTools.ALL else ())]
+        current = [tool for tool in scope.tools.values()
+                   if tool.name in _OPERATOR_TOOLS or optional_capabilities.is_browser_tool(tool.name)]
         if len(wanted) == len(current) and all(new is old for new, old in zip(wanted, current)):
             return scope
-        kept = [tool for tool in scope.tools.values() if tool.name not in _OPERATOR_TOOLS]
+        kept = [tool for tool in scope.tools.values()
+                if tool.name not in _OPERATOR_TOOLS and not optional_capabilities.is_browser_tool(tool.name)]
         adjusted = replace(scope, tools=_tool_map([*kept, *wanted]))
         if self._scope is scope:
             self._scope = adjusted
@@ -558,7 +561,7 @@ class ManagerOps:
         a bounded Manager acts only on a task its filter admits. Returns the tool to run."""
         tool = scope.tools.get(name)
         if tool is None:
-            if name in _MANAGER_TOOL_NAMES:
+            if name in _MANAGER_TOOL_NAMES or optional_capabilities.is_browser_tool(name):
                 raise OpError(ErrorCode.FORBIDDEN, f"this Manager no longer has {name}")
             raise OpError(ErrorCode.INVALID, f"no tool {name!r}; the tools are: {', '.join(scope.tools)}")
         if name in scope.read_only and tool.risk_of(arguments) is not Risk.READ:
@@ -646,7 +649,8 @@ class ManagerOps:
         if active is not None and await self._group_chat_only(active):
             if name == CONFIRM_TOOL:
                 self._lapse(self._pending.pop(active.chat_key, None))
-            tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+            tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
             if tool is not None:
                 await self._record(active, tool, {}, tool.risk, "error", error_code=ErrorCode.FORBIDDEN.value,
                                    result={"reason": "operator_only"})
@@ -680,7 +684,8 @@ class ManagerOps:
                                             policy=policy)
         if name in session_visibility.denied_tools(self.route_of(key), manager_id=self._scope.manager_id):
             return await self._out_of_scope(name, raw, bound or self._session_turns.get(key), key)
-        tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+        tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
         if tool is None:
             from .planner import TOOLS as PLANNER_TOOLS
 
@@ -744,7 +749,8 @@ class ManagerOps:
             if risk is not Risk.READ and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "Looper changes things only in a turn that answers a user's "
                                                          "message; tell the user what you would do instead")
-            if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
+            if (risk is not Risk.READ or optional_capabilities.browser_needs_outbound_check(tool.name, arguments)) and (
+                    blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
             leads_seq_at_ask = self._leads_seq.get(resolved_session, 0)
             outside = (await self._outside_content(turn)
@@ -784,6 +790,10 @@ class ManagerOps:
             elif tool.name in attention_ack_tools.TOOL_NAMES and (titles := attention_ack_tools.outside_titles(result)):
                 # Titles of items other people wrote reach the model: the turn holds outside content from here on.
                 turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
+                await self._found_leads(session_key=resolved_session)
+            elif (web_text := optional_capabilities.browser_untrusted_content_from_result(tool.name, result)) is not None:
+                # Untrusted web page content reached the model: the turn holds outside content from here on.
+                turn.outside.append(("web", web_text))
                 await self._found_leads(session_key=resolved_session)
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
@@ -1202,7 +1212,8 @@ class ManagerOps:
             payload = row["payload"]
             key = tuple(payload.get("chat_key") or ())
             name = payload.get("tool")
-            tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+            tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
             if tool is None or "arguments" not in payload or len(key) != 3:
                 await db_cards.lapse([row["token"]])
                 continue
@@ -1247,7 +1258,8 @@ class ManagerOps:
     async def _client_policy(self, name: str, raw: Any, client_id: str) -> str | None:
         """``client_policy``'s refusal for an API client's call of tool ``name``; None when it may run (an unknown
         tool's call is refused by the path that follows)."""
-        tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+        tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
         if tool is None:
             return None
         arguments = raw if isinstance(raw, dict) else {}
@@ -1261,7 +1273,8 @@ class ManagerOps:
         makes): refused before its arguments are read, and recorded by name only."""
         arguments = raw if isinstance(raw, dict) else {}
         turn = turn or Turn(channel=None, chat=None)
-        tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+        tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
         try:
             await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=name,
@@ -1282,7 +1295,8 @@ class ManagerOps:
         result = {"reason": "out_of_scope", "capability": capability,
                   "scope": f"{principal.scope_id}@{principal.scope_version}" if principal is not None else None,
                   "principal_kind": principal.kind.value if principal is not None else None}
-        tool = self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+        tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)
+                or optional_capabilities.manager_browser_tool(name))
         try:
             await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=name,
@@ -2045,7 +2059,10 @@ async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
-    return bool(turn.group and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+    return bool(
+        turn.group
+        and (tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS or optional_capabilities.is_browser_tool(tool.name))
+    )
 
 
 def _tool_refusal(tool: Tool) -> str:

@@ -6459,11 +6459,26 @@ class PlannerAgent:
         except Exception:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
+        from ..ops import optional_capabilities
+
+        planner_browser_on = (
+            optional_capabilities.browser_v1_enabled()
+            and optional_capabilities.runtime_supports_browser_path_deny(agent_settings.profile.runtime.type)
+            and await optional_capabilities.task_browser_allowed(self._task_id)
+        )
+        if self._ops is not None and self._token is not None and hasattr(self._ops, "set_browser_access"):
+            self._ops.set_browser_access(
+                self._token,
+                allowed=planner_browser_on,
+                vision=optional_capabilities.runtime_supports_vision(agent_settings.profile.runtime.type),
+            )
         try:
             launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER, access=access,
                             use_id="gate" if kind is TurnKind.GATE else "planner",
                             read_dirs=tuple(step.workspace.path for step in plan.steps
                                             if step.isolated and step.workspace is not None))  # never with agent teams
+            if planner_browser_on:
+                launch = replace(launch, read_deny_paths=optional_capabilities.browser_profile_deny_paths(self._runtime_root))
         except RuntimeUnsupported as exc:
             # A research task never runs where read-only is only checked afterwards (``Launch._check_research``).
             raise PlannerTurnError(f"cannot start the research task's Planner: {exc}",

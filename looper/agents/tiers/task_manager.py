@@ -619,9 +619,24 @@ class TaskManagerAgent:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.") from exc
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
+            from ..ops import optional_capabilities
+
+            tm_browser_on = (
+                optional_capabilities.browser_v1_enabled()
+                and optional_capabilities.runtime_supports_browser_path_deny(settings.profile.runtime.type)
+                and await optional_capabilities.task_browser_allowed(self.task_id)
+            )
+            if self.pool.ops is not None and self.token is not None and hasattr(self.pool.ops, "set_browser_access"):
+                self.pool.ops.set_browser_access(
+                    self.token,
+                    allowed=tm_browser_on,
+                    vision=optional_capabilities.runtime_supports_vision(settings.profile.runtime.type),
+                )
             run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
                                  or Access.READ_ONLY), tool_hook=hook)
+            if tm_browser_on:
+                run = replace(run, read_deny_paths=optional_capabilities.browser_profile_deny_paths(self.pool.runtime_root))
             if direct:
                 allowed = task_conversations_settings.manager_mcp()
                 try:
@@ -817,6 +832,9 @@ class TaskManagerAgent:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED, "The task Manager's tools are unavailable on this server.")
         if self.token is None:
             self.token = self.pool.ops.issue(self.task_id)
+        # Hosted runtimes do not receive Claude Code path-deny rules, so browser tools stay closed.
+        if hasattr(self.pool.ops, "set_browser_access"):
+            self.pool.ops.set_browser_access(self.token, allowed=False)
         self.mcp_fingerprints = {}
         task = await tasks.get_task(self.task_id)
         return Launch(settings=settings, library=EMPTY_LIBRARY, role=AgentType.TASK_MANAGER, use_id="task_manager",

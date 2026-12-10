@@ -37,7 +37,7 @@ from . import vault as vault_ops
 from . import subagents as subagent_ops
 from .vault import TOOL_NAMES as VAULT_TOOL_NAMES, VaultUsage
 from ..room import POSTABLE, MemberKind, MessageKind, RoomInput, RoomService, Seat
-from . import ErrorCode, OpError, RetrySafety, Risk, Tool, check_arguments
+from . import ErrorCode, OpError, RetrySafety, Risk, Tool, check_arguments, optional_capabilities
 from .service import library_with_server, server_config
 
 logger = logging.getLogger(__name__)
@@ -206,6 +206,10 @@ def validate_grant(record: Any, *, run_id: str, task_id: str) -> None:
         raise ValueError("invalid run grant room flag")
     if "subagents" in record and type(record["subagents"]) is not bool:
         raise ValueError("invalid run grant subagents flag")
+    if "browser" in record and type(record["browser"]) is not bool:
+        raise ValueError("invalid run grant browser flag")
+    if "vision" in record and type(record["vision"]) is not bool:
+        raise ValueError("invalid run grant vision flag")
     try:
         RoomInput(record.get("mode", RoomInput.PULL))
     except (ValueError, TypeError) as exc:
@@ -231,12 +235,15 @@ class _Grant:
     state: GrantState = GrantState.ACTIVE
     kept: bool = False
     subagents: bool = False
+    browser: bool = False
+    vision: bool = False
 
 
 class RoomOps:
-    def __init__(self, room: RoomService, *, url: str) -> None:
+    def __init__(self, room: RoomService, *, url: str, runtime_root: Path | None = None) -> None:
         self.room = room
         self._url = url.rstrip("/")
+        self._runtime_root = runtime_root
         self._grants: dict[str, _Grant] = {}  # a token's hash -> what it is good for
         self._files: dict[str, set[str]] = {}  # a run -> the MCP configuration files that carry its token
         self.subagents: subagent_ops.WorkerSubagents | None = None
@@ -249,12 +256,14 @@ class RoomOps:
     # --- Tokens ---
 
     def issue(self, task_id: str, seat: Seat, *, room: bool = True, vault: VaultConfig | None = None,
-              kept: bool = False, mode: RoomInput = RoomInput.PULL, subagents: bool = False) -> str:
+              kept: bool = False, mode: RoomInput = RoomInput.PULL, subagents: bool = False,
+              browser: bool = False, vision: bool = False) -> str:
         """A new token for ``seat``'s run in ``task_id``."""
         token = TOKEN_PREFIX + secrets.token_urlsafe(32)
         self._grants[_digest(token)] = _Grant(task_id, seat, room=room, kept=kept, mode=mode,
                                                subagents=subagents and seat.kind is MemberKind.WORK,
-                                               vault_tools=vault_ops.tools_for(vault) if vault else ())
+                                               vault_tools=vault_ops.tools_for(vault) if vault else (),
+                                               browser=browser, vision=vision)
         return token
 
     def revoke_run(self, run: str) -> None:
@@ -266,6 +275,7 @@ class RoomOps:
         self._notified.discard(run)
         for path in self._files.pop(run, set()):
             Path(path).unlink(missing_ok=True)
+        optional_capabilities.schedule_close_browser_session(f"run:{run}")
 
     def export_run(self, run: str) -> dict | None:
         """Persist a run's grant without its bearer token, ready for a planned restart."""
@@ -275,7 +285,9 @@ class RoomOps:
                         "seat": asdict(grant.seat), "room": grant.room, "mode": grant.mode.value,
                         "vault_tools": [tool.name for tool in grant.vault_tools],
                         "mcp_files": sorted(self._files.get(run, ())),
-                        **({"subagents": True} if grant.subagents else {})}
+                        **({"subagents": True} if grant.subagents else {}),
+                        **({"browser": True} if grant.browser else {}),
+                        **({"vision": True} if grant.vision else {})}
         return None
 
     def import_pending(self, record: dict) -> None:
@@ -289,7 +301,9 @@ class RoomOps:
         grant = _Grant(record["task_id"], seat, room=record["room"], mode=RoomInput(record.get("mode", RoomInput.PULL)),
                        subagents=record.get("subagents", False) and seat.kind is MemberKind.WORK,
                        vault_tools=tuple(tool for tool in vault_ops.TOOLS if tool.name in record["vault_tools"]),
-                       state=GrantState.PENDING_ADOPTION, kept=True)
+                       state=GrantState.PENDING_ADOPTION, kept=True,
+                       browser=bool(record.get("browser", False)),
+                       vision=bool(record.get("vision", False)))
         self._grants[record["digest"]] = grant
         self._files[seat.run] = set(record["mcp_files"])
 
@@ -337,7 +351,9 @@ class RoomOps:
             return []
         room_tools = tools_for(grant.seat.kind) if grant.room else ()
         agent_tools = subagent_ops.TOOLS if grant.subagents else ()
-        listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools)]
+        role_name = "worker" if grant.seat.kind is MemberKind.WORK else "reviewer"
+        browser_tools = optional_capabilities.task_browser_tools_for(role_name) if grant.browser else ()
+        listed = [tool.listing() for tool in (*room_tools, *grant.vault_tools, *agent_tools, *browser_tools)]
         if grant.mode is not RoomInput.PULL:
             for tool in listed:
                 if tool["name"] == INBOX:
@@ -378,6 +394,30 @@ class RoomOps:
             if grant.state is not GrantState.ACTIVE or self.subagents is None:
                 return _error(ErrorCode.UNAVAILABLE, "this run's explorer tools are awaiting adoption")
             return await self.subagents.call(grant.task_id, grant.seat, name, raw, call_id=call_id)
+        if optional_capabilities.is_browser_tool(name):
+            if not grant.browser:
+                return _error(ErrorCode.FORBIDDEN, "this run does not have managed browser access")
+            if grant.state is not GrantState.ACTIVE:
+                return _error(ErrorCode.UNAVAILABLE, "this run's managed browser tools are awaiting adoption")
+            role_name = "worker" if grant.seat.kind is MemberKind.WORK else "reviewer"
+            try:
+                result = await optional_capabilities.run_task_browser_tool(
+                    task_id=grant.task_id,
+                    owner_key=f"run:{grant.seat.run}",
+                    role=role_name,
+                    name=name,
+                    raw_arguments=raw,
+                    read_only=grant.seat.kind is not MemberKind.WORK,
+                    supports_vision=grant.vision,
+                    runtime_root=self._runtime_root,
+                )
+            except OpError as exc:
+                return _error(exc.code, str(exc))
+            except Exception as exc:
+                logger.exception("task %s: %s's call of %s failed", grant.task_id, grant.seat.key, name)
+                return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); go on "
+                                                     "without it")
+            return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
         room_tools = tools_for(grant.seat.kind) if grant.room else ()
         tools = {tool.name: tool for tool in (*room_tools, *grant.vault_tools)}
         tool = tools.get(name)

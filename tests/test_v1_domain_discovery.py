@@ -38,6 +38,11 @@ def test_discovered_operations_appear_in_openapi_exactly_once():
         "schedule_admin.reset_planner_session", "schedule_admin.run",
     } <= operation_ids.keys()
     for domain in api_v1.domains():
+        enabled_by = getattr(domain, "ENABLED_BY", None)
+        if enabled_by is not None and not enabled_by():
+            for operation in domain.OPERATIONS:
+                assert operation.operation_id not in operation_ids
+            continue
         for operation in domain.OPERATIONS:
             assert operation_ids[operation.operation_id] == 1
             path = operation.path.removeprefix(api_v1.PREFIX)

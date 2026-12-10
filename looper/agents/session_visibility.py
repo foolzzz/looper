@@ -243,9 +243,12 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
 
 def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     """Tools never listed or run in session ``key``: for the default Manager's operator group session (a group key
-    carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS``; none for any other session."""
+    carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS`` plus any enabled browser tools; none otherwise."""
     from .managers_api import DEFAULT_MANAGER_ID
+    from .ops import optional_capabilities
 
     if manager_id == DEFAULT_MANAGER_ID and operator_group(key):
+        if optional_capabilities.browser_v1_enabled():
+            return OPERATOR_GROUP_DENIED_TOOLS | optional_capabilities.all_browser_tool_names()
         return OPERATOR_GROUP_DENIED_TOOLS
     return frozenset()

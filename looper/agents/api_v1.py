@@ -18,7 +18,7 @@ from typing import Any, Literal
 import looper
 from .action_levels import ActionLevel
 
-from .ops import ErrorCode, ErrorDetails, OpError, Tool
+from .ops import ErrorCode, ErrorDetails, OpError, Tool, optional_capabilities
 
 API_VERSION = 1
 
@@ -414,7 +414,7 @@ def operations(tools: Sequence[Tool] | None = None) -> list[Operation]:
 
         tools = CLIENT_TOOLS
     registered = [*tool_operations(tools), *HAND_OPERATIONS, WHOAMI, *ONLINE_OPERATIONS]
-    registered.extend(op for domain in domains() for op in domain.OPERATIONS)
+    registered.extend(op for domain in _active_domains() for op in domain.OPERATIONS)
     description = "The calling client confirms its own pending request in this session; not an operator approval."
     registered.append(Operation("confirm", "POST", f"{PREFIX}/confirm", description, description,
         _object({"confirmation_id": {"type": "string", "minLength": 1}}, closed=True),
@@ -446,6 +446,12 @@ def domains() -> tuple[Any, ...]:
     from .v1_domains import _DOMAINS
 
     return _DOMAINS
+
+
+def _active_domains() -> tuple[Any, ...]:
+    """Domains currently active for the OpenAPI document and request routing."""
+    return tuple(domain for domain in domains()
+                 if getattr(domain, "ENABLED_BY", None) is None or domain.ENABLED_BY())
 
 
 def preload_domains() -> None:
@@ -585,8 +591,15 @@ def document(tools: Sequence[Tool] | None = None) -> dict[str, Any]:
 
 
 @functools.cache
-def _default_document() -> dict[str, Any]:
+def _default_document_for(state: tuple[Any, ...]) -> dict[str, Any]:
     return _document(operations())
+
+
+def _default_document() -> dict[str, Any]:
+    return _default_document_for(optional_capabilities.v1_state_key())
+
+
+_default_document.cache_clear = _default_document_for.cache_clear  # type: ignore[attr-defined]
 
 
 def _document(ops: Sequence[Operation]) -> dict[str, Any]:
@@ -606,7 +619,7 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
         "components": {
             "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
             "schemas": {
-                **{name: schema for domain in domains() for name, schema in getattr(domain, "SCHEMAS", {}).items()},
+                **{name: schema for domain in _active_domains() for name, schema in getattr(domain, "SCHEMAS", {}).items()},
                 "ErrorCode": {"type": "string", "enum": [code.value for code in ErrorCode]},
                 "OpError": _object({"status": {"const": "error"}, "error": _object({
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
@@ -626,8 +639,15 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
 
 
 @functools.cache
-def _index() -> dict[tuple[str, str], Operation]:
+def _index_for(state: tuple[Any, ...]) -> dict[tuple[str, str], Operation]:
     return {(op.method, op.path): op for op in operations()}
+
+
+def _index() -> dict[tuple[str, str], Operation]:
+    return _index_for(optional_capabilities.v1_state_key())
+
+
+_index.cache_clear = _index_for.cache_clear  # type: ignore[attr-defined]
 
 
 def find(method: str, path: str) -> Operation | None:

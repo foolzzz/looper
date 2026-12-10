@@ -436,11 +436,30 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
     envelope = turn.envelope
     origin = envelope.metadata.get("origin_channel_id") if envelope is not None else None
     target = notify_target(origin, sender=turn.sender, chat=turn.chat, group=turn.group)
+    initiator = "manager"
+    if turn.client_id is not None:
+        initiator = "client"
+    elif turn.group:
+        initiator = "colleague"
+    elif call.manager_id == "manager" and not turn.autonomous:
+        from ..operator_identity import is_operator, operator_sender_id
+        from ..message import BOT_CHANNEL_TYPES, builtin_channel_id
+
+        operator_id = None
+        if turn.channel_id or (turn.channel in BOT_CHANNEL_TYPES):
+            cid = turn.channel_id or builtin_channel_id(turn.channel)
+            try:
+                operator_id = await operator_sender_id(cid)
+            except Exception:
+                operator_id = None
+        if is_operator(channel=turn.channel, group=turn.group, sender=turn.sender,
+                       client_id=turn.client_id, operator_id=operator_id):
+            initiator = "operator"
     row = {
         "correlation_id": envelope.correlation_id if envelope is not None else "", "origin_channel_id": origin or "",
         **(target.columns() if target is not None else {}),
         "original_user_text": (str(envelope.payload.get("text") or "") or None) if envelope is not None else None,
-        "manager_id": call.manager_id, "client_id": turn.client_id,
+        "manager_id": call.manager_id, "client_id": turn.client_id, "initiator": initiator,
     }
     if origin_session is not None:
         row["origin_session"] = origin_session

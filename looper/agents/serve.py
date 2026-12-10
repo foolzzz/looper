@@ -1310,9 +1310,11 @@ async def _run_agent_system_watched(
         from ..db import tasks as task_rows
         from . import failure_handling, intent_rule_engine, managers_api, vault_obs_srv
         from .llmrec.control import install
+        from .ops import optional_capabilities
         from .room import stop_run_session_sweep
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        await optional_capabilities.shutdown_browser_runtime()
         # Before any agent closes its runner turn: those waits add to the downtime of this stop.
         runner_turn.begin_service_shutdown()
         stop_run_session_sweep()
@@ -1382,9 +1384,11 @@ async def _run_agent_system_watched(
     async def clean_up_failed_start() -> None:
         from . import managers_api, vault_obs_srv
         from .llmrec.control import install
+        from .ops import optional_capabilities
         from .room import stop_run_session_sweep
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
+        await optional_capabilities.shutdown_browser_runtime()
         stop_run_session_sweep()
         managers_api.set_change_listener(None)
         install(None)
@@ -1873,7 +1877,7 @@ async def _run_agent_system_watched(
             drain.add_source(lambda: {"waits": wait_service.drain_waiting(), "consults": consults.drain_waiting()})
             room.consults = consults
             planner_ops.room = room
-            room_ops = RoomOps(room, url=_local_url(host, port))
+            room_ops = RoomOps(room, url=_local_url(host, port), runtime_root=runtime_root)
             from .subagents import SpawnService
             from .ops.subagents import PlannerSubagents, WorkerSubagents
             explorers = WorkerSubagents(SpawnService(runtime_root, claude_bin=claude_bin,
@@ -2082,6 +2086,8 @@ async def _run_agent_system_watched(
         )
 
         async def check_recording_proxy() -> None:
+            from .ops import optional_capabilities
+
             suspend_detector = _SuspendDetector()
             next_suspend_check = time.monotonic() + 30
             while True:
@@ -2094,6 +2100,10 @@ async def _run_agent_system_watched(
                         await control.tick()
                     except Exception:
                         logger.warning("request recording health check failed", exc_info=True)
+                try:
+                    await optional_capabilities.run_browser_housekeeping_tick(runtime_root)
+                except Exception:
+                    logger.debug("optional capability housekeeping tick failed", exc_info=True)
 
         proxy_checks = asyncio.create_task(check_recording_proxy(), name="llmrec-health")
         from .channels.down_alerts import Monitor

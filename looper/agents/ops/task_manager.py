@@ -23,7 +23,7 @@ from ..message import task_manager_address
 from ..runtimes.api.loop import ToolCall, ToolOutcome, ToolSpec
 from ..runtimes.api.tools import invalid_arguments, object_arguments, tool_outcome
 from ..untrusted import Source, fence
-from . import ErrorCode, OpError, Risk, Tool, check_arguments
+from . import ErrorCode, OpError, Risk, Tool, check_arguments, optional_capabilities
 from .service import library_with_server, server_config
 from .tasks import _request_error
 
@@ -84,6 +84,8 @@ class _Grant:
     review: tuple[Path, str, outbound_hook.Trusted] | None = None
     writes: list[outbound_hook.Write] = field(default_factory=list)
     notified: bool = False
+    browser_allowed: bool = False
+    vision: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,8 +112,16 @@ class TaskManagerOps:
 
     def _revoke(self, digest: str) -> None:
         grant = self._grants.pop(digest, None)
-        if grant is not None and grant.hook_file is not None:
-            grant.hook_file.unlink(missing_ok=True)
+        if grant is not None:
+            if grant.hook_file is not None:
+                grant.hook_file.unlink(missing_ok=True)
+            optional_capabilities.schedule_close_browser_session(f"taskmgr:{grant.task_id}")
+
+    def set_browser_access(self, token: str, *, allowed: bool, vision: bool = False) -> None:
+        """Record whether the task Manager runtime holding ``token`` may use browser tools and vision."""
+        if (grant := self._grants.get(_digest(token))) is not None:
+            grant.browser_allowed = allowed
+            grant.vision = vision
 
     def revoke(self, token: str) -> None:
         self._revoke(_digest(token))
@@ -150,10 +160,20 @@ class TaskManagerOps:
         task = await tasks.get_task(grant.task_id) if grant else None
         if task is None:
             return []
-        if research.is_research(task):
-            return [tool.listing() for tool in TOOLS if tool.risk is Risk.READ]
+        researching = research.is_research(task)
         direct = tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
-        return [tool.listing() for tool in TOOLS if direct or tool.risk is Risk.READ]
+        if researching:
+            base = [tool.listing() for tool in TOOLS if tool.risk is Risk.READ]
+        else:
+            base = [tool.listing() for tool in TOOLS if direct or tool.risk is Risk.READ]
+        if (
+            grant.browser_allowed
+            and optional_capabilities.browser_v1_enabled()
+            and await optional_capabilities.task_browser_allowed(grant.task_id)
+        ):
+            role = "planner" if (researching or not direct) else "task_manager"
+            base.extend(tool.listing() for tool in optional_capabilities.task_browser_tools_for(role))
+        return base
 
     async def call(self, header: str | None, name: str, arguments: Any, *, call_id: str | None = None
                    ) -> dict[str, Any]:
@@ -161,6 +181,33 @@ class TaskManagerOps:
             if not await self.task_exists(header):
                 raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
             grant = self._grant(header)
+            if optional_capabilities.is_browser_tool(name):
+                if grant is None:
+                    raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
+                if not grant.browser_allowed:
+                    raise OpError(
+                        ErrorCode.FORBIDDEN,
+                        "This task Manager runtime does not support browser path-deny isolation.",
+                    )
+                task = await tasks.get_task(grant.task_id)
+                if task is None:
+                    raise OpError(ErrorCode.FORBIDDEN, TOKEN_ENDED)
+                if optional_capabilities.is_browser_write_tool(name) and not grant.in_turn:
+                    raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")
+                researching = research.is_research(task)
+                direct = tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
+                runtime_root = getattr(self._platform, "runtime_root", None)
+                result = await optional_capabilities.run_task_browser_tool(
+                    task_id=grant.task_id,
+                    owner_key=f"taskmgr:{grant.task_id}",
+                    role="task_manager",
+                    name=name,
+                    raw_arguments=arguments,
+                    read_only=researching or not direct or not grant.in_turn,
+                    supports_vision=grant.vision,
+                    runtime_root=runtime_root,
+                )
+                return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
             tool = next((tool for tool in TOOLS if tool.name == name), None)
             if tool is None:
                 raise OpError(ErrorCode.NOT_FOUND, f"unknown tool: {name}")
