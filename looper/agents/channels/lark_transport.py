@@ -884,7 +884,7 @@ class GatedLarkTransport:
 
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
         from .base import current_transport_receipt
-        from .outbound import derived_key
+        from .outbound import body_post_retry, derived_key, durable_post
 
         if body.get("idempotency_key") is not None:
             try:
@@ -900,7 +900,11 @@ class GatedLarkTransport:
         await self._wait_for_startup(kind)
         scope = self._scope.get()
         enabled = scope.answer_outbox if scope is not None and scope.answer_outbox is not None else self._enabled()
-        if not enabled:
+        if durable_post.get() and self.outbox is None:
+            from .base import PostOutcome, PostReceipt
+
+            raise OutboundDeliveryError(PostReceipt(False, outcome=PostOutcome.UNKNOWN, error="outbox unavailable"))
+        if not enabled and not durable_post.get():
             return await direct()
         if scope is not None and not scope.durable:
             body["idempotency_key"] = body.get("idempotency_key") or derived_key(
@@ -917,9 +921,12 @@ class GatedLarkTransport:
         wait_for_terminal = scope.answer_preview is not None
         if wait_for_terminal:
             payload["answer_preview"] = scope.answer_preview
+        opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+        retry_rejected = True if durable_post.get() else body_post_retry.get()
+        if retry_rejected is not None:
+            opts.update(require_persistence=True, retry_rejected=retry_rejected)
         with self.outbox.track_transport_receipt(key, current_transport_receipt()):
-            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source,
-                                             **({"wait_for_terminal": True} if wait_for_terminal else {}))
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source, **opts)
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None

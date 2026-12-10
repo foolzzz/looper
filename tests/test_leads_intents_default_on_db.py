@@ -268,6 +268,8 @@ def test_explicit_off_hides_on_request_recognition(monkeypatch: pytest.MonkeyPat
 def _capture_notices(monkeypatch: pytest.MonkeyPatch, *, chat: bool = True) -> list[tuple[str, str | None]]:
     """Capture what the dashboard chat would get; ``chat=False``: no dashboard chat is set."""
     from looper.agents import admission_notices, gate_service
+    from looper.agents.gate_service import GateChat
+    from looper.agents.task_notice import NotifyChannel, NotifyTarget, TargetKind
 
     sent: list[tuple[str, str | None]] = []
 
@@ -278,9 +280,14 @@ def _capture_notices(monkeypatch: pytest.MonkeyPatch, *, chat: bool = True) -> l
     async def target():
         if not chat:
             return None
-        return SimpleNamespace(channel_id="synthetic-channel", target=SimpleNamespace(id="synthetic-chat", group=False))
+        return GateChat(
+            NotifyChannel.TELEGRAM,
+            NotifyTarget(TargetKind.CHAT, "synthetic-chat"),
+            "channel-telegram",
+        )
 
     monkeypatch.setattr(admission_notices, "_sender", send)
+    monkeypatch.setattr(admission_notices, "_receipt_sender", None)
     monkeypatch.setattr(gate_service, "dashboard_target", target)
     return sent
 

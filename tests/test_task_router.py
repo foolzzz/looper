@@ -149,7 +149,7 @@ def _ended(task_id: str) -> MessageEnvelope:
     """The task's Planner reporting it completed."""
     return MessageEnvelope.create(
         source=planner_address(task_id), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": task_id, "status": "completed", "summary": "done"},
+        payload={"task_id": task_id, "status": "completed", "run_no": 1, "summary": "done"},
     )
 
 
@@ -194,7 +194,7 @@ class TestEveryTaskStarts:
         _planner_limits(agent_db, projects={"proj-a": 1})
         row = {"id": "task-old", "requirement": "a2", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
                "status": "stopped" if arrival == "restart" else "executing", "correlation_id": "c-old",
-               "origin_channel_id": ""}
+               "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_tasks, "reset_task_for_restart", AsyncMock(return_value=True))
 
@@ -231,7 +231,7 @@ class TestEveryTaskStarts:
         from looper.db import plans as db_plans, tasks as db_tasks
 
         row = {"id": "task-left", "requirement": "left", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
-               "status": "pending", "correlation_id": "c-left", "origin_channel_id": ""}
+               "status": "pending", "correlation_id": "c-left", "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_plans, "load", AsyncMock(return_value=saved))
 
@@ -281,7 +281,7 @@ class TestPlannerOutcome:
                 await router._handle_planner_status(MessageEnvelope.create(
                     source=planner_address("t1"), target=TASK_ROUTER_ADDRESS,
                     message_type=MessageType.GOAL_STATUS,
-                    payload={"task_id": "t1", "status": outcome, "summary": "calc is built"},
+                    payload={"task_id": "t1", "status": outcome, "run_no": 1, "summary": "calc is built"},
                 ))
                 await bus.shutdown()
 
@@ -355,7 +355,7 @@ class TestTaskProject:
         from looper.db import tasks as db_tasks
 
         row = {"id": "t1", "requirement": "build it", "goal_id": "g1", "work_dir": "/tmp/p",
-               "project_id": "proj-7", "status": "stopped", "correlation_id": "c1", "origin_channel_id": ""}
+               "project_id": "proj-7", "status": "stopped", "correlation_id": "c1", "origin_channel_id": "", "run_no": 1}
         monkeypatch.setattr(db_tasks, "get_task", AsyncMock(return_value=row))
         monkeypatch.setattr(db_tasks, "reset_task_for_restart", AsyncMock(return_value=reset))
 
@@ -410,3 +410,41 @@ def test_a_task_whose_workspace_cannot_be_prepared_fails_with_why(agent_db: Any,
     asyncio.run(_run())
     failed = [c for c in agent_db.update_task_status.await_args_list if c.args[1] == "failed"]
     assert failed and "its workspace could not be prepared: disk full" in failed[0].kwargs["error"]
+
+
+@pytest.mark.usefixtures("agent_db")
+def test_a_task_whose_stored_run_number_is_not_usable_fails_with_why(agent_db: Any) -> None:
+    """A stored run number that cannot own the task fails it, and the Planner does not stay registered.
+
+    ``run_no`` is None here on purpose: that value is unusable, and this row is the negative case.
+    """
+    row = {"id": "task-bad", "requirement": "r", "goal_id": "g", "work_dir": "/tmp", "project_id": "proj-a",
+           "status": "stopped", "correlation_id": "c-bad", "origin_channel_id": "", "run_no": None}
+    reason = "The task could not start: task task-bad cannot start because its stored run number is not usable"
+
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bus = MessageBus(runtime_root=Path(tmp))
+            router = TaskRouter(runtime_root=Path(tmp))
+            await router.start(bus)
+            task = Task.from_row(row["id"], row)
+            router._tasks[task.task_id] = task
+            # Teardown also drops a Planner it still finds. The refusal itself must have dropped it first.
+            original = router._teardown_task
+
+            async def teardown(task_id: str, *, status_persisted: bool = False) -> None:
+                assert task_id not in router._planners
+                await original(task_id, status_persisted=status_persisted)
+
+            router._teardown_task = teardown  # type: ignore[method-assign]
+            await router._start(task, _start(task.task_id))
+            assert task.task_id not in router._planners
+            assert task.status == "failed"
+            await router.stop()
+            await bus.shutdown()
+
+    asyncio.run(_run())
+    failed = [c for c in agent_db.update_task_status.await_args_list if c.args[1] == "failed"]
+    error = failed[0].kwargs["error"]
+    assert error == reason
+    assert "Traceback" not in error and "ValueError" not in error and "NoneType" not in error and ".py" not in error

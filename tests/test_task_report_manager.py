@@ -92,6 +92,6 @@ def test_reports_carry_the_web_thread_and_the_title(tmp_path: Path) -> None:
 
 
 def test_from_row_defaults() -> None:
-    task = Task.from_row("t", {"requirement": "r", "project_id": "p", "manager_id": None, "origin_thread": None})
+    task = Task.from_row("t", {"requirement": "r", "project_id": "p", "manager_id": None, "origin_thread": None, "run_no": 1})
     assert (task.manager_id, task.origin_thread) == ("manager", "")
     assert manager_address("manager-review").agent_id == "manager-review"

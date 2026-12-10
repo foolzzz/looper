@@ -33,10 +33,12 @@ def test_project_lessons_switch_keeps_journal_and_vault_closeout(
         if isinstance(problem, Exception):
             memory_lessons.settings_view.side_effect = problem
         monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+        monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
         monkeypatch.setattr(planner.acceptance_result, "for_plan", AsyncMock(return_value=None))
         add_draft = AsyncMock()
         monkeypatch.setattr(planner.project_knowledge, "add_draft", add_draft)
         agent = planner.PlannerAgent(task_id="task-synthetic", runtime_root=tmp_path)
+        agent._run_no = 1
         agent._execution = ProjectExecution.from_row({"distill_lessons": "draft", "memory_lessons": project_mode})
         agent._bus = SimpleNamespace(publish=AsyncMock())
         for name in ("_save", "_activity", "_remove_workspaces", "_distill_lessons", "_vault_closeout"):

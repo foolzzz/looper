@@ -91,11 +91,16 @@ def migrate(url, source, real=None):
             await connection.ensure_schema(conn)
             assert await conn.fetchval("SELECT version FROM registry_schema_version") == 4
             after = await witness(conn)
+            run_by_task = {r["id"]: r.get("run_no") for r in after["tasks"]}
             for table in ("task_plans", "system_settings", "library_items", "library_files", "library_installs"):
                 # Machine imports have no project-skill version. The lifecycle
                 # column arrives as active on every existing row.
-                expected = [{**r, "skill_version": None, "lifecycle": "active"} for r in before[table]] \
-                    if table == "library_items" else before[table]
+                if table == "library_items":
+                    expected = [{**r, "skill_version": None, "lifecycle": "active"} for r in before[table]]
+                elif table == "task_plans":
+                    expected = [{**r, "run_no": run_by_task.get(r["task_id"])} for r in before[table]]
+                else:
+                    expected = before[table]
                 assert after[table] == expected, table
             return {"profiles_after": await conn.fetchval("SELECT count(*) FROM agent_profiles"),
                     "historical_records": len(after["llm_records"])}

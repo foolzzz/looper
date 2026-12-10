@@ -134,6 +134,12 @@ TASK_DETAIL["properties"]["network_pause"] = _object({
 TASK_DETAIL["properties"]["usage_hold"] = _object({
     "reason": {"type": "string", "enum": ["high_utilization", "quota_failure", "quota_cooldown"]},
     "until": _NULL_STR, "reset_known": _BOOL, "window": _NULL_STR, "utilization": _NULL_NUMBER}, closed=True)
+# Typed long-body delivery progress and overall time budget for the current run; absent when not applicable.
+TASK_DETAIL["properties"]["delivery"] = _object({
+    "state": {"type": "string", "enum": ["delivered_full", "delivered_partial", "delivery_failed", "not_applicable"]},
+    "parts_sent": _INT, "parts_total": _INT, "chars_sent": _INT, "chars_total": _INT,
+    "in_progress": _BOOL, "budget_seconds": _NULL_NUMBER, "wind_down_seconds": _NULL_NUMBER,
+    "remaining_seconds": _NULL_INT, "budget_exhausted": _BOOL, "failed_message": _NULL_STR}, closed=True)
 TASK_DETAIL["properties"]["run_roles"] = {"type": "object", "additionalProperties": _object({
     "id": _STR, "kind": _STR, "version": _INT})}
 # Its Planner's consults of the advisor, in a task with some.
