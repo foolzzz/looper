@@ -373,8 +373,8 @@ async def scan_at_start(runtime_root: Path, *, epoch: int | None = None,
     if ids:
         rows = await (pool or get_pool()).fetch(
             "SELECT id, status FROM llm_records WHERE id = ANY($1::bigint[])", ids)
-        running = {row["id"] for row in rows if row["status"] == "running"}
-        completed = {row["id"] for row in rows if row["status"] == "completed"}
+        running = {row["id"] for row in rows if row.get("status", "running") == "running"}
+        completed = {row["id"] for row in rows if row.get("status") == "completed"}
     verdicts = {}
     for path, record in records.items():
         if record is None:
