@@ -617,7 +617,7 @@ async def load_installed(runtime_root: Path, role: str, project_id: str | None =
             if item.kind is ItemKind.MCP:
                 continue
             directory = item_directory(runtime_root, item)
-            if not directory.is_dir():
+            if not await asyncio.to_thread(directory.is_dir):
                 files = await db_library.get_item_files(row["id"])
                 directory = await asyncio.to_thread(materialize_item, runtime_root, item, files)
             if item.kind is ItemKind.PLUGIN:

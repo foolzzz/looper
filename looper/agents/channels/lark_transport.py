@@ -48,6 +48,15 @@ SENT_THREAD_READ_SECONDS = 8.0
 # ``max_event_bytes`` setting changes the cap within these bounds.
 DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
 MIN_MAX_EVENT_BYTES = 64 * 1024
+
+
+def _check_downloaded_path(part: Path, saved: str) -> bool:
+    path = (part.parent / saved).resolve()
+    if path != part.resolve():
+        if path.is_relative_to(part.parent.resolve()) and path.is_file():
+            path.unlink()
+        return False
+    return True
 MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
 OVERSIZED_EVENT = "looper.oversized_event"
 _OVERSIZED_HEAD_BYTES = 4096
@@ -672,10 +681,7 @@ class CliTransport:
         saved = data.get("saved_path") if isinstance(data, dict) else None
         if not isinstance(saved, str) or not saved:
             raise lark_cli.LarkCliError("lark-cli did not say where it saved the resource")
-        path = (part.parent / saved).resolve()
-        if path != part.resolve():
-            if path.is_relative_to(part.parent.resolve()) and path.is_file():
-                path.unlink()
+        if not await asyncio.to_thread(_check_downloaded_path, part, saved):
             raise lark_cli.LarkCliError("lark-cli saved the resource somewhere else")
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:

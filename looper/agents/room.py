@@ -702,9 +702,8 @@ class RoomService:
             raise OpError(ErrorCode.INVALID, f"at most {REFS_MAX} files and {REFS_MAX} commits")
         if any(len(ref) > REF_MAX_CHARS for ref in [*files, *commits]):
             raise OpError(ErrorCode.INVALID, f"each reference allows at most {REF_MAX_CHARS} characters")
-        length = None
-        if commits and sender.work_dir and Path(sender.work_dir).is_dir():
-            length = await asyncio.to_thread(git_safe.object_id_length, sender.work_dir)
+        length = (await asyncio.to_thread(_object_id_length_if_dir, sender.work_dir)
+                  if commits and sender.work_dir else None)
         if bad := next((c for c in commits if not _commit_id(c, length)), None):
             raise OpError(ErrorCode.INVALID, _commit_id_error(bad, length))
         refs: list[dict[str, Any]] = [{"file": f, **({"work_dir": sender.work_dir} if sender.work_dir else {})}
@@ -1322,6 +1321,10 @@ def _commit_exists(work_dir: str | None, commit: str) -> bool | None:
     except (OSError, subprocess.SubprocessError, git_safe.ObjectFormatUnread):
         return None
     return done.returncode == 0
+
+
+def _object_id_length_if_dir(work_dir: str) -> int | None:
+    return git_safe.object_id_length(work_dir) if Path(work_dir).is_dir() else None
 
 
 # --- The sessions of runs that keep them (D13) ---

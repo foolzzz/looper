@@ -1,5 +1,7 @@
 """Operator configuration of the loopback Anthropic gateway."""
 
+import asyncio
+
 from looper.db import gateway as db, system_settings
 from looper.gateway_env import gateway_environment
 from ..api_v1 import Operation, _array, _object, _STR, _INT, validate_arguments
@@ -79,11 +81,12 @@ async def settings(root):
              and proxy.get("port") == port)
     url = f"http://127.0.0.1:{port}/gw" if port and ready else None
     aliases = await db.list_aliases()
+    key_exists = root is not None and await asyncio.to_thread(GatewayKey(root).exists)
     return {
         "enabled": values.get("gateway.enabled") == "true",
         "port": port,
         "url": url,
-        "key_exists": root is not None and GatewayKey(root).exists(),
+        "key_exists": key_exists,
         "aliases": aliases,
         "client_environment": {row["alias"]: gateway_environment(url, row["alias"]) for row in aliases} if url else {},
         "proxy": proxy,
@@ -129,6 +132,15 @@ async def apply_change(root, action, arguments):
     return await settings(root)
 
 
+def _reveal_or_rotate_key(root, action: str) -> str | None:
+    key = GatewayKey(root)
+    if action == "key_rotate":
+        return key.rotate()
+    if not key.exists():
+        return None
+    return key.reveal()
+
+
 async def run(server, operation, arguments, principal, headers):
     root = server._runtime_root
     if root is None:
@@ -136,14 +148,12 @@ async def run(server, operation, arguments, principal, headers):
     action = operation.operation_id.rsplit(".", 1)[1]
     if action in ("key_reveal", "key_rotate"):
         try:
-            key = GatewayKey(root)
-            if action == "key_rotate":
-                return {"key": key.rotate()}
-            if not key.exists():
-                raise PublicOpError(ErrorCode.NOT_FOUND, "enable the local gateway to create its key")
-            return {"key": key.reveal()}
+            secret = await asyncio.to_thread(_reveal_or_rotate_key, root, action)
         except OSError:
             raise OpError(ErrorCode.UNAVAILABLE, "local gateway configuration unavailable") from None
+        if secret is None:
+            raise PublicOpError(ErrorCode.NOT_FOUND, "enable the local gateway to create its key")
+        return {"key": secret}
     if action == "get":
         return await settings(root)
     return await apply_change(root, action, arguments)

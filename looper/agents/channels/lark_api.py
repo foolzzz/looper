@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
+from .. import file_io
 from ..chat_attachments import TooLarge
 from .markdown_images import neutralize_images
 from .lark_cli import LarkCliError, MESSAGE_GONE_CODES, normalize_key, sent_message_id
@@ -41,6 +42,10 @@ class LarkApiError(LarkCliError):
 class BotInfo(NamedTuple):
     app_name: str
     open_id: str
+
+
+def _open_download_part(part: Path):
+    return os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
 
 
 class LarkApi:
@@ -314,21 +319,25 @@ class LarkApi:
                         if code == 99991672:
                             answer["msg"] = "missing scope im:message:readonly: " + str(answer.get("msg") or "access denied")
                         raise self._error(answer, response.status_code, token=token)
-                    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-                        created = True
+                    stream = await asyncio.to_thread(_open_download_part, part)
+                    created = True
+                    try:
                         size = len(first)
                         if size > max_bytes:
                             raise TooLarge
-                        stream.write(first)
+                        if first:
+                            await asyncio.to_thread(stream.write, first)
                         async for chunk in chunks:
                             size += len(chunk)
                             if size > max_bytes:
                                 raise TooLarge
-                            stream.write(chunk)
+                            await asyncio.to_thread(stream.write, chunk)
+                    finally:
+                        await asyncio.to_thread(stream.close)
                     return
         except BaseException as exc:
             if created:
-                part.unlink(missing_ok=True)
+                await file_io.unlink(part, missing_ok=True)
             if isinstance(exc, httpx.HTTPError):
                 raise LarkApiError(f"could not reach the Lark platform: {type(exc).__name__}") from None
             raise

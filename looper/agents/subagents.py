@@ -270,6 +270,7 @@ class SpawnService:
         except Exception as exc:
             reason = RefusalReason.NO_CHECKOUT if mode is ReadOnly.TOOLS else RefusalReason.PROFILE
             raise Refused(reason, str(exc)) from exc
+        resolved_work_dir = str(await asyncio.to_thread(caller.work_dir.resolve))
         async with agent_spawns.task_lock(caller.parent.task_id, pool=self.pool) as conn:
             if previous := await agent_spawns.by_key(caller.parent.record_id, key, pool=conn):
                 return previous
@@ -307,7 +308,7 @@ class SpawnService:
                 raise Refused(RefusalReason.BREAKER, "three consecutive explorers failed")
             return await agent_spawns.create(kind="explorer", task_id=caller.parent.task_id,
                 step_id=caller.parent.step_id, parent_record_id=caller.parent.record_id, brief=brief,
-                inputs={"work_dir": str(caller.work_dir.resolve()), "parent_budget_usd": caller.budget_usd,
+                inputs={"work_dir": resolved_work_dir, "parent_budget_usd": caller.budget_usd,
                         **({"profile_source": source.value} if profile is not None else {})},
                 budget_usd=budget, state=SpawnState.QUEUED, idempotency_key=key,
                 spawner=caller.seat or caller.role, profile_id=settings.profile.id, delivery=delivery.value,
@@ -755,7 +756,8 @@ class SpawnService:
         from .kept_run import KeptRun
         identity = row["child_process"]
         directory = Path(identity["run_dir"])
-        if not directory.resolve().is_relative_to((self.runtime_root / keeper_module.RUNS_DIR).resolve()):
+        runs_dir = self.runtime_root / keeper_module.RUNS_DIR
+        if not await asyncio.to_thread(lambda: directory.resolve().is_relative_to(runs_dir.resolve())):
             return False
         handle = None
         admitted = False

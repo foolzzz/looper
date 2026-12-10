@@ -15,6 +15,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
+from .. import file_io
 from ..claude_cli import iter_lines
 from .channel import DeliveryResult
 
@@ -75,7 +76,7 @@ class AcpChannel:
             if self._prompt_file is None:
                 raise OSError("no prompt_file was supplied")
             # read_text() normalizes newlines; the contract must reach ACP verbatim.
-            contract = self._prompt_file.read_bytes().decode("utf-8")
+            contract = (await file_io.read_bytes(self._prompt_file)).decode("utf-8")
             self._prompt = [{"type": "text", "text": contract}, {"type": "text", "text": prompt}]
         except (OSError, UnicodeError) as exc:
             self._startup_error = f"ACP prompt_file is unreadable: {exc}"

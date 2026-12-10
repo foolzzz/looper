@@ -182,7 +182,7 @@ class ConsultService:
         if record is None or record["status"] == "running" or not record.get("session_id") or not runtime:
             return FallbackReason.NO_SESSION
         session_dir = self._session_dir(runtime, task_id, run, record)
-        if session_dir is not None and not session_dir.is_dir():
+        if session_dir is not None and not await asyncio.to_thread(session_dir.is_dir):
             return FallbackReason.NO_SESSION
         row, start = await db_room.admit_consult(task_id, seat=member.seat, question=int(question["id"]),
                                                  source_run=run, source_record=record["id"], runtime=runtime,
@@ -430,10 +430,10 @@ class ConsultService:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, "its runtime, as probed, cannot be kept read-only "
                                                          "(OMP before 18.4.3 has no verified --tools)")
         # Where it runs: where the step ran, its runtime keeping it from writing; else a throwaway checkout.
-        cwd, snapshot = str(metadata.get("cwd") or task.get("work_dir") or ""), None
-        if not cwd or not Path(cwd).is_dir():
-            cwd = str(task.get("work_dir") or "")
-        if not cwd or not Path(cwd).is_dir():
+        cwd = await asyncio.to_thread(
+            _pick_consult_cwd, str(metadata.get("cwd") or ""), str(task.get("work_dir") or ""))
+        snapshot = None
+        if not cwd:
             raise _Failed(FallbackReason.NO_SNAPSHOT, "the directory its step ran in, and its task's, are gone")
         git_jail.add_workspace_root(self.runtime_root)
         fork_dir = self.runtime_root.absolute() / ".local" / runtime.type / "consult-sessions" / task_id / run_id
@@ -797,6 +797,14 @@ def _sweep(runtime_root: Path) -> None:
                 shutil.rmtree(child, ignore_errors=True)
             else:
                 child.unlink(missing_ok=True)
+
+
+def _pick_consult_cwd(step_cwd: str, task_cwd: str) -> str | None:
+    if step_cwd and Path(step_cwd).is_dir():
+        return step_cwd
+    if task_cwd and Path(task_cwd).is_dir():
+        return task_cwd
+    return None
 
 
 def consulting(rows: Sequence[Mapping[str, Any]]) -> set[str]:
