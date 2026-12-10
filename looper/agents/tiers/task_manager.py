@@ -642,12 +642,9 @@ class TaskManagerAgent:
                     self.pool.ops.set_direct(self.token, direct)
             run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
-                                 or Access.READ_ONLY), tool_hook=hook,
-                         read_deny_paths=(
-                             optional_capabilities.browser_profile_deny_paths(self.pool.runtime_root)
-                             if tm_browser_on
-                             else ()
-                         ))
+                                 or Access.READ_ONLY), tool_hook=hook)
+            if tm_browser_on:
+                run = replace(run, read_deny_paths=optional_capabilities.browser_profile_deny_paths(self.pool.runtime_root))
             if direct:
                 allowed = task_conversations_settings.manager_mcp()
                 try:

@@ -114,7 +114,10 @@ def _require_chromium_binary() -> None:
         finally:
             await pw.stop()
 
-    exe = asyncio.run(_probe())
+    try:
+        exe = asyncio.run(_probe())
+    except Exception as exc:
+        pytest.skip(f"Playwright driver unavailable ({exc})")
     if not exe or not Path(exe).is_file():
         pytest.skip(f"Playwright Chromium browser binary is not installed ({exe!r})")
 
