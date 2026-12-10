@@ -58,6 +58,7 @@ class LarkApi:
         self._refresh_at = 0.0
         self._token_lock = asyncio.Lock()
         self._names: dict[str, tuple[float, str]] = {}
+        self._user_chats: dict[str, str] = {}
 
     @property
     def app_id(self) -> str:
@@ -184,15 +185,35 @@ class LarkApi:
             body["uuid"] = key
         return body
 
+    def _note_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
+        if not user_id or not chat_id:
+            return
+        chats = getattr(self, "_user_chats", None)
+        if chats is None:
+            chats = {}
+            self._user_chats = chats
+        chats.pop(user_id, None)
+        chats[user_id] = chat_id
+        while len(chats) > 1_000:
+            del chats[next(iter(chats))]
+
+    def user_chat_id(self, user_id: str) -> str | None:
+        chats = getattr(self, "_user_chats", None)
+        return chats.get(user_id) if chats is not None else None
+
     async def send(self, *, chat_id: str | None = None, user_id: str | None = None, text: str | None = None,
                    markdown: str | None = None, idempotency_key: str | None = None) -> str | None:
         if (chat_id is None) == (user_id is None):
             raise ValueError("send to exactly one of a chat and a user")
         body = self._message(text, markdown, idempotency_key)
         body["receive_id"] = chat_id if chat_id is not None else user_id
-        return sent_message_id(await self.call("POST", "/open-apis/im/v1/messages",
-                                               params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
-                                               body=body))
+        answer = await self.call("POST", "/open-apis/im/v1/messages",
+                                 params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
+                                 body=body)
+        sent_id, sent_chat = self._sent(answer)
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id
 
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, reply_in_thread: bool = False) -> str | None:
@@ -230,9 +251,13 @@ class LarkApi:
             raise ValueError("send to exactly one of a chat and a user")
         body = self._card(card, idempotency_key)
         body["receive_id"] = chat_id if chat_id is not None else user_id
-        return self._sent(await self.call("POST", "/open-apis/im/v1/messages",
-                                          params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
-                                          body=body))
+        sent_id, sent_chat = self._sent(await self.call(
+            "POST", "/open-apis/im/v1/messages",
+            params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
+            body=body))
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id, sent_chat
 
     async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
                          reply_in_thread: bool = False) -> tuple[str | None, str | None]:

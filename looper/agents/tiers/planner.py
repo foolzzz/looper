@@ -2255,9 +2255,17 @@ class PlannerAgent:
                          gate_messages=[self._looper_message(step, MessageKind.OPENED, f"Gate opened: {gate.topic}")])
         await self._activity("phase", f"Gate {step.label} opened: {gate.topic}"[:500],
                              category=db_activity.ActivityCategory.GATE_OPENED)
+        gate_id = None
+        try:
+            persisted = await db_user_gates.get(self._task_id, step.label)
+            if persisted is not None:
+                gate_id = persisted.get("gate_id")
+        except Exception:
+            logger.debug("could not read gate_id for %s/%s", self._task_id, step.label, exc_info=True)
         await self._report_progress(plan, gate_opened={
             "step_id": step.step_id, "step_key": step.label, "topic": gate.topic,
             "question": _clip("; ".join(item.question for item in gate.agenda), 500),
+            **({"gate_id": gate_id} if gate_id is not None else {}),
         })
 
     async def _open_wait(self, plan: TaskPlan, step: PlanStep) -> None:

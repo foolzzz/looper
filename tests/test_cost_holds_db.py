@@ -155,14 +155,18 @@ def test_continue_without_amount_requires_explicit_limit_on_api_and_auto_raises_
         await seed(pool)
         row, _ = await store.create_hold('task', 't-cost', 'provider_priced_usd', 2, 1.8, 'budget',
                                          task_id='t-cost', estimate_usd=1, pool=pool)
-        # API callers still require an explicit new limit covering spent + estimate.
+        # API callers and callers that omit allow_auto_limit still require an explicit new limit.
         with pytest.raises(ValueError, match='金额'):
             await cost_holds.decide(row['id'], 'continue', via='api', pool=pool)
+        with pytest.raises(ValueError, match='金额'):
+            await cost_holds.decide(row['id'], 'continue', via='dashboard', pool=pool)
+        with pytest.raises(ValueError, match='金额'):
+            await cost_holds.decide(row['id'], 'continue', via='lark', pool=pool)
         assert (await store.get(row['id'], pool=pool))['state'] == 'pending'
         with pytest.raises(ValueError, match='预估'):
             await cost_holds.decide(row['id'], 'continue', 2.5, via='api', pool=pool)
-        # Private operator chat auto-raises the cap above spent + estimate and persists it.
-        result = await cost_holds.decide(row['id'], 'continue', via='lark', pool=pool)
+        # Private operator chat passes allow_auto_limit=True to auto-raise the cap above spent + estimate.
+        result = await cost_holds.decide(row['id'], 'continue', via='lark', allow_auto_limit=True, pool=pool)
         assert result['state'] == 'continued'
         assert result['applied_limit_usd'] == 7.8
         assert await pool.fetchval("SELECT budget_usd FROM tasks WHERE id='t-cost'") == 7.8
@@ -178,12 +182,14 @@ def test_private_bare_continue_auto_raises_global_and_role_day_caps(monkeypatch)
                                                  estimate_usd=0.5, pool=pool)
         role_hold, _ = await store.create_hold('role_day', 'outbound_check', 'provider_priced_usd', 3, 3,
                                                'review_budget', estimate_usd=0.25, pool=pool)
-        decided_global = await cost_holds.decide(global_hold['id'], 'continue', via='telegram', pool=pool)
+        decided_global = await cost_holds.decide(global_hold['id'], 'continue', via='telegram',
+                                                 allow_auto_limit=True, pool=pool)
         assert decided_global['state'] == 'continued'
         assert decided_global['applied_limit_usd'] == 20.5
         assert await pool.fetchval("SELECT value FROM system_settings WHERE key='cost_guard.daily_usd'") == '20.5'
 
-        decided_role = await cost_holds.decide(role_hold['id'], 'continue', via='dashboard', pool=pool)
+        decided_role = await cost_holds.decide(role_hold['id'], 'continue', via='dashboard',
+                                               allow_auto_limit=True, pool=pool)
         assert decided_role['state'] == 'continued'
         assert decided_role['applied_limit_usd'] == 8.25
         assert await pool.fetchval(

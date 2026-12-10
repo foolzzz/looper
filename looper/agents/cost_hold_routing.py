@@ -131,7 +131,8 @@ async def route(envelope, *, platform):
     async def execute():
         try:
             decided = await cost_holds.decide(number, 'continue' if continuing else 'stop', amount, via=via,
-                                              platform=platform, bound_chat=bound_chat)
+                                              platform=platform, bound_chat=bound_chat,
+                                              allow_auto_limit=bound_chat is None)
         except cost_holds.GroupHoldUnavailable:
             return CROSS_CHAT_REPLY
         except ValueError as exc:

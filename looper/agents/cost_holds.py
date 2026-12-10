@@ -266,7 +266,8 @@ class GroupHoldUnavailable(ValueError):
     """The group is not authorized to decide or see the spend hold."""
 
 
-async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None, bound_chat=None):
+async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None, bound_chat=None,
+                 allow_auto_limit: bool = False):
     if decision not in ('continue', 'stop') or via not in ('dashboard', 'api', 'lark', 'telegram'):
         raise ValueError('无效的花费决定或来源。')
     if decision == 'stop' and new_limit_usd is not None:
@@ -307,8 +308,10 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
                 "WHERE id=$1 RETURNING *", hold_id, 'continued' if decision == 'continue' else 'stopped', via))
         else:
             if decision == 'continue':
-                allow_auto_limit = bound_chat is None and via in ('dashboard', 'lark', 'telegram')
-                applied_limit = await _continue_limit(conn, row, new_limit_usd, allow_auto_limit=allow_auto_limit)
+                applied_limit = await _continue_limit(
+                    conn, row, new_limit_usd,
+                    allow_auto_limit=bool(allow_auto_limit) and bound_chat is None,
+                )
             row = dict(await conn.fetchrow("UPDATE cost_holds SET state=$2,decided_at=now(),decided_via=$3 "
                 "WHERE id=$1 RETURNING *", hold_id, 'continued' if decision == 'continue' else 'stopped', via))
     if applied_limit is not None:

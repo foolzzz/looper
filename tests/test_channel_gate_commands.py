@@ -360,6 +360,40 @@ class TestPrivateShorthandAndStableIds:
         [(group_reply, _)] = world.send("/gate 用 Redis", chat_id="oc_team", chat_type="group")
         assert world.posts == [] and group_reply == gate_commands.USAGE
 
+    def test_gate_answer_starting_with_digits_disambiguates_against_list_snapshot(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "登录重构", chat_id="ou_me", origin="channel-lark", gate_id=12),
+        ]
+        # No /gates snapshot exists: leading digits are part of the answer to the single waiting gate.
+        [(text, _)] = world.send("/gate 3 options are fine")
+        assert text == "已交给 登录重构 的 g1"
+        assert world.posts[-1]["data"] == {"text": "3 options are fine"}
+
+        # Snapshot exists with only index 1: "3 options are fine" does not match snapshot index 3, so it still
+        # answers the single waiting gate; index 1 matches the snapshot and strips "1".
+        world.send("/gates")
+        [(text2, _)] = world.send("/gate 3 options are fine")
+        assert text2 == "已交给 登录重构 的 g1"
+        assert world.posts[-1]["data"] == {"text": "3 options are fine"}
+
+        [(text3, _)] = world.send("/gate 1 option A")
+        assert text3 == "已交给 登录重构 的 g1"
+        assert world.posts[-1]["data"] == {"text": "option A"}
+
+    def test_short_id_routing_ignores_closed_gates(
+        self, world: _World, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._set_operator(monkeypatch, "ou_me")
+        world.gates = [
+            _gate("t1", "g1", "历史任务", chat_id="ou_me", origin="channel-lark", gate_id=7, state="passed"),
+        ]
+        world.send("G-7 summit notes")
+        assert world.posts == []
+        assert world.model == ["G-7 summit notes"]
+
     def test_stable_short_id_works_in_gate_command_and_direct_private_routing(
         self, world: _World, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

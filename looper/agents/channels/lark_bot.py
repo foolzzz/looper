@@ -50,6 +50,9 @@ class BotTransport:
         return await self._api.send(chat_id=chat_id, user_id=user_id, text=text, markdown=markdown,
                                     idempotency_key=idempotency_key)
 
+    def user_chat_id(self, user_id: str) -> str | None:
+        return self._api.user_chat_id(user_id)
+
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, return_id: bool = False,
                     reply_in_thread: bool = False) -> str | None:
@@ -220,6 +223,10 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                     adapter._note_chat_activity(raw_chat)
                 return False
             return True
+        if chat_type == "p2p":
+            raw_chat, raw_sender = event.get("chat_id"), event.get("sender_id")
+            if isinstance(raw_chat, str) and isinstance(raw_sender, str):
+                adapter._remember_user_chat(raw_sender, raw_chat)
         return True
 
     config = stored_config(config)

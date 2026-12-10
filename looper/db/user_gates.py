@@ -35,6 +35,23 @@ LATE_VIA = "gate_late"
 class AlreadyClaimed(Exception):
     """The action card was already handled (or expired) before the gate message could be written."""
 
+_UPDATE = f"""
+UPDATE task_user_gates
+SET topic = $2, agenda = $3::jsonb, findings = $4,
+    state = CASE WHEN $5 = 'open' AND state = 'discussing' THEN 'discussing'
+                 ELSE $5 END,
+    summary = $6::jsonb, resolution = $7, ended_by_user = $8,
+    plan_change = $9::jsonb,
+    purpose = CASE WHEN purpose <> 'discussion' THEN purpose
+                   ELSE $17 END,
+    delivered_through = GREATEST(delivered_through, $10),
+    turns = GREATEST(turns, $11), failures = $14,
+    failed_through = $15, failed_at = $16,
+    opened_at = COALESCE(opened_at, $12),
+    closed_at = COALESCE(closed_at, $13), updated_at = now()
+WHERE step_id = $1 AND state NOT IN {CLOSED!r}
+"""
+
 _WRITE = f"""
 INSERT INTO task_user_gates (step_id, task_id, topic, agenda, findings, state, summary, resolution, ended_by_user,
                              plan_change, delivered_through, turns, opened_at, closed_at, failures, failed_through,
@@ -140,14 +157,33 @@ async def write(conn: asyncpg.Connection, task_id: str, gates: Sequence[Mapping[
     ``role``, ``kind``, ``text``), on ``conn`` in the caller's transaction, after the gates' steps. A closed gate's
     messages that no turn had become supplements of the task (``_keep_late``)."""
     if gates:
-        await conn.executemany(_WRITE, [
-            (gate["step_id"], task_id, gate["topic"], _json(gate.get("agenda") or []), gate.get("findings") or "",
-             gate["state"], _json(gate.get("summary")), gate.get("resolution") or "",
-             bool(gate.get("ended_by_user")), _json(gate.get("plan_change")), int(gate.get("delivered_through") or 0),
-             int(gate.get("turns") or 0), gate.get("opened_at"), gate.get("closed_at"), int(gate.get("failures") or 0),
-             int(gate.get("failed_through") or 0), gate.get("failed_at"), gate.get("purpose") or "discussion")
-            for gate in gates
-        ])
+        existing = {
+            row["step_id"]
+            for row in await conn.fetch(
+                "SELECT step_id FROM task_user_gates WHERE step_id = ANY($1::text[])",
+                [gate["step_id"] for gate in gates],
+            )
+        }
+        to_update = []
+        to_insert = []
+        for gate in gates:
+            common = (
+                gate["topic"], _json(gate.get("agenda") or []), gate.get("findings") or "",
+                gate["state"], _json(gate.get("summary")), gate.get("resolution") or "",
+                bool(gate.get("ended_by_user")), _json(gate.get("plan_change")),
+                int(gate.get("delivered_through") or 0), int(gate.get("turns") or 0),
+                gate.get("opened_at"), gate.get("closed_at"), int(gate.get("failures") or 0),
+                int(gate.get("failed_through") or 0), gate.get("failed_at"),
+                gate.get("purpose") or "discussion",
+            )
+            if gate["step_id"] in existing:
+                to_update.append((gate["step_id"], *common))
+            else:
+                to_insert.append((gate["step_id"], task_id, *common))
+        if to_update:
+            await conn.executemany(_UPDATE, to_update)
+        if to_insert:
+            await conn.executemany(_WRITE, to_insert)
     if messages:
         await conn.executemany(_ADD_MESSAGE.replace("RETURNING *", ""), [_message_args(task_id, m) for m in messages])
     for gate in gates:
