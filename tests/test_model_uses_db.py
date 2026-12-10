@@ -25,7 +25,7 @@ _PINNED = {
     "processor.intent_recognition": _OPUS, "processor.leads_backfill": _OPUS,
     "explorer": _SONNET, "task_manager": _SONNET, "advice_check": _SONNET,
     "memory_draft": _SONNET, "outbound_check": _SONNET,
-    "advisor": _FABLE, "leads_check": _HAIKU, "memory_retro": _OPUS,
+    "advisor": _FABLE, "leads_check": _HAIKU, "chat_router": _HAIKU, "memory_retro": _OPUS,
 }
 _RETRO = "memory_retro requires an explicit profile in Settings → Roles"
 _ZERO = {"project": 0, "task": 0, "schedule": 0, "manager": 0, "conversation": 0}

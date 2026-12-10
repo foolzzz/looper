@@ -64,6 +64,7 @@ const ROLE_LABELS: Record<string, string> = {
   leads_check: "Leads check",
   memory_draft: "Memory draft",
   memory_retro: "Memory retro",
+  chat_router: "Chat Router",
   outbound_check: "对外动作审查",
   task_manager: "Task Manager",
 };

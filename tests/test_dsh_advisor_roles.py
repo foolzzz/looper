@@ -31,7 +31,7 @@ from tests.launch_test_support import launch_use_id
 DSH = adapter("dsh")
 # What a DSH profile served before its tool-less launch, and the roles opened with it, in two stages.
 SERVED_BEFORE = {"manager", "planner", "worker", "explorer", "reviewer"}
-OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
+OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro", "processor", "leads_check", "chat_router"}
 REFUSED = [role.value for role in NO_HARNESS_ROLES if role.value not in OPENED]
 
 
