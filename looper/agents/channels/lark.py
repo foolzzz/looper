@@ -54,7 +54,19 @@ from .base import (
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
-from .chat_routing import ChatResolver, RouteAction, RouteDecision, SenderPolicy, observe_chat, log_route
+from .chat_routing import (
+    ChatResolver,
+    RouteAction,
+    RouteDecision,
+    RouteLayer,
+    SenderPolicy,
+    format_multi_manager_reply,
+    load_manager_route_infos,
+    log_route,
+    observe_chat,
+    record_message_route_safe,
+    resolve_message_route,
+)
 from . import lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
@@ -409,6 +421,12 @@ class LarkChannelAdapter(ChannelAdapter):
         self._manager_running = manager_running
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
+        self._manager_info_loader: Any = None
+        self._route_lookup: Any = None
+        self._gate_lookup: Any = None
+        self._router_runner: Any = None
+        self._route_recorder: Any = None
+        self._operator_id_loader: Any = None
         self._backoff = backoff
         self._max_event_bytes = max_event_bytes
         self._oversized_seen: dict[str, None] = {}
@@ -653,6 +671,35 @@ class LarkChannelAdapter(ChannelAdapter):
             return route.reply_in_thread
         return route.reply_to in self._thread_messages
 
+    def _is_multi_manager_chat(self, chat_id: str | None) -> bool:
+        if not chat_id or self._resolve_chat is None:
+            return False
+        try:
+            return len(self._resolve_chat(self.channel_id, chat_id).pool) > 1
+        except Exception:
+            return False
+
+    async def _multi_manager_name(self, chat_id: str | None, manager_id: str) -> str | None:
+        if not self._is_multi_manager_chat(chat_id):
+            return None
+        loader = self._manager_info_loader or load_manager_route_infos
+        try:
+            infos = await loader([manager_id])
+            info = infos.get(manager_id)
+            return info.name if info is not None else None
+        except Exception:
+            return None
+
+    async def _load_operator_id(self) -> str | None:
+        if self._operator_id_loader is not None:
+            return await self._operator_id_loader(self.channel_id)
+        from ..operator_identity import operator_sender_id
+
+        try:
+            return await operator_sender_id(self.channel_id)
+        except Exception:
+            return None
+
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
                   "progress" if envelope.message_type is MessageType.STATUS_UPDATE else "answer")
@@ -672,6 +719,37 @@ class LarkChannelAdapter(ChannelAdapter):
                     self._quote_deliveries[delivery.message_id] = delivery
                     while len(self._quote_deliveries) > _THREAD_MESSAGES_KEPT:
                         del self._quote_deliveries[next(iter(self._quote_deliveries))]
+            if (receipt.success and resolved is not None
+                    and envelope.source.agent_type == "manager"
+                    and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                    and self._is_multi_manager_chat(resolved.chat_id)):
+                sent_ids = [
+                    str(item["message_id"])
+                    for item in items
+                    if isinstance(item, dict) and item.get("message_id")
+                ]
+                if receipt.external_id and receipt.external_id not in sent_ids:
+                    sent_ids.append(receipt.external_id)
+                route_meta = envelope.metadata.get("reply_route")
+                thread_id = (
+                    (route_meta.get("thread_id") if isinstance(route_meta, dict) else None)
+                    or next(
+                        (str(item["thread_id"]) for item in items if isinstance(item, dict) and item.get("thread_id")),
+                        None,
+                    )
+                    or resolved.reply_to
+                )
+                recorder = self._route_recorder or record_message_route_safe
+                for mid in sent_ids:
+                    await recorder(
+                        self.channel_id,
+                        mid,
+                        resolved.chat_id,
+                        envelope.source.agent_id,
+                        direction="outbound",
+                        route_layer="outbound_reply",
+                        thread_id=thread_id,
+                    )
             return receipt
 
     @contextmanager
@@ -801,6 +879,13 @@ class LarkChannelAdapter(ChannelAdapter):
         text = self._format_reply(envelope)
         if not text:
             return DeliveryReceipt(channel=self.channel_type, success=True)
+        if (envelope.source.agent_type == "manager"
+                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                and self._is_multi_manager_chat(resolved.chat_id)):
+            receipt_kwargs = {**receipt_kwargs, "return_id": True}
+            manager_name = await self._multi_manager_name(resolved.chat_id, envelope.source.agent_id)
+            if manager_name:
+                text = format_multi_manager_reply(text, manager_name, multi_manager=True)
 
         in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
@@ -2531,18 +2616,17 @@ class LarkChannelAdapter(ChannelAdapter):
                 event["_bot_outcome"] = "limited"
                 event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
                 return None
-        stop = is_stop_command(text)
-        if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
-                                  explicit=explicit, stop=stop):
-            event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
-            return None
-        if bot:
-            turns.append(now)
-        if ingress is not None:
-            ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
-        log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
-                  via_chat_senders=sender_open_id not in self._allowlist.ids)
         if inbound.kind is lark_content.ContentKind.UNSUPPORTED:
+            if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
+                                      explicit=explicit, stop=False):
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
+            if bot:
+                turns.append(now)
+            if ingress is not None:
+                ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+            log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
+                      via_chat_senders=sender_open_id not in self._allowlist.ids)
             logger.info("%s: answered an unsupported %s message in %s", self.channel_id,
                         message_type or "unknown", chat_id)
             reply = lark_content.UNSUPPORTED_REPLY.format(kind=message_type or "unknown")
@@ -2556,6 +2640,60 @@ class LarkChannelAdapter(ChannelAdapter):
                 logger.warning("%s: could not answer an unsupported message in %s", self.channel_id,
                                chat_id, exc_info=True)
             return True
+        resolved_pool = None
+        if decision is not None and len(decision.pool) > 1:
+            operator_id = await self._load_operator_id()
+            reply_refs = [ref for ref in (event.get("reply_to"), event.get("root_id")) if isinstance(ref, str) and ref]
+            thread_key = event.get("thread_id") or event.get("root_id")
+            resolved_pool = await resolve_message_route(
+                channel_id=self.channel_id,
+                channel_type=self.channel_type,
+                chat_id=chat_id,
+                decision=decision,
+                text=text,
+                sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
+                group=group,
+                person=not bot,
+                reply_refs=reply_refs,
+                thread_id=thread_key if isinstance(thread_key, str) else None,
+                operator_id=operator_id,
+                managers_loader=self._manager_info_loader,
+                route_lookup=self._route_lookup,
+                gate_lookup=self._gate_lookup,
+                manager_running=self._manager_running,
+                router_runner=self._router_runner,
+            )
+            manager_id = resolved_pool.manager_id
+            text = resolved_pool.text
+            decision = replace(decision, manager_id=manager_id, route_layer=resolved_pool.route_layer)
+            metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
+            metadata["route_layer"] = resolved_pool.route_layer.value
+        stop = is_stop_command(text)
+        if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
+                                  explicit=explicit, stop=stop):
+            event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+            return None
+        if resolved_pool is not None and message_id and resolved_pool.route_layer is not RouteLayer.STOP_ACTIVE:
+            recorder = self._route_recorder or record_message_route_safe
+            thread_key = event.get("thread_id") or event.get("root_id")
+            await recorder(
+                self.channel_id,
+                message_id,
+                chat_id,
+                manager_id,
+                direction="inbound",
+                route_layer=resolved_pool.route_layer.value,
+                thread_id=thread_key if isinstance(thread_key, str) else None,
+            )
+        if bot:
+            turns.append(now)
+        if ingress is not None:
+            ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+        log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
+                  via_chat_senders=sender_open_id not in self._allowlist.ids,
+                  route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
+                  pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
+                  router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
         self._reactions.add(chat_id, message_id)  # the bot saw it; in the background, the Manager gets it now
         return _PreparedIngress(
             event=event,

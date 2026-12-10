@@ -452,6 +452,7 @@ async def seed_role_configs(pool: Any = None) -> None:
     from .outbound import OUTBOUND_ROLE_PROMPT, REVIEW_TIMEOUT_SEC as OUTBOUND_TIMEOUT_SEC
     from .memory_draft_role import ROLE_PROMPT as MEMORY_DRAFT_ROLE_PROMPT, TIMEOUT_SEC as MEMORY_DRAFT_TIMEOUT_SEC
     from .memory_retro_role import ROLE_PROMPT as MEMORY_RETRO_ROLE_PROMPT, TIMEOUT_SEC as MEMORY_RETRO_TIMEOUT_SEC
+    from .chat_router_role import ROLE_PROMPT as CHAT_ROUTER_ROLE_PROMPT, TIMEOUT_SEC as CHAT_ROUTER_TIMEOUT_SEC
     from .processor import PROCESSOR_ROLE_PROMPT, PROCESSOR_TIMEOUT_SEC
     from .tiers.manager import DEFAULT_SYSTEM_PROMPT
     from .tiers.planner import DEFAULT_SYSTEM_PROMPT as PLANNER_SYSTEM_PROMPT
@@ -539,6 +540,13 @@ async def seed_role_configs(pool: Any = None) -> None:
             "timeout_seconds": OUTBOUND_TIMEOUT_SEC,  # at most, per review
             # Its reply contract follows it.
             "system_prompt": OUTBOUND_ROLE_PROMPT,
+        },
+        {
+            "role": "chat_router",
+            "display_name": "Chat Router",
+            "timeout_seconds": CHAT_ROUTER_TIMEOUT_SEC,
+            "max_turns": 1,
+            "system_prompt": CHAT_ROUTER_ROLE_PROMPT,
         },
     ], pool=pool)
 
@@ -1583,6 +1591,8 @@ async def _run_agent_system_watched(
                 ownership.push_async_callback(supervisor.stop_all)
             assert outbound_gate is not None
             registry = ChannelRegistry(bus=bus)
+            if hasattr(registry, "configure_routing"):
+                registry.configure_routing(runtime_root=runtime_root, claude_bin=claude_bin)
             registry.outbound_gate = outbound_gate
 
         # Dispatch a signal queued during synchronous construction before any adapter starts.
@@ -1766,7 +1776,11 @@ async def _run_agent_system_watched(
 
             manager = fleet.default
             manager_ops = fleet.ops("manager")
-            managers_api.set_change_listener(fleet.apply)
+            async def _on_manager_change(manager_id: str) -> None:
+                registry.invalidate_manager_info()
+                await fleet.apply(manager_id)
+
+            managers_api.set_change_listener(_on_manager_change)
             platform = dataclasses.replace(platform, manager=manager, managers=fleet)
             from .ops.clients import ClientOps
             client_ops = ClientOps(platform)

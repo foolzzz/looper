@@ -53,6 +53,7 @@ const USE_COPY: Record<string, { title: string; purpose: string }> = {
   manager: { title: "管家", purpose: "与操作者对话的常驻会话。" },
   "manager.background": { title: "管家后台巡检", purpose: "会话空闲时自动执行的管家回合。" },
   "manager.handoff": { title: "管家切换交接", purpose: "当前管家会话切换至另一 Profile 前写出的交接回合。" },
+  chat_router: { title: "多管家路由", purpose: "在多管家群聊中不带工具为模糊消息选择目标管家。" },
   planner: { title: "规划者", purpose: "拆解任务计划并维持任务的常驻会话。" },
   worker: { title: "执行者", purpose: "执行任务的单个步骤。" },
   reviewer: { title: "评审者", purpose: "验收任务的单个步骤。" },
