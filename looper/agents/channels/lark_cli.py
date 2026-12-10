@@ -444,26 +444,29 @@ async def _spawn(program: str, *args: str, env: Mapping[str, str], cwd: Path | N
 
     def start() -> None:
         try:
+            import contextlib
+
             owner = None
             if authorize:
                 from .outbound import SupersededDelivery, authorize_send, body_owner, is_send_revoked, send_handoff_lock
 
                 owner = ctx.get(body_owner)
-                fut = asyncio.run_coroutine_threadsafe(ctx.run(authorize_send), loop)
+                fut = ctx.run(asyncio.run_coroutine_threadsafe, authorize_send(), loop)
                 auth_future.append(fut)
+                if cancelled.is_set():
+                    fut.cancel()
+                    return
                 fut.result()
-                with send_handoff_lock(owner):
-                    if cancelled.is_set():
-                        return
-                    if owner is not None and is_send_revoked(*owner):
-                        raise SupersededDelivery
-                    box.append(subprocess.Popen(
-                        (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
-                return
-            if cancelled.is_set():
-                return
-            box.append(subprocess.Popen(
-                (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
+                lock_cm = send_handoff_lock(owner)
+            else:
+                lock_cm = contextlib.nullcontext()
+            with lock_cm:
+                if cancelled.is_set():
+                    return
+                if authorize and owner is not None and is_send_revoked(*owner):
+                    raise SupersededDelivery
+                box.append(subprocess.Popen(
+                    (program, *args), env=dict(env), cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr))
         except BaseException as exc:
             box.append(exc)
         finally:

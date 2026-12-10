@@ -424,7 +424,12 @@ async def update_task_status(
 
         revoke_send_authorization(task_id, expected_run_no)
         try:
-            await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
+            in_tx = getattr(pool, "is_in_transaction", None)
+            if callable(in_tx) and in_tx():
+                async with pool.transaction():
+                    await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
+            else:
+                await channel_outbox.cancel_task_run(task_id, expected_run_no, pool=pool)
         except Exception:
             logger.debug("could not retire outbox rows on status=%s for task %s", status, task_id, exc_info=True)
     if notify and status in ("completed", "failed", "cancelled", "stopped"):

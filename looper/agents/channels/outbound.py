@@ -65,34 +65,47 @@ body_deadline: ContextVar[float | None] = ContextVar("body_deadline", default=No
 _platform_check: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("platform_check", default=None)
 
 # In-process send-authorization revocation and per-task transport-entry handover lock.
-# Serializes the final pre-transport check (e.g. subprocess.Popen) with concurrent stops/restarts.
+# Revocation updates acquire only ``_auth_registry_lock`` (microseconds, never across subprocess.Popen)
+# so callers on the asyncio event loop never stall if a spawn hangs. Per-task handoff locks live in a
+# WeakValueDictionary and bounded revocation sets prevent unbounded memory growth.
+_REVOKED_ENTRIES_MAX = 4096
 _auth_registry_lock = threading.Lock()
-_task_handoff_locks: dict[str, threading.Lock] = {}
-_revoked_runs: set[tuple[str, int]] = set()
-_stopped_tasks: set[str] = set()
+
+
+class _HandoffLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_task_handoff_locks: WeakValueDictionary[str, _HandoffLock] = WeakValueDictionary()
+_revoked_runs: OrderedDict[tuple[str, int], None] = OrderedDict()
+_stopped_tasks: OrderedDict[str, None] = OrderedDict()
 _live_outboxes: WeakSet[Any] = WeakSet()
 
 
-def _task_handoff_lock(task_id: str) -> threading.Lock:
+def _task_handoff_lock(task_id: str) -> _HandoffLock:
     with _auth_registry_lock:
-        lock = _task_handoff_locks.get(task_id)
-        if lock is None:
-            lock = _task_handoff_locks[task_id] = threading.Lock()
-        return lock
+        holder = _task_handoff_locks.get(task_id)
+        if holder is None:
+            holder = _HandoffLock()
+            _task_handoff_locks[task_id] = holder
+        return holder
 
 
 @contextlib.contextmanager
 def send_handoff_lock(owner: tuple[str, int] | None):
-    """Serialize a task-bound transport launch (e.g. subprocess.Popen) against stop/restart revocation."""
+    """Serialize concurrent worker-thread launches for the same task without blocking the event loop."""
     if owner is None:
         yield
         return
-    lock = _task_handoff_lock(owner[0])
-    lock.acquire()
+    holder = _task_handoff_lock(owner[0])
+    holder.lock.acquire()
     try:
         yield
     finally:
-        lock.release()
+        holder.lock.release()
 
 
 def _wake_live_outboxes() -> None:
@@ -110,34 +123,44 @@ def _wake_live_outboxes() -> None:
 def revoke_send_authorization(task_id: str, run_no: int | None = None) -> None:
     """Immediately revoke outbound send authorization for ``task_id`` (or its specific ``run_no``).
 
-    Acquires the task's handoff lock so any launch that has not yet entered transport sees the
-    revocation and aborts, while a launch already inside the platform finishes naturally.
+    Never waits on subprocess.Popen locks so event-loop callers remain non-blocking; any launch
+    that has not yet entered transport sees the revocation and aborts, while a launch already
+    inside the platform finishes naturally.
     """
-    with _task_handoff_lock(task_id):
-        with _auth_registry_lock:
-            if run_no is not None:
-                _revoked_runs.add((task_id, int(run_no)))
-            else:
-                _stopped_tasks.add(task_id)
+    with _auth_registry_lock:
+        if run_no is not None:
+            key = (task_id, int(run_no))
+            _revoked_runs[key] = None
+            _revoked_runs.move_to_end(key)
+            while len(_revoked_runs) > _REVOKED_ENTRIES_MAX:
+                _revoked_runs.popitem(last=False)
+        else:
+            _stopped_tasks[task_id] = None
+            _stopped_tasks.move_to_end(task_id)
+            while len(_stopped_tasks) > _REVOKED_ENTRIES_MAX:
+                _stopped_tasks.popitem(last=False)
     _wake_live_outboxes()
 
 
 def clear_task_stop_revocation(task_id: str, *, previous_run_no: int | None = None) -> None:
     """On restart to a new run: keep ``previous_run_no`` revoked and lift task-wide stop revocation."""
-    with _task_handoff_lock(task_id):
-        with _auth_registry_lock:
-            _stopped_tasks.discard(task_id)
-            if previous_run_no is not None:
-                _revoked_runs.add((task_id, int(previous_run_no)))
+    with _auth_registry_lock:
+        _stopped_tasks.pop(task_id, None)
+        if previous_run_no is not None:
+            key = (task_id, int(previous_run_no))
+            _revoked_runs[key] = None
+            _revoked_runs.move_to_end(key)
+            while len(_revoked_runs) > _REVOKED_ENTRIES_MAX:
+                _revoked_runs.popitem(last=False)
     _wake_live_outboxes()
 
 
 def clear_task_revocations(task_id: str) -> None:
     """Clear any in-memory revocations for a freshly created task id."""
-    with _task_handoff_lock(task_id):
-        with _auth_registry_lock:
-            _stopped_tasks.discard(task_id)
-            _revoked_runs.difference_update({pair for pair in _revoked_runs if pair[0] == task_id})
+    with _auth_registry_lock:
+        _stopped_tasks.pop(task_id, None)
+        for key in [pair for pair in _revoked_runs if pair[0] == task_id]:
+            _revoked_runs.pop(key, None)
 
 
 def is_send_revoked(task_id: str, run_no: int) -> bool:
@@ -833,6 +856,12 @@ class Outbox:
             if is_send_revoked(*owner):
                 return superseded_receipt()
             row["task_id"], row["run_no"] = owner
+        # Check the overall delivery budget before persisting a new row so an expired budget
+        # never inserts an orphaned pending row or leaks waiters.
+        deadline = body_deadline.get()
+        if deadline is not None and (deadline - time.monotonic()) <= 0:
+            return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='overall delivery budget exhausted',
+                               pending=reopen_transient)
         try:
             row = await self.db.insert_or_get(row)
         except channel_outbox.BindingMismatch:
@@ -929,8 +958,9 @@ class Outbox:
                                    pending=reopen_transient)
             wait_seconds = min(wait_seconds, remaining)
         try:
-            return await asyncio.wait_for(asyncio.shield(future), wait_seconds)
-        except asyncio.TimeoutError:
+            async with asyncio.timeout(wait_seconds):
+                return await asyncio.shield(future)
+        except TimeoutError:
             return PostReceipt(False, outcome=PostOutcome.UNKNOWN, error='outbound delivery is still pending',
                                pending=reopen_transient)
 
@@ -1148,7 +1178,9 @@ class Outbox:
             await self._persist(lambda: self.db.defer_unsent(row['id'],
                                 self.clock() + timedelta(seconds=backoff(1))))
         except SupersededDelivery:
-            await self._persist(lambda: self.db.supersede(row['id']))
+            clear_possible = bool(row.get('release_clears_timestamp'))
+            await self._persist(lambda: self.db.mark_superseded(
+                row['id'], **claim, clear_possible=clear_possible))
         except DeliveryExpired as exc:
             await self._expire(row, str(exc))
         except CircuitOpen:

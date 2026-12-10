@@ -284,10 +284,23 @@ async def _deliver(
     total_budget = max(0.0, float(delivery_state.DELIVERY_BUDGET_SECONDS if budget_seconds is None else budget_seconds))
     wind_down = max(0.0, min(total_budget, float(
         delivery_state.DELIVERY_WIND_DOWN_SECONDS if wind_down_seconds is None else wind_down_seconds)))
-    started_mono = mono()
+    now_wall = wall()
+    elapsed = 0.0
+    if not manual and bound is not None and bound.started_at:
+        try:
+            prior_started = datetime.fromisoformat(bound.started_at)
+            if prior_started.tzinfo is None:
+                prior_started = prior_started.replace(tzinfo=timezone.utc)
+            current_wall = now_wall if now_wall.tzinfo is not None else now_wall.replace(tzinfo=timezone.utc)
+            elapsed = max(0.0, (current_wall - prior_started).total_seconds())
+            started_at_iso = bound.started_at
+        except ValueError:
+            started_at_iso = now_wall.isoformat()
+    else:
+        started_at_iso = now_wall.isoformat()
+    started_mono = mono() - elapsed
     hard_deadline = started_mono + total_budget
     wind_down_at = started_mono + max(0.0, total_budget - wind_down)
-    started_at_iso = wall().isoformat()
 
     if bound is not None and bound.failed_part:
         start = bound.failed_part
@@ -358,9 +371,14 @@ async def _deliver(
                 return outcome, stamp()
             if outcome in (PartOutcome.UNCERTAIN, PartOutcome.SUPERSEDED):
                 exhausted_flag = outcome is PartOutcome.UNCERTAIN and mono() >= hard_deadline
-                return outcome, await keep(stamp(
-                    inflight=name, uncertain=True, failed_message=name, budget_exhausted=exhausted_flag,
+                recorded = await keep(stamp(
+                    inflight=name, uncertain=True, failed_message=name,
+                    failed_part=failed_part if exhausted_flag else None,
+                    budget_exhausted=exhausted_flag,
                 ))
+                if exhausted_flag:
+                    recorded = await keep(await _tell_operator(agent, recorded))
+                return outcome, recorded
             if outcome is PartOutcome.REPLACED:
                 return outcome, await keep(stamp(failed_part=failed_part, failed_message=name, replaced=True))
             attempts += 1

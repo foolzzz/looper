@@ -32,7 +32,7 @@ _DONE_STEP_STATUSES = ("completed", "verified", "failed", "skipped")
 _SAVE_PLAN = """
 INSERT INTO task_plans (task_id, plan_id, status, correlation_id, origin_channel_id, final_summary, fail_reason,
                         start_branch, start_commit, run_no)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, (SELECT run_no FROM tasks WHERE id = $1)))
 ON CONFLICT (task_id) DO UPDATE
 SET plan_id = EXCLUDED.plan_id, status = EXCLUDED.status, correlation_id = EXCLUDED.correlation_id,
     origin_channel_id = EXCLUDED.origin_channel_id, final_summary = EXCLUDED.final_summary,

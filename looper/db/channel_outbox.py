@@ -69,19 +69,63 @@ async def cancel_task_run(
 ) -> list[int]:
     """Retire unsent queued or pre-transport rows for a stopped or superseded task run.
 
-    Confirmed ('sent'), uncertain ('uncertain'), and already-in-flight rows
-    (state='sending' with first_possible_at set) are left untouched so an in-flight
-    platform call lands naturally and records its real receipt.
+    Pending rows that already recorded a possible platform attempt (``first_possible_at IS NOT NULL``)
+    transition to ``uncertain`` rather than ``superseded``. Confirmed (``sent``), ``uncertain``, and
+    already-in-flight rows (``state='sending'`` with ``first_possible_at`` set) stay untouched so an
+    in-flight platform call lands naturally and records its true receipt.
     """
     pool = pool or get_pool()
     rows = await pool.fetch(f"""
-        UPDATE channel_outbox SET {_STALE_SET}
-        WHERE task_id = $1
-          AND ($2::integer IS NULL OR run_no = $2)
-          AND (state = 'pending' OR (state = 'sending' AND first_possible_at IS NULL))
-        RETURNING id
+        WITH retired AS (
+            UPDATE channel_outbox SET {_STALE_SET}
+            WHERE task_id = $1
+              AND ($2::integer IS NULL OR run_no = $2)
+              AND state IN ('pending', 'sending')
+              AND first_possible_at IS NULL
+            RETURNING id
+        ), possible AS (
+            UPDATE channel_outbox
+            SET state = 'uncertain', error_class = 'unknown',
+                error = 'superseded after possible delivery',
+                sent_at = NULL, terminal_at = now(), claim_token = NULL
+            WHERE task_id = $1
+              AND ($2::integer IS NULL OR run_no = $2)
+              AND state = 'pending'
+              AND first_possible_at IS NOT NULL
+            RETURNING id
+        )
+        SELECT id FROM retired
+        UNION ALL
+        SELECT id FROM possible
         """, task_id, run_no)
     return [int(r["id"]) for r in rows]
+
+
+async def mark_superseded(
+    id: int,
+    *,
+    claim_token: UUID | None = None,
+    clear_possible: bool = False,
+    pool: asyncpg.Pool | None = None,
+) -> None:
+    """Finish a claimed row whose send authorization was revoked before platform entry.
+
+    When ``clear_possible`` is true (first attempt, never entered platform transport), clears
+    ``first_possible_at`` and transitions the row to ``superseded`` without requiring ``NOT _current``.
+    When false (a prior attempt may already have reached the platform), transitions it to ``uncertain``.
+    """
+    pool = pool or get_pool()
+    if not clear_possible:
+        await mark_uncertain(id, "superseded after possible delivery", claim_token=claim_token, pool=pool)
+        return
+    changed = await pool.execute(f"""
+        UPDATE channel_outbox o
+        SET {_STALE_SET}, first_possible_at = NULL
+        WHERE o.id = $1 AND o.state = 'sending'
+          AND ($2::uuid IS NULL OR o.claim_token = $2)
+        """, id, claim_token)
+    if changed != "UPDATE 1":
+        await supersede(id, pool=pool)
 
 
 async def can_dispatch(id: int, claim_token: UUID, *, pool: asyncpg.Pool | None = None) -> bool:
@@ -211,7 +255,15 @@ async def next_due(channel_id: str, now: datetime, *, expired_before: datetime |
     return _row(await (pool or get_pool()).fetchrow(f"""
         WITH stale AS (
             UPDATE channel_outbox o SET {_STALE_SET}
-            WHERE o.channel_id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+            WHERE o.channel_id=$1 AND o.state IN ('pending','sending')
+              AND o.first_possible_at IS NULL AND NOT {_current('o')}
+        ), stale_possible AS (
+            UPDATE channel_outbox o
+            SET state='uncertain', error_class='unknown',
+                error='superseded after possible delivery',
+                sent_at=NULL, terminal_at=now(), claim_token=NULL
+            WHERE o.channel_id=$1 AND o.state='pending'
+              AND o.first_possible_at IS NOT NULL AND NOT {_current('o')}
         )
         SELECT o.* FROM channel_outbox o
         WHERE o.channel_id=$1 AND o.state='pending' AND {_current('o')}
@@ -319,7 +371,15 @@ async def recover(channel_id: str, now: datetime, keyed_window: float, *, pool: 
     await (pool or get_pool()).execute(f"""
         WITH stale AS (
             UPDATE channel_outbox o SET {_STALE_SET}
-            WHERE o.channel_id=$1 AND o.state IN ('pending','sending') AND NOT {_current('o')}
+            WHERE o.channel_id=$1 AND o.state IN ('pending','sending')
+              AND o.first_possible_at IS NULL AND NOT {_current('o')}
+        ), stale_possible AS (
+            UPDATE channel_outbox o
+            SET state='uncertain', error_class='unknown',
+                error='interrupted while sending',
+                sent_at=NULL, terminal_at=$2::timestamptz, claim_token=NULL
+            WHERE o.channel_id=$1 AND o.state IN ('pending','sending')
+              AND o.first_possible_at IS NOT NULL AND NOT {_current('o')}
         )
         UPDATE channel_outbox o SET
           state=CASE WHEN first_possible_at IS NULL OR ($4 AND first_possible_at > $3)
