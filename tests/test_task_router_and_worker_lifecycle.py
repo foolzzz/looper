@@ -905,3 +905,51 @@ def test_planner_teardown_cancels_room_consults_before_killing_workers(
                 await bus.shutdown()
 
     asyncio.run(run())
+
+
+def test_assign_task_unregisters_planner_and_fails_task_when_planner_start_raises(
+    agent_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When PlannerAgent.start() raises, TaskRouter removes the Planner, stops it, and fails the task (#2337)."""
+
+    async def run() -> None:
+        bus = MessageBus(runtime_root=tmp_path)
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = bus
+        task = Task(
+            task_id="task-bad-start",
+            goal_id="goal-bad",
+            requirement="Start task",
+            work_dir=str(tmp_path),
+            project_id="proj-1",
+            status="pending",
+        )
+        router._tasks[task.task_id] = task
+        stop_mock = AsyncMock()
+        monkeypatch.setattr(PlannerAgent, "start", AsyncMock(side_effect=ValueError("run_no must be positive")))
+        monkeypatch.setattr(PlannerAgent, "stop", stop_mock)
+
+        envelope = MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS,
+            target=TASK_ROUTER_ADDRESS,
+            message_type=MessageType.TASK_REQUEST,
+            payload={"requirement": task.requirement, "goal_id": task.goal_id, "work_dir": task.work_dir},
+        )
+        try:
+            await router._assign_task(task, envelope)
+            assert not router.has_planner(task.task_id)
+            assert task.planner_id is None
+            assert task.status == "failed"
+            stop_mock.assert_awaited_once()
+            agent_db.update_task_status.assert_awaited()
+            assert any(
+                call.args[:2] == (task.task_id, "failed")
+                for call in agent_db.update_task_status.await_args_list
+            )
+            manager_msg = bus.get_queue("manager").get_nowait()
+            assert manager_msg.payload["status"] == "failed"
+            assert "run_no must be positive" in manager_msg.payload["summary"]
+        finally:
+            await bus.shutdown()
+
+    asyncio.run(run())

@@ -628,8 +628,10 @@ def test_existing_launches_are_byte_identical_to_the_previous_release(tmp_path, 
 def test_dsh_session_max_tokens_leaves_positive_compaction_budget(tmp_path):
     from looper.agents.failures import Evidence, FailureCause
 
-    assert dsh.session_max_output_tokens(131_072) == 32_000
-    assert dsh.session_max_output_tokens(655_360) == 32_000
+    assert dsh.session_max_output_tokens(131_072) == 32_768
+    assert dsh.session_max_output_tokens(655_360) == 163_840
+    assert dsh.session_max_output_tokens(1_000_000) == dsh.DSH_MAX_OUTPUT_TOKENS
+    assert dsh.session_max_output_tokens(1_048_576) == dsh.DSH_MAX_OUTPUT_TOKENS
     assert dsh.session_max_output_tokens(65_536) == 16_384
     assert dsh.session_max_output_tokens(None) == 32_000
     worker = _run_launch(tmp_path)
@@ -645,3 +647,8 @@ def test_dsh_session_max_tokens_leaves_positive_compaction_budget(tmp_path):
         {"is_error": True, "errors": ["request (661331 tokens) exceeds the available context size (655360 tokens)"]},
         Evidence())
     assert text is not None and text.cause is FailureCause.CONTEXT
+    # Model output text in "result" must never trigger a context overflow classification.
+    prose_only = runtime.failure_signal(
+        {"is_error": True, "result": "prompt is too long and maximum context length", "errors": ["network error"]},
+        Evidence())
+    assert prose_only is None

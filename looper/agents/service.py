@@ -2196,6 +2196,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
 
     report = {"plan": plan.kind.value, "reasons": list(plan.reasons), "drain_seconds": 0.0, "turns_wait_seconds": 0.0,
               "prepare_seconds": 0.0, "preflight_wait_seconds": 0.0, "gap_seconds": 0.0,
+              "stop_seconds": 0.0, "install_seconds": 0.0, "relaunch_seconds": 0.0, "startup_total": None,
               "interrupted": [], "kept_before": 0, "adopted": 0,
               "running_code_fingerprint": running.components["control_plane"],
               "installed_package_version": running.version, "status": "failed"}
@@ -2287,19 +2288,55 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     break
                 host.sleep(_POLL_SECONDS)
                 status = _upgrade_drain_status(host, port, token, address)
+            if turns_drain:
+                from . import kept_dirs
+                kept_dirs.clear_handoff(root)
             gap_started = host.clock()
             stop_attempted = True
             _stop_for_install(mgr, before, renew)
+            stop_finished = host.clock()
+            report["stop_seconds"] = round(stop_finished - gap_started, 3)
             stopped = True
+            handoff_reconciled = False
+            if turns_drain:
+                handoff = kept_dirs.read_handoff(root)
+                kept_dirs.clear_handoff(root)
+                if handoff is not None:
+                    detached_count = len(handoff.get("detached") or ())
+                    finishing_count = len(handoff.get("finishing") or ())
+                    unkept_other = sum(len(v) for v in (handoff.get("other") or {}).values())
+                    if unkept_other == 0:
+                        finished_before_stop = max(finishing_count, max(0, report["kept_before"] - detached_count))
+                        if finished_before_stop > 0:
+                            report["finished_before_stop"] = finished_before_stop
+                        report["kept_before"] = detached_count
+                        handoff_reconciled = True
+                    else:
+                        report["kept_before"] = max(report["kept_before"], detached_count + unkept_other)
+            install_started = host.clock()
             if installer:
                 expected = installer()
                 report["installed_package_version"] = target.version
+            install_finished = host.clock()
+            report["install_seconds"] = round(install_finished - install_started, 3)
             start_attempted = True
             serving = _start_and_wait(mgr, port, log_path, timeout, root, address)
             restart_started = True
+            serving_at = host.clock()
+            start_wait_seconds = max(0.0, serving_at - install_finished)
+            startup_total: float | None = None
             if isinstance(serving.status.get("startup_steps"), dict):
                 report["startup_steps"] = serving.status["startup_steps"]
-            report["gap_seconds"] = round(host.clock() - gap_started, 3)
+                raw_total = serving.status["startup_steps"].get("total")
+                if (isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+                        and math.isfinite(raw_total) and raw_total >= 0):
+                    startup_total = round(float(raw_total), 3)
+            report["startup_total"] = startup_total
+            report["relaunch_seconds"] = round(
+                max(0.0, start_wait_seconds - startup_total) if startup_total is not None else start_wait_seconds,
+                3,
+            )
+            report["gap_seconds"] = round(serving_at - gap_started, 3)
             if turns_drain:
                 adoption_deadline = host.clock() + 330
                 while True:
@@ -2310,7 +2347,16 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 report["adopted"] = keepers.get("adopted_at_start", 0)
                 report["failed_after_start"] = keepers.get("failed_after_start", {})
                 report["ended_at_start"] = keepers.get("ended_at_start", {})
-                if (report["adopted"] < report["kept_before"] or any(report["failed_after_start"].values())
+                finished_before_start = keepers.get("finished_before_start", 0)
+                if finished_before_start:
+                    report["finished_before_start"] = finished_before_start
+                # When handoff already reconciled kept_before down to detached_count, do not subtract
+                # finished_before_start a second time (a finishing run that left a completed dir was already excluded).
+                expected_adopted = (
+                    report["kept_before"] if handoff_reconciled
+                    else max(0, report["kept_before"] - finished_before_start)
+                )
+                if (report["adopted"] < expected_adopted or any(report["failed_after_start"].values())
                         or any(report["ended_at_start"].values())):
                     report["alerts"] = [{"level": "P1", "message":
                         f"adopted {report['adopted']} of {report['kept_before']} kept runs"}]

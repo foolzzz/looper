@@ -114,6 +114,12 @@ def test_budget_verdict_compares_the_remaining_cap_with_each_upgrades_price(
     assert verdict == BudgetVerdict(advisor_ok=advisor_ok, strong_ok=strong_ok)
 
 
+def test_budget_verdict_fails_closed_on_strong_upgrade_when_last_attempt_cost_is_none():
+    verdict = BudgetVerdict.evaluate(task_cap_usd=10.0, spent_usd=1.0,
+                                     advisor_consult_budget_usd=1.0, last_attempt_cost_usd=None)
+    assert verdict == BudgetVerdict(advisor_ok=True, strong_ok=False)
+
+
 # --- next_level: every row of the ladder migration table ---
 
 

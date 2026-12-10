@@ -91,8 +91,13 @@ def _via(turn: Turn) -> str:
 
 
 def _request_error(exc: RequestError) -> OpError:
+    if exc.code is not None:
+        try:
+            return OpError(ErrorCode(exc.code), str(exc), details=exc.details)
+        except ValueError:
+            pass
     code = {HTTP_404: ErrorCode.NOT_FOUND, HTTP_409: ErrorCode.CONFLICT}.get(exc.status, ErrorCode.INVALID)
-    return OpError(code, str(exc))
+    return OpError(code, str(exc), details=exc.details)
 
 
 async def _task(task_id: str) -> dict[str, Any]:
@@ -612,8 +617,13 @@ async def _control(call: Call, *, by: CancelBy = CancelBy.MANAGER) -> dict[str, 
         return {"task_id": task_id, "started": True}
     try:
         trusted_reset = call.confirmation.get("failure_reset_operator") is True
-        await control_task(task_id, action, call.platform.bus, call.manager_address, by=by,
-            **({"operator_actor": str(call.confirmation["failure_reset_actor"])} if trusted_reset else {}))
+        expected_run_no = call.arguments.get("expected_run_no") if action == "stop" else None
+        await control_task(
+            task_id, action, call.platform.bus, call.manager_address, by=by,
+            expected_run_no=expected_run_no,
+            task_router=getattr(call.platform, "task_router", None),
+            **({"operator_actor": str(call.confirmation["failure_reset_actor"])} if trusted_reset else {}),
+        )
     except RequestError as exc:
         raise _request_error(exc) from None
     if action == "stop":

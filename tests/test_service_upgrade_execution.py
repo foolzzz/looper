@@ -346,10 +346,51 @@ def test_upgrade_report_copies_startup_steps_when_available(deployment, startup_
     assert cli.main(["service", "upgrade"]) == 0
     data = report(deployment)
     assert data["status"] == "ok"
+    assert isinstance(data["stop_seconds"], (int, float))
+    assert isinstance(data["install_seconds"], (int, float))
+    assert isinstance(data["relaunch_seconds"], (int, float))
     if startup_steps is None:
         assert "startup_steps" not in data
+        assert data["startup_total"] is None
     else:
         assert data["startup_steps"] == startup_steps
+        assert data["startup_total"] == 2.6
+
+
+def test_upgrade_report_breaks_down_gap_seconds_into_phases(deployment, monkeypatch):
+    # Advance clock across stop (1.5s), install (2.25s), and start/relaunch (4.0s with 2.5s startup_total).
+    deployment.responses.status["startup_steps"] = {"imports": 1.0, "pool": 1.5, "total": 2.5}
+    real_stop = service._stop_for_install
+    real_start = service._start_and_wait
+
+    def timed_stop(*args, **kwargs):
+        deployment.elapsed[0] += 1.5
+        return real_stop(*args, **kwargs)
+
+    def timed_start(*args, **kwargs):
+        deployment.elapsed[0] += 4.0
+        return real_start(*args, **kwargs)
+
+    def timed_installer():
+        deployment.elapsed[0] += 2.25
+        return None
+
+    monkeypatch.setattr(service, "_stop_for_install", timed_stop)
+    monkeypatch.setattr(service, "_start_and_wait", timed_start)
+    mgr = service.manager(deployment.host, "test")
+    plan = UpgradePlan(UpgradeKind.FULL, ("test breakdown",), ("control_plane",))
+    service._execute_plan(
+        deployment.host, mgr, port=18841, root=deployment.root,
+        log_path=deployment.root / "logs/serve.log", plan=plan, running=manifest(), target=manifest(),
+        installer=timed_installer, timeout=120, drain_timeout=10, no_force=False,
+    )
+    data = report(deployment)
+    assert data["stop_seconds"] == 1.5
+    assert data["install_seconds"] == 2.25
+    assert data["startup_total"] == 2.5
+    assert data["relaunch_seconds"] == 1.5
+    assert data["gap_seconds"] == 7.75
+    assert round(data["stop_seconds"] + data["install_seconds"] + data["relaunch_seconds"] + data["startup_total"], 3) == data["gap_seconds"]
 
 
 @pytest.mark.parametrize("name,value", [
@@ -1934,6 +1975,112 @@ def test_control_plane_waits_until_adoption_finishes(deployment):
     assert deployment.elapsed[0] >= 3
     assert report(deployment)["adopted"] == 1
     assert "alerts" not in report(deployment)
+
+
+def test_control_plane_reconciles_cleanly_finished_runs_without_false_shortfall_alert(deployment, monkeypatch):
+    """When 2 keepable runs existed at drain poll, 1 finished cleanly during stop (FINISHING) and 1 detached/adopted,
+    reconcile kept_before against the handoff summary so no false P1 shortfall alert fires (#2277)."""
+    from looper.agents import kept_dirs
+
+    real_stop = service._stop_for_install
+
+    def stop_with_handoff(*args, **kwargs):
+        real_stop(*args, **kwargs)
+        kept_dirs.write_handoff(
+            deployment.root, epoch=1, detached=["run-2"], finishing=["run-1"], other={},
+        )
+
+    monkeypatch.setattr(service, "_stop_for_install", stop_with_handoff)
+    deployment.responses.status["keepers"] = {
+        "mode": "on", "pending": 0, "adopted_at_start": 1, "failed_after_start": {}, "ended_at_start": {},
+    }
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "run-1", "role": "worker", "keepable": True},
+        {"worker_id": "run-2", "role": "worker", "keepable": True},
+    ]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 1
+    assert data["adopted"] == 1
+    assert data["finished_before_stop"] == 1
+    assert "alerts" not in data
+
+
+def test_control_plane_keeps_shortfall_alert_when_detach_failed(deployment, monkeypatch):
+    """If a keepable run failed to detach (other={'busy': ['run-1']}), keep the P1 shortfall alert (#2277)."""
+    from looper.agents import kept_dirs
+
+    real_stop = service._stop_for_install
+
+    def stop_with_failed_detach(*args, **kwargs):
+        real_stop(*args, **kwargs)
+        kept_dirs.write_handoff(
+            deployment.root, epoch=1, detached=["run-2"], finishing=[], other={"busy": ["run-1"]},
+        )
+
+    monkeypatch.setattr(service, "_stop_for_install", stop_with_failed_detach)
+    deployment.responses.status["keepers"] = {
+        "mode": "on", "pending": 0, "adopted_at_start": 1, "failed_after_start": {}, "ended_at_start": {},
+    }
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "run-1", "role": "worker", "keepable": True},
+        {"worker_id": "run-2", "role": "worker", "keepable": True},
+    ]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 2
+    assert data["adopted"] == 1
+    assert data["alerts"] == [{"level": "P1", "message": "adopted 1 of 2 kept runs"}]
+
+
+def test_control_plane_reconciles_finished_before_start_without_false_alert(deployment):
+    """If a detached run completed cleanly before the new process scanned kept dirs, do not raise a false P1 alert."""
+    deployment.responses.status["keepers"] = {
+        "mode": "on", "pending": 0, "adopted_at_start": 1, "finished_before_start": 1,
+        "failed_after_start": {}, "ended_at_start": {},
+    }
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "run-1", "role": "worker", "keepable": True},
+        {"worker_id": "run-2", "role": "worker", "keepable": True},
+    ]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 2
+    assert data["adopted"] == 1
+    assert data["finished_before_start"] == 1
+    assert "alerts" not in data
+
+
+def test_control_plane_does_not_double_deduct_finishing_run_when_detached_run_is_lost(deployment, monkeypatch):
+    """If 1 run was FINISHING (leaving a completed dir -> finished_before_start=1) and 1 run was DETACHED
+    but failed to adopt (adopted=0), handoff already reduced kept_before to 1; do not subtract
+    finished_before_start a second time and mask the lost detached run (#2277)."""
+    from looper.agents import kept_dirs
+
+    real_stop = service._stop_for_install
+
+    def stop_with_handoff(*args, **kwargs):
+        real_stop(*args, **kwargs)
+        kept_dirs.write_handoff(
+            deployment.root, epoch=1, detached=["run-2"], finishing=["run-1"], other={},
+        )
+
+    monkeypatch.setattr(service, "_stop_for_install", stop_with_handoff)
+    deployment.responses.status["keepers"] = {
+        "mode": "on", "pending": 0, "adopted_at_start": 0, "finished_before_start": 1,
+        "failed_after_start": {}, "ended_at_start": {},
+    }
+    deployment.statuses[:] = [{"phase": "drained", "waiting": {"runs": [
+        {"worker_id": "run-1", "role": "worker", "keepable": True},
+        {"worker_id": "run-2", "role": "worker", "keepable": True},
+    ]}}]
+    assert cli.main(["service", "upgrade"]) == 0
+    data = report(deployment)
+    assert data["kept_before"] == 1
+    assert data["adopted"] == 0
+    assert data["finished_before_stop"] == 1
+    assert data["finished_before_start"] == 1
+    assert data["alerts"] == [{"level": "P1", "message": "adopted 0 of 1 kept runs"}]
 
 
 @pytest.mark.parametrize("non_keepable,server_deadline", [(True, False), (False, False), (False, True)])

@@ -613,7 +613,7 @@ describe("task list polling and pagination", () => {
 
     vi.mocked(stopTask).mockResolvedValueOnce(undefined);
     vi.mocked(deleteTask)
-      .mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"))
+      .mockRejectedValueOnce(new V1Error(400, "task_active", "task is still stopping"))
       .mockResolvedValueOnce(undefined);
     vi.mocked(fetchTaskDetail)
       .mockResolvedValueOnce({ ...active, status: "running", group: "in_progress" } as unknown as TaskDetail)
@@ -642,7 +642,7 @@ describe("task list polling and pagination", () => {
     let rejectDetail!: (err: Error) => void;
     let capturedSignal: AbortSignal | undefined;
     vi.mocked(stopTask).mockResolvedValueOnce(undefined);
-    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "task_active", "stop the task before deleting"));
     vi.mocked(fetchTaskDetail).mockImplementationOnce((_taskId, signal) => {
       capturedSignal = signal;
       return new Promise((_resolve, reject) => { rejectDetail = reject; });
@@ -676,7 +676,7 @@ describe("task list polling and pagination", () => {
     await finish(0, page([active]));
 
     vi.mocked(stopTask).mockResolvedValueOnce(undefined);
-    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "task_active", "stop the task before deleting"));
     vi.mocked(fetchTaskDetail).mockResolvedValue({ ...active, status: "running", group: "in_progress" } as unknown as TaskDetail);
 
     await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
@@ -686,6 +686,22 @@ describe("task list polling and pagination", () => {
     expect(deleteTask).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Task is still stopping");
     expect(button("Confirm")!.disabled).toBe(false);
+  });
+
+  it("does not retry delete when 400 error lacks typed task_active code", async () => {
+    await show();
+    const active = { ...first, task_id: "active-wrong-code", name: "Generic 400", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(fetchTaskDetail).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("stop the task before deleting");
   });
 
   it("surfaces stopTask errors during active-task delete and never calls deleteTask", async () => {

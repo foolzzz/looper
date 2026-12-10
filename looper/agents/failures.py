@@ -224,6 +224,14 @@ class Evidence:
         return _epoch((self.rejected or {}).get("resetsAt"))
 
 
+# Context-overflow error texts shared by runtime classifiers and Planner overflow recovery.
+# Always match against structured error envelopes only, never against model output text.
+CONTEXT_OVERFLOW_RE = re.compile(
+    r"exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|"
+    r"prompt is too long|maximum context length|ran out of room in the model's context window",
+    re.I,
+)
+
 # --- Text, only where a runtime has no typed field (each rule has a recorded sample in the tests) ---
 
 _CLAUDE_TEXT: tuple[tuple[re.Pattern[str], FailureCause], ...] = (
