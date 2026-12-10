@@ -198,3 +198,87 @@ def test_service_contention_stop_disconnect_and_idle_revocation(tmp_path: Path) 
     finally:
         svc.close()
         sock.unlink(missing_ok=True)
+
+
+def test_dead_pid_stale_lease_is_automatically_reclaimed(tmp_path: Path) -> None:
+    # Spawn a real subprocess that exits immediately to obtain a guaranteed dead PID.
+    proc = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True, check=True)
+    dead_pid = int(proc.stdout.strip())
+
+    state_dir = tmp_path / "dead-pid-state"
+    stale_lease = MachineLease(state_dir, pid=dead_pid, reclaim_dead_pid=False)
+    stale_lease.acquire("stale-session", "dead-daemon", 1800.0)
+    assert stale_lease.current() is not None
+
+    # A new live MachineLease / DesktopService reclaims the dead-PID lease immediately.
+    live_lease = MachineLease(state_dir)
+    assert live_lease.current() is None
+    live_token = live_lease.acquire("fresh-session", "live-daemon", 60.0)
+    assert live_lease.is_held_by("fresh-session", live_token) is True
+    live_lease.release("fresh-session", live_token)
+
+    # Also verify DesktopService.start() clears a dead-PID lease before accepting connections.
+    stale_lease.acquire("stale-session-2", "dead-daemon", 1800.0)
+    sock = _socket()
+    svc = DesktopService(
+        sock,
+        SimulatedDesktopDriver(),
+        lease_dir=state_dir,
+        audit_dir=tmp_path / "audit",
+        enabled=True,
+    )
+    svc.start()
+    try:
+        assert svc.lease.current() is None
+        client = DesktopClient(sock)
+        assert client.open_session().code == "ok"
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
+
+
+def test_unauthenticated_client_cannot_revoke_active_holder_lease(tmp_path: Path) -> None:
+    sock = _socket()
+    svc = DesktopService(
+        sock,
+        SimulatedDesktopDriver(),
+        lease_dir=tmp_path / "lease",
+        audit_dir=tmp_path / "audit",
+        enabled=True,
+    )
+    svc.start()
+    try:
+        victim = DesktopClient(sock)
+        opened = victim.open_session()
+        assert opened.code == "ok"
+        victim_sid = victim.session_id
+        assert victim_sid is not None
+        assert victim.request("grant", {"bundle_id": "com.example.Notes", "scope": "read"}).code == "ok"
+
+        # Attacker discovers victim_sid via contention error.
+        attacker = DesktopClient(sock)
+        contended = attacker.open_session()
+        assert contended.code == f"in use by {victim_sid}"
+
+        # 1. Attacker sends bogus capability with victim's session_id.
+        r1 = attacker.request("health", session_id=victim_sid, capability="x" * 32)
+        assert r1.code == "forbidden"
+
+        # 2. Attacker sends CLAIM_KEYS with victim's session_id.
+        r2 = attacker.request("act", {"approved": True}, session_id=victim_sid, capability="x" * 32)
+        assert r2.code == "untrusted_identity"
+
+        # 3. Attacker replays a nonce with victim's session_id and bogus capability.
+        reused_nonce = "z" * 20
+        assert victim.request("health", nonce=reused_nonce).code == "ok"
+        r3 = attacker.request("health", nonce=reused_nonce, session_id=victim_sid, capability="x" * 32)
+        assert r3.code == "nonce_replay"
+
+        # Victim's lease, capability, and grants MUST remain completely intact!
+        cur = svc.lease.current()
+        assert cur is not None and cur.session_id == victim_sid
+        assert victim.request("health").code == "ok"
+        assert victim.request("observe", {"bundle_id": "com.example.Notes"}).code == "ok"
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)

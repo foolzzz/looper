@@ -121,16 +121,101 @@ def test_browser_three_way_exclusion_write_observe_and_screenshot_masking(tmp_pa
 
         # 4. Screenshot refuses browser target directly, and masks browser + AXSecureTextField rects on desktop capture.
         assert client.request("screenshot", {"bundle_id": "com.google.Chrome"}).code == "browser_app"
+        # Screenshot by window_id alone (without bundle_id) still resolves browser/forbidden/unknown!
+        assert client.request("screenshot", {"window_id": 202}).code == "browser_app"
+        assert client.request("screenshot", {"window_id": 99999}).code == "bad_request"
+
         shot = client.request("screenshot", {"bundle_id": "com.example.Notes", "window_id": 101})
         assert shot.code == "ok"
         assert 202 in shot.body["excluded_window_ids"]
         png_bytes = base64.b64decode(shot.body["png_base64"])
         # Unmasked pixel in Notes area (0, 0) preserves original RGB (200, 210, 220).
         assert decode_png_pixel(png_bytes, 0, 0) == (200, 210, 220)
-        # Chrome window rect (x=60..100, y=0..100) is masked black.
-        assert decode_png_pixel(png_bytes, 75, 50) == (0, 0, 0)
         # AXSecureTextField rect (e3: x=5..35, y=38..50) is masked black.
         assert decode_png_pixel(png_bytes, 15, 42) == (0, 0, 0)
+
+        # Full-desktop screenshot excludes browser, forbidden, AND ungranted windows.
+        drv.set_windows([
+            *drv.list_windows(),
+            {
+                "window_id": 303,
+                "pid": 5003,
+                "bundle_id": "com.1password.1password",
+                "owner_name": "1Password",
+                "title": "Vault",
+                "bounds": {"x": 0.0, "y": 60.0, "width": 30.0, "height": 40.0},
+                "layer": 0,
+            },
+            {
+                "window_id": 404,
+                "pid": 5004,
+                "bundle_id": "com.example.Ungranted",
+                "owner_name": "Ungranted",
+                "title": "Private",
+                "bounds": {"x": 30.0, "y": 60.0, "width": 30.0, "height": 40.0},
+                "layer": 0,
+            },
+        ])
+        assert client.request("screenshot", {"window_id": 303}).code == "forbidden"
+        assert client.request("screenshot", {"window_id": 404}).code == "forbidden"
+        full_shot = client.request("screenshot", {})
+        assert full_shot.code == "ok"
+        assert {202, 303, 404} <= set(full_shot.body["excluded_window_ids"])
+        full_png = base64.b64decode(full_shot.body["png_base64"])
+        assert decode_png_pixel(full_png, 75, 50) == (0, 0, 0)  # Chrome
+        assert decode_png_pixel(full_png, 10, 75) == (0, 0, 0)  # 1Password
+        assert decode_png_pixel(full_png, 45, 75) == (0, 0, 0)  # Ungranted
+        assert decode_png_pixel(full_png, 0, 0) == (200, 210, 220)  # Notes (granted)
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
+
+
+def test_screenshot_masking_handles_nonzero_window_origin_and_2x_retina_scale(tmp_path: Path) -> None:
+    drv = SimulatedDesktopDriver(
+        windows=[
+            {
+                "window_id": 101,
+                "pid": 5001,
+                "bundle_id": "com.example.Notes",
+                "owner_name": "Notes",
+                "title": "Offset Window",
+                "bounds": {"x": 20.0, "y": 30.0, "width": 50.0, "height": 50.0},
+                "layer": 0,
+            },
+        ],
+        elements={
+            101: [
+                {
+                    "ref": "e1",
+                    "role": "AXSecureTextField",
+                    "title": "Secret",
+                    "value": "pw",
+                    # Screen logical coords: (30, 40, 10, 10) -> local (10, 10, 10, 10) -> at 2x Retina: px (20..40, 20..40).
+                    "bounds": {"x": 30.0, "y": 40.0, "width": 10.0, "height": 10.0},
+                    "enabled": True,
+                },
+            ],
+        },
+    )
+    drv.screenshot_scale = 2.0
+    svc, drv, sock = _make_service(tmp_path, driver=drv)
+    try:
+        client = DesktopClient(sock)
+        assert client.open_session().code == "ok"
+        assert client.request("grant", {"bundle_id": "com.example.Notes", "scope": "read"}).code == "ok"
+        assert client.request("observe", {"bundle_id": "com.example.Notes"}).code == "ok"
+
+        shot = client.request("screenshot", {"window_id": 101})
+        assert shot.code == "ok"
+        assert shot.body["width"] == 100 and shot.body["height"] == 100
+        png = base64.b64decode(shot.body["png_base64"])
+        # Inside 2x scaled local rect (20..40, 20..40) -> black.
+        assert decode_png_pixel(png, 25, 25) == (0, 0, 0)
+        assert decode_png_pixel(png, 39, 39) == (0, 0, 0)
+        # Outside scaled rect (15, 15) and (45, 45) -> unmasked original RGB.
+        assert decode_png_pixel(png, 15, 15) == (200, 210, 220)
+        assert decode_png_pixel(png, 45, 45) == (200, 210, 220)
     finally:
         svc.close()
         sock.unlink(missing_ok=True)
@@ -140,10 +225,17 @@ def test_browser_three_way_exclusion_write_observe_and_screenshot_masking(tmp_pa
     "bundle_id",
     [
         "com.apple.keychainaccess",
+        "com.apple.Passwords",
         "com.apple.systempreferences",
         "com.1password.1password",
         "com.agilebits.onepassword7",
         "com.bitwarden.desktop",
+        "com.microsoft.VSCode",
+        "com.apple.dt.Xcode",
+        "com.todesktop.230313mzl4w4u92",
+        "com.jetbrains.intellij",
+        "com.jetbrains.goland",
+        "dev.zed.Zed",
     ],
 )
 def test_sensitive_system_and_credential_apps_are_forbidden(tmp_path: Path, bundle_id: str) -> None:
@@ -180,11 +272,11 @@ def test_app_grants_per_turn_control_revocation_and_restart_wipe(tmp_path: Path)
         assert denied.code == "forbidden"
         assert denied.body["reason"] == "control_grant_required"
 
-        # Grant control bound to turn-1.
+        # Grant control bound to turn-1 (normalized lowercase key in store).
         assert client.request(
             "grant", {"bundle_id": "com.example.Notes", "scope": "control", "turn_id": "turn-1"}
         ).code == "ok"
-        assert store.rows[(sid, "com.example.Notes", "control")]["turn_id"] == "turn-1"
+        assert store.rows[(sid, "com.example.notes", "control")]["turn_id"] == "turn-1"
 
         # Wrong turn_id is refused even while turn-1 has control.
         wrong_turn = client.request(
@@ -203,7 +295,7 @@ def test_app_grants_per_turn_control_revocation_and_restart_wipe(tmp_path: Path)
 
         # Ending turn-1 revokes control immediately while read remains valid for the session.
         assert client.request("revoke", {"scope": "control", "turn_id": "turn-1"}).code == "ok"
-        assert store.rows[(sid, "com.example.Notes", "control")]["revoked_at"] is not None
+        assert store.rows[(sid, "com.example.notes", "control")]["revoked_at"] is not None
         after_end = client.request(
             "act", {"action": "type", "observation_id": obs_id, "ref": "e1", "text": "again", "turn_id": "turn-1"}
         )
@@ -289,11 +381,27 @@ def test_ax_effect_classification_activate_confirmation_and_secure_field_redacti
         assert sec_need.body["reason"] == "confirmation_required"
         assert sec_need.body["is_secure"] is True
 
+        # Confirming via grant(scope="confirm") for secret_text CANNOT be replayed with different text!
         sec_cid = sec_need.body["confirmation_id"]
         sec_hash = sec_need.body["binding_hash"]
         assert client.request(
             "grant", {"scope": "confirm", "confirmation_id": sec_cid, "binding_hash": sec_hash}
         ).code == "ok"
+        tampered = client.request(
+            "act",
+            {
+                "action": "type",
+                "observation_id": obs_id,
+                "ref": "e3",
+                "text": "different-tampered-secret",
+                "turn_id": "t1",
+                "confirmation_id": sec_cid,
+            },
+        )
+        assert tampered.code == "forbidden"
+        assert tampered.body["reason"] == "confirmation_required"
+
+        # Replaying with the exact confirmed secret_text succeeds and detects change via value_hash!
         sec_done = client.request(
             "act",
             {
@@ -307,10 +415,34 @@ def test_ax_effect_classification_activate_confirmation_and_secure_field_redacti
         )
         assert sec_done.code == "ok"
         assert sec_done.body["redacted"] is True
+        assert sec_done.body["changed"] is True
 
-        # Audit log MUST NOT contain the raw secret text, only "[redacted]".
+        # Typing the exact same secret_text again produces no_effect via value_hash comparison!
+        sec_same_need = client.request(
+            "act",
+            {"action": "type", "observation_id": obs_id, "ref": "e3", "text": secret_text, "turn_id": "t1"},
+        )
+        c2_id = sec_same_need.body["confirmation_id"]
+        c2_hash = sec_same_need.body["binding_hash"]
+        assert client.request("grant", {"scope": "confirm", "confirmation_id": c2_id, "binding_hash": c2_hash}).code == "ok"
+        sec_same = client.request(
+            "act",
+            {
+                "action": "type",
+                "observation_id": obs_id,
+                "ref": "e3",
+                "text": secret_text,
+                "turn_id": "t1",
+                "confirmation_id": c2_id,
+            },
+        )
+        assert sec_same.code == "no_effect"
+        assert sec_same.body["changed"] is False
+
+        # Audit log MUST NOT contain either raw secret text, only "[redacted]".
         audit_text = (tmp_path / "audit" / "audit.jsonl").read_text(encoding="utf-8")
         assert secret_text not in audit_text
+        assert "different-tampered-secret" not in audit_text
         assert REDACTED_VALUE in audit_text
 
         # Spoofed claim keys are rejected at the contract layer.
@@ -485,6 +617,88 @@ def test_capability_expired_and_prompt_injection_fencing(tmp_path: Path) -> None
     assert "[redacted-fence-marker]" in fenced
 
 
+def test_press_confirmation_bypass_and_coordinate_fail_closed(tmp_path: Path) -> None:
+    # P0-1: press on activating role NEVER downgrades to READ even with SAFE_NAVIGATION_KEYS.
+    assert classify_ax_effect("AXButton", "press", key="Tab") is ActionEffect.ACTIVATE
+    assert classify_ax_effect("AXCheckBox", "press", key="Escape") is ActionEffect.ACTIVATE
+    assert classify_ax_effect("AXTextField", "press", key="Tab") is ActionEffect.READ
+    assert classify_ax_effect("AXTextField", "press", key="Enter") is ActionEffect.SUBMIT
+
+    svc, drv, sock = _make_service(tmp_path)
+    try:
+        client = DesktopClient(sock)
+        assert client.open_session().code == "ok"
+        assert client.request("grant", {"bundle_id": "com.example.Notes", "scope": "read"}).code == "ok"
+        assert client.request(
+            "grant", {"bundle_id": "com.example.Notes", "scope": "control", "turn_id": "t1"}
+        ).code == "ok"
+        obs_id = client.request("observe", {"bundle_id": "com.example.Notes"}).body["observation_id"]
+
+        # Unknown key rejected with bad_request.
+        bad_key = client.request(
+            "act", {"action": "press", "observation_id": obs_id, "ref": "e2", "key": "Delete", "turn_id": "t1"}
+        )
+        assert bad_key.code == "bad_request"
+
+        # Pressing Tab on AXButton (e2) requires confirmation and NEVER activates it without confirmation.
+        tab_btn = client.request(
+            "act", {"action": "press", "observation_id": obs_id, "ref": "e2", "key": "Tab", "turn_id": "t1"}
+        )
+        assert tab_btn.code == "forbidden"
+        assert tab_btn.body["reason"] == "confirmation_required"
+        assert tab_btn.body["effect"] == "activate"
+        assert drv.applied_actions == []
+
+        # Pressing Tab on AXTextField (e1) dispatches pure key navigation without activating button/press_count.
+        tab_tf = client.request(
+            "act", {"action": "press", "observation_id": obs_id, "ref": "e1", "key": "Tab", "turn_id": "t1"}
+        )
+        assert tab_tf.code == "ok"
+        e1_state = drv.reread_element("com.example.Notes", 101, "e1")
+        assert e1_state is not None and e1_state.get("_last_nav_key") == "Tab"
+        assert "_press_count" not in e1_state
+
+        # P0-5: Coordinate-click fails closed on bool, non-finite, empty desktop (hit_test=None), or wrong window.
+        for bad_coords in ({"x": True, "y": 10.0}, {"x": 10.0, "y": False}):
+            res = client.request(
+                "act",
+                {"action": "coordinate_click", "observation_id": obs_id, "turn_id": "t1", "allow_foreground": True, **bad_coords},
+            )
+            assert res.code == "bad_request"
+
+        miss = client.request(
+            "act",
+            {"action": "coordinate_click", "observation_id": obs_id, "turn_id": "t1", "x": 500.0, "y": 500.0, "allow_foreground": True},
+        )
+        assert miss.code == "forbidden"
+        assert miss.body["reason"] == "coordinate_no_window"
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
+
+
+def test_priority_stop_does_not_deadlock_on_wedged_driver_release_inputs(tmp_path: Path) -> None:
+    svc, drv, sock = _make_service(tmp_path)
+    drv.release_inputs_gate = threading.Event()
+    try:
+        client = DesktopClient(sock)
+        assert client.open_session().code == "ok"
+        started = time.monotonic()
+        stop_resp = client.request("stop")
+        elapsed = time.monotonic() - started
+        assert stop_resp.code == "ok"
+        assert stop_resp.body["lease_revoked"] is True
+        assert stop_resp.body["grants_revoked"] is True
+        assert elapsed < 2.0
+        assert svc.lease.current() is None
+        assert drv.force_reset_count >= 1
+    finally:
+        if drv.release_inputs_gate is not None:
+            drv.release_inputs_gate.set()
+        svc.close()
+        sock.unlink(missing_ok=True)
+
+
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 def test_desktop_app_grants_postgres_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     async def check(pool: Any) -> None:
@@ -502,10 +716,11 @@ def test_desktop_app_grants_postgres_round_trip(monkeypatch: pytest.MonkeyPatch)
             session_id,
         )
         assert [(r["bundle_id"], r["scope"], r["turn_id"], r["revoked_at"]) for r in rows] == [
-            ("com.example.Notes", "control", "turn-42", None),
-            ("com.example.Notes", "read", None, None),
+            ("com.example.notes", "control", "turn-42", None),
+            ("com.example.notes", "read", None, None),
         ]
-        await revoke_grants_pg(pool, db_session_id=session_id, bundle_id="com.example.Notes", scope="control")
+        # Case-insensitive revoke matches normalized lowercase bundle_id.
+        await revoke_grants_pg(pool, db_session_id=session_id, bundle_id="COM.EXAMPLE.NOTES", scope="control")
         revoked = await pool.fetchval(
             "SELECT revoked_at FROM desktop_app_grants WHERE session_id = $1 AND scope = 'control'",
             session_id,

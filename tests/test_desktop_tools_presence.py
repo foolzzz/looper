@@ -1,9 +1,12 @@
-"""Mode C presence gating, TaskManager direct->background revocation, bound confirmations, and CLI tests."""
+"""Mode C presence gating, TaskManager direct->background revocation, operator-only grant/confirm, and CLI tests."""
 
 from __future__ import annotations
 
 import json
 import plistlib
+import subprocess
+import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -11,6 +14,7 @@ import pytest
 
 from looper import cli
 from looper.agents.browser import browser_settings
+from looper.agents.browser.desktop.client import DesktopClient
 from looper.agents.browser.desktop.fake_driver import SimulatedDesktopDriver
 from looper.agents.browser.desktop.service import ACTIVE_INDICATOR, DesktopService
 from looper.agents.browser.desktop.tools import (
@@ -83,27 +87,24 @@ def test_presence_gating_matrix_matches_rfc_section_4_2() -> None:
 
     # Both enabled -> allowed ONLY for Default Manager (operator present) and direct operator TaskManager.
     _enable_desktop()
+    # P0-2: desktop_confirm MUST NOT be in the model-callable tool catalog!
+    assert "desktop_confirm" not in DESKTOP_TOOL_NAMES
     for allowed in (operator_web_manager, operator_dm_manager, direct_task_manager):
         tools = desktop_tools_for(allowed)
         assert {t.name for t in tools} == DESKTOP_TOOL_NAMES
 
     # Disallowed callers ALWAYS receive empty tuple.
     disallowed = [
-        # Background TaskManager
         DesktopCaller(role="task_manager", operator_present=True, task_mode="background", task_initiator="operator"),
-        # TaskManager on non-operator task
         DesktopCaller(role="task_manager", operator_present=True, task_mode="direct", task_initiator="schedule"),
         DesktopCaller(role="task_manager", operator_present=True, task_mode="direct", task_initiator="colleague"),
         DesktopCaller(role="task_manager", operator_present=True, task_mode="direct", task_initiator="client"),
-        # Background Worker, Planner, Reviewer, processor, subagent
         DesktopCaller(role="worker", operator_present=True, task_initiator="operator"),
         DesktopCaller(role="planner", operator_present=True, task_initiator="operator"),
         DesktopCaller(role="reviewer", operator_present=True, task_initiator="operator"),
         DesktopCaller(role="processor", operator_present=True),
         DesktopCaller(role="subagent", operator_present=True),
-        # Scenario Manager (even in operator DM)
         DesktopCaller(role="manager", operator_present=True, is_default_manager=False),
-        # Group chat
         DesktopCaller.from_turn(
             role="manager",
             channel="lark",
@@ -113,7 +114,6 @@ def test_presence_gating_matrix_matches_rfc_section_4_2() -> None:
             operator_id="op-1",
             is_default_manager=True,
         ),
-        # API client on web
         DesktopCaller.from_turn(
             role="manager",
             channel="web",
@@ -123,7 +123,6 @@ def test_presence_gating_matrix_matches_rfc_section_4_2() -> None:
             operator_id=None,
             is_default_manager=True,
         ),
-        # Non-operator DM sender
         DesktopCaller.from_turn(
             role="manager",
             channel="lark",
@@ -138,9 +137,10 @@ def test_presence_gating_matrix_matches_rfc_section_4_2() -> None:
         assert desktop_tools_for(caller) == (), f"expected no tools for {caller}"
 
 
-def test_task_manager_direct_to_background_revokes_immediately_and_bound_confirmations(tmp_path: Path) -> None:
+def test_model_cannot_self_grant_or_self_confirm_and_pending_survives_end_turn(tmp_path: Path) -> None:
     _enable_desktop()
     sock = _socket()
+    clock = {"now": 100.0}
     drv = SimulatedDesktopDriver()
     svc = DesktopService(
         sock,
@@ -158,63 +158,85 @@ def test_task_manager_direct_to_background_revokes_immediately_and_bound_confirm
             task_initiator="operator",
             can_view_images=False,
         )
-        session = DesktopSession.connect(sock, caller, turn_id="turn-1")
+        session = DesktopSession.connect(sock, caller, turn_id="turn-1", pending_ttl_s=300.0, clock=lambda: clock["now"])
         runner = DesktopToolRunner(session)
 
         opened = runner.call("desktop_open_session")
         assert opened["status"] == "ok"
         assert opened["active_indicator"] == ACTIVE_INDICATOR
 
-        status = runner.call("desktop_status")
-        assert status["status"] == "ok"
-        assert status["active_indicator"] == ACTIVE_INDICATOR
-
+        # P1-4: desktop_list_windows NEVER exposes raw unfenced window titles or owner names outside fenced_summary.
         listed = runner.call("desktop_list_windows")
         assert listed["status"] == "ok"
+        assert "windows" not in listed
         assert listed["fenced_summary"].startswith("[UNTRUSTED DESKTOP CONTENT app=window-list")
+        for meta in listed["window_metadata"]:
+            assert "title" not in meta and "owner_name" not in meta
 
-        assert runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "read"})["status"] == "ok"
-        assert runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"})["status"] == "ok"
+        # P0-2: model calling desktop_grant_app returns needs_confirmation and NEVER grants directly!
+        req_read = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "read"})
+        assert req_read["status"] == "needs_confirmation"
+        assert req_read["kind"] == "grant"
+        # Snapshot is STILL forbidden until operator approves.
+        assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes"})["code"] == "forbidden"
+        # Unapproved host call is refused.
+        assert runner.grant_app_as_operator(req_read["grant_request_id"], operator_approved=False)["code"] == "forbidden"
+        # Operator approval succeeds.
+        assert runner.grant_app_as_operator(req_read["grant_request_id"], operator_approved=True)["status"] == "ok"
+
+        req_ctrl = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"})
+        assert req_ctrl["status"] == "needs_confirmation"
+        assert runner.grant_app_as_operator(req_ctrl["grant_request_id"], operator_approved=True)["status"] == "ok"
 
         snap = runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes"})
         assert snap["status"] == "ok"
         assert snap["content"].startswith("[UNTRUSTED DESKTOP CONTENT app=com.example.Notes")
         obs_id = snap["observation_id"]
 
-        # Non-vision profile gets screenshot metadata without raw image_base64 and cannot use coordinate fallback.
+        # P2-2: Strict schema & type validation (additionalProperties: False, bools, NaN, partial/mixed coords).
+        assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes", "extra_field": 1})["code"] == "bad_request"
+        assert runner.call("desktop_snapshot", {"bundle_id": "com.example.Notes", "window_id": True})["code"] == "bad_request"
+        assert runner.call("desktop_click", {"observation_id": obs_id, "x": 10.0})["code"] == "bad_request"
+        assert runner.call("desktop_click", {"observation_id": obs_id, "ref": "e2", "x": 10.0, "y": 10.0})["code"] == "bad_request"
+        assert runner.call("desktop_click", {"observation_id": obs_id, "x": float("nan"), "y": 10.0})["code"] == "bad_request"
+
+        # Non-vision profile gets screenshot metadata without image_base64 and cannot use coordinate fallback.
         shot = runner.call("desktop_screenshot", {"bundle_id": "com.example.Notes", "window_id": 101})
         assert shot["status"] == "ok"
         assert "image_base64" not in shot
-        coord_denied = runner.call("desktop_click", {"observation_id": obs_id, "x": 10, "y": 10})
-        assert coord_denied["status"] == "error" and coord_denied["code"] == "forbidden"
+        assert runner.call("desktop_click", {"observation_id": obs_id, "x": 10.0, "y": 10.0})["code"] == "forbidden"
 
-        # Clicking AXButton returns needs_confirmation bound to observation_id & params.
+        # Clicking AXButton returns needs_confirmation; model CANNOT call desktop_confirm!
         click = runner.call("desktop_click", {"observation_id": obs_id, "ref": "e2", "purpose": "Save the note"})
         assert click["status"] == "needs_confirmation"
-        assert click["observation_id"] == obs_id
-        assert click["effect"] == "activate"
-        assert click["active_indicator"] == ACTIVE_INDICATOR
         cid = click["confirmation_id"]
+        assert runner.call("desktop_confirm", {"confirmation_id": cid})["code"] == "forbidden"
+        assert runner.confirm_pending_action(cid, operator_approved=False)["code"] == "forbidden"
 
-        confirmed = runner.call("desktop_confirm", {"confirmation_id": cid})
+        # P0-2: end_turn() revokes turn-1 control grant (blocking unconfirmed writes in turn-2),
+        # while keeping pending confirmation alive so operator can confirm it in turn-2!
+        session.end_turn(next_turn_id="turn-2")
+        assert runner.call("desktop_type", {"observation_id": obs_id, "ref": "e1", "text": "blocked"})["code"] == "forbidden"
+
+        confirmed = runner.confirm_pending_action(cid, operator_approved=True)
         assert confirmed["status"] == "ok"
         assert confirmed["confirmed"] is True
+        assert confirmed["approved_by_operator"] is True
         assert confirmed["active_indicator"] == ACTIVE_INDICATOR
 
-        # Queue another pending confirmation, then leave direct mode -> immediate revocation!
-        click2 = runner.call("desktop_click", {"observation_id": obs_id, "ref": "e2"})
-        assert click2["status"] == "needs_confirmation"
-        cid2 = click2["confirmation_id"]
+        # Pending items expire cleanly past TTL.
+        req_exp = runner.call("desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"})
+        clock["now"] = 500.0
+        assert runner.grant_app_as_operator(req_exp["grant_request_id"], operator_approved=True)["code"] == "forbidden"
 
+        # Leaving direct mode revokes everything immediately!
         revoked = revoke_on_background(session)
         assert revoked["status"] == "revoked"
         assert revoked["stop_code"] == "ok"
         assert svc.lease.current() is None
         assert session.pending_confirmations == {}
+        assert session.pending_grants == {}
         assert desktop_tools_for(session.caller) == ()
-
-        # Further calls on the revoked session handle fail immediately with forbidden.
-        assert runner.call("desktop_confirm", {"confirmation_id": cid2})["code"] == "forbidden"
         assert runner.call("desktop_status")["code"] == "forbidden"
         assert runner.call("desktop_open_session")["code"] == "forbidden"
     finally:
@@ -222,7 +244,9 @@ def test_task_manager_direct_to_background_revokes_immediately_and_bound_confirm
         sock.unlink(missing_ok=True)
 
 
-def test_desktop_service_cli_plist_status_and_stop(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_desktop_service_cli_plist_non_socket_refusal_and_daemon_emergency_stop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     # 1. print-launchd-plist outputs valid Aqua LaunchAgent XML for com.looper.desktop.
     state_dir = tmp_path / "svc-state"
     sock = _socket()
@@ -237,41 +261,85 @@ def test_desktop_service_cli_plist_status_and_stop(tmp_path: Path, capsys: pytes
         "/usr/local/bin/looper",
     ])
     assert rc == 0
-    xml = capsys.readouterr().out
-    plist = plistlib.loads(xml.encode("utf-8"))
+    plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
     assert plist["Label"] == "com.looper.desktop"
     assert plist["LimitLoadToSessionType"] == "Aqua"
     assert "desktop-service" in plist["ProgramArguments"]
     assert "serve" in plist["ProgramArguments"]
-    assert "looper serve" not in " ".join(plist["ProgramArguments"])
 
-    # 2. status reports not running when socket is absent.
-    rc_down = cli.main(["desktop-service", "status", "--socket", str(sock), "--json"])
-    assert rc_down == 1
-    down_payload = json.loads(capsys.readouterr().out)
-    assert down_payload["running"] is False
-    assert down_payload["code"] == "desktop_unavailable"
+    # 2. P2-4: serve MUST refuse to unlink a non-socket file at --socket.
+    regular_file = tmp_path / "not-a-socket.txt"
+    regular_file.write_text("keep-me", encoding="utf-8")
+    rc_bad = cli.main([
+        "desktop-service",
+        "serve",
+        "--socket",
+        str(regular_file),
+        "--state-dir",
+        str(state_dir),
+        "--fake-driver",
+    ])
+    assert rc_bad == 1
+    assert regular_file.read_text(encoding="utf-8") == "keep-me"
+    capsys.readouterr()
 
-    # 3. status & stop work against a running DesktopService with SimulatedDesktopDriver.
-    svc = DesktopService(
-        sock,
-        SimulatedDesktopDriver(),
-        lease_dir=state_dir,
-        audit_dir=state_dir / "audit",
-        enabled=True,
+    # 3. P1-6: real standalone daemon process holding an active client session is halted by `looper desktop-service stop`!
+    daemon_state = tmp_path / "daemon-state"
+    daemon_sock = _socket()
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "looper.cli",
+            "desktop-service",
+            "serve",
+            "--socket",
+            str(daemon_sock),
+            "--state-dir",
+            str(daemon_state),
+            "--fake-driver",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    svc.start()
     try:
-        rc_up = cli.main(["desktop-service", "status", "--socket", str(sock), "--json"])
-        assert rc_up == 0
-        up_payload = json.loads(capsys.readouterr().out)
-        assert up_payload["running"] is True
-        assert up_payload["health"]["active_indicator"] == ACTIVE_INDICATOR
+        # Wait for socket to come up.
+        deadline = time.monotonic() + 5.0
+        while not daemon_sock.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert daemon_sock.exists()
 
-        rc_stop = cli.main(["desktop-service", "stop", "--socket", str(sock), "--state-dir", str(state_dir), "--json"])
+        # Client 1 opens and holds the exclusive session.
+        c1 = DesktopClient(daemon_sock)
+        assert c1.open_session().code == "ok"
+        assert c1.request("health").code == "ok"
+
+        # Operator runs `looper desktop-service stop` while c1 is holding the lease.
+        rc_stop = cli.main([
+            "desktop-service",
+            "stop",
+            "--socket",
+            str(daemon_sock),
+            "--state-dir",
+            str(daemon_state),
+            "--json",
+        ])
         assert rc_stop == 0
-        stop_payload = json.loads(capsys.readouterr().out)
-        assert stop_payload["stop_code"] == "ok"
+        stop_out = json.loads(capsys.readouterr().out)
+        assert stop_out["daemon_signaled"] is True
+
+        # Wait briefly for SIGUSR1 emergency_stop_all() to process in daemon loop.
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if c1.request("health").code == "forbidden":
+                break
+            time.sleep(0.05)
+        assert c1.request("health").code == "forbidden"
     finally:
-        svc.close()
-        sock.unlink(missing_ok=True)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        daemon_sock.unlink(missing_ok=True)

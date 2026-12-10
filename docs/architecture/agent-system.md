@@ -13101,41 +13101,57 @@ arguments, and OpenAPI operations remain unchanged.
   rejection of self-reported identity or approval claim keys). `MachineLease`
   enforces single-owner exclusivity across processes and runtime roots via
   `fcntl.flock` and JSON holder metadata in `<state_dir>/machine.lease`
-  (`0700`/`0600`); a second opener receives `in use by <session>`. Protocol
-  violations, disconnects, idle expiration (default 1800 s), or `stop` revoke
-  the lease, grants, capability, and pending confirmations immediately.
+  (`0700`/`0600`); a second opener receives `in use by <session>`, and dead-PID
+  stale leases are reclaimed automatically on startup or acquire. Authenticated
+  disconnects, idle expiration (default 1800 s), or `stop` revoke the lease,
+  grants, capability, and pending confirmations immediately; unauthenticated
+  requests with spoofed session IDs cannot revoke another holder's lease.
 - **Policy, Browser Three-Way Exclusion, Grants, and AX Classification**
   (`policy.py`): built-in browser bundle IDs (operator-appendable, never
   removable) are excluded three ways—refused on write/click/coordinate hit
   (`browser_app`), refused on AX `observe` without reading web page trees, and
-  excluded/masked on screenshots. Sensitive system and credential apps (Keychain
-  Access, System Settings, 1Password, Bitwarden, terminals) are refused with
-  `forbidden`. App grants live in volatile in-memory session state (wiped on
-  service restart) with optional PostgreSQL persistence (`desktop_app_grants`):
-  `read` is per session and `control` is bound to `(session_id, bundle_id,
-  turn_id)`. `observe` issues a server-bound `observation_id`; `act` computes
-  `ActionEffect` strictly from AX role (`AXButton`/`AXMenuItem`/`AXCheckBox`/
-  `AXPopUpButton`/`AXRadioButton` → `activate`, always confirmed;
-  `AXTextField`/`AXTextArea` → `input`; `AXSecureTextField` → `[redacted]`
-  value, masked screenshot rect, explicit confirmation, and `[redacted]` audit).
-  Actions default to non-focus-stealing AX delivery, re-read target state after
-  write (`no_effect` if unchanged), pause on operator takeover, and fail closed
-  with `audit_unavailable` if audit or mandatory write screenshots fail.
+  excluded/masked on screenshots. Sensitive system, credential, and IDE apps
+  (Keychain Access, Passwords, System Settings, 1Password, Bitwarden,
+  terminals, VS Code, Xcode, Cursor, JetBrains IDEs, Zed) are refused with
+  `forbidden`. Full-desktop screenshots also exclude ungranted apps, and mask
+  rects are transformed by capture window origin and Retina backing scale. App
+  grants live in volatile in-memory session state (wiped on service restart)
+  with optional PostgreSQL persistence (`desktop_app_grants`, normalized
+  lowercase bundle IDs): `read` is per session and `control` is bound to
+  `(session_id, bundle_id, turn_id)`. `observe` issues a server-bound
+  `observation_id`; `act` computes `ActionEffect` strictly from AX role
+  (`AXButton`/`AXMenuItem`/`AXCheckBox`/`AXPopUpButton`/`AXRadioButton` →
+  `activate`, always confirmed even on `press`; `AXTextField`/`AXTextArea` →
+  `input`; `AXSecureTextField` → `[redacted]` value with non-reversible hash
+  change detection, raw-text-hash-bound confirmation, masked screenshot rect,
+  and `[redacted]` audit). Coordinate clicks fail closed when `hit_test`
+  returns no window or a mismatched/disallowed window. Actions default to
+  non-focus-stealing AX delivery, re-read target state after write (`no_effect`
+  if unchanged), pause on operator takeover, and fail closed with
+  `audit_unavailable` if audit or mandatory write screenshots fail.
 - **Priority Out-of-Band Stop and Native macOS Driver** (`macos_driver.py`,
-  `native/macos_ax_helper.swift`): `stop` bypasses normal serialized operations,
-  halts pending/in-flight actions, calls `release_inputs()`, and revokes the
-  session immediately. On macOS, `MacOSDesktopDriver` lazily compiles the
-  self-contained Swift AX/CG helper into `<state_dir>/bin/looper-desktop-helper`
-  (`0700`, cached by source SHA-256), runs one resident child process, and uses
-  silent permission checks (`AXIsProcessTrusted()`,
+  `native/macos_ax_helper.swift`): `stop` revokes session state and the machine
+  lease immediately without blocking on driver I/O, then runs bounded input
+  release (`release_inputs()`) with lock-free helper reset fallback if wedged.
+  On macOS, `MacOSDesktopDriver` lazily compiles the self-contained Swift AX/CG
+  helper into `<state_dir>/bin/looper-desktop-helper` (`0700`, cached by source
+  SHA-256 with symlink hardening and atomic replace), runs one resident child
+  process with bounded IPC deadlines and drained stderr, and uses silent
+  permission checks (`AXIsProcessTrusted()`,
   `CGPreflightScreenCaptureAccess()`) without triggering TCC prompts.
 - **Typed Tools and Standalone CLI** (`tools.py`, `cli_commands.py`,
-  `looper/cli.py`): `desktop_tools_for(caller)` exposes the 12 typed `desktop_*`
-  tools with untrusted content fencing (`[UNTRUSTED DESKTOP CONTENT app=...
-  at=...]`), parameter- and `observation_id`-bound confirmations, and the active
+  `looper/cli.py`): `desktop_tools_for(caller)` exposes the 11 model-callable
+  typed `desktop_*` tools with strict argument validation, untrusted content
+  fencing (`[UNTRUSTED DESKTOP CONTENT app=... at=...]`), and the active
   indicator `正在使用你的桌面` only when both switches are on and the caller is
   the Default Manager on an operator-present web/DM turn or a `TaskManager` in
   `direct` mode on an operator-initiated task (`revoke_on_background(session)`
-  immediately stops and revokes access when leaving `direct` mode). The
-  operator-only `looper desktop-service` subcommand provides `serve`, `status`,
-  `stop`, and `print-launchd-plist` (all refused inside a task Manager).
+  immediately stops and revokes access when leaving `direct` mode). Models
+  cannot self-grant apps or self-confirm actions: `desktop_grant_app` and
+  activating/secure/foreground actions return `needs_confirmation`, and only
+  host-level operator callbacks (`grant_app_as_operator`,
+  `confirm_pending_action`) execute approval. The operator-only
+  `looper desktop-service` subcommand provides `serve` (refusing non-socket
+  paths and handling `SIGUSR1` emergency stops), `status`, `stop` (signaling
+  the live daemon PID), and `print-launchd-plist` (all refused inside a task
+  Manager).
