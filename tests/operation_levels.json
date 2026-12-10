@@ -114,6 +114,8 @@
  "host_admission.update": "inside",
  "idle_check_settings.get": "inside",
  "idle_check_settings.update": "inside",
+ "inbound_coalesce.get": "inside",
+ "inbound_coalesce.update": "inside",
  "installs.create": "inside",
  "installs.delete": "inside",
  "installs.project": "inside",
@@ -529,5 +531,8 @@
  "tasks.task_manager_profile_get": "inside",
  "tasks.task_manager_profile_set": "inside",
  "tasks.task_manager_branch_set": "inside",
- "tasks.task_manager_ref_report_resolve": "inside"
+ "tasks.task_manager_ref_report_resolve": "inside",
+ "intents.research": "inside",
+ "intents.research_settings_get": "inside",
+ "intents.research_settings_put": "inside"
 }

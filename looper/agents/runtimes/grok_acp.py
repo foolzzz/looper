@@ -119,6 +119,8 @@ class AcpLaunch:
     agent: str | None = None  # the agent definition that replaces Grok's prompt
     max_turns: int = 0
     web_search: bool = True
+    # Whether the headless command trusted the checkout. Ordinary commands do; a research command does not.
+    trust: bool = True
 
 
 # The flags of the headless command that ACP has no use for (the prompt and the output format of a headless run),
@@ -149,13 +151,14 @@ def parse_command(base: list[str]) -> AcpLaunch:
     except ValueError:
         raise AcpUnavailable(f"--max-turns {values['--max-turns']!r} is not a number") from None
     return AcpLaunch(base[3], values.get("-m"), values.get("--effort"), values.get("--tools"), values.get("--agent"),
-                     max_turns, web_search="--disable-web-search" not in args)
+                     max_turns, web_search="--disable-web-search" not in args, trust="--trust" in args)
 
 
 def acp_argv(launch: AcpLaunch, home: Path, profile: Path | None) -> list[str]:
     """The ACP process's command: root flags (the project trusted, no update) before ``agent``, the agent's own
     flags (every tool without asking, the model, the effort, the profile) after it, then ``stdio``."""
-    return ["env", f"GROK_HOME={home}", f"HOME={home}", launch.executable, "--trust", "--no-auto-update",
+    return ["env", f"GROK_HOME={home}", f"HOME={home}", launch.executable,
+            *(["--trust"] if launch.trust else []), "--no-auto-update",
             *(["--disable-web-search"] if not launch.web_search else []),
             "agent", "--always-approve",
             *(["--agent-profile", str(profile)] if profile is not None else []),

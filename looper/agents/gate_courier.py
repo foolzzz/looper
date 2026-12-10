@@ -45,7 +45,7 @@ from typing import Any
 from ..db import activity as db_activity, proactive_deliveries as db_deliveries, tasks as db_tasks
 from .supervisor import cancel_tasks
 from ..db import user_gates as db_user_gates
-from . import card_actions, chat_settings, proactive_delivery as delivery, turn_metrics
+from . import card_actions, chat_settings, proactive_delivery as delivery, research, turn_metrics
 from .channels.base import PostReceipt
 from .gate_service import GateChat, _offered, dashboard_target, gate_chat, task_dashboard_chat
 from .links import task_link
@@ -227,6 +227,15 @@ class GateCourier:
                 held.add(row["step_id"])
         return len(rows)
 
+    async def _research_task(self, task_id: str) -> bool:
+        """Whether the stored task only reads and reports. A row that cannot be read is treated as ordinary."""
+        try:
+            task = await db_tasks.get_task(task_id)
+        except Exception:
+            logger.warning("gate courier: cannot read whether task %s is a research task", task_id, exc_info=True)
+            return False
+        return research.is_research(task)
+
     async def _handle(self, row: Mapping[str, Any], dashboard: GateChat | None) -> bool:
         """Post one message and note what that did; False when it waits for its next try."""
         dashboard_thread = (await task_dashboard_chat(row["task_id"])
@@ -243,6 +252,9 @@ class GateCourier:
         text = message_text(row, chat, dashboard_url=self._dashboard_url) if chat is not None else None
         stale = text is not None and MessageKind(row["kind"]) in WHILE_WAITING and not GateState(row["state"]).waiting
         if chat is None or text is None or stale:
+            await db_user_gates.record_post(row["id"], row["task_id"], "none")
+            return True
+        if chat.in_group and await self._research_task(row["task_id"]):
             await db_user_gates.record_post(row["id"], row["task_id"], "none")
             return True
         decided = await self._decide(row, chat)

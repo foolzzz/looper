@@ -32,7 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from .. import admission, attempts, step_workspaces, task_workspaces
+from .. import admission, attempts, research, step_workspaces, task_workspaces
 from ..room import remove_run_sessions
 from ..kept_run import AdoptResult, RunHold
 from ..broadcast import Broadcaster
@@ -106,6 +106,8 @@ class Task:
     origin_thread: str = ""
     # The original chat/message for progress, independent of the task's end-notice recipient.
     origin_reply_route: dict[str, Any] | None = None
+    # The research marker when the task only reads and reports (``tasks.research``); None for an ordinary task.
+    research: dict[str, Any] | None = None
     run_no: int | None = None
 
     @classmethod
@@ -128,6 +130,7 @@ class Task:
             manager_id=row.get("manager_id") or "manager",
             origin_thread=row.get("origin_thread") or "",
             origin_reply_route=row.get("origin_reply_route"),
+            research=row.get("research") if isinstance(row.get("research"), dict) else None,
             run_no=row.get("run_no"),
         )
 
@@ -883,6 +886,8 @@ class TaskRouter:
         other. The Manager sends it behind the task's progress. ``branch_line``: where a worktree task's work is."""
         channel = notify_channel(task.origin_channel_id)
         if channel is None or task.notify is None:
+            return None
+        if task.notify.group and research.is_research({"research": task.research}):
             return None
         name = db_tasks.task_name(title=task.title, goal_id=task.goal_id, requirement=task.requirement,
                                   task_id=task.task_id)

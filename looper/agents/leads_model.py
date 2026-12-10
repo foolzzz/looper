@@ -45,6 +45,7 @@ class IntentVia(StrEnum):
     SUBSCRIPTION = "subscription"
     FOLLOWED_GROUP = "followed_group"
     ON_REQUEST = "on_request"
+    LEAD = "lead"  # made by the operator's request to research a message lead (``intents.research``)
 
 
 class SearchMode(StrEnum):
