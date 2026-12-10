@@ -220,7 +220,7 @@ class TestEnvironment:
         monkeypatch.setenv("TZ", "Asia/Shanghai")
         launch = Launch(replace(
             resolve("worker", {(Layer.SYSTEM, None): LayerValues(env=(("TZ", "UTC"), ("LANG", "C.UTF-8")))}),
-            profile=builtin_resolved_profile()), use_id="task_manager")
+            profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
         env = launch.environment()
         assert "LOOPER_SERVER_ONLY" not in env
         assert (env["TZ"], env["LANG"]) == ("UTC", "C.UTF-8")
@@ -231,10 +231,10 @@ class TestEnvironment:
         # A profile without agent teams still gets an explicit child environment; the built-in profile
         # adds its agent teams variable.
         monkeypatch.delenv(AGENT_TEAMS, raising=False)
-        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}), use_id="task_manager")
-        marked = {child_env.AGENT_RUN_ENV: "agent"}
+        plain = Launch(resolve("worker", {(Layer.SYSTEM, None): LayerValues(profile=_profile("opus"))}), role=AgentType.TASK_MANAGER, use_id="task_manager")
+        marked = {child_env.AGENT_RUN_ENV: "task_manager"}
         assert plain.environment() == {**child_env.inherited(), **marked} and plain.env_sha256 is None
-        assert Launch(_builtin_settings(), use_id="task_manager").environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
+        assert Launch(_builtin_settings(), role=AgentType.TASK_MANAGER, use_id="task_manager").environment() == {**child_env.inherited(), AGENT_TEAMS: "1", **marked}
         assert Launch(_builtin_settings(), role=AgentType.WORKER, use_id="worker").environment()[child_env.AGENT_RUN_ENV] == "worker"
 
 
@@ -270,7 +270,7 @@ class TestRecord:
                   (Layer.PROJECT, None): LayerValues(run_budget_usd=0.5),
                   (Layer.ROLE_PROJECT, AgentType.WORKER): LayerValues(harness_prompt="H", env=(("LANG", "C"),))}
         settings = resolve("worker", layers, "proj-a")
-        launch = Launch(settings, use_id="task_manager")
+        launch = Launch(settings, role=AgentType.TASK_MANAGER, use_id="task_manager")
         record = launch.record()
         assert record["model_choice"] == {"model": "sonnet", "source": "role", "effort": "high"}
         assert record["profile"] == {"id": "agent-sonnet", "name": "claude-code/sonnet", "model": "sonnet",
@@ -291,7 +291,7 @@ class TestRecord:
         from looper.agents.claude_cli import permission_args
 
         # It has agent teams, which keep SendMessage.
-        launch = Launch(_builtin_settings(), use_id="task_manager")
+        launch = Launch(_builtin_settings(), role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert launch.args() == [*permission_args(), "--disallowedTools", "ListAgents", "--model", "opus",
                                  *TEAMMATE_MODE_ARGS]
         assert launch.record() == {
@@ -404,11 +404,16 @@ class _Layers:
 
 @pytest.fixture
 def layers(monkeypatch: pytest.MonkeyPatch) -> _Layers:
-    from looper.db import agent_setting_layers, profile_registry, projects
+    from looper.db import agent_setting_layers, model_use_profiles, profile_registry, projects
 
     table = _Layers()
     monkeypatch.setattr(agent_setting_layers, "list_layers", table.list_layers)
     monkeypatch.setattr(agent_setting_layers, "put_layer", table.put_layer)
+
+    async def no_pins(**_: Any) -> dict[str, str]:
+        return {}
+
+    monkeypatch.setattr(model_use_profiles, "selections", no_pins)
 
     async def get_profile(profile_id: str, **_: Any) -> dict[str, Any] | None:
         return _row(PROFILES[profile_id]) if profile_id in PROFILES else None
@@ -667,7 +672,7 @@ def test_shared_defaults_save_returns_warning_for_no_tools_uses_instead_of_block
     from unittest.mock import AsyncMock
     from dataclasses import replace
     from looper.agents import agent_settings, model_uses
-    from looper.db import agent_setting_layers, profile_registry
+    from looper.db import agent_setting_layers, model_use_profiles, profile_registry
 
     base = _profile("gpt-5")
     codex_profile = replace(
@@ -682,6 +687,7 @@ def test_shared_defaults_save_returns_warning_for_no_tools_uses_instead_of_block
     monkeypatch.setattr(profile_registry, "get_profile", AsyncMock(return_value={"id": "agent-codex"}))
     monkeypatch.setattr(model_uses, "_parse_profile", lambda _row: codex_profile)
     monkeypatch.setattr(agent_setting_layers, "list_layers", AsyncMock(side_effect=lambda _pid: list(fake_layers)))
+    monkeypatch.setattr(model_use_profiles, "selections", AsyncMock(return_value={}))
 
     warnings = asyncio.run(agent_settings._system_use_warnings({"profile_id": "agent-codex"}))
     assert len(warnings) == 1

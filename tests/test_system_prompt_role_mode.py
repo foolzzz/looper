@@ -108,7 +108,10 @@ RUNTIMES = ["claude-code", "codex", "grok", "omp"]
 @pytest.mark.parametrize("runtime_type", RUNTIMES)
 def test_a_launch_without_a_role_appends_on_every_runtime(runtime_type: str) -> None:
     profile = _with_runtime(runtime_type)
-    assert Launch(AgentSettings(profile=profile, system_prompt_mode=REPLACE), use_id="task_manager").system_prompt_mode is APPEND
+    launch = Launch(AgentSettings(profile=profile, system_prompt_mode=REPLACE), role=AgentType.TASK_MANAGER,
+                    use_id="task_manager")
+    object.__setattr__(launch, "role", None)
+    assert launch.system_prompt_mode is APPEND
 
 
 def test_a_runtime_that_cannot_replace_appends(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,8 +135,11 @@ def test_every_other_claude_code_launch_appends(kind: str) -> None:
 
     role = {"worker": AgentType.WORKER, "reviewer": AgentType.REVIEWER}.get(kind.split("-")[-1])
     layers = _task_role_layers(role) if kind.startswith("task-role") and role else {}
-    launch = Launch(replace(resolve(role, layers), profile=builtin_resolved_profile()), role=role,
+    launch = Launch(replace(resolve(role, layers), profile=builtin_resolved_profile()),
+                    role=role or AgentType.TASK_MANAGER,
                     access=Access.CONSULT if kind.startswith("consult") else None, use_id=launch_use_id(role))
+    if role is None:
+        object.__setattr__(launch, "role", None)
     runtime = adapter("claude-code")
     command = runtime.run_command(runtime.default_executable, cwd=Path("."), prompt_file=Path("prompt.md"),
                                   launch=launch)

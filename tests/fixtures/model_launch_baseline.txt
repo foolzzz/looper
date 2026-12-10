@@ -24,7 +24,7 @@ looper/agents/chat_router_role.py	run	0	load_agent_settings	chat_router
 looper/agents/chat_router_role.py	run	0	model_call.call	chat_router
 looper/agents/consult.py	ConsultService._consult	0	load_agent_settings	consult
 looper/agents/consult.py	ConsultService._execute	0	single_run.run_once	consult
-looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,processor.subscription
+looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,processor.extraction,processor.subscription
 looper/agents/extraction.py	execute.run	0	model_call.call	processor.extraction,processor.intent_recognition
 looper/agents/intent_recognition.py	IntentRecognitions._run.run	0	model_call.call	processor.intent_recognition
 looper/agents/leads_check.py	check	0	model_call.call	leads_check

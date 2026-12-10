@@ -519,7 +519,7 @@ class TaskManagerAgent:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.") from exc
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
-            run = Launch(settings=settings, library=library, role=None, use_id="task_manager",
+            run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=Access.FULL if direct else Access.READ_ONLY, tool_hook=hook)
             if direct:
                 allowed = task_conversations_settings.manager_mcp()

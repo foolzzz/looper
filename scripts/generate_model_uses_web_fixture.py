@@ -31,7 +31,7 @@ def render_fixture() -> str:
     lines.append("  readonly role: string;")
     lines.append("  readonly group: string;")
     lines.append(
-        '  readonly follows: "manager" | "previous_session" | "seat" | "planner" | null;'
+        '  readonly follows: "manager" | "previous_session" | "seat" | "planner" | "active_profile_catalog" | null;'
     )
     lines.append('  readonly setting_scope: "role" | "use" | "follow";')
     lines.append("}")

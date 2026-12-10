@@ -751,7 +751,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
               type="button"
               onClick={clearGroup}
               aria-label={`Show all tasks, not only ${group.label.toLowerCase()}`}
-              className="flex h-6 w-6 items-center justify-center rounded-sm hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex h-6 w-6 items-center justify-center rounded-sm hover:bg-primary/20 pointer-coarse:min-h-11 pointer-coarse:min-w-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -764,20 +764,20 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
               type="button"
               onClick={clearSchedule}
               aria-label={`Show all tasks, not only those of the schedule ${scheduleName}`}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm hover:bg-primary/20 pointer-coarse:min-h-11 pointer-coarse:min-w-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </span>
         )}
         <label
-          className={`inline-flex min-h-8 items-center gap-2 text-xs font-medium pointer-coarse:min-h-11 ${
+          className={`inline-flex min-h-8 items-center gap-2 text-xs font-medium pointer-coarse:min-h-11 pointer-coarse:px-2 ${
             scheduleFilter ? "text-muted-foreground/60" : "cursor-pointer text-foreground"
           }`}
         >
           <input
             type="checkbox"
-            className="h-4 w-4 accent-primary"
+            className="h-4 w-4 accent-primary pointer-coarse:h-5 pointer-coarse:w-5"
             checked={hideScheduled}
             disabled={!!scheduleFilter}
             onChange={(e) => setHideScheduled(e.target.checked)}
@@ -800,7 +800,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 type="button"
                 aria-pressed={pressed}
                 onClick={() => (f === "all" ? setStatuses([]) : toggleStatus(f))}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 ${
                   pressed
                     ? "bg-primary text-primary-foreground"
                     : "bg-muted text-muted-foreground hover:text-foreground"
@@ -827,7 +827,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
           </p>
           <a
             href={`#projects/${selectedProject.project_id}`}
-            className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             Project page
             <ArrowRight className="h-3 w-3" aria-hidden="true" />

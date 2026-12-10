@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import chat_scopes as scopes, runtimes
-from looper.agents.agent_settings import Access, AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, Access, AgentSettings, Launch
 from looper.agents.managers_api import ManagerTools, TaskPolicy, TaskScope
 from looper.agents.profile_registry import builtin_resolved_profile
 
@@ -250,7 +250,7 @@ def test_runtime_launch_modes(runtime):
     if PLATFORM not in runtime.launch_modes:
         profile = builtin_resolved_profile()
         profile = replace(profile, runtime=replace(profile.runtime, type=runtime.type), agent_teams=False)
-        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS, use_id="task_manager")
+        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS, role=AgentType.TASK_MANAGER, use_id="task_manager")
         with pytest.raises(runtimes.RuntimeUnsupported, match="cannot restrict a routed Manager session"):
             launch.args()
 

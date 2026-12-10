@@ -805,6 +805,7 @@ async def load_agent_settings(
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, profile_source: Layer | None = None, wait: bool = True,
     schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
+    use_id: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -815,7 +816,7 @@ async def load_agent_settings(
     profile that schedule chose for it. ``profile_id`` pins an existing run's
     recorded profile when adopting it, ahead of the current selection. Views pass ``wait=False`` to use cached
     login checks; launches wait for a current answer by default. ``static`` reports only ``profile_problem``
-    after the layers and the memory_retro rule resolve: it does not start a login check, read an API key or
+    after the layers resolve: it does not start a login check, read an API key or
     refresh prices, and it ignores ``wait``."""
     from ..db import agent_setting_layers, profile_registry
 
@@ -838,8 +839,34 @@ async def load_agent_settings(
         return replace(resolve(role, {}, project_id), profile=builtin_resolved_profile(),
                        error=f"cannot read the agent settings ({type(exc).__name__})")
     settings = resolve(role, index_layers(rows, project_id), project_id)
-    if AgentType(role) is AgentType.MEMORY_RETRO and settings.profile_source is Layer.BUILTIN and profile_id is None:
-        return replace(settings, profile_error="memory_retro requires an explicit profile in Settings → Roles")
+    use_override_applied = False
+    if (profile_id is None and use_id is not None and AgentType(role) is AgentType.PROCESSOR
+            and settings.profile_source in (Layer.BUILTIN, Layer.SYSTEM, Layer.ROLE)):
+        from ..db import model_use_profiles
+        from .model_uses import PROCESSOR_USES
+
+        if use_id in PROCESSOR_USES:
+            try:
+                override_id = await model_use_profiles.selected(use_id)
+            except Exception as exc:
+                return replace(settings, error=f"cannot read model use override ({type(exc).__name__})")
+            if override_id is not None:
+                row = await profile_registry.get_profile(override_id)
+                if row is None:
+                    return replace(settings, profile_error=f"the {use_id} Agent Profile {override_id!r} no longer exists")
+                try:
+                    stored = _stored_profile(row)
+                except RegistryError as exc:
+                    return replace(settings, profile_error=str(exc))
+                settings = replace(
+                    settings,
+                    profile=stored,
+                    profile_source=Layer.ROLE,
+                    profile_chosen_by=None,
+                    profile_error=None,
+                    pricing_catalog=(),
+                )
+                use_override_applied = True
     if profile_id is not None:
         row = await profile_registry.get_profile(profile_id)
         if row is None:
@@ -855,6 +882,8 @@ async def load_agent_settings(
             profile_error=None,
             pricing_catalog=(),
         )
+    elif use_override_applied:
+        pass
     elif settings.profile_source is Layer.BUILTIN and AgentType(role) in (*SPAWN_ROLES, AgentType.EXPLORER,
                                                                       AgentType.TASK_MANAGER):
         # A spawned role's own built-in profile, seeded with the schema; without it the role does not run (another
@@ -1610,7 +1639,7 @@ async def _system_use_warnings(values: Mapping[str, Any]) -> list[dict[str, Any]
     """
     if not values.get("profile_id"):
         return []
-    from ..db import agent_setting_layers, profile_registry
+    from ..db import agent_setting_layers, model_use_profiles, profile_registry
     from .model_uses import REGISTRY, Incompatibility, Requirement, _parse_profile, incompatibilities
 
     # What depends on the provider's key, price list or switch is the launch's to say, not the profile's shape.
@@ -1622,6 +1651,7 @@ async def _system_use_warnings(values: Mapping[str, Any]) -> list[dict[str, Any]
     if profile is None:
         return []  # ``_check_profile`` already refused an unregistered or unreadable one
     layers = index_layers(await agent_setting_layers.list_layers(None), None)
+    pins = await model_use_profiles.selections()
     blocking: dict[str, tuple[Incompatibility, ...]] = {}
     no_tools_affected: dict[str, tuple[Incompatibility, ...]] = {}
     for use in REGISTRY:
@@ -1631,6 +1661,8 @@ async def _system_use_warnings(values: Mapping[str, Any]) -> list[dict[str, Any]
                 or use.role in (AgentType.EXPLORER, AgentType.TASK_MANAGER, *TOOL_ROLES)):
             continue  # a tool role's default is already checked by ``_check_profile``
         if layers.get((Layer.ROLE, use.role), EMPTY_LAYER).profile is not None:
+            continue
+        if use.independent and use.id in pins:
             continue
         reasons = tuple(reason for reason in incompatibilities(use, profile) if reason not in _LAUNCH_ONLY)
         if not reasons:

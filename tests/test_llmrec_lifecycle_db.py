@@ -19,6 +19,7 @@ from looper.agents.llmrec.control import ProxyControl
 from looper.db import llm_records
 from tests.db_support import DSN, run_db
 from tests.fake_model_api import FakeModelAPI, ResponseScript
+from looper.agents.agent_settings import AgentType
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -187,7 +188,7 @@ def test_kept_outdated_proxy_replaced_with_gateway_disabled(tmp_path, monkeypatc
                 "id": "msg_test", "type": "message", "role": "assistant", "content": [],
                 "usage": {"input_tokens": 1, "output_tokens": 0}}}, {"type": "message_stop"}])
             async with FakeModelAPI([script]) as upstream:
-                launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
+                launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
                 monkeypatch.setattr(type(launch.runtime), "llmrec_upstream", lambda self, launch: upstream.base_url)
                 attached = await adopted.attach(launch, agent_id="new-worker", task_id=None)
                 assert isinstance(attached.llmrec, LlmrecRoute)
@@ -494,7 +495,7 @@ def test_held_stream_survives_control_plane_adoption_and_keeps_record(tmp_path, 
 def test_credentials_in_upstream_never_start_proxy(tmp_path, monkeypatch, upstream):
     from looper.agents.agent_settings import Launch
 
-    launch = Launch(use_id="task_manager")
+    launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
     monkeypatch.setattr(type(launch.runtime), "llmrec_upstream", lambda self, launch: upstream)
     control = ProxyControl(tmp_path, DSN, enabled=True, include_oauth=True)
     async def run():
@@ -507,7 +508,7 @@ def test_credentials_in_upstream_never_start_proxy(tmp_path, monkeypatch, upstre
 def test_kept_proxy_route_format_mismatch_skips_new_launch(tmp_path, monkeypatch, short_checks):
     from looper.agents.agent_settings import Launch
 
-    launch = Launch(use_id="task_manager")
+    launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
     monkeypatch.setattr(type(launch.runtime), "llmrec_upstream", lambda self, launch: "https://model.invalid")
     async def run():
         control = ProxyControl(tmp_path, DSN, enabled=True, include_oauth=True)
@@ -530,7 +531,7 @@ def test_attach_filesystem_races_bypass_without_affecting_launch(tmp_path, monke
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     control = ProxyControl(tmp_path, DSN, enabled=True, include_oauth=True)
     monkeypatch.setattr(module, "_control", control)
     monkeypatch.setattr(type(launch.runtime), "llmrec_upstream", lambda self, launch: "https://model.invalid")

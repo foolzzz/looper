@@ -32,7 +32,7 @@ def _priced_launch() -> Any:
                             base_url="https://example.invalid/anthropic", api_key="test-key",
                             catalog=(CatalogModel("m-main", input_usd_per_mtok=2.0, output_usd_per_mtok=10.0),))
     runtime = RuntimeSpec("rt-claude-code", "claude-code", "claude-code", "", adapter("claude-code").capabilities)
-    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")), use_id="task_manager")
+    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _builtin_launch(**fields: Any) -> Any:
@@ -40,6 +40,7 @@ def _builtin_launch(**fields: Any) -> Any:
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
+    fields.setdefault("role", AgentType.TASK_MANAGER)
     return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
@@ -953,7 +954,7 @@ class TestPermissionArgs:
 
         assert "EnterWorktree" in _denied(read_only_args(AgentLibrary(), cwd=tmp_path))
 
-    @pytest.mark.parametrize("role", [None, AgentType.MANAGER, AgentType.WORKER, AgentType.REVIEWER])
+    @pytest.mark.parametrize("role", [AgentType.TASK_MANAGER, AgentType.MANAGER, AgentType.WORKER, AgentType.REVIEWER])
     def test_every_launch_but_a_planners_carries_them_with_and_without_a_library(
         self, tmp_path: Path, role: AgentType | None,
     ) -> None:
@@ -1189,8 +1190,8 @@ def _denied(args: list[str]) -> list[str]:
 
 class TestOtherSessions:
     @pytest.mark.parametrize(("role", "teams", "consult", "peer_tools"), [
-        (None, False, False, ["ListAgents", "SendMessage"]),
-        (None, True, False, ["ListAgents"]),
+        (AgentType.TASK_MANAGER, False, False, ["ListAgents", "SendMessage"]),
+        (AgentType.TASK_MANAGER, True, False, ["ListAgents"]),
         (AgentType.MANAGER, False, False, ["ListAgents", "SendMessage"]),
         (AgentType.MANAGER, True, False, ["ListAgents"]),
         (AgentType.WORKER, False, False, ["ListAgents", "SendMessage"]),

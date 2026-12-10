@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.room import MemberKind, RoomService, Seat
 from looper.agents.runtimes import ADAPTERS, Capability
 from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
@@ -29,7 +29,7 @@ def test_room_read_crossing_last_tool_result_preserves_report_and_unread(
     if runtime_type.endswith("-runner"):
         adapter = PiRunnerRuntime(None, pi=None) if kind == "pi" else DshRunnerRuntime(None, dsh=None)
         monkeypatch.setitem(ADAPTERS, kind, adapter)
-    launch = Launch(use_id="task_manager")
+    launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
     runtime = replace(launch.profile.runtime, type=kind, capabilities=ADAPTERS[kind].capabilities | {Capability.STEER})
     launch = replace(launch, settings=replace(launch.settings, profile=replace(launch.profile, runtime=runtime)))
 

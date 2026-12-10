@@ -30,6 +30,7 @@ from ..runtimes import InProcessTools, ReadOnly, RuntimeUnsupported
 from ..runtimes.runner.bridge import RpcFailure
 from ..runtimes.runner.protocol import ProtocolError as RunnerProtocolError
 from ..user_gates import GateState, MessageRole, conclusion_text, resolved
+from . import manager_routing
 from .plan_view import render as render_plan_view
 from .planner_protocol import (
     ChatAction,
@@ -399,11 +400,18 @@ async def ask_gate(
             return output
 
     async def run_side_turn(turn_text: str) -> str:
-        # Same account slot as a main [GATE] exchange. timeout_seconds starts only after the slot is held, so a
-        # frozen window does not consume the model limit. Each repair turn takes the slot again.
+        # Same account slot as a main [GATE] exchange, followed by a bounded resident slot on every turn so the
+        # provider -> resident lock order stays consistent across repair turns. timeout_seconds starts only after
+        # both slots are held.
         async def admitted(agent, text, process, limit, *, maintenance=False, **kwargs):
+            from .manager import TurnFailed
+
             del agent, process, limit, maintenance, kwargs
-            return await _one_gate_turn(text)
+            try:
+                async with manager_routing.pool.side_run_slot(side_label):
+                    return await _one_gate_turn(text)
+            except TurnFailed as exc:
+                raise PlannerTurnError(f"gate side-run could not acquire a resident slot: {exc.error}") from None
 
         return await turn_admission.admitted_planner_exchange(admitted)(planner, turn_text, process, limit)
 

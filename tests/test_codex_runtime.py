@@ -58,7 +58,7 @@ def _launch(*, executable: str = "codex", library: AgentLibrary | None = None,
                                    RuntimeSpec("rt-codex", "codex", "codex", executable, CODEX.capabilities),
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(),
-                  knowledge or AgentKnowledge(), use_id="task_manager")
+                  knowledge or AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 # --- Events ---
@@ -191,9 +191,9 @@ def _prompt_file(root: Path, text: str = "LOOPER PROMPT: the contract comes last
 
 @pytest.mark.parametrize(("role", "consult", "approved"), [
     (AgentType.PLANNER, False, True),
-    (None, False, False),
+    (AgentType.TASK_MANAGER, False, False),
     (AgentType.WORKER, False, False),
-    (None, True, False),
+    (AgentType.TASK_MANAGER, True, False),
     (AgentType.WORKER, True, False),
 ])
 def test_only_a_planner_approves_every_mcp_server(
@@ -213,7 +213,7 @@ def test_only_a_planner_approves_every_mcp_server(
             assert "default_tools_approval_mode" not in server
 
 
-@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.WORKER, None])
+@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.WORKER, AgentType.TASK_MANAGER])
 def test_only_a_planner_keeps_the_read_only_sandbox_when_resumed(
     tmp_path: Path, role: AgentType | None,
 ) -> None:

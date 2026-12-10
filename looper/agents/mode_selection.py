@@ -24,7 +24,7 @@ _USES_BY_ID = {use.id: use for use in REGISTRY}
 def _target_use_id(use_id: str, role: AgentType | str | None = None) -> str | None:
     """Resolve a registered use_id to the settable mode-assignment key, or None if exempt/unknown."""
     use = _USES_BY_ID.get(use_id)
-    if use is None or use.follows is Follows.PREVIOUS_SESSION:
+    if use is None or use.follows in (Follows.PREVIOUS_SESSION, Follows.ACTIVE_PROFILE_CATALOG):
         return None
     if use.follows is Follows.SEAT:
         seat = role.value if isinstance(role, AgentType) else role
