@@ -1,0 +1,1520 @@
+"""Vendor-neutral ACP v1 stdio resident session engine and per-turn fallback wrapper.
+
+One long-lived ACP v1 stdio process (``AcpResidentSession``) serves multiple
+turns for a Manager or Planner:
+
+- **Launch**: a runtime's ``parse_resident`` callback turns the logical
+  ``resident_command`` (plus optional ``resume_args``) into an
+  ``AcpResidentSpec`` naming the ACP process ``argv``, model, MCP servers,
+  additional directories, permission policy, prompt file, and hooks.
+- **Session lifecycle**: ``initialize`` (``protocolVersion: 1``) ->
+  ``session/new`` or, for a saved session id, ``session/load`` -> optional
+  ``session/set_model``. On the first turn of a newly created session,
+  ``prompt_file`` is read verbatim off the event loop (``file_io.read_bytes``)
+  and sent as the first text part ahead of the user prompt; subsequent turns
+  and resumed sessions send only the user prompt.
+- **Permissions**: unless ``auto_approve_all`` is set, every
+  ``session/request_permission`` is checked against ``READ_ONLY_KINDS`` (for
+  read-only sessions such as Planner) or ``FULL_KINDS`` (for full sessions),
+  recording denials. Unsupported server-to-client requests (``fs/write_text_file``,
+  ``terminal/*``, etc.) are refused and recorded.
+- **Cancellation**: ``interrupt()`` and ``run_turn(..., cancel=...)`` send
+  JSON-RPC ``session/cancel`` with a bounded ``CANCEL_GRACE_SEC`` wait
+  (``StopMethod.CANCEL`` if the turn ends in time, keeping the process and
+  session alive; ``proc_tree.end`` and ``StopMethod.KILL`` if it hangs).
+- **Fallback**: ``FallbackAcpResidentSession`` wraps an ``AcpResidentSession``
+  with a ``PerTurnSession`` fallback. Any ``AcpUnavailable`` raised before turn
+  output is emitted switches cleanly to the per-turn session and emits the
+  ``system/transport`` event so owners can rebind their bridge.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import json
+import logging
+import math
+import shutil
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .. import file_io, proc_tree
+from ..run_usage import Usage, run_usage
+from .per_turn import PerTurnSession, stderr_tail
+
+if TYPE_CHECKING:
+    from ..claude_cli import CapStop, ResidentTurn
+    from ..run_usage import Price
+    from . import StopMethod
+    from .cancel import TurnCancel
+
+logger = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 1
+INIT_TIMEOUT_SEC = 30.0
+SETUP_TIMEOUT_SEC = 60.0
+CANCEL_GRACE_SEC = 5.0
+_EXIT_POLL_SEC = 0.2
+_DENIED_INPUT_CHARS = 500
+_ERROR_CHARS = 300
+
+# ACP ToolKind values. Read-only sessions may only read and search: an execute
+# request cannot be proved read-only from its display text.
+READ_ONLY_KINDS = frozenset({"read", "search"})
+# Full-access sessions permit standard file/command/fetch/MCP ("other") kinds.
+# Unknown or missing kinds are always refused.
+FULL_KINDS = frozenset({"read", "search", "edit", "delete", "move", "execute", "fetch", "other"})
+
+_STOP_ERRORS = {
+    "cancelled": "the turn was cancelled",
+    "max_tokens": "the model ran out of output tokens",
+    "max_turn_requests": "the turn went over its model request limit",
+    "refusal": "the model refused the request",
+}
+_USER_STOP: dict[str, Any] = {"looper": "user stop"}
+_UPDATE = "session/update"
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _cancelled(result: dict[str, Any]) -> dict[str, Any]:
+    """Mark ``result`` as ended by user cancellation, preserving spent usage."""
+    return {
+        **result,
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "stop_reason": "cancelled",
+        "errors": [_STOP_ERRORS["cancelled"]],
+    }
+
+
+class AcpUnavailable(Exception):
+    """ACP cannot serve this launch or session; callers with a fallback may run per turn."""
+
+
+class SessionGone(Exception):
+    """``session/load`` reported that the saved session no longer exists."""
+
+
+class AcpError(Exception):
+    """A JSON-RPC 2.0 error response from the ACP server."""
+
+    def __init__(self, method: str, error: Any) -> None:
+        code = error.get("code") if isinstance(error, Mapping) else None
+        super().__init__(f"{method} failed (code {code if isinstance(code, int) else 'unknown'})")
+        self.method = method
+        self.error = error
+
+
+class _SetupFatalError(Exception):
+    """A setup-stage JSON-RPC failure (e.g. auth/quota/model error) that should report as a turn error."""
+
+    def __init__(self, method: str, response: Mapping[str, Any], extra: Mapping[str, Any]) -> None:
+        super().__init__(f"{method} failed")
+        self.method = method
+        self.response = response
+        self.extra = dict(extra)
+
+
+def _is_missing_session(error: Any, spec: AcpResidentSpec) -> bool:
+    """Whether a ``session/load`` error means the session does not exist."""
+    if spec.is_missing_session is not None and spec.is_missing_session(error):
+        return True
+    if not isinstance(error, Mapping):
+        return False
+    # ACP v1 ResourceNotFound (-32002), used by agy acp and standard ACP v1 servers.
+    if type(error.get("code")) is int and error.get("code") == -32002:
+        return True
+    # Grok ACP uses -32603 with data.code == "FS_NOT_FOUND".
+    data = error.get("data")
+    return isinstance(data, Mapping) and data.get("code") == "FS_NOT_FOUND"
+
+
+def _error_message(response: Mapping[str, Any], method: str, runtime_name: str) -> str:
+    from ..log_redaction import redact
+
+    error = response.get("error")
+    text = error.get("message") if isinstance(error, Mapping) else None
+    text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
+    return f"{runtime_name} {method} failed: {text}"
+
+
+@dataclass(frozen=True)
+class AcpResidentSpec:
+    """Adapter-produced configuration for one ACP v1 stdio resident session."""
+
+    argv: Sequence[str]
+    runtime_name: str
+    executable: str = ""
+    session_id: str | None = None
+    model: str | None = None
+    set_model: bool = False
+    prompt_file: Path | None = None
+    mcp_servers: tuple[Mapping[str, Any], ...] = ()
+    pass_mcp_on_load: bool = True
+    directories: tuple[str, ...] = ()
+    require_additional_dirs: bool = False
+    read_only: bool = False
+    auto_approve_all: bool = False
+    max_turns: int = 0
+    api_key_source: str = "oauth"
+    permission_mode: str | None = None
+    prepare: Callable[[], None] | None = None
+    is_missing_session: Callable[[Any], bool] | None = None
+    on_error_hook: Callable[[Mapping[str, Any], str], dict[str, Any]] | None = None
+    on_success_hook: Callable[[], None] | None = None
+    on_new_session: Callable[[str], None] | None = None
+
+    @property
+    def resolved_executable(self) -> str:
+        return self.executable or (self.argv[0] if self.argv else "")
+
+    @property
+    def resolved_permission_mode(self) -> str:
+        if self.permission_mode is not None:
+            return self.permission_mode
+        return "default" if self.read_only else "bypassPermissions"
+
+
+def _invoke_parser(
+    parser: Callable[..., AcpResidentSpec],
+    command: list[str],
+    *,
+    label: str,
+    cwd: str,
+    env: Mapping[str, str] | None,
+) -> AcpResidentSpec:
+    """Call ``parser`` with ``(command)`` or ``(command, label=..., cwd=..., env=...)`` based on its signature."""
+    sig = inspect.signature(parser)
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    for name, value in (("label", label), ("cwd", cwd), ("env", env)):
+        if has_var_kw or name in params:
+            kwargs[name] = value
+    return parser(command, **kwargs)
+
+
+# --- Turn event translation ---
+
+
+class AcpResidentTurn:
+    """Translate one ACP v1 ``session/prompt`` turn into Looper's internal stream-json events."""
+
+    def __init__(
+        self,
+        *,
+        runtime_name: str,
+        model: str | None,
+        session_id: str,
+        api_key_source: str = "oauth",
+        permission_mode: str = "bypassPermissions",
+    ) -> None:
+        self.runtime_name = runtime_name
+        self.model = model
+        self.session_id = session_id
+        self.api_key_source = api_key_source
+        self.permission_mode = permission_mode
+        self.responses = 0
+        self.final_text = ""
+        self._blocks: list[dict[str, Any]] = []
+        self._open: tuple[str, list[str]] | None = None
+        self._tools: set[str] = set()
+        self._messages = 0
+        self._runtime_usd: float | None = None
+
+    def init(self, *, cwd: str) -> dict[str, Any]:
+        return {
+            "type": "system",
+            "subtype": "init",
+            "session_id": self.session_id,
+            "model": self.model,
+            "cwd": cwd,
+            "apiKeySource": self.api_key_source,
+            "permissionMode": self.permission_mode,
+            "runtime": self.runtime_name,
+            "transport": "acp",
+        }
+
+    def feed(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Translate one ``session/update`` notification into internal events."""
+        if message.get("method") != _UPDATE:
+            return []
+        params = message.get("params")
+        update = params.get("update") if isinstance(params, Mapping) else None
+        kind = update.get("sessionUpdate") if isinstance(update, Mapping) else None
+        if not isinstance(update, Mapping) or not isinstance(kind, str):
+            return []
+        if kind in {"agent_message_chunk", "agent_thought_chunk"}:
+            content = update.get("content")
+            text = (
+                content.get("text")
+                if isinstance(content, Mapping) and content.get("type", "text") == "text"
+                else None
+            )
+            if isinstance(text, str) and text:
+                self._stream_text("text" if kind == "agent_message_chunk" else "thinking", text)
+            return []
+        if kind in {"tool_call", "tool_call_update"}:
+            ident = update.get("toolCallId")
+            if not isinstance(ident, str) or not ident:
+                return []
+            events: list[dict[str, Any]] = []
+            if ident not in self._tools:
+                self._tools.add(ident)
+                self._tool_call(update, ident)
+                events.extend(self._flush())
+                self.responses += 1
+            if update.get("status") in {"completed", "failed"}:
+                events.extend(self._tool_result(update, ident))
+            return events
+        if kind == "usage_update":
+            # usage_update measures context window size, not billable tokens.
+            # Keep USD cost only as informational metadata when explicitly reported.
+            cost = update.get("cost")
+            amount = cost.get("amount") if isinstance(cost, Mapping) else None
+            if (
+                isinstance(cost, Mapping)
+                and cost.get("currency") == "USD"
+                and isinstance(amount, (int, float))
+                and not isinstance(amount, bool)
+                and math.isfinite(amount)
+                and amount >= 0
+            ):
+                self._runtime_usd = float(amount)
+        return []
+
+    def _stream_text(self, kind: str, text: str) -> None:
+        if self._open is not None and self._open[0] != kind:
+            self._close()
+        if self._open is None:
+            self._open = (kind, [])
+        self._open[1].append(text)
+
+    def _close(self) -> None:
+        if self._open is not None:
+            kind, parts = self._open
+            self._blocks.append({"type": kind, kind: "".join(parts)})
+            self._open = None
+
+    def _tool_call(self, update: Mapping[str, Any], ident: str) -> None:
+        self._close()
+        raw = update.get("rawInput")
+        call_input = dict(raw) if isinstance(raw, Mapping) else ({"value": raw} if raw is not None else {})
+        name = str(update.get("title") or update.get("kind") or f"{self.runtime_name} tool")
+        self._blocks.append({"type": "tool_use", "id": ident, "name": name, "input": call_input})
+
+    def _tool_result(self, update: Mapping[str, Any], ident: str) -> list[dict[str, Any]]:
+        events = self._flush()
+        parts: list[str] = []
+        for block in update.get("content") or []:
+            content = block.get("content") if isinstance(block, Mapping) else None
+            if (
+                isinstance(content, Mapping)
+                and content.get("type", "text") == "text"
+                and isinstance(content.get("text"), str)
+            ):
+                parts.append(content["text"])
+        if not parts and "rawOutput" in update:
+            raw = update["rawOutput"]
+            parts.append(json.dumps(raw, ensure_ascii=False, default=str) if not isinstance(raw, str) else raw)
+        event = {
+            "type": "user",
+            "session_id": self.session_id,
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": ident,
+                        "content": "\n".join(parts),
+                        "is_error": update.get("status") == "failed",
+                    }
+                ],
+            },
+        }
+        return [*events, event]
+
+    def _flush(self) -> list[dict[str, Any]]:
+        self._close()
+        if not self._blocks:
+            return []
+        blocks, self._blocks = self._blocks, []
+        has_calls = any(block["type"] == "tool_use" for block in blocks)
+        if not has_calls:
+            self.final_text = "".join(block["text"] for block in blocks if block["type"] == "text")
+        message: dict[str, Any] = {
+            "id": f"msg_{self._messages}",
+            "type": "message",
+            "role": "assistant",
+            "model": self.model,
+            "content": blocks,
+            "stop_reason": "tool_use" if has_calls else "end_turn",
+            "stop_sequence": None,
+        }
+        self._messages += 1
+        return [
+            {
+                "type": "assistant",
+                "message": message,
+                "parent_tool_use_id": None,
+                "session_id": self.session_id,
+            }
+        ]
+
+    def finish(
+        self,
+        response: Mapping[str, Any] | None,
+        *,
+        duration_ms: int,
+        stop: str | None = None,
+        denials: Sequence[dict[str, str]] = (),
+        extra_error_fields: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Flush pending assistant blocks and build the turn's final ``result`` event."""
+        events = self._flush()
+        result = response.get("result") if isinstance(response, Mapping) else None
+        error = response.get("error") if isinstance(response, Mapping) else None
+        usage: Mapping[str, Any] = {}
+        if isinstance(result, Mapping):
+            if isinstance(result.get("usage"), Mapping):
+                usage = result["usage"]
+            elif isinstance(result.get("_meta"), Mapping) and isinstance(result["_meta"].get("usage"), Mapping):
+                usage = result["_meta"]["usage"]
+        reason = stop or (result.get("stopReason") if isinstance(result, Mapping) else None)
+        event: dict[str, Any] = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": duration_ms,
+            "result": self.final_text,
+            "stop_reason": reason,
+            "session_id": self.session_id,
+        }
+        if error is not None or reason != "end_turn":
+            event.update(
+                subtype="error_max_turns" if stop == "max_turns" else "error_during_execution",
+                is_error=True,
+            )
+            if error is not None and isinstance(response, Mapping):
+                default_error = _error_message(response, "session/prompt", self.runtime_name)
+            else:
+                default_error = _STOP_ERRORS.get(str(reason)) or f"the turn ended with stop reason {reason!r}"
+            event["errors"] = [default_error]
+            if extra_error_fields:
+                event.update(extra_error_fields)
+
+        cached_write = (
+            _count(usage.get("cachedWriteTokens"))
+            if "cachedWriteTokens" in usage
+            else _count(usage.get("cacheCreationTokens"))
+        )
+        tokens = {
+            "inputTokens": _count(usage.get("inputTokens")),
+            "outputTokens": _count(usage.get("outputTokens")) + _count(usage.get("thoughtTokens")),
+            "cacheReadInputTokens": _count(usage.get("cachedReadTokens")),
+            "cacheCreationInputTokens": cached_write,
+        }
+        has_tokens = bool(usage) and any(tokens.values())
+        event["usage_complete"] = has_tokens
+        if has_tokens:
+            event["usage"] = {
+                "input_tokens": tokens["inputTokens"],
+                "output_tokens": tokens["outputTokens"],
+                "cache_read_input_tokens": tokens["cacheReadInputTokens"],
+                "cache_creation_input_tokens": tokens["cacheCreationInputTokens"],
+            }
+            event["modelUsage"] = {self.model or self.runtime_name: tokens}
+        if self._runtime_usd is not None:
+            event["runtime_reported_usd"] = self._runtime_usd
+        if denials:
+            event["permission_denials"] = list(denials)
+        return [*events, event]
+
+
+# --- Resident ACP v1 session ---
+
+
+class AcpResidentSession:
+    """One persistent ACP v1 stdio process serving multiple Manager or Planner turns."""
+
+    def __init__(
+        self,
+        *,
+        label: str,
+        runtime_label: str,
+        parse_resident: Callable[..., AcpResidentSpec],
+        propagate_unavailable: bool = False,
+    ) -> None:
+        self._label = label
+        self.runtime_label = runtime_label
+        self._parse_resident = parse_resident
+        self._propagate_unavailable = propagate_unavailable
+        self._command: list[str] = []
+        self._spec: AcpResidentSpec | None = None
+        self._signature: Any = None
+        self._cwd = ""
+        self._env: dict[str, str] | None = None
+        self._session: str | None = None
+        self._ended = False
+        self._totals = Usage()
+        self._price: Price | None = None
+        self._autonomous: Callable[[Any], Awaitable[Any]] | None = None
+        # Process and JSON-RPC state.
+        self._process: asyncio.subprocess.Process | None = None
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._stderr: asyncio.Task[str] | None = None
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._inbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._requests = 0
+        self._prompt_id: int | None = None
+        self._turn_cancel: TurnCancel | None = None
+        self._done: asyncio.Future[StopMethod] | None = None
+        self._interrupting: asyncio.Task[None] | None = None
+        self._tree: proc_tree.TurnTree | None = None
+        self._readying = False
+        self._writing: asyncio.Future[None] | None = None
+        self._active = False
+        self._new_session = False
+        self._can_load = False
+        self._can_add_directories = False
+        self._denials: list[dict[str, str]] = []
+
+    # --- ResidentSession properties ---
+
+    @property
+    def label(self) -> str:
+        return self._label
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session
+
+    @property
+    def shares_bridge(self) -> bool:
+        return True
+
+    @property
+    def can_interrupt(self) -> bool:
+        return True
+
+    @property
+    def started(self) -> bool:
+        return bool(self._command)
+
+    @property
+    def idle(self) -> bool:
+        # ACP v1 has no background-work quiescence acknowledgement.
+        return False
+
+    @property
+    def command(self) -> list[str]:
+        return self._command
+
+    @property
+    def pid(self) -> int | None:
+        return self._process.pid if self._process is not None and self._process.returncode is None else None
+
+    @property
+    def totals(self) -> Usage:
+        return self._totals
+
+    @property
+    def transport(self) -> str:
+        return "acp"
+
+    def stale(self, signature: Any) -> bool:
+        return self.started and (self._ended or self._signature != signature)
+
+    # --- Lifecycle ---
+
+    async def start(
+        self,
+        command: list[str],
+        *,
+        cwd: str,
+        signature: Any,
+        env: dict[str, str] | None = None,
+        totals: Usage | None = None,
+        autonomous: Callable[[Any], Awaitable[Any]] | None = None,
+        price: Price | None = None,
+    ) -> None:
+        """Record the launch configuration without spawning yet; raises ``OSError`` if executable is missing."""
+        parsed = await asyncio.to_thread(
+            _invoke_parser, self._parse_resident, list(command), label=self._label, cwd=cwd, env=env
+        )
+        executable = parsed.resolved_executable
+        if not executable or shutil.which(executable) is None:
+            raise OSError(f"{executable!r} was not found")
+        if self._process is not None:
+            await self._end_process()
+        self._command = list(command)
+        self._spec = parsed
+        self._signature = signature
+        self._cwd = cwd
+        self._env = env
+        self._session = parsed.session_id
+        self._ended = False
+        self._active = False
+        self._new_session = False
+        self._denials = []
+        self._totals = totals or Usage()
+        self._price = price
+        self._autonomous = autonomous
+
+    async def try_stop_if_idle(self) -> bool:
+        return False
+
+    async def stop(self, *, kill: bool = False) -> None:
+        """Stop the ACP process and forget the session configuration."""
+        del kill
+        await self._end_process()
+        self._command = []
+        self._spec = None
+        self._signature = None
+        self._session = None
+        self._ended = False
+        self._denials = []
+        logger.info("%s stopped its %s ACP session", self._label, self.runtime_label)
+
+    # --- Process & JSON-RPC transport ---
+
+    async def _spawn(self) -> None:
+        assert self._spec is not None
+        if self._spec.prepare is not None:
+            await asyncio.to_thread(self._spec.prepare)
+        self._inbox = asyncio.Queue()
+        process = await proc_tree.spawn(
+            *self._spec.argv,
+            cwd=self._cwd,
+            env=self._env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._process = process
+        self._active = False
+        self._tree = proc_tree.track(process, label=self._label)
+        self._tree.start_ticker()
+        assert process.stdout is not None
+        inbox = self._inbox
+        self._tasks = [
+            asyncio.create_task(self._read(process.stdout)),
+            asyncio.create_task(self._watch(process, inbox)),
+        ]
+        self._stderr = asyncio.create_task(stderr_tail(process.stderr))
+        logger.info("%s started a %s ACP process (pid=%s)", self._label, self.runtime_label, process.pid)
+
+    async def _end_process(self) -> None:
+        process, self._process, self._active = self._process, None, False
+        tree, self._tree = self._tree, None
+        tasks, self._tasks = self._tasks, []
+        stderr, self._stderr = self._stderr, None
+        if process is not None:
+            if tree is not None:
+                await tree.end()
+            else:
+                await proc_tree.end(process, label=self._label)
+        for task in (*tasks, *([stderr] if stderr is not None else [])):
+            task.cancel()
+        await asyncio.gather(*tasks, *([stderr] if stderr is not None else []), return_exceptions=True)
+        self._fail_pending(ConnectionError(f"the {self.runtime_label} ACP process ended"))
+
+    def _fail_pending(self, error: Exception) -> None:
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_exception(error)
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        process = self._process
+        if process is None or process.stdin is None or process.returncode is not None:
+            raise ConnectionError(f"the {self.runtime_label} ACP process is not running")
+        try:
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n")
+            await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            raise ConnectionError(f"the {self.runtime_label} ACP process closed its input") from exc
+
+    async def _request(self, method: str, params: dict[str, Any], *, timeout: float) -> Any:
+        self._requests += 1
+        number = self._requests
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[number] = future
+        try:
+            await self._send({"id": number, "method": method, "params": params})
+            async with asyncio.timeout(timeout):
+                response = await future
+        finally:
+            self._pending.pop(number, None)
+        if "error" in response:
+            raise AcpError(method, response["error"])
+        return response.get("result")
+
+    async def _read(self, stdout: asyncio.StreamReader) -> None:
+        from ..claude_cli import iter_lines
+
+        try:
+            async for raw in iter_lines(stdout):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    message = None
+                if (
+                    not isinstance(message, dict)
+                    or message.get("jsonrpc") != "2.0"
+                    or not isinstance(message.get("id", 0), (int, str))
+                    or isinstance(message.get("id"), bool)
+                ):
+                    logger.warning(
+                        "%s: %s wrote a non-JSON-RPC line (%d bytes)",
+                        self._label,
+                        self.runtime_label,
+                        len(raw),
+                    )
+                    continue
+                await self._route(message)
+        finally:
+            self._inbox.put_nowait(None)
+            self._fail_pending(ConnectionError(f"the {self.runtime_label} ACP process ended"))
+
+    async def _watch(self, process: asyncio.subprocess.Process, inbox: asyncio.Queue[dict[str, Any] | None]) -> None:
+        while process.returncode is None:
+            await asyncio.sleep(_EXIT_POLL_SEC)
+        inbox.put_nowait(None)
+
+    async def _route(self, message: dict[str, Any]) -> None:
+        method, ident = message.get("method"), message.get("id")
+        if method is None:
+            if ("result" in message) == ("error" in message):
+                logger.warning(
+                    "%s: %s wrote a response with %s",
+                    self._label,
+                    self.runtime_label,
+                    "both result and error" if "result" in message else "neither",
+                )
+                return
+            if self._prompt_id is not None and ident == self._prompt_id:
+                self._inbox.put_nowait(message)
+            elif isinstance(ident, int) and (future := self._pending.get(ident)) is not None and not future.done():
+                future.set_result(message)
+            return
+        if ident is not None:
+            if method == "session/request_permission":
+                await self._handle_permission(message)
+            else:
+                await self._refuse_client_request(message)
+            return
+        params = message.get("params")
+        if method == _UPDATE and isinstance(params, dict) and params.get("sessionId") == self._session:
+            self._inbox.put_nowait(message)
+
+    async def _handle_permission(self, message: Mapping[str, Any]) -> None:
+        from ..log_redaction import redact
+
+        assert self._spec is not None
+        params = message.get("params")
+        params = params if isinstance(params, Mapping) else {}
+        tool = params.get("toolCall")
+        tool = tool if isinstance(tool, Mapping) else {}
+        options = params.get("options")
+        options = options if isinstance(options, list) else []
+        kind = tool.get("kind")
+        session_matches = self._session is not None and params.get("sessionId") == self._session
+        if self._spec.auto_approve_all:
+            allowed = session_matches
+        else:
+            allowed_kinds = READ_ONLY_KINDS if self._spec.read_only else FULL_KINDS
+            allowed = session_matches and isinstance(kind, str) and kind in allowed_kinds
+        wanted = ("allow_once", "allow_always") if (allowed and self._spec.auto_approve_all) else (
+            ("allow_once",) if allowed else ("reject_once",)
+        )
+        chosen: str | None = None
+        for want in wanted:
+            chosen = next(
+                (
+                    option["optionId"]
+                    for option in options
+                    if isinstance(option, Mapping)
+                    and option.get("kind") == want
+                    and isinstance(option.get("optionId"), str)
+                ),
+                None,
+            )
+            if chosen is not None:
+                break
+        outcome = {"outcome": "selected", "optionId": chosen} if chosen is not None else {"outcome": "cancelled"}
+        if not allowed or chosen is None:
+            raw = redact(json.dumps(tool.get("rawInput"), ensure_ascii=False, default=str))
+            self._denials.append(
+                {
+                    "tool": kind if isinstance(kind, str) and kind else "unknown",
+                    "input": raw[:_DENIED_INPUT_CHARS],
+                }
+            )
+        with contextlib.suppress(ConnectionError):
+            await self._send({"id": message["id"], "result": {"outcome": outcome}})
+
+    async def _refuse_client_request(self, message: Mapping[str, Any]) -> None:
+        assert self._spec is not None
+        method = str(message.get("method"))
+        writing = method == "fs/write_text_file" or method.startswith("terminal/")
+        self._denials.append({"tool": method, "input": "unsupported client request"})
+        with contextlib.suppress(ConnectionError):
+            await self._send(
+                {
+                    "id": message["id"],
+                    "error": {
+                        "code": -32000 if writing else -32601,
+                        "message": f"{self._spec.runtime_name} client request denied",
+                    },
+                }
+            )
+
+    def _classify_error(self, response: Mapping[str, Any], method: str) -> dict[str, Any]:
+        assert self._spec is not None
+        if self._spec.on_error_hook is not None:
+            return dict(self._spec.on_error_hook(response, method) or {})
+        return {}
+
+    async def _ensure(self) -> None:
+        """Ensure a running, initialized ACP process holding the session."""
+        assert self._spec is not None
+        spec = self._spec
+        if self._process is None or self._process.returncode is not None or not self._active:
+            if self._process is None or self._process.returncode is not None:
+                await self._end_process()
+                await self._spawn()
+                if self._turn_cancel is not None and self._turn_cancel.requested:
+                    raise ConnectionError("the user stopped the turn")
+            try:
+                init = await self._request(
+                    "initialize",
+                    {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "looper", "version": "1"},
+                    },
+                    timeout=INIT_TIMEOUT_SEC,
+                )
+            except AcpError as exc:
+                extra = self._classify_error({"error": exc.error}, "initialize")
+                if extra.get("login_required") or extra.get("api_error_status") == 429:
+                    raise _SetupFatalError("initialize", {"error": exc.error}, extra) from None
+                raise AcpUnavailable(f"initialize failed: {exc}{await self._stderr_note()}") from None
+            except (ConnectionError, TimeoutError) as exc:
+                raise AcpUnavailable(
+                    f"initialize failed: {exc or type(exc).__name__}{await self._stderr_note()}"
+                ) from None
+
+            if (
+                not isinstance(init, Mapping)
+                or type(init.get("protocolVersion")) is not int
+                or init.get("protocolVersion") != PROTOCOL_VERSION
+            ):
+                raise AcpUnavailable(f"{self.runtime_label} does not speak ACP protocol version {PROTOCOL_VERSION}")
+
+            capabilities = init.get("agentCapabilities")
+            sessions = capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
+            self._can_load = bool(
+                isinstance(capabilities, Mapping)
+                and (capabilities.get("loadSession") or (isinstance(sessions, Mapping) and "load" in sessions))
+            )
+            self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
+            if spec.directories and spec.require_additional_dirs and not self._can_add_directories:
+                raise AcpUnavailable(
+                    f"{spec.runtime_name} does not accept additional directories, which this session needs"
+                )
+
+            mcp_servers = [dict(server) for server in spec.mcp_servers]
+            is_new = False
+            if self._session:
+                if not self._can_load:
+                    raise AcpUnavailable(f"{self.runtime_label} does not load sessions (loadSession)")
+                session = self._session
+                load_params: dict[str, Any] = {
+                    "sessionId": session,
+                    "cwd": self._cwd,
+                    "mcpServers": mcp_servers if spec.pass_mcp_on_load else [],
+                }
+                if spec.directories and self._can_add_directories:
+                    load_params["additionalDirectories"] = list(spec.directories)
+                try:
+                    await self._request("session/load", load_params, timeout=SETUP_TIMEOUT_SEC)
+                except AcpError as exc:
+                    if _is_missing_session(exc.error, spec):
+                        raise SessionGone(str(exc)) from None
+                    extra = self._classify_error({"error": exc.error}, "session/load")
+                    if extra.get("login_required") or extra.get("api_error_status") == 429:
+                        raise _SetupFatalError("session/load", {"error": exc.error}, extra) from None
+                    raise AcpUnavailable(f"session/load failed: {exc}") from None
+            else:
+                new_params: dict[str, Any] = {"cwd": self._cwd, "mcpServers": mcp_servers}
+                if spec.directories and self._can_add_directories:
+                    new_params["additionalDirectories"] = list(spec.directories)
+                try:
+                    created = await self._request("session/new", new_params, timeout=SETUP_TIMEOUT_SEC)
+                except AcpError as exc:
+                    extra = self._classify_error({"error": exc.error}, "session/new")
+                    raise _SetupFatalError("session/new", {"error": exc.error}, extra) from None
+                created_id = created.get("sessionId") if isinstance(created, Mapping) else None
+                if not isinstance(created_id, str) or not created_id:
+                    raise AcpUnavailable("session/new returned no session id")
+                session = created_id
+                is_new = True
+
+            if spec.set_model and spec.model:
+                try:
+                    await self._request(
+                        "session/set_model",
+                        {"sessionId": session, "modelId": spec.model},
+                        timeout=SETUP_TIMEOUT_SEC,
+                    )
+                except AcpError as exc:
+                    extra = self._classify_error({"error": exc.error}, "session/set_model")
+                    raise _SetupFatalError("session/set_model", {"error": exc.error}, extra) from None
+
+            self._session = session
+            self._new_session = is_new
+            self._active = True
+
+    async def _stderr_note(self) -> str:
+        process, stderr = self._process, self._stderr
+        if process is None or stderr is None or process.returncode is None:
+            return ""
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(2):
+                return f" (stderr: {len((await asyncio.shield(stderr)).strip())} bytes)"
+        return ""
+
+    # --- Turn execution & cancellation ---
+
+    async def run_turn(
+        self,
+        text: str,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        tag: Any = None,
+        stop: Callable[[], CapStop | None] | None = None,
+        cancel: TurnCancel | None = None,
+    ) -> ResidentTurn:
+        from ..claude_cli import ResidentTurn, user_stop_result
+        from . import StopMethod
+        from .cancel import TurnCancel
+
+        del tag
+        assert self.started and self._spec is not None
+        cancel = cancel or TurnCancel.never()
+        if cancel.requested:
+            return ResidentTurn(
+                user_stop_result(),
+                session_started=False,
+                usage=Usage(),
+                stopped=StopMethod.KILL,
+                prompt_sent=False,
+            )
+        self._turn_cancel, self._interrupting = cancel, None
+        self._done = asyncio.get_running_loop().create_future()
+        self._readying = True
+        unregister = cancel.on_request(self._on_stop)
+        turn: ResidentTurn | None = None
+        try:
+            turn = await self._run_turn(text, on_event, stop=stop, cancel=cancel)
+            await self._settle_stop()
+            return turn
+        finally:
+            unregister()
+            self._readying = False
+            done, self._done = self._done, None
+            self._turn_cancel, self._interrupting = None, None
+            if done is not None and not done.done():
+                done.set_result(turn.stopped if turn is not None and turn.stopped else StopMethod.KILL)
+
+    def _stop_bound(self) -> float:
+        return CANCEL_GRACE_SEC + proc_tree.TERM_GRACE_SEC + proc_tree.REAP_SEC
+
+    async def _settle_stop(self) -> None:
+        task = self._interrupting
+        if task is not None:
+            await asyncio.wait({task}, timeout=self._stop_bound())
+
+    def _on_stop(self) -> None:
+        if self._interrupting is not None:
+            return
+        if self._readying:
+            self._interrupting = asyncio.ensure_future(self._end_process())
+        elif self._prompt_id is not None:
+            self._inbox.put_nowait(_USER_STOP)
+            writing, process = self._writing, self._process
+            if writing is not None and process is not None:
+                self._interrupting = asyncio.ensure_future(self._end_stuck(writing, process))
+
+    async def _end_stuck(self, writing: asyncio.Future[None], process: asyncio.subprocess.Process) -> None:
+        if not (await asyncio.wait({writing}, timeout=CANCEL_GRACE_SEC))[0] and self._process is process:
+            logger.warning(
+                "%s: %s took no prompt in %ss; ending its process",
+                self._label,
+                self.runtime_label,
+                CANCEL_GRACE_SEC,
+            )
+            await self._end_process()
+
+    def _setup_error_event(self, error_text: str, extra: Mapping[str, Any] = ()) -> dict[str, Any]:
+        denials, self._denials = self._denials, []
+        event: dict[str, Any] = {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "result": "",
+            "session_id": None,
+            "session_started": False,
+            "usage_complete": False,
+            "errors": [error_text],
+        }
+        if extra:
+            event.update(extra)
+        if denials:
+            event["permission_denials"] = denials
+        return event
+
+    async def _run_turn(
+        self,
+        text: str,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        stop: Callable[[], CapStop | None] | None,
+        cancel: TurnCancel,
+    ) -> ResidentTurn:
+        from ..claude_cli import ResidentTurn, user_stop_result
+        from . import StopMethod
+
+        assert self._spec is not None
+        self._denials = []
+        try:
+            await self._ensure()
+        except BaseException as exc:
+            if cancel.requested and isinstance(exc, Exception):
+                logger.info("%s: the user stopped the turn while %s readied its session", self._label, self.runtime_label)
+                await self._settle_stop()
+                await self._end_process()
+                return ResidentTurn(
+                    user_stop_result(),
+                    session_started=False,
+                    usage=Usage(),
+                    stopped=StopMethod.KILL,
+                    prompt_sent=False,
+                )
+            if isinstance(exc, AcpUnavailable):
+                if self._propagate_unavailable:
+                    await self._end_process()
+                    raise
+                code = await self._lost()
+                result = self._setup_error_event(str(exc))
+                await on_event(result)
+                return ResidentTurn(result, code, session_started=False, usage=Usage(), prompt_sent=False)
+            if isinstance(exc, SessionGone):
+                logger.warning("%s: %s no longer has session %s (%s)", self._label, self.runtime_label, self._session, exc)
+                self._ended = True
+                await self._end_process()
+                return ResidentTurn(None, 1, session_started=False)
+            if isinstance(exc, _SetupFatalError):
+                code = await self._lost()
+                default_error = _error_message(exc.response, exc.method, self._spec.runtime_name)
+                result = self._setup_error_event(default_error, exc.extra)
+                await on_event(result)
+                return ResidentTurn(result, code, session_started=False, usage=Usage(), prompt_sent=False)
+            if isinstance(exc, (AcpError, ConnectionError, TimeoutError)):
+                logger.warning("%s: %s could not start its session: %s", self._label, self.runtime_label, exc)
+                code = await self._lost()
+                return ResidentTurn(None, code, session_started=False)
+            self._ended = True
+            await self._end_process()
+            raise
+        return await self._prompt(text, on_event, stop, cancel)
+
+    async def _build_prompt_parts(self, text: str, *, new_session: bool) -> list[dict[str, str]]:
+        assert self._spec is not None
+        if new_session and self._spec.prompt_file is not None:
+            # Read verbatim without newline normalization via the dedicated async file IO pool.
+            contract = (await file_io.read_bytes(self._spec.prompt_file)).decode("utf-8")
+            return [{"type": "text", "text": contract}, {"type": "text", "text": text}]
+        return [{"type": "text", "text": text}]
+
+    async def _prompt(
+        self,
+        text: str,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        stop: Callable[[], CapStop | None] | None,
+        cancel: TurnCancel,
+    ) -> ResidentTurn:
+        from ..claude_cli import ResidentTurn, user_stop_result
+        from . import StopMethod
+
+        assert self._session is not None and self._spec is not None
+        spec = self._spec
+        session, new = self._session, self._new_session
+        while not self._inbox.empty():
+            self._inbox.get_nowait()
+        turn = AcpResidentTurn(
+            runtime_name=spec.runtime_name,
+            model=spec.model,
+            session_id=session,
+            api_key_source=spec.api_key_source,
+            permission_mode=spec.resolved_permission_mode,
+        )
+        if cancel.requested:
+            return ResidentTurn(
+                user_stop_result(),
+                session_started=True,
+                usage=Usage(),
+                stopped=StopMethod.KILL,
+                prompt_sent=False,
+            )
+        if stop is not None and (early := stop()) is not None:
+            await on_event(turn.init(cwd=self._cwd))
+            self._totals = self._totals.plus(early.usage)
+            return ResidentTurn(early.result_event, session_started=True, usage=early.usage)
+        try:
+            prompt_parts = await self._build_prompt_parts(text, new_session=new)
+        except (OSError, UnicodeError) as exc:
+            code = await self._lost()
+            if new:
+                self._session = None
+                self._new_session = False
+            error_result = self._setup_error_event(f"{spec.runtime_name} prompt_file is unreadable: {exc}")
+            await on_event(error_result)
+            return ResidentTurn(
+                error_result,
+                code if code is not None else 1,
+                session_started=False,
+                usage=Usage(),
+                prompt_sent=False,
+            )
+
+        started = time.monotonic()
+        if self._tree is not None:
+            self._tree.wake()
+        self._requests += 1
+        self._prompt_id = self._requests
+        self._readying = False
+        reason: str | None = None
+        capped: CapStop | None = None
+        user_stopped = False
+        answered = False
+        response: dict[str, Any] | None = None
+        try:
+            try:
+                self._writing = asyncio.ensure_future(
+                    self._send(
+                        {
+                            "id": self._prompt_id,
+                            "method": "session/prompt",
+                            "params": {"sessionId": session, "prompt": prompt_parts},
+                        }
+                    )
+                )
+                try:
+                    await self._writing
+                    cancel.sent()
+                    if new:
+                        self._new_session = False
+                except ConnectionError:
+                    if not cancel.requested:
+                        raise
+                    user_stopped = True
+                finally:
+                    self._writing = None
+                if not cancel.requested:
+                    await on_event(turn.init(cwd=self._cwd))
+                while not user_stopped:
+                    message = await self._inbox.get()
+                    if message is None:
+                        break
+                    if message is _USER_STOP:
+                        user_stopped = True
+                        response = await self._cancel(session)
+                        break
+                    if message.get("method") is None:
+                        response = message
+                        if cancel.requested:
+                            user_stopped = answered = True
+                        break
+                    if cancel.requested:
+                        user_stopped = True
+                        response = await self._cancel(session)
+                        break
+                    for event in turn.feed(message):
+                        if cancel.requested:
+                            break
+                        await on_event(event)
+                        if reason is None and stop is not None and (capped := stop()) is not None:
+                            reason = "cap"
+                    if cancel.requested:
+                        continue
+                    if reason is None and spec.max_turns and turn.responses > spec.max_turns:
+                        reason = "max_turns"
+                    if reason is not None:
+                        response = await self._cancel(session)
+                        break
+            except BaseException:
+                await self._abandon(session)
+                raise
+
+            sent = cancel.prompt_sent
+            if response is None:
+                code = await self._lost()
+                if user_stopped or cancel.requested:
+                    return ResidentTurn(
+                        user_stop_result(),
+                        code,
+                        session_started=True,
+                        usage=self._turn_usage(None),
+                        stopped=StopMethod.KILL,
+                        prompt_sent=sent,
+                    )
+                return ResidentTurn(
+                    None,
+                    code,
+                    session_started=True,
+                    usage=self._turn_usage(None),
+                    prompt_sent=sent,
+                )
+
+            elapsed = int((time.monotonic() - started) * 1000)
+            denials, self._denials = self._denials, []
+            extra_error = self._classify_error(response, "session/prompt") if "error" in response else None
+            events = turn.finish(
+                response,
+                duration_ms=elapsed,
+                stop="cancelled" if answered else ("max_turns" if reason == "max_turns" else None),
+                denials=denials,
+                extra_error_fields=extra_error,
+            )
+            for event in events[:-1]:
+                if cancel.requested:
+                    user_stopped = answered = True
+                    break
+                await on_event(event)
+                if capped is None and stop is not None and (capped := stop()) is not None:
+                    break
+            result = events[-1]
+            if new and spec.on_new_session is not None:
+                await asyncio.to_thread(spec.on_new_session, session)
+            if capped is not None:
+                self._totals = self._totals.plus(capped.usage)
+                return ResidentTurn(
+                    capped.result_event,
+                    session_started=True,
+                    usage=capped.usage,
+                    prompt_sent=sent,
+                    stopped=StopMethod.CANCEL if cancel.requested else None,
+                )
+            if cancel.requested and not user_stopped:
+                user_stopped = True
+            if user_stopped:
+                result = _cancelled(result)
+            elif not result.get("is_error") and spec.on_success_hook is not None:
+                spec.on_success_hook()
+            await on_event(result)
+            if cancel.requested and not user_stopped:
+                user_stopped, result = True, _cancelled(result)
+            return ResidentTurn(
+                result,
+                session_started=True,
+                usage=self._turn_usage(result),
+                prompt_sent=sent,
+                stopped=StopMethod.CANCEL if user_stopped else None,
+            )
+        finally:
+            self._prompt_id = None
+
+    async def interrupt(self) -> StopMethod | None:
+        from . import StopMethod
+
+        cancel, done = self._turn_cancel, self._done
+        if cancel is None or done is None:
+            return None
+        cancel.request()
+        try:
+            async with asyncio.timeout(self._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
+            logger.warning("%s: the stopped %s turn did not end in time", self._label, self.runtime_label)
+            return StopMethod.KILL
+        return done.result()
+
+    def _turn_usage(self, result_event: dict[str, Any] | None) -> Usage:
+        own = run_usage(result_event, price=self._price)
+        if result_event is not None:
+            self._totals = self._totals.plus(own)
+        return own
+
+    async def _cancel(self, session: str) -> dict[str, Any] | None:
+        try:
+            async with asyncio.timeout(CANCEL_GRACE_SEC):
+                with contextlib.suppress(ConnectionError):
+                    await self._send({"method": "session/cancel", "params": {"sessionId": session}})
+                while (message := await self._inbox.get()) is not None:
+                    if message is _USER_STOP:
+                        continue
+                    if message.get("method") is None and message.get("id") == self._prompt_id:
+                        return message
+        except TimeoutError:
+            logger.warning(
+                "%s: %s did not end a cancelled turn in %ss; ending its process",
+                self._label,
+                self.runtime_label,
+                CANCEL_GRACE_SEC,
+            )
+        await self._lost()
+        return None
+
+    async def _abandon(self, session: str) -> None:
+        self._denials = []
+        self._ended = False
+        if await self._cancel(session) is None:
+            self._ended = True
+
+    async def _lost(self) -> int | None:
+        process = self._process
+        if process is not None:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(1):
+                    await process.wait()
+        code = process.returncode if process is not None else None
+        errors = await self._stderr_note()
+        logger.warning("%s: the %s ACP turn ended without a result (exit code %s)%s", self._label, self.runtime_label, code, errors)
+        self._ended = True
+        await self._end_process()
+        return code
+
+
+# --- ACP-first -> PerTurnSession fallback wrapper ---
+
+
+class FallbackAcpResidentSession:
+    """ACP-first resident session that falls back cleanly to a ``PerTurnSession`` on ``AcpUnavailable``."""
+
+    def __init__(
+        self,
+        *,
+        label: str,
+        acp: AcpResidentSession,
+        fallback: PerTurnSession,
+        fallback_command: Callable[[list[str], str | None], list[str]] | None = None,
+    ) -> None:
+        self._label = label
+        self._acp = acp
+        self._acp._propagate_unavailable = True
+        self._fallback = fallback
+        self._fallback_command = fallback_command
+        self._fallback_active = False
+        self._command: list[str] = []
+        self._cwd = ""
+        self._signature: Any = None
+        self._env: dict[str, str] | None = None
+        self._totals = Usage()
+        self._autonomous: Callable[[Any], Awaitable[Any]] | None = None
+        self._price: Price | None = None
+        self._turn_cancel: TurnCancel | None = None
+        self._done: asyncio.Future[StopMethod] | None = None
+
+    @property
+    def label(self) -> str:
+        return self._label
+
+    @property
+    def shares_bridge(self) -> bool:
+        return self._fallback.shares_bridge if self._fallback_active else self._acp.shares_bridge
+
+    @property
+    def can_interrupt(self) -> bool:
+        return self._fallback.can_interrupt if self._fallback_active else self._acp.can_interrupt
+
+    @property
+    def started(self) -> bool:
+        return self._fallback.started if self._fallback_active else self._acp.started
+
+    @property
+    def idle(self) -> bool:
+        return self._fallback.idle if self._fallback_active else self._acp.idle
+
+    @property
+    def command(self) -> list[str]:
+        return self._fallback.command if self._fallback_active else self._acp.command
+
+    @property
+    def pid(self) -> int | None:
+        return self._fallback.pid if self._fallback_active else self._acp.pid
+
+    @property
+    def totals(self) -> Usage:
+        return self._fallback.totals if self._fallback_active else self._acp.totals
+
+    @property
+    def transport(self) -> str:
+        return "per-turn" if self._fallback_active else self._acp.transport
+
+    def stale(self, signature: Any) -> bool:
+        return self._fallback.stale(signature) if self._fallback_active else self._acp.stale(signature)
+
+    async def start(
+        self,
+        command: list[str],
+        *,
+        cwd: str,
+        signature: Any,
+        env: dict[str, str] | None = None,
+        totals: Usage | None = None,
+        autonomous: Callable[[Any], Awaitable[Any]] | None = None,
+        price: Price | None = None,
+    ) -> None:
+        if self._fallback_active or self._fallback.started:
+            await self._fallback.stop()
+        self._command = list(command)
+        self._cwd = cwd
+        self._signature = signature
+        self._env = env
+        self._totals = totals or Usage()
+        self._autonomous = autonomous
+        self._price = price
+        self._fallback_active = False
+        try:
+            await self._acp.start(
+                command,
+                cwd=cwd,
+                signature=signature,
+                env=env,
+                totals=totals,
+                autonomous=autonomous,
+                price=price,
+            )
+        except AcpUnavailable as exc:
+            await self._activate_fallback(str(exc))
+
+    async def _activate_fallback(self, reason: str) -> None:
+        logger.warning(
+            "%s: %s is not served over ACP (%s); falling back to per-turn execution",
+            self._label,
+            self._acp.runtime_label,
+            reason,
+        )
+        session_id = self._acp.session_id
+        totals = self._acp.totals if self._acp.started else self._totals
+        await self._acp.stop()
+        command = (
+            self._fallback_command(list(self._command), session_id)
+            if self._fallback_command is not None
+            else list(self._command)
+        )
+        await self._fallback.start(
+            command,
+            cwd=self._cwd,
+            signature=self._signature,
+            env=self._env,
+            totals=totals,
+            autonomous=self._autonomous,
+            price=self._price,
+        )
+        self._fallback_active = True
+
+    async def run_turn(
+        self,
+        text: str,
+        on_event: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        tag: Any = None,
+        stop: Callable[[], CapStop | None] | None = None,
+        cancel: TurnCancel | None = None,
+    ) -> ResidentTurn:
+        from ..claude_cli import ResidentTurn, user_stop_result
+        from . import StopMethod
+        from .cancel import TurnCancel
+
+        cancel = cancel or TurnCancel.never()
+        if cancel.requested:
+            return ResidentTurn(
+                user_stop_result(),
+                session_started=False,
+                usage=Usage(),
+                stopped=StopMethod.KILL,
+                prompt_sent=False,
+            )
+        self._turn_cancel = cancel
+        self._done = asyncio.get_running_loop().create_future()
+        turn: ResidentTurn | None = None
+        try:
+            if self._fallback_active:
+                turn = await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+            try:
+                turn = await self._acp.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+            except AcpUnavailable as exc:
+                await self._activate_fallback(str(exc))
+                if cancel.requested:
+                    turn = ResidentTurn(
+                        user_stop_result(),
+                        session_started=False,
+                        usage=Usage(),
+                        stopped=StopMethod.KILL,
+                        prompt_sent=False,
+                    )
+                    return turn
+                # Notify the owner so it can rebind the turn before the per-turn bridge calls tools.
+                await on_event({"type": "system", "subtype": "transport", "transport": self.transport})
+                if cancel.requested:
+                    turn = ResidentTurn(
+                        user_stop_result(),
+                        session_started=False,
+                        usage=Usage(),
+                        stopped=StopMethod.KILL,
+                        prompt_sent=False,
+                    )
+                    return turn
+                turn = await self._fallback.run_turn(text, on_event, tag=tag, stop=stop, cancel=cancel)
+                return turn
+        finally:
+            done, self._done = self._done, None
+            self._turn_cancel = None
+            if done is not None and not done.done():
+                done.set_result(turn.stopped if turn is not None and turn.stopped else StopMethod.KILL)
+
+    async def interrupt(self) -> StopMethod | None:
+        from . import StopMethod
+
+        cancel, done = self._turn_cancel, self._done
+        if cancel is None or done is None:
+            return None
+        cancel.request()
+        try:
+            async with asyncio.timeout(self._acp._stop_bound() + 1):
+                await asyncio.shield(done)
+        except TimeoutError:
+            logger.warning("%s: the stopped %s turn did not end in time", self._label, self._acp.runtime_label)
+            return StopMethod.KILL
+        return done.result()
+
+    async def try_stop_if_idle(self) -> bool:
+        if self._fallback_active:
+            return await self._fallback.try_stop_if_idle()
+        return await self._acp.try_stop_if_idle()
+
+    async def stop(self, *, kill: bool = False) -> None:
+        await self._acp.stop(kill=kill)
+        if self._fallback_active or self._fallback.started:
+            await self._fallback.stop(kill=kill)
+        self._fallback_active = False
+        self._command = []
+        self._signature = None

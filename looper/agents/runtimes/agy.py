@@ -1,15 +1,23 @@
-"""The Agy runtime: Google's ``agy`` CLI (Antigravity), a Worker or Reviewer run over its ACP server.
+"""The Agy runtime: Google's ``agy`` CLI (Antigravity) over its ACP v1 stdio server.
 
-The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
+Serves Worker and Reviewer single-shot runs (``agy_channel.AgyChannel``) and
+Manager and Planner multi-turn resident sessions (``acp_resident.AcpResidentSession``).
+The ACP channel was verified against agy 1.5.22 and resident session load/resume
+against agy 1.5.27. CI uses a stand-in ACP server.
 
 - **A run** is one ``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry`` process: ACP v1 on stdio, one session,
   one prompt (``agy_channel.AgyChannel``). The prompt is Looper's system prompt file, then the task, as two text
   parts: agy has no flag for a system prompt and no print-mode permission gate, so print mode is not used.
-- **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir``) instead of
+- **Resident sessions** keep one ``agy acp`` process alive across Manager or Planner turns using a persistent per-owner
+  private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (``owner_gemini_dir``), resuming saved sessions via
+  ``session/load`` and supporting interruption via ``session/cancel``.
+- **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir`` /
+  ``owner_gemini_dir``) instead of
   the operator's ``~/.gemini``, which holds the operator's MCP servers (the knowledge vault's among them), rules,
   skills and hooks. Measured: with it the operator's skills, MCP servers and rules do not load. What it does not
   cover is the project's own ``AGENTS.md``, ``.agents/skills`` and ``.agents/hooks.json``: agy loads them from the
-  work directory (the hooks run commands, and nothing switches them off), so ``run_command`` refuses to start a run
+  work directory (the hooks run commands, and nothing switches them off), so ``run_command`` and ``resident_command``
+  refuse to start a run
   when the work directory, an added directory, their descendants or a parent up to the repository root holds
   ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
 - **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
@@ -18,11 +26,12 @@ The ACP channel was verified against agy 1.5.22. CI uses a stand-in ACP server.
   (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
   sign-in notice come from ``agy_login``.
 - **Tools.** agy cannot be started without tools and has no allow-list of them, so the roles with no tool are not
-  served. Read-only and explore launches are refused too (``read_only`` is ``ReadOnly.CHECK`` and ``launch_args``
-  raises): agy's web tools cannot be switched off and hooks run commands without a request. Every tool call that
-  needs permission asks the client first (``agy_channel``): a full run is allowed the kinds in ``FULL_KINDS``;
-  anything else is refused and reported. The channel keeps its read-only gate (``READ_ONLY_KINDS``) as a second line.
-- **MCP servers** of the run go to ``session/new`` (never to a file); the operator's own never load.
+  served. Explorer, Consult and non-Planner read-only launches are refused (``read_only`` is ``ReadOnly.CHECK`` and
+  ``launch_args`` raises): agy's web tools cannot be switched off and hooks run commands without a request. Planner
+  resident sessions are served with ``workspace_hooks_refusal``, ACP ``READ_ONLY_KINDS`` gating on every
+  ``session/request_permission``, and the Planner's ``ReadOnly.CHECK`` workspace diff verification. Every tool call that
+  needs permission asks the client first: a full run is allowed ``FULL_KINDS``; anything else is refused and reported.
+- **MCP servers** of the run go to ``session/new`` / ``session/load`` (never to a file); the operator's own never load.
 """
 
 from __future__ import annotations
@@ -38,20 +47,23 @@ import time
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ... import child_env
 from ..chat_scopes import LaunchMode
-from . import instructions
+from . import agy_login, instructions
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-               ReadOnly, ReadOnlyNotEnforced, RunCost, RuntimeAdapter, RuntimeUnsupported)
+               ReadOnly, ReadOnlyNotEnforced, ResidentTransport, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
+from .per_turn import session_dir_name
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
     from ..failures import Evidence, Failure
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from ..run_usage import Usage
+    from .acp_resident import AcpResidentSession, AcpResidentSpec
     from .channel import RunChannel
 
 HOME_LAYOUT_ID = "agy-home-v1"
@@ -166,6 +178,108 @@ def write_gemini_dir(local: Path) -> Path:
     return home
 
 
+def owner_gemini_dir(local: Path, label: str) -> Path:
+    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
+
+    Preserves saved agy ACP conversations across turns and server restarts while ensuring
+    ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load.
+    """
+    sessions = local / "agy" / "sessions"
+    home = sessions / session_dir_name(label)
+    config = home / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    for directory in (sessions.parent, sessions, home, config):
+        os.chmod(directory, 0o700)
+    private = config / "mcp_config.json"
+    private.write_text(json.dumps({"mcpServers": {}}) + "\n", encoding="utf-8")
+    os.chmod(private, 0o600)
+    return home
+
+
+def parse_resident_command(
+    command: list[str],
+    *,
+    label: str,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> AcpResidentSpec:
+    """Parse ``AgyRuntime.resident_command`` (plus optional ``resume_args``) into an ``AcpResidentSpec``."""
+    from .acp_resident import AcpResidentSpec, AcpUnavailable
+    from .agy_channel import classify_acp_error
+
+    del cwd
+    if len(command) < 2 or command[1] != "acp":
+        raise ValueError("not an Agy resident command")
+    executable = command[0]
+    prompt_file: Path | None = None
+    model: str | None = None
+    mcp_config: str | None = None
+    directories: list[str] = []
+    read_only = False
+    max_turns = 0
+    session_id: str | None = None
+
+    args = command[2:]
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ARGV_TAIL:
+            i += 1
+        elif flag == "--read-only":
+            read_only = True
+            i += 1
+        elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume") and i + 1 < len(args):
+            value = args[i + 1]
+            if flag == "--prompt-file":
+                prompt_file = Path(value)
+            elif flag == "--model":
+                model = value
+            elif flag == "--mcp-config":
+                mcp_config = value
+            elif flag == "--add-dir":
+                directories.append(value)
+            elif flag == "--max-turns":
+                try:
+                    max_turns = int(value)
+                except ValueError:
+                    raise AcpUnavailable(f"--max-turns {value!r} is not a number") from None
+            elif flag == "--resume":
+                session_id = value
+            i += 2
+        else:
+            raise AcpUnavailable(f"unsupported Agy resident flag: {flag}")
+
+    if prompt_file is None:
+        raise ValueError("Agy resident command is missing --prompt-file")
+
+    local = _local_dir(prompt_file)
+    home = local / "agy" / "sessions" / session_dir_name(label)
+    visible = {**child_env.inherited(), **dict(env or {})}
+    servers, _ = acp_mcp_servers(SimpleNamespace(mcp_config=mcp_config), visible)
+    deduped_dirs = tuple(dict.fromkeys(directories))
+
+    return AcpResidentSpec(
+        argv=[executable, "acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *ARGV_TAIL],
+        runtime_name="agy",
+        executable=executable,
+        session_id=session_id,
+        model=model,
+        set_model=bool(model),
+        prompt_file=prompt_file,
+        mcp_servers=tuple(servers),
+        pass_mcp_on_load=True,
+        directories=deduped_dirs,
+        require_additional_dirs=bool(deduped_dirs),
+        read_only=read_only,
+        auto_approve_all=False,
+        max_turns=max_turns,
+        api_key_source="oauth",
+        prepare=lambda: owner_gemini_dir(local, label),
+        on_error_hook=classify_acp_error,
+        on_success_hook=agy_login.note_run_succeeded,
+    )
+
+
 def acp_mcp_servers(library: Any, visible: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """The run's MCP servers (its ``--mcp-config`` file, Claude Code's shape) as ACP ``McpServer`` objects, and the
     ones agy cannot be given. HTTP servers keep their URL and headers; stdio servers their command, arguments and
@@ -195,10 +309,20 @@ class AgyRuntime(RuntimeAdapter):
     type = "agy"
     label = "Agy"
     default_executable = DEFAULT_EXECUTABLE
-    # RUN: one ACP session. MCP: the run's servers go to session/new. ADD_DIRS: ACP additionalDirectories. Not
-    # claimed: steering, resident sessions and resume, mid-turn input, no-tool launches, structured output, plugins,
-    # compaction events and the runtime's own cost: none was measured or can be had.
-    capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.ADD_DIRS})
+    # RUN: one ACP session. RESIDENT_SESSION + RESUME: multi-turn ACP stdio process with persistent per-owner
+    # --gemini-dir and session/load. MCP: the run's servers go to session/new and session/load. ADD_DIRS: ACP
+    # additionalDirectories. Not claimed: steering, mid-turn input, no-tool launches, structured output, plugins,
+    # compaction events and the runtime's own cost.
+    capabilities = frozenset({
+        Capability.RUN,
+        Capability.RESIDENT_SESSION,
+        Capability.RESUME,
+        Capability.MCP,
+        Capability.ADD_DIRS,
+    })
+    resident_transport = ResidentTransport.ACP
+    can_interrupt = True
+    login_models = agy_login.SUGGESTED_MODELS
     # Looper's own platform tools are not passed through its MCP entry in a verified way yet: the full set only.
     launch_modes = frozenset({LaunchMode.FULL})
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
@@ -283,10 +407,40 @@ class AgyRuntime(RuntimeAdapter):
 
     def resident_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                          max_turns: int = 0) -> list[str]:
-        raise RuntimeUnsupported("Agy resident sessions are not supported")
+        """Deterministic logical command for an Agy ACP resident session (Manager or Planner).
+
+        Enforces provider binding, read-only restrictions (only Planner resident sessions are allowed
+        ``launch.read_only``), and ``workspace_hooks_refusal`` before any session directory is written.
+        """
+        from ..agent_settings import AgentType
+
+        if launch.no_tools:
+            raise RuntimeUnsupported("Agy cannot run without tools")
+        if launch.read_only and (launch.role is not AgentType.PLANNER or launch.explore or launch.consult):
+            raise ReadOnlyNotEnforced(
+                "Agy cannot keep a run read-only (its web tools cannot be turned off and workspace hooks run "
+                "commands without a permission request); use another runtime for read-only and explore launches"
+            )
+        self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
+        if refusal is not None:
+            raise refusal
+        directories = list(dict.fromkeys([*launch.knowledge.add_dirs, *launch.read_dirs]))
+        return [
+            executable,
+            "acp",
+            *ARGV_TAIL,
+            "--prompt-file",
+            str(prompt_file),
+            *(["--model", launch.model] if launch.model else []),
+            *(["--mcp-config", str(launch.library.mcp_config)] if launch.library.mcp_config else []),
+            *(arg for directory in directories for arg in ("--add-dir", directory)),
+            *(["--read-only"] if launch.read_only else []),
+            *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
+        ]
 
     def resume_args(self, session_id: str) -> list[str]:
-        raise RuntimeUnsupported("Agy resume is not supported")
+        return ["--resume", session_id]
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
@@ -310,8 +464,10 @@ class AgyRuntime(RuntimeAdapter):
                           directories=list(dict.fromkeys(directories)), read_only=launch.read_only,
                           run_dir=session_dir)
 
-    def resident_session(self, label: str):
-        raise RuntimeUnsupported("Agy resident sessions are not supported")
+    def resident_session(self, label: str) -> AcpResidentSession:
+        from .acp_resident import AcpResidentSession
+
+        return AcpResidentSession(label=label, runtime_label=self.label, parse_resident=parse_resident_command)
 
     async def write_turn(self, stdin: asyncio.StreamWriter, text: str, *, uuid: str | None = None) -> None:
         raise RuntimeUnsupported("Agy uses its ACP channel; write_turn is not supported")
@@ -341,7 +497,9 @@ class AgyRuntime(RuntimeAdapter):
         return result.get("is_error") is True and result.get("api_error_status") == 429
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
-        return None
+        from .. import claude_cli
+
+        return claude_cli.budget_error(result_event) if (result_event or {}).get(claude_cli.SOFT_CAP) else None
 
     def permission_denials(self, result_event: dict[str, Any] | None) -> list[dict[str, str]]:
         return (result_event or {}).get("permission_denials") or []
@@ -359,9 +517,13 @@ class AgyRuntime(RuntimeAdapter):
         return (InstructionFile(path),) if path.is_file() else ()
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
+        from ..agent_settings import AgentType
+
         visible = {**child_env.inherited(), **dict(launch.env)}
         passed, skipped = acp_mcp_servers(launch.library, visible)
-        return {"agy": {"gemini_dir": "private (per run)", "login": "operator keychain through HOME",
+        gemini_dir = ("private (per session)" if launch.role in (AgentType.MANAGER, AgentType.PLANNER)
+                      else "private (per run)")
+        return {"agy": {"gemini_dir": gemini_dir, "login": "operator keychain through HOME",
                         "mcp_servers": [server["name"] for server in passed], "skipped": skipped,
                         "directories": len([*launch.knowledge.add_dirs, *launch.read_dirs])}}
 
