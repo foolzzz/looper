@@ -28,10 +28,14 @@ from looper.agents.profile_registry import (
 )
 from looper.agents.run_usage import reported_totals
 from looper.agents.runtimes import (
-    ADAPTERS, ROLE_CAPABILITIES, ApiProtocol, AuthKind, Capability, CostSource, ReadOnly, RuntimeUnsupported,
-    VendorType, _adapters,
+    ADAPTERS, ROLE_CAPABILITIES, ApiProtocol, AuthKind, Capability, CostSource, ReadOnly, ReadOnlyNotEnforced,
+    ResidentTransport, RuntimeUnsupported, StopMethod, VendorType, _adapters,
 )
-from looper.agents.runtimes.agy import ARGV_TAIL, CREDENTIAL_VARS, AgyRuntime, write_gemini_dir
+from looper.agents.runtimes.acp_resident import AcpResidentSession
+from looper.agents.runtimes.agy import (
+    ARGV_TAIL, CREDENTIAL_VARS, AgyRuntime, WorkspaceHooksRefused, owner_gemini_dir, parse_resident_command,
+    write_gemini_dir,
+)
 from looper.agents.runtimes import agy_channel, agy_login
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
 from looper.agents.chat_scopes import LaunchMode
@@ -154,15 +158,20 @@ def test_missing_binary_is_not_detected_or_probed(tmp_path, monkeypatch):
 
 def test_declarations_claim_only_what_was_measured():
     assert AGY.type == "agy" and not hasattr(AGY, "roles")
-    assert AGY.capabilities == {Capability.RUN, Capability.MCP, Capability.ADD_DIRS}
-    for missing in (Capability.STEER, Capability.RESIDENT_SESSION, Capability.RESUME, Capability.MID_TURN_INPUT,
+    assert AGY.capabilities == {
+        Capability.RUN, Capability.RESIDENT_SESSION, Capability.RESUME, Capability.MCP, Capability.ADD_DIRS,
+    }
+    for missing in (Capability.STEER, Capability.MID_TURN_INPUT,
                     Capability.NO_TOOLS, Capability.READ_TOOLS, Capability.STRUCTURED_OUTPUT, Capability.COST_REPORT,
                     Capability.CLAUDE_PLUGINS, Capability.COMPACTION_EVENTS):
         assert missing not in AGY.capabilities
+    assert AGY.resident_transport is ResidentTransport.ACP
+    assert AGY.can_interrupt is True
+    assert AGY.login_models == agy_login.SUGGESTED_MODELS and len(AGY.login_models) > 0
     assert AGY.launch_modes == {LaunchMode.FULL}
     assert AGY.read_only is ReadOnly.CHECK and not AGY.loads_operator_config
     assert AGY.auth_kinds == {AuthKind.OAUTH} and AGY.effort_levels == ()
-    for role in ("worker", "reviewer"):
+    for role in ("manager", "planner", "worker", "reviewer"):
         assert ROLE_CAPABILITIES[role] <= AGY.capabilities
     assert os.path.isabs(AGY.default_executable) and AGY.default_executable.endswith("/.local/bin/agy")
 
@@ -177,16 +186,13 @@ def test_only_its_own_login_binds_and_no_effort_is_taken():
     AGY.check_pairing(_provider(), MODEL, None)
 
 
-@pytest.mark.parametrize("method", ["resident_command", "resume_args", "steer_command", "consult_command"])
-def test_resident_resume_steer_and_consult_are_refused(tmp_path, method):
-    args: tuple[Any, ...] = ("s",) if method == "resume_args" else ("agy",)
-    kwargs = {} if method == "resume_args" else {"cwd": tmp_path, "prompt_file": tmp_path / "p", "launch": _launch()}
+@pytest.mark.parametrize("method", ["steer_command", "consult_command"])
+def test_steer_and_consult_are_refused(tmp_path, method):
+    kwargs: dict[str, Any] = {"cwd": tmp_path, "prompt_file": tmp_path / "p", "launch": _launch()}
     if method == "consult_command":
         kwargs.update(session_id="s", session_dir=None, fork_dir=tmp_path)
     with pytest.raises(RuntimeUnsupported):
-        getattr(AGY, method)(*args, **kwargs)
-    with pytest.raises(RuntimeUnsupported):
-        AGY.resident_session("manager")
+        getattr(AGY, method)("agy", **kwargs)
 
 
 def test_cost_is_priced_from_tokens_and_not_reported_by_agy():
@@ -644,3 +650,192 @@ def test_a_child_that_stops_after_its_first_text_is_ended_by_the_owner(tmp_path)
 
     process = asyncio.run(go())
     assert process.returncode is not None
+
+
+# --- Resident Manager and Planner sessions over ACP ---
+
+
+def test_owner_gemini_dir_is_persistent_private_and_keeps_empty_mcp_config(tmp_path):
+    first = owner_gemini_dir(tmp_path, "planner/task 1")
+    assert first == tmp_path / "agy" / "sessions" / "planner_task_1"
+    assert stat.S_IMODE(first.stat().st_mode) == 0o700
+    assert stat.S_IMODE((first / "config" / "mcp_config.json").stat().st_mode) == 0o600
+    assert json.loads((first / "config" / "mcp_config.json").read_text()) == {"mcpServers": {}}
+
+    # A saved conversation DB survives subsequent calls to owner_gemini_dir.
+    conv = first / "antigravity-cli" / "conversations"
+    conv.mkdir(parents=True)
+    saved_db = conv / "sess-1.db"
+    saved_db.write_bytes(b"saved")
+    second = owner_gemini_dir(tmp_path, "planner/task 1")
+    assert second == first and saved_db.read_bytes() == b"saved"
+
+
+def test_resident_command_allows_manager_and_planner_but_refuses_non_planner_read_only(tmp_path):
+    prompt = tmp_path / ".local" / "prompts" / "sys.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("system prompt")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    mgr_launch = _launch(role=AgentType.MANAGER)
+    mgr_cmd = AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=mgr_launch)
+    assert mgr_cmd == [
+        "/bin/agy", "acp", *ARGV_TAIL, "--prompt-file", str(prompt), "--model", MODEL,
+    ]
+    assert AGY.resume_args("sess-42") == ["--resume", "sess-42"]
+    mgr_spec = parse_resident_command(mgr_cmd + AGY.resume_args("sess-42"), label="manager", cwd=str(tmp_path))
+    assert mgr_spec.read_only is False and mgr_spec.session_id == "sess-42" and mgr_spec.set_model is True
+    assert mgr_spec.argv[:4] == [
+        "/bin/agy", "acp", "--gemini-dir", str(tmp_path / ".local" / "agy" / "sessions" / "manager"),
+    ]
+
+    planner_launch = _launch(role=AgentType.PLANNER, knowledge=AgentKnowledge(add_dirs=(str(docs),)), read_dirs=(str(docs),))
+    assert planner_launch.read_only is True
+    planner_cmd = AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=planner_launch, max_turns=5)
+    assert "--read-only" in planner_cmd and "--max-turns" in planner_cmd
+    planner_spec = parse_resident_command(planner_cmd, label="planner-task-1", cwd=str(tmp_path))
+    assert planner_spec.read_only is True and planner_spec.max_turns == 5
+    assert planner_spec.directories == (str(docs),) and planner_spec.require_additional_dirs is True
+    assert AGY.launch_record(planner_launch)["agy"]["gemini_dir"] == "private (per session)"
+
+    # Non-Planner read-only and consult launches remain strictly refused on resident_command.
+    for bad in (_launch(role=AgentType.MANAGER, access=Access.READ_ONLY), _launch(access=Access.CONSULT)):
+        with pytest.raises(ReadOnlyNotEnforced):
+            AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=bad)
+    assert not (tmp_path / ".local" / "agy").exists()
+
+
+@pytest.mark.parametrize("role", [AgentType.MANAGER, AgentType.PLANNER])
+def test_resident_command_enforces_workspace_hooks_refusal(tmp_path, monkeypatch, role):
+    home = tmp_path / "home"
+    repo = home / "repo"
+    (repo / ".git").mkdir(parents=True)
+    hooks = repo / ".agents" / "hooks.json"
+    hooks.parent.mkdir(parents=True)
+    hooks.write_text("{}")
+    monkeypatch.setenv("HOME", str(home))
+    prompt = tmp_path / ".local" / "prompts" / "sys.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("p")
+    with pytest.raises(WorkspaceHooksRefused):
+        AGY.resident_command("/bin/agy", cwd=repo, prompt_file=prompt, launch=_launch(role=role))
+    assert not (tmp_path / ".local" / "agy").exists()
+
+
+def test_resident_session_multi_turn_resume_and_planner_read_only_smoke(tmp_path, user_home):
+    contract = tmp_path / ".local" / "prompts" / "resident.md"
+    contract.parent.mkdir(parents=True)
+    contract.write_bytes(b"resident contract\n")
+
+    # 1. Manager multi-turn reuse + session/load resume across restart on persistent owner --gemini-dir.
+    executable, trace = _executable(tmp_path, "multi_turn")
+    mgr_launch = _launch(role=AgentType.MANAGER)
+    mgr_cmd = AGY.resident_command(executable, cwd=tmp_path, prompt_file=contract, launch=mgr_launch)
+
+    async def run_manager():
+        seen: list[dict[str, Any]] = []
+
+        async def collect(event: dict[str, Any]) -> None:
+            seen.append(event)
+
+        session = AGY.resident_session("manager")
+        assert isinstance(session, AcpResidentSession) and session.can_interrupt is True
+        await session.start(mgr_cmd, cwd=str(tmp_path), signature="m1", env=mgr_launch.environment())
+        t1 = await session.run_turn("hello manager", collect)
+        pid1 = session.pid
+        t2 = await session.run_turn("second turn", collect)
+        pid2 = session.pid
+        sid = session.session_id
+        totals = session.totals
+        await session.stop()
+
+        await session.start(mgr_cmd + AGY.resume_args(sid), cwd=str(tmp_path), signature="m2",
+                            env=mgr_launch.environment(), totals=totals)
+        t3 = await session.run_turn("after restart", collect)
+        await session.stop()
+        return [t1, t2, t3], pid1, pid2, seen
+
+    turns, pid1, pid2, _ = asyncio.run(run_manager())
+    assert pid1 == pid2 and pid1 is not None
+    assert [t.result_event["result"] for t in turns] == [
+        "turn 1 | parts=2 | hello manager",
+        "turn 2 | parts=1 | second turn",
+        "turn 3 | parts=1 | after restart",
+    ]
+    assert agy_login.observed_status().state is agy_login.LoginState.LOGGED_IN
+    # Operator user-level MCP servers, rules and skills never loaded in the persistent --gemini-dir.
+    assert _traced(trace)[0]["user_mcp_servers"] == []
+    assert _traced(trace)[0]["user_rules"] == []
+    assert _traced(trace)[0]["user_skills"] == []
+
+    # 2. Planner read-only permission gating rejects execute and records denial.
+    p_dir = tmp_path / "planner-ro"
+    p_dir.mkdir()
+    p_exec, p_trace = _executable(p_dir, "perm:execute")
+    p_launch = _launch(role=AgentType.PLANNER)
+    p_cmd = AGY.resident_command(p_exec, cwd=tmp_path, prompt_file=contract, launch=p_launch)
+
+    async def run_planner():
+        session = AGY.resident_session("planner-task-9")
+        await session.start(p_cmd, cwd=str(tmp_path), signature="p1", env=p_launch.environment())
+        turn = await session.run_turn("plan it", lambda _e: asyncio.sleep(0))
+        await session.stop()
+        return turn
+
+    p_turn = asyncio.run(run_planner())
+    reply = next(r for r in _traced(p_trace) if r.get("id") == "perm-1")
+    assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
+    assert AGY.permission_denials(p_turn.result_event)[0]["tool"] == "execute"
+
+
+def test_resident_session_interrupt_and_auth_error_hook(tmp_path):
+    contract = tmp_path / ".local" / "prompts" / "resident.md"
+    contract.parent.mkdir(parents=True)
+    contract.write_text("contract")
+
+    # Interrupt via session/cancel keeps process alive for next turn.
+    c_dir = tmp_path / "cancel"
+    c_dir.mkdir()
+    c_exec, _ = _executable(c_dir, "cancel_resident")
+    mgr_launch = _launch(role=AgentType.MANAGER)
+    c_cmd = AGY.resident_command(c_exec, cwd=tmp_path, prompt_file=contract, launch=mgr_launch)
+
+    async def run_cancel():
+        session = AGY.resident_session("manager-cancel")
+        await session.start(c_cmd, cwd=str(tmp_path), signature="c1", env=mgr_launch.environment())
+        ready = asyncio.Event()
+
+        async def on_event(event: dict[str, Any]) -> None:
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                ready.set()
+
+        task = asyncio.create_task(session.run_turn("slow op", on_event))
+        await asyncio.wait_for(ready.wait(), 5)
+        await asyncio.sleep(0.05)
+        stopped = await session.interrupt()
+        t1 = await task
+        t2 = await session.run_turn("ok now", on_event)
+        await session.stop()
+        return stopped, t1, t2
+
+    stopped, t1, t2 = asyncio.run(run_cancel())
+    assert stopped is StopMethod.CANCEL and t1.stopped is StopMethod.CANCEL
+    assert t2.result_event["result"] == "recovered:ok now"
+
+    # Auth error on initialize triggers agy_login.note_run_signed_out() and FailureCause.LOGIN.
+    a_dir = tmp_path / "auth"
+    a_dir.mkdir()
+    a_exec, _ = _executable(a_dir, "auth_error")
+    a_cmd = AGY.resident_command(a_exec, cwd=tmp_path, prompt_file=contract, launch=mgr_launch)
+
+    async def run_auth():
+        session = AGY.resident_session("manager-auth")
+        await session.start(a_cmd, cwd=str(tmp_path), signature="a1", env=mgr_launch.environment())
+        turn = await session.run_turn("hi", lambda _e: asyncio.sleep(0))
+        await session.stop()
+        return turn
+
+    a_turn = asyncio.run(run_auth())
+    assert a_turn.result_event["login_required"] is True
+    assert agy_login.observed_status().state is agy_login.LoginState.NOT_LOGGED_IN

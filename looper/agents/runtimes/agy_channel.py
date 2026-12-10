@@ -56,6 +56,37 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
+    """Classify an agy JSON-RPC error response for login and rate-limit signals."""
+    from ..log_redaction import redact
+    from . import agy_login
+
+    error = response.get("error")
+    text = error.get("message") if isinstance(error, Mapping) else None
+    text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
+    login_required = bool(_AUTH_ERROR.search(text))
+    data = error.get("data") if isinstance(error, Mapping) else None
+    statuses = (
+        error.get("code") if isinstance(error, Mapping) else None,
+        *((data.get(key) for key in ("status", "httpStatus", "statusCode")) if isinstance(data, Mapping) else ()),
+    )
+    rate_limited: bool | None = None
+    if any(type(status) is int and status == 429 for status in statuses):
+        rate_limited = True
+    elif _RATE_LIMIT_TEXT.search(text) and not login_required:
+        rate_limited = False
+    message = f"agy {method} failed: {text}"
+    fields: dict[str, Any] = {"errors": [message]}
+    if rate_limited is not None:
+        fields["api_error_status"] = 429
+        fields["api_error_typed"] = rate_limited
+    if login_required:
+        fields["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {message}"]
+        fields["login_required"] = True
+        agy_login.note_run_signed_out()
+    return fields
+
+
 class AgyChannel:
     """The single stdout owner: setup, notifications and the agent's requests, in order."""
 
@@ -127,7 +158,7 @@ class AgyChannel:
             if self._prompt_file is None:
                 raise OSError("no prompt_file was supplied")
             # read_text() normalizes newlines; the contract must reach the agent verbatim.
-            contract = self._prompt_file.read_bytes().decode("utf-8")
+            contract = (await file_io.read_bytes(self._prompt_file)).decode("utf-8")
             self._prompt = [{"type": "text", "text": contract}, {"type": "text", "text": prompt}]
         except (OSError, UnicodeError) as exc:
             self._startup_error = f"agy prompt_file is unreadable: {exc}"

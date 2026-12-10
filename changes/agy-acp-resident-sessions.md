@@ -1,0 +1,3 @@
+### Added
+
+- **Shared ACP v1 resident session engine and Agy Manager/Planner support**: added a reusable vendor-neutral ACP v1 stdio resident session engine (`looper/agents/runtimes/acp_resident.py`) with an ACP-first `PerTurnSession` fallback wrapper (`FallbackAcpResidentSession`), `session/load` resumption, `session/cancel` interruption (`StopMethod.CANCEL` with bounded kill fallback), and `READ_ONLY_KINDS` permission gating. Upgraded `AgyRuntime` to serve multi-turn Manager and Planner sessions over `agy acp` with persistent per-owner private `--gemini-dir` isolation, workspace-hook refusal, and suggested models for `agy-login`.

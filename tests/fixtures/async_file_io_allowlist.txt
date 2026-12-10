@@ -139,7 +139,6 @@ looper/agents/runtimes/acp_policy.py	prepare_policy	tempfile.TemporaryDirectory	
 looper/agents/runtimes/acp_policy.py	prepare_policy	.resolve	0	existing
 looper/agents/runtimes/acp_policy.py	prepare_policy	.resolve	1	existing
 looper/agents/runtimes/acp_policy.py	prepare_policy	os.access	0	existing
-looper/agents/runtimes/agy_channel.py	AgyChannel.start	.read_bytes	0	existing
 looper/agents/runtimes/api/session.py	ApiSession.start	.read_text	0	existing
 looper/agents/runtimes/codex_login.py	launch_problem	.is_file	0	existing
 looper/agents/runtimes/dsh_sdk/worker.py	SdkRun._run	.open	0	existing
