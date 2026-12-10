@@ -306,7 +306,7 @@ function ModelUseEditor({
 
   const disabled = locked || busy;
   const currentProfileId = use.profile?.profile_id ?? "";
-  const hasExplicitChoice = use.layer === "role" || Boolean(use.override_profile_id);
+  const hasExplicitChoice = use.setting_scope === "use" ? Boolean(use.override_profile_id) : use.layer === "role";
 
   function handleError(reason: unknown) {
     if (reason instanceof V1Error && reason.status === 403) {
@@ -507,7 +507,7 @@ function ModelUseRow({
           <p className="text-xs text-muted-foreground">
             {purpose}
             {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（可按用途独立配置，未固定时回落 processor 角色层）</span>}
-            {use.follows && (
+            {(use.setting_scope === "follow" || Boolean(use.edit_reason)) && (
               <span className="ml-1.5 text-muted-foreground/80">
                 {use.edit_reason && EDIT_REASON_LABELS[use.edit_reason]
                   ? `（${EDIT_REASON_LABELS[use.edit_reason]}）`

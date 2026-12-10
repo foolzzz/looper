@@ -96,8 +96,6 @@ _SIDE_EFFECTS = {
     "reviewer": frozenset({SideEffect.RUNNING_STEPS_KEEP_OLD}),
     "processor.subscription": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "processor.extraction": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.intent_recognition": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
-    "processor.leads_backfill": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "leads_check": frozenset({SideEffect.INVALIDATES_SUBSCRIPTIONS}),
     "outbound_check": frozenset({SideEffect.OPERATOR_ONLY}),
     "chat_router": frozenset({SideEffect.OPERATOR_ONLY}),
@@ -266,6 +264,8 @@ def test_background_model_resolves_catalog_field_and_falls_back_to_profile_model
     view = assemble_use(_BY_ID["background_model"], _installed(profile, AgentType.MANAGER), (), ())
     assert view["profile"]["model"] == "claude-haiku-5-5"
     assert view["profile"]["profile_id"] == "prof-bg"
+    from looper.agents import mode_selection
+    assert mode_selection._target_use_id("background_model") is None
 
 
 def test_task_manager_launch_refuses_role_none() -> None:

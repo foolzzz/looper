@@ -286,20 +286,10 @@ async def ask_gate(
     process = _Process(command, signature, system_prompt, launch)
     last_record_id: int | None = None
     limit = settings.timeout_seconds
-    slot_cm: Any = None
 
     async def _one_gate_turn(turn_text: str) -> str:
-        nonlocal last_record_id, slot_cm
+        nonlocal last_record_id
         if not side_claude.started:
-            if slot_cm is None:
-                from .manager import TurnFailed
-
-                cm = manager_routing.pool.side_run_slot(side_label)
-                try:
-                    await cm.__aenter__()
-                except TurnFailed as exc:
-                    raise PlannerTurnError(f"gate side-run could not acquire a resident slot: {exc.error}") from None
-                slot_cm = cm
             try:
                 async with asyncio.timeout(_START_TIMEOUT_SEC):
                     await side_claude.start(
@@ -410,11 +400,18 @@ async def ask_gate(
             return output
 
     async def run_side_turn(turn_text: str) -> str:
-        # Same account slot as a main [GATE] exchange. timeout_seconds starts only after the slot is held, so a
-        # frozen window does not consume the model limit. Each repair turn takes the slot again.
+        # Same account slot as a main [GATE] exchange, followed by a bounded resident slot on every turn so the
+        # provider -> resident lock order stays consistent across repair turns. timeout_seconds starts only after
+        # both slots are held.
         async def admitted(agent, text, process, limit, *, maintenance=False, **kwargs):
+            from .manager import TurnFailed
+
             del agent, process, limit, maintenance, kwargs
-            return await _one_gate_turn(text)
+            try:
+                async with manager_routing.pool.side_run_slot(side_label):
+                    return await _one_gate_turn(text)
+            except TurnFailed as exc:
+                raise PlannerTurnError(f"gate side-run could not acquire a resident slot: {exc.error}") from None
 
         return await turn_admission.admitted_planner_exchange(admitted)(planner, turn_text, process, limit)
 
@@ -441,6 +438,3 @@ async def ask_gate(
         except Exception:
             logger.warning("planner %s: could not stop gate side-run session %s", planner.agent_id, side_label,
                            exc_info=True)
-        finally:
-            if slot_cm is not None:
-                await slot_cm.__aexit__(None, None, None)

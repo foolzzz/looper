@@ -107,3 +107,26 @@ def test_schedule_accounting_exception_denies_and_keeps_legacy_cap(monkeypatch, 
         assert ('daily budget' if spent else 'guard_error') in outcome['error']
         assert any(a.kind is cg.cost_alerts.AlertKind.GUARD_ERROR for batch in notices for a in batch)
     asyncio.run(check())
+
+
+@pytest.mark.parametrize('subscription, expected_use_id', [
+    ({'output_kind': 'push'}, 'processor.subscription'),
+    ({'output_kind': 'leads'}, 'processor.extraction'),
+])
+def test_schedule_launch_uses_subscription_specific_use_id(monkeypatch, subscription, expected_use_id):
+    from looper.agents import agent_settings
+    from looper.agents.profile_registry import builtin_resolved_profile
+
+    seen = []
+
+    async def fake_load(role, project_id=None, *, schedule_id=None, use_id=None, wait=True):
+        seen.append((role, project_id, schedule_id, use_id, wait))
+        return agent_settings.AgentSettings(profile=builtin_resolved_profile())
+
+    monkeypatch.setattr(agent_settings, 'load_agent_settings', fake_load)
+    schedule = {**row('subscription'), 'subscription': subscription}
+    launch_obj, role = asyncio.run(cg._schedule_launch(schedule))
+    assert role is agent_settings.AgentType.PROCESSOR
+    assert launch_obj.use_id == expected_use_id
+    assert launch_obj.role is agent_settings.AgentType.PROCESSOR
+    assert seen == [(agent_settings.AgentType.PROCESSOR, 'project-fixed', 'sched-fixed', expected_use_id, False)]

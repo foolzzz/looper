@@ -217,14 +217,14 @@ class ResidentPool:
             while True:
                 scoped = ((router is not None and session_routing.scoped(router._agent.agent_id))
                           or (router is None and any(session_routing.scoped(r._agent.agent_id) for r in self.routers)))
-                if scoped:
+                if scoped or router is None:
                     cap = session_routing.max_resident_total()
                     routers = list(self.routers)
                     active = self.count(exclude=None)
                     other_sides = len(self._side_runs)
                 else:
                     cap = session_routing.max_resident()
-                    routers = [router] if router is not None else list(self.routers)
+                    routers = [router]
                     sessions = sum(1 for r in routers for s in r._agent._sessions.values()
                                    if s.claude.started or s.key in r._reservations)
                     other_sides = self.side_run_count(router)
@@ -265,8 +265,8 @@ class ResidentPool:
         try:
             yield
         finally:
+            self._side_runs.pop(key, None)
             async with self.condition:
-                self._side_runs.pop(key, None)
                 self.condition.notify_all()
             await self._notify_routers(router)
 

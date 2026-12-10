@@ -51,7 +51,7 @@ Use points that currently carry a `follows` relationship (`manager.background`, 
 - When a follows-type use point has no independent override set, it follows its parent target and **Settings → Model uses** MUST display `follows <target>`.
 - **Criteria for a non-switchable exception:** A use point may be declared non-switchable ONLY when running it on an independent profile is structurally impossible or contradictory for that turn's lifecycle — specifically when the turn MUST execute inside an already-open resident session's in-flight context immediately before that session closes, so starting a different profile would destroy the state the turn exists to hand off.
 - Every non-switchable use point MUST:
-  1. Be refused by `model_uses.set` and `model_uses.clear` with a typed reason code (currently `follows_other_use`) and surface that typed reason in **Settings → Model uses**; and
+  1. Be refused by `model_uses.set` and `model_uses.clear` with a typed reason code (`follows_other_use`, `requires_previous_session_author`, or `catalog_bound`) and surface that typed reason in **Settings → Model uses**; and
   2. Be listed in the Non-Switchable Exceptions table below with an explicit rationale.
 
 ### Non-Switchable Exceptions

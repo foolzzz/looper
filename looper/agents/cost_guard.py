@@ -912,11 +912,14 @@ async def finish(record_id, *, cost_usd=None, cost_source=None, model=None, unkn
 
 
 async def _schedule_launch(schedule):
+    from . import subscriptions
     from .agent_settings import AgentType, load_agent_settings, Launch
 
     role = AgentType.PROCESSOR if schedule['kind'] == 'subscription' else AgentType.PLANNER
-    settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'], wait=False)
-    use_id = "processor.subscription" if role is AgentType.PROCESSOR else "planner"
+    use_id = (subscriptions.subscription_use_id(schedule.get('subscription'))
+              if role is AgentType.PROCESSOR else 'planner')
+    settings = await load_agent_settings(role, schedule.get('project_id'), schedule_id=schedule['id'],
+                                         use_id=use_id, wait=False)
     return Launch(settings, role=role, use_id=use_id), role
 
 

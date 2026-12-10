@@ -379,7 +379,7 @@ const ROLE_JOBS: Record<string, string> = {
   advice_check: "checks the Planner's request before it goes to the advisor, with no tools",
   leads_check: "checks each extracted lead and intent against its messages before it is stored, with no tools",
   memory_draft: "drafts a memory note in a private run, with no tools",
-  memory_retro: "distills evidenced project lessons after tasks finish, with no tools; choose an explicit profile",
+  memory_retro: "distills evidenced project lessons after tasks finish, with no tools",
   chat_router: "routes an ambiguous multi-manager chat message in a private run, with no tools",
   outbound_check: "只读动作及触发上下文，不带工具；判断是否由操作者要求",
 };
@@ -612,11 +612,6 @@ export function RolesSection({ sub }: { sub: string }) {
                               ? "Empty fields use this role's built-in defaults: the shared defaults do not apply to it."
                               : "Empty fields use the shared defaults."}
                           </p>
-                          {config.role === "memory_retro" && layer.effective.profile.source === "builtin" && (
-                            <p className="mt-1 text-xs text-warning">
-                              No built-in model is selected yet. Choose an Agent Profile for this role before running retrospectives.
-                            </p>
-                          )}
                         </div>
                         {runs}
                       </div>

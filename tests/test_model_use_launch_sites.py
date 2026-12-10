@@ -111,7 +111,7 @@ class Violation:
 # Mapped lower-level Launch(...) calls and RuntimeAdapter command references -> REGISTRY use ids.
 MAPPED_SITES: dict[SiteKey, tuple[str, ...]] = {
     ("launch", "looper/agents/consult.py", "ConsultService._consult", 0, "Launch"): ("consult",),
-    ("launch", "looper/agents/cost_guard.py", "_schedule_launch", 0, "Launch"): ("planner", "processor.subscription"),
+    ("launch", "looper/agents/cost_guard.py", "_schedule_launch", 0, "Launch"): ("planner", "processor.extraction", "processor.subscription"),
     ("launch", "looper/agents/model_uses.py", "_launch_stop", 0, "Launch"): PROCESSOR_AND_LEADS_IDS,
     ("launch", "looper/agents/model_uses.py", "_launch_stop", 1, "Launch"): SPAWN_AND_EXPLORER_IDS,
     ("launch", "looper/agents/outbound_hook.py", "managers_without_hook", 0, "Launch"): ("manager",),

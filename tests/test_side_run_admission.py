@@ -597,6 +597,7 @@ def test_side_runs_respect_resident_cap_evict_idle_and_do_not_deadlock_behind_ma
             # With cap=1 and only MAIN_SESSION running, a side run still proceeds (no deadlock), while a second
             # concurrent side run waits until the first finishes.
             monkeypatch.setattr(session_routing, "_max_resident", 1)
+            monkeypatch.setattr(session_routing, "_max_resident_total", 1)
             first_entered = asyncio.Event()
             release_first = asyncio.Event()
             real_run_turn = _Session.run_turn
