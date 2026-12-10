@@ -2612,7 +2612,6 @@ class WorkerPool:
         subagents_on = subagent_ops.worker_enabled(project, is_verify=is_verify)
         vault_config = await vault.for_project(project) if parent_task_id else None
         from ..ops import optional_capabilities
-        from ..runtimes import ImageInput
 
         browser_on = (
             bool(parent_task_id)
@@ -2629,7 +2628,7 @@ class WorkerPool:
                 token = self.room_ops.issue(
                     parent_task_id, seat, room=room_on, vault=vault_config, kept=kept, mode=mode,
                     **({"subagents": True} if subagents_on else {}),
-                    **({"browser": True, "vision": runtime.image_input is not ImageInput.NONE} if browser_on else {}),
+                    **({"browser": True, "vision": optional_capabilities.runtime_supports_vision(runtime.type)} if browser_on else {}),
                 )
                 if not hosted:
                     library = await self.room_ops.library_with_server(

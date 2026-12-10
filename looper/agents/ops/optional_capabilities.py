@@ -129,6 +129,16 @@ def runtime_supports_browser_path_deny(runtime_type: str | None) -> bool:
     return runtime_type == "claude_code"
 
 
+def runtime_supports_vision(runtime_type: str | None) -> bool:
+    """Return True iff the registered runtime adapter accepts image inputs."""
+    if not runtime_type:
+        return False
+    from ..runtimes import ADAPTERS, ImageInput
+
+    adapter = ADAPTERS.get(runtime_type)
+    return adapter is not None and adapter.image_input is not ImageInput.NONE
+
+
 def browser_profile_deny_paths(runtime_root: Path | None) -> tuple[str, ...]:
     """Return the managed Mode A browser profile directory that task runtimes must never read."""
     if runtime_root is None:

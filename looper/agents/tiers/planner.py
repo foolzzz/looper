@@ -6460,7 +6460,6 @@ class PlannerAgent:
             self._vault = None
             logger.warning("planner %s cannot read the knowledge vault setting", self.agent_id, exc_info=True)
         from ..ops import optional_capabilities
-        from ..runtimes import ImageInput
 
         planner_browser_on = (
             optional_capabilities.browser_v1_enabled()
@@ -6471,7 +6470,7 @@ class PlannerAgent:
             self._ops.set_browser_access(
                 self._token,
                 allowed=planner_browser_on,
-                vision=agent_settings.profile.runtime.image_input is not ImageInput.NONE,
+                vision=optional_capabilities.runtime_supports_vision(agent_settings.profile.runtime.type),
             )
         try:
             launch = Launch(agent_settings, library, knowledge, role=AgentType.PLANNER, access=access,

@@ -522,7 +522,6 @@ class TaskManagerAgent:
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
             from ..ops import optional_capabilities
-            from ..runtimes import ImageInput
 
             tm_browser_on = (
                 optional_capabilities.browser_v1_enabled()
@@ -533,7 +532,7 @@ class TaskManagerAgent:
                 self.pool.ops.set_browser_access(
                     self.token,
                     allowed=tm_browser_on,
-                    vision=settings.profile.runtime.image_input is not ImageInput.NONE,
+                    vision=optional_capabilities.runtime_supports_vision(settings.profile.runtime.type),
                 )
             run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=(Access.FULL if direct else research.task_access(task, AgentType.TASK_MANAGER)
