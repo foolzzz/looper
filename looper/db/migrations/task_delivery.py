@@ -1,6 +1,6 @@
 """Nullable typed delivery state on a task. Null means an old row; nothing is backfilled."""
 name = "task_delivery"
-order = pending_order = 2530
+order = pending_order = 2560
 fresh_ddl = """
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS delivery JSONB;
 ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_delivery_check;

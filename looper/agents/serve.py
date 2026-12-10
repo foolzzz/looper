@@ -2056,6 +2056,7 @@ async def _run_agent_system_watched(
                 await clean_up_failed_start()
         finally:
             body_delivery.bind_channels(None)
+            admission_notices.configure(None)
             if shutdown_timer is not None:
                 shutdown_timer.cancel()
             for sig, previous in startup_signal_previous:

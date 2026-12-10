@@ -1,7 +1,7 @@
 """Give body deliveries immutable task-run ownership without backfilling legacy rows."""
 
 name = "channel_outbox_task_run"
-order = pending_order = 2540
+order = pending_order = 2570
 fresh_ddl = """
 ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS task_id TEXT;
 ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS run_no INTEGER;
@@ -37,9 +37,8 @@ async def pending(conn) -> bool:
 
 
 async def apply(conn, *, sql, state) -> bool:
-    if await conn.fetchval("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)", name):
+    if not await pending(conn):
         return False
-    if not await _satisfied(conn):
-        await conn.execute(fresh_ddl)
+    await conn.execute(fresh_ddl)
     await conn.execute("INSERT INTO schema_migrations (name) VALUES ($1) ON CONFLICT DO NOTHING", name)
     return True

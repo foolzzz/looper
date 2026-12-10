@@ -8028,14 +8028,16 @@ class PlannerAgent:
             logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
                              status)
             why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
-            if status == "failed" and plan.fail_reason:
+            # Never publish ``completed`` if completion settlement did not commit.
+            fallback_status = "failed" if status == "completed" and plan.status != "completed" else status
+            if fallback_status == "failed" and plan.fail_reason:
                 why = f"{plan.fail_reason}\n\n{why}"
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
                 message_type=MessageType.GOAL_STATUS,
                 payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
-                         "status": status, "summary": why, **fields},
+                         "status": fallback_status, "summary": why, **fields},
                 correlation_id=plan.correlation_id,
                 metadata={"origin_channel_id": plan.origin_channel_id},
             ))
@@ -8578,6 +8580,12 @@ class PlannerAgent:
             logger.exception("planner %s cannot read its saved plan", self.agent_id)
             return
         row = stored["plan"]
+        if "run_no" in row and row["run_no"] is None:
+            logger.warning(
+                "planner %s: saved plan %s has no run number; ignoring it during recovery",
+                self.agent_id, row.get("plan_id"),
+            )
+            return
         plan = TaskPlan(
             plan_id=row["plan_id"],
             goal_id=row.get("goal_id") or "",

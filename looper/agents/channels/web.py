@@ -239,6 +239,8 @@ class WebChannelAdapter(ChannelAdapter):
         except Exception as exc:
             logger.warning("web: could not add a reply to chat %s", session_id, exc_info=True)
             receipt = DeliveryReceipt(channel="web", success=False, error=f"could not save to chat: {exc}")
+            if owner is not None:
+                return receipt
         self._chats.publish(session_id, {
             "kind": "chat.message",
             "payload": {"message_id": message_id, "role": "assistant", "content": text,
