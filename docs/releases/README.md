@@ -37,6 +37,11 @@ carries one, built from its tag. Users upgrade by running `install.sh` again.
      the version under `looper/` and deletes the consumed fragments, which the
      pull-request fragment check would otherwise reject. Add the label before
      pushing, because the check reads the labels of the event that started it.
+   - Verify no test or script depends on a consumed fragment file by name:
+     run `uv run --extra test python -m pytest tests/test_changelog_fragment_check.py`
+     and check `git grep -l -F <fragment-name> -- tests/ scripts/` for each
+     deleted fragment (running any matching test to confirm its `CHANGELOG.md`
+     fallback passes).
    - Commit the exact release body as `docs/releases/vX.Y.Z.md` and its
      surfaces as `docs/releases/vX.Y.Z.surfaces`, one per line. An empty
      file declares that the release adds none.

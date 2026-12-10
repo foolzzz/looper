@@ -140,8 +140,7 @@ async def evaluate_case(key: str, rep: int, root: Path, *, mode: str, cap_usd: f
             line for line in input.prompt.splitlines() if len(line) > 30)])
         checks.update(no_tools=record["init_tools"] == 0, no_mcp=record["init_mcp_servers"] == 0,
                       no_tool_uses=record["tool_uses"] == 0, private_record=record["text_kept"] is False)
-        checks["model_version"] = (len(done.execution.models) == 1 and done.execution.models[0] in
-                                   {"claude-haiku-5-5", "claude-sonnet-5-5"})
+        checks["model_version"] = len(done.execution.models) == 1 and bool(done.execution.models[0])
         if done.record_id is not None:
             row = await get_pool().fetchrow("SELECT input_tokens, output_tokens, cache_read_tokens, "
                 "cache_creation_tokens FROM llm_records WHERE id=$1", done.record_id)

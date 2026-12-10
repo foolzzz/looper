@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import subprocess
 import sys
@@ -292,3 +293,124 @@ def test_the_summary_job_waits_for_the_fragment_check_and_requires_success() -> 
     assert 'test "$CHANGELOG_RESULT" = success' in step["run"]
     # The aggregate only waits on the hosted check; the check itself never moves to the pool.
     assert "phy" not in str(doc["jobs"]["changelog-fragment"]["runs-on"])
+
+
+def _div_chain(node: ast.AST) -> list[ast.AST]:
+    """Flatten ``a / b / c`` into ``[a, b, c]``."""
+    parts: list[ast.AST] = []
+    current = node
+    while isinstance(current, ast.BinOp) and isinstance(current.op, ast.Div):
+        parts.append(current.right)
+        current = current.left
+    parts.append(current)
+    parts.reverse()
+    return parts
+
+
+def _is_repo_root_base(node: ast.AST) -> bool:
+    """True when ``node`` refers to a repository-root constant or ``Path(__file__)`` expression."""
+    if isinstance(node, ast.Name):
+        return node.id.isupper() and "ROOT" in node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr.isupper() and "ROOT" in node.attr
+    if isinstance(node, ast.Subscript):
+        return _is_repo_root_base(node.value)
+    if isinstance(node, ast.Call):
+        return _is_repo_root_base(node.func) or any(_is_repo_root_base(arg) for arg in node.args)
+    if isinstance(node, ast.Name) and node.id == "__file__":
+        return True
+    return any(isinstance(child, ast.Name) and child.id == "__file__" for child in ast.walk(node))
+
+
+def _consumable_fragment_from_str(value: str) -> str | None:
+    if value.startswith("changes/") and value.endswith(".md") and value != "changes/README.md":
+        return value
+    return None
+
+
+def _unguarded_fragment_reads(source: str) -> list[tuple[int, str]]:
+    """Return ``(lineno, fragment_path)`` for direct repo ``changes/<name>.md`` reads without a CHANGELOG fallback."""
+    tree = ast.parse(source)
+    findings: list[tuple[int, str]] = []
+
+    def scope_has_changelog(scope: ast.AST) -> bool:
+        return any(
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and "CHANGELOG.md" in node.value
+            for node in ast.walk(scope)
+        )
+
+    def inspect_scope(scope: ast.AST, nodes: list[ast.AST]) -> None:
+        has_fallback = scope_has_changelog(scope)
+        seen_lines: set[tuple[int, str]] = set()
+        for root in nodes:
+            for node in ast.walk(root):
+                frag: str | None = None
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                    parts = _div_chain(node)
+                    strs = [p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else None for p in parts]
+                    if _is_repo_root_base(parts[0]):
+                        for i, text in enumerate(strs):
+                            if text is None:
+                                continue
+                            if (direct := _consumable_fragment_from_str(text)) is not None:
+                                frag = direct
+                            elif text == "changes" and i + 1 < len(strs) and strs[i + 1] is not None:
+                                name = strs[i + 1]
+                                if name.endswith(".md") and name != "README.md":
+                                    frag = f"changes/{name}"
+                elif isinstance(node, ast.Call) and node.args:
+                    func_name = (
+                        node.func.id if isinstance(node.func, ast.Name)
+                        else node.func.attr if isinstance(node.func, ast.Attribute)
+                        else ""
+                    )
+                    if func_name in ("Path", "open"):
+                        arg0 = node.args[0]
+                        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                            frag = _consumable_fragment_from_str(arg0.value)
+                if frag is not None and not has_fallback:
+                    key = (getattr(node, "lineno", 0), frag)
+                    if key not in seen_lines:
+                        seen_lines.add(key)
+                        findings.append(key)
+
+    top_level = [stmt for stmt in tree.body if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if top_level:
+        inspect_scope(tree, top_level)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inspect_scope(node, node.body)
+    return findings
+
+
+def test_unguarded_fragment_reader_guard_detects_direct_reads_and_allows_fallbacks() -> None:
+    assert _unguarded_fragment_reads('def test_x():\n    return (ROOT / "changes" / "feat.md").read_text()\n') == [
+        (2, "changes/feat.md")
+    ]
+    assert _unguarded_fragment_reads('def test_x():\n    return Path("changes/feat.md").read_text()\n') == [
+        (2, "changes/feat.md")
+    ]
+    assert _unguarded_fragment_reads('def test_x():\n    return open("changes/feat.md").read()\n') == [
+        (2, "changes/feat.md")
+    ]
+    assert _unguarded_fragment_reads('def test_x():\n    return (ROOT / "changes" / "README.md").read_text()\n') == []
+    assert _unguarded_fragment_reads('def test_x(tmp_path):\n    return (tmp_path / "changes" / "feat.md").read_text()\n') == []
+    assert _unguarded_fragment_reads(
+        'def test_x():\n'
+        '    p = ROOT / "changes" / "feat.md"\n'
+        '    return p.read_text() if p.exists() else (ROOT / "CHANGELOG.md").read_text()\n'
+    ) == []
+
+
+def test_tests_do_not_read_consumed_changelog_fragments_without_fallback() -> None:
+    violations: list[str] = []
+    for path in sorted((ROOT / "tests").rglob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for lineno, frag in _unguarded_fragment_reads(source):
+            violations.append(f"{path.relative_to(ROOT)}:{lineno}: reads {frag} without a CHANGELOG.md fallback")
+    assert violations == [], (
+        "Release commits delete consumed files under changes/. Add a CHANGELOG.md fallback:\n"
+        + "\n".join(violations)
+    )

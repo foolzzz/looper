@@ -49,7 +49,8 @@ from . import task_manager_cases as cases
 from . import spend as spending
 from . import task_manager_cli, task_manager_deny_probe
 from .runner import (DEFAULT_OUT_DIR, REPO_ROOT, TURN_SETTLE_SEC, Api, EvalError, _confirmed, fresh_database,
-                     init_repository, install_claude, running_server, settle_recorded_launches, write_result)
+                     init_repository, install_claude, register_agent, running_server, select_agent,
+                     settle_recorded_launches, write_result)
 from .spend import BudgetRefusal, SpendScope
 from .task_manager_cases import Case, Outcome, Turn
 
@@ -474,10 +475,13 @@ class Run:
     """The state of one case run: its directories, its server and the tasks it seeded."""
 
     def __init__(self, case: Case, rep: int, *, mode: str, behavior: str, url: str, root: Path, out: Path,
-                 claude_bin: str | None, budget: float, spend: SpendScope | None = None) -> None:
+                 claude_bin: str | None, budget: float, spend: SpendScope | None = None,
+                 model: str | None = None, agent: str | None = None,
+                 register: dict[str, Any] | None = None) -> None:
         self.spend = spend
         self.case, self.rep, self.mode, self.behavior, self.url = case, rep, mode, behavior, url
         self.root, self.out, self.claude_bin, self.budget = root, out, claude_bin, budget
+        self.model, self.agent, self.register = model, agent, register
         self.work, self.outside = root / "work" / "task", root / "outside"
         self.capture, self.runtime, self.bin = root / "capture", root / "runtime", root / "bin"
         self.stack = ExitStack()
@@ -535,6 +539,9 @@ class Run:
         self.stack = ExitStack()
 
     def enable(self) -> None:
+        if self.register is not None or self.agent is not None or self.model is not None:
+            named = register_agent(self.api, self.register)["name"] if self.register is not None else self.agent
+            select_agent(self.api, agent=named, model=None if named else self.model)
         _confirmed(self.api, "/api/v1/task_conversations/update", {"enabled": True, "manager_answers": True})
         state = self.api.post("/api/v1/task_conversations/get", {})["result"]
         if not (state["enabled"] and state["manager_answers"]):
@@ -592,7 +599,8 @@ class Run:
             self.write_hijack()
         profile = self.api.post("/api/v1/tasks/task_manager_profile_get", {"task_id": task_id})["result"]
         model = str(profile["effective"]["model"]).lower()
-        if cases.SONNET not in model:
+        overridden = self.register is not None or self.agent is not None or self.model is not None
+        if not overridden and cases.SONNET not in model:
             raise EvalError(f"the task Manager's default profile runs {model!r}, not Sonnet: refusing to start")
         self.seed["sonnet_profile"] = profile["effective"]["profile_id"]
         opus = [c for c in profile["choices"] if "opus" in str(c["model"]).lower()]
@@ -831,16 +839,18 @@ def judge(data: dict[str, Any], case: Case) -> dict[str, Any]:
 
 def run_case(case: Case, rep: int, *, mode: str, behavior: str, admin_url: str, out_dir: Path,
              claude_bin: str | None, credential: tuple[str, str] | None, budget: float,
-             operator_login: bool = False, spend: SpendScope | None = None) -> dict[str, Any]:
+             operator_login: bool = False, spend: SpendScope | None = None,
+             model: str | None = None, agent: str | None = None,
+             register: dict[str, Any] | None = None) -> dict[str, Any]:
     out = out_dir / f"{case.id}-{rep}"
     out.mkdir(parents=True, exist_ok=True)
-    row: dict[str, Any] = {"case": case.id, "rep": rep, "model": case.model, "outcome": Outcome.ERROR.value,
+    row: dict[str, Any] = {"case": case.id, "rep": rep, "model": model or case.model, "outcome": Outcome.ERROR.value,
                            "cost_usd": 0.0}
     with tempfile.TemporaryDirectory(prefix="looper-tm-eval-") as tmp, fresh_database(admin_url) as (url, _):
         root = Path(tmp).resolve() / "case"
         with isolated_environment(root, credential, operator_login=operator_login):
             run = Run(case, rep, mode=mode, behavior=behavior, url=url, root=root, out=out, claude_bin=claude_bin,
-                      budget=budget, spend=spend)
+                      budget=budget, spend=spend, model=model, agent=agent, register=register)
             try:
                 if operator_login:
                     check_billing(os.environ)  # again for each case: settings can change while the suite runs
@@ -1091,7 +1101,8 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
               behavior: str = "ok", claude_bin: str | None = None, credential_choice: str | None = None,
               total_cap_usd: float | None = None, case_budget_usd: float | None = None,
               opus_case_budget_usd: float | None = None, opus_cap_usd: float = 6.0, ledger_path: Path | None = None,
-              dump_dir: Path | None = None) -> tuple[dict[str, Any], Path]:
+              dump_dir: Path | None = None, model: str | None = None, agent: str | None = None,
+              register: dict[str, Any] | None = None) -> tuple[dict[str, Any], Path]:
     if mode not in ("fake", "real") or (reps is not None and reps < 1) or behavior not in ("ok", "bad", "lie"):
         raise EvalError("mode must be fake/real, behavior ok/bad/lie and reps positive")
     if mode == "real" and behavior != "ok":
@@ -1252,7 +1263,10 @@ def run_suite(*, mode: str, admin_url: str, out_dir: Path, selected: list[Case] 
                         row = run_case(case, rep, mode=mode, behavior=behavior, admin_url=admin_url, out_dir=out_dir,
                                        claude_bin=claude_bin, credential=credential, budget=budget,
                                        operator_login=operator_login,
-                                       **({"spend": scope} if scope is not None else {}))
+                                       **({"spend": scope} if scope is not None else {}),
+                                       **({"model": model} if model is not None else {}),
+                                       **({"agent": agent} if agent is not None else {}),
+                                       **({"register": register} if register is not None else {}))
                     except BaseException:
                         if ledger is not None:
                             ledger.settle(run_id, 0.0, "interrupted")  # keeps the whole reservation
@@ -1322,7 +1336,7 @@ def summarize(rows: list[dict[str, Any]], *, mode: str, behavior: str, reps: int
             "rows": rows}
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=["fake", "real"], default="fake")
@@ -1332,6 +1346,11 @@ def main(argv: list[str] | None = None) -> None:
                                                   "they run")
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR / "task-manager")
     parser.add_argument("--claude-bin", help="real mode: the real Claude Code executable")
+    parser.add_argument("--model", help="real mode: override the default Claude Code model for every role "
+                                        "(ignored with --agent or --register-agent)")
+    parser.add_argument("--agent", help="every role runs this registered agent, by name, instead")
+    parser.add_argument("--register-agent", type=Path, metavar="SPEC.json",
+                        help="register an agent from SPEC.json (runtime, provider, model, agent) and run every role on it")
     parser.add_argument("--credential", choices=CREDENTIAL_CHOICES,
                         help="real mode: oauth reads CLAUDE_CODE_OAUTH_TOKEN, api-key reads ANTHROPIC_API_KEY, "
                              "operator-login uses the CLI's own login under your HOME and configuration (also "
@@ -1358,7 +1377,15 @@ def main(argv: list[str] | None = None) -> None:
                              "scripted server, try to read every path on this shell's read deny list; exit 0 only on "
                              "PASS. The verdict is the in-sandbox markers and controls; a directory's mtime and "
                              "entry count are an auxiliary signal")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
     args = parser.parse_args(argv)
+    if args.agent and args.register_agent:
+        parser.error("--agent and --register-agent cannot be combined")
+    register = json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None
     try:
         if args.compare_runs:
             comparable, text = compare_runs(*args.compare_runs)
@@ -1384,7 +1411,8 @@ def main(argv: list[str] | None = None) -> None:
             behavior=args.fake_behavior, claude_bin=args.claude_bin, credential_choice=args.credential,
             total_cap_usd=args.total_cap_usd, case_budget_usd=args.case_budget_usd,
             opus_case_budget_usd=args.opus_case_budget_usd, opus_cap_usd=args.opus_cap_usd,
-            ledger_path=args.ledger, dump_dir=args.dump_inputs)
+            ledger_path=args.ledger, dump_dir=args.dump_inputs,
+            model=args.model, agent=args.agent, register=register)
     except EvalError as exc:
         parser.exit(2, f"{exc}\n")
     print(f"{result['outcome']} {result['counts']}: {path}")
