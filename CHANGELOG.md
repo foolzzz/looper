@@ -18,6 +18,98 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.73] - 2026-12-09
+
+### Added
+
+- **Step-boundary upgrade drain (`looper service upgrade --drain-runs`)**: Wait for all active Worker and Reviewer runs (including keepable runs) to reach a clean step boundary (`scope="runs"`) before stopping the control plane, instead of detaching keepable runs under the default `turns` scope. Deploy reports include `drain_scope`, `--dry-run` previews the runs drain and active runs, and the dashboard `DrainBanner` shows live counts of active runs and turns finishing before restart.
+
+- **Multi-Manager chat capability pools and L1–L4 hybrid routing**: Bind up to 7 additional Managers (`chat_binding_managers`) to any bound Lark or Telegram chat with per-member `access_scope` (`all_admitted` or `operator_only`) and `priority`, configure globally unique `routing_aliases` and `routing_hint` on Managers, and route messages through explicit `#alias` / `/as` directives (L2), restart-safe reply/thread affinity via `chat_message_routes` (L1), 0 ms single-pool fast-path (L3), and the configurable tool-less `chat_router` model use (L4) with automatic fail-open to the primary Manager and `【Manager Name】` reply attribution in multi-manager chats.
+
+### Fixed
+
+- **In-turn child admission deadlock during drain**: Allow synchronous in-turn children (such as Explorer subagents and Advisor calls) whose parent turn already holds a running admission slot, as well as parents reclaiming a lent slot, to acquire admission while a service drain is active, while continuing to hold brand-new top-level turns and runs until after restart.
+
+- **Lark inbound ordering, `/stop`, user-id activity tracking, and sent-thread cleanup**:
+  prefetch same-chat attachments concurrently under the download limit while serializing
+  publish/finalize per chat, restore bounded consumer backpressure, parse typed resources
+  instead of substring matching, log `chat_queue_wait_ms`, cancel pre-`/stop` queued events
+  so they finalize without starting a new turn, track user-addressed (`ou_...`) outbound
+  notices/posts/notifications against in-place status replacement, and prune
+  `pending_sent_threads` by age (7 days) with its count exposed in `healthcheck()`.
+- **User gate short ids and spend-hold auto-limit authorization**: disambiguate
+  `/gate <answer>` starting with digits against active list snapshots, avoid burning
+  `task_user_gates.gate_id` sequence numbers on conflict updates, include `gate_id` in
+  `gate_opened` progress payloads, route `G-<n>` only to waiting gates, and require an
+  explicit `allow_auto_limit` flag on `cost_holds.decide`.
+- **Telegram outbox notice recovery, plain-text persistence, and direct send safety**: add a
+  persisted bounded reopen counter (`channel_outbox.reopen_count`) for provably unsent
+  transient Telegram notice parts, preserve plain-text mode across restarts from sent outbox
+  receipts, mark all tracked Telegram direct chunks in-flight so interrupted or timed-out
+  chunks become uncertain rather than replaying, and fall back to plain text only on definite
+  rejections for the current and remaining chunks.
+
+- **MessageBus shutdown journal drain**: wait unconditionally for all pending off-loop journal writes and cleanly join the journal executor before `MessageBus.shutdown()` returns, preventing temporary-directory cleanup races against late `delivered.txt` writes.
+- **RunnerBridge shielded future cleanup**: consume exceptions on cancelled `asyncio.shield()` wrappers and attach a done callback on `SessionEntry.settled` so runner-exit `ConnectionLost` errors are never logged as unretrieved futures.
+- **Eval scoring, observability, and model configurability**: persist parsed `final_summary_fields` alongside `final_summary` in prompt eval run files, require both create and update replies plus value-level leak checks in `evals/lark_group.py`, remove hardcoded model restrictions from `evals/processor/memory_retro.py` and `evals/dsh_density.py`, and add `--agent` / `--register-agent` (and `--model` where missing) flags across eval entry points.
+- **Test isolation and release fragment guard**: isolate `dsh` process-table credential probes with per-test synthetic keys passed only as SHA-256 digests (`--key-sha256`), stabilize timing-sensitive tests with proper settlement waits and `LOOPER_TEST_TIME_SCALE`, and add a static guard preventing tests from reading consumable `changes/` fragments without a `CHANGELOG.md` fallback.
+
+- **Planner context rotation and DSH output ceiling** (#2400, #2408): gate the
+  25-turn unmeasured-context rotation on runtimes with
+  `reports_request_context = True` so runtimes without request-context
+  reporting keep session resume intact; scope proactive 85% rotation to
+  non-self-compacting runtimes, announce proactive rotations in task activity,
+  and attempt a handoff turn when live; centralize context-overflow text
+  matching in `looper/agents/failures.py` and inspect only typed error fields
+  and error envelopes (never model output text or stale `context_full` state on
+  transient errors); preserve the full 256k DSH output ceiling on 1M-window
+  models while keeping positive compaction headroom on smaller windows.
+- **Escalation ladder classic limits, missed messages and handoff cleanup**
+  (#2403): settle advisor advice before the escalation ladder runs; respect
+  `DecisionContext.allowed()` (`max_step_retries`, verification round limits,
+  `escalate_on_exhaustion`, check-budget exhaustion, and `RECHECK` on errored
+  checks); carry and clear `step.missed_messages` through ladder retry, advisor
+  and handoff paths; clean up step workspaces and reviews when a ladder handoff
+  skips a step; return `float | None` from `attempts.last_attempt_cost` and fail
+  closed on strong-profile budget checks when the read fails.
+- **Checkpoint review-skipped visibility** (#2185): persist a bounded
+  `review_skipped` reason on `step.result` (preserved across later step result
+  updates) and emit an explicit warning activity when a critical step proceeds
+  without its checkpoint review after repair fails.
+- **Task lifecycle, delete guard and stop race handling** (#2337, #2407, #2297):
+  unregister and stop a `PlannerAgent` and mark the task failed when
+  `PlannerAgent.start()` raises; return typed `ErrorCode.TASK_ACTIVE`
+  (`task_active`) from task deletion when a task is active or still has a
+  registered Planner and match on `err.code === "task_active"` in the Tasks
+  page; accept optional `expected_run_no` on `task_control.stop` and return
+  `409 Conflict` (`task_run_changed`) instead of `200 stopped: true` whenever a
+  stop targets a stale run or loses a concurrent `run_no` race.
+- **Service upgrade timing breakdown and kept-run reconciliation** (#2306, #2277):
+  record `stop_seconds`, `install_seconds`, `relaunch_seconds`, and
+  `startup_total` alongside `gap_seconds` in `service_upgrade` reports and
+  document the breakdown; reconcile `kept_before` against actual `detach_kept`
+  handoff outcomes and clean pre-start completions so runs that finished cleanly
+  before or during restart do not trigger false shortfall alerts.
+
+### Changed
+
+- **Built-in default profile for `memory_retro` (#2289)**: `memory_retro` now defaults to `claude-code/sonnet-5-5` (`agent-claude-code-sonnet-5-5`) instead of refusing to run on the built-in layer until configured explicitly. Operators can still override or clear its profile on the role layer or through model modes.
+- **Independent per-use profiles for `processor.*` (#2288)**: `processor.subscription`, `processor.extraction`, `processor.intent_recognition`, and `processor.leads_backfill` now support independent per-use profile overrides while falling back to the `processor` role layer when unset, and custom model modes can assign distinct profiles across the four processor uses.
+- **Visible `background_model` model use (#2295)**: Registered `background_model` in `model_uses.REGISTRY` as a catalog-bound exception (`follows: active_profile_catalog`, `edit_reason: catalog_bound`) surfacing the active profile's `CatalogModel.background_model` in `model_uses.list` and **Settings → Model uses**.
+- **Explicit `AgentType.TASK_MANAGER` role on non-hosted `task_manager` launches (#2292)**: Non-hosted Claude Code `task_manager` launches now pass `role=AgentType.TASK_MANAGER` and `LAUNCH_ROLES` no longer permits `role=None`.
+- **Resident cap and per-turn budget enforcement for pinned side runs (#2253)**: Pinned `manager.background` and `gate` side runs now acquire bounded resident slots against the resident process cap (evicting idle non-main residents when needed without deadlocking behind `main`), and `manager.background` side runs enforce `manager_budget` per-turn spend caps consistently across runtimes.
+- **Phone layout readability and coarse-pointer touch targets (#1421)**: Upgraded sub-12px metadata and diagram labels on Task Detail, Project Overview, and Model Uses to `text-xs`, and added `pointer-coarse:min-h-11` tap areas to compact controls on Tasks and Project Overview.
+
+- **Clarified bound vs. unbound default-Manager group member access in Chat bindings settings** (#2348): the Chat bindings settings panel now states before binding that binding a group to the default Manager applies the bound chat-only default for non-operator members (no Looper tools unless a legacy scope is selected), whereas unbound default-Manager groups retain legacy any-audience tool access.
+- **Uniform group confirmation binding, private-tool denial, and stored-state restatement** (#2352, #2351, #2350, #2308): typed and button confirmations now both require an active chat binding for any-audience tools in groups (preserving legacy pre-session button card replay); the operator-group tool deny list now blocks `looper_config_export` regardless of audience; `_run_confirmed` keeps its defense-in-depth operator identity re-check under test; and group confirmations restate the stored target and action in both the prompt and post-confirmation receipt without trusting quoted or forwarded message text.
+- **Uniform cross-chat boundary for explicit intent IDs and revokes** (#2349): in group chats, explicit intent commands (`建 I-...`, `驳回 I-...`) and task revokes (`撤销 task-...`) now require the record to belong to the current group and return the shared cross-chat refusal sentence otherwise; direct chats and the dashboard continue to accept explicit IDs.
+- **Recording proxy `skipped` counter** (#2191): intentionally unrecorded requests (such as body-less non-model probes like `GET /api/hello`) are now counted in `skipped` across `/llmrec/health`, `llmrec_settings.get`, and the dashboard settings card so `requests == recorded + gaps + dropped + skipped`.
+- **Confirmation lifecycle, bounded task scope, memory write safety, and intent extraction fixes** (#2406, #2402, #2342, #2173):
+  - Memory write Git-phase `still_writing()` database checks now time out after 10 seconds (cancelling the future and retrying cleanly), and commits that land after a candidate is concurrently deleted record an operator-visible attention notice naming the commit SHA.
+  - Same-turn `looper_confirm(action="hold")` now returns a conflict without lapsing the pending confirmation or leaving a dead card; same-turn `action="cancel"` removes the confirmation block and card from the turn; `_leads_seq` is scoped per session; and confirmation prompt regression dialogs check that refusal turns do not hold confirmations.
+  - Bounded scenario Manager task-scope authorization now fails closed with `not_found` for nonexistent task IDs before invoking any tool handler.
+  - Intent extraction instructions now explicitly exclude self-claimed work statements authored by the operator themselves (e.g. claiming an alert or saying "I'll take this").
+
 ## [2.15.72] - 2026-12-09
 
 ### Internal

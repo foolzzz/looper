@@ -1,3 +1,0 @@
-### Added
-
-- **Multi-Manager chat capability pools and L1–L4 hybrid routing**: Bind up to 7 additional Managers (`chat_binding_managers`) to any bound Lark or Telegram chat with per-member `access_scope` (`all_admitted` or `operator_only`) and `priority`, configure globally unique `routing_aliases` and `routing_hint` on Managers, and route messages through explicit `#alias` / `/as` directives (L2), restart-safe reply/thread affinity via `chat_message_routes` (L1), 0 ms single-pool fast-path (L3), and the configurable tool-less `chat_router` model use (L4) with automatic fail-open to the primary Manager and `【Manager Name】` reply attribution in multi-manager chats.
