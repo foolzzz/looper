@@ -5,7 +5,7 @@ export interface ModelUseRegistryEntry {
   readonly id: string;
   readonly role: string;
   readonly group: string;
-  readonly follows: "manager" | "previous_session" | "seat" | "planner" | null;
+  readonly follows: "manager" | "previous_session" | "seat" | "planner" | "active_profile_catalog" | null;
   readonly setting_scope: "role" | "use" | "follow";
 }
 
@@ -14,6 +14,7 @@ export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "manager", role: "manager", group: "conversation", follows: null, setting_scope: "role" },
   { id: "manager.background", role: "manager", group: "conversation", follows: "manager", setting_scope: "use" },
   { id: "manager.handoff", role: "manager", group: "conversation", follows: "previous_session", setting_scope: "follow" },
+  { id: "background_model", role: "manager", group: "conversation", follows: "active_profile_catalog", setting_scope: "follow" },
   { id: "chat_router", role: "chat_router", group: "conversation", follows: null, setting_scope: "role" },
   { id: "planner", role: "planner", group: "task_execution", follows: null, setting_scope: "role" },
   { id: "worker", role: "worker", group: "task_execution", follows: null, setting_scope: "role" },
@@ -21,10 +22,10 @@ export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "consult", role: "worker", group: "task_execution", follows: "seat", setting_scope: "use" },
   { id: "explorer", role: "explorer", group: "task_execution", follows: null, setting_scope: "role" },
   { id: "task_manager", role: "task_manager", group: "task_execution", follows: null, setting_scope: "role" },
-  { id: "processor.subscription", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
-  { id: "processor.extraction", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
-  { id: "processor.intent_recognition", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
-  { id: "processor.leads_backfill", role: "processor", group: "message_processing", follows: null, setting_scope: "role" },
+  { id: "processor.subscription", role: "processor", group: "message_processing", follows: null, setting_scope: "use" },
+  { id: "processor.extraction", role: "processor", group: "message_processing", follows: null, setting_scope: "use" },
+  { id: "processor.intent_recognition", role: "processor", group: "message_processing", follows: null, setting_scope: "use" },
+  { id: "processor.leads_backfill", role: "processor", group: "message_processing", follows: null, setting_scope: "use" },
   { id: "leads_check", role: "leads_check", group: "message_processing", follows: null, setting_scope: "role" },
   { id: "advisor", role: "advisor", group: "review_advice", follows: null, setting_scope: "role" },
   { id: "advice_check", role: "advice_check", group: "review_advice", follows: null, setting_scope: "role" },
