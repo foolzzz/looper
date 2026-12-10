@@ -108,7 +108,7 @@ _EXPECTED_2176_LIST: dict[str, dict[str, dict[str, Any]]] = {
     },
 }
 
-# Captured at the proc_tree.spawn process boundary on PR #2176 (597fb9955eb874a39e7c20b1fc892c4ad1ff1907).
+# Captured at the proc_tree.spawn process boundary (updated for cursor-agent's ACP-first resident transport).
 _EXPECTED_2176_LAUNCH: dict[str, dict[str, dict[str, Any]]] = {
     "cursor-agent": {
         "manager.background": {
@@ -116,7 +116,7 @@ _EXPECTED_2176_LAUNCH: dict[str, dict[str, dict[str, Any]]] = {
             "launch_profile_id": "prof-ca",
             "launch_profile_name": "cursor-agent/default",
             "launch_model": "cursor-model",
-            "resident_class": "ResidentCursor",
+            "resident_class": "FallbackAcpResidentSession",
             "resident_label": "manager",
             "side_run_in_state": False,
             "argv": {
@@ -125,10 +125,9 @@ _EXPECTED_2176_LAUNCH: dict[str, dict[str, dict[str, Any]]] = {
                 "executable": "cursor-agent",
                 "model": "cursor-model",
                 "flags": [
-                    "-p",
-                    "--output-format",
-                    "stream-json",
-                    "--force",
+                    "acp",
+                    "--workspace",
+                    "<cwd>",
                     "--trust",
                     "--sandbox",
                     "disabled",
@@ -143,7 +142,7 @@ _EXPECTED_2176_LAUNCH: dict[str, dict[str, dict[str, Any]]] = {
             "launch_profile_id": "prof-ca",
             "launch_profile_name": "cursor-agent/default",
             "launch_model": "cursor-model",
-            "resident_class": "ResidentCursor",
+            "resident_class": "FallbackAcpResidentSession",
             "resident_label": "planner-t-gate-cursor-agent",
             "gate_state": "passed",
             "argv": {
@@ -152,10 +151,9 @@ _EXPECTED_2176_LAUNCH: dict[str, dict[str, dict[str, Any]]] = {
                 "executable": "cursor-agent",
                 "model": "cursor-model",
                 "flags": [
-                    "-p",
-                    "--output-format",
-                    "stream-json",
-                    "--force",
+                    "acp",
+                    "--workspace",
+                    "<cwd>",
                     "--trust",
                     "--sandbox",
                     "disabled",
@@ -282,7 +280,7 @@ class _BoundaryStdin:
 
 
 class _BoundaryProcess:
-    """Process-boundary stub speaking Claude Code or Cursor Agent stream-json according to spawned argv."""
+    """Process-boundary stub speaking Claude Code stream-json or Cursor Agent ACP/stream-json by spawned argv."""
 
     def __init__(self, argv: tuple[str, ...], reply_text: str, pid: int) -> None:
         self.argv = list(argv)
@@ -292,13 +290,59 @@ class _BoundaryProcess:
         self.stderr = asyncio.StreamReader()
         self._reply_text = reply_text
         self._replied = False
+        self._offset = 0
         self._is_cursor = bool(argv and argv[0] == "env" and any(a.startswith("CURSOR_CONFIG_DIR=") for a in argv))
+        self._is_cursor_acp = self._is_cursor and "acp" in argv
         self.stdin = _BoundaryStdin(self._handle_write, self._handle_close)
 
     def _emit(self, event: dict[str, Any]) -> None:
         self.stdout.feed_data((json.dumps(event) + "\n").encode("utf-8"))
 
+    def _handle_acp(self, data: bytes) -> None:
+        chunk = data[self._offset:]
+        if b"\n" not in chunk:
+            return
+        head, _, _ = chunk.rpartition(b"\n")
+        self._offset += len(head) + 1
+        for raw in head.splitlines():
+            if not raw.strip():
+                continue
+            msg = json.loads(raw.decode("utf-8"))
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "initialize":
+                self._emit({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"load": {}}},
+                    },
+                })
+            elif method == "session/new":
+                self._emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-ca-1"}})
+            elif method == "session/load":
+                sid = (msg.get("params") or {}).get("sessionId") or "sess-ca-1"
+                self._emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+            elif method == "session/prompt":
+                sid = (msg.get("params") or {}).get("sessionId") or "sess-ca-1"
+                self._emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": self._reply_text},
+                        },
+                    },
+                })
+                self._emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
     def _handle_write(self, data: bytes) -> None:
+        if self._is_cursor_acp:
+            self._handle_acp(data)
+            return
         if self._is_cursor or b"\n" not in data or self._replied:
             return
         self._replied = True
@@ -359,6 +403,9 @@ class _BoundaryTurnTree:
         self._process = process
 
     def start_ticker(self) -> None:
+        return None
+
+    def wake(self) -> None:
         return None
 
     async def stop_ticker(self) -> None:
