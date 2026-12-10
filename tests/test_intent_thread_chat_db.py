@@ -85,8 +85,12 @@ def test_one_direct_chat_per_channel_intent_push_makes_external_id_identify_one_
         assert home == "已驳回意图。"
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", owned) == "rejected"
 
-        explicit = await reply(message(f"驳回 I-{other}", CHAT_B))
-        assert explicit == "已驳回意图。"
+        explicit_wrong = await reply(message(f"驳回 I-{other}", CHAT_B))
+        assert explicit_wrong == intent_routing.CROSS_CHAT_REPLY
+        assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", other) == "pending"
+
+        explicit_home = await reply(message(f"驳回 I-{other}", CHAT_A))
+        assert explicit_home == "已驳回意图。"
         assert await pool.fetchval("SELECT state FROM intents WHERE id = $1", other) == "rejected"
 
     run_db(check, monkeypatch, timeout=40)

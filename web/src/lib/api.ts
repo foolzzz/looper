@@ -3799,6 +3799,7 @@ export interface LlmrecSettings {
     gaps: number;
     gap_reasons: Record<string, number>;
     dropped: number;
+    skipped: number;
     write_errors: number;
   };
 }
