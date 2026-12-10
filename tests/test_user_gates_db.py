@@ -453,3 +453,38 @@ def test_the_projects_gate_settings_are_checked_and_kept(monkeypatch: pytest.Mon
         assert (row["user_gates"], row["gate_reminder_hours"]) == ("on", 0)
 
     run_db(test, monkeypatch)
+
+
+def test_repeated_gate_writes_do_not_burn_gate_id_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.db import plans, user_gates as db_user_gates
+
+        project = await _project(pool)
+        await _task(pool, "task-a", "waiting_user", project)
+        await _plan_with_gate(pool, state="open")
+        first = await db_user_gates.get("task-a", "g1", pool=pool)
+        assert first is not None and first["gate_id"] == 1
+
+        # Repeated updates on an existing open gate and on a closed gate must not consume sequence values.
+        for _ in range(5):
+            await plans.save("task-a", gates=[_gate(state="open")], pool=pool)
+        await plans.save(
+            "task-a",
+            gates=[_gate(state="passed", summary={"decisions": ["PostgreSQL"], "assumptions": [], "open": []})],
+            pool=pool,
+        )
+        for _ in range(3):
+            await plans.save("task-a", gates=[_gate(state="open")], pool=pool)
+
+        await _task(pool, "task-b", "waiting_user", project)
+        await plans.save(
+            "task-b",
+            plan={"plan_id": "plan-2", "status": "executing"},
+            steps=[_gate_step(step_id="step-b-g1", key="g1", status="waiting_user")],
+            gates=[_gate(step_id="step-b-g1", state="open")],
+            pool=pool,
+        )
+        second = await db_user_gates.get("task-b", "g1", pool=pool)
+        assert second is not None and second["gate_id"] == 2
+
+    run_db(test, monkeypatch)

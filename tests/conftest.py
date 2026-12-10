@@ -813,12 +813,16 @@ class _PlanStore:
                 continue  # a closed gate stays as it closed
             row = {"task_id": task_id, "first_reply_at": None, "reminders": 0, **(stored or {}), **dict(gate)}
             if stored is not None:
+                if "gate_id" in stored:
+                    row["gate_id"] = stored["gate_id"]
                 if gate["state"] == "open" and stored["state"] == "discussing":
                     row["state"] = "discussing"
                 row["delivered_through"] = max(stored["delivered_through"], gate["delivered_through"])
                 row["turns"] = max(stored.get("turns") or 0, gate.get("turns") or 0)
                 row["opened_at"] = stored["opened_at"] or gate["opened_at"]
                 row["closed_at"] = stored.get("closed_at") or gate.get("closed_at")
+            elif "gate_id" not in row:
+                row["gate_id"] = next(self._ids)
             self.gates[task_id][gate["step_id"]] = row
         for message in gate_messages:
             self.gate_messages.append({"id": next(self._ids), "task_id": task_id, "author": None, "via": "",

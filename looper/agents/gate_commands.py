@@ -282,17 +282,22 @@ async def _gate_single_private(
     return await _fresh_list(envelope, "当前私聊有多条等待中的关卡，请按编号或 G-<编号> 回答：", manager_id, scope)
 
 
+def _fresh_snapshot(key: tuple[str, str, str, str]) -> list[Entry] | None:
+    saved = _snapshots.get(key)
+    if saved is not None and time.monotonic() - saved[0] > SNAPSHOT_TTL_SEC:
+        _snapshots.pop(key, None)
+        return None
+    return saved[1] if saved is not None else None
+
+
 async def _gate(envelope: MessageEnvelope, number: str, answer: str, *, has_planner: Any, bus: MessageBus,
                 source: AgentAddress, manager_id: str | None, scope: db_tasks.TaskFilter | None = None) -> str:
     scope = scope if scope is not None else db_tasks.TaskFilter(manager_id=manager_id)
     channel, channel_id, chat, sender, group, own = _where(envelope)
     key = (manager_id or "*", channel_id, chat, sender)
-    saved = _snapshots.get(key)
-    if saved is not None and time.monotonic() - saved[0] > SNAPSHOT_TTL_SEC:
-        saved = _snapshots.pop(key, None) and None
-    if saved is None:
+    entries = _fresh_snapshot(key)
+    if entries is None:
         return await _fresh_list(envelope, "请先用 /gates 看一下列表，编号以最近一次列表为准。", manager_id, scope)
-    entries = saved[1]
     index = int(number)
     entry = next((e for e in entries if e.number == index), None)
     if entry is None:
@@ -327,6 +332,19 @@ async def handle(envelope: MessageEnvelope, text: str, *, has_planner: Any, bus:
     parts = rest.split(None, 1)
     first, tail = parts[0], (parts[1].strip() if len(parts) > 1 else "")
     if first.isascii() and first.isdigit():
+        channel, channel_id, chat, sender, _group_flag, own = _where(envelope)
+        entries = _fresh_snapshot((manager_id or "*", channel_id, chat, sender))
+        index = int(first)
+        if entries is not None and any(e.number == index for e in entries):
+            if not tail:
+                return USAGE
+            return await _gate(envelope, first, tail, has_planner=has_planner, bus=bus, source=source,
+                               manager_id=manager_id, scope=scope)
+        if await is_private_operator_chat(envelope):
+            here = await _waiting_in_chat(channel, channel_id, own, 2, manager_id, scope)
+            if len(here) == 1:
+                return await _gate_single_private(envelope, rest, has_planner=has_planner, bus=bus, source=source,
+                                                  manager_id=manager_id, scope=scope)
         if not tail:
             return USAGE
         return await _gate(envelope, first, tail, has_planner=has_planner, bus=bus, source=source,

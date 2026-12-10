@@ -222,7 +222,7 @@ async def route(envelope: MessageEnvelope, *, has_planner: Any, bus: MessageBus,
     except Exception:
         logger.warning("could not look up gate G-%s", gate_id, exc_info=True)
         return NOT_A_REPLY
-    if gate is None:
+    if gate is None or not GateState(gate["state"]).waiting:
         return NOT_A_REPLY
     if scope is not None and scope.bounded:
         task = ({"manager_id": gate.get("task_manager_id"), "project_id": gate.get("project_id")}
