@@ -271,7 +271,8 @@ def test_running_stop_preserves_task_notice_progress(database, tmp_path, channel
     messages = [text for text, _ in sent(root, channel)]
     assert messages.count("task notice") == 1
     if channel == "telegram":
-        assert messages.count("last part") == 1
+        # An in-flight Telegram chunk without a transport receipt becomes uncertain on restart instead of replaying.
+        assert messages.count("last part") == (1 if returned else 0)
     assert MessageJournal(root / ".local" / "agent-bus").undelivered() == []
 
 

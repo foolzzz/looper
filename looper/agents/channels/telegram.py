@@ -778,11 +778,16 @@ class TelegramChannelAdapter(ChannelAdapter):
                 body['parse_mode'] = ParseMode.MARKDOWN_V2
             if reply_to is not None and i == 0:
                 body.update(reply_to_message_id=reply_to, allow_sending_without_reply=True)
-            opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+            opts: dict[str, Any] = {}
             if wait_for_terminal:
+                opts["wait_for_terminal"] = True
                 body["answer_preview"] = first_line(text)
+            if source == OutboxSource.NOTICE:
+                opts["reopen_transient"] = True
             receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source, **opts)
-            if formatted and receipt.result == PostOutcome.REJECTED:
+            if formatted and receipt.success and receipt.plain_text:
+                formatted = False
+            elif formatted and receipt.result == PostOutcome.REJECTED:
                 body.pop('parse_mode')
                 formatted = False  # nor the rest: half of a message rendered as Markdown could hide what it quotes
                 receipt = await self._channel_outbox.send('send', chat, body, None, part_key, source,
@@ -795,54 +800,60 @@ class TelegramChannelAdapter(ChannelAdapter):
                                error=redact(receipt.error or 'delivery failed'), outcome=outcome)
         return PostReceipt(True, external_ids=tuple(sent))
 
-    async def _send_tracked(self, chat_id: int, text: str, progress: ReplyProgress, part: str) -> DeliveryReceipt:
-        """Send each chunk once. A chunk is kept when its send returns, and a later restart skips those chunks."""
+    async def _send_tracked(self, chat_id: int, text: str, progress: ReplyProgress, part: str, *,
+                            formatted: bool = True) -> DeliveryReceipt:
+        """Send each chunk once, keeping per-chunk flight state so an interrupted or unknown chunk is never replayed."""
         import telegram
+        from .telegram_request import classify_write_only
 
-        card_fallback = progress.stage(part) is ReplyPartStage.FALLBACK
-
-        async def send_chunks(**kwargs: Any) -> DeliveryReceipt:
-            external_id = None
-            for index, chunk in enumerate(self._split_message(text, max_len=4000)):
-                key = f"{part}:{index}"
-                if progress.resumed(key):
-                    continue
-                if card_fallback and not progress.begin_part(key):
-                    return DeliveryReceipt.uncertain("telegram")
+        use_markdown = formatted
+        external_id: str | None = None
+        for index, chunk in enumerate(self._split_message(text, max_len=4000)):
+            key = f"{part}:{index}"
+            if progress.resumed(key):
+                continue
+            if self.outbound_gate is not None:
+                await self.outbound_gate.wait(f"{self.channel_id}.sendMessage")
+            if not progress.begin_part(key):
+                return DeliveryReceipt.uncertain("telegram")
+            while True:
+                kwargs: dict[str, Any] = {"parse_mode": telegram.constants.ParseMode.MARKDOWN_V2} if use_markdown else {}
                 try:
-                    with progress.accepting(key):
+                    with classify_write_only(), progress.accepting(key):
                         message = await await_accepted(
                             self._app.bot.send_message(chat_id=chat_id, text=chunk, **kwargs),
-                            lambda key=key: progress.sent(key))
-                except Exception as exc:
-                    if card_fallback:
-                        outcome = _post_outcome(exc)
-                        progress.finish_part(key, outcome)
-                        if outcome is PostOutcome.UNKNOWN:
-                            return DeliveryReceipt.uncertain("telegram")
+                            lambda key=key: progress.sent(key),
+                        )
+                except asyncio.CancelledError:
                     raise
+                except Exception as exc:
+                    outcome = _post_outcome(exc)
+                    if use_markdown and outcome is PostOutcome.REJECTED:
+                        use_markdown = False
+                        continue
+                    progress.finish_part(key, outcome)
+                    if outcome is PostOutcome.UNKNOWN:
+                        logger.warning("telegram delivery outcome unknown: %s", exc)
+                        return DeliveryReceipt.uncertain("telegram")
+                    logger.warning("telegram delivery failed: %s", exc)
+                    return DeliveryReceipt(
+                        channel="telegram",
+                        success=False,
+                        external_id=external_id,
+                        error=redact(str(exc)),
+                        outcome=PostOutcome.UNKNOWN if external_id is not None else outcome,
+                    )
                 progress.sent(key)
                 external_id = str(message.message_id)
-            return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
-
-        try:
-            return await send_chunks(parse_mode=telegram.constants.ParseMode.MARKDOWN_V2)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            try:
-                return await send_chunks()
-            except asyncio.CancelledError:
-                raise
-            except Exception as inner:
-                logger.warning("telegram delivery failed: %s", inner)
-                return DeliveryReceipt(channel="telegram", success=False, error=redact(str(inner)))
+                break
+        return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
 
     async def _send_answer(self, chat_id: int, text: str, *, message_id: str | None = None,
                            source: OutboxSource = OutboxSource.ANSWER,
                            envelope: MessageEnvelope | None = None, formatted: bool = True) -> DeliveryReceipt:
         """Send ``text`` as Markdown, or as plain text when Telegram cannot parse it."""
         import telegram
+        from .telegram_request import classify_write_only
 
         tracked = current_direct_reply()
         reply_progress = tracked[0] if tracked is not None else None
@@ -855,7 +866,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         if reply_progress is not None and journal is None:
             if (not use_outbox or reply_progress.stage(reply_name) is ReplyPartStage.FALLBACK
                     or reply_progress.resumed(f"{reply_name}:0")):
-                return await self._send_tracked(chat_id, text, reply_progress, reply_name)
+                return await self._send_tracked(chat_id, text, reply_progress, reply_name, formatted=formatted)
         if use_outbox:
             async def send():
                 return self._delivery_receipt(await self._outbox_messages(
@@ -864,8 +875,6 @@ class TelegramChannelAdapter(ChannelAdapter):
 
             return await outbox_answer(journal, envelope, "telegram", send) if journal is not None else await send()
         if journal is not None:
-            from .telegram_request import classify_write_only
-
             if self.outbound_gate is not None:
                 await self.outbound_gate.wait(f"{self.channel_id}.sendMessage")
             answer = DirectAnswer(journal, envelope, "telegram", str(chat_id), text)
@@ -881,35 +890,37 @@ class TelegramChannelAdapter(ChannelAdapter):
                 if not receipt.success or receipt.pending:
                     break
             return await answer.complete(receipt)
-        try:
-            bot = self._app.bot
-            # Split long messages (Telegram limit: 4096 chars)
-            for chunk in self._split_message(text, max_len=4000):
-                msg = await bot.send_message(
-                    chat_id=chat_id,
-                    text=chunk,
-                    parse_mode=telegram.constants.ParseMode.MARKDOWN_V2,
-                )
-            return DeliveryReceipt(
-                channel="telegram",
-                success=True,
-                external_id=str(msg.message_id),
-            )
-        except Exception:
-            # Fallback: try without markdown if parse fails
-            try:
-                for chunk in self._split_message(text, max_len=4000):
-                    msg = await bot.send_message(chat_id=chat_id, text=chunk)
-                return DeliveryReceipt(
-                    channel="telegram",
-                    success=True,
-                    external_id=str(msg.message_id),
-                )
-            except Exception as inner:
-                logger.warning("telegram delivery failed: %s", inner)
-                return DeliveryReceipt(
-                    channel="telegram", success=False, error=redact(str(inner))
-                )
+        bot = self._app.bot
+        use_markdown = formatted
+        external_id: str | None = None
+        for chunk in self._split_message(text, max_len=4000):
+            while True:
+                kwargs: dict[str, Any] = {"parse_mode": telegram.constants.ParseMode.MARKDOWN_V2} if use_markdown else {}
+                try:
+                    with classify_write_only():
+                        msg = await bot.send_message(chat_id=chat_id, text=chunk, **kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    outcome = _post_outcome(exc)
+                    if use_markdown and outcome is PostOutcome.REJECTED:
+                        use_markdown = False
+                        continue
+                    logger.warning("telegram delivery failed: %s", exc)
+                    return DeliveryReceipt(
+                        channel="telegram",
+                        success=False,
+                        external_id=external_id,
+                        error=redact(str(exc)),
+                        outcome=PostOutcome.UNKNOWN if external_id is not None else outcome,
+                    )
+                external_id = str(msg.message_id)
+                break
+        return DeliveryReceipt(
+            channel="telegram",
+            success=True,
+            external_id=external_id,
+        )
 
     def _redact(self, text: str, *, paths: Sequence[str] = ()) -> str:
         return chat_attachments.redact(text, self._bus.runtime_root, paths=paths) if self._bus else text
