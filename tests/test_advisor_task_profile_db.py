@@ -1437,3 +1437,208 @@ def test_unset_plan_save_turns_advisor_off_end_to_end(
         assert await pool.fetchval("SELECT count(*) FROM agent_spawns WHERE task_id = $1", task_id) == 0
 
     run_db(test, monkeypatch, setup=_seed)
+
+
+def test_strict_mode_refuses_planner_advisor_init_and_preserves_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Strict model mode refuses out-of-mode Planner ``looper_task_advisor_init`` calls, persists a
+    ``model_mode_refusals`` row across rollback, leaves the task ``pending``, records ``outside_model_mode``
+    as last rejected, and still allows direct user selection via ``tasks.advisor_profile``."""
+    from looper.agents import advisor_profile, model_modes
+    from looper.db import tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        # Activate built-in ``claude`` mode (advisor -> agent-claude-code-fable-5-2) and enable strict enforcement.
+        await model_modes.switch_mode("claude")
+        await pool.execute("INSERT INTO model_mode_strict (mode_id) VALUES ('claude') ON CONFLICT DO NOTHING")
+
+        proj = await _make_project(pool, tmp_path, name="StrictAdvisorProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        ops, header = _planner_ops(task_id)
+
+        # Out-of-mode Planner selection (opus != fable) is refused with outside_model_mode and logged.
+        res = await ops.call(header, "looper_task_advisor_init", {
+            "profile_id": "claude-code/opus", "reason": "want opus",
+        })
+        assert res["status"] == "error"
+        assert res["error"]["code"] == "forbidden"
+        assert res["error"]["reason"] == "outside_model_mode"
+        assert res["error"]["allowed_profile_ids"] == ["agent-claude-code-fable-5-2"]
+        assert ops.last_advisor_rejected(task_id) == ("claude-code/opus", ("outside_model_mode",))
+
+        row = await db_tasks.get_task(task_id)
+        assert row is not None and row["advisor_profile_state"] == "pending" and row["advisor_profile_id"] is None
+
+        refusals = await pool.fetch(
+            "SELECT task_id, selection FROM model_mode_refusals WHERE task_id = $1 ORDER BY id", task_id,
+        )
+        assert len(refusals) == 1
+        sel = json.loads(refusals[0]["selection"])
+        assert sel["use_id"] == "advisor" and sel["source"] == "planner"
+        assert sel["chosen_profile_id"] == "agent-claude-code-opus"
+        assert sel["assigned_profile_id"] == "agent-claude-code-fable-5-2"
+
+        # In-mode Planner selection succeeds.
+        ok = await ops.call(header, "looper_task_advisor_init", {
+            "profile_id": "claude-code/fable-5-2", "reason": "matches active claude mode",
+        })
+        assert ok["status"] == "ok" and ok["result"]["state"] == "planner"
+
+        # Direct user override to an out-of-mode profile is still allowed under strict mode.
+        user_res = await advisor_profile.set_task_advisor_profile(
+            task_id, caller=advisor_profile.AdvisorProfileCaller.USER, profile_id="claude-code/opus",
+        )
+        assert user_res["state"] == "user" and user_res["profile_id"] == "agent-claude-code-opus"
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_advisor_consult_propagates_choice_source_to_outside_mode_and_strict_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """``_ask`` and ``_judge`` propagate task advisor/judge choice sources (``planner`` / ``user``) so:
+    1) Non-strict active mode records accurate ``outside_mode.source`` on ``llm_records`` (not ``operator``).
+    2) Enabling strict mode after Planner initialization refuses the out-of-mode Planner advisor launch at
+       ``spawn.run_child`` and records a ``model_mode_refusals`` row."""
+    from looper.agents import advisor, advisor_profile, model_modes
+    from looper.db import llm_records
+
+    async def test(pool: Any) -> None:
+        claude = fake_claude(tmp_path / "claude", _STAND_IN)
+        # Active claude mode (non-strict): advisor default is fable, advice_check default is sonnet.
+        await model_modes.switch_mode("claude")
+        proj = await _make_project(pool, tmp_path, name="AttrProj", advisor="on")
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+
+        # Planner chooses out-of-mode opus for advisor; User overrides advice_check to out-of-mode haiku.
+        ops, header = _planner_ops(task_id)
+        init_res = await ops.call(header, "looper_task_advisor_init", {
+            "profile_id": "claude-code/opus", "reason": "need opus reasoning",
+        })
+        assert init_res["status"] == "ok"
+        await advisor_profile.set_task_advice_check_profile(task_id, profile_id="claude-code/haiku-5-5")
+
+        planner_rec = await llm_records.start_record(agent_id="planner-attr", task_id=task_id)
+        spawn1 = await advisor.open_consult(
+            advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL, planner_rec), budget_usd=1.0,
+        )
+        ended1 = await advisor.submit(spawn1, _request(), runtime_root=tmp_path, claude_bin=claude)
+        assert ended1.state.value == "answered"
+
+        recs = await pool.fetch(
+            "SELECT run_kind, mode_selection FROM llm_records WHERE task_id = $1 AND run_kind IN ('advisor', 'advice_check') "
+            "ORDER BY id",
+            task_id,
+        )
+        by_kind = {r["run_kind"]: json.loads(r["mode_selection"]) for r in recs}
+        assert by_kind["advice_check"]["outside_mode"] is True
+        assert by_kind["advice_check"]["use_id"] == "advice_check"
+        assert by_kind["advice_check"]["source"] == "user"
+        assert by_kind["advisor"]["outside_mode"] is True
+        assert by_kind["advisor"]["use_id"] == "advisor"
+        assert by_kind["advisor"]["source"] == "planner"
+
+        # Now turn strict mode ON after Planner already initialized opus: launch-side check refuses Planner's advisor!
+        await pool.execute("INSERT INTO model_mode_strict (mode_id) VALUES ('claude') ON CONFLICT DO NOTHING")
+        spawn2 = await advisor.open_consult(
+            advisor.Brief(task_id, None, 2, advisor.Source.OPTIONAL, planner_rec), budget_usd=1.0,
+        )
+        ended2 = await advisor.submit(spawn2, _request(), runtime_root=tmp_path, claude_bin=claude)
+        assert ended2.state.value == "failed" and ended2.failure == "unavailable"
+        assert "outside the active model mode" in ended2.detail
+        refusals = await pool.fetch(
+            "SELECT selection FROM model_mode_refusals WHERE task_id = $1 ORDER BY id", task_id,
+        )
+        assert len(refusals) == 1
+        sel = json.loads(refusals[0]["selection"])
+        assert sel["use_id"] == "advisor" and sel["source"] == "planner"
+        assert sel["chosen_profile_id"] == "agent-claude-code-opus"
+
+    run_db(test, monkeypatch, setup=_seed)
+
+
+def test_broken_advice_check_override_surfaces_error_and_short_circuits_judge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When ``tasks.advice_check_profile_id`` points to a profile whose provider is disabled (or missing API key),
+    ``planner_advisor_init_read`` and ``task_advisor_view`` preserve ``source='user'`` with typed ``error``/``reasons``
+    instead of falling back to global default, and ``_judge`` fails early without invoking ``model_call.call``."""
+    from looper.agents import advisor, advisor_profile
+    from looper.db import llm_records, profile_registry as db_profiles, projects as db_projects, tasks as db_tasks
+
+    async def test(pool: Any) -> None:
+        proj = await _make_project(pool, tmp_path, name="BrokenJudgeProj", advisor="on")
+        # Create a custom API-key provider + priced model + compatible profile for advice_check.
+        rt_claude = await pool.fetchval("SELECT id FROM agent_runtimes WHERE type = 'claude-code' LIMIT 1")
+        prov_id = "prov-judge-test"
+        model_id = "model-judge-test"
+        prof_id = "agent-judge-test"
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type, enabled) VALUES ($1, $2, 'api_key', 'custom', true)",
+            prov_id, "JudgeTestProv",
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_secrets (provider_id, api_key) VALUES ($1, 'sk-test')",
+            prov_id,
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url, use_runtime_default) "
+            "VALUES ($1, 'anthropic-messages', 'https://example.invalid/anthropic', false)",
+            prov_id,
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, name, protocol, input_usd_per_mtok, output_usd_per_mtok, "
+            "cache_read_usd_per_mtok, cache_write_usd_per_mtok) VALUES ($1, $2, 'claude-sonnet-5-5', "
+            "'anthropic-messages', 3.0, 15.0, 0.3, 3.75)",
+            model_id, prov_id,
+        )
+        await pool.execute(
+            "INSERT INTO agent_profiles (id, name, runtime_id, model_id) VALUES ($1, $2, $3, $4)",
+            prof_id, "judge/test", rt_claude, model_id,
+        )
+
+        task_id = await _make_task(pool, tmp_path, proj["id"])
+        await advisor_profile.set_task_advice_check_profile(task_id, profile_id=prof_id)
+
+        # Now disable the provider so the stored user override becomes incompatible.
+        await pool.execute("UPDATE llm_providers SET enabled = false WHERE id = $1", prov_id)
+        task = await db_tasks.get_task(task_id)
+        project = await db_projects.get_project(proj["id"])
+        assert task is not None and project is not None
+
+        # planner_advisor_init_read preserves source='user' and surfaces provider_disabled error (no fallback!).
+        init_read = await advisor_profile.planner_advisor_init_read(task, project)
+        assert init_read["judge"]["source"] == "user"
+        assert init_read["judge"]["profile_id"] == prof_id
+        assert "provider_disabled" in init_read["judge"]["reasons"]
+        assert init_read["judge"]["error"]
+
+        # task_advisor_view preserves source='user' and surfaces provider_disabled error (no fallback!).
+        view = await advisor_profile.task_advisor_view(task, project)
+        assert view["advice_check"]["source"] == "user"
+        assert view["advice_check"]["override_profile_id"] == prof_id
+        assert "provider_disabled" in view["advice_check"]["reasons"]
+        assert view["advice_check"]["error"]
+
+        # _judge short-circuits on settings.profile_error without invoking model_call.call!
+        await advisor_profile.set_task_advisor_profile(
+            task_id, caller=advisor_profile.AdvisorProfileCaller.USER, profile_id="claude-code/fable-5-2",
+        )
+        planner_rec = await llm_records.start_record(agent_id="planner-bjudge", task_id=task_id)
+        spawn_id = await advisor.open_consult(
+            advisor.Brief(task_id, None, 1, advisor.Source.OPTIONAL, planner_rec), budget_usd=1.0,
+        )
+        called = []
+
+        async def _unexpected_call(*args: Any, **kwargs: Any) -> Any:
+            called.append((args, kwargs))
+            raise AssertionError("model_call.call must not be invoked when advice_check settings have profile_error")
+
+        monkeypatch.setattr(advisor, "call", _unexpected_call)
+        ended = await advisor.submit(spawn_id, _request(), runtime_root=tmp_path, claude_bin="claude")
+        assert ended.state.value == "failed" and ended.failure == "judge"
+        assert called == []
+        assert await db_profiles.get_profile(prof_id) is not None
+
+    run_db(test, monkeypatch, setup=_seed)

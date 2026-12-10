@@ -514,6 +514,15 @@ function TaskAdvisorRow({
           <Now id={`${id}-judge-now`}>
             <Value>{judgeProfileText}</Value> · {judgeSourceText}
           </Now>
+          {(judge.error || (judge.reasons && judge.reasons.length > 0)) && (
+            <p role="alert" data-task-advice-check-error="true" className="text-xs text-destructive">
+              Unavailable / 不可用：
+              {judge.reasons && judge.reasons.length > 0
+                ? judge.reasons.map((r) => ADVISOR_REASON_LABELS[r] ?? r).join(", ")
+                : null}
+              {judge.error ? `${judge.reasons?.length ? " — " : ""}${judge.error}` : null}
+            </p>
+          )}
           {editable && (
             <>
               <select

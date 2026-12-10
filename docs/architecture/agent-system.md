@@ -10548,7 +10548,8 @@ first turn stay as they were (`tests/test_advisor_off.py` hashes them).
     take precedence over Planner initialization (Planner calls return `forbidden`), and are preserved across
     `start_over` (while `planner`/`off`/`defaulted` reset to `pending`, and legacy `NULL` stays `NULL`).
   - Operators can set a project-level default advisor profile via `advisor_project_default.get/update` (suggested
-    to the Planner and exported/imported in `looper-config/v4`, never altering legacy `NULL` tasks).
+    to the Planner and exported/imported in `looper-config/v5`, compatible with importing `v4`, never altering legacy
+    `NULL` tasks).
   - Each consult snapshots the effective advisor profile on `agent_spawns.profile_id` and any task-overridden
     `advice_check` profile on `agent_spawns.judge_profile_id`, so follow-up rounds keep the profile they started with.
   - When the Planner saves a plan while still `pending`, `UNSET_POLICY` (`AdvisorUnsetPolicy.OFF`) transitions

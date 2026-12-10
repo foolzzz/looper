@@ -155,16 +155,22 @@ async def open_consult(brief: Brief, *, budget_usd: float) -> int:
     Snapshots the task's advisor and advice_check profile ids onto ``agent_spawns`` so follow-up rounds of the
     same consult keep the profile it started with; legacy ``NULL`` tasks leave ``profile_id`` NULL.
     """
-    from .advisor_profile import snapshot_profiles_for_consult
+    from .advisor_profile import snapshot_consult_choice_sources, snapshot_profiles_for_consult
 
     advisor_profile_id, judge_profile_id = await snapshot_profiles_for_consult(brief.task_id)
+    advisor_source, judge_source = await snapshot_consult_choice_sources(brief.task_id)
+    brief_row = brief.row()
+    if advisor_source is not None:
+        brief_row["advisor_source"] = advisor_source
+    if judge_source is not None:
+        brief_row["judge_source"] = judge_source
     extra: dict[str, Any] = {}
     if advisor_profile_id is not None:
         extra["profile_id"] = advisor_profile_id
     if judge_profile_id is not None:
         extra["judge_profile_id"] = judge_profile_id
     row = await agent_spawns.create(kind=SpawnKind.ADVISOR.value, task_id=brief.task_id, step_id=brief.step_id,
-                                    parent_record_id=brief.parent_record_id, brief=brief.row(), inputs={},
+                                    parent_record_id=brief.parent_record_id, brief=brief_row, inputs={},
                                     budget_usd=budget_usd, **extra)
     return int(row["id"])
 
@@ -343,6 +349,37 @@ def _time_left(deadline: float | None) -> float | None:
     return None if deadline is None else deadline - time.monotonic()
 
 
+_CHOICE_SOURCES = frozenset({"planner", "user", "operator", "role"})
+
+
+async def _choice_source(
+    row: Mapping[str, Any], *, key: str, role: AgentType, profile_id: str | None,
+) -> str | None:
+    """Resolve who chose the consult's advisor/judge profile so strict mode and ``outside_mode`` stay accurate."""
+    brief = row.get("brief")
+    if isinstance(brief, Mapping):
+        snap = brief.get(key)
+        if isinstance(snap, str) and snap in _CHOICE_SOURCES:
+            return snap
+    if profile_id is None:
+        return None
+    task_id = row.get("task_id")
+    if not task_id:
+        return None
+    from ..db import tasks as db_tasks
+
+    task = await db_tasks.get_task(str(task_id))
+    if task is None:
+        return None
+    if role is AgentType.ADVISOR and task.get("advisor_profile_id") == profile_id:
+        state = task.get("advisor_profile_state")
+        if state in ("planner", "user"):
+            return str(state)
+    if role is AgentType.ADVICE_CHECK and task.get("advice_check_profile_id") == profile_id:
+        return "user"
+    return None
+
+
 async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, runtime_root: Path,
                  claude_bin: str, deadline: float | None = None) -> Ended | tuple[Any, float, dict[str, Any]]:
     """The judge's verdict on ``request``, what it cost and its entry in the consult's result; else how the consult
@@ -352,6 +389,12 @@ async def _judge(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *
         settings = await load_agent_settings(AgentType.ADVICE_CHECK, profile_id=judge_profile_id, wait=True)
     except SettingsError as exc:
         return await _end(row, SpawnState.FAILED, failure="judge", detail=str(exc))
+    if settings.error or settings.profile_error:
+        return await _end(row, SpawnState.FAILED, failure="judge",
+                          detail=settings.profile_error or settings.error or "advice_check profile unavailable")
+    if (chosen_by := await _choice_source(row, key="judge_source", role=AgentType.ADVICE_CHECK,
+                                          profile_id=judge_profile_id)) is not None:
+        settings = replace(settings, profile_chosen_by=chosen_by)
     config = await _role(AgentType.ADVICE_CHECK, JUDGE_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="judge",
@@ -404,6 +447,9 @@ async def _ask(row: Mapping[str, Any], brief: Brief, request: AdviceRequest, *, 
     if settings.error or settings.profile_error:
         return await _end(row, SpawnState.FAILED, failure="unavailable",
                           detail=settings.profile_error or settings.error or "advisor profile unavailable")
+    if (chosen_by := await _choice_source(row, key="advisor_source", role=AgentType.ADVISOR,
+                                          profile_id=advisor_profile_id)) is not None:
+        settings = replace(settings, profile_chosen_by=chosen_by)
     config = await _role(AgentType.ADVISOR, ADVISOR_ROLE_PROMPT)
     if not config.enabled:
         return await _end(row, SpawnState.FAILED, failure="unavailable",

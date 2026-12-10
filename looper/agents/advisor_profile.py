@@ -484,6 +484,12 @@ async def set_task_advisor_profile(
                 match, _ = await validate_advisor_profile(
                     AgentType.ADVISOR, profile_id, project_id=task["project_id"], for_planner=True, pool=conn,
                 )
+                from .mode_selection import ChoiceSource, check_choice
+
+                # Use the outer pool when we own the transaction so a recorded refusal survives rollback.
+                await check_choice(
+                    "advisor", str(match["id"]), ChoiceSource.PLANNER, task_id=task_id, pool=pool if own else conn,
+                )
                 await db_tasks.update_advisor_profile(
                     task_id,
                     state=AdvisorProfileState.PLANNER.value,
@@ -740,6 +746,126 @@ async def snapshot_profiles_for_consult(
     return advisor_id, judge_id
 
 
+async def snapshot_consult_choice_sources(
+    task_id: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> tuple[str | None, str | None]:
+    """Choice source attribution for ``open_consult``: ``(advisor_source, judge_source)``.
+
+    Returns ``(None, None)`` for pre-upgrade legacy ``NULL`` tasks without a judge override so
+    ``agent_spawns.brief`` stays byte-identical on legacy runs.
+    """
+    pool = pool or get_pool()
+    task = await db_tasks.get_task(task_id, pool=pool)
+    if task is None:
+        return None, None
+    state = task.get("advisor_profile_state")
+    if state == AdvisorProfileState.PLANNER.value:
+        advisor_source: str | None = "planner"
+    elif state == AdvisorProfileState.USER.value:
+        advisor_source = "user"
+    elif state == AdvisorProfileState.DEFAULTED.value:
+        advisor_source = "operator"
+    else:
+        advisor_source = None
+    judge_source = "user" if task.get("advice_check_profile_id") else None
+    return advisor_source, judge_source
+
+
+async def _resolve_task_advice_check(
+    task: Mapping[str, Any],
+    *,
+    present: frozenset[str],
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> dict[str, Any]:
+    """Resolve a task's effective ``advice_check`` profile without silently falling back on a broken user override."""
+    override_id = task.get("advice_check_profile_id")
+    if override_id:
+        row = await db_profiles.get_profile(override_id, pool=pool)
+        if row is None:
+            return {
+                "override_profile_id": override_id,
+                "profile_id": None,
+                "name": str(override_id),
+                "profile": None,
+                "source": "user",
+                "usd_per_million_tokens": {"input": None, "output": None},
+                "error": f"advice_check Agent Profile {override_id!r} no longer exists",
+                "reasons": ["unknown_profile"],
+            }
+        parsed = _parse_profile(row)
+        if parsed is None:
+            display = str(row.get("name") or override_id)
+            return {
+                "override_profile_id": override_id,
+                "profile_id": None,
+                "name": display,
+                "profile": None,
+                "source": "user",
+                "usd_per_million_tokens": {"input": None, "output": None},
+                "error": f"advice_check Agent Profile {display!r} has an invalid binding",
+                "reasons": [Incompatibility.BINDING_INVALID.value],
+            }
+        incompat = list(incompatibilities_for(AgentType.ADVICE_CHECK, parsed, present=present))
+        return {
+            "override_profile_id": override_id,
+            "profile_id": parsed.id,
+            "name": parsed.name,
+            "profile": _profile_summary(parsed),
+            "source": "user",
+            "usd_per_million_tokens": _price_view(parsed),
+            "error": (
+                f"advice_check Agent Profile {parsed.name!r} cannot run advice_check: {', '.join(incompat)}"
+                if incompat else None
+            ),
+            "reasons": incompat,
+        }
+
+    settings = await load_agent_settings(AgentType.ADVICE_CHECK, static=True)
+    source = "role" if settings.profile_source is Layer.ROLE else "builtin"
+    if settings.error:
+        return {
+            "override_profile_id": None,
+            "profile_id": None,
+            "name": None,
+            "profile": None,
+            "source": source,
+            "usd_per_million_tokens": {"input": None, "output": None},
+            "error": settings.error,
+            "reasons": [Incompatibility.BINDING_INVALID.value],
+        }
+    if settings.profile_error:
+        resolved = isinstance(settings.profile, ResolvedAgentProfile)
+        incompat = (
+            list(incompatibilities_for(AgentType.ADVICE_CHECK, settings.profile, present=present))
+            if resolved else []
+        )
+        return {
+            "override_profile_id": None,
+            "profile_id": settings.profile.id if resolved else None,
+            "name": settings.profile.name,
+            "profile": _profile_summary(settings.profile) if resolved else None,
+            "source": source,
+            "usd_per_million_tokens": _price_view(settings.profile) if resolved else {"input": None, "output": None},
+            "error": settings.profile_error,
+            "reasons": incompat or [Incompatibility.BINDING_INVALID.value],
+        }
+    incompat = list(incompatibilities_for(AgentType.ADVICE_CHECK, settings.profile, present=present))
+    return {
+        "override_profile_id": None,
+        "profile_id": settings.profile.id,
+        "name": settings.profile.name,
+        "profile": _profile_summary(settings.profile),
+        "source": source,
+        "usd_per_million_tokens": _price_view(settings.profile),
+        "error": (
+            f"{source} advice_check Agent Profile {settings.profile.name!r} cannot run advice_check: "
+            f"{', '.join(incompat)}"
+            if incompat else None
+        ),
+        "reasons": incompat,
+    }
+
+
 async def planner_advisor_init_read(
     task: Mapping[str, Any],
     project: Mapping[str, Any] | None,
@@ -771,18 +897,9 @@ async def planner_advisor_init_read(
         None if limits.consults_per_task is None else max(0, limits.consults_per_task - task_consults)
     )
     # Judge profile that will run for this task (user task override if set, else role -> built-in sonnet).
-    judge_override_id = task.get("advice_check_profile_id")
-    if judge_override_id:
-        judge_row = await db_profiles.get_profile(judge_override_id, pool=pool)
-        judge_prof = _parse_profile(judge_row) if judge_row is not None else None
-        judge_source = "user"
-    else:
-        judge_prof = None
-        judge_source = None
-    if judge_prof is None:
-        judge_settings = await load_agent_settings(AgentType.ADVICE_CHECK, static=True)
-        judge_prof = judge_settings.profile
-        judge_source = "role" if judge_settings.profile_source is Layer.ROLE else "builtin"
+    present = await db_profiles.api_keys_set(pool=pool)
+    judge = await _resolve_task_advice_check(task, present=present, pool=pool)
+    judge_label = judge["name"] or "the configured judge"
     suggested = await resolve_default_advisor(project, pool=pool)
     return {
         "profiles": compatible,
@@ -799,12 +916,13 @@ async def planner_advisor_init_read(
             "min_run_usd": MIN_RUN_USD,
         },
         "judge": {
-            "profile_id": judge_prof.id,
-            "name": judge_prof.name,
-            "source": judge_source,
-            "usd_per_million_tokens": _price_view(judge_prof),
+            "profile_id": judge["profile_id"],
+            "name": judge["name"],
+            "source": judge["source"],
+            "usd_per_million_tokens": judge["usd_per_million_tokens"],
+            **({"error": judge["error"], "reasons": judge["reasons"]} if judge.get("error") else {}),
             "note": (
-                f"The judge ({judge_prof.name}) deducts from the same per-consult budget "
+                f"The judge ({judge_label}) deducts from the same per-consult budget "
                 f"(${format_usd(limits.consult_budget_usd)}) first; the advisor round starts only if at least "
                 f"${format_usd(MIN_RUN_USD)} remains."
             ),
@@ -899,19 +1017,7 @@ async def task_advisor_view(
     advisor_catalog, _ = await compatible_profiles_catalog(AgentType.ADVISOR, for_planner=False, pool=pool)
     judge_catalog, _ = await compatible_profiles_catalog(AgentType.ADVICE_CHECK, for_planner=False, pool=pool)
 
-    judge_override_id = task.get("advice_check_profile_id")
-    judge_profile: dict[str, Any] | None = None
-    judge_source: str = "builtin"
-    if judge_override_id:
-        jrow = await db_profiles.get_profile(judge_override_id, pool=pool)
-        jparsed = _parse_profile(jrow) if jrow is not None else None
-        if jparsed is not None:
-            judge_profile = _profile_summary(jparsed)
-            judge_source = "user"
-    if judge_profile is None:
-        jsettings = await load_agent_settings(AgentType.ADVICE_CHECK, static=True)
-        judge_profile = _profile_summary(jsettings.profile)
-        judge_source = "role" if jsettings.profile_source is Layer.ROLE else "builtin"
+    judge = await _resolve_task_advice_check(task, present=present, pool=pool)
 
     return {
         "state": state,
@@ -932,9 +1038,11 @@ async def task_advisor_view(
             for item in advisor_catalog
         ],
         "advice_check": {
-            "override_profile_id": judge_override_id,
-            "profile": judge_profile,
-            "source": judge_source,
+            "override_profile_id": judge["override_profile_id"],
+            "profile": judge["profile"],
+            "source": judge["source"],
+            "error": judge["error"],
+            "reasons": list(judge["reasons"]),
             "compatible_profiles": [
                 {"profile_id": item["profile_id"], "name": item["name"],
                  "compatible": item["compatible"], "reasons": item["reasons"]}

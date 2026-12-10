@@ -2616,6 +2616,8 @@ export interface TaskAdviceCheckView {
   override_profile_id: string | null;
   profile: EffectiveProfile | null;
   source: "user" | "role" | "builtin";
+  error?: string | null;
+  reasons?: string[];
   compatible_profiles: TaskAdvisorCompatibleProfile[];
 }
 

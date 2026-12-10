@@ -394,13 +394,17 @@ class PlannerOps:
             if tool.name == "looper_task_advisor_init" and "profile_id" in arguments:
                 grant.last_advisor_rejected = None
         except OpError as exc:
-            if (tool.name == "looper_task_advisor_init" and isinstance(raw, Mapping)
-                    and raw.get("profile_id") is not None and exc.details and exc.details.get("reasons")):
-                grant.last_advisor_rejected = (str(raw.get("profile_id")), tuple(exc.details["reasons"]))
-            if tool.risk is not Risk.READ:
-                await _activity(task_id, f"Planner's {name} refused ({exc.code.value}): {exc}")
             from ..mode_selection import OutsideModelMode
 
+            if (tool.name == "looper_task_advisor_init" and isinstance(raw, Mapping)
+                    and raw.get("profile_id") is not None and exc.details):
+                rejected_reasons = exc.details.get("reasons")
+                if not rejected_reasons and isinstance(exc, OutsideModelMode) and exc.details.get("reason"):
+                    rejected_reasons = [str(exc.details["reason"])]
+                if rejected_reasons:
+                    grant.last_advisor_rejected = (str(raw.get("profile_id")), tuple(rejected_reasons))
+            if tool.risk is not Risk.READ:
+                await _activity(task_id, f"Planner's {name} refused ({exc.code.value}): {exc}")
             answer = _error(exc.code, str(exc), None if isinstance(exc, OutsideModelMode) else exc.details)
             if isinstance(exc, OutsideModelMode):
                 answer["error"].update(reason=exc.details["reason"],
