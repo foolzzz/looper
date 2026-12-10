@@ -211,6 +211,72 @@ class _TaskRunnerResident(_Owned, RunnerSession):
         self.owner = owner
 
 
+class _DelegatedResident:
+    """Thin delegation wrapper so ``_Owned`` can wrap any ``ResidentSession`` returned by a runtime adapter."""
+
+    def __init__(self, inner: Any, runtime_type: str) -> None:
+        self._inner = inner
+        self.runtime_type = runtime_type
+
+    @property
+    def label(self) -> str:
+        return self._inner.label
+
+    @property
+    def started(self) -> bool:
+        return self._inner.started
+
+    @property
+    def idle(self) -> bool:
+        return self._inner.idle
+
+    @property
+    def command(self) -> list[str]:
+        return self._inner.command
+
+    @property
+    def pid(self) -> int | None:
+        return self._inner.pid
+
+    @property
+    def totals(self) -> Usage:
+        return self._inner.totals
+
+    @property
+    def shares_bridge(self) -> bool:
+        return self._inner.shares_bridge
+
+    @property
+    def can_interrupt(self) -> bool:
+        return self._inner.can_interrupt
+
+    def stale(self, signature: Any) -> bool:
+        return self._inner.stale(signature)
+
+    async def start(self, *args: Any, **kwargs: Any) -> None:
+        await self._inner.start(*args, **kwargs)
+
+    async def run_turn(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._inner.run_turn(*args, **kwargs)
+
+    async def stop(self, **kwargs: Any) -> None:
+        await self._inner.stop(**kwargs)
+
+    async def try_stop_if_idle(self) -> bool:
+        return await self._inner.try_stop_if_idle()
+
+    async def interrupt(self) -> Any:
+        return await self._inner.interrupt()
+
+
+class _TaskRuntimeResident(_Owned, _DelegatedResident):
+    """A non-hosted, non-Claude-Code runtime resident session (e.g. Agy ACP)."""
+
+    def __init__(self, owner: TaskManagerAgent, runtime: Any) -> None:
+        super().__init__(runtime.resident_session(f"task-manager-{owner.task_id}"), runtime.type)
+        self.owner = owner
+
+
 @dataclass(frozen=True)
 class Submitted:
     state: Literal["started", "queued", "refused"]
@@ -352,6 +418,7 @@ class TaskManagerAgent:
         self.started_for_turn: Literal["launch", "resume"] | None = None  # what the turn's ``prepare`` started
         self.work_dir = ""
         self.hosted = False  # the session runs in a runner (DSH), not a CLI process of Looper's
+        self.runtime_resident = False  # non-hosted, non-Claude-Code runtime resident (e.g. Agy ACP)
         self.dir_lock: task_manager_dirs.DirectoryLock | None = None
         # The running direct launch's private temporary directory: the one source of ``CLAUDE_CODE_TMPDIR`` for the
         # process environment and for the readback's expected write set.
@@ -373,11 +440,11 @@ class TaskManagerAgent:
 
     def _process_environment(self, launch: Launch, work_dir: str) -> dict[str, str]:
         direct = self.mode == "direct"
-        if self.hosted:
-            # No CLI sandbox inputs (``looper-edit``, private temporary directory): the runner applies this
-            # environment to its tools, and carries the provider key apart from it. A direct session's unrestricted
-            # shell gets the same dropped variables as a CLI one (the SSH agent socket, credentials, and the
-            # variables the Agent Profile adds that the runtime does not need).
+        if self.hosted or self.runtime_resident:
+            # No CLI sandbox inputs (``looper-edit``, private temporary directory): the runner or ACP runtime
+            # applies this environment to its tools. A direct session's unrestricted shell gets the same dropped
+            # variables as a CLI one (the SSH agent socket, credentials, and profile variables the runtime does
+            # not need).
             return task_manager_safety.environment(
                 launch, self.task_id, drop=task_manager_sandbox.dropped_env(launch) if direct else ())
         env = task_manager_safety.environment(
@@ -413,7 +480,7 @@ class TaskManagerAgent:
         try:
             return await self._prepare(sink=sink, cancel=cancel)
         except RuntimeUnsupported as exc:
-            if not self.hosted:
+            if not (self.hosted or self.runtime_resident):
                 raise
             await self.resident.stop(kill=True)
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED, str(exc)) from exc
@@ -467,6 +534,8 @@ class TaskManagerAgent:
                 raise Refused(RefuseReason.OUTSIDE_MODEL_MODE, str(exc)) from exc
         await self._select_resident(ADAPTERS[settings.profile.runtime.type])
         hosted = self.hosted
+        runtime_resident = self.runtime_resident
+        sandboxed_cli = not hosted and not runtime_resident
         project = await projects.get_task_project(self.task_id)
         links = ProjectExecution.from_row(project).link_paths
         self.links = links
@@ -484,8 +553,8 @@ class TaskManagerAgent:
         self.mode = "direct" if direct else "orchestrated"
         phase: Literal["launch", "resume"] = "resume" if self.session_id else "launch"
         # The OS shell sandbox, its network allowlist and read denies are Claude Code launch inputs: a session a runner
-        # hosts has none of them (its boundary is the runner's tool allowlist and path roots, checked at start).
-        if direct and not hosted and (unsupported := await asyncio.to_thread(
+        # or non-sandboxed runtime hosts has none of them.
+        if direct and sandboxed_cli and (unsupported := await asyncio.to_thread(
                 task_manager_sandbox.platform_problem)) is not None:
             task_manager_safety.record_refusal(task_manager_safety.Reason.SANDBOX_UNAVAILABLE, phase)
             raise Refused(RefuseReason.SANDBOX_UNAVAILABLE, unsupported)
@@ -494,7 +563,7 @@ class TaskManagerAgent:
                                                                               phase=phase)) is not None:
             raise refused
         self.project_id, self.allowed_domains = project["id"], ()
-        if direct and not hosted:
+        if direct and sandboxed_cli:
             try:
                 self.allowed_domains = await task_manager_network.allowed_domains(project["id"])
             except task_manager_network.PolicyInvalid as exc:
@@ -512,6 +581,10 @@ class TaskManagerAgent:
                 library = await self.pool.ops.library_with_server(library, self.pool.runtime_root, self.token)
             # A direct session carries no Looper hook: the sandbox is its boundary (``task_manager_sandbox``).
             if not direct and outbound_hook.known_enabled():
+                if runtime_resident and not ADAPTERS[settings.profile.runtime.type].tool_hook:
+                    rt = ADAPTERS[settings.profile.runtime.type]
+                    raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE,
+                                  f"The outbound review is on and {rt.label} has no tool hook for it.")
                 try:
                     hook = (self.pool.ops.tool_hook(self.token, self.task_id, self.pool.runtime_root,
                                                    self.pool.claude_bin, library) if self.pool.ops else None)
@@ -578,7 +651,7 @@ class TaskManagerAgent:
         executable = launch.executable(self.pool.claude_bin)
 
         def command_for(launch: Launch) -> list[str]:
-            if hosted:
+            if hosted or runtime_resident:
                 return launch.runtime.resident_command(executable, cwd=reopened.work_dir, prompt_file=prompt_file,
                                                        launch=launch)
             if direct:
@@ -624,9 +697,9 @@ class TaskManagerAgent:
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
                 command = command_for(launch)
-                if direct and not hosted:  # kept: Looper's git stays denied what this session is, whatever the profile says later
+                if direct and sandboxed_cli:  # kept: Looper's git stays denied what this session is, whatever the profile says later
                     await git_confinement.record_denies(reopened.work_dir, project["id"], self.read_deny)
-                if direct and not hosted:  # removed by ``_Owned.stop``, which every way a session ends goes through
+                if direct and sandboxed_cli:  # removed by ``_Owned.stop``, which every way a session ends goes through
                     try:
                         self.tmpdir = task_manager_tmpdir.create()
                     except task_manager_tmpdir.Unusable as exc:
@@ -634,10 +707,10 @@ class TaskManagerAgent:
                         await self.resident.stop(kill=True)
                         raise Refused(RefuseReason.PRIVATE_TMPDIR_UNUSABLE, str(exc)) from exc
                 env = self._process_environment(launch, reopened.work_dir)
-                if direct and not hosted and (warning := task_manager_sandbox.credential_warning(env)):
+                if direct and sandboxed_cli and (warning := task_manager_sandbox.credential_warning(env)):
                     logger.warning("task Manager %s: %s", self.task_id, warning)
                 settings_file = command[command.index("--settings") + 1] if "--settings" in command else ""
-                if direct and not hosted:
+                if direct and sandboxed_cli:
                     _check_cancel(cancel)
                     problem = await task_manager_safety.gate(executable, cwd=reopened.work_dir, environment=self._cli_environment(launch),
                         phase=phase, settings_file=Path(settings_file), review_hook=False)
@@ -663,7 +736,7 @@ class TaskManagerAgent:
                         raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
                     self.dir_lock = lock
                 _check_cancel(cancel)
-                if hosted:
+                if hosted or runtime_resident:
                     if self.session_id:
                         command += launch.runtime.resume_args(self.session_id)
                     await self.resident.start(command, cwd=reopened.work_dir, signature=signature, env=env,
@@ -677,14 +750,25 @@ class TaskManagerAgent:
         return task, reopened, launch, prompt
 
     async def _select_resident(self, runtime: Any) -> None:
-        """The resident of the profile's runtime: a runner-hosted session on a runtime that hosts runs, else Claude
-        Code's. A change of runtime ends the old session first."""
+        """The resident of the profile's runtime: a runner-hosted session on a runtime that hosts runs, a
+        runtime-provided resident session on a non-Claude-Code runtime that supports task_manager_launch, else
+        Claude Code's. A change of runtime ends the old session first."""
         hosted = bool(runtime.hosts_runs)
-        if hosted != isinstance(self.resident, _TaskRunnerResident) or (
-                hosted and self.resident.supervisor is not runtime.supervisor):
-            await self.resident.stop(kill=True)
-            self.resident = _TaskRunnerResident(self, runtime) if hosted else _TaskResident(self)
+        runtime_resident = (not hosted and runtime.type != "claude-code" and bool(runtime.task_manager_launch))
+        if hosted:
+            if not isinstance(self.resident, _TaskRunnerResident) or self.resident.supervisor is not runtime.supervisor:
+                await self.resident.stop(kill=True)
+                self.resident = _TaskRunnerResident(self, runtime)
+        elif runtime_resident:
+            if not isinstance(self.resident, _TaskRuntimeResident) or self.resident.runtime_type != runtime.type:
+                await self.resident.stop(kill=True)
+                self.resident = _TaskRuntimeResident(self, runtime)
+        else:
+            if not isinstance(self.resident, _TaskResident):
+                await self.resident.stop(kill=True)
+                self.resident = _TaskResident(self)
         self.hosted = hosted
+        self.runtime_resident = runtime_resident
 
     async def _configure_hosted(self, settings: Any, direct: bool) -> Launch:
         """The launch of a runner-hosted session: no MCP configuration, no hook, the task's own token for its tools.
@@ -756,6 +840,8 @@ class TaskManagerAgent:
         if self.hosted:
             await self._verify_runner(reopened)
             _check_cancel(cancel)
+            return
+        if self.runtime_resident:
             return
         if self.mode != "direct":
             return
@@ -968,7 +1054,7 @@ class TaskManagerAgent:
                             raise _InitMismatch(task_manager_readback.init_missing(), alert=False)  # stopped before init
                         if resuming and not initialized and not request.cancel.requested:
                             retry_detail = result.stderr or (
-                                "" if self.hosted else await self.resident.stderr_tail())
+                                "" if (self.hosted or self.runtime_resident) else await self.resident.stderr_tail())
                             raise _ResumeFailed(retry_detail or "Claude Code exited before init")
                     except _InitMismatch as exc:
                         await self._refuse(exc.mismatches, "turn", alert=exc.alert)

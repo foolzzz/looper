@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from . import dsh_key_handoff, failures, proc_tree
@@ -111,7 +112,8 @@ class Finished(NamedTuple):
 
 async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str, prompt: str, launch: Launch,
                    timeout: float, what: str, label: str, quiet: bool = False,
-                   on_process: Callable[[asyncio.subprocess.Process], Awaitable[None]] | None = None) -> Finished:
+                   on_process: Callable[[asyncio.subprocess.Process], Awaitable[None]] | None = None,
+                   prompt_file: Path | None = None) -> Finished:
     """Run ``command`` in ``cwd`` with ``prompt`` as its one user turn, recording it with ``recorder`` (already
     started), which is closed however the run ends; ``what`` names the run in its record's errors (``the consult``),
     ``label`` in the log; ``quiet`` keeps what the process wrote out of the record (the module's notes). Raises
@@ -159,12 +161,17 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
 
     drain_deadline: float | None = None
     drain_timed_out = False
+    agy_dir = (Path(command[command.index("--gemini-dir") + 1])
+               if runtime.type == "agy" and "--gemini-dir" in command else None)
+    channel = (runtime.run_channel(process, launch=launch, cwd=cwd, session_dir=agy_dir, prompt_file=prompt_file)
+               if runtime.type == "agy" else None)
 
     async def read() -> None:
         nonlocal result, started, known, blocked, drain_deadline, drain_timed_out
         from .claude_cli import prompt_block
 
-        events = aiter(runtime.parse_process(process, model=launch.model, launch=launch))
+        events = aiter(channel.events() if channel is not None
+                       else runtime.parse_process(process, model=launch.model, launch=launch))
         exited = asyncio.create_task(_exited(process))
         loop = asyncio.get_running_loop()
         pipes_closed = False
@@ -214,6 +221,8 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                 await recorder.record(event)
                 if (capped := recorder.cap_stop) is not None:
                     result = capped.result_event
+                    if channel is not None:
+                        channel.end_input()
                     await proc_tree.end(process, label=label)
                     return
                 if event.get("type") == "system" and event.get("subtype") == "init":
@@ -221,7 +230,9 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
                 if event.get("type") == "result":
                     result = event
                     known.update(await proc_tree.begin_end(process))
-                    if not process.stdin.is_closing():
+                    if channel is not None:
+                        channel.end_input()
+                    elif not process.stdin.is_closing():
                         process.stdin.close()
         finally:
             if not exited.done():
@@ -237,10 +248,13 @@ async def run_once(recorder: ClaudeRunRecorder, command: list[str], *, cwd: str,
     async def run() -> None:
         if on_process is not None:
             await on_process(process)
-        try:
-            await runtime.write_turn(process.stdin, prompt)
-        except (BrokenPipeError, ConnectionResetError, RuntimeError):
-            pass
+        if channel is not None:
+            await channel.start(prompt)
+        else:
+            try:
+                await runtime.write_turn(process.stdin, prompt)
+            except (BrokenPipeError, ConnectionResetError, RuntimeError):
+                pass
         await read()
         # A live main process must still exit within the overall timeout; once it has exited, do not call
         # process.wait(), which blocks on inherited pipe EOF even after waitpid has reaped the child.

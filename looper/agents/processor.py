@@ -602,7 +602,8 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
                     recorder, command, cwd=str(directory),
                     prompt=user_turn(input_text, fence=_prepared.fence if _prepared is not None else await untrusted.enabled()),
                     launch=launch, timeout=deadline,
-                    what=f"the {role.value} run", label=f"{role.value} {agent_id} {run_id}", quiet=True)
+                    what=f"the {role.value} run", label=f"{role.value} {agent_id} {run_id}", quiet=True,
+                    prompt_file=prompt_file)
             except single_run.StartFailed as exc:
                 await recorder.annotate({"processor_failure": ProcessorFailure.FAILED.value})
                 return ProcessorRun(None, recorder.record_id, cost_usd=0 if _prepared else None,

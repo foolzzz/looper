@@ -324,6 +324,7 @@ async def run_child(child: ChildRun, *, parent: SpawnParent, settings: AgentSett
                     finished = await single_run.run_once(
                         recorder, command, cwd=str(directory), prompt=child.prompt, launch=launch, timeout=child.timeout_s,
                         what=f"the {child.kind.value} run", label=f"{child.kind.value} {child.agent_id}", quiet=child.private,
+                        prompt_file=prompt_file,
                         **({"on_process": process_started} if on_process is not None else {}))
             except single_run.StartFailed as exc:
                 return ChildResult(None, recorder.record_id, 0.0 if launch.explore else None,
