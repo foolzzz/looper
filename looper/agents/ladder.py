@@ -71,14 +71,14 @@ class BudgetVerdict:
 
     @classmethod
     def evaluate(cls, *, task_cap_usd: float | None, spent_usd: float,
-                 advisor_consult_budget_usd: float, last_attempt_cost_usd: float) -> BudgetVerdict:
+                 advisor_consult_budget_usd: float, last_attempt_cost_usd: float | None) -> BudgetVerdict:
         if task_cap_usd is None:
             return cls(True, True)
         remaining = max(0.0, task_cap_usd - spent_usd)
         if remaining <= 0:  # a spent cap affords nothing, whatever the last attempt cost
             return cls(False, False)
         return cls(advisor_ok=remaining >= advisor_consult_budget_usd,
-                   strong_ok=remaining >= last_attempt_cost_usd)
+                   strong_ok=last_attempt_cost_usd is not None and remaining >= last_attempt_cost_usd)
 
 
 class LadderTransition(NamedTuple):

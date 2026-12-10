@@ -1035,7 +1035,16 @@ class AgentHTTPServer:
             if "action" in data and operation.action:
                 return api_v1.error(ErrorCode.INVALID, "action is part of the path")
             arguments = {**data, "action": operation.action} if operation.action else data
-            answer = await self._call_v1(principal, session, operation.tool, arguments)
+            call_kwargs: dict[str, Any] = {}
+            if operation.operation_id == "task_control.stop":
+                from .ops import check_arguments
+                stop_schema = {
+                    **operation.request,
+                    "properties": {**operation.request["properties"], "action": {"const": "stop"}},
+                    "required": [*(operation.request.get("required") or ()), "action"],
+                }
+                call_kwargs["validator"] = lambda _schema, raw, _s=stop_schema: check_arguments(_s, raw)
+            answer = await self._call_v1(principal, session, operation.tool, arguments, **call_kwargs)
         elif operation.operation_id == "confirm":
             confirmation_id = data.get("confirmation_id")
             if not isinstance(confirmation_id, str) or not confirmation_id:

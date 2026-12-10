@@ -38,6 +38,8 @@ STATUS: dict[ErrorCode, str] = {
     ErrorCode.BLOCKED: "403 Forbidden",
     ErrorCode.NOT_FOUND: "404 Not Found",
     ErrorCode.CONFLICT: "409 Conflict",
+    ErrorCode.TASK_ACTIVE: "400 Bad Request",
+    ErrorCode.TASK_RUN_CHANGED: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",
     ErrorCode.TASK_MANAGER_OFF: "409 Conflict",
     ErrorCode.MID_TURN_INPUT_OFF: "409 Conflict",
@@ -337,6 +339,12 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 request.pop("required", None)
             risk = "read" if action in tool.read_actions else tool.risk.value
             operation_id = f"{base}.{action}"
+            if operation_id == "task_control.stop":
+                request["properties"]["expected_run_no"] = {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional active run number to stop; refuses with 409 task_run_changed if a newer run is active.",
+                }
             operations.append(Operation(
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
@@ -603,9 +611,10 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
                 "OpError": _object({"status": {"const": "error"}, "error": _object({
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
                     "details": _object({"manager_id": _STR, "state": _STR, "phase": _NULL_STR,
-                                        "method": _NULL_STR, "current_version": _INT, "requested_runtime": _STR,
-                                        "supported": _STR, "reason": _STR, "reasons": _array(_STR),
-                                        "affected_uses": _array(_STR)}, [], closed=True)}, ["code", "message"])}),
+                                        "method": _NULL_STR, "current_version": _INT, "current_run_no": _INT,
+                                        "requested_runtime": _STR, "supported": _STR, "reason": _STR,
+                                        "reasons": _array(_STR), "affected_uses": _array(_STR)},
+                                       [], closed=True)}, ["code", "message"])}),
                 "OpOk": _object({"status": {"const": "ok"}, "result": _OBJ, "notes": _array(_STR)},
                                 ["status", "result"]),
                 "OpNeedsConfirmation": _object({

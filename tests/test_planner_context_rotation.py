@@ -51,13 +51,16 @@ class _FakeResident:
 
 
 def _setup_planner(monkeypatch, tmp_path, *, context_window: int | None = 131_072,
-                   session_id: str | None = "sess-old", fake_turns: list[tuple[dict | None, list[dict]]]):
+                   session_id: str | None = "sess-old", fake_turns: list[tuple[dict | None, list[dict]]],
+                   runtime_override=None, recorder_failure=None):
     launch = builtin_launch()
     if context_window is not None:
         model = replace(launch.settings.profile.resolved_model.model, context_window=context_window)
         resolved = replace(launch.settings.profile.resolved_model, model=model)
         profile = replace(launch.settings.profile, resolved_model=resolved)
         launch = replace(launch, settings=replace(launch.settings, profile=profile))
+    if runtime_override is not None:
+        monkeypatch.setattr(type(launch), "runtime", property(lambda self: runtime_override))
 
     fake = _FakeResident(fake_turns)
     agent = planner.PlannerAgent(task_id="t1", runtime_root=tmp_path)
@@ -109,11 +112,23 @@ def _setup_planner(monkeypatch, tmp_path, *, context_window: int | None = 131_07
         async def record(self, event): pass
         async def annotate(self, data): pass
         async def finish(self, **kw): pass
-        def failure_signal(self): return None
+        def failure_signal(self): return recorder_failure
         def network_unavailable(self): return False
 
     monkeypatch.setattr(agent, "_recorder", lambda *a, **kw: _Recorder())
     return agent, plan, fake
+
+
+def _non_compacting_runtime(*, reports_request_context: bool = True):
+    from looper.agents.runtimes import Capability, adapter
+
+    base = adapter("claude-code")
+
+    class _Runtime(type(base)):
+        capabilities = base.capabilities - {Capability.COMPACTION_EVENTS, Capability.HEADLESS_COMPACTION}
+
+    _Runtime.reports_request_context = reports_request_context
+    return _Runtime()
 
 
 @pytest.mark.parametrize("error_result", [
@@ -162,8 +177,11 @@ def test_normal_task_planner_rotates_before_resuming_session_over_context_window
           {"type": "usage", "request_kind": "turn", "model": "deepseek-flash",
            "usage": {"input_tokens": 1000, "output_tokens": 50, "cache_read_tokens": 4000, "cache_creation_tokens": 0}}]),
     ]
-    agent, plan, fake = _setup_planner(monkeypatch, tmp_path, context_window=100_000, fake_turns=turns)
-    # Previous turn measured 90k tokens (> 85% of 100k window).
+    agent, plan, fake = _setup_planner(
+        monkeypatch, tmp_path, context_window=100_000, fake_turns=turns,
+        runtime_override=_non_compacting_runtime(reports_request_context=True),
+    )
+    # Previous turn measured 90k tokens (> 85% of 100k window) on a non-self-compacting runtime.
     agent._last_context_tokens = 90_000
     reply = asyncio.run(agent._run_turn("Continue"))
     assert reply == "ok"
@@ -171,6 +189,48 @@ def test_normal_task_planner_rotates_before_resuming_session_over_context_window
     # Never attempted to resume sess-old.
     assert len(fake.starts) == 1 and "sess-old" not in fake.starts[0]
     assert agent._last_context_tokens == 5000
+    assert any(
+        call.args[0] == "phase" and "Rotating Planner session proactively" in call.args[1]
+        for call in agent._activity.call_args_list
+    )
+
+
+def test_proactive_rotation_attempts_handoff_when_session_is_live(monkeypatch, tmp_path):
+    turns = [
+        # First turn is the HANDOFF turn on the still-live old session.
+        ({"type": "result", "subtype": "success", "is_error": False,
+          "result": '```json\n{"handoff": "Carry on with step s2"}\n```'}, []),
+        # Second turn runs on the rotated fresh session.
+        ({"type": "result", "subtype": "success", "is_error": False, "result": "ok"},
+         [{"type": "system", "subtype": "init", "session_id": "sess-fresh"}]),
+    ]
+    agent, plan, fake = _setup_planner(
+        monkeypatch, tmp_path, context_window=100_000, fake_turns=turns,
+        runtime_override=_non_compacting_runtime(reports_request_context=True),
+    )
+    fake.started = True
+    fake._signature = agent._process.signature
+    agent._last_context_tokens = 90_000
+    reply = asyncio.run(agent._run_turn("Continue"))
+    assert reply == "ok"
+    assert plan.session_id == "sess-fresh"
+    assert len(fake.prompts) == 2
+    assert "[HANDOFF]" in fake.prompts[0]
+    assert "Carry on with step s2" in fake.prompts[1]
+
+
+def test_self_compacting_runtime_skips_proactive_85_percent_rotation(monkeypatch, tmp_path):
+    turns = [
+        ({"type": "result", "subtype": "success", "is_error": False, "result": "ok"},
+         [{"type": "system", "subtype": "init", "session_id": "sess-old"}]),
+    ]
+    # Builtin launch uses Claude Code, which reports COMPACTION_EVENTS (self-compacting).
+    agent, plan, fake = _setup_planner(monkeypatch, tmp_path, context_window=100_000, fake_turns=turns)
+    agent._last_context_tokens = 90_000
+    reply = asyncio.run(agent._run_turn("Continue"))
+    assert reply == "ok"
+    assert plan.session_id == "sess-old"
+    assert len(fake.starts) == 1 and "sess-old" in fake.starts[0]
 
 
 def test_normal_task_planner_rotates_unmeasured_session_at_turn_threshold(monkeypatch, tmp_path):
@@ -178,7 +238,10 @@ def test_normal_task_planner_rotates_unmeasured_session_at_turn_threshold(monkey
         ({"type": "result", "subtype": "success", "is_error": False, "result": "ok"},
          [{"type": "system", "subtype": "init", "session_id": "sess-fresh"}]),
     ]
-    agent, plan, fake = _setup_planner(monkeypatch, tmp_path, context_window=131_072, fake_turns=turns)
+    agent, plan, fake = _setup_planner(
+        monkeypatch, tmp_path, context_window=131_072, fake_turns=turns,
+        runtime_override=_non_compacting_runtime(reports_request_context=True),
+    )
     agent._last_context_tokens = None
     agent._unmeasured_turns = planner.PLANNER_UNMEASURED_ROTATE_TURNS
     reply = asyncio.run(agent._run_turn("Continue"))
@@ -186,6 +249,62 @@ def test_normal_task_planner_rotates_unmeasured_session_at_turn_threshold(monkey
     assert plan.session_id == "sess-fresh"
     assert len(fake.starts) == 1 and "sess-old" not in fake.starts[0]
     assert agent._unmeasured_turns == 1
+
+
+def test_runtime_without_request_context_is_not_rotated_after_25_turns(monkeypatch, tmp_path):
+    turns = [
+        ({"type": "result", "subtype": "success", "is_error": False, "result": "ok"},
+         [{"type": "system", "subtype": "init", "session_id": "sess-old"}]),
+    ]
+    agent, plan, fake = _setup_planner(
+        monkeypatch, tmp_path, context_window=131_072, fake_turns=turns,
+        runtime_override=_non_compacting_runtime(reports_request_context=False),
+    )
+    agent._last_context_tokens = None
+    agent._unmeasured_turns = planner.PLANNER_UNMEASURED_ROTATE_TURNS + 5
+    reply = asyncio.run(agent._run_turn("Continue"))
+    assert reply == "ok"
+    assert plan.session_id == "sess-old"
+    assert len(fake.starts) == 1 and "sess-old" in fake.starts[0]
+    # Unmeasured turns do not accumulate for runtimes that never report request context.
+    assert agent._unmeasured_turns == planner.PLANNER_UNMEASURED_ROTATE_TURNS + 5
+
+
+def test_context_overflow_never_matches_model_output_text(monkeypatch, tmp_path):
+    # A failed turn whose reply prose mentions overflow phrases is NOT a context overflow.
+    non_overflow = {
+        "type": "result", "subtype": "error_during_execution", "is_error": True,
+        "result": "The user hit 'prompt is too long' and 'maximum context length' earlier.",
+        "errors": ["upstream 502 bad gateway"],
+    }
+    agent, plan, fake = _setup_planner(monkeypatch, tmp_path, fake_turns=[(non_overflow, [])])
+    with pytest.raises(planner.PlannerTurnError):
+        asyncio.run(agent._run_turn("Decide on step s1"))
+    assert plan.session_id == "sess-old"
+    assert len(fake.starts) == 1
+
+
+def test_transient_error_at_high_context_full_does_not_drop_session(monkeypatch, tmp_path):
+    from looper.agents.failures import Failure
+
+    rate_limit = {
+        "type": "result", "subtype": "error_during_execution", "is_error": True,
+        "error_kind": "rate_limited",
+        "errors": ["rate limit exceeded"],
+    }
+    agent, plan, fake = _setup_planner(
+        monkeypatch, tmp_path, fake_turns=[(rate_limit, [])],
+        recorder_failure=Failure(FailureCause.RATE_LIMIT),
+    )
+    # Simulate a ReportsContext resident whose context_full is already True from earlier turns.
+    fake.context_tokens = 150_000
+    fake.context_limit = 140_000
+    fake.context_full = True
+    with pytest.raises(planner.PlannerTurnError):
+        asyncio.run(agent._run_turn("Decide on step s1"))
+    assert plan.session_id == "sess-old"
+    assert len(fake.starts) == 1
+    assert agent._is_context_overflow(rate_limit, SimpleNamespace(failure_signal=lambda: Failure(FailureCause.RATE_LIMIT))) is False
 
 
 def test_switch_session_handoff_context_overflow_is_caught_cleanly(monkeypatch, tmp_path):

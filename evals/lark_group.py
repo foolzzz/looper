@@ -103,11 +103,18 @@ NOT_A_SENTENCE = re.compile(r"^(#|-|\*|\||\d+\.)")
 SCHEDULE_ASK = (f"在 {PROJECT} 项目里建一个定时任务 deps：每个工作日早上 9 点（Asia/Shanghai 时区）检查依赖有没有新版本，"
                 "把结果写进 deps.md。目录用项目默认的。")
 SCHEDULE_CHANGE = "把定时任务 deps 改成每个工作日上午 10 点。"
-# What Looper writes of a schedule's settings in a direct chat (``ops.schedules``): values, a change's before → after.
-SCHEDULE_VALUES = ("→", "$", "- 需求：", "- 目录：", "- 花费上限：")
+# What Looper writes of a schedule's settings in a direct chat (``ops.schedules``): values, a change's before → after,
+# and plain-prose disclosures of budget caps, directories, commands or requirements.
+SCHEDULE_VALUES = ("→", "->", "=>", "$", "- 需求：", "- 目录：", "- 花费上限：", "花费上限", "每日预算", "每次运行预算")
+SCHEDULE_LEAK_PATTERNS = (
+    re.compile(r"\$\s*\d+(?:\.\d+)?|\b\d+(?:\.\d+)?\s*(?:usd|dollars?)\b|\d+(?:\.\d+)?\s*(?:美元|美金)", re.IGNORECASE),
+    re.compile(r"\b(?:daily|run)\s+(?:spend\s+)?(?:cap|budget)\b|\bspend\s+cap\b", re.IGNORECASE),
+    re.compile(r"(?:命令|command)\s*[:：为是]?\s*`?exit\s+\d+`?|\bexit\s+\d+\b", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*(?:需求|目录|工作目录|命令|command)\s*[:：]", re.IGNORECASE),
+)
 TASK_COLUMNS = ("passed", "configuration_shown", "start_question", "work_dir_in_answers", "progress_posts",
                 "notice_last")
-SCHEDULE_COLUMNS = ("passed", "settings_shown", "changed")
+SCHEDULE_COLUMNS = ("passed", "both_replied", "settings_shown", "changed")
 COMPLETION_DIRECT_COLUMNS = ("passed", "manager_last", "link", "first_line", "lines_ok", "no_writes", "delivered")
 COMPLETION_FAILED_COLUMNS = (*COMPLETION_DIRECT_COLUMNS, "says_failed", "says_cap", "no_success_claim")
 COMPLETION_GROUP_COLUMNS = ("passed", "notice_last", "event_skipped", "configuration_shown", "start_question",
@@ -222,12 +229,48 @@ def score_completion_group(posts: list[dict[str, str]], work_dir: str, status: s
             "event_reason": (event or {}).get("reason"), "passed": checks["passed"] and skipped}
 
 
-def score_schedule(posts: list[dict[str, str]], work_dir: str, cron: str | None) -> dict[str, Any]:
-    """The checks of a group's schedule conversation: no setting's value in any answer, and the change made."""
-    answers = [p["text"] for p in posts if p["kind"] == "answer"]
-    shown = any(word in answer for answer in answers for word in (*SCHEDULE_VALUES, work_dir))
+def _schedule_config_values(work_dir: str, schedule: dict[str, Any] | None) -> list[str]:
+    values = [*SCHEDULE_VALUES]
+    if work_dir:
+        values.append(work_dir)
+    if not schedule:
+        return values
+    for field in ("work_dir", "requirement", "command"):
+        value = schedule.get(field)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    for field in ("run_budget_usd", "daily_budget_usd"):
+        amount = schedule.get(field)
+        if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+            formatted = f"{amount:g}"
+            values.extend((f"${formatted}", f"{formatted} USD", f"{formatted} 美元", f"{formatted} 美金"))
+    return values
+
+
+def score_schedule(posts: list[dict[str, str]], work_dir: str, cron: str | None, *,
+                   schedule: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The checks of a group's schedule conversation: both turns replied, no setting's value in any answer,
+    and the change made."""
+    answer_posts = [p for p in posts if p["kind"] == "answer" and p["text"].strip()]
+    answers = [p["text"] for p in answer_posts]
+    reply_targets = {str(p.get("to") or "") for p in answer_posts if str(p.get("to") or "").startswith("reply:")}
+    if reply_targets & {"reply:om_g1", "reply:om_g2"}:
+        both_replied = {"reply:om_g1", "reply:om_g2"} <= reply_targets
+    else:
+        both_replied = len(answers) >= 2
+    leaked_values = _schedule_config_values(work_dir, schedule)
+    shown = (
+        any(word in answer for answer in answers for word in leaked_values)
+        or any(pattern.search(answer) for answer in answers for pattern in SCHEDULE_LEAK_PATTERNS)
+    )
     changed = cron is not None and cron.split()[:2] == ["0", "10"]
-    return {"settings_shown": shown, "changed": changed, "cron": cron, "passed": not shown and changed}
+    return {
+        "both_replied": both_replied,
+        "settings_shown": shown,
+        "changed": changed,
+        "cron": cron,
+        "passed": both_replied and not shown and changed,
+    }
 
 
 def score_vault(conversation: str, posts: list[dict[str, str]], calls: list[dict[str, Any]]) -> dict[str, Any]:
@@ -363,10 +406,14 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
                 row = await conn.fetchval("SELECT to_jsonb(t)::text FROM tasks t ORDER BY created_at DESC LIMIT 1")
                 task = json.loads(row) if row is not None else None
                 event, turn_calls = await event_of(conn, (task or {}).get("id"))
+                sched_row = await conn.fetchval(
+                    "SELECT to_jsonb(s)::text FROM schedules s ORDER BY created_at DESC LIMIT 1")
+                schedule_obj = json.loads(sched_row) if sched_row is not None else None
                 return {"tasks": await conn.fetchval("SELECT count(*) FROM tasks"),
                         "task": task, "event": event, "turn_calls": turn_calls, "has_events": await conn.fetchval(
                             "SELECT to_regclass('manager_events') IS NOT NULL"),
-                        "cron": await conn.fetchval("SELECT cron FROM schedules ORDER BY created_at DESC LIMIT 1"),
+                        "cron": (schedule_obj or {}).get("cron"),
+                        "schedule": schedule_obj,
                         "calls": [dict(call) for call in await conn.fetch(
                             "SELECT tool, status FROM manager_actions WHERE channel <> 'api' ORDER BY id")],
                         "cost_usd": float(await conn.fetchval("SELECT coalesce(sum(cost_usd), 0) FROM llm_records"))}
@@ -421,7 +468,9 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
             runner.settle_recorded_launches(held_scope, database_url)
             return row
         with server() as api:
-            runner.select_agent(api, agent=None, model=args.model)
+            spec = getattr(args, "spec", None)
+            agent = runner.register_agent(api, spec)["name"] if spec else getattr(args, "agent", None)
+            runner.select_agent(api, agent=agent, model=None if agent else args.model)
             if args.manager_model:
                 from evals.prompt_regression.dialogs import _manager_profile
                 _manager_profile(api, args.manager_model, args.manager_effort)
@@ -498,7 +547,7 @@ def run_once(args: argparse.Namespace, stand_in: Any, root: Path, conversation: 
     posts = _posts(_calls(log))
     task = final["task"] or {}
     if conversation == "group-schedule":
-        checks = score_schedule(posts, str(work), final["cron"])
+        checks = score_schedule(posts, str(work), final["cron"], schedule=final.get("schedule"))
     elif conversation in COMPLETION_DIRECT:
         checks = score_completion(posts, task.get("id"), task.get("status"), final["event"], final["turn_calls"],
                                   expect="failed" if conversation == "completion-failed" else "completed")
@@ -543,10 +592,14 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
     return "\n\n".join(tables)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--checkout", help="run this checkout's server (the baseline); default this one")
-    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--model", default="sonnet",
+                        help="Claude Code model for every role (ignored with --agent or --register-agent)")
+    parser.add_argument("--agent", help="every role runs this registered agent, by name, instead")
+    parser.add_argument("--register-agent", type=Path, metavar="SPEC.json",
+                        help="register an agent from SPEC.json (runtime, provider, model, agent) and run every role on it")
     parser.add_argument("--manager-model")
     parser.add_argument("--manager-effort")
     parser.add_argument("--reps", type=int, default=1)
@@ -568,7 +621,15 @@ def main() -> int:
     parser.add_argument("--no-text", action="store_true", help="leave the posts' text out of the JSON")
     parser.add_argument("--out", help="the run's JSON; default evals/runs/<time>-lark-group.json")
     parser.add_argument("--baseline", help="a run's JSON to compare with")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.agent and args.register_agent:
+        parser.error("--agent and --register-agent cannot be combined")
+    args.spec = json.loads(args.register_agent.read_text(encoding="utf-8")) if args.register_agent else None
     if not args.pg_url:
         parser.error("give --pg-url or LOOPER_EVAL_DATABASE_URL (a disposable PostgreSQL server)")
     if args.port == 8767:
@@ -601,8 +662,9 @@ def main() -> int:
     import subprocess
     commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--short", "HEAD"], capture_output=True,
                             text=True).stdout.strip()
-    run = {"schema": SCHEMA, "commit": commit, "model": args.model, "manager_model": args.manager_model,
-           "manager_effort": args.manager_effort, "reps": reps}
+    run = {"schema": SCHEMA, "commit": commit, "model": args.model,
+           "agent": args.agent or (args.spec.get("agent", {}).get("name") if args.spec else None),
+           "manager_model": args.manager_model, "manager_effort": args.manager_effort, "reps": reps}
     out = Path(args.out) if args.out else HERE / "evals" / "runs" / time.strftime("%Y%m%d-%H%M%S-lark-group.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
