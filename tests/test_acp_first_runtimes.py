@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import stat
 import sys
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from looper.agents.agent_settings import Access, AgentSettings, AgentType, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (
     Endpoint,
@@ -23,11 +23,9 @@ from looper.agents.profile_registry import (
     ResolvedModel,
     RuntimeSpec,
 )
-from looper.agents.run_usage import Usage
 from looper.agents.runtimes import (
     ApiProtocol,
     AuthKind,
-    Launcher,
     ResidentTransport,
     StopMethod,
     VendorType,
@@ -237,7 +235,6 @@ def _make_launch(
     executable: str,
     *,
     role: AgentType = AgentType.TASK_MANAGER,
-    access: Access | None = None,
 ) -> Launch:
     if runtime_type == "omp":
         provider = ProviderSpec("prov-omp", "omp-api", VendorType.CUSTOM, AuthKind.API_KEY, api_key="test-key")
@@ -256,7 +253,7 @@ def _make_launch(
         runtime = RuntimeSpec("rt-coco", "coco", "coco", executable, COCO.capabilities)
     profile = ResolvedAgentProfile(f"profile-{runtime_type}", runtime_type, runtime, model.id, resolved_model=resolved)
     use_id = "planner" if role is AgentType.PLANNER else "task_manager"
-    return Launch(AgentSettings(profile=profile), AgentLibrary(), role=role, use_id=use_id, access=access)
+    return Launch(AgentSettings(profile=profile), AgentLibrary(), role=role, use_id=use_id)
 
 
 @pytest.fixture(autouse=True)
@@ -272,12 +269,11 @@ def _prepare_runtime_fixture(
     *,
     scenario: str = "multi_turn",
     role: AgentType = AgentType.TASK_MANAGER,
-    access: Access | None = None,
     prompt_text: str = "Looper instructions",
 ) -> tuple[Any, list[str], dict[str, str], Path]:
     rt = adapter(runtime_type)
     executable = _standin(tmp_path, runtime_type)
-    launch = _make_launch(runtime_type, executable, role=role, access=access)
+    launch = _make_launch(runtime_type, executable, role=role)
     root = tmp_path / "runtime"
     prompt_file = SystemPrompt(prompt_text).write_file(root)
     command = rt.resident_command(executable, cwd=tmp_path, prompt_file=prompt_file, launch=launch)
@@ -445,10 +441,8 @@ def test_acp_primary_interrupt_cancels_and_keeps_process_alive(tmp_path: Path, r
 @pytest.mark.parametrize("runtime_type", ["omp", "cursor-agent", "coco"])
 def test_acp_permission_gating_read_only_and_client_fs_refusal(tmp_path: Path, runtime_type: str) -> None:
     # Read-only session denies execute and allows read.
-    role = AgentType.PLANNER
-    access = Access.CONSULT if runtime_type == "coco" else None
     rt, command, env, trace = _prepare_runtime_fixture(
-        tmp_path, runtime_type, scenario="perm:execute", role=role, access=access
+        tmp_path, runtime_type, scenario="perm:execute", role=AgentType.PLANNER
     )
     if runtime_type == "cursor-agent":
         command = [*command, "--mode", "plan"]
@@ -593,3 +587,138 @@ def test_mid_turn_pre_output_acp_unavailable_falls_back_and_emits_transport_even
     entries = _traced(trace)
     assert len([e for e in entries if e.get("mode") == "acp"]) == 1
     assert len([e for e in entries if e.get("mode") == "per_turn"]) == 2
+
+
+# --- Cursor ACP-specific regressions: saved_cwd, init-time session.json & pruning, isolated HOME ---
+
+
+def test_cursor_acp_resume_from_new_cwd_preserves_saved_cwd(tmp_path: Path) -> None:
+    old_cwd = tmp_path / "workspace-a"
+    new_cwd = tmp_path / "workspace-b"
+    old_cwd.mkdir()
+    new_cwd.mkdir()
+    root = tmp_path / "runtime"
+    executable = _standin(tmp_path, "cursor-agent")
+    launch = _make_launch("cursor-agent", executable)
+    trace = tmp_path / "cursor-cwd.trace.jsonl"
+    state_dir = tmp_path / "cursor-cwd-state"
+    env = {
+        **launch.environment(),
+        "FAKE_RUNTIME": "cursor-agent",
+        "FAKE_ACP_SCENARIO": "multi_turn",
+        "FAKE_TRACE": str(trace),
+        "FAKE_STATE_DIR": str(state_dir),
+    }
+
+    async def run() -> tuple[str, list[dict[str, Any]]]:
+        events = _Events()
+        prompt_file = SystemPrompt("Looper instructions").write_file(root)
+        cmd_old = CURSOR.resident_command(executable, cwd=old_cwd, prompt_file=prompt_file, launch=launch)
+        session = CURSOR.resident_session("manager")
+        await session.start(cmd_old, cwd=str(old_cwd), signature="sig-1", env=env)
+        try:
+            t1 = await session.run_turn("first", events)
+            sid = t1.result_event["session_id"]
+        finally:
+            await session.stop()
+
+        # Resume the saved Cursor ACP session from a different working directory.
+        cmd_new = CURSOR.resident_command(executable, cwd=new_cwd, prompt_file=prompt_file, launch=launch)
+        session = CURSOR.resident_session("manager")
+        await session.start(cmd_new + CURSOR.resume_args(sid), cwd=str(new_cwd), signature="sig-2", env=env)
+        try:
+            t2 = await session.run_turn("second", events)
+            assert t2.result_event["result"] == "acp:cursor-agent:turn-2:parts=1:second"
+        finally:
+            await session.stop()
+        return sid, events.seen
+
+    sid, seen = _go(run())
+    entries = _traced(trace)
+    acp_launches = [e for e in entries if e.get("mode") == "acp"]
+    assert len(acp_launches) == 2
+    assert Path(acp_launches[1]["cwd"]) == old_cwd.resolve()
+    assert acp_launches[1]["argv"][:3] == ["acp", "--workspace", str(old_cwd)]
+
+    load_reqs = [e for e in entries if e.get("mode") == "acp_msg" and e.get("method") == "session/load"]
+    assert len(load_reqs) == 1
+    assert load_reqs[0]["params"]["sessionId"] == sid
+    assert load_reqs[0]["params"]["cwd"] == str(old_cwd)
+
+    init_events = [e for e in seen if e.get("type") == "system" and e.get("subtype") == "init"]
+    assert [e["cwd"] for e in init_events] == [str(old_cwd), str(old_cwd)]
+
+
+def test_cursor_acp_persists_session_json_on_init_even_when_cancelled_and_prunes_stale_dirs(tmp_path: Path) -> None:
+    rt, command, env, _ = _prepare_runtime_fixture(tmp_path, "cursor-agent", scenario="cancel_resident")
+    owner = tmp_path / "runtime" / ".local" / "cursor-agent" / "sessions" / "manager"
+    stale_chat = (
+        owner / "config" / "chats" / hashlib.md5(os.path.realpath(tmp_path).encode("utf-8")).hexdigest() / "old-chat"
+    )
+    stale_acp = owner / "config" / "acp-sessions" / "old-acp-session"
+    stale_chat.mkdir(parents=True)
+    stale_acp.mkdir(parents=True)
+
+    saved_at_init: dict[str, Any] = {}
+
+    async def run() -> Any:
+        session = rt.resident_session("manager")
+        await session.start(command, cwd=str(tmp_path), signature="sig", env=env)
+        saw_init = asyncio.Event()
+
+        async def on_event(event: dict[str, Any]) -> None:
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                saved_at_init.update(json.loads((owner / "session.json").read_text(encoding="utf-8")))
+                saw_init.set()
+
+        try:
+            task = asyncio.create_task(session.run_turn("slow turn", on_event))
+            await asyncio.wait_for(saw_init.wait(), 5)
+            await asyncio.sleep(0.05)
+            method = await session.interrupt()
+            turn = await task
+            return method, turn
+        finally:
+            await session.stop()
+
+    method, turn = _go(run())
+    assert method is StopMethod.CANCEL
+    assert turn.stopped is StopMethod.CANCEL
+    assert saved_at_init["session_id"] == "cursor-agent-acp-1"
+    assert saved_at_init["cwd"] == str(tmp_path)
+    assert saved_at_init["instructions_sha256"] == hashlib.sha256(
+        (owner / "looper-instructions.md").read_bytes()
+    ).hexdigest()
+    assert not stale_chat.exists()
+    assert not stale_acp.exists()
+    assert CURSOR.instructions_changed(command, label="manager", session_id="cursor-agent-acp-1") is False
+
+
+def test_parse_cursor_resident_rewrites_isolated_home_and_syncs_private_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operator_home = tmp_path / "operator-home"
+    (operator_home / "Library" / "Keychains").mkdir(parents=True)
+    (operator_home / "Library" / "Keychains" / "login.keychain-db").write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(cursor_login, "isolates_home", lambda: True)
+    monkeypatch.setattr(cursor_login, "operator_home", lambda: operator_home)
+
+    root = tmp_path / "runtime"
+    executable = _standin(tmp_path, "cursor-agent")
+    launch = _make_launch("cursor-agent", executable)
+    prompt_file = SystemPrompt("Private home instructions").write_file(root)
+    command = CURSOR.resident_command(executable, cwd=tmp_path, prompt_file=prompt_file, launch=launch)
+
+    spec = parse_cursor_resident(command, label="manager", cwd=str(tmp_path))
+    owner = root / ".local" / "cursor-agent" / "sessions" / "manager"
+    expected_home = owner / cursor_login.home_dir(False)
+    assert f"HOME={expected_home}" in spec.argv
+    assert [arg for arg in spec.argv if arg.startswith("HOME=")] == [f"HOME={expected_home}"]
+    assert spec.cwd == str(tmp_path)
+
+    assert spec.prepare is not None
+    spec.prepare()
+    keychains = expected_home / "Library" / "Keychains"
+    assert keychains.is_symlink()
+    assert keychains.resolve() == (operator_home / "Library" / "Keychains").resolve()
+    assert (owner / "looper-instructions.md").is_file()

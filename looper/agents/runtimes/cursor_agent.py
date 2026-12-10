@@ -971,6 +971,10 @@ def parse_cursor_resident(
             for path in group.iterdir() if group.is_dir() and not group.is_symlink() else []:
                 if path.is_dir() and not path.is_symlink() and path.name != sid:
                     shutil.rmtree(path, ignore_errors=True)
+        acp_sessions = home / CONFIG_DIR / "acp-sessions"
+        for path in acp_sessions.iterdir() if acp_sessions.is_dir() and not acp_sessions.is_symlink() else []:
+            if path.is_dir() and not path.is_symlink() and path.name != sid:
+                shutil.rmtree(path, ignore_errors=True)
 
     prompt_file = home / INSTRUCTIONS_FILE if (source / INSTRUCTIONS_FILE).is_file() or (home / INSTRUCTIONS_FILE).is_file() else None
     argv = [
@@ -988,6 +992,7 @@ def parse_cursor_resident(
         argv=argv,
         runtime_name="cursor-agent",
         executable=executable,
+        cwd=effective_cwd or None,
         session_id=session_id,
         model=model,
         set_model=False,
