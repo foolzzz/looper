@@ -357,7 +357,7 @@ def test_saved_task_template_refuses_acp_before_writing(monkeypatch):
 
 
 def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
-    from looper.agents.agent_settings import AgentSettings, Launch
+    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
     from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
     from tests.runtime_model_helpers import resolved_profile
@@ -366,7 +366,7 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "gpt-6-sol")
-    price = Launch(AgentSettings(profile=profile), use_id="task_manager").price.model_price(profile.model)
+    price = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager").price.model_price(profile.model)
     assert price.input_usd_per_mtok is None and price.output_usd_per_mtok is None
 
 

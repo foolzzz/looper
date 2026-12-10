@@ -66,7 +66,7 @@ def _launch(*, executable: str = "omp", library: AgentLibrary | None = None,
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env, max_budget_usd=budget),
                   library or AgentLibrary(),
-                  knowledge or AgentKnowledge(), use_id="task_manager")
+                  knowledge or AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def test_a_suffix_free_deepseek_model_gets_its_million_token_catalog_window() -> None:
@@ -901,7 +901,7 @@ def test_a_run_that_keeps_its_session_names_its_directory_instead_of_no_session(
     assert kept[-2:] == ["--session-dir", str(keep)] and keep.is_dir() and kept[:-2] == plain[:-1]
 
 
-@pytest.mark.parametrize("role", [AgentType.PLANNER, None, AgentType.WORKER])
+@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.TASK_MANAGER, AgentType.WORKER])
 def test_only_a_planner_launch_limits_its_tools(tmp_path: Path, role: AgentType | None) -> None:
     launch = replace(_launch(), role=role, use_id=launch_use_id(role))
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)

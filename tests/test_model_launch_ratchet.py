@@ -132,8 +132,13 @@ def test_current_calls_match_the_baseline() -> None:
 
 
 def test_every_registry_use_is_mapped_by_a_call_site_outside_the_registry() -> None:
-    # The registry's own read-only listing must not be the only row that names a use: every use starts a model
-    # through a real launch site that the baseline maps.
+    # The registry's own read-only listing must not be the only row that names a use: every Python-launched
+    # use starts a model through a real launch site that the baseline maps. Catalog-bound runtime side-channels
+    # (``background_model``, RFC 0001 §4) are dispatched inside runtime adapters from ``CatalogModel.background_model``.
+    from looper.agents.model_uses import REGISTRY, Follows
+
+    catalog_bound = frozenset(use.id for use in REGISTRY if use.follows is Follows.ACTIVE_PROFILE_CATALOG)
+    assert catalog_bound == frozenset({"background_model"})
     entries = load_baseline(BASELINE)
     mapped = {
         use
@@ -141,7 +146,7 @@ def test_every_registry_use_is_mapped_by_a_call_site_outside_the_registry() -> N
         if entry.path != "looper/agents/model_uses.py"
         for use in entry.uses
     }
-    assert mapped == REGISTRY_IDS
+    assert mapped == REGISTRY_IDS - catalog_bound
 
 
 @pytest.mark.parametrize(

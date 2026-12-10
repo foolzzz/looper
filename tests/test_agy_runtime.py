@@ -53,7 +53,7 @@ def _provider(runtime_type: str = "agy") -> ProviderSpec:
     return ProviderSpec("prov-" + runtime_type, runtime_type, vendor, AuthKind.OAUTH, vendor.oauth_runtime_type)
 
 
-def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | None = None, role: AgentType | None = None,
+def _launch(*, library: AgentLibrary | None = None, knowledge: AgentKnowledge | None = None, role: AgentType = AgentType.TASK_MANAGER,
             access: Access | None = None, env: tuple[tuple[str, str], ...] = (),
             read_dirs: tuple[str, ...] = (), version: str | None = None) -> Launch:
     provider = _provider()

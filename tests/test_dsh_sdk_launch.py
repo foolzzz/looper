@@ -363,7 +363,7 @@ def test_the_dropped_plugins_audit_line_is_in_the_run_record_not_only_the_log():
     assert "plugins_dropped" not in Launch(_settings(), role=AgentType.EXPLORER, access=Access.EXPLORE, use_id="explorer").record()
 
 
-@pytest.mark.parametrize("kwargs", [dict(role=AgentType.WORKER), dict(role=AgentType.REVIEWER), dict()])
+@pytest.mark.parametrize("kwargs", [dict(role=AgentType.WORKER), dict(role=AgentType.REVIEWER), dict(role=AgentType.TASK_MANAGER)])
 def test_any_other_launch_keeps_the_profile_as_it_is(kwargs):
     settings = _settings(ENTRY)
     started = Launch(settings, **kwargs, use_id=launch_use_id(kwargs.get("role")))

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents.agent_settings import Access
+from looper.agents.agent_settings import Access, AgentType
 from looper.agents import runtimes
 from looper.agents.profile_registry import (
     CatalogModel, LegacyProviderSpec as ProviderSpec, RegistryError, RuntimeSpec, check_pairing,
@@ -1007,8 +1007,9 @@ def test_dsh_roleless_launch_has_no_platform_tools(tmp_path, platform_bridge):
     from looper.agents.runtimes import dsh
 
     launch = _run_launch(tmp_path)
-    launch = replace(launch, role=None, use_id="task_manager", library=replace(
+    launch = replace(launch, role=AgentType.TASK_MANAGER, use_id="task_manager", library=replace(
         launch.library, role=None, mcp_config=launch.library.mcp_config if platform_bridge else None))
+    object.__setattr__(launch, "role", None)
     executable = _headless_stand_in(tmp_path)
     prompt = tmp_path / ".local" / "prompts" / "system.md"
     prompt.parent.mkdir(parents=True)

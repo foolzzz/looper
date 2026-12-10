@@ -47,7 +47,29 @@ def test_incompatible_presets_are_saved_as_unusable(monkeypatch):
         assert not saved["usable"]
         reasons = {item["use_id"]: item["reasons"] for item in saved["items"]}
         assert "seat_profiles_differ" in reasons["consult"]
-        assert "shared_role_layer" in reasons["processor.subscription"]
+        # Processor uses now support independent per-use pins, so differing processor profiles are valid.
+        assert reasons["processor.subscription"] == []
+    run_db(check, monkeypatch)
+
+
+def test_custom_mode_allows_distinct_processor_profiles_and_switches_cleanly(monkeypatch):
+    async def check(pool):
+        assignments = dict(model_modes.CLAUDE)
+        assignments["processor.subscription"] = model_modes.CLAUDE["explorer"]
+        assignments["processor.extraction"] = model_modes.CLAUDE["leads_check"]
+        saved = await model_modes.create_mode("Split processor", assignments)
+        assert saved["usable"]
+        applied = await model_modes.switch_mode(saved["key"], acknowledge=True)
+        assert applied["status"] == "applied"
+        assert applied["mode"]["current"] and applied["mode"]["deviations"] == []
+        by_id = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert by_id["processor.subscription"]["profile"]["profile_id"] == model_modes.CLAUDE["explorer"]
+        assert by_id["processor.extraction"]["profile"]["profile_id"] == model_modes.CLAUDE["leads_check"]
+        assert by_id["processor.intent_recognition"]["profile"]["profile_id"] == model_modes.CLAUDE["processor.intent_recognition"]
+        # Switching back to claude mode clears the per-use processor pins cleanly.
+        back = await model_modes.switch_mode("claude", acknowledge=True)
+        assert back["status"] == "applied" and back["mode"]["deviations"] == []
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
     run_db(check, monkeypatch)
 
 
@@ -831,11 +853,11 @@ def test_exact_use_id_attribution_for_derived_and_legacy_task_manager_launches(m
              model_modes.CLAUDE["processor.intent_recognition"]),
             (AgentType.PROCESSOR, "processor.leads_backfill", Access.FULL, alt_sonnet,
              model_modes.CLAUDE["processor.leads_backfill"]),
-            (None, "task_manager", Access.FULL, alt_opus, model_modes.CLAUDE["task_manager"]),
+            (AgentType.TASK_MANAGER, "task_manager", Access.FULL, alt_opus, model_modes.CLAUDE["task_manager"]),
         ]
         for role, use_id, access, chosen_id, expected_assigned in cases:
             settings = await load_agent_settings(
-                role or AgentType.TASK_MANAGER, profile_id=chosen_id, static=True)
+                role, profile_id=chosen_id, static=True)
             launch = Launch(settings, role=role, access=access, use_id=use_id)
             with record_launch(launch, ChoiceSource.OPERATOR):
                 marked = await selection_for_record(pool)

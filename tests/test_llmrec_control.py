@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.keeper import write_json
 from looper.agents.llmrec import STATE_FILE, TLS_ENV, LlmrecSkip, RouteFile, SkipReason
 from looper.agents.llmrec import control
@@ -28,7 +28,7 @@ def launch():
                                   base_url='https://model.example.invalid', api_key='test-key')
     profile = resolved_profile('test-agent', 'Test agent', RuntimeSpec('test-runtime', 'Claude Code', 'claude-code'),
                                provider, 'haiku')
-    return Launch(AgentSettings(profile=profile), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @pytest.mark.parametrize('enabled', [None, 'false', 'true'])

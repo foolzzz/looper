@@ -110,7 +110,7 @@ def test_dsh_does_not_claim_it_can_replace_its_prompt_for_launches_with_tools():
 
 @pytest.mark.parametrize("role, access", [
     (AgentType.MANAGER, None), (AgentType.PLANNER, None), (AgentType.WORKER, None), (AgentType.REVIEWER, None),
-    (AgentType.WORKER, Access.CONSULT), (AgentType.EXPLORER, Access.EXPLORE), (None, None),
+    (AgentType.WORKER, Access.CONSULT), (AgentType.EXPLORER, Access.EXPLORE), (AgentType.TASK_MANAGER, None),
 ], ids=lambda value: getattr(value, "value", str(value)))
 def test_a_dsh_launch_with_tools_still_appends_whatever_its_role_asks_for(tmp_path, role, access):
     """The silent-change regression: the Manager's and the Planner's built-in mode is replace, and DSH must keep

@@ -1991,7 +1991,7 @@ class _Importer:
 
     async def model_use_overrides(self, pins: Mapping[str, Any]) -> None:
         from ..db import model_use_profiles
-        from .model_uses import REGISTRY, selection_incompatibilities
+        from .model_uses import REGISTRY, SideEffect, selection_incompatibilities
 
         by_id = {use.id: use for use in REGISTRY}
         for use_id, name in pins.items():
@@ -2000,7 +2000,7 @@ class _Importer:
             if use is None or not use.independent:
                 self.record(section, use_id, Action.SKIPPED, reason="the use has no independent profile setting")
                 continue
-            if self.client:
+            if self.client and SideEffect.OPERATOR_ONLY in use.side_effects:
                 self.record(section, use_id, Action.SKIPPED, reason=f"{use_id} settings require operator identity",
                             code="operator_only")
                 continue

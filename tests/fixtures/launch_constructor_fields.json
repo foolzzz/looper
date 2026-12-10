@@ -211,7 +211,7 @@
       "keywords": {
         "settings": "settings",
         "library": "library",
-        "role": "None",
+        "role": "AgentType.TASK_MANAGER",
         "access": "Access.FULL if direct else Access.READ_ONLY",
         "tool_hook": "hook"
       },

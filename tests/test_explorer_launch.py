@@ -26,7 +26,7 @@ def launch_for(kind, *, capabilities=None, launcher=Launcher.NATIVE):
     profile = resolved_profile('profile', 'profile', RuntimeSpec('runtime', kind, kind,
         capabilities=runtime.capabilities if capabilities is None else capabilities, launcher=launcher),
         provider, 'deepseek-flash' if kind == 'dsh' else 'selected')
-    return Launch(AgentSettings(profile=profile), access=Access.EXPLORE, use_id="task_manager")
+    return Launch(AgentSettings(profile=profile), access=Access.EXPLORE, role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def flag(args, name):

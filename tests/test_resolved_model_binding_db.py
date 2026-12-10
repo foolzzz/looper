@@ -93,25 +93,25 @@ def test_each_model_binds_only_its_endpoint_and_fails_before_request(index, prot
             assert invalid.profile.id == settings.profile.id and invalid.profile_error
             assert key.await_count == 0
             with pytest.raises(ValueError):
-                Launch(invalid, use_id="task_manager").args()
+                Launch(invalid, role=AgentType.TASK_MANAGER, use_id="task_manager").args()
     _run(test, monkeypatch)
 
 
 def test_reload_changes_binding_but_keeps_prior_run_price_snapshot(monkeypatch):
     async def test(pool):
         await agent_setting_layers.put_layer('role', 'worker', None, {'profile_id': 'profile-binding-0'})
-        first = Launch(await load_agent_settings('worker'), use_id="task_manager")
+        first = Launch(await load_agent_settings('worker'), role=AgentType.TASK_MANAGER, use_id="task_manager")
         await pool.execute("UPDATE llm_models SET context_window = 256000, input_usd_per_mtok = 7 "
                            "WHERE id = 'model-binding-0'")
         await pool.execute("UPDATE llm_provider_endpoints SET base_url = 'https://new.example.invalid' "
                            "WHERE provider_id = 'prov-binding' AND protocol = 'anthropic-messages'")
-        second = Launch(await load_agent_settings('worker'), use_id="task_manager")
+        second = Launch(await load_agent_settings('worker'), role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert first.binding_sha256 != second.binding_sha256
         assert first.settings.resolved_model.model.context_window == 128000
         assert first.settings.resolved_model.model.input_usd_per_mtok is None
         assert second.settings.resolved_model.model.input_usd_per_mtok == 7
         await pool.execute("UPDATE llm_models SET input_usd_per_mtok = 9 WHERE id = 'model-binding-0'")
-        third = Launch(await load_agent_settings('worker'), use_id="task_manager")
+        third = Launch(await load_agent_settings('worker'), role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert second.binding_sha256 != third.binding_sha256
         assert third.settings.resolved_model.model.input_usd_per_mtok == 9
     _run(test, monkeypatch)
@@ -120,8 +120,8 @@ def test_reload_changes_binding_but_keeps_prior_run_price_snapshot(monkeypatch):
 def test_chat_dialect_change_restarts_resident_binding(monkeypatch):
     async def test(pool):
         await agent_setting_layers.put_layer('role', 'worker', None, {'profile_id': 'profile-binding-2'})
-        first = Launch(await load_agent_settings('worker'), use_id="task_manager")
+        first = Launch(await load_agent_settings('worker'), role=AgentType.TASK_MANAGER, use_id="task_manager")
         await pool.execute("UPDATE llm_models SET chat_dialect = 'deepseek' WHERE id = 'model-binding-2'")
-        second = Launch(await load_agent_settings('worker'), use_id="task_manager")
+        second = Launch(await load_agent_settings('worker'), role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert first.binding_sha256 != second.binding_sha256
     _run(test, monkeypatch)

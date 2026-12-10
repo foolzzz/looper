@@ -1289,7 +1289,7 @@ export function SessionsTab({ taskId, status, generation = 0 }: { taskId: string
                 <span className="text-xs font-medium text-muted-foreground">
                   {ev.worker || "system"}
                 </span>
-                <span className="text-[10px] text-muted-foreground/60">
+                <span className="text-xs text-muted-foreground/60">
                   {formatTime(ev.created_at)}
                 </span>
               </div>
@@ -1344,7 +1344,7 @@ export function ConversationTab({ taskId }: { taskId: string }) {
               )}
             >
               <p className="whitespace-pre-wrap">{msg.summary || ""}</p>
-              <p className="mt-1 text-[10px] opacity-60">{formatTime(msg.created_at)}</p>
+              <p className="mt-1 text-xs opacity-60">{formatTime(msg.created_at)}</p>
             </div>
             {isUser && (
               <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent">
@@ -1526,11 +1526,11 @@ function NodeLabel({
     <div className="flex h-full w-full flex-col items-center justify-center overflow-hidden px-2 leading-tight">
       <span className={cn("max-w-full truncate font-mono text-xs font-semibold", look.muted && "line-through")}>{name}</span>
       {role ? (
-        <span className="mt-0.5 max-w-full truncate font-mono text-[10px]">{role}</span>
+        <span className="mt-0.5 max-w-full truncate font-mono text-xs">{role}</span>
       ) : (
-        detail && <span className="mt-0.5 max-w-full truncate text-[10px] opacity-80">{detail}</span>
+        detail && <span className="mt-0.5 max-w-full truncate text-xs opacity-80">{detail}</span>
       )}
-      <span className="mt-1 max-w-full truncate text-[10px]">{look.label}{note ? ` · ${note}` : ""}</span>
+      <span className="mt-1 max-w-full truncate text-xs">{look.label}{note ? ` · ${note}` : ""}</span>
     </div>
   );
 }
@@ -1577,7 +1577,7 @@ function GateNode({ id, data }: NodeProps<Node<GateNodeData, "gate">>) {
           <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
           <span className="truncate">{data.name}</span>
         </span>
-        <span className="mt-1 max-w-full truncate text-[10px]">{look.label}</span>
+        <span className="mt-1 max-w-full truncate text-xs">{look.label}</span>
         <span className="sr-only">: {data.topic}. Show this {data.kind ?? "gate"} on the Overview tab</span>
       </button>
       <Handle type="source" position={Position.Bottom} />
@@ -1617,7 +1617,7 @@ function ConsultNode({ data }: NodeProps<Node<ConsultNodeData, "consult">>) {
   const look = CONSULT_LOOKS[data.tone];
   return (
     <div
-      className="relative flex h-full w-full items-center justify-center rounded-full px-2 text-[10px] leading-none"
+      className="relative flex h-full w-full items-center justify-center rounded-full px-2 text-xs leading-none"
       style={{ background: look.background, color: look.color, border: `1.5px dashed ${look.border}` }}
     >
       <span className="truncate">{data.label}</span>

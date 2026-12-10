@@ -37,7 +37,7 @@ const MODEL_SUMMARY = "Account / Exact model / openai-responses";
 describe("the role layer's system prompt mode", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("explains why a retrospective needs its own profile", async () => {
+  it("explains that a retrospective uses its built-in defaults without inheriting shared defaults", async () => {
     const state = { values: VALUES, effective: EFFECTIVE };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -54,7 +54,9 @@ describe("the role layer's system prompt mode", () => {
     const root = createRoot(container);
     try {
       await act(async () => root.render(<RolesSection sub="memory_retro" />));
-      expect(container.textContent).toContain("Choose an Agent Profile for this role before running retrospectives.");
+      expect(container.textContent).toContain("Empty fields use this role's built-in defaults: the shared defaults do not apply to it.");
+      expect(container.textContent).toContain("with no tools");
+      expect(container.textContent).not.toContain("Choose an Agent Profile for this role before running retrospectives.");
     } finally {
       act(() => root.unmount());
       container.remove();

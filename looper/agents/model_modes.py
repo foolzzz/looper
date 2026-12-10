@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..db.connection import get_pool
-from ..db import agent_setting_layers, llm_records, profile_registry as db
+from ..db import agent_setting_layers, llm_records, model_use_profiles, profile_registry as db
 from . import agent_settings, task_manager_runtime
 from .model_use_settings import APPLIED, NEEDS_ACKNOWLEDGEMENT, affected_subscriptions
 from .model_uses import (
@@ -33,7 +33,7 @@ _CLAUDE_BY_ROLE = {
     "advice_check": _SONNET,
     "outbound_check": _SONNET,
     "memory_draft": _SONNET,
-    "memory_retro": None,
+    "memory_retro": _SONNET,
     "chat_router": "agent-claude-code-haiku-5-5",
 }
 CLAUDE = MappingProxyType({key: _CLAUDE_BY_ROLE.get(use.role.value, _OPUS) for key, use in SETTABLE.items()})
@@ -153,16 +153,20 @@ def _deepseek_materialization_candidate(
 
 
 class Snapshot:
-    def __init__(self, rows, layers, present, overrides, *, runtimes=(), models=()):
+    def __init__(self, rows, layers, present, overrides, *, runtimes=(), models=(), pins: Mapping[str, str] = ()):
         self.names = {row["id"]: row["name"] for row in rows}
         self.profiles = {row["id"]: _parse_profile(row) for row in rows}
         self.present = present
         self.overrides = overrides
+        self.pins = dict(pins)
         self.active: str | None = None
         self.strict: set[str] = set()
         resolved_by_role = {use.role: agent_settings.resolve(use.role, layers) for use in SETTABLE.values()}
         self.current: dict[str, str | None] = {}
         for key, use in SETTABLE.items():
+            if use.independent and key in self.pins:
+                self.current[key] = self.pins[key]
+                continue
             resolved = resolved_by_role[use.role]
             self.current[key] = (None if use.no_default and resolved.profile_source is agent_settings.Layer.BUILTIN
                                  else resolved.profile.id)
@@ -224,7 +228,7 @@ class Snapshot:
         items = []
         by_role: dict[agent_settings.AgentType, set[str | None]] = {}
         for key, use in SETTABLE.items():
-            if key in mode.assignments:
+            if key in mode.assignments and not use.independent:
                 by_role.setdefault(use.role, set()).add(mode.assignments[key].profile_id)
         for use in REGISTRY:
             key = use.id
@@ -274,7 +278,7 @@ class Snapshot:
                 if (isinstance(profile, ResolvedAgentProfile) and profile.runtime.type == "dsh"
                         and ADAPTERS["dsh"].task_manager_launch and profile.resolved_model.provider.env):
                     reasons.append("provider_env_unsupported")
-            if use.follows is None and len(by_role.get(use.role, ())) > 1:
+            if use.follows is None and not use.independent and len(by_role.get(use.role, ())) > 1:
                 reasons.append("shared_role_layer")
             items.append({
                 "use_id": key, "profile_id": assignment.profile_id,
@@ -298,8 +302,9 @@ async def snapshot(*, pool=None) -> Snapshot:
     runtimes = await db.list_runtimes(pool=pool)
     models = await db.list_models(pool=pool)
     layers = agent_settings.index_layers(await agent_setting_layers.list_layers(pool=pool), None)
+    pins = await model_use_profiles.selections(conn=pool)
     state = Snapshot(rows, layers, await db.api_keys_set(pool=pool), await _stored_overrides(pool=pool),
-                     runtimes=runtimes, models=models)
+                     runtimes=runtimes, models=models, pins=pins)
     state.active = await pool.fetchval("SELECT active_key FROM model_mode_state WHERE singleton")
     state.strict = {row["mode_id"] for row in await pool.fetch("SELECT mode_id FROM model_mode_strict")}
     state.modes.update({mode.key: mode for mode in await stored_modes(pool)})
@@ -406,7 +411,27 @@ async def copy_mode(key: str, name: str) -> dict:
                              {key: item.profile_id for key, item in source.assignments.items()}, source)
 
 
-async def _apply_role_layers(conn, roles: Mapping[agent_settings.AgentType, str | None]) -> None:
+async def _apply_mode_assignments(conn, assignments: Mapping[str, str | None]) -> None:
+    roles: dict[agent_settings.AgentType, str | None] = {}
+    independent_by_role: dict[agent_settings.AgentType, dict[str, str | None]] = {}
+    for use_id, use in SETTABLE.items():
+        profile_id = assignments[use_id]
+        if use.independent:
+            independent_by_role.setdefault(use.role, {})[use_id] = profile_id
+        else:
+            roles[use.role] = profile_id
+    for role, use_map in independent_by_role.items():
+        distinct = set(use_map.values())
+        if len(distinct) == 1:
+            roles[role] = next(iter(distinct))
+            for use_id in use_map:
+                await model_use_profiles.clear_profile(use_id, conn=conn)
+        else:
+            for use_id, profile_id in use_map.items():
+                if profile_id is None:
+                    await model_use_profiles.clear_profile(use_id, conn=conn)
+                else:
+                    await model_use_profiles.set_profile(use_id, profile_id, conn=conn)
     for role, profile_id in roles.items():
         await agent_setting_layers.put_layer("role", role.value, None, {"profile_id": profile_id}, pool=conn)
 
@@ -439,8 +464,8 @@ async def update_mode(key: str, *, name: str | None = None, assignments: dict | 
                 reapply = True
             await _store(conn, mode, existing=True)
             if reapply:
-                roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
-                await _apply_role_layers(conn, roles)
+                await _apply_mode_assignments(
+                    conn, {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE})
         if strict is True:
             await conn.execute("INSERT INTO model_mode_strict(mode_id) VALUES ($1) ON CONFLICT DO NOTHING", key)
             state.strict.add(key)
@@ -479,15 +504,17 @@ async def _set_active(conn, key: str | None) -> None:
 
 
 async def _impact(conn, state: Snapshot, mode: Mode, view: dict) -> dict:
-    changed = {SETTABLE[item["use_id"]].role for item in view["deviations"]}
+    changed_uses = {item["use_id"] for item in view["deviations"]}
+    changed = {SETTABLE[use_id].role for use_id in changed_uses}
     counts = count_overrides((use.role for use in SETTABLE.values()), state.overrides)
     counts["total"] = sum(counts.values())
     subscriptions = 0
-    for key in ("processor.subscription", "leads_check"):
-        role = SETTABLE[key].role
-        if role in changed:
+    for key in ("processor.subscription", "processor.extraction", "leads_check"):
+        use = SETTABLE[key]
+        if key in changed_uses:
             subscriptions += await affected_subscriptions(
-                role, state.profile_for(mode.assignments[key], mode_key=mode.key), pool=conn)
+                use.role, state.profile_for(mode.assignments[key], mode_key=mode.key),
+                pool=conn, use_id=key if use.independent else None)
     steps = {"worker": 0, "reviewer": 0}
     seats = [role.value for role in changed if role.value in steps]
     if seats:
@@ -584,14 +611,14 @@ async def switch_mode(key: str, *, acknowledge: bool = False) -> dict:
                         "the DeepSeek profile changed concurrently; retry switching modes",
                     ) from None
                 _require_usable(await state.view(mode, pool=conn))
-                roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
+                assignments = {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE}
             else:
-                roles = {use.role: profile_id for use in SETTABLE.values()}
+                assignments = {use_id: profile_id for use_id in SETTABLE}
         else:
-            roles = {use.role: mode.assignments[use_id].profile_id for use_id, use in SETTABLE.items()}
-        if key == "deepseek" and any(pid is None for pid in roles.values()):
+            assignments = {use_id: mode.assignments[use_id].profile_id for use_id in SETTABLE}
+        if key == "deepseek" and any(pid is None for pid in assignments.values()):
             raise OpError(ErrorCode.CONFLICT, "the DeepSeek model changed concurrently; retry switching modes")
-        await _apply_role_layers(conn, roles)
+        await _apply_mode_assignments(conn, assignments)
         await _set_active(conn, key)
         updated = await snapshot(pool=conn)
         return {"status": APPLIED, **impact, "mode": await updated.view(updated.mode(key), pool=conn)}

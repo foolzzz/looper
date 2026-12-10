@@ -429,7 +429,7 @@ def _launch(installed: tuple[Path, Path, dict[str, str]], root: Path, api: _Cold
     script = '''
 import json, sys
 from pathlib import Path
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (Endpoint, ModelSpec, ProviderSpec,
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec)
@@ -451,7 +451,7 @@ config = root / 'mcp.json'
 config.write_text(json.dumps({'mcpServers': {'looper': {'env': {
     'LOOPER_AGENT_URL': url, 'LOOPER_AGENT_TOKEN': 'scoped-test-token'}}}}))
 launch = Launch(AgentSettings(profile=profile), AgentLibrary(mcp_config=str(config) if bound == 'yes' else None),
-                use_id='task_manager')
+                role=AgentType.TASK_MANAGER, use_id='task_manager')
 runtime = PiRuntime()
 method = runtime.steer_command if mode == 'rpc' else runtime.run_command
 command = method(executable, cwd=root, prompt_file=prompt, launch=launch)

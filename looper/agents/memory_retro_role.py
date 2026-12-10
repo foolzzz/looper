@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from . import model_call
-from .agent_settings import AgentSettings, AgentType, Layer, load_agent_settings
+from .agent_settings import AgentSettings, AgentType, load_agent_settings
 from .memory_retro import RetroInput, parse_reply
 from .spawn import ChildRun, SpawnKind, SpawnParent
 from .system_prompt import SystemPrompt, compose_system_prompt, is_recommended, prompt_layers
@@ -29,7 +29,7 @@ async def run(input: RetroInput, *, parent: SpawnParent, runtime_root: Path, tim
               cap_usd: float = .10, claude_bin: str = "claude", backend: model_call.Backend | None = None,
               agent_settings: AgentSettings | None = None, role_config: Mapping[str, Any] | None = None,
               on_record=None):
-    """One attempt, never a fallback model; no built-in model is selected before the real comparison."""
+    """One attempt, never a fallback model; falls back to the built-in memory_retro profile when unset."""
     from ..db import role_configs
 
     if role_config is None:
@@ -38,8 +38,6 @@ async def run(input: RetroInput, *, parent: SpawnParent, runtime_root: Path, tim
     problem = None
     if not role_config.get("enabled", True):
         problem = "the memory_retro role is turned off (Settings → Roles)"
-    elif resolved.profile_source is Layer.BUILTIN:
-        problem = "memory_retro has no evaluated built-in profile; choose an explicit profile in Settings → Roles"
     elif resolved.error or resolved.profile_error:
         problem = "the memory_retro profile is unavailable"
     if problem:

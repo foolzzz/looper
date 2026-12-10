@@ -19,5 +19,5 @@ async def set_profile(use_id: str, profile_id: str, *, conn=None) -> None:
         "ON CONFLICT (use_id) DO UPDATE SET profile_id = excluded.profile_id", use_id, profile_id)
 
 
-async def clear_profile(use_id: str) -> None:
-    await get_pool().execute("DELETE FROM model_use_profile_overrides WHERE use_id = $1", use_id)
+async def clear_profile(use_id: str, *, conn=None) -> None:
+    await (conn or get_pool()).execute("DELETE FROM model_use_profile_overrides WHERE use_id = $1", use_id)

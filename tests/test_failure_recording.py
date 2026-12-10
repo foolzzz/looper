@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from looper.agents.agent_settings import AgentType
 
 FIXTURES = Path(__file__).parent / "fixtures" / "failures"
 
@@ -16,7 +17,7 @@ def _launch() -> Any:
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _recorder(agent_id: str = "worker-failure") -> Any:
