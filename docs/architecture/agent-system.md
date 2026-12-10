@@ -13084,3 +13084,52 @@ implementation supplies it and is retested.
   requests ([HTTP API](#http-api)).
 - A channel that fails to start is logged and skipped; the server keeps
   running.
+
+## Managed Browser (Mode A)
+
+Managed browser automation (`looper/agents/browser/`) is controlled by the
+default-off system setting `browser.enabled` (stored in `system_settings`,
+loaded by `chat_settings.load`). While `browser.enabled` is off, no browser
+process starts, no browser tools are exposed to any agent, and `/api/v1/browser/*`
+operations and schemas are omitted from the OpenAPI document and return HTTP 404.
+Operators toggle `browser.enabled` and `browser.retention_days` from Settings →
+Browser via the operator-authenticated `/api/v1/system/capability_settings` bootstrap route.
+
+- **Isolation and transport (`playwright_driver.py`)**: lazily imports
+  `playwright.async_api` and launches a persistent Chromium context under
+  `<runtime_root>/browser/profile-a/` (`0o700`) over pipe transport (no
+  `--remote-debugging-port`), using the host OS keychain on macOS (without
+  `--use-mock-keychain`), password/credential masking on screenshots, tab caps
+  (4 total, 2 per session), 1 req/s per-host navigation throttling, `asyncio.timeout`
+  bounds (30 s navigate / 10 s action), and at most one automatic restart on crash.
+- **URL safety, effect classification, and write policy (`policy.py`, `snapshot.py`)**:
+  refuses `javascript:`, `data:`, `file:`, `chrome:`, `about:`, and credentialed
+  URLs; permits `http://` only for hosts explicitly listed in `allowed_hosts`;
+  re-validates post-redirect URLs (closing disallowed tabs with `domain_not_allowed`
+  and marking `login_required` / returning `login_expired` on `login_hosts` /
+  `login_url` matches). Code computes `ActionEffect` (`read`, `navigate_query`,
+  `input`, `submit`, `activate`) strictly from typed snapshot facts and URL
+  structure; model-supplied `purpose` never alters effect or authorization.
+  `submit` and `activate` always require operator confirmation regardless of
+  `write_policy` or `write_hosts`. Snapshots assign deterministic `e1, e2, …`
+  refs, redact sensitive/password values to `[redacted]`, cap text at 20,000
+  characters, and wrap all page text in `[UNTRUSTED WEB CONTENT ...]` fences.
+- **Fail-closed audit, bound confirmations, and retention (`audit.py`, `sessions.py`)**:
+  persists profiles, sessions, and actions in `browser_profiles`, `browser_sessions`,
+  and `browser_actions` (auto-seeding `profile-a` on first use). If the DB audit
+  write fails, actions are aborted with `audit_unavailable`. Write actions capture
+  mandatory `0o600` before/after screenshots under `<runtime_root>/browser-audit/`
+  off the event loop and abort without executing if the before-screenshot fails.
+  Confirmations (`browser_confirm`) bind `(session_id, tool, redacted_args, tab_url,
+  snapshot_hash)` with a 1-hour expiry and invalidate if page URL or snapshot hash
+  changes before approval. Off-loop retention cleanup enforces `browser.retention_days`
+  (default 7 days) and a 2 GiB storage ceiling.
+- **Entry-point gating (`ops/optional_capabilities.py`, `tools.py`, `v1_domains/browser.py`)**:
+  the 12 core tools plus `browser_confirm` are exposed to the default Manager only
+  on operator-authenticated turns (`Audience.OPERATOR`; never group chats, scenario
+  Managers, non-operator DMs, or API client sessions), and to task agents
+  (`TaskManager`, `Worker`, `Planner`, `Reviewer`) only when `browser.enabled`,
+  `projects.browser` (`project_browser` migration `2620`), and
+  `tasks.initiator == 'operator'` all hold. `Planner` and `Reviewer` receive the
+  read-only tool subset only, and `browser_screenshot` includes image payloads
+  only when the active profile/runtime declares vision support.
