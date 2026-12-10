@@ -882,6 +882,27 @@ def test_unquoted_confirmation_lapses_when_new_leads_search_runs_after_ask(
     run_db(test, monkeypatch)
 
 
+def test_leads_search_in_another_session_does_not_lapse_unquoted_confirmation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        await _setup(pool)
+        chat = _Web(tmp_path, monkeypatch)
+        # Main session is already marked when project deletion is asked.
+        (searched,) = await chat.say(SEARCH)
+        assert searched["status"] == "ok", searched
+        (asked,) = await chat.say(("looper_projects", {"action": "delete", "project": "calc"}))
+        assert asked["status"] == "needs_confirmation", asked
+        # A leads search in a DIFFERENT session does not bump main's leads sequence.
+        other_session = "dm:channel-lark:other-session"
+        await chat.ops._found_leads(session_key=other_session)
+        (confirmed,) = await chat.say(("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert confirmed["status"] == "ok", confirmed
+        assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'calc'") == 0
+
+    run_db(test, monkeypatch)
+
+
 def test_restore_confirmations_preserves_outside_at_ask_baseline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

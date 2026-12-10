@@ -16,8 +16,8 @@
   "session": "main",
   "state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "system_prompt": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
-  "tool_schemas": "18cc584d87538514ee727d465f4d60450ccd8be0d3fb4a275fce6d46f8b75033",
-  "tools": "a39ef93827947c8e55b046677bc3de06dd4837c41fc5f65ead3b7b4db74ccd10"
+  "tool_schemas": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "tools": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
  },
  "other_group": {
   "command": "5e061eeb979d5c7fe9a14e358758921fd245a8d209a6da69c3185cb50f319234",
@@ -26,7 +26,7 @@
   "session": "main",
   "state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
   "system_prompt": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
-  "tool_schemas": "18cc584d87538514ee727d465f4d60450ccd8be0d3fb4a275fce6d46f8b75033",
-  "tools": "a39ef93827947c8e55b046677bc3de06dd4837c41fc5f65ead3b7b4db74ccd10"
+  "tool_schemas": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "tools": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
  }
 }

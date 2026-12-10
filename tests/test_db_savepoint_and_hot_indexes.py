@@ -102,6 +102,11 @@ def test_memory_write_attempt_runs_git_outside_db_transaction_and_pool(monkeypat
                 return {"id": 99, "created_at": NOW, "via": "dashboard"}
             return None
 
+        async def execute(self, sql, *args):
+            executed.append((sql, args))
+
+    executed: list[tuple[str, tuple]] = []
+
     pool = _TxTrackingPool(_MemConn)
     config = vault.VaultConfig(tmp_path, (), "mem/AGENTS.md")
     settings = SimpleNamespace(branch="main", root="mem", commit_prefix="mem")
@@ -152,6 +157,7 @@ def test_memory_write_attempt_runs_git_outside_db_transaction_and_pool(monkeypat
     state["state"] = "writing"
     asyncio.run(service._attempt(pool, config, settings, None, tmp_path, 7))
     assert len(finished_commits) == 1
+    assert any("deadbeef" * 5 in str(args) for _, args in executed)
 
     # Writeback timeout after Git commit discards repo from _reconciled so the next pass reconciles instead of stranding.
     service._reconciled.add(str(tmp_path))

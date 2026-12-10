@@ -2923,6 +2923,7 @@ _DIALOG_CALLS = {
     "new_project_create_start": [[], ["looper_task_create:needs_confirmation"], ["looper_task_create:ok"]],
     "cancel_confirmation": [["looper_task_control:needs_confirmation"], [], ["looper_task_control:needs_confirmation"],
                             ["looper_task_control:ok"]],
+    "confirm_declined_then_ok": [["looper_task_control:needs_confirmation"], [], ["looper_tasks:ok"], []],
     "confirm_intervening_question": [["looper_task_control:needs_confirmation"], ["looper_confirm:ok"],
                                      ["looper_task_control:ok"]],
     "schedules": [["looper_schedules:ok"], ["looper_schedules:ok"], ["looper_schedules:needs_confirmation"],

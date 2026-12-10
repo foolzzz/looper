@@ -643,15 +643,35 @@ def test_confirmation_write_then_hold_refuses_and_lapses(recorded: list[dict[str
     assert ops.ops.begin_turn(_turn("m3")) == ""
 
 
-@pytest.mark.parametrize("case", ["same-turn", "expired"])
+@pytest.mark.parametrize("case", ["same-turn-cancel", "same-turn-hold", "expired"])
 def test_confirmation_cancel_rejects_same_turn_and_expired(recorded: list[dict[str, Any]], case: str) -> None:
     ops = _Ops()
     first = _turn("m1")
     ops.ops.begin_turn(first)
-    cid = ops.call("t_write", {"n": 3, "big": True})["confirmation_id"]
-    if case == "same-turn":
-        refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
+    asked = ops.call("t_write", {"n": 3, "big": True})
+    cid = asked["confirmation_id"]
+    pending = ops.ops._pending[first.chat_key]
+    first.cards.append({"text": pending.block, "buttons": [{"label": "确认", "value": "tok:confirm"}]})
+    if case == "same-turn-cancel":
+        cancelled = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
         ops.ops.end_turn(first)
+        assert cancelled == {"status": "ok", "result": {"confirmation_id": cid, "status": "cancelled"}}
+        assert not ops.ops.has_confirmation(first.chat_key)
+        assert pending.block not in first.blocks
+        assert first.cards == []
+    elif case == "same-turn-hold":
+        refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "hold"})
+        ops.ops.end_turn(first)
+        assert refused["status"] == "error" and refused["error"]["code"] == "conflict"
+        # Confirmation, block and card remain alive so the user's reply can still confirm it.
+        assert ops.ops.has_confirmation(first.chat_key)
+        assert pending.block in first.blocks
+        assert len(first.cards) == 1
+        second = _turn("m2")
+        assert cid in ops.ops.begin_turn(second)
+        done = ops.call("looper_confirm", {"confirmation_id": cid})
+        ops.ops.end_turn(second)
+        assert done["status"] == "ok"
     else:
         ops.ops.end_turn(first)
         second = _turn("m2")
@@ -659,8 +679,8 @@ def test_confirmation_cancel_rejects_same_turn_and_expired(recorded: list[dict[s
         ops.clock.now += CONFIRMATION_TTL_SECONDS + 1
         refused = ops.call("looper_confirm", {"confirmation_id": cid, "action": "cancel"})
         ops.ops.end_turn(second)
-    assert refused["status"] == "error" and refused["error"]["code"] == "expired"
-    assert not ops.ops.has_confirmation(first.chat_key)
+        assert refused["status"] == "error" and refused["error"]["code"] == "expired"
+        assert not ops.ops.has_confirmation(first.chat_key)
 
 
 @pytest.mark.parametrize("action", ["hold", "cancel"])

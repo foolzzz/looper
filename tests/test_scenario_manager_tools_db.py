@@ -856,3 +856,25 @@ def test_project_scope_rechecks_pending_new_project_creation(monkeypatch: pytest
         assert await projects.find_project_by_name("new-project", pool=pool) is None
 
     run_db(test, monkeypatch)
+
+
+def test_bounded_task_scope_fails_closed_for_nonexistent_task_before_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        chat, _ = await _review(pool, tmp_path, tools="tasks", task_scope="own")
+        handler_called: list[str] = []
+        orig_tool = chat.ops.scope.tools["looper_task_instruct"]
+
+        async def spy_run(call: Any) -> dict[str, Any]:
+            handler_called.append(call.arguments["task_id"])
+            return {"ok": True}
+
+        wrapped = replace(orig_tool, run=spy_run)
+        chat.ops.set_scope(replace(chat.ops.scope, tools={**chat.ops.scope.tools, wrapped.name: wrapped}))
+        (answer,) = await chat.say("missing", ("looper_task_instruct", {"task_id": "task-does-not-exist", "text": "hi"}))
+        assert _error(answer) == "not_found"
+        assert "task-does-not-exist" in answer["error"]["message"]
+        assert handler_called == []
+
+    run_db(test, monkeypatch)

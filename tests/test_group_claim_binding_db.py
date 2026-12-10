@@ -254,3 +254,124 @@ def test_unhandled_binding_refusal_is_not_the_handled_toast(monkeypatch):
         assert asker.chat_key in ops._pending
 
     asyncio.run(check())
+
+
+def test_any_audience_tool_confirmation_requires_binding_on_typed_and_button_paths(monkeypatch):
+    """For an Audience.ANY tool in an unbound group, typed and button confirmations both refuse."""
+    from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
+    from looper.agents.ops import Tool
+    from looper.agents.turn_context import SpeakerKind
+    from looper.db import system_settings
+
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", "channel-lark", "ou_operator")
+        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", pool=pool)
+        await system_settings.put_settings({card_actions.ENABLED_KEY: "true"}, pool=pool)
+        ran: list[bool] = []
+
+        async def run(_call):
+            ran.append(True)
+            return {"done": True}
+
+        async def escalate(_call):
+            return "delete the synthetic project"
+
+        tool = Tool("looper_any_probe", "synthetic", {"type": "object", "additionalProperties": False, "properties": {}},
+                    Risk.WRITE, run, escalate=escalate)
+        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9",
+                                     tools=(tool, ops_service.CONFIRM))
+        envelope = MessageEnvelope.create(
+            source=channel_address("lark", "channel-lark"), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "delete", "channel_context": {
+                "sender_id": "ou_operator", "sender_kind": "person", "chat_id": "oc_boundgroup1",
+                "chat_type": "group", "message_id": "m-ask"}},
+            metadata={"explicit_chat_binding": True})
+        turn = Turn(channel="lark", chat="oc_boundgroup1", message_id="m-ask", sender="ou_operator", group=True,
+                    channel_id="channel-lark", envelope=envelope, speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="ask")
+        asked = await ops.call(tool.name, {}, binding="ask")
+        ops.end_turn(turn)
+        assert asked["status"] == "needs_confirmation"
+        pending = ops._pending[turn.chat_key]
+        assert pending.card is not None
+
+        # Unbind the group: both button and typed confirmations must now refuse (and not crash on plain Tool).
+        assert await chat_routing.unbind_chat("channel-lark", "oc_boundgroup1", pool=pool) is True
+        row = await db_cards.get(pending.card)
+        event = card_actions.Press("channel-lark", "ou_operator", f"{pending.card}:confirm", chat="oc_boundgroup1")
+        button_ans = await ops.press(row, event, "confirm")
+        assert button_ans.level == "error" and button_ans.later is None and ran == []
+
+        confirm_turn = Turn(channel="lark", chat="oc_boundgroup1", message_id="m-yes", sender="ou_operator", group=True,
+                            channel_id="channel-lark", envelope=envelope, speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(confirm_turn, binding="yes")
+        typed_ans = await ops.call(ops_service.CONFIRM_TOOL, {"confirmation_id": asked["confirmation_id"]}, binding="yes")
+        ops.end_turn(confirm_turn)
+        assert typed_ans["status"] == "error" and typed_ans["error"]["code"] == "forbidden" and ran == []
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_run_confirmed_refuses_when_operator_identity_changes_after_card_creation(monkeypatch):
+    """Defense-in-depth re-check in _run_confirmed refuses even after card claim if operator_sender_id changed."""
+    from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
+    from looper.agents.turn_context import SpeakerKind
+    from looper.db import system_settings
+
+    async def check(pool):
+        await seed_channel_configs(pool)
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", "channel-lark", "ou_operator")
+        await chat_routing.bind_chat("channel-lark", "oc_boundgroup1", "manager", pool=pool)
+        await system_settings.put_settings({card_actions.ENABLED_KEY: "true"}, pool=pool)
+        ran: list[bool] = []
+
+        async def run(_call):
+            ran.append(True)
+            return {"done": True}
+
+        async def escalate(_call):
+            return "apply sensitive operator change"
+
+        tool = RestrictedTool(
+            name="looper_group_probe", description="synthetic",
+            schema={"type": "object", "additionalProperties": False, "properties": {}}, risk=Risk.WRITE, run=run,
+            escalate=escalate, audience=Audience.OPERATOR, refusal="only the operator can do this")
+        ops = ops_service.ManagerOps(ops_service.Platform(bus=None, task_router=None), url="http://127.0.0.1:9",
+                                     tools=(tool, ops_service.CONFIRM))
+        envelope = MessageEnvelope.create(
+            source=channel_address("lark", "channel-lark"), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "do it", "channel_context": {
+                "sender_id": "ou_operator", "sender_kind": "person", "chat_id": "oc_boundgroup1",
+                "chat_type": "group", "message_id": "m-ask"}},
+            metadata={"explicit_chat_binding": True})
+        turn = Turn(channel="lark", chat="oc_boundgroup1", message_id="m-ask", sender="ou_operator", group=True,
+                    channel_id="channel-lark", envelope=envelope, speaker=SpeakerKind.OPERATOR)
+        ops.begin_turn(turn, binding="ask")
+        asked = await ops.call(tool.name, {}, binding="ask")
+        ops.end_turn(turn)
+        assert asked["status"] == "needs_confirmation"
+        token = ops._pending[turn.chat_key].card
+        assert token is not None
+
+        # Operator identity changes before the old operator presses the card button.
+        # Card allow-list and chat binding still pass, so _run_confirmed's re-check is the load-bearing guard.
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || jsonb_build_object('operator_sender_id', $2::text) "
+            "WHERE channel_id = $1", "channel-lark", "ou_other_operator")
+        row = await db_cards.get(token)
+        event = card_actions.Press("channel-lark", "ou_operator", f"{token}:confirm", chat="oc_boundgroup1")
+        answer = await ops.press(row, event, "confirm")
+        assert answer.later is not None
+        settled = await answer.later
+        assert ran == []
+        assert "没有执行" in settled.text
+        assert (await db_cards.get(token))["outcome"] == "error"
+
+    run_db(check, monkeypatch, timeout=40)
