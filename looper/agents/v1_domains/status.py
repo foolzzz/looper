@@ -37,6 +37,7 @@ _CHANNELS = _object({"web": _object({"channel": {"const": "web"}, "healthy": _BO
 _CHANNELS["additionalProperties"] = _object({
     "channel_id": _STR, "channel_type": _STR, "channel": _STR, "healthy": _BOOL,
     "active_conversations": _INT, "lark_cli_available": _BOOL, "transport": _STR,
+    "pending_sent_threads": _INT,
     "catchup": _object({"pending": _INT, "dropped": _INT, "windows": _array(_CATCHUP_WINDOW),
                         "unhandled": _array(_CATCHUP_RECORD)},
                         ["pending", "dropped", "windows"]),

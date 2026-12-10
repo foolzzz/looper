@@ -560,7 +560,8 @@ class Outbox:
         for future in self._waiters.values():
             future.cancel()
         self._waiters.clear()
-        self._waiter_reopen_max.clear()
+        if (reopen_max := getattr(self, '_waiter_reopen_max', None)) is not None:
+            reopen_max.clear()
 
     async def _wake_if_pending(self, call):
         row = await call()
@@ -969,7 +970,7 @@ class Outbox:
     async def _complete(self, row):
         current = await self._persist(lambda: self.db.get(row['id']))
         if current['state'] in {'sent', 'failed', 'uncertain'}:
-            max_reopens = self._waiter_reopen_max.pop(row['id'], NOTICE_MAX_REOPENS)
+            max_reopens = getattr(self, '_waiter_reopen_max', {}).pop(row['id'], NOTICE_MAX_REOPENS)
             is_telegram_notice = (
                 self.protocol == OutboundProtocol.TELEGRAM
                 and current.get('source') == OutboxSource.NOTICE
