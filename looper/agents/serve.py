@@ -1014,32 +1014,68 @@ async def _run_agent_system(
     runner_supervisor: RunnerSupervisor | None = None,
 ) -> None:
     """Own an opted-in or supplied runner, including when startup only partly completes."""
-    kwargs = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
-                  claude_bin=claude_bin, skip_backup=skip_backup)
+    kwargs: dict[str, Any] = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
+                                  claude_bin=claude_bin, skip_backup=skip_backup)
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
     sdk_manager = None
+    runner_setup_seconds: float | None = None
     try:
         if runner_supervisor is None:
-            from .runtimes import pi_runner, dsh_runner
+            want_pi = ops.pi_runtime == "runner"
+            want_dsh_runner = ops.dsh_runtime == "runner"
+            want_dsh_sdk = ops.dsh_runtime == "sdk"
+            if want_pi or want_dsh_runner or want_dsh_sdk:
+                from .runtimes import dsh_runner, pi_runner
+                from .runtimes.runner.node_probe import NodeProbe, probe_node_async
 
-            if ops.pi_runtime == "runner":
-                try:
-                    pi_executable = await pi_runner.configured_executable(ops.database_url)
-                except pi_runner.PiRuntimeConflict as exc:
-                    raise StartupCheckFailed(str(exc)) from exc
-                if supervisor := pi_runner.enable(runtime_root, pi_executable):
-                    supervisors.append(supervisor)
-            if ops.dsh_runtime == "runner":
-                if supervisor := dsh_runner.enable(runtime_root):
-                    supervisors.append(supervisor)
-            elif ops.dsh_runtime == "sdk":
-                from .runtimes.dsh_sdk import enable as enable_dsh_sdk
-                worker = ops.dsh_sdk_worker == "on"
-                if worker:
-                    # Every other role stays on the runner pool; only the Worker's runs take the sdk entry.
-                    if supervisor := dsh_runner.enable(runtime_root):
+                runner_started = time.monotonic()
+                logger.info("startup step: runner_supervisors")
+                want_dsh_worker_runner = want_dsh_sdk and ops.dsh_sdk_worker == "on"
+                need_node_probe = (
+                    (want_pi and pi_runner.enable is pi_runner._DEFAULT_ENABLE)
+                    or ((want_dsh_runner or want_dsh_worker_runner)
+                        and dsh_runner.enable is dsh_runner._DEFAULT_ENABLE)
+                )
+                pi_executable: str = pi_runner.PiRuntime.default_executable
+                shared_node: NodeProbe | None = None
+                if want_pi and need_node_probe:
+                    try:
+                        pi_executable, shared_node = await asyncio.gather(
+                            pi_runner.configured_executable(ops.database_url),
+                            probe_node_async(),
+                        )
+                    except pi_runner.PiRuntimeConflict as exc:
+                        raise StartupCheckFailed(str(exc)) from exc
+                elif want_pi:
+                    try:
+                        pi_executable = await pi_runner.configured_executable(ops.database_url)
+                    except pi_runner.PiRuntimeConflict as exc:
+                        raise StartupCheckFailed(str(exc)) from exc
+                elif need_node_probe:
+                    shared_node = await probe_node_async()
+
+                async def _enable_dsh() -> RunnerSupervisor | None:
+                    nonlocal sdk_manager
+                    if want_dsh_runner:
+                        return await dsh_runner.enable_async(runtime_root, node_probe=shared_node)
+                    from .runtimes.dsh_sdk import enable as enable_dsh_sdk
+                    worker = ops.dsh_sdk_worker == "on"
+                    sup = (await dsh_runner.enable_async(runtime_root, node_probe=shared_node)
+                           if worker else None)
+                    sdk_manager = await asyncio.to_thread(enable_dsh_sdk, runtime_root, worker=worker)
+                    return sup
+
+                tasks: list[Awaitable[RunnerSupervisor | None]] = []
+                if want_pi:
+                    tasks.append(pi_runner.enable_async(runtime_root, pi_executable, node_probe=shared_node))
+                if want_dsh_runner or want_dsh_sdk:
+                    tasks.append(_enable_dsh())
+                for supervisor in await asyncio.gather(*tasks):
+                    if supervisor is not None:
                         supervisors.append(supervisor)
-                sdk_manager = enable_dsh_sdk(runtime_root, worker=worker)
+                runner_setup_seconds = time.monotonic() - runner_started
+        if runner_setup_seconds is not None:
+            kwargs["runner_setup_seconds"] = runner_setup_seconds
         if not supervisors:
             await _run_agent_system_owned(**kwargs)
             return
@@ -1065,6 +1101,7 @@ async def _run_agent_system_owned(
     runner_supervisors: tuple[RunnerSupervisor, ...] = (),
     ownership: contextlib.AsyncExitStack | None = None,
     exit_now: Callable[[int], Any] = os._exit,
+    runner_setup_seconds: float | None = None,
 ) -> None:
     """Start the full agent system with the ops settings ``ops`` and run until interrupted."""
 
@@ -1079,7 +1116,8 @@ async def _run_agent_system_owned(
         await _run_agent_system_watched(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
                                         claude_bin=claude_bin, skip_backup=skip_backup,
                                         runner_supervisors=runner_supervisors, ownership=ownership,
-                                        exit_now=exit_now, loop_watch=loop_watch)
+                                        exit_now=exit_now, loop_watch=loop_watch,
+                                        runner_setup_seconds=runner_setup_seconds)
     finally:
         # Startup loads process-wide routing settings; keep later serves independent, even after a failed start.
         lanes_settings.set_enabled(previous_lanes)
@@ -1092,7 +1130,7 @@ async def _run_agent_system_watched(
     *, ops: OpsConfig, runtime_root: Path, work_dir: Path, claude_bin: str,
     skip_backup: bool, runner_supervisors: tuple[RunnerSupervisor, ...],
     ownership: contextlib.AsyncExitStack | None, exit_now: Callable[[int], Any],
-    loop_watch: LoopWatch,
+    loop_watch: LoopWatch, runner_setup_seconds: float | None = None,
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
@@ -1111,6 +1149,9 @@ async def _run_agent_system_watched(
     git_confinement.serving()
     from .. import _PROCESS_STARTED_AT
     startup = _StartupSteps(_PROCESS_STARTED_AT)
+    if runner_setup_seconds is not None:
+        startup.steps["imports"] = max(0.0, startup.steps["imports"] - runner_setup_seconds)
+        startup.steps["runner_supervisors"] = runner_setup_seconds
     manager_work_base: Path | None = None
     if ops.manager_work_dir:
         try:
@@ -1407,22 +1448,23 @@ async def _run_agent_system_watched(
             logger.info("control plane epoch=%d", epoch)
         with startup.measure("settings"):
             try:
-                await scheduler_settings.load()
-                await waits.load()
-                await chat_settings.load()
-                from . import lanes_settings, session_tools_settings
-                await lanes_settings.load()
-                await session_tools_settings.load()
-                from . import task_conversations_settings
-                await task_conversations_settings.load()
-                await git_confinement.load()
+                from . import lanes_settings, session_tools_settings, task_conversations_settings
+                from .channels import down_alert_settings
+                await asyncio.gather(
+                    scheduler_settings.load(),
+                    waits.load(),
+                    chat_settings.load(),
+                    lanes_settings.load(),
+                    session_tools_settings.load(),
+                    task_conversations_settings.load(),
+                    git_confinement.load(),
+                    admission.initialize(),
+                    host_admission.initialize(),
+                    persona.load(),
+                    down_alert_settings.load(),
+                )
                 await git_confinement.load_profile_denies(runtime_root, ops.path)
                 await git_confinement.report_unconfined()
-                await admission.initialize()
-                await host_admission.initialize()
-                await persona.load()
-                from .channels import down_alert_settings
-                await down_alert_settings.load()
             except ValueError as exc:
                 raise StartupCheckFailed(str(exc)) from None
 
