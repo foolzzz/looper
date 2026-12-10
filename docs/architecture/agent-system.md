@@ -11072,6 +11072,8 @@ normal startup once the database answers. All data paths:
 | `channel_configs` | Telegram/Lark settings, one row per bot (top-level `bound_chats_only BOOLEAN NOT NULL DEFAULT false`, separate from JSON settings and preserved by ordinary config import; `manager_id`, fixed when the bot is added; the built-in rows belong to the default Manager; a trigger refuses to delete a Manager that has bots; `channel_bot_seq` numbers the added `channel-<type>-<n>` rows; enabled flag, Telegram's token env var name, Lark's lark-cli `profile`, the sender allowlist, and for Lark the app it was made for) |
 | `task_user_gate_posts`, `task_user_gate_messages` | Each also has `channel_id`, the bot a gate message was posted through or received from. The bridge upgrade removed `UNIQUE (channel, chat, external_id)` on gate posts. There is no downgrade that puts it back |
 | `manager_chat_bindings` | Explicit `(channel_id, chat_id)` → `manager_id` bindings with `created_at`, nullable `default_scope` (NULL means `chat_only`), `legacy_allowed` (true only for bindings present at migration) and nullable display-only `suggested_scope`; rebinding to another Manager clears both scope fields, resets `legacy_allowed` to false and deletes principal overrides in the same transaction. Bot deletion cascades, Manager deletion requires unbinding under the same Manager row lock; off but nondeleted targets are allowed |
+| `chat_binding_managers` | Secondary Managers attached to a bound `(channel_id, chat_id)` capability pool (up to 7 alongside the primary Manager), with `access_scope` (`all_admitted` or `operator_only`), `priority` (`0..1000`), and `created_at`; cascades on binding delete and blocks Manager deletion via `RESTRICT` + `delete_manager` `has_bindings` guard |
+| `chat_message_routes` | Restart-safe route ledger keyed by `(channel_id, message_id)` storing `chat_id`, `manager_id`, `direction` (`inbound` or `outbound`), `route_layer`, optional `thread_id`, and `created_at` (with 30-day TTL pruning) for L1 reply and thread affinity |
 | `capability_sets` | Capability-set identities with `name`, `builtin`, `current_version` and nullable `deleted_at`; initially seeds `chat_only`, `full` and `legacy` |
 | `capability_set_versions` | Immutable capability-item JSON versions keyed by `(set_id, version)` with `created_at`; a CHECK requires shell in `full` and `legacy` and rejects it in every other set |
 | `binding_principal_scopes` | Per-sender scope overrides keyed by `(channel_id, chat_id, sender_id)`, with shared `principal_id`, `principal_kind` (`person` or `bot`), `scope_id` and `created_at`; rejects `full` and `legacy`, and binding deletion cascades to the overrides |
@@ -12395,6 +12397,34 @@ Previous binaries ignore the column and refuse these senders. An explicit bindin
 unless `bound_chats_only` is true (default false). Then new unbound ingress, including
 Telegram local commands and native `/stop`, causes no turn, reply, reaction or
 status. Explicitly binding to the owner admits it using the unsuffixed identity.
+
+**Multi-Manager chat capability pools & L1–L4 hybrid routing.** A bound native chat may
+attach up to 7 additional Managers via `pool_managers` on `manager_chat_bindings.put`
+(stored in `chat_binding_managers`), each tagged with `access_scope` (`all_admitted` or
+`operator_only`) and `priority`. Each Manager (including the default Manager) may declare
+globally unique `routing_aliases` (up to 12 tokens) and a single-line `routing_hint` (up
+to 300 chars). Single-manager bindings keep their existing 0 ms path unchanged. When a
+chat has multiple Managers, ingress enforces hard `operator_only` filtering via
+`operator_identity` before running the four-layer pipeline:
+- **L2 (`explicit_tag`):** leading `#alias` or `/as <alias>` overrides thread affinity and
+  strips the directive prefix.
+- **L1 (`thread_affinity`):** reply/root/thread lookups in `chat_message_routes` (both
+  inbound messages and outbound bot replies) followed by `task_user_gates` task ownership
+  keep multi-turn threads pinned to the same Manager across restarts.
+- **`/stop` fast-path (`stop_active`):** routes directly to an active eligible Manager
+  without invoking the LLM router.
+- **L3 (`single_pool`):** when filtering leaves one eligible Manager, routes directly in
+  0 ms.
+- **L4 (`intent_router`):** invokes the RFC 0001-compliant, tool-less `chat_router` model
+  use (`looper/agents/chat_router_role.py`, default `claude-code/haiku-5-5`, configurable
+  via `model_uses.set` and **Settings → Model uses**) with fenced untrusted message input,
+  strictly validating the returned candidate ID and failing open to the binding's primary
+  Manager (`fallback_default`) on timeout, disablement, or error.
+
+Outbound Manager replies in multi-manager chats are attributed with a `【<Manager Name>】`
+prefix and recorded in `chat_message_routes` so subsequent replies hit L1 in 0 ms.
+Chat scope checks (`scope_config`) and scope reconciliation apply uniformly across the
+primary Manager and every secondary pool Manager.
 Bindings and policy share a committed registry snapshot; ordinary text never falls
 back to another Manager. Already admitted turns retain their destination, thread
 and correlation, and existing tasks retain their Manager and stored bot/chat for

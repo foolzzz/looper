@@ -30,6 +30,10 @@ _MANAGER_FIELDS = {
                           "description": "With task_scope projects: the ids of the projects this Manager works in."},
     "task_policy": _enum("free", "templates_only"), "enabled": _BOOL,
     "idle_timeout_seconds": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 60, "maximum": 86400}]},
+    "routing_aliases": {"type": "array", "items": _ID, "maxItems": 12,
+                        "description": "Short unique aliases for explicit #alias or /as <alias> routing."},
+    "routing_hint": {"type": "string", "maxLength": 300,
+                     "description": "Single-line routing hint describing which messages this Manager handles."},
 }
 _VIEW_FIELDS = {
     "id": _STR, **_MANAGER_FIELDS, "builtin": _BOOL, "profile_name": _NULL_STR,

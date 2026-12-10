@@ -415,7 +415,7 @@ def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch)
 
 def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
     assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {
-        "outbound_check", "consult", "manager.background", "gate",
+        "outbound_check", "consult", "manager.background", "gate", "chat_router",
     }
 
     async def check(pool) -> None:
@@ -623,7 +623,7 @@ print("1.5.25")
         **{key: ["runtime_lacks_no_tools"] for key in (
             "processor.subscription", "processor.extraction", "processor.intent_recognition",
             "processor.leads_backfill", "leads_check", "advisor", "advice_check",
-            "outbound_check", "memory_draft", "memory_retro")},
+            "outbound_check", "memory_draft", "memory_retro", "chat_router")},
     }
 
     async def check(pool):
