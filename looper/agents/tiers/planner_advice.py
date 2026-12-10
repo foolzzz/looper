@@ -136,8 +136,8 @@ def checkpoint_message(label: str, number: int, plan_view: str, local: str, spen
 
 
 def ladder_message(label: str, number: int, plan_view: str, local: str, spend: AdviceBudget,
-                   signatures: Sequence[str]) -> str:
-    return "\n".join([
+                   signatures: Sequence[str], missed_messages: Sequence[str] = ()) -> str:
+    lines = [
         f"[DECISION] Step {label} (step {number}) hit repeated required-check failure(s) "
         f"({', '.join(signatures)}): the escalation ladder requires asking the advisor before the next retry (advise).",
         "",
@@ -145,12 +145,17 @@ def ladder_message(label: str, number: int, plan_view: str, local: str, spend: A
         "",
         "Local material for your request (it stays here; restate it, do not copy it):",
         local,
+    ]
+    if missed_messages:
+        lines += ["", *missed_messages]
+    lines += [
         "",
         spend.line(),
         "",
         "Allowed decisions now: advise.",
         "Reply with the DECISION JSON.",
-    ])
+    ]
+    return "\n".join(lines)
 
 
 def returned_message(kind: str, problems: Sequence[str], returns_left: int, allowed: str = "",

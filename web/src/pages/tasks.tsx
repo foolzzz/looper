@@ -262,7 +262,7 @@ function withOlder(newest: TaskInfo[], current: TaskInfo[]): TaskInfo[] {
 }
 
 function isTaskStillActiveError(err: unknown): boolean {
-  return err instanceof V1Error && err.status === 400 && /stop the task before deleting/i.test(err.message);
+  return err instanceof V1Error && err.code === "task_active";
 }
 
 export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {

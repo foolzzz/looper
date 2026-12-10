@@ -130,9 +130,9 @@ async def latest_ladder_level(task_id: str, step_id: str, *, pool=None) -> str |
     return await _observe(step_attempts.latest_ladder_level, task_id, step_id, pool=pool)
 
 
-async def last_attempt_cost(task_id: str, step_id: str, *, pool=None) -> float:
+async def last_attempt_cost(task_id: str, step_id: str, *, pool=None) -> float | None:
     cost = await _observe(step_attempts.last_attempt_cost, task_id, step_id, pool=pool)
-    return float(cost) if cost is not None else 0.0
+    return float(cost) if cost is not None else None
 
 
 async def current_attempt(task_id: str, step_key: str, run_no: int | None = None, *, pool=None) -> int | None:

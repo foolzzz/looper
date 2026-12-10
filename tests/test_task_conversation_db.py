@@ -31,8 +31,8 @@ from tests.test_operator_auth import TOKEN, _request
 PREFIX = "/api/v1/operator_chat/"
 # Hash of /operator_chat/* paths plus the component schemas those paths $ref, excluding ErrorCode, after stripping.
 # Recompute by hashing that same selection from main's document with nothing stripped; the two hashes must match.
-# The error envelope schema is reached through these paths: its typed details (reason, reasons, affected_uses) changed the hash.
-PRE_CARD_DOCUMENT = "a1b046e7c33f30b7633901090956305103b3461721a40e39c914358e1fc3cf8e"
+# The error envelope schema is reached through these paths: its typed details (reason, reasons, affected_uses, current_run_no) changed the hash.
+PRE_CARD_DOCUMENT = "bcd5690a065998b248cd1448aa630549c00df791652ada933db39644f489fbf5"
 BACKGROUND_REPLY = "这个命令要等「交给后台」上线后才能用"
 START_REPLY = "请用上方的「开始」按钮启动任务"
 LATER_CONTROL_REPLY = "此控制将在后续步骤提供"

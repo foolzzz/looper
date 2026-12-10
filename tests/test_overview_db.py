@@ -334,11 +334,36 @@ def test_a_planning_or_verifying_task_is_active_for_the_sidebar_and_the_delete_g
             "planning": "in_progress", "verifying": "in_progress", "executing": "in_progress", "pending": "in_progress",
             "init": "ready", "completed": "completed"}
 
-        from tests.test_continue_at_cap_db import _call
+        from looper.agents import api_v1
+        from looper.agents.ops.clients import ClientOps
+        from tests.test_continue_at_cap_db import _Writer, _call
+
+        async def _raw_delete(server: AgentHTTPServer, task_id: str) -> tuple[int, dict[str, Any]]:
+            writer = _Writer()
+            server._client_ops = ClientOps(SimpleNamespace())
+            await server._handle_v1("POST", "/api/v1/tasks/delete", {}, {},
+                                    json.dumps({"task_id": task_id}).encode(), writer, api_v1.OPERATOR)
+            head, _, payload = writer.data.partition(b"\r\n\r\n")
+            return int(head.split()[1]), json.loads(payload)
 
         status, body = await _call(_server(), "POST", "/api/v1/tasks/delete", {"task_id": "planning"})
         assert status == 400 and "stop the task before deleting" in body["error"]
+        raw_status, raw_body = await _raw_delete(_server(), "planning")
+        assert raw_status == 400 and raw_body["error"]["code"] == "task_active"
         assert await pool.fetchval("SELECT count(*) FROM tasks WHERE id = 'planning'") == 1
+
+        # A stopped task whose Planner is still tearing down (has_planner=True) is also refused with task_active.
+        await pool.execute("INSERT INTO tasks (id, requirement, project_id, status) VALUES ('stopping-teardown', 'x', $1, 'stopped')",
+                           project["id"])
+        teardown_server = _server()
+        teardown_server._task_router = SimpleNamespace(
+            has_planner=lambda tid: tid == "stopping-teardown",
+            forget_task=lambda _: None,
+            list_planners=lambda: [],
+        )
+        raw_status, raw_body = await _raw_delete(teardown_server, "stopping-teardown")
+        assert raw_status == 400 and raw_body["error"]["code"] == "task_active"
+        assert await pool.fetchval("SELECT count(*) FROM tasks WHERE id = 'stopping-teardown'") == 1
 
     run_db(test, monkeypatch)
 
