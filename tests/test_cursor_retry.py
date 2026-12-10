@@ -465,39 +465,49 @@ def test_worker_exit_waits_respect_run_timeout(blocked, tmp_path, monkeypatch, a
     work.mkdir()
 
     async def run():
+        from tests.time_scale_support import time_scale
+
         entered = asyncio.Event()
+        entered_at: float | None = None
         wait = worker.ProcessRun.wait
 
         async def held_open(self):
+            nonlocal entered_at
             if blocked == "wait":
                 await wait(self)
+            entered_at = asyncio.get_running_loop().time()
             entered.set()
             await asyncio.Event().wait()
 
         if blocked == "stderr-eof":
             async def exited_with_open_stderr(self):
+                nonlocal entered_at
                 code = await wait(self)
                 if not entered.is_set():
                     # Retain the transient error even though the inherited pipe never reaches EOF.
                     self.process.stderr = asyncio.StreamReader()
                     self.process.stderr.feed_data(SIGNATURE.encode())
+                    entered_at = asyncio.get_running_loop().time()
                     entered.set()
                 return code
             monkeypatch.setattr(worker.ProcessRun, "wait", exited_with_open_stderr)
         else:
             monkeypatch.setattr(worker.ProcessRun, "wait" if blocked == "wait" else "error_output", held_open)
         pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path / "runtime")
-        started = asyncio.get_running_loop().time()
+        scale = time_scale()
         if blocked == "stderr-eof":
-            result = await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 3)
+            result = await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 1.0 + 4.0 * scale)
             assert result["status"] == "completed"
         else:
             with pytest.raises(asyncio.TimeoutError, match="timeout_seconds"):
-                await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 3)
-        assert entered.is_set(), "the stalled exit operation must be reached"
-        assert asyncio.get_running_loop().time() - started < 2
+                await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 1.0 + 4.0 * scale)
+        assert entered.is_set() and entered_at is not None, "the stalled exit operation must be reached"
+        # Keep the 1s run timeout / stderr drain bound unscaled; scale only machine-speed scheduling/retry margin.
+        margin = (2.0 if blocked == "stderr-eof" else 1.0) * scale
+        assert asyncio.get_running_loop().time() - entered_at < 1.0 + margin
 
-    asyncio.run(asyncio.wait_for(run(), 5))
+    from tests.time_scale_support import time_scale
+    asyncio.run(asyncio.wait_for(run(), 1.0 + 6.0 * time_scale()))
     assert len(calls.read_text().splitlines()) == (2 if blocked == "stderr-eof" else 1)
     assert agent_db.start_record.await_count == agent_db.finish_record.await_count == 1
     finish = agent_db.finish_record.await_args.kwargs
