@@ -30,6 +30,7 @@ from ..runtimes import InProcessTools, ReadOnly, RuntimeUnsupported
 from ..runtimes.runner.bridge import RpcFailure
 from ..runtimes.runner.protocol import ProtocolError as RunnerProtocolError
 from ..user_gates import GateState, MessageRole, conclusion_text, resolved
+from . import manager_routing
 from .plan_view import render as render_plan_view
 from .planner_protocol import (
     ChatAction,
@@ -285,10 +286,20 @@ async def ask_gate(
     process = _Process(command, signature, system_prompt, launch)
     last_record_id: int | None = None
     limit = settings.timeout_seconds
+    slot_cm: Any = None
 
     async def _one_gate_turn(turn_text: str) -> str:
-        nonlocal last_record_id
+        nonlocal last_record_id, slot_cm
         if not side_claude.started:
+            if slot_cm is None:
+                from .manager import TurnFailed
+
+                cm = manager_routing.pool.side_run_slot(side_label)
+                try:
+                    await cm.__aenter__()
+                except TurnFailed as exc:
+                    raise PlannerTurnError(f"gate side-run could not acquire a resident slot: {exc.error}") from None
+                slot_cm = cm
             try:
                 async with asyncio.timeout(_START_TIMEOUT_SEC):
                     await side_claude.start(
@@ -430,3 +441,6 @@ async def ask_gate(
         except Exception:
             logger.warning("planner %s: could not stop gate side-run session %s", planner.agent_id, side_label,
                            exc_info=True)
+        finally:
+            if slot_cm is not None:
+                await slot_cm.__aexit__(None, None, None)

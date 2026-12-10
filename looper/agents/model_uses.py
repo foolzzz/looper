@@ -62,6 +62,7 @@ class Follows(str, Enum):
     PREVIOUS_SESSION = "previous_session"
     SEAT = "seat"
     PLANNER = "planner"
+    ACTIVE_PROFILE_CATALOG = "active_profile_catalog"
 
 
 class SettingScope(str, Enum):
@@ -73,6 +74,7 @@ class SettingScope(str, Enum):
 class EditReason(str, Enum):
     FOLLOWS_OTHER_USE = "follows_other_use"
     REQUIRES_PREVIOUS_SESSION_AUTHOR = "requires_previous_session_author"
+    CATALOG_BOUND = "catalog_bound"
 
 
 class SideEffect(str, Enum):
@@ -130,6 +132,8 @@ class ModelUse:
     def edit_reason(self) -> EditReason | None:
         if self.follows is Follows.PREVIOUS_SESSION:
             return EditReason.REQUIRES_PREVIOUS_SESSION_AUTHOR
+        if self.follows is Follows.ACTIVE_PROFILE_CATALOG:
+            return EditReason.CATALOG_BOUND
         if self.setting_scope is SettingScope.FOLLOW:
             return EditReason.FOLLOWS_OTHER_USE
         return None
@@ -153,10 +157,11 @@ def _use(
                     no_default, independent)
 
 
-# The initial entries. Processor purposes share one role layer; they are four rows, not four settings.
-# ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a profile only
-# when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the manager's global
-# profile, which a session starts from, and says that it follows the previous session.
+# The initial entries. Each processor purpose supports an independent per-use pin (falling back to the processor
+# role layer when unset). ``consult`` uses the worker's layer sequence (the same sequence a reviewer has) and shows a
+# profile only when the worker and reviewer global profiles are the same. ``manager.handoff`` shows the manager's
+# global profile, which a session starts from, and says that it follows the previous session. ``background_model``
+# surfaces the active profile's ``CatalogModel.background_model`` used for runtime-internal side requests.
 CONSULT = _use(
     "consult", AgentType.WORKER, Group.TASK_EXECUTION,
     "A read-only question answered as the worker or reviewer seat it follows.",
@@ -174,6 +179,9 @@ REGISTRY: tuple[ModelUse, ...] = (
     _use("manager.handoff", AgentType.MANAGER, Group.CONVERSATION,
          "The turn the current manager session writes before it switches to another profile.",
          Requirement.RESIDENT_SESSION, follows=Follows.PREVIOUS_SESSION),
+    _use("background_model", AgentType.MANAGER, Group.CONVERSATION,
+         "Runtime-internal side requests (titles, summaries, quick subagents), bound to the active profile's CatalogModel.background_model.",
+         follows=Follows.ACTIVE_PROFILE_CATALOG),
     _use("chat_router", AgentType.CHAT_ROUTER, Group.CONVERSATION,
          "Routes an ambiguous multi-manager chat message with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
@@ -193,19 +201,19 @@ REGISTRY: tuple[ModelUse, ...] = (
     _use("processor.subscription", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Reads a subscription's new messages with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,), independent=True),
     _use("processor.extraction", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Extracts leads from messages with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,), independent=True),
     _use("processor.intent_recognition", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Classifies intent in messages with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,), independent=True),
     _use("processor.leads_backfill", AgentType.PROCESSOR, Group.MESSAGE_PROCESSING,
          "Backfills leads from older messages with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
-         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,)),
+         side_effects=(SideEffect.INVALIDATES_SUBSCRIPTIONS,), independent=True),
     _use("leads_check", AgentType.LEADS_CHECK, Group.MESSAGE_PROCESSING,
          "Checks what an extraction found, with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED,
@@ -223,8 +231,8 @@ REGISTRY: tuple[ModelUse, ...] = (
          "Drafts a memory note in a private run, with no tools.",
          Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
     _use("memory_retro", AgentType.MEMORY_RETRO, Group.MEMORY,
-         "Reviews memories in a private run. It has no built-in profile.",
-         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED, no_default=True),
+         "Reviews memories in a private run, with no tools.",
+         Requirement.NO_TOOLS, Requirement.NOT_GATEWAY_TRANSLATED),
     _use("gate", AgentType.PLANNER, Group.TASK_EXECUTION,
          "The planner turn that answers a gate.",
          Requirement.RESIDENT_SESSION,
@@ -232,6 +240,12 @@ REGISTRY: tuple[ModelUse, ...] = (
 )
 
 SIDE_RUN_USES = frozenset({"manager.background", "gate"})
+PROCESSOR_USES = frozenset({
+    "processor.subscription",
+    "processor.extraction",
+    "processor.intent_recognition",
+    "processor.leads_backfill",
+})
 
 
 def chain_layers(role: AgentType) -> tuple[Layer, ...]:
@@ -262,10 +276,8 @@ def counted_roles(use: ModelUse) -> tuple[AgentType, ...]:
     return (use.role,)
 
 
-# The legacy direct Task Manager inherits its profile's prompt mode with role=None.
-LAUNCH_ROLES: Mapping[str, frozenset[AgentType | None]] = MappingProxyType({
-    **{use.id: frozenset((*counted_roles(use), None) if use.role is AgentType.TASK_MANAGER
-                        else counted_roles(use)) for use in REGISTRY},
+LAUNCH_ROLES: Mapping[str, frozenset[AgentType]] = MappingProxyType({
+    **{use.id: frozenset(counted_roles(use)) for use in REGISTRY},
     # Diagnostics and prompt preview never execute these launches.
     "processor.profile_check": frozenset(use.role for use in REGISTRY if use.group is Group.MESSAGE_PROCESSING),
     "prompt_preview": frozenset(use.role for use in REGISTRY),
@@ -643,6 +655,16 @@ def _stated_problem(use: ModelUse, *loaded: AgentSettings,
     return _incompatibility_problem(use, loaded[0], present=present)
 
 
+def _catalog_background_model(profile: AgentProfile) -> str:
+    """The runtime side-request model bound to ``profile``'s catalog row, or ``profile.model`` when unset."""
+    if isinstance(profile, ResolvedAgentProfile) and profile.resolved_model.model.background_model:
+        return profile.resolved_model.model.background_model
+    entry = profile.provider.catalog_model(profile.model)
+    if entry is not None and entry.background_model:
+        return entry.background_model
+    return profile.model if isinstance(profile.model, str) else str(profile.model)
+
+
 def _effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings], *,
                present: frozenset[str] | None = None,
                ) -> tuple[dict[str, Any] | None, str | None, str | None]:
@@ -654,6 +676,11 @@ def _effective(use: ModelUse, settings: Mapping[AgentType, AgentSettings], *,
         layer = _global_layer(worker) if worker.profile_source == reviewer.profile_source else None
         problem = _stated_problem(use, worker, reviewer, present=present)
         return _profile_view(worker), layer, problem
+    if use.follows is Follows.ACTIVE_PROFILE_CATALOG:
+        chosen = settings[use.role]
+        view = {**_profile_view(chosen), "model": _catalog_background_model(chosen.profile)}
+        problem = _stated_problem(use, chosen, present=present)
+        return view, _global_layer(chosen), problem
     chosen = settings[use.role]
     problem = _stated_problem(use, chosen, present=present)
     return _profile_view(chosen), _global_layer(chosen), problem

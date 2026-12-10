@@ -882,7 +882,8 @@ async def _check_processor_runs(schedule_id: str) -> None:
     stored = await db_schedules.get_schedule(schedule_id)
     if stored is None or stored["kind"] != Kind.SUBSCRIPTION.value:
         return
-    if problem := (await processor.chosen_profile(stored["project_id"], schedule_id))["problem"]:
+    if problem := (await processor.chosen_profile(
+            stored["project_id"], schedule_id, use_id=subscriptions.subscription_use_id(stored.get("subscription"))))["problem"]:
         raise RequestError(HTTP_409, f"the subscription's processor cannot run: {problem}")
 
 

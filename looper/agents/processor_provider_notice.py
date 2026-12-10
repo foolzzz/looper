@@ -38,7 +38,7 @@ async def _subscriptions(project_id: str | None, schedule_id: str | None) -> lis
     rows = await db_connection.get_pool().fetch(
         """
         SELECT s.id, s.name, s.project_id, sub.max_events, sub.max_age_minutes, sub.cursor_seq, sub.source_id,
-               sub."window" AS window_mode
+               sub."window" AS window_mode, sub.output_kind
         FROM schedules s JOIN subscriptions sub ON sub.schedule_id = s.id
         WHERE s.kind = 'subscription' AND s.enabled
           AND ($1::text IS NULL OR s.project_id = $1) AND ($2::text IS NULL OR s.id = $2)
@@ -49,8 +49,9 @@ async def _subscriptions(project_id: str | None, schedule_id: str | None) -> lis
 
 async def _provider(row: Mapping[str, Any]) -> Provider:
     try:
+        use_id = "processor.subscription" if row.get("output_kind", "push") == "push" else "processor.extraction"
         settings = await load_agent_settings(AgentType.PROCESSOR, row["project_id"], schedule_id=row["id"],
-                                             wait=False)
+                                             wait=False, use_id=use_id)
     except Exception:
         logger.warning("cannot read the processor's profile of subscription %s", row["id"], exc_info=True)
         return None
