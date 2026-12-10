@@ -1995,3 +1995,136 @@ def test_pending_sent_threads_age_pruning_migration_and_healthcheck(tmp_path: Pa
             await inbox.close()
 
     asyncio.run(main())
+
+
+def test_queued_non_fast_stop_and_catchup_stop_do_not_drop_queued_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+    from looper.agents.channels.chat_routing import ManagerRouteInfo, PoolMember, RouteAction, RouteDecision
+    from looper.agents.channels.lark import _HistoryTime
+    from looper.agents.channels.lark_cli import RECEIVE_EVENT
+
+    async def _noop_observe(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("looper.agents.channels.lark.observe_chat", _noop_observe)
+
+    async def main() -> None:
+        timeout = 2 * time_scale()
+        # (a) A non-fast /stop ("@Alpha /stop" in a multi-manager chat, which is not recognized as fast-stop
+        # until resolve_message_route strips "@Alpha") followed by a newer message queued before it finishes
+        # must NOT bump _chat_stop_gen or drop the newer message.
+        first_started, release_first = asyncio.Event(), asyncio.Event()
+        probe_published = asyncio.Event()
+        incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        transport = StubTransport()
+
+        async def download(message_id: str, ref: Any, part: Path, *, max_bytes: int) -> None:
+            if message_id == "om_stop_with_img":
+                first_started.set()
+                await release_first.wait()
+            part.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        async def events() -> AsyncIterator[dict[str, Any]]:
+            while (item := await incoming.get()) is not None:
+                yield item
+
+        transport.download = download
+        transport.events = events  # type: ignore[method-assign]
+        adapter = _adapter(tmp_path, transport)
+        bus = MessageBus(runtime_root=tmp_path)
+        adapter._bus = bus
+        adapter._running = True
+        bus.subscribe_topic(
+            MessageType.USER_MESSAGE,
+            lambda env: probe_published.set() if env.payload["channel_context"]["message_id"] == "om_probe" else None,
+        )
+        consumer = asyncio.create_task(adapter._run_event_consumer())
+        try:
+            adapter._resolve_chat = lambda cid, chat_id: RouteDecision(
+                RouteAction.ADMIT, "manager-alpha", explicit=True,
+                pool=(PoolMember("manager-alpha"), PoolMember("manager-beta")),
+            ) if chat_id == "oc_mm" else RouteDecision(RouteAction.ADMIT, "manager")
+
+            async def _load_mgrs(ids: Any) -> dict[str, ManagerRouteInfo]:
+                return {
+                    "manager-alpha": ManagerRouteInfo(id="manager-alpha", name="Alpha"),
+                    "manager-beta": ManagerRouteInfo(id="manager-beta", name="Beta"),
+                }
+
+            async def _return_none(*args: Any, **kwargs: Any) -> None:
+                return None
+
+            async def _return_operator(*args: Any, **kwargs: Any) -> str:
+                return OPEN_ID
+
+            adapter._manager_info_loader = _load_mgrs
+            adapter._manager_running = lambda _: True
+            adapter._operator_id_loader = _return_operator
+            adapter._route_lookup = _return_none
+            adapter._gate_lookup = _return_none
+            adapter._router_runner = _return_none
+            adapter._route_recorder = _return_none
+
+            # Queue slow image -> non-fast "@Alpha /stop" -> newer message "om_after" in oc_mm.
+            await incoming.put(_event(
+                chat_id="oc_mm", message_id="om_stop_with_img", message_type="image", content="[Image: img_1]",
+            ))
+            await asyncio.wait_for(first_started.wait(), timeout)
+            await incoming.put(_event(chat_id="oc_mm", message_id="om_nonfast_stop", content="@Alpha /stop"))
+            await incoming.put(_event(chat_id="oc_mm", message_id="om_after", content="@Alpha follow up"))
+            await incoming.put(_event(chat_id="oc_probe", message_id="om_probe", content="probe"))
+            await asyncio.wait_for(probe_published.wait(), timeout)
+
+            # (b) While oc_mm has queued messages, a catchup /stop replayed via _handle_lark_event
+            # must NOT bump _chat_stop_gen or drop the queued live messages.
+            catchup_stop = {
+                "type": RECEIVE_EVENT,
+                "chat_id": "oc_mm",
+                "chat_type": "p2p",
+                "message_id": "om_catchup_stop",
+                "message_type": "text",
+                "sender_id": OPEN_ID,
+                "sender_type": "user",
+                "content": "/stop",
+                "_catchup_created_at": _HistoryTime(_time.time()),
+            }
+            assert await adapter._handle_lark_event(catchup_stop) == "handled"
+            assert adapter._chat_stop_gen.get("oc_mm", 0) == 0
+
+            release_first.set()
+            await incoming.put(None)
+            await asyncio.wait_for(consumer, timeout)
+            ids = [m.payload["channel_context"]["message_id"] for m in bus.journal.undelivered()]
+            assert ids == ["om_probe", "om_catchup_stop", "om_stop_with_img", "om_nonfast_stop", "om_after"]
+            assert adapter._chat_stop_gen.get("oc_mm", 0) == 0
+        finally:
+            release_first.set()
+            await incoming.put(None)
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+            await adapter.stop()
+            await bus.shutdown()
+
+    asyncio.run(main())
+
+
+def test_cli_transport_user_id_send_captures_chat_id_without_return_id_or_inbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from looper.agents.channels import lark_cli
+
+    async def fake_run_json(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "data": {"message_id": "om_cli_u1", "chat_id": "oc_dm_cli"}}
+
+    monkeypatch.setattr(lark_cli, "run_json", fake_run_json)
+
+    async def main() -> None:
+        transport = CliTransport()
+        assert transport.thread_inbox is None and transport.on_thread_activity is None
+        res = await transport.send(user_id="ou_user_cli", text="hello", return_id=False)
+        assert res is None
+        assert transport.user_chat_id("ou_user_cli") == "oc_dm_cli"
+
+    asyncio.run(main())

@@ -593,6 +593,13 @@ class LarkChannelAdapter(ChannelAdapter):
             self._inbox = None
         logger.info("%s adapter stopped", self.channel_id)
 
+    def _bump_chat_stop_gen(self, chat_id: str) -> int:
+        gen = self._chat_stop_gen.pop(chat_id, 0) + 1
+        self._chat_stop_gen[chat_id] = gen
+        while len(self._chat_stop_gen) > _CHAT_ACTIVITY_KEPT:
+            del self._chat_stop_gen[next(iter(self._chat_stop_gen))]
+        return gen
+
     def _note_chat_activity(self, chat_id: str | None) -> None:
         """Record a non-status inbound or outbound message in ``chat_id``."""
         if not chat_id:
@@ -2117,18 +2124,20 @@ class LarkChannelAdapter(ChannelAdapter):
                 raise
             except Exception:
                 logger.debug("%s: skipping an invalid event", self.channel_id, exc_info=True)
-            finally:
-                if current is not None:
-                    stopped_tasks.discard(current)
-                    if chat_tails.get(chat_key) is current:
-                        del chat_tails[chat_key]
-                    entries = chat_tasks.get(chat_key)
-                    if entries is not None:
-                        remaining = [(gen, task) for gen, task in entries if task is not current]
-                        if remaining:
-                            chat_tasks[chat_key] = remaining
-                        else:
-                            chat_tasks.pop(chat_key, None)
+
+        def _cleanup_queued(done_task: asyncio.Task[Any], key: str) -> None:
+            self._ingress_tasks.discard(done_task)
+            stopped_tasks.discard(done_task)
+            if chat_tails.get(key) is done_task:
+                del chat_tails[key]
+            entries = chat_tasks.get(key)
+            if entries is not None:
+                remaining = [(gen, t) for gen, t in entries if t is not done_task]
+                if remaining:
+                    chat_tasks[key] = remaining
+                else:
+                    chat_tasks.pop(key, None)
+            queue_slots.release()
 
         try:
             async for event in events:
@@ -2142,7 +2151,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     chat_key = raw_chat if isinstance(raw_chat, str) else ""
                     if not oversized and self._is_fast_stop_event(event):
                         gen_before = self._chat_stop_gen.get(chat_key, 0) if chat_key else 0
-                        outcome = await self._handle_lark_event(event)
+                        outcome = await self._handle_lark_event(event, bump_stop_gen=True)
                         if outcome == "handled" and chat_key:
                             current_gen = self._chat_stop_gen.get(chat_key, 0)
                             if current_gen > gen_before:
@@ -2177,8 +2186,7 @@ class LarkChannelAdapter(ChannelAdapter):
                         chat_tails[chat_key] = task
                         chat_tasks.setdefault(chat_key, []).append((stop_gen, task))
                         self._ingress_tasks.add(task)
-                        task.add_done_callback(self._ingress_tasks.discard)
-                        task.add_done_callback(lambda _task: queue_slots.release())
+                        task.add_done_callback(lambda done_task, key=chat_key: _cleanup_queued(done_task, key))
                     elif oversized:
                         await self._handle_oversized(event)
                     else:
@@ -2375,6 +2383,7 @@ class LarkChannelAdapter(ChannelAdapter):
         prev_task: asyncio.Task[Any] | None = None,
         download_slots: asyncio.Semaphore | None = None,
         stop_gen: int | None = None,
+        bump_stop_gen: bool = False,
     ) -> Literal["handled", "duplicate", "ignored", "too_old"]:
         consumer_received_at = event.pop("_lark_consumer_received_at", None)
         metrics = None
@@ -2494,7 +2503,7 @@ class LarkChannelAdapter(ChannelAdapter):
                     if prepared is None:
                         return outcome  # type: ignore[return-value]
                     if not prepared.inbound.resources:
-                        return await self._publish_prepared_event(prepared, [])
+                        return await self._publish_prepared_event(prepared, [], bump_stop_gen=bump_stop_gen)
 
                 # Slow attachment downloads (up to 60 s / 20 MB) run outside _ingress_lock so concurrent
                 # messages in other chats and /stop are never blocked behind a large file download, while
@@ -2644,7 +2653,7 @@ class LarkChannelAdapter(ChannelAdapter):
         )
 
     async def _publish_prepared_event(
-        self, prepared: _PreparedIngress, attachments: list[Attachment],
+        self, prepared: _PreparedIngress, attachments: list[Attachment], *, bump_stop_gen: bool = False,
     ) -> Literal["handled", "ignored"]:
         assert self._bus is not None
         correlation_id = str(_uuid.uuid4())
@@ -2698,8 +2707,8 @@ class LarkChannelAdapter(ChannelAdapter):
         if created := prepared.event.get("_catchup_created_at"):
             envelope = replace(envelope, timestamp=datetime.fromtimestamp(created.at, timezone.utc).isoformat())
         await self._bus.publish(envelope)
-        if prepared.stop and prepared.chat_id:
-            self._chat_stop_gen[prepared.chat_id] = self._chat_stop_gen.get(prepared.chat_id, 0) + 1
+        if bump_stop_gen and prepared.stop and prepared.chat_id:
+            self._bump_chat_stop_gen(prepared.chat_id)
         return await self._finalize_ingress(prepared.event, handled=True)
 
     async def _prepare_scoped_event(self, event: dict[str, Any]) -> _PreparedIngress | bool | None:

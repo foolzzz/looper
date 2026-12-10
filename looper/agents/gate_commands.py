@@ -259,12 +259,14 @@ async def _gate_by_short_id(
 async def _gate_single_private(
     envelope: MessageEnvelope, answer: str, *, has_planner: Any, bus: MessageBus,
     source: AgentAddress, manager_id: str | None, scope: db_tasks.TaskFilter | None = None,
+    here: list[dict[str, Any]] | None = None,
 ) -> str:
     scope = scope if scope is not None else db_tasks.TaskFilter(manager_id=manager_id)
-    if not await is_private_operator_chat(envelope):
-        return USAGE
     channel, channel_id, chat, sender, group, own = _where(envelope)
-    here = await _waiting_in_chat(channel, channel_id, own, 2, manager_id, scope)
+    if here is None:
+        if not await is_private_operator_chat(envelope):
+            return USAGE
+        here = await _waiting_in_chat(channel, channel_id, own, 2, manager_id, scope)
     if len(here) == 1:
         gate = here[0]
         task_id, label, name = str(gate["task_id"]), str(gate["step_key"]), _name(gate)
@@ -344,7 +346,7 @@ async def handle(envelope: MessageEnvelope, text: str, *, has_planner: Any, bus:
             here = await _waiting_in_chat(channel, channel_id, own, 2, manager_id, scope)
             if len(here) == 1:
                 return await _gate_single_private(envelope, rest, has_planner=has_planner, bus=bus, source=source,
-                                                  manager_id=manager_id, scope=scope)
+                                                  manager_id=manager_id, scope=scope, here=here)
         if not tail:
             return USAGE
         return await _gate(envelope, first, tail, has_planner=has_planner, bus=bus, source=source,

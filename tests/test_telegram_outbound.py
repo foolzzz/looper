@@ -500,6 +500,23 @@ def test_direct_plain_text_fallback_never_resends_delivered_or_unknown_chunks(tm
             ('chunk-0', 'MarkdownV2'),
             ('chunk-1', 'MarkdownV2'),
         ]
+
+        # When chunk-0 was already resumed after restart and chunk-1 is rejected even as plain text,
+        # the combined receipt must report UNKNOWN (not REJECTED) because chunk-0 was already delivered.
+        if tracked:
+            calls.clear()
+
+            async def reject_all(*, chat_id, text, **kwargs):
+                calls.append((text, kwargs.get('parse_mode')))
+                raise BadRequest('bad chat')
+
+            bot_adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=reject_all))
+            env3 = answer('chunk-0|chunk-1')
+            env3.metadata['delivered_reply_parts'] = ['text:0']
+            with direct_reply(ReplyProgress(bus, env3), 'text'):
+                receipt3 = await bot_adapter._send_answer(7, 'chunk-0|chunk-1')
+            assert not receipt3.success and receipt3.result is PostOutcome.UNKNOWN
+            assert calls == [('chunk-1', 'MarkdownV2'), ('chunk-1', None)]
         await bus.shutdown()
 
     import contextlib

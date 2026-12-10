@@ -808,9 +808,11 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         use_markdown = formatted
         external_id: str | None = None
+        sent_any = False
         for index, chunk in enumerate(self._split_message(text, max_len=4000)):
             key = f"{part}:{index}"
             if progress.resumed(key):
+                sent_any = True
                 continue
             if self.outbound_gate is not None:
                 await self.outbound_gate.wait(f"{self.channel_id}.sendMessage")
@@ -841,10 +843,11 @@ class TelegramChannelAdapter(ChannelAdapter):
                         success=False,
                         external_id=external_id,
                         error=redact(str(exc)),
-                        outcome=PostOutcome.UNKNOWN if external_id is not None else outcome,
+                        outcome=PostOutcome.UNKNOWN if sent_any else outcome,
                     )
                 progress.sent(key)
                 external_id = str(message.message_id)
+                sent_any = True
                 break
         return DeliveryReceipt(channel="telegram", success=True, external_id=external_id)
 
