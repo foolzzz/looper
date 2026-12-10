@@ -187,7 +187,7 @@ class _Repository:
 
 async def _repository(workspace: str) -> _Repository | None:
     """The workspace's repository, None only outside a git work tree; inspection failures raise."""
-    if not Path(workspace).is_dir():
+    if not await asyncio.to_thread(Path(workspace).is_dir):
         return None  # nothing there is no repository; the task runs in place (not_git)
     try:
         try:
@@ -400,6 +400,53 @@ def _link(worktree: TaskWorktree, relative: str) -> str:
                         missing="the workspace has none")
 
 
+def _link_worktree_paths(worktree: TaskWorktree, links: Sequence[str]) -> tuple[list[str], list[str]]:
+    linked: list[str] = []
+    skipped: list[str] = []
+    for relative in links:
+        if problem := _link(worktree, relative):
+            skipped.append(f"{relative}: {problem}")
+        else:
+            linked.append(relative)
+    return linked, skipped
+
+
+def _rmtree_if_exists(path: Path, *, ignore_errors: bool = True) -> None:
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
+def _remove_worktree_dir(path: Path, *, ignore_errors: bool = True) -> None:
+    _rmtree_if_exists(path, ignore_errors=ignore_errors)
+    ws._remove_empty(path.parent)
+
+
+def _has_git_and_repo(path: Path, repo_dir: Path) -> bool:
+    return (path / ".git").exists() and repo_dir.is_dir()
+
+
+def _still_links_in_top(work_dir: Path, top: Path, links: Sequence[str]) -> list[str]:
+    return [str(top / p) for p in links if (work_dir / p).is_symlink()]
+
+
+def _resolve_paths(paths: Sequence[str]) -> set[Path]:
+    return {Path(p).resolve() for p in paths}
+
+
+def _find_orphan_task_worktrees(root: Path, known: set[Path]) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return [path for path in sorted(p for p in root.iterdir() if p.is_dir()) if path.resolve() not in known]
+
+
+def _recover_orphan_links(path: Path, candidate_fields: Sequence[str], sources: Sequence[Path]) -> list[str]:
+    return [
+        name for name in dict.fromkeys(candidate_fields)
+        if name and (path / name).is_symlink()
+        and any(os.readlink(path / name) == str(source / name) for source in sources)
+    ]
+
+
 @git_safe.attributed
 async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence[str], note: Note,
                   create_branch: bool = True) -> str:
@@ -417,7 +464,7 @@ async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequenc
     row = await db_task_worktrees.get(task_id)
     if row is not None and row["state"] == WorktreeState.ACTIVE.value:
         worktree = TaskWorktree.from_row(row)
-        if not (Path(worktree.path) / ".git").exists():
+        if not await asyncio.to_thread((Path(worktree.path) / ".git").exists):
             await _restore(worktree)
             await note("phase", f"The task's worktree was gone: made again from its branch {worktree.branch}")
         await db_tasks.set_work_dir(task_id, worktree.work_dir)
@@ -434,7 +481,7 @@ async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequenc
     refused: str | None = None
     try:
         await ws._git(repo.toplevel, "worktree", "remove", "--force", str(path), check=False)  # a stale record
-        path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
         if await ws.branch_exists(repo.toplevel, branch):  # made before a restart cut this off
             await ws._git(repo.toplevel, "worktree", "add", "-q", str(path), branch)
         elif create_branch:
@@ -448,22 +495,16 @@ async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequenc
             raise TaskWorkspaceError(f"cannot make the task's worktree of {workspace}: {exc}") from None
     if refused is not None:
         await ws._git(repo.toplevel, "worktree", "remove", "--force", str(path), check=False)
-        if path.exists():
-            await asyncio.to_thread(shutil.rmtree, path, True)
+        await asyncio.to_thread(_rmtree_if_exists, path, ignore_errors=True)
         raise BranchUnavailable(refused)
     worktree = TaskWorktree(task_id=task_id, repo_dir=repo.toplevel, subdir=repo.subdir, path=str(path),
                             branch=branch, base_commit=base)
     await _save(worktree)
-    linked, skipped = [], []
-    for relative in links:
-        if problem := _link(worktree, relative):
-            skipped.append(f"{relative}: {problem}")
-        else:
-            linked.append(relative)
+    linked, skipped = await asyncio.to_thread(_link_worktree_paths, worktree, links) if links else ([], [])
     if linked:
         worktree = replace(worktree, links=tuple(linked))
         await _save(worktree)
-    Path(worktree.work_dir).mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(Path(worktree.work_dir).mkdir, parents=True, exist_ok=True)
     await db_tasks.set_work_dir(task_id, worktree.work_dir)
     started = str(task.get("workspace_base") or "") or ws.short_branch(repo.branch) or "a detached HEAD"
     await note("phase", f"The task works in a worktree of {workspace}: branch {branch}, from {started} at "
@@ -487,12 +528,12 @@ async def _restore(worktree: TaskWorktree) -> None:
                                  "the task's commits: start the task over in a new task")
     try:
         await ws._git(worktree.repo_dir, "worktree", "remove", "--force", worktree.path, check=False)
-        Path(worktree.path).parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(Path(worktree.path).parent.mkdir, parents=True, exist_ok=True)
         await ws._git(worktree.repo_dir, "worktree", "add", "-q", worktree.path, worktree.branch)
     except (ws.GitError, OSError) as exc:
         raise TaskWorkspaceError(f"cannot make the task's worktree again: {exc}") from None
-    for relative in worktree.links:
-        _link(worktree, relative)
+    if worktree.links:
+        await asyncio.to_thread(_link_worktree_paths, worktree, worktree.links)
 
 
 @git_safe.attributed
@@ -510,27 +551,25 @@ async def finish(task_id: str, *, completed: bool = False, deleted: bool = False
     if worktree.state is not WorktreeState.ACTIVE or not (completed or deleted):
         return worktree
     path = Path(worktree.path)
-    if (path / ".git").exists() and Path(worktree.repo_dir).is_dir():
+    if await asyncio.to_thread(_has_git_and_repo, path, Path(worktree.repo_dir)):
         head = await ws._git(path, "symbolic-ref", "-q", "HEAD", check=False)
         if head.text != f"refs/heads/{worktree.branch}":
             raise TaskWorkspaceError(f"the task's worktree {worktree.path} is no longer on its branch "
                                      f"{worktree.branch}; it is left as it is")
         top = Path(worktree.subdir) if worktree.subdir else Path()
-        still = [str(top / p) for p in worktree.links if (Path(worktree.work_dir) / p).is_symlink()]
+        still = await asyncio.to_thread(_still_links_in_top, Path(worktree.work_dir), top, worktree.links)
         try:
             await ws.commit_pending(path, still, f"looper: commit what task {task_id} left uncommitted"
                                                  f"\n\nLooper-Task: {task_id}")
         except ws.GitError as exc:
             raise TaskWorkspaceError(f"cannot commit what the task left in its worktree: {exc}") from None
     tip = None
-    if Path(worktree.repo_dir).is_dir():
+    if await asyncio.to_thread(Path(worktree.repo_dir).is_dir):
         found = await ws._git(worktree.repo_dir, "rev-parse", "--verify", "-q",
                               f"refs/heads/{worktree.branch}^{{commit}}", check=False)
         tip = found.text if found.returncode == 0 else None
         await ws.forget_worktree(worktree.repo_dir, path)
-    if path.exists():
-        await asyncio.to_thread(shutil.rmtree, path, True)
-    ws._remove_empty(path.parent)
+    await asyncio.to_thread(_remove_worktree_dir, path, ignore_errors=True)
     worktree = replace(worktree, state=WorktreeState.REMOVED, result_commit=tip, removed_at=ws.now())
     await _save(worktree, pool=pool)
     return worktree
@@ -542,9 +581,9 @@ async def sweep(runtime_root: Path) -> int:
     from ..db import task_worktrees as db_task_worktrees
 
     removed = 0
-    known: set[Path] = set()
-    for row in await db_task_worktrees.list_active():
-        known.add(Path(row["path"]).resolve())
+    rows = await db_task_worktrees.list_active()
+    known = await asyncio.to_thread(_resolve_paths, [row["path"] for row in rows])
+    for row in rows:
         if row.get("task_status") == "completed":
             try:
                 await finish(str(row["task_id"]), completed=True)
@@ -552,35 +591,29 @@ async def sweep(runtime_root: Path) -> int:
             except (TaskWorkspaceError, ws.GitError, OSError, asyncio.TimeoutError):  # one does not stop the others
                 logger.warning("cannot finish the worktree of task %s", row["task_id"], exc_info=True)
     root = runtime_root / TASK_WORKTREES_DIR
-    if root.is_dir():
-        for path in sorted(p for p in root.iterdir() if p.is_dir()):
-            if path.resolve() in known:
-                continue
-            try:
-                if not (path / ".git").is_file():
-                    raise ws.GitError("not a verifiable git worktree")
-                branch = await ws._git(path, "symbolic-ref", "-q", "HEAD")
-                if branch.text != f"refs/heads/{task_branch(path.name)}":
-                    raise ws.GitError("the orphan is no longer on its task branch")
-                common = await ws._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                # With no row left, recover workspace links by their targets in the repository's other checkouts.
-                checkouts = await ws._git(path, "worktree", "list", "--porcelain", "-z")
-                sources = [Path(field.removeprefix("worktree ")) for field in checkouts.fields
-                           if field.startswith("worktree ") and field != f"worktree {path}"]
-                candidates = await ws._git(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-                repo = Path(common.text).parent
-                links = [name for name in dict.fromkeys(candidates.fields) if name and (path / name).is_symlink()
-                         and any(os.readlink(path / name) == str(source / name) for source in sources)]
-                await ws.commit_pending(path, links, f"looper: commit what task {path.name} left uncommitted"
-                                                     f"\n\nLooper-Task: {path.name}")
-                await ws.forget_worktree(str(repo), path)
-            except (ws.GitError, OSError, asyncio.TimeoutError):
-                logger.warning("cannot verify or commit what %s holds; leaving it", path, exc_info=True)
-                continue
-            if path.exists():
-                await asyncio.to_thread(shutil.rmtree, path)
-            ws._remove_empty(path.parent)
-            removed += 1
+    for path in await asyncio.to_thread(_find_orphan_task_worktrees, root, known):
+        try:
+            if not await asyncio.to_thread((path / ".git").is_file):
+                raise ws.GitError("not a verifiable git worktree")
+            branch = await ws._git(path, "symbolic-ref", "-q", "HEAD")
+            if branch.text != f"refs/heads/{task_branch(path.name)}":
+                raise ws.GitError("the orphan is no longer on its task branch")
+            common = await ws._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            # With no row left, recover workspace links by their targets in the repository's other checkouts.
+            checkouts = await ws._git(path, "worktree", "list", "--porcelain", "-z")
+            sources = [Path(field.removeprefix("worktree ")) for field in checkouts.fields
+                       if field.startswith("worktree ") and field != f"worktree {path}"]
+            candidates = await ws._git(path, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+            repo = Path(common.text).parent
+            links = await asyncio.to_thread(_recover_orphan_links, path, candidates.fields, sources)
+            await ws.commit_pending(path, links, f"looper: commit what task {path.name} left uncommitted"
+                                                 f"\n\nLooper-Task: {path.name}")
+            await ws.forget_worktree(str(repo), path)
+        except (ws.GitError, OSError, asyncio.TimeoutError):
+            logger.warning("cannot verify or commit what %s holds; leaving it", path, exc_info=True)
+            continue
+        await asyncio.to_thread(_remove_worktree_dir, path, ignore_errors=False)
+        removed += 1
     return removed
 
 
@@ -616,10 +649,10 @@ async def reopen(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence
     """
     if task.get("workspace_mode") != TaskWorkspaces.WORKTREE.value:
         work_dir = str(task.get("work_dir") or "")
-        if work_dir and Path(work_dir).exists():
+        if work_dir and await asyncio.to_thread(Path(work_dir).exists):
             return Reopened(ReopenMode.WRITE, work_dir)
         place = Path(work_dir) if work_dir else Path(".")
-        return Reopened(ReopenMode.READ_ONLY, str(_nearest_existing(place)), "workspace_missing")
+        return Reopened(ReopenMode.READ_ONLY, str(await asyncio.to_thread(_nearest_existing, place)), "workspace_missing")
 
     from ..db import task_worktrees as db_task_worktrees
 
