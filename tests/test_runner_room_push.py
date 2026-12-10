@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.room import MemberKind, RoomDelivery, RoomInput, Seat, room_section
 from looper.agents.runtimes import ADAPTERS, RoomPush, room_push
 from looper.agents.runtimes.channel import DeliveryResult
@@ -32,7 +32,7 @@ def test_runner_room_receipts_control_the_read_cursor(tmp_path, monkeypatch, age
     monkeypatch.setattr(worker, "ADDRESSED_INTERVAL_SEC", 0)
     runtime = PiRunnerRuntime(None, pi=None) if kind == "pi" else DshRunnerRuntime(None, dsh=None)
     monkeypatch.setitem(ADAPTERS, kind, runtime)
-    launch = Launch(use_id="task_manager")
+    launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
     profile = replace(launch.profile, runtime=replace(launch.profile.runtime, type=kind,
                                                      capabilities=runtime.capabilities))
     launch = replace(launch, settings=replace(launch.settings, profile=profile))

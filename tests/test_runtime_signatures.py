@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch, Layer, load_agent_settings
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch, Layer, load_agent_settings
 from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedModel, ResolvedAgentProfile, RuntimeSpec,
 )
@@ -56,7 +56,7 @@ def bound_profile(runtime_type='omp', protocol=ApiProtocol.OPENAI_CHAT):
 ])
 def test_effective_model_binding_changes_the_resident_signature(part, changes, tmp_path):
     profile = bound_profile()
-    first = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    first = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     resolved = profile.resolved_model
     if part == 'profile':
         profile = replace(profile, **changes)
@@ -66,7 +66,7 @@ def test_effective_model_binding_changes_the_resident_signature(part, changes, t
         if part == 'model' and 'protocol' in changes:
             updates['endpoint'] = replace(resolved.endpoint, protocol=changed.protocol)
         profile = replace(profile, resolved_model=replace(resolved, **updates))
-    second = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    second = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     assert first.binding_sha256 != second.binding_sha256
     session = first.runtime.resident_session('binding-test')
     asyncio.run(session.start(['env', f'HOME={tmp_path}', sys.executable], cwd=str(tmp_path),
@@ -80,20 +80,20 @@ def test_effective_model_binding_changes_the_resident_signature(part, changes, t
 def test_price_changes_refresh_the_next_turn_pricer_and_leave_prior_run_snapshot_intact():
     from looper.agents.run_usage import Usage
     profile = bound_profile()
-    first = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    first = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     changed = replace(profile.resolved_model.model, input_usd_per_mtok=7, catalog_order=9)
-    second = Launch(AgentSettings(profile=replace(profile, resolved_model=replace(profile.resolved_model, model=changed))), use_id="task_manager")
+    second = Launch(AgentSettings(profile=replace(profile, resolved_model=replace(profile.resolved_model, model=changed))), role=AgentType.TASK_MANAGER, use_id="task_manager")
     assert first.binding_sha256 != second.binding_sha256
     usage = Usage(input_tokens=1_000_000, output_tokens=0)
     assert first.price(first.model, usage) == 1
     assert second.price(second.model, usage) == 7
     reordered = replace(profile.resolved_model.model, catalog_order=9)
-    third = Launch(AgentSettings(profile=replace(profile, resolved_model=replace(profile.resolved_model, model=reordered))), use_id="task_manager")
+    third = Launch(AgentSettings(profile=replace(profile, resolved_model=replace(profile.resolved_model, model=reordered))), role=AgentType.TASK_MANAGER, use_id="task_manager")
     assert first.binding_sha256 == third.binding_sha256
 
 
 def test_binding_secrets_and_internal_fingerprint_are_not_recorded_or_represented(caplog):
-    launch = Launch(AgentSettings(profile=bound_profile()), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=bound_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     signature = launch.binding_sha256
     public = repr(launch) + json.dumps(launch.record()) + caplog.text
     assert 'synthetic-secret' not in public
@@ -140,7 +140,7 @@ def test_loader_builds_exact_model_binding_before_reading_its_key(monkeypatch, p
 
 
 def test_runtime_and_provider_changes_still_start_new_sessions():
-    launch = Launch(AgentSettings(profile=bound_profile()), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=bound_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     assert not can_resume('codex', launch.profile.provider.id, launch.runtime, launch.profile.provider.id)
     assert not can_resume('omp', 'another-account', launch.runtime, launch.profile.provider.id)
 
@@ -163,7 +163,7 @@ def test_invalid_binding_keeps_the_selected_profile_and_fails_before_secret_read
     assert settings.profile.id == row['id'] and settings.profile_error
     assert key.await_count == 0
     with pytest.raises(ValueError):
-        Launch(settings, use_id="task_manager").args()
+        Launch(settings, role=AgentType.TASK_MANAGER, use_id="task_manager").args()
 
 
 @pytest.mark.parametrize('protocol', list(ApiProtocol))
@@ -177,7 +177,7 @@ def test_loader_never_substitutes_another_protocol_endpoint(protocol, monkeypatc
     assert settings.profile_error is None
     assert settings.resolved_model.model.protocol is protocol
     from looper.agents.runtimes.omp import models_yml
-    config = models_yml(Launch(settings, use_id="task_manager"))['providers']['looper']
+    config = models_yml(Launch(settings, role=AgentType.TASK_MANAGER, use_id="task_manager"))['providers']['looper']
     assert config['api'] == ('openai-completions' if protocol is ApiProtocol.OPENAI_CHAT else protocol.value)
     assert config['baseUrl'] == row['endpoint']['base_url']
 
@@ -221,14 +221,14 @@ def test_missing_or_unreadable_key_fails_launch_without_leaking_secrets(failure,
     settings = asyncio.run(load_agent_settings('worker'))
     assert settings.profile_error
     with pytest.raises(ValueError):
-        Launch(settings, use_id="task_manager").environment()
+        Launch(settings, role=AgentType.TASK_MANAGER, use_id="task_manager").environment()
     assert 'synthetic-secret' not in caplog.text + repr(settings)
 
 
 @pytest.mark.parametrize("session_id", [None, ""])
 def test_an_empty_session_with_a_selected_profile_starts_clean(session_id):
     from looper.agents.session_switch import profile_switch
-    launch = Launch(AgentSettings(profile=bound_profile()), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=bound_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     assert profile_switch(session_id, None, launch.profile.id, launch, session_provider=None) is None
     assert not can_resume(None, None, adapter("claude-code"), "prov-claude-subscription")
 

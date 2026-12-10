@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from fake_claude import fake_claude
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.claude_cli import ClaudeRunRecorder
 from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
@@ -119,7 +119,7 @@ def _run(tmp_path: Path, provider: ProviderSpec = LOGIN, prompt: str = "PROMPT")
     profile = ResolvedAgentProfile("agent-codex-login", "codex/login",
         RuntimeSpec("rt-codex", "codex", "codex", "", CODEX.capabilities), model.id,
         resolved_model=ResolvedModel(model, provider, endpoint))
-    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     command = CODEX.run_command("codex", cwd=tmp_path, prompt_file=SystemPrompt(prompt).write_file(tmp_path / "rt"),
                                 launch=launch)
     return launch, command
