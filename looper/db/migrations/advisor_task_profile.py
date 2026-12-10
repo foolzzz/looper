@@ -7,7 +7,7 @@ existing built-in/role resolution until the user explicitly writes a task-level 
 from __future__ import annotations
 
 name = "advisor_task_profile"
-order = pending_order = 2470
+order = pending_order = 2550
 fresh_ddl = """
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS advisor_profile_state TEXT
     CHECK (advisor_profile_state IN ('pending', 'planner', 'user', 'off', 'defaulted'));

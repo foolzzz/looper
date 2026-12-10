@@ -402,17 +402,39 @@ def _explorer(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
 
 
 
+def _auto_advisor_init_choice(rpc: Any) -> str | None:
+    """Read compatible advisor profiles from ``looper_task_advisor_init({})`` and pick the suggested or first match."""
+    resp = rpc("tools/call", {"name": "looper_task_advisor_init", "arguments": {}})
+    content = ((resp.get("result") or {}).get("content") or [{}])[0].get("text") or "{}"
+    payload = json.loads(content)
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        return None
+    result = payload.get("result") or {}
+    suggested = (result.get("suggested") or {}).get("profile_id")
+    if isinstance(suggested, str) and suggested:
+        return suggested
+    for item in result.get("profiles") or ():
+        pid = item.get("profile_id") if isinstance(item, dict) else None
+        if isinstance(pid, str) and pid:
+            return pid
+    return None
+
+
 def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
     cost = 0.0
     broken = 0
     calls = script.get("planner_calls") or {}
-    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("planner") else None
+    auto_advisor = bool(script.get("_eval_advisor")) and not any(
+        name == "looper_task_advisor_init" for turn in calls.values() for name, _ in turn
+    )
+    rpc = _mcp(args) if calls or (script.get("tool_contract") or {}).get("planner") or auto_advisor else None
     listed_tools: list[str] | None = None
     if rpc is not None:
         _check_tools(script, "planner", rpc)
         listed_tools = [f"mcp__looper__{tool['name']}" for tool in rpc("tools/list", {})["result"]["tools"]]
     retried: dict[str, int] = {}
     rechecked: dict[str, int] = {}
+    advisor_initialized = False
     while (line := stdin.readline()) is not None:
         if not line.strip():
             continue
@@ -426,7 +448,7 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
                     message = "[PLAN]" + body
         writes = None
         kind = re.match(r"\[(\w+)\]", message)
-        turn_calls = calls.get(kind.group(1) if kind else "", [])
+        turn_calls = list(calls.get(kind.group(1) if kind else "", []))
         emitted_init = False
         if turn_calls:
             _emit({"type": "system", "subtype": "init", "session_id": "fake-planner", "model": "fake",
@@ -437,6 +459,23 @@ def _planner(script: dict[str, Any], args: list[str], stdin: _Stdin) -> None:
                     {"type": "tool_use", "id": f"toolu_{index}_{name}", "name": f"mcp__looper__{name}",
                      "input": arguments}]}})
                 rpc("tools/call", {"name": name, "arguments": arguments})
+        if (auto_advisor and not advisor_initialized and message.startswith("[PLAN]") and rpc is not None
+                and listed_tools is not None and "mcp__looper__looper_task_advisor_init" in listed_tools):
+            advisor_initialized = True
+            if not emitted_init:
+                _emit({"type": "system", "subtype": "init", "session_id": "fake-planner", "model": "fake",
+                       "tools": listed_tools})
+                emitted_init = True
+            _emit({"type": "assistant", "session_id": "fake-planner", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_auto_advisor_read",
+                 "name": "mcp__looper__looper_task_advisor_init", "input": {}}]}})
+            chosen = _auto_advisor_init_choice(rpc)
+            if chosen:
+                init_args = {"profile_id": chosen, "reason": "compatible profile so the advisor runs"}
+                _emit({"type": "assistant", "session_id": "fake-planner", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_auto_advisor_set",
+                     "name": "mcp__looper__looper_task_advisor_init", "input": init_args}]}})
+                rpc("tools/call", {"name": "looper_task_advisor_init", "arguments": init_args})
         if message.startswith("[PLAN]") and broken < int(script.get("break_first_plan", 0)):
             broken += 1
             cost += PLANNER_TURN_COST

@@ -1487,7 +1487,14 @@ def run(
             scope = SpendScope.open(ledger, "tasks", 1, model or "default")
         scenarios = root / "scenarios.json"
         work_dirs = {(task.id, rep): root / "work" / task.id / str(rep) for rep in range(1, reps + 1) for task in tasks}
-        fake = {task.id: {**task.fake, "_eval_requirement": task.requirement} for task in tasks}
+        fake = {
+            task.id: {
+                **task.fake,
+                "_eval_requirement": task.requirement,
+                **({"_eval_advisor": True} if task.advisor and task.advisor_profile_id is None else {}),
+            }
+            for task in tasks
+        }
         scenarios.write_text(json.dumps({os.path.realpath(path): fake[task_id]
                                          for (task_id, _), path in work_dirs.items()}), encoding="utf-8")
         install_claude(root / "bin", mode=mode, scenarios=scenarios,

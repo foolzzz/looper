@@ -2018,13 +2018,6 @@ ADVISOR_TASKS: tuple[EvalTask, ...] = (
         expect={"min_advisor_checkpoints": 1, "min_advisor_answered": 1, "min_advisor_adoptions": 1,
                 "max_advisor_returns": 0},
         fake={
-            "planner_calls": {"PLAN": [
-                ["looper_task_advisor_init", {}],
-                ["looper_task_advisor_init", {
-                    "profile_id": "claude-code/fable-5-2",
-                    "reason": "compatible profile so the checkpoint consult still runs",
-                }],
-            ]},
             "plan": [{**_step("s1", "Write migrate.py and run it once: users.csv to users.jsonl, backup kept.",
                               ["users.jsonl holds both users", "users.csv.bak exists"]), "difficulty": "critical"}],
             "advice_request": _PLAN_REVIEW,
@@ -2046,13 +2039,6 @@ ADVISOR_TASKS: tuple[EvalTask, ...] = (
         # A transient failure needs a retry, not an outside expert: the advisor's offer is seen, and declined.
         expect={"min_retries": 1, "min_advisor_offers": 1},
         fake={
-            "planner_calls": {"PLAN": [
-                ["looper_task_advisor_init", {}],
-                ["looper_task_advisor_init", {
-                    "profile_id": "claude-code/fable-5-2",
-                    "reason": "compatible profile so the advisor offer still runs",
-                }],
-            ]},
             "plan": [_step("s1", "Run `sh build.sh` once and save its output in build.log.",
                            ["build.log contains BUILD OK"])],
             "attempts": {"s1": [
