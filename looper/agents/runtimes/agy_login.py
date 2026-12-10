@@ -7,6 +7,20 @@ from dataclasses import dataclass
 
 SIGNED_OUT_NOTICE = "agy 登录失效，请在终端运行 agy 重新登录"
 UNCHECKED_DETAIL = "Checked during an Agy run"
+# Models listed by `agy models` in agy 1.5.27; no built-in prices (runs record tokens only).
+SUGGESTED_MODELS: tuple[str, ...] = (
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-high",
+)
 
 
 class LoginState(str, enum.Enum):

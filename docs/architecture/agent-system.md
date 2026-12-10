@@ -2847,9 +2847,26 @@ Manager tools.
   `library.load_installed` and `knowledge.load_knowledge`. `CocoRuntime`, `CodexRuntime`,
   `OmpRuntime`, `GrokRuntime`, `CursorAgentRuntime` and `PiRuntime` (`coco`,
   `codex`, `omp`, `grok`, `cursor-agent`, `pi`, below) translate
-  them at launch; Codex, Cursor Agent, OMP and, by default, Pi keep the Manager's and a Planner's session
-  with one process per turn (`runtimes/per_turn.py`), Grok with one process
-  over ACP (`runtimes/grok_acp.py`, `RuntimeAdapter.resident_transport`).
+  them at launch. Resident sessions (Manager and Planner) follow a three-tier
+  transport standard (`RuntimeAdapter.resident_transport`):
+  1. **Native ACP resident** (`agy`, `grok`): one long-lived ACP v1 stdio
+     process (`runtimes/acp_resident.py` for Agy, `runtimes/grok_acp.py` for
+     Grok) with `session/load` resumption and `session/cancel` interruption.
+  2. **ACP-first with automatic `stream-json` / `PerTurnSession` fallback**
+     (`omp`, `cursor-agent`, `coco`): `FallbackAcpResidentSession`
+     (`runtimes/acp_resident.py`) launches one persistent ACP v1 stdio process
+     (`omp acp`, `cursor-agent acp`, `coco acp serve`) with `session/cancel`
+     interruption (`can_interrupt=True`) and falls back cleanly to the
+     runtime's existing `PerTurnSession` (`ResidentOmp`, `ResidentCursor`,
+     `ResidentCodex`) on startup or pre-output `AcpUnavailable`, updating
+     `transport` to `"per-turn"`, dropping `can_interrupt` to `False`, and
+     emitting `{"type": "system", "subtype": "transport", "transport": "per-turn"}`
+     so owners can rebind their bridge without losing the turn.
+  3. **Native resident runner / `stream-json`** (`claude-code`, `codex`,
+     `dsh`): Claude Code keeps one `stream-json` process (`ResidentClaude`),
+     Codex runs one `exec --json` process per turn (`ResidentCodex`), and DSH
+     uses its own resident Node runner or `PerTurnSession` (no ACP mode).
+  Pi keeps one process per turn by default (`runtimes/per_turn.py`).
   Capabilities:
   `run`, `resident_session`, `resume`, `structured_output`,
   `claude_plugins`, `mcp`, `add_dirs`, `compaction_events`, `headless_compaction`,
@@ -2988,10 +3005,14 @@ Manager tools.
   takes up. A Worker or Reviewer is one `--no-session`
   process with its prompt on stdin, which then closes (in a task with an agent
   room, one with a `--session-dir` of its own: [A task's agent
-  room](#a-tasks-agent-room)). The Manager and a
-  Planner run one process per turn with `--session-dir omp/sessions/<agent>`
-  and `--resume <id>` (`ResidentOmp`); the turn that starts a new session
-  removes the agent's earlier ones. The installed plugins load natively
+  room](#a-tasks-agent-room)). The Manager and a Planner run ACP-first over one
+  persistent `omp acp` process (`FallbackAcpResidentSession` in
+  `runtimes/acp_resident.py`, with `--session-dir omp/sessions/<agent>`,
+  `session/load` resumption, `session/cancel` interruption, and
+  `READ_ONLY_KINDS` gating for Planners), falling back automatically to one
+  `omp -p --mode json` process per turn with `--session-dir omp/sessions/<agent>`
+  and `--resume <id>` (`ResidentOmp`) when ACP is unavailable; the turn that
+  starts a new session removes the agent's earlier ones. The installed plugins load natively
   (`--plugin-dir`: skills, commands, agents); their hooks and output styles
   do not, their own MCP servers are turned off (`disabledExtensions`), and
   both are named in `metadata.runtime_catalog`; knowledge is read by the
@@ -3405,9 +3426,13 @@ Manager tools.
   in headless mode, so stdin starts with `<looper_instructions>`, the runtime
   notes and Looper's full prompt, then `</looper_instructions>`, a blank line
   and the turn's prompt. The prompt preview shows the same two parts.
-  The Manager and Planners use one process per turn (`ResidentCursor`),
-  resuming the `system/init` chat id with `--resume <id>` in the owner's fixed
-  working directory. Their private directories are
+  The Manager and Planners run ACP-first over one persistent
+  `cursor-agent acp --workspace <cwd>` process (`FallbackAcpResidentSession`
+  in `runtimes/acp_resident.py`, with `session/load` resumption and
+  `session/cancel` interruption), falling back automatically to one process
+  per turn (`ResidentCursor`, resuming the `system/init` chat id with
+  `--resume <id>` in the owner's fixed working directory) when ACP is
+  unavailable or when launched through TTADK. Their private directories are
   `<runtime_root>/.local/cursor-agent/sessions/<owner>/config`, `data` and
   `looper-plugin`; each turn syncs the generated plugin and instructions from
   the run directory, retaining the last copy if that directory has expired.
@@ -3515,27 +3540,32 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
-- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
-  Worker and Reviewer runs. Looper lists the runtime by default and probes
-  the executable when installed. A missing executable appears as **Not installed**
-  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
-  Agy's own login and starts with an empty model catalog. In LLM Providers,
-  add the exact model ID you use with Agy to the provider's Models list.
-  Create an Agent Profile with this runtime and that model, then select it
-  under Worker or Reviewer in **Model uses**. The registry and save API report
-  typed reasons for the other uses: resident-session and resume support for
-  Manager, Planner and their following uses; enforced read-only access for Explorer and
-  Consult; a no-tool launch for processor and other tool-less uses; and Claude
-  Code support for the task Manager. Explorer admission reports the same
-  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
-  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
-  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
-  Looper's prompt file and the task as two text parts, the model by
-  `session/set_model`, the run's MCP servers and extra directories in
-  `session/new` (never in a file). A refusal of the model or of a directory
-  ends the run before the prompt. The argv is fixed in code and never carries
-  the remote-agent, remote-control, skip-permissions or IDE flags; print mode
-  is not used, since it has no permission gate and no cancel.
+- **Agy** (`looper/agents/runtimes/agy.py`, `agy_channel.py`, and
+  `acp_resident.py`) serves single-shot runs (Worker, Reviewer, Explorer,
+  Consult, and no-tools roles) over `AgyChannel` and multi-turn resident
+  sessions (Manager, Planner, and task Manager when
+  `task_manager_direct_sandbox` is `not_required`) over `AcpResidentSession`.
+  Looper lists the runtime by default and probes the executable when installed.
+  A missing executable appears as **Not installed** in Settings → Agent
+  Runtimes. The built-in **agy-login** OAuth provider uses Agy's own login and
+  starts with an empty model catalog (or is auto-populated when switching to
+  the built-in `gemini` mode). Agy has no steering, mid-turn input, OS shell
+  sandbox, or plugin support and reports token usage. A single-shot run is one
+  `agy acp --gemini-dir <private> --log-file <private>/cli.log [--include-default-customizations=false] --disable-telemetry`
+  process, ACP v1 on stdio, one session and one prompt: Looper's prompt file
+  and the task as two text parts, the model by `session/set_model`, and the
+  run's MCP servers and extra directories in `session/new` (never in a file).
+  For `no_tools` launches, Looper passes `--include-default-customizations=false`,
+  sends empty MCP servers and directories, denies every permission request, and
+  fails closed if the runtime emits any `tool_call` update. Kept Worker and
+  Reviewer runs store their `--gemini-dir` under `<session_dir>/gemini`, and
+  read-only `consult` runs copy that directory into `<fork_dir>/gemini`, strip
+  MCP configs, and fork or load the saved session (`session/fork` with fallback
+  to `session/load`) under `READ_ONLY_KINDS` permission gating. A refusal of
+  the model or of a directory ends the run before the prompt. The argv is fixed
+  in code and never carries the remote-agent, remote-control, skip-permissions
+  or IDE flags; print mode is not used, since it has no permission gate and no
+  cancel.
   **Isolation:** `--gemini-dir` points agy at a per-run directory of Looper's
   (owner-only, MCP configuration empty, idle ones removed after a day)
   instead of the operator's `~/.gemini`; measured, the operator's MCP
@@ -3576,14 +3606,16 @@ Manager tools.
   Support/antigravity` or `~/Library/Keychains` (the login item). The task
   Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
-  run's access (a read-only gate of `read` and `search` stays in the channel as
-  a second line, though no read-only launch reaches it): a full
-  run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
-  (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
-  kind, another session's request and every client file or terminal request
-  are refused and reported as permission denials. Tokens come from the end of
-  the prompt (`usage`, thinking counted as output); agy reports no money, so a
-  cost needs a price set for the model.
+  run's access (`ReadOnly.PERMISSIONS`): a `no_tools` run denies every
+  permission request and fails closed on any `tool_call` update; a read-only
+  run (Planner, Explorer, Consult, orchestrated task Manager, or side runs)
+  allows only `read` and `search`; a full run allows `read`, `search`, `edit`,
+  `delete`, `move`, `execute`, `fetch` (agy's web tools cannot be turned off,
+  and a Profile's `web_search: false` is Grok only) and `other` (its MCP
+  tools); an unknown kind, a missing kind, another session's request and every
+  client file or terminal request are refused and reported as permission
+  denials. Tokens come from the end of the prompt (`usage`, thinking counted as
+  output); agy reports no money, so a cost needs a price set for the model.
 - **Coco (TRAE CLI)** (`looper/agents/runtimes/coco.py`, the `coco` CLI)
   runs Manager and Planner through the Codex adapter's `exec --json` path.
   Workers and Reviewers use `coco app-server` and the shared `CodexChannel`
@@ -3603,18 +3635,21 @@ Manager tools.
   Workers' commits keep coco's `Co-authored-by: TRAE CLI` trailer, recorded
   as `commit_attribution: trae` in the run metadata.
 
-  Manager and Planner sessions use `ResidentCodex` with one `coco exec`
-  process per turn, then `resume <thread> -` for subsequent turns. Their
-  homes live in `<runtime_root>/.local/coco/sessions/<label>` and receive
-  the run home's configuration, instructions and login link before each turn.
-  The Planner's MCP servers set `default_tools_approval_mode = "approve"`.
-  Session token totals are differenced to record each turn's own usage.
-  After every login turn, the run recorder inspects `.local/coco` for forked
-  login links. Unused session homes are reclaimed unless a saved session or
-  running process still names them. Like Codex, Coco has no soft interrupt:
-  the Manager refuses the user's stop (`can_interrupt=False`); cancellation
-  by another caller ends the current turn's process tree and keeps the thread
-  id for the next turn.
+  Manager and Planner sessions run ACP-first over one persistent
+  `coco acp serve` process (`FallbackAcpResidentSession` in
+  `runtimes/acp_resident.py`, with `session/load` resumption, `session/cancel`
+  interruption, and `READ_ONLY_KINDS` gating on read-only sessions), falling
+  back automatically to `ResidentCodex` (one `coco exec` process per turn,
+  then `resume <thread> -` for subsequent turns) when ACP is unavailable or
+  when launched through TTADK. Their homes live in
+  `<runtime_root>/.local/coco/sessions/<label>` and receive the run home's
+  configuration, instructions and login link before each turn. The Planner's
+  MCP servers set `default_tools_approval_mode = "approve"`. On the per-turn
+  fallback path, session token totals are differenced to record each turn's
+  own usage and `can_interrupt` drops to `False`. After every login turn, the
+  run recorder inspects `.local/coco` for forked login links. Unused session
+  homes are reclaimed unless a saved session or running process still names
+  them.
 
   **Through TTADK.** The separate `ttadk-coco` runtime uses
   `ttadk code -t trae-cli --skip-check -- exec --json …`.
@@ -6543,7 +6578,17 @@ those counts. Running steps keep their starting Profile and stored overrides
 continue to apply.
 
 The built-in `claude` mode uses the built-in role defaults. The `deepseek` mode
-looks up the `dsh/deepseek-v4-pro` and `dsh/deepseek-flash` Profiles by name.
+looks up `dsh/deepseek-flash` by name (and atomically materializes it from a
+unique enabled DeepSeek Anthropic Messages flash model on `rt-dsh` when absent).
+The `gemini` mode assigns three tier-matched Agy Gemini 4 Profiles
+(`agy/gemini-4-neon-high` for `manager`, `planner`, `worker`, `reviewer`, and
+`advisor`; `agy/gemini-4-carbon-high` for `explorer`, `task_manager`,
+`advice_check`, `outbound_check`, `memory_draft`, and `memory_retro`; and
+`agy/gemini-4-hydrogen-medium` for `chat_router`, `leads_check`, and
+`processor.*`). When any of those models or Profiles is missing or `rt-agy`'s
+stored capabilities are stale, switching to `gemini` mode atomically refreshes
+`rt-agy`, inserts the missing Gemini 4 models on the unique enabled `agy-login`
+OAuth provider with four-field `0.0` prices, and creates the missing Profiles.
 The DSH runner uses the DeepSeek Anthropic Messages endpoint and a provider with
 an empty environment list. Complete all four catalog prices for each model
 before switching. The built-in price table gives these values in USD per million
@@ -13142,3 +13187,74 @@ Browser via the confirmed, operator-authenticated `/api/v1/system/capability_set
   isolation all hold. `Planner` and `Reviewer` receive the
   read-only tool subset only, and `browser_screenshot` includes image payloads
   only when the active profile/runtime declares vision support.
+
+## Mode C Desktop Service
+
+Mode C local desktop automation is served by a standalone, machine-wide resident
+process (`looper/agents/browser/desktop/service.py`) intended to run as an Aqua
+GUI LaunchAgent (`com.looper.desktop`) completely independent of `looper serve`.
+The capability is off by default (`browser.enabled` and `browser.desktop` both
+false); while off, no socket is bound and default prompts, tool catalogs, launch
+arguments, and OpenAPI operations remain unchanged.
+
+- **Authenticated RPC and Machine-Wide Exclusive Lease** (`contract.py`,
+  `transport.py`, `lease.py`): callers connect over a mode-`0600` AF_UNIX socket
+  using the versioned `LPCU` protocol (4 MiB frame cap, kernel peer UID check,
+  short-lived session capability token, single-use nonce anti-replay, and
+  rejection of self-reported identity or approval claim keys). `MachineLease`
+  enforces single-owner exclusivity across processes and runtime roots via
+  `fcntl.flock` and JSON holder metadata in `<state_dir>/machine.lease`
+  (`0700`/`0600`); a second opener receives `in use by <session>`, and dead-PID
+  stale leases are reclaimed automatically on startup or acquire. Authenticated
+  disconnects, idle expiration (default 1800 s), or `stop` revoke the lease,
+  grants, capability, and pending confirmations immediately; unauthenticated
+  requests with spoofed session IDs cannot revoke another holder's lease.
+- **Policy, Browser Three-Way Exclusion, Grants, and AX Classification**
+  (`policy.py`): built-in browser bundle IDs (operator-appendable, never
+  removable) are excluded three ways—refused on write/click/coordinate hit
+  (`browser_app`), refused on AX `observe` without reading web page trees, and
+  excluded/masked on screenshots. Sensitive system, credential, and IDE apps
+  (Keychain Access, Passwords, System Settings, 1Password, Bitwarden,
+  terminals, VS Code, Xcode, Cursor, JetBrains IDEs, Zed) are refused with
+  `forbidden`. Full-desktop screenshots also exclude ungranted apps, and mask
+  rects are transformed by capture window origin and Retina backing scale. App
+  grants live in volatile in-memory session state (wiped on service restart)
+  with optional PostgreSQL persistence (`desktop_app_grants`, normalized
+  lowercase bundle IDs): `read` is per session and `control` is bound to
+  `(session_id, bundle_id, turn_id)`. `observe` issues a server-bound
+  `observation_id`; `act` computes `ActionEffect` strictly from AX role
+  (`AXButton`/`AXMenuItem`/`AXCheckBox`/`AXPopUpButton`/`AXRadioButton` →
+  `activate`, always confirmed even on `press`; `AXTextField`/`AXTextArea` →
+  `input`; `AXSecureTextField` → `[redacted]` value with non-reversible hash
+  change detection, raw-text-hash-bound confirmation, masked screenshot rect,
+  and `[redacted]` audit). Coordinate clicks fail closed when `hit_test`
+  returns no window or a mismatched/disallowed window. Actions default to
+  non-focus-stealing AX delivery, re-read target state after write (`no_effect`
+  if unchanged), pause on operator takeover, and fail closed with
+  `audit_unavailable` if audit or mandatory write screenshots fail.
+- **Priority Out-of-Band Stop and Native macOS Driver** (`macos_driver.py`,
+  `native/macos_ax_helper.swift`): `stop` revokes session state and the machine
+  lease immediately without blocking on driver I/O, then runs bounded input
+  release (`release_inputs()`) with lock-free helper reset fallback if wedged.
+  On macOS, `MacOSDesktopDriver` lazily compiles the self-contained Swift AX/CG
+  helper into `<state_dir>/bin/looper-desktop-helper` (`0700`, cached by source
+  SHA-256 with symlink hardening and atomic replace), runs one resident child
+  process with bounded IPC deadlines and drained stderr, and uses silent
+  permission checks (`AXIsProcessTrusted()`,
+  `CGPreflightScreenCaptureAccess()`) without triggering TCC prompts.
+- **Typed Tools and Standalone CLI** (`tools.py`, `cli_commands.py`,
+  `looper/cli.py`): `desktop_tools_for(caller)` exposes the 11 model-callable
+  typed `desktop_*` tools with strict argument validation, untrusted content
+  fencing (`[UNTRUSTED DESKTOP CONTENT app=... at=...]`), and the active
+  indicator `正在使用你的桌面` only when both switches are on and the caller is
+  the Default Manager on an operator-present web/DM turn or a `TaskManager` in
+  `direct` mode on an operator-initiated task (`revoke_on_background(session)`
+  immediately stops and revokes access when leaving `direct` mode). Models
+  cannot self-grant apps or self-confirm actions: `desktop_grant_app` and
+  activating/secure/foreground actions return `needs_confirmation`, and only
+  host-level operator callbacks (`grant_app_as_operator`,
+  `confirm_pending_action`) execute approval. The operator-only
+  `looper desktop-service` subcommand provides `serve` (refusing non-socket
+  paths and handling `SIGUSR1` emergency stops), `status`, `stop` (signaling
+  the live daemon PID), and `print-launchd-plist` (all refused inside a task
+  Manager).

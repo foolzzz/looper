@@ -90,7 +90,7 @@ def check_edit(profile_name: str, runtime_type: str, *, operator: bool, selectin
 
 def unsupported_text(profile_name: str) -> str:
     """The refusal of a runtime Looper cannot start the task Manager on (the CLI path of DSH among them)."""
-    return (f"Profile {profile_name}: the task Manager runs on Claude Code, or on the DSH runner "
+    return (f"Profile {profile_name}: the task Manager runs on Claude Code, Agy, or the DSH runner "
             '(set [runtimes] dsh = "runner"); this runtime cannot host it.')
 
 

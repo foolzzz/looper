@@ -37,8 +37,8 @@ def brief():
 
 
 @pytest.mark.parametrize("runtime_type,reason,detail", [
-    ("agy", "read_only_not_enforced", "read_only_not_enforced: Agy cannot launch a read-only explorer"),
     ("cursor-agent", "profile", "Cursor Agent cannot launch a read-only explorer"),
+    ("api", "profile", "Model API (SDK) cannot launch a read-only explorer"),
 ])
 def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
         tmp_path, monkeypatch, runtime_type, reason, detail):
@@ -59,6 +59,34 @@ def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
         result = await service.run(queued["id"])
         assert result["state"] == "failed"
         assert result["detail"] == detail
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+
+    run_db(check, monkeypatch)
+
+
+def test_agy_read_only_permissions_admits_explorer_and_check_mode_still_refuses(tmp_path, monkeypatch):
+    from looper.agents.runtimes import ReadOnly
+    from tests.test_agy_runtime import _launch
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        settings = _launch().settings
+        subagents.load_agent_settings.return_value = settings
+        # Agy declares ReadOnly.PERMISSIONS, so Explorer runs are admitted cleanly.
+        admitted = await service.admit(parent, brief(), key="agy-explorer-ok")
+        assert admitted["state"] == "queued"
+
+        # If an Agy adapter were downgraded back to ReadOnly.CHECK, both admit and queued run refuse with read_only_not_enforced.
+        monkeypatch.setattr(adapter("agy"), "read_only", ReadOnly.CHECK)
+        run_child = AsyncMock(side_effect=AssertionError("an incompatible Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="agy-check-refused")
+        assert caught.value.reason.value == "read_only_not_enforced"
+        result = await service.run(admitted["id"])
+        assert result["state"] == "failed"
+        assert result["detail"] == "read_only_not_enforced: Agy cannot launch a read-only explorer"
         assert result["child_record_id"] is None
         run_child.assert_not_awaited()
 

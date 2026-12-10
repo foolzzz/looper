@@ -11,6 +11,8 @@ def test_save_copy_update_and_delete_preserve_global_profiles(monkeypatch):
         before = await list_uses()
         initial = await model_modes.list_modes()
         assert initial["current_key"] == "claude"
+        assert [m["key"] for m in initial["modes"]] == ["claude", "deepseek", "gemini"]
+        assert all(m["builtin"] for m in initial["modes"])
         assert not initial["modes"][1]["usable"]
         saved = await model_modes.copy_mode("claude", "My Claude")
         assert saved["usable"]
@@ -30,7 +32,7 @@ def test_save_copy_update_and_delete_preserve_global_profiles(monkeypatch):
     run_db(check, monkeypatch)
 
 
-@pytest.mark.parametrize("name", ["", "a" * 241, "bad\nname", "-flag", "Claude"])
+@pytest.mark.parametrize("name", ["", "a" * 241, "bad\nname", "-flag", "Claude", "DeepSeek", "Gemini"])
 def test_custom_name_validation(monkeypatch, name):
     async def check(pool):
         with pytest.raises(OpError):
@@ -973,7 +975,7 @@ def test_builtin_strict_toggle_and_active_custom_mode_reapply(monkeypatch):
 
     async def check(pool):
         # Built-in modes allow strict toggle while keeping name & assignments immutable.
-        for key in ("claude", "deepseek"):
+        for key in ("claude", "deepseek", "gemini"):
             toggled = await model_modes.update_mode(key, strict=True)
             assert toggled["strict"] is True
             untoggled = await model_modes.update_mode(key, strict=False)
@@ -1026,5 +1028,200 @@ def test_builtin_strict_toggle_and_active_custom_mode_reapply(monkeypatch):
             "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='reviewer'") == sonnet
         assert await pool.fetchval(
             "SELECT profile_id FROM agent_setting_layers WHERE scope='role' AND role='processor'") == sonnet
+
+    run_db(check, monkeypatch)
+
+
+def test_builtin_gemini_mode_auto_materializes_refreshes_capabilities_and_round_trips(monkeypatch):
+    import json
+
+    from looper.agents import chat_settings, config_transfer
+    from looper.agents.agent_settings import AgentType, load_agent_settings
+    from looper.agents.mode_selection import ChoiceSource, check_choice, run_selection
+    from looper.agents.model_uses import REGISTRY
+    from looper.agents.runtimes import ADAPTERS
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from tests.subscription_support import source
+
+    runner = DshRunnerRuntime(None, dsh=None)
+    monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "not_required")
+
+    async def check(pool):
+        # Settle canonical key set invariants across all three built-in modes.
+        assert set(model_modes.GEMINI) == set(model_modes.CLAUDE) == set(model_modes.DEEPSEEK) == set(model_modes.SETTABLE)
+        assert model_modes.GEMINI["worker"] == model_modes.GEMINI["reviewer"] == "agy/gemini-4-neon-high"
+        assert model_modes.GEMINI["manager"] == "agy/gemini-4-neon-high"
+        assert model_modes.GEMINI["explorer"] == "agy/gemini-4-carbon-high"
+        assert model_modes.GEMINI["task_manager"] == "agy/gemini-4-carbon-high"
+        assert model_modes.GEMINI["chat_router"] == "agy/gemini-4-hydrogen-medium"
+        assert model_modes.GEMINI["processor.subscription"] == "agy/gemini-4-hydrogen-medium"
+
+        # Without rt-agy, gemini mode is listed as built-in but unusable.
+        without_rt = await model_modes.get_mode("gemini")
+        assert without_rt["builtin"] is True and without_rt["usable"] is False
+
+        # Insert rt-agy with STALE pre-upgrade capabilities (missing no_tools) and 0 agy models/profiles.
+        # prov-agy-login is already seeded enabled by seeds.sql.
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, executable, capabilities, builtin) "
+            "VALUES ('rt-agy', 'Agy', 'agy', 'native', '/usr/local/bin/agy', ARRAY['run', 'mcp', 'add_dirs'], true)"
+        )
+        assert await pool.fetchval("SELECT count(*) FROM llm_models WHERE provider_id = 'prov-agy-login'") == 0
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE runtime_id = 'rt-agy'") == 0
+
+        # Preview reports usable: True with zero reasons across ALL 22 REGISTRY uses without mutating the DB.
+        preview = await model_modes.get_mode("gemini")
+        assert preview["usable"] is True
+        assert len(preview["items"]) == len(REGISTRY)
+        assert all(item["reasons"] == [] for item in preview["items"])
+        assert await pool.fetchval("SELECT count(*) FROM llm_models WHERE provider_id = 'prov-agy-login'") == 0
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE runtime_id = 'rt-agy'") == 0
+
+        # Disabled prov-agy-login makes gemini unusable.
+        await pool.execute("UPDATE llm_providers SET enabled = false WHERE id = 'prov-agy-login'")
+        assert (await model_modes.get_mode("gemini"))["usable"] is False
+        await pool.execute("UPDATE llm_providers SET enabled = true WHERE id = 'prov-agy-login'")
+
+        # task_manager_direct_sandbox == required flags task_manager cleanly.
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "required")
+        req_view = await model_modes.get_mode("gemini")
+        assert req_view["usable"] is False
+        tm_item = next(item for item in req_view["items"] if item["use_id"] == "task_manager")
+        assert "sandbox_required_runtime_unsupported" in tm_item["reasons"]
+        monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "not_required")
+
+        # Needs acknowledgement must NOT materialize models/profiles or refresh rt-agy prematurely.
+        await pool.execute("INSERT INTO projects(id, name) VALUES ('project-gem', 'Gemini fixture')")
+        await source(pool, "gem-source")
+        await pool.execute(
+            "INSERT INTO schedules(id, project_id, name, cron, timezone, requirement, kind) "
+            "VALUES ('gem-sched', 'project-gem', 'Gemini fixture', '0 9 * * *', 'UTC', 'Extract', 'subscription')"
+        )
+        await pool.execute(
+            "INSERT INTO subscriptions(schedule_id, source_id, chat_kinds, sender_kinds, max_age_minutes, "
+            "max_events, text_max_chars, output_kind, target_confirmed_at, target_confirmed_version) "
+            "VALUES ('gem-sched', 'gem-source', '{p2p}', '{user}', 180, 500, 200, 'push', now(), 'fixture')"
+        )
+        ack = await model_modes.switch_mode("gemini")
+        assert ack["status"] == "needs_acknowledgement"
+        assert ack["affected_subscriptions"] == 1
+        assert await pool.fetchval("SELECT count(*) FROM llm_models WHERE provider_id = 'prov-agy-login'") == 0
+        assert await pool.fetchval("SELECT count(*) FROM agent_profiles WHERE runtime_id = 'rt-agy'") == 0
+        assert set(await pool.fetchval("SELECT capabilities FROM agent_runtimes WHERE id = 'rt-agy'")) == {
+            "run", "mcp", "add_dirs",
+        }
+
+        # Acknowledged switch atomically refreshes rt-agy, inserts 3 models with 0.0 4-field prices,
+        # inserts 3 profiles, and switches every explicit REGISTRY use point.
+        applied = await model_modes.switch_mode("gemini", acknowledge=True)
+        assert applied["status"] == "applied"
+        assert applied["mode"]["usable"] is True
+        assert applied["mode"]["current"] is True
+        assert applied["mode"]["deviations"] == []
+        assert any(w["reason"] == "task_manager_runtime_without_sandbox" for w in applied["warnings"])
+
+        refreshed_caps = set(await pool.fetchval("SELECT capabilities FROM agent_runtimes WHERE id = 'rt-agy'"))
+        assert refreshed_caps == {c.value for c in ADAPTERS["agy"].capabilities}
+
+        model_rows = await pool.fetch(
+            "SELECT name, protocol, input_usd_per_mtok, output_usd_per_mtok, "
+            "cache_read_usd_per_mtok, cache_write_usd_per_mtok "
+            "FROM llm_models WHERE provider_id = 'prov-agy-login' ORDER BY name"
+        )
+        assert {r["name"] for r in model_rows} == {
+            "gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium",
+        }
+        for row in model_rows:
+            assert row["protocol"] == "openai-responses"
+            assert (
+                row["input_usd_per_mtok"],
+                row["output_usd_per_mtok"],
+                row["cache_read_usd_per_mtok"],
+                row["cache_write_usd_per_mtok"],
+            ) == (0.0, 0.0, 0.0, 0.0)
+
+        profile_ids = {
+            row["name"]: row["id"]
+            for row in await pool.fetch("SELECT id, name FROM agent_profiles WHERE runtime_id = 'rt-agy'")
+        }
+        assert set(profile_ids) == {
+            "agy/gemini-4-neon-high", "agy/gemini-4-carbon-high", "agy/gemini-4-hydrogen-medium",
+        }
+
+        # Every use in model_uses.list has zero problems and resolves to its expected tier profile.
+        uses_view = await list_uses()
+        by_id = {u["id"]: u for u in uses_view["uses"]}
+        assert all(u["problem"] is None for u in uses_view["uses"])
+        assert by_id["manager"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-neon-high"]
+        assert by_id["worker"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-neon-high"]
+        assert by_id["reviewer"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-neon-high"]
+        assert by_id["consult"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-neon-high"]
+        assert by_id["explorer"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-carbon-high"]
+        assert by_id["task_manager"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-carbon-high"]
+        assert by_id["chat_router"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-hydrogen-medium"]
+        assert by_id["processor.subscription"]["profile"]["profile_id"] == profile_ids["agy/gemini-4-hydrogen-medium"]
+
+        # mode_selection tracks outside-mode choices and enforces strict mode while gemini is active.
+        claude_worker = await load_agent_settings(AgentType.WORKER, profile_id=model_modes.CLAUDE["worker"], static=True)
+        marker = await run_selection("worker", claude_worker.profile, ChoiceSource.OPERATOR)
+        assert marker is not None
+        assert marker["mode_id"] == "gemini"
+        assert marker["assigned_profile_id"] == profile_ids["agy/gemini-4-neon-high"]
+        assert marker["runtime_differs"] is True and marker["provider_differs"] is True
+
+        await model_modes.update_mode("gemini", strict=True)
+        with pytest.raises(OpError) as strict_err:
+            await check_choice("worker", model_modes.CLAUDE["worker"], ChoiceSource.PLANNER, task_id=None)
+        assert strict_err.value.details["reason"] == "outside_model_mode"
+        assert strict_err.value.details["allowed_profile_ids"] == [profile_ids["agy/gemini-4-neon-high"]]
+        await model_modes.update_mode("gemini", strict=False)
+
+        # config_transfer export/import preserves active: "gemini".
+        async with pool.acquire() as conn:
+            exported = json.loads("".join([chunk async for chunk in config_transfer.export_chunks(
+                conn, include_projects=False, include_secrets=True)]))
+            assert exported["modes"]["active"] == "gemini"
+            await conn.execute("DELETE FROM model_mode_state")
+            await config_transfer.run_import(conn, {"format": exported["format"], "modes": exported["modes"]}, apply=True)
+            assert await conn.fetchval("SELECT active_key FROM model_mode_state") == "gemini"
+
+        # Round-trip claude -> gemini -> deepseek -> claude cleanly.
+        monkeypatch.setitem(ADAPTERS, "dsh", runner)
+        await pool.execute(
+            "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
+            "VALUES ('rt-dsh', 'DSH', 'dsh', 'native', $1)",
+            [item.value for item in runner.capabilities],
+        )
+        await pool.execute(
+            "INSERT INTO llm_providers (id, name, auth, vendor_type) "
+            "VALUES ('prov-ds-rt', 'DeepSeek', 'api_key', 'deepseek')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url) "
+            "VALUES ('prov-ds-rt', 'anthropic-messages', 'https://api.deepseek.com/anthropic')"
+        )
+        await pool.execute(
+            "INSERT INTO llm_models (id, provider_id, protocol, name, background_model) "
+            "VALUES ('model-ds-rt', 'prov-ds-rt', 'anthropic-messages', 'deepseek-flash[1m]', 'deepseek-flash')"
+        )
+        await pool.execute("INSERT INTO llm_provider_secrets VALUES ('prov-ds-rt', 'synthetic-test-value')")
+
+        ds_res = await model_modes.switch_mode("deepseek", acknowledge=True)
+        assert ds_res["status"] == "applied" and ds_res["mode"]["current"] is True
+        cl_res = await model_modes.switch_mode("claude", acknowledge=True)
+        assert cl_res["status"] == "applied" and cl_res["mode"]["current"] is True
+        # Existing model row with NULL prices gets backfilled to 0.0 on switch back to gemini.
+        await pool.execute(
+            "UPDATE llm_models SET input_usd_per_mtok = NULL, output_usd_per_mtok = NULL, "
+            "cache_read_usd_per_mtok = NULL, cache_write_usd_per_mtok = NULL "
+            "WHERE provider_id = 'prov-agy-login' AND name = 'gemini-4-neon-high'"
+        )
+        gem_again = await model_modes.switch_mode("gemini", acknowledge=True)
+        assert gem_again["status"] == "applied" and gem_again["mode"]["usable"] is True
+        backfilled = await pool.fetchrow(
+            "SELECT input_usd_per_mtok, output_usd_per_mtok, cache_read_usd_per_mtok, cache_write_usd_per_mtok "
+            "FROM llm_models WHERE provider_id = 'prov-agy-login' AND name = 'gemini-4-neon-high'"
+        )
+        assert tuple(backfilled) == (0.0, 0.0, 0.0, 0.0)
 
     run_db(check, monkeypatch)

@@ -452,7 +452,7 @@ def test_cursor_resident_turns_keep_the_private_home(private_cursor_home: Path, 
     adapter = ADAPTERS["cursor-agent"]
     command = adapter.resident_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
                                        launch=_cursor())
-    session = adapter.resident_session("label")
+    session = cursor_agent.ResidentCursor(label="label")
     session._base, _, _ = session._split(command)
     argv = session._turn_argv()
     session_home = Path(_assignments(argv)["HOME"])

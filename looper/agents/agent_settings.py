@@ -1598,7 +1598,7 @@ async def check_task_manager_choice(profile_id: str, *, operator: bool, pool: An
     if found is task_manager_runtime.Problem.UNSUPPORTED:
         raise SettingsError(
             f"Agent Profile {chosen.name!r} cannot run the task Manager: its runtime cannot host it "
-            '(Claude Code, or the DSH runner with [runtimes] dsh = "runner")',
+            '(Claude Code, Agy, or the DSH runner with [runtimes] dsh = "runner")',
             details={"reason": "not_claude_code"})
     if not operator:
         task_manager_runtime.check_edit(chosen.name, chosen.runtime.type, operator=False, selecting=True)

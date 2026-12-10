@@ -47,6 +47,8 @@ class _Step(Enum):
     NEW = auto()
     INITIALIZING = auto()
     CREATING = auto()
+    FORKING = auto()
+    LOADING = auto()
     SELECTING_MODEL = auto()
     RUNNING = auto()
     FINISHED = auto()
@@ -56,6 +58,43 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _parse_acp_error(response: Mapping[str, Any], method: str) -> tuple[str, bool, bool | None]:
+    """Return ``(message, login_required, rate_limited)`` for an agy JSON-RPC error response."""
+    from ..log_redaction import redact
+
+    error = response.get("error")
+    text = error.get("message") if isinstance(error, Mapping) else None
+    text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
+    login_required = bool(_AUTH_ERROR.search(text))
+    data = error.get("data") if isinstance(error, Mapping) else None
+    statuses = (
+        error.get("code") if isinstance(error, Mapping) else None,
+        *((data.get(key) for key in ("status", "httpStatus", "statusCode")) if isinstance(data, Mapping) else ()),
+    )
+    rate_limited: bool | None = None
+    if any(type(status) is int and status == 429 for status in statuses):
+        rate_limited = True
+    elif _RATE_LIMIT_TEXT.search(text) and not login_required:
+        rate_limited = False
+    return f"agy {method} failed: {text}", login_required, rate_limited
+
+
+def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
+    """Classify an agy JSON-RPC error response for login and rate-limit signals."""
+    from . import agy_login
+
+    message, login_required, rate_limited = _parse_acp_error(response, method)
+    fields: dict[str, Any] = {"errors": [message]}
+    if rate_limited is not None:
+        fields["api_error_status"] = 429
+        fields["api_error_typed"] = rate_limited
+    if login_required:
+        fields["errors"] = [f"{agy_login.SIGNED_OUT_NOTICE}: {message}"]
+        fields["login_required"] = True
+        agy_login.note_run_signed_out()
+    return fields
+
+
 class AgyChannel:
     """The single stdout owner: setup, notifications and the agent's requests, in order."""
 
@@ -63,13 +102,20 @@ class AgyChannel:
 
     def __init__(self, process: asyncio.subprocess.Process, *, cwd: str, prompt_file: Path | None, model: str | None,
                  mcp_servers: Sequence[Mapping[str, Any]] = (), directories: Sequence[str] = (),
-                 read_only: bool = False, run_dir: Path | None = None) -> None:
+                 read_only: bool = False, no_tools: bool = False, run_dir: Path | None = None,
+                 resume_session_id: str | None = None, fork_session: bool = False,
+                 consult_meta: Path | None = None) -> None:
         self._process, self._cwd = process, cwd
         self._prompt_file, self._model = prompt_file, model
-        self._mcp_servers = [dict(server) for server in mcp_servers]
-        self._directories = list(directories)
-        self._allowed = READ_ONLY_KINDS if read_only else FULL_KINDS
+        self._no_tools = bool(no_tools)
+        self._no_tools_violated = False
+        self._mcp_servers = [] if self._no_tools else [dict(server) for server in mcp_servers]
+        self._directories = [] if self._no_tools else list(directories)
+        self._allowed = frozenset() if self._no_tools else (READ_ONLY_KINDS if read_only else FULL_KINDS)
         self._run_dir = run_dir
+        self._resume_session_id = resume_session_id
+        self._fork_session = bool(fork_session)
+        self._consult_meta = consult_meta
         self._step = _Step.NEW
         self._session: str | None = None
         self._deadline: float | None = None
@@ -81,6 +127,8 @@ class AgyChannel:
         self._tools: set[str] = set()
         self._denials: list[dict[str, str]] = []
         self._can_add_directories = False
+        self._can_fork = False
+        self._can_load = False
         self._login_required = False
         self._rate_limited: bool | None = None  # None: no rate-limit error; True: typed 429; False: from the text
         self._cancel_sent = False
@@ -124,12 +172,24 @@ class AgyChannel:
             raise RuntimeError("an agy run accepts exactly one prompt")
         self._step = _Step.INITIALIZING
         try:
+            if self._consult_meta is not None:
+                raw_meta = json.loads((await file_io.read_bytes(self._consult_meta)).decode("utf-8"))
+                if self._resume_session_id is None:
+                    session_id = raw_meta.get("session_id") if isinstance(raw_meta, Mapping) else None
+                    if not isinstance(session_id, str) or not session_id:
+                        raise ValueError("missing consult session_id")
+                    self._resume_session_id = session_id
+                    self._fork_session = bool(raw_meta.get("fork", True))
+                if self._prompt_file is None and isinstance(raw_meta, Mapping):
+                    meta_prompt = raw_meta.get("prompt_file")
+                    if isinstance(meta_prompt, str) and meta_prompt:
+                        self._prompt_file = Path(meta_prompt)
             if self._prompt_file is None:
                 raise OSError("no prompt_file was supplied")
             # read_text() normalizes newlines; the contract must reach the agent verbatim.
-            contract = self._prompt_file.read_bytes().decode("utf-8")
+            contract = (await file_io.read_bytes(self._prompt_file)).decode("utf-8")
             self._prompt = [{"type": "text", "text": contract}, {"type": "text", "text": prompt}]
-        except (OSError, UnicodeError) as exc:
+        except (OSError, UnicodeError, ValueError) as exc:
             self._startup_error = f"agy prompt_file is unreadable: {exc}"
             return
         self._deadline = asyncio.get_running_loop().time() + INIT_TIMEOUT_SEC
@@ -189,6 +249,14 @@ class AgyChannel:
                     self._text.append(text)
                 return [self._assistant([{"type": field, field: text}])]
         elif kind in {"tool_call", "tool_call_update"}:
+            if self._no_tools:
+                from ..log_redaction import redact
+
+                raw = redact(json.dumps(update.get("rawInput"), ensure_ascii=False, default=str))
+                tool_name = str(update.get("kind") or update.get("title") or "unknown")
+                self._denials.append({"tool": tool_name, "input": raw[:_DENIED_INPUT_CHARS]})
+                self._no_tools_violated = True
+                return []
             ident = update.get("toolCallId")
             if not isinstance(ident, str) or not ident:
                 return []
@@ -247,21 +315,12 @@ class AgyChannel:
 
     def _failed(self, response: Mapping[str, Any], method: str) -> str:
         """The error of a JSON-RPC error response, bounded; an authentication failure is marked."""
-        from ..log_redaction import redact
-
-        error = response.get("error")
-        text = error.get("message") if isinstance(error, Mapping) else None
-        text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
-        if _AUTH_ERROR.search(text):
+        message, login_required, rate_limited = _parse_acp_error(response, method)
+        if login_required:
             self._login_required = True
-        data = error.get("data") if isinstance(error, Mapping) else None
-        statuses = (error.get("code") if isinstance(error, Mapping) else None,
-                    *((data.get(key) for key in ("status", "httpStatus", "statusCode")) if isinstance(data, Mapping) else ()))
-        if any(type(status) is int and status == 429 for status in statuses):
-            self._rate_limited = True
-        elif _RATE_LIMIT_TEXT.search(text) and not self._login_required:
-            self._rate_limited = False
-        return f"agy {method} failed: {text}"
+        if rate_limited is not None:
+            self._rate_limited = rate_limited
+        return message
 
     # --- The run ---
 
@@ -307,12 +366,19 @@ class AgyChannel:
                             if isinstance(update, Mapping):
                                 for event in self._updates(update):
                                     yield event
+                                if self._no_tools_violated:
+                                    raise RuntimeError("agy emitted a tool call during a no_tools run")
                     continue
                 if type(ident) is not int or ident not in self._awaiting:
                     continue
                 answered = self._awaiting.pop(ident)
                 response = message.get("result")
                 if "error" in message:
+                    err_obj = message.get("error")
+                    if (answered == "session/fork" and self._fork_session and self._can_load
+                            and isinstance(err_obj, Mapping) and err_obj.get("code") == -32601):
+                        await self._send_load(asyncio.get_running_loop())
+                        continue
                     raise RuntimeError(self._failed(message, answered))
                 if not isinstance(response, Mapping):
                     raise RuntimeError(f"agy {answered} returned an invalid response")
@@ -321,7 +387,12 @@ class AgyChannel:
                         succeeded = True
                     yield event
         except TimeoutError:
-            where = {_Step.INITIALIZING: "initialize", _Step.CREATING: "session/new"}.get(self._step, "session/set_model")
+            where = {
+                _Step.INITIALIZING: "initialize",
+                _Step.CREATING: "session/new",
+                _Step.FORKING: "session/fork",
+                _Step.LOADING: "session/load",
+            }.get(self._step, "session/set_model")
             yield self._result(error=f"agy {where} timed out")
         except (OSError, RuntimeError, ValueError) as exc:
             yield self._result(error=str(exc))
@@ -330,6 +401,17 @@ class AgyChannel:
                 self._cancel()
             self.end_input()
             await lines.aclose()
+
+    async def _send_load(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._step, self._deadline = _Step.LOADING, loop.time() + SESSION_TIMEOUT_SEC
+        params: dict[str, Any] = {
+            "sessionId": self._resume_session_id,
+            "cwd": self._cwd,
+            "mcpServers": self._mcp_servers,
+        }
+        if self._directories:
+            params["additionalDirectories"] = self._directories
+        await self._request("session/load", params)
 
     async def _answer(self, method: str, response: Mapping[str, Any]) -> AsyncIterator[dict[str, Any]]:
         loop = asyncio.get_running_loop()
@@ -340,17 +422,33 @@ class AgyChannel:
             capabilities = response.get("agentCapabilities")
             sessions = capabilities.get("sessionCapabilities") if isinstance(capabilities, Mapping) else None
             self._can_add_directories = isinstance(sessions, Mapping) and "additionalDirectories" in sessions
+            self._can_fork = isinstance(sessions, Mapping) and "fork" in sessions
+            self._can_load = bool(
+                isinstance(capabilities, Mapping)
+                and (capabilities.get("loadSession") or (isinstance(sessions, Mapping) and "load" in sessions))
+            )
             if self._directories and not self._can_add_directories:
                 raise RuntimeError("agy does not accept additional directories, which this run needs")
-            self._step, self._deadline = _Step.CREATING, loop.time() + SESSION_TIMEOUT_SEC
-            params: dict[str, Any] = {"cwd": self._cwd, "mcpServers": self._mcp_servers}
-            if self._directories:
-                params["additionalDirectories"] = self._directories
-            await self._request("session/new", params)
-        elif method == "session/new":
+            if self._resume_session_id:
+                if self._fork_session and self._can_fork:
+                    self._step, self._deadline = _Step.FORKING, loop.time() + SESSION_TIMEOUT_SEC
+                    await self._request("session/fork", {"sessionId": self._resume_session_id, "cwd": self._cwd})
+                else:
+                    if not self._can_load:
+                        raise RuntimeError("agy does not support loading saved sessions")
+                    await self._send_load(loop)
+            else:
+                self._step, self._deadline = _Step.CREATING, loop.time() + SESSION_TIMEOUT_SEC
+                params: dict[str, Any] = {"cwd": self._cwd, "mcpServers": self._mcp_servers}
+                if self._directories:
+                    params["additionalDirectories"] = self._directories
+                await self._request("session/new", params)
+        elif method in {"session/new", "session/fork", "session/load"}:
             session = response.get("sessionId")
+            if (not isinstance(session, str) or not session) and method in {"session/fork", "session/load"}:
+                session = self._resume_session_id
             if not isinstance(session, str) or not session:
-                raise RuntimeError("agy session/new returned no session id")
+                raise RuntimeError(f"agy {method} returned no session id")
             self._session = session
             yield {"type": "system", "subtype": "init", "session_id": session, "runtime": "agy",
                    "model": self._model, "cwd": self._cwd}
@@ -362,6 +460,8 @@ class AgyChannel:
         elif method == "session/set_model":
             await self._begin()
         elif method == "session/prompt":
+            if self._no_tools_violated:
+                raise RuntimeError("agy emitted a tool call during a no_tools run")
             reason = response.get("stopReason")
             if reason != "end_turn":
                 raise RuntimeError(f"agy session/prompt ended with stopReason {str(reason)[:40]!r}, not end_turn")

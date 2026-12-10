@@ -83,7 +83,7 @@ CONSULT_QUESTIONS_MAX_CHARS = 20_000
 GIT_TIMEOUT_SEC = 30
 # The runtimes with their own read-only restriction, so a consult runs where its step ran; the others run in a
 # throwaway checkout.
-RUNTIME_READ_ONLY = ("claude-code", "codex", "grok", "dsh", "pi")
+RUNTIME_READ_ONLY = ("claude-code", "codex", "grok", "dsh", "pi", "agy")
 
 CONSULT_CONTRACT = """\
 ## Your answer (required; code reads it)

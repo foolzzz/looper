@@ -86,12 +86,13 @@ def _home(command: list[str], name: str) -> Path:
 
 
 def _omp(tmp_path: Path) -> tuple[Any, list[str], dict[str, str], Path]:
-    from test_omp_runtime import OMP, _launch, _resident_command
+    from looper.agents.runtimes.omp import ResidentOmp
+    from test_omp_runtime import _launch, _resident_command
 
     root = tmp_path / "runtime"
     command = _resident_command(root, fake_claude(tmp_path / "omp", _OMP), "prompt")
     env = _launch().environment()
-    return OMP.resident_session("manager"), command, env, _home(command, "HOME")
+    return ResidentOmp(label="manager"), command, env, _home(command, "HOME")
 
 
 def _codex(tmp_path: Path) -> tuple[Any, list[str], dict[str, str], Path]:
@@ -501,7 +502,7 @@ def test_a_per_turn_session_cannot_interrupt_so_the_manager_refuses_its_stop(tmp
     session, *_ = (_omp if runtime == "omp" else _codex)(tmp_path)
     assert session.can_interrupt is False
     offered = {kind for kind, runtime_adapter in ADAPTERS.items() if type_view(runtime_adapter)["can_interrupt"]}
-    assert offered == {"claude-code", "grok", "api"}
+    assert offered == {"claude-code", "grok", "api", "agy", "omp", "cursor-agent", "coco"}
 
 
 def test_grandchild_holding_stdout_and_stderr_preserves_result_and_is_cleaned_up(

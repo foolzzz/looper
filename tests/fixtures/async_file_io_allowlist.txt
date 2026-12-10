@@ -93,7 +93,6 @@ looper/agents/projects.py	_create_project_row	.samefile	0	existing
 looper/agents/projects.py	_create_project_row	.mkdir	0	existing
 looper/agents/projects.py	_create_project_row	.is_dir	0	existing
 looper/agents/projects.py	_create_project_row	.chmod	0	existing
-looper/agents/runtimes/agy_channel.py	AgyChannel.start	.read_bytes	0	existing
 looper/agents/runtimes/dsh_sdk/worker.py	SdkRun._run	.open	0	not file IO: in-memory SessionProjection.open
 looper/agents/scheduler.py	Scheduler._run_message_backup	.stat	0	existing
 looper/agents/schedules.py	run_log	.resolve	0	existing

@@ -138,6 +138,7 @@ const INCOMPATIBILITY_LABELS: Record<string, string> = {
   read_only_not_enforced: "运行时无法强制只读",
   runtime_lacks_cli_command: "当前运行模式不提供带工具运行所需的 CLI 启动命令",
   not_claude_code: "仅支持 Claude Code 运行时",
+  sandbox_required_runtime_unsupported: "当前要求任务管家沙箱，该运行时无 OS 沙箱",
   gateway_translated: "不支持经本地网关翻译的 Profile",
   runtime_lacks_role_capabilities: "运行时缺少该角色所需能力",
   runtime_excludes_role: "运行时不支持该角色",
@@ -147,6 +148,8 @@ const INCOMPATIBILITY_LABELS: Record<string, string> = {
   api_key_missing: "Provider 未配置 API Key",
   price_blocks_cap: "模型缺少完整价格，无法执行费用上限",
   restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
+  consult_fork_unsupported: "运行时不支持房间咨询会话分叉",
+  side_run_unsupported: "运行时不支持只读旁路回合",
 };
 
 const OVERRIDE_LAYERS: readonly {

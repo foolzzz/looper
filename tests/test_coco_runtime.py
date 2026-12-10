@@ -344,7 +344,7 @@ def test_resident_turns_resume_in_a_private_home_and_count_only_their_own_tokens
 
     async def run():
         session = COCO.resident_session("manager")
-        assert session.runtime_label == "Coco (TRAE CLI)" and not session.can_interrupt
+        assert session.runtime_label == "Coco (TRAE CLI)" and session.can_interrupt
         events = []
 
         async def on_event(event):
@@ -353,6 +353,7 @@ def test_resident_turns_resume_in_a_private_home_and_count_only_their_own_tokens
         await session.start(command, cwd=str(tmp_path), signature="first", env=launch.environment())
         try:
             first = await session.run_turn("first", on_event)
+            assert not session.can_interrupt and session.transport == "per-turn"
             second = await session.run_turn("second", on_event)
             # Restore the saved thread and totals, as after a prompt change or service restart.
             await session.stop()

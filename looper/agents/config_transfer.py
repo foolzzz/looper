@@ -3456,7 +3456,7 @@ async def _import_modes(importer: _Importer, section: Mapping[str, Any]) -> None
         return
     active = section["active"]
     key = active
-    if active is not None and active not in ("claude", "deepseek"):
+    if active is not None and active not in model_modes.BUILTIN_MODE_KEYS:
         mode = modes.get(active.strip().lower())
         if mode is None:
             importer.record("modes", "active", Action.SKIPPED,
