@@ -34,11 +34,16 @@ def test_private_role_has_no_tools_harness_or_retained_text(tmp_path):
     done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
         agent_settings=settings, role_config={"timeout_seconds": 500}, backend=Backend()))
     assert isinstance(done, model_call.CallOk)
-    for config, selected in (({"enabled": False}, settings), ({}, resolve(AgentType.MEMORY_RETRO, {}))):
-        done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
-            agent_settings=selected, role_config=config, backend=Backend()))
-        assert isinstance(done, model_call.CallFailed) and done.failure is model_call.CallFailure.UNAVAILABLE
-        assert done.cost_usd == 0
+    # Built-in default (claude-code/sonnet-5-5) now runs when enabled without requiring an explicit role override.
+    builtin = resolve(AgentType.MEMORY_RETRO, {})
+    assert builtin.profile.id == "agent-claude-code-sonnet-5-5"
+    builtin_done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
+        agent_settings=builtin, role_config={}, backend=Backend()))
+    assert isinstance(builtin_done, model_call.CallOk)
+    disabled = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
+        agent_settings=settings, role_config={"enabled": False}, backend=Backend()))
+    assert isinstance(disabled, model_call.CallFailed) and disabled.failure is model_call.CallFailure.UNAVAILABLE
+    assert disabled.cost_usd == 0
 
 
 def test_retro_profile_rejects_a_runtime_without_no_tools():

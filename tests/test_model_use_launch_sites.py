@@ -673,6 +673,11 @@ def test_every_model_launch_command_and_sdk_import_is_registered_or_exempt() -> 
 
 
 def test_every_registry_use_is_covered_by_launch_and_command_sites() -> None:
+    from looper.agents.model_uses import Follows
+
+    catalog_bound = frozenset(use.id for use in REGISTRY if use.follows is Follows.ACTIVE_PROFILE_CATALOG)
+    assert catalog_bound == frozenset({"background_model"})
+    expected = REGISTRY_IDS - catalog_bound
     launch_uses = {
         uid
         for (kind, path, _fn, _idx, _tgt), uses in MAPPED_SITES.items()
@@ -682,8 +687,8 @@ def test_every_registry_use_is_covered_by_launch_and_command_sites() -> None:
     command_uses = {
         uid for (kind, *_), uses in MAPPED_SITES.items() if kind == "command" for uid in uses
     }
-    assert launch_uses & REGISTRY_IDS == REGISTRY_IDS
-    assert command_uses == REGISTRY_IDS
+    assert launch_uses & REGISTRY_IDS == expected
+    assert command_uses == expected
 
 
 # --- Positive & negative controls ---

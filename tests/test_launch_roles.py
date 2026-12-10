@@ -44,12 +44,16 @@ def test_unknown_use_is_rejected():
     ("consult", AgentType.WORKER),
     ("consult", AgentType.REVIEWER),
     ("task_manager", AgentType.TASK_MANAGER),
-    ("task_manager", None),
 ])
 def test_compatible_roles_survive_field_replacement(use_id, role):
     launch = Launch(use_id=use_id, role=role)
     changed = dataclasses.replace(launch, read_dirs=("project",))
     assert (changed.use_id, changed.role) == (use_id, role)
+
+
+def test_task_manager_rejects_role_none():
+    with pytest.raises(LaunchRoleError, match="task_manager.*None"):
+        Launch(use_id="task_manager", role=None)
 
 
 @pytest.mark.parametrize("first", ["agent_settings", "model_uses"])

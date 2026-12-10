@@ -285,9 +285,9 @@ describe("Settings → 模型使用", () => {
 
     const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
     const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
-    expect(MODEL_USE_REGISTRY).toHaveLength(21);
+    expect(MODEL_USE_REGISTRY).toHaveLength(22);
     expect(switchable).toHaveLength(17);
-    expect(derived).toHaveLength(4);
+    expect(derived).toHaveLength(5);
 
     // Every registry row is rendered exactly once.
     expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
@@ -326,7 +326,7 @@ describe("Settings → 模型使用", () => {
     expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
   });
 
-  it("marks the four processor rows as sharing one role layer", async () => {
+  it("marks the four processor rows as independently configurable with role fallback", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue(registryList());
     const container = await renderComponent(<ModelUsesSection />);
 
@@ -335,12 +335,38 @@ describe("Settings → 模型使用", () => {
       .map((entry) => entry.id);
     expect(processorIds).toHaveLength(4);
     for (const id of processorIds) {
-      const note = container.querySelector(`[data-processor-shared-note="${id}"]`);
-      expect(note?.textContent).toContain("同时改变全部四行");
+      const note = container.querySelector(`[data-processor-scope-note="${id}"]`);
+      expect(note?.textContent).toContain("支持独立固定");
     }
-    expect(container.querySelectorAll("[data-processor-shared-note]")).toHaveLength(4);
+    expect(container.querySelectorAll("[data-processor-scope-note]")).toHaveLength(4);
     // Non-processor editors carry no such note.
-    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-shared-note]')).toBeNull();
+    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-scope-note]')).toBeNull();
+  });
+
+  it("renders background_model as a catalog-bound read-only row pointing to Providers", async () => {
+    const bg = makeUse({
+      id: "background_model",
+      role: "manager",
+      group: "conversation",
+      follows: "active_profile_catalog",
+      setting_scope: "follow",
+      edit_reason: "catalog_bound",
+      profile: {
+        profile_id: "prof-main",
+        name: "dsh/deepseek-flash",
+        runtime: "dsh",
+        model: "deepseek-flash",
+        effort: null,
+      },
+      layer: "role",
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([bg]));
+    const container = await renderComponent(<ModelUsesSection />);
+    const row = container.querySelector('[data-model-use-id="background_model"]')!;
+    expect(row.querySelector("[data-profile-select]")).toBeNull();
+    expect(row.textContent).toContain("deepseek-flash");
+    expect(row.textContent).toContain("catalog_bound");
+    expect(row.querySelector(`a[href="${settingsHref("providers")}"]`)).not.toBeNull();
   });
 
   it("links each follows badge to its target row without changing the hash route", async () => {

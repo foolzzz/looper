@@ -70,6 +70,7 @@ class _Session:
         self.label = label
         self._starts = starts
         self.started = False
+        self.shares_bridge = False
         self.pid: int | None = None
         self.command: list[str] = []
 
@@ -540,6 +541,139 @@ def test_background_lane_freeze_does_not_send_a_user_visible_notice(
             if not waiting.done():
                 waiting.cancel()
             await asyncio.gather(waiting, return_exceptions=True)
+            await agent.stop()
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_side_runs_respect_resident_cap_evict_idle_and_do_not_deadlock_behind_main(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    """Ephemeral side runs count toward the resident cap, evict idle non-main sessions, wait when another
+    side run holds the cap, and never deadlock when only MAIN_SESSION is running under cap=1."""
+    from looper.agents import session_routing
+    from looper.agents.tiers import manager_routing
+    from looper.agents.tiers.manager_session import MAIN_SESSION, ManagerSession
+
+    async def run() -> None:
+        controller.active = False
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        monkeypatch.setattr(session_routing, "_max_resident", 2)
+        agent = _manager(tmp_path, monkeypatch, "synthetic")
+        try:
+            # Mark main started and add an idle non-main session with a stoppable fake resident.
+            main_session = agent._session_now()
+            main_resident = _Session("main", starts)
+            main_resident.started = True
+            main_session.claude = main_resident  # type: ignore[assignment]
+            evicted: list[str] = []
+
+            class _IdleResident:
+                started = True
+
+                async def try_stop_if_idle(self) -> bool:
+                    self.started = False
+                    evicted.append("chat-1")
+                    return True
+
+                async def stop(self, *, kill: bool = False) -> None:
+                    self.started = False
+
+            idle_route = session_routing.SessionKey(session_routing.SessionKind.DM, "channel-web", "chat-1")
+            idle_session = ManagerSession(
+                key=idle_route.text, route=idle_route, claude=_IdleResident(), claude_runtime=ADAPTERS["claude-code"],
+                last_activity=1.0,
+            )
+            agent._sessions[idle_session.key] = idle_session
+
+            # Cap=2 is full (main + idle non-main). Background side run evicts the idle non-main session.
+            reply = await asyncio.wait_for(_background(agent, TurnOrigin.COMPLETION, "synthetic"), 3)
+            assert reply == "side reply"
+            assert evicted == ["chat-1"]
+            assert manager_routing.pool.side_run_count(agent._router) == 0
+
+            # With cap=1 and only MAIN_SESSION running, a side run still proceeds (no deadlock), while a second
+            # concurrent side run waits until the first finishes.
+            monkeypatch.setattr(session_routing, "_max_resident", 1)
+            first_entered = asyncio.Event()
+            release_first = asyncio.Event()
+            real_run_turn = _Session.run_turn
+
+            async def gated_run_turn(self: _Session, text: str, on_event: Any, **kwargs: Any) -> ResidentTurn:
+                if not first_entered.is_set():
+                    first_entered.set()
+                    await release_first.wait()
+                return await real_run_turn(self, text, on_event, **kwargs)
+
+            monkeypatch.setattr(_Session, "run_turn", gated_run_turn)
+            planner = _planner(tmp_path, monkeypatch)
+            first = asyncio.create_task(_background(agent, TurnOrigin.COMPLETION, "synthetic"))
+            await asyncio.wait_for(first_entered.wait(), 3)
+            assert manager_routing.pool.side_run_count(agent._router) == 1
+            second = asyncio.create_task(_ask_gate(planner, tmp_path, "synthetic"))
+            await asyncio.sleep(0.05)
+            # Second side run is held behind the resident cap while the first side run holds the slot.
+            assert not second.done()
+            assert len(starts) == 2  # 1 from earlier eviction run + 1 from first; second has not started
+            release_first.set()
+            assert await asyncio.wait_for(first, 3) == "side reply"
+            assert await asyncio.wait_for(second, 3)
+            assert len(starts) == 3
+            assert manager_routing.pool.side_run_count(None) == 0
+        finally:
+            await agent.stop()
+            await controller.stop()
+
+    asyncio.run(run())
+
+
+def test_background_side_run_enforces_manager_budget_per_turn_cap(
+    controller, tmp_path, monkeypatch,
+) -> None:
+    """When session_budget.turn_budget_usd() is set, background_side_run passes RunSpend to ClaudeRunRecorder,
+    wires stop=lambda: recorder.cap_stop to side_session.run_turn, and handles over-cap replies without mutating
+    main session.budget."""
+    from looper.agents import session_budget
+    from looper.agents.tiers.manager import OverCap
+
+    async def run() -> None:
+        controller.active = False
+        starts: list[str] = []
+        _install_sessions(monkeypatch, starts)
+        seen_recorder_kwargs: list[dict[str, Any]] = []
+        seen_run_turn_kwargs: list[dict[str, Any]] = []
+
+        class _BudgetRecorder(_Recorder):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                seen_recorder_kwargs.append(kwargs)
+
+        async def over_cap_turn(self: _Session, text: str, on_event: Any, **kwargs: Any) -> ResidentTurn:
+            seen_run_turn_kwargs.append(kwargs)
+            event = {"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "result": "",
+                     "total_cost_usd": 0.50}
+            return ResidentTurn(result_event=event, usage=Usage())
+
+        monkeypatch.setattr(_Session, "run_turn", over_cap_turn)
+        monkeypatch.setattr(session_budget, "turn_budget_usd", AsyncMock(return_value=0.25))
+        agent = _manager(tmp_path, monkeypatch, "synthetic")
+        monkeypatch.setattr(background_side_run, "ClaudeRunRecorder", _BudgetRecorder)
+        try:
+            # Completion origin returns the fixed manager_budget over-cap reply without mutating main session.budget.
+            reply = await asyncio.wait_for(_background(agent, TurnOrigin.COMPLETION, "synthetic"), 3)
+            assert "$0.25" in reply or "0.25" in reply
+            assert agent._session_now().budget is None
+            assert "spend" in seen_recorder_kwargs[0]
+            assert seen_recorder_kwargs[0]["spend"].cap == 0.25
+            assert callable(seen_run_turn_kwargs[0].get("stop"))
+
+            # Idle-check / non-completion origin raises OverCap.
+            with pytest.raises(OverCap):
+                await asyncio.wait_for(_background(agent, TurnOrigin.IDLE_CHECK, "synthetic"), 3)
+            assert agent._session_now().budget is None
+        finally:
             await agent.stop()
             await controller.stop()
 

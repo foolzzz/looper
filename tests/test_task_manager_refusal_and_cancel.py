@@ -288,7 +288,7 @@ def test_stop_turn_during_verify_readback_cancels_readback_and_releases_dir_lock
             fake_resident = _FakeResident(agent)
             agent.resident = fake_resident  # type: ignore[assignment]
             settings = AgentSettings(profile=builtin_resolved_profile())
-            launch = tm.Launch(settings, role=None, use_id="task_manager")
+            launch = tm.Launch(settings, role=tm.AgentType.TASK_MANAGER, use_id="task_manager")
             reopened = SimpleNamespace(work_dir=str(repo), mode=task_workspaces.ReopenMode.WRITE, reason="")
 
             async def fake_prepare_turn(*, cancel: Any = None) -> Any:
