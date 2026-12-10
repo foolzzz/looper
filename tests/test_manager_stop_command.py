@@ -66,6 +66,7 @@ def test_stop_from_the_same_chat_stops_the_turn(agent_db: Any) -> None:
             stop = _tg("/stop")
             await bus.publish(stop)
             await handling
+            await asyncio.gather(*manager._stop_tasks)
             assert inbox.empty()
             assert stop.message_id not in [e.message_id for e in bus.journal.undelivered()]
             texts = _texts(chat)
@@ -109,6 +110,7 @@ def test_stop_while_the_quote_is_read_stops_the_message_before_the_model(agent_d
             await asyncio.wait_for(reading.wait(), 10)
             await bus.publish(message("/stop"))
             await asyncio.wait_for(handling, 10)
+            await asyncio.gather(*manager._stop_tasks)
             assert cancelled.is_set() and session.turns == [] and inbox.empty()
             assert sorted(_texts(bus.get_queue(lark.agent_id))) == ["已停止当前回复。", "已停止，这次没有回复。"]
             assert manager._stopped_notes == ['[Looper] The user withdrew a message before you saw it (it began: '
@@ -389,6 +391,62 @@ def test_a_stop_reaching_the_message_loop_still_uses_the_code_path(tmp_path: Pat
             assert await _replies(chat, timeout=5) == ["现在没有正在进行的回复。"]
             assert session.turns == [] and not manager._turns.live()
         finally:
+            await manager.stop()
+            await bus.shutdown()
+
+    asyncio.run(run())
+
+
+def test_solo_chat_stop_stops_all_targets_before_marker_wait_and_reports_unconfirmed(
+    tmp_path: Path, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Solo Manager /stop stops both running and queued turns before waiting on delivered.txt, and reports
+    unconfirmed rather than success when marker write fails."""
+    import threading
+
+    async def run() -> None:
+        session = _Session(hold=True)
+        manager, bus, _ = _manager(tmp_path, session)
+        await manager.start(bus)
+        chat = bus.get_queue(TELEGRAM.agent_id)
+        entered, release = threading.Event(), threading.Event()
+        calls = 0
+        real_mark = bus.journal.mark_delivered_many
+
+        def fail_once(ids: Any) -> None:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            assert release.wait(5)
+            if calls == 1:
+                raise OSError("synthetic write error")
+            real_mark(ids)
+
+        monkeypatch.setattr(bus.journal, "mark_delivered_many", fail_once)
+        try:
+            first, second = _tg("first"), _tg("second")
+            await bus.publish(first)
+            await asyncio.wait_for(session.running.wait(), 5)
+            await bus.publish(second)
+            await until(lambda: manager.turn_for(second.message_id) is not None, timeout=5)
+            stop_msg = _tg("/stop")
+            await bus.publish(stop_msg)
+            await asyncio.to_thread(entered.wait, 5)
+            await asyncio.sleep(0.05)
+            t1, t2 = manager.turn_for(first.message_id), manager.turn_for(second.message_id)
+            assert (t1 is None or t1.stop is not None) and (t2 is None or t2.stop is not None)
+            # /stop reply must not be queued while marker write is held.
+            pending = bus.take_queue(TELEGRAM.agent_id)
+            assert not [e for e in pending if e.reply_to == stop_msg.message_id and e.message_type is MessageType.AGENT_REPLY]
+            release.set()
+            session._stopped.set()
+            await asyncio.gather(*manager._stop_tasks)
+            replies = [e.payload["text"] for e in bus.take_queue(TELEGRAM.agent_id)
+                       if e.reply_to == stop_msg.message_id and e.message_type is MessageType.AGENT_REPLY]
+            assert len(replies) == 1 and "未确认" in replies[0]
+        finally:
+            release.set()
+            session._stopped.set()
             await manager.stop()
             await bus.shutdown()
 

@@ -27,7 +27,7 @@ from ..message import (
     channel_address,
 )
 from ..task_notice import NotifyTarget, TargetKind
-from .base import ChannelAdapter, DeliveryReceipt, PostReceipt, settle_sent
+from .base import ChannelAdapter, DeliveryReceipt, PostOutcome, PostReceipt, settle_sent
 from .proactive import record_delivery, store_envelope_body
 
 logger = logging.getLogger(__name__)
@@ -227,11 +227,20 @@ class WebChannelAdapter(ChannelAdapter):
         if isinstance(entry_kind, str):
             saved["entry_kind"] = entry_kind
         receipt = DeliveryReceipt(channel="web", success=True)
+        from .outbound import SupersededDelivery, body_owner
+
+        owner = body_owner.get()
+        if owner is not None:
+            saved["task_run"] = owner
         try:
             await save_message(**saved)
+        except SupersededDelivery:
+            return DeliveryReceipt(channel="web", success=False, outcome=PostOutcome.SUPERSEDED)
         except Exception as exc:
             logger.warning("web: could not add a reply to chat %s", session_id, exc_info=True)
             receipt = DeliveryReceipt(channel="web", success=False, error=f"could not save to chat: {exc}")
+            if owner is not None:
+                return receipt
         self._chats.publish(session_id, {
             "kind": "chat.message",
             "payload": {"message_id": message_id, "role": "assistant", "content": text,
@@ -421,8 +430,10 @@ class WebChannelAdapter(ChannelAdapter):
                 if not self._running:
                     break
                 await self.deliver(envelope)
-                # Settled with no await since the hand-off returned: a stop cannot land before the mark.
-                settle_sent(self._bus, envelope)
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before taking the next envelope.
+                if (settlement := settle_sent(self._bus, envelope)) is not None:
+                    await settlement
         except asyncio.CancelledError:
             pass
 

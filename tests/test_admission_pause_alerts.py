@@ -381,29 +381,87 @@ def test_schedule_hold_reads_the_windows_outside_the_admission_lock(controller):
 @pytest.mark.parametrize("reset", [RESET, None], ids=["known", "unknown"])
 def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, reset):
     """The claim rows outlive a restart; a new controller that finds the same pause makes the same keys."""
-    from types import SimpleNamespace
+    import hashlib
+    import re
 
     from looper.agents import gate_service
-    from looper.db import profile_registry, provider_admission, provider_limits, system_settings
+    from looper.agents.admission_notices import NoticeReceipt, operator_notice_receipt
+    from looper.agents.channels.base import PostReceipt
+    from looper.agents.gate_service import GateChat
+    from looper.agents.task_notice import NotifyChannel, NotifyTarget, TargetKind
+    from looper.db import channel_outbox, profile_registry, provider_admission, provider_limits, system_settings
 
-    claimed: set[str] = set()
+    rows: dict[str, str] = {}
+    written_at: dict[str, datetime] = {}
+    clock = {"at": NOW}
+    sent_keys: set[tuple[str, str, str]] = set()
+    chat = GateChat(
+        NotifyChannel.TELEGRAM,
+        NotifyTarget(TargetKind.CHAT, "operator-chat"),
+        "channel-telegram",
+    )
 
-    async def claim(key, value):
-        if key in claimed:
+    def like(value: str, pattern: str) -> bool:
+        """SQL ``LIKE``: ``%`` is any text and ``_`` is one character."""
+        parts = []
+        for char in pattern:
+            if char == "%":
+                parts.append(".*")
+            elif char == "_":
+                parts.append(".")
+            else:
+                parts.append(re.escape(char))
+        return re.fullmatch("".join(parts), value) is not None
+
+    async def get_settings(keys, *, pool=None):
+        return {key: rows[key] for key in keys if key in rows}
+
+    async def claim_lease(key, owner, *, expired_pattern, seconds):
+        """Claim a free key, refuse a live lease, and take over an expired one for the same operation."""
+        current = rows.get(key)
+        if current is None:
+            rows[key] = owner
+            written_at[key] = clock["at"]
+            return True
+        age = (clock["at"] - written_at[key]).total_seconds()
+        if like(current, expired_pattern) and age >= seconds:
+            rows[key] = owner
+            written_at[key] = clock["at"]
+            return True
+        return False
+
+    async def finish_lease(key, owner, *, receipt):
+        """Only the current owner records ``sent`` or releases the lease."""
+        if rows.get(key) != owner:
             return False
-        claimed.add(key)
+        if receipt is None:
+            del rows[key]
+            written_at.pop(key, None)
+            return True
+        rows[key] = receipt
+        written_at[key] = clock["at"]
         return True
 
     sends: list[tuple[str, str]] = []
 
-    async def sender(channel, chat, text, *, group=None, idempotency_key=None):
+    async def sender(channel, chat_id, text, *, group=None, idempotency_key=None):
         sends.append((idempotency_key, text))
         return True, None
 
-    monkeypatch.setattr(system_settings, "claim", claim)
+    async def has_sent_key(channel_id, chat_id, idempotency_key):
+        return (channel_id, chat_id, idempotency_key) in sent_keys
+
+    async def receipt_sender(channel_id, target, text, *, idempotency_key=None):
+        sends.append((idempotency_key, text))
+        return PostReceipt(True)
+
+    # Pause alerts dedupe through the lease, which reads the target kind before it sends.
+    monkeypatch.setattr(system_settings, "get_settings", get_settings)
+    monkeypatch.setattr(system_settings, "claim_lease", claim_lease)
+    monkeypatch.setattr(system_settings, "finish_lease", finish_lease)
     monkeypatch.setattr(system_settings, "put_settings", AsyncMock())
-    monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=SimpleNamespace(
-        channel_id="dashboard", target=SimpleNamespace(id="operator-chat", group=False))))
+    monkeypatch.setattr(channel_outbox, "has_sent_key", has_sent_key)
+    monkeypatch.setattr(gate_service, "dashboard_target", AsyncMock(return_value=chat))
     monkeypatch.setattr(admission_notices, "_sender", sender)
     monkeypatch.setattr(profile_registry, "get_provider", AsyncMock(return_value={
         "id": "account", "name": "Account", "max_concurrency": None, "vendor_type": "anthropic"}))
@@ -411,6 +469,7 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
     monkeypatch.setattr(provider_admission, "read_all", AsyncMock(return_value=[]))
 
     async def one_life(now):
+        clock["at"] = now
         c = admission.Controller(now=lambda: now)
         c.active = True
         monkeypatch.setattr(admission, "_controller", c)
@@ -425,6 +484,19 @@ def test_a_restart_within_the_same_pause_sends_no_second_alert(monkeypatch, rese
         assert len(sends) == 1 and "后台车道暂停" in sends[0][1]
         await one_life(NOW + timedelta(minutes=10))  # a restart later in the same pause
         assert len(sends) == 1
+        key = next(iter(rows))
+        assert rows[key] == "sent"
+        # The clock above is already past the lease. A crashed receipt write leaves an expired lease whose
+        # outbox row is sent: recovery records sent and does not send again.
+        route = f"{chat.channel_id}/{chat.target.kind.value}/{chat.target.id}"
+        binding = hashlib.sha256(route.encode()).hexdigest()
+        rows[key] = f"sending:expired:{binding}"
+        idempotency_key = "notice:" + hashlib.sha256(key.encode()).hexdigest()[:40]
+        sent_keys.add((chat.channel_id, chat.target.id, idempotency_key))
+        monkeypatch.setattr(admission_notices, "_receipt_sender", receipt_sender)
+        assert await operator_notice_receipt(key, "again") is NoticeReceipt.PREVIOUSLY_CONFIRMED
+        assert len(sends) == 1
+        assert rows[key] == "sent"
 
     asyncio.run(scenario())
 

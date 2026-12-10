@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 
 from ..db import tasks as db_tasks
 from .acceptance_result import ResultEvidence
+from .delivery_state import DeliveryRecord, DeliveryState, TRIGGER_CHARS, body_digest, fact_line
 from .links import is_public, task_link
 from .message import builtin_channel_id, is_lark, parse_channel_id
 
@@ -39,15 +40,8 @@ LEAD_CHARS = 300
 LONG_RESULT_CHARS = 4000
 # Reading that summary must not hold the completion. Past this, the notice is the one with no stored result.
 LONG_RESULT_READ_SECONDS = 2
-# One completion turn may read several tasks. The whole read, not each task, stops after this.
-# Fact lines already added stay; a task not finished is sent as if it had no stored result.
 LONG_RESULT_TURN_SECONDS = 5
 PLANNER_NOTE_LEAD = "规划者的说明："
-_VERIFIED_SUMMARY = (
-    "SELECT result->>'summary' FROM task_steps WHERE task_id = $1 AND status = 'verified' "
-    "ORDER BY step_index DESC LIMIT 1"
-)
-_DELIVERED_HEADING = "## Delivered"
 # A group notice is sent in messages of at most this many characters (Telegram's own limit is 4,096).
 GROUP_MESSAGE_CHARS = 4000
 
@@ -175,38 +169,71 @@ def ends_task(status: str | None) -> bool:
     return isinstance(status, str) and status in db_tasks.PLANNER_END_STATUSES
 
 
-def long_result_fact(count: int, *, link: str | None, task_id: str) -> str:
-    """One code-written line: the stored result's length, that this message did not carry it, and where it is.
+def _full(count, record, link, task_id, english):
+    if english:
+        return f"The result contains {count} characters. The full body was delivered."
+    return f"结果共 {count} 个字符，正文已完整送达。"
 
-    ``link`` is an address the reader can open. Without one, the line names the Looper task page together with
-    ``task_id`` and carries no address.
-    """
+
+def _partial(count, record, link, task_id, english):
+    sent = f"{record.parts_sent}/{record.parts_total}"
+    if english:
+        page = f"the task page: {link}" if link else f"the Looper task page ({task_id})."
+        return f"The result contains {count} characters. Part {sent} was delivered. The rest is on {page}"
+    page = f"任务页：{link}" if link else f" Looper 任务页（{task_id}）。"
+    return f"结果共 {count} 个字符，正文已送达第 {sent} 部分，其余见{page}"
+
+
+def _failed(count, record, link, task_id, english):
+    if english:
+        page = f"the task page: {link}" if link else f"the Looper task page ({task_id})."
+        return f"The result contains {count} characters. The body could not be delivered. Read it on {page}"
+    page = f"任务页：{link}" if link else f" Looper 任务页（{task_id}）。"
+    return f"结果共 {count} 个字符，正文未能送达，全文见{page}"
+
+
+def _unattempted(count, record, link, task_id, english):
     if link:
         return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在任务页：{link}"
     return f"结果共 {count} 个字符，没有随这条消息发送，完整文本在 Looper 任务页（{task_id}）。"
 
 
-def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
-                          lead: str | None = PLANNER_NOTE_LEAD) -> str:
-    """``text`` with the fact line inserted, or ``text`` itself when there is nothing to say.
+_DELIVERY_SENTENCES = {
+    DeliveryState.DELIVERED_FULL: _full,
+    DeliveryState.DELIVERED_PARTIAL: _partial,
+    DeliveryState.DELIVERY_FAILED: _failed,
+    DeliveryState.NOT_APPLICABLE: _unattempted,
+}
+if missing := set(DeliveryState).difference(_DELIVERY_SENTENCES):
+    raise RuntimeError(f"Missing long-result notice sentences for delivery states: {sorted(missing)}")
 
-    ``stored`` of None, not a string, or at most ``LONG_RESULT_CHARS`` returns ``text`` unchanged. Otherwise the fact
-    line goes immediately after a ``## Delivered`` heading line, or after the first line when there is none, and
-    ``lead`` follows it when ``lead`` is not None. Notice callers keep the default ``PLANNER_NOTE_LEAD``. A completion
-    turn passes ``lead=None``, so only the fact line is inserted: the rest of ``text`` is the manager's reply.
-    Everything already in ``text`` stays, in order.
-    """
-    if not isinstance(stored, str) or len(stored) <= LONG_RESULT_CHARS:
+
+def long_result_fact(count: int, *, link: str | None, task_id: str,
+                     record: DeliveryRecord | None = None, english: bool = False) -> str:
+    """Choose the long-result line from the delivery outcome and the stored length."""
+    state = record.state if record is not None else DeliveryState.NOT_APPLICABLE
+    return _DELIVERY_SENTENCES[state](count, record, link, task_id, english)
+
+
+def with_long_result_fact(text: str, stored: str | None, *, link: str | None, task_id: str,
+                          record: DeliveryRecord | None = None, lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    if not isinstance(stored, str) or len(stored) <= TRIGGER_CHARS:
         return text
     lines = text.split("\n")
-    inserted = [long_result_fact(len(stored), link=link, task_id=task_id)]
+    if (
+        record is not None
+        and record.state is DeliveryState.DELIVERED_FULL
+        and (receipt := fact_line(record))
+        and receipt in lines
+    ):
+        return text
+    if record is not None and (previous := fact_line(record)):
+        lines = [line for line in lines if line != previous]
+    inserted = [long_result_fact(len(stored), link=link, task_id=task_id, record=record)]
     if lead is not None:
         inserted.append(lead)
-    for index, line in enumerate(lines):
-        if line == _DELIVERED_HEADING:
-            lines[index + 1:index + 1] = inserted
-            return "\n".join(lines)
-    lines[1:1] = inserted
+    position = next((i + 1 for i, line in enumerate(lines) if line == "## Delivered"), 1)
+    lines[position:position] = inserted
     return "\n".join(lines)
 
 
@@ -226,38 +253,31 @@ def web_fact_link(base: str, task_id: str) -> str:
     return task_link(base, task_id)
 
 
-async def load_verified_summary(task_id: str) -> str | None:
-    """The last verified step's stored summary. None when that step has none, or the read cannot finish.
-
-    The read is the last verified step itself (highest ``step_index``, status verified), not an earlier step whose
-    summary happens to be non-empty. It gives up after ``LONG_RESULT_READ_SECONDS``.
-    """
-    from ..db.connection import PoolNotInitializedError, get_pool
-
-    try:
-        async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
-            row = await get_pool().fetchrow(_VERIFIED_SUMMARY, task_id)
-    except (PoolNotInitializedError, TimeoutError):
-        return None
-    except Exception:
-        logger.warning("task %s: cannot read the stored step summary", task_id, exc_info=True)
-        return None
-    if row is None:
-        return None
-    text = row[0]
-    return text if isinstance(text, str) and text else None
-
-
-async def annotate_long_result(text: str, task_id: str, *, link: str | None,
+async def annotate_long_result(text: str, task_id: str, *, link: str | None, expected_run_no: int | None = None,
                                lead: str | None = PLANNER_NOTE_LEAD) -> str:
-    """The built notice or reply, with the long-result fact when this task's last verified summary is long.
+    """Read the run, stored body and delivery together before rendering its fact."""
+    from ..db.connection import PoolNotInitializedError
+    from ..db.task_delivery import load_delivery_inputs
 
-    ``lead`` defaults to ``PLANNER_NOTE_LEAD``. ``None`` inserts the fact line alone.
-    """
     if not task_id:
         return text
-    return with_long_result_fact(
-        text, await load_verified_summary(task_id), link=link, task_id=task_id, lead=lead)
+    try:
+        async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
+            row = await load_delivery_inputs(task_id)
+    except (PoolNotInitializedError, TimeoutError):
+        return text
+    except Exception:
+        logger.warning("task %s: cannot read long-result facts", task_id, exc_info=True)
+        return text
+    if row is None or (expected_run_no is not None and row["run_no"] != expected_run_no):
+        return text
+    body = row["summary"]
+    if not isinstance(body, str) or len(body) <= TRIGGER_CHARS:
+        return text
+    record = DeliveryRecord.from_json(row["delivery"])
+    if record is not None and (record.run_no, record.body_sha256) != (row["run_no"], body_digest(body)):
+        record = None
+    return with_long_result_fact(text, body, link=link, task_id=task_id, record=record, lead=lead)
 
 
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:

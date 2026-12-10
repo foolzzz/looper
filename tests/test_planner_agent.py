@@ -294,7 +294,7 @@ class Harness:
         return True
 
     async def start(self, requirement: str = "build the calc package") -> None:
-        await self.planner.start(self.bus)
+        await self.planner.start(self.bus, run_no=1)
         await self.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS,
             target=self.planner.agent_address,
@@ -497,7 +497,8 @@ class TestPlanning:
         assert [row["instruction"] for row in created["steps"]] == ["do s1", "do s2", "do s3"]
         assert [s["status"] for s in agent_db.store.steps["t1"].values()] == ["verified"] * 3
         phases = [call.args[1] for call in agent_db.update_task_phase.await_args_list]
-        assert phases == ["planning", "executing", "completed"]
+        assert phases == ["planning", "executing"]
+        agent_db.settle_completion.assert_awaited_once()
 
         first, *decisions = [turn["text"] for turn in claude.turns()]
         assert first.startswith("[PLAN]")
@@ -649,7 +650,7 @@ class TestPlanning:
             agent_db.save_plan.side_effect = agent_db.store.save
             h.statuses.clear()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
                 payload={"restart": RestartMode.CONTINUE, "requirement": "build the calc package",
@@ -1149,10 +1150,10 @@ class TestResidentClaude:
             await h.start()
             await h.until(lambda: h.held)  # planned (0.25); the Worker keeps running
             # The server stops; the database keeps the plan, the session and its running total.
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             await h.planner.stop()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             assert await h.say("are you there?") == "still here"
 
         h = drive(claude, hold_first(), scenario)
@@ -1455,9 +1456,9 @@ class TestResume:
             assert saved["d"]["result"]["summary"] == "did it"  # the cut-off decision's input
 
             resumed = True
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
                 payload={"task_id": "t1"}, correlation_id="corr-1",

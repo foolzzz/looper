@@ -37,7 +37,7 @@ def test_router_record_reaches_task_detail_and_manager_get(monkeypatch, tmp_path
         try:
             await router._handle_planner_status(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-                payload={"task_id": task_id, "status": status, "summary": summary,
+                payload={"task_id": task_id, "run_no": 1, "status": status, "summary": summary,
                          **({"process_record": record} if record is not None else {})}))
             stored = await tasks.get_task(task_id, pool=pool)
             assert stored["status"] == status

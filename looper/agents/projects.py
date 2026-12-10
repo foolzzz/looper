@@ -1064,12 +1064,22 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
                 # The pause is durable before the TaskRouter consumes the Planner's status message.
                 phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
     from . import admission
+    from ..db import task_delivery as db_task_delivery
+    from .delivery_state import DeliveryRecord, delivery_status_view
     # A turn of this task that account admission holds for usage now: typed, beside the activity text.
     usage_hold = admission.task_hold(task_id)
+    delivery_view = None
+    try:
+        delivery_record = DeliveryRecord.from_json(await db_task_delivery.read_delivery(task_id))
+        if delivery_record is not None and delivery_record.run_no == raw.get("run_no"):
+            delivery_view = delivery_status_view(delivery_record)
+    except Exception:
+        logger.debug("cannot read delivery state for task %s", task_id, exc_info=True)
     return {
         **({"holds": failure_holds} if failure_holds is not None else {}),
         **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
         **({"usage_hold": usage_hold.view()} if usage_hold is not None else {}),
+        **({"delivery": delivery_view} if delivery_view is not None else {}),
         "task_id": raw.get("id", ""),
         "requirement": raw.get("requirement", ""),
         "name": raw.get("name", ""),
@@ -1417,6 +1427,10 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 status = reply.payload.get("status") or "not active"
                 raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
             return
+        # No live router to wait for: revoke this run's send authorization immediately before publishing stop.
+        from .channels.outbound import revoke_send_authorization
+
+        revoke_send_authorization(task_id, target_run_no)
     if action in ("restart", "start_over"):
         if operator_actor is not None:
             from .failure_handling import get_service

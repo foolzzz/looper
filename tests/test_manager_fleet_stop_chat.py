@@ -313,3 +313,80 @@ def test_cross_manager_stop_boundary_log(tmp_path, monkeypatch, caplog, channel,
             assert all("sentinel-private-message" not in str(x.__dict__) and "sentinel-private-token" not in str(x.__dict__)
                        for x in caplog.records)
     asyncio.run(run())
+
+
+def test_chat_stop_stops_all_targets_and_queues_status_before_waiting_for_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-phase batch stop: every target receives stop and Stopping status before waiting on delivered.txt."""
+    import threading
+    from looper.agents.bus import MessageJournal
+
+    async def run() -> None:
+        async with fleet(tmp_path) as r:
+            first_env = message(r.a, "first")
+            second_env = message(r.b, "second")
+            await r.bus.publish(first_env)
+            await r.bus.publish(second_env)
+            first = r.a._register_turn(first_env)
+            second = r.b._register_turn(second_env)
+            first.phase = TurnPhase.RUNNING
+            entered, release = threading.Event(), threading.Event()
+            real_mark = r.bus.journal.mark_delivered_many
+
+            def gated(ids: Any) -> None:
+                entered.set()
+                assert release.wait(5)
+                real_mark(ids)
+
+            monkeypatch.setattr(r.bus.journal, "mark_delivered_many", gated)
+            stopping = asyncio.create_task(r.fleet.stop_chat("channel-telegram", "42", via="telegram"))
+            try:
+                await asyncio.to_thread(entered.wait, 5)
+                await asyncio.sleep(0.05)
+                # Both targets already received stop and Stopping status while marker write is blocked.
+                assert first.stop is not None and second.stop is not None
+                statuses = [e for e in r.bus.take_queue("channel-telegram")
+                            if e.message_type is MessageType.STATUS_UPDATE and e.payload.get("text") == "Stopping…"]
+                assert {e.reply_to for e in statuses} == {first_env.message_id, second_env.message_id}
+                assert not stopping.done()
+                release.set()
+                summary = await asyncio.wait_for(stopping, 5)
+                assert summary.stopping == 2 and summary.unconfirmed == 0
+                fresh = {e.message_id for e in MessageJournal(r.bus.journal._dir).undelivered()}
+                assert first_env.message_id not in fresh and second_env.message_id not in fresh
+            finally:
+                release.set()
+                if not stopping.done():
+                    await asyncio.gather(stopping, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_chat_stop_reports_unconfirmed_when_marker_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        async with fleet(tmp_path) as r:
+            first_env = message(r.a, "first")
+            await r.bus.publish(first_env)
+            first = r.a._register_turn(first_env)
+            first.phase = TurnPhase.RUNNING
+            calls = 0
+            real_mark = r.bus.journal.mark_delivered_many
+
+            def fail_once(ids: Any) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError("synthetic write failure")
+                real_mark(ids)
+
+            monkeypatch.setattr(r.bus.journal, "mark_delivered_many", fail_once)
+            summary = await r.fleet.stop_chat("channel-telegram", "42", via="telegram")
+            assert first.stop is not None
+            assert summary.stopping == 0 and summary.unconfirmed == 1
+            reply = chat_stop_reply(summary)
+            assert reply != STOP_DONE_REPLY and "未确认" in reply
+
+    asyncio.run(run())

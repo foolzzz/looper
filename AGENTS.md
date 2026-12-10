@@ -60,6 +60,7 @@ start:
 
 ## Tests And Validation
 
+- The operation-level registry lives in [tests/operation_levels.json](tests/operation_levels.json).
 - Follow the testing scheme in the plan's section 1; it says which tests a
   change needs and when they are written.
 - Run tests from the worktree root with `uv run --extra test python -m pytest`.

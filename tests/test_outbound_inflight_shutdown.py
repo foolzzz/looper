@@ -12,11 +12,13 @@ from looper.agents.channels.lark_transport import CliTransport
 from looper.agents.supervisor import cancel_tasks
 from looper.agents.channels.telegram_request import GatedRequest, TelegramOutboxTransport
 from looper.db import channel_outbox as db
+from looper.db import projects, tasks
 from tests.db_support import run_db
 
 
 @pytest.mark.parametrize("interrupt", ["stop", "deadline"])
-def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, interrupt):
+@pytest.mark.parametrize("owned", [False, True], ids=["unowned", "claimed"])
+def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, interrupt, owned):
     async def check(pool):
         reading = asyncio.Event()
         writing, finish_write = asyncio.Event(), asyncio.Event()
@@ -32,10 +34,10 @@ def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, int
 
         mark_sent = db.mark_sent
 
-        async def persist_receipt(row_id, external_id):
+        async def persist_receipt(row_id, external_id, **claim):
             writing.set()
             await finish_write.wait()
-            await mark_sent(row_id, external_id)
+            await mark_sent(row_id, external_id, **claim)
 
         monkeypatch.setattr(lark_cli, "run_json", run_json)
         if interrupt == "stop":
@@ -46,14 +48,22 @@ def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, int
         transport.on_thread_activity = remember
         gateway = outbound.Gateway("channel-lark")
         outbox = outbound.Outbox("channel-lark", transport, gateway, protocol="lark")
-        send = asyncio.create_task(outbox.send(
-            "send", "oc_test", {"text": "example"}, None, "stable-key", "notify"))
+        if owned:
+            await projects.create_project(project_id="p", name="Project")
+            await tasks.create_task(task_id="t", requirement="Deliver", project_id="p")
+        owner = ("t", 1) if owned else None
+        with outbound.body_post(retry_rejected=False, owner=owner):
+            send = asyncio.create_task(outbox.send(
+                "send", "oc_test", {"text": "example"}, None, "stable-key", "notify"))
         stopping = None
         try:
             async with asyncio.timeout(5):
                 await reading.wait()
+                claimed, = await pool.fetch("SELECT state, claim_token, task_id FROM channel_outbox")
+                assert claimed["state"] == "sending" and claimed["claim_token"] is not None
+                assert claimed["task_id"] == ("t" if owned else None)
+                worker, = outbox._workers
                 if interrupt == "stop":
-                    worker, = outbox._workers
                     stopping = asyncio.create_task(outbox.stop())
                     await writing.wait()
                     worker.cancel()
@@ -63,10 +73,13 @@ def test_lark_outbox_keeps_the_id_when_bookkeeping_is_cancelled(monkeypatch, int
                     with pytest.raises(asyncio.CancelledError):
                         await send
                 else:
+                    await worker
+                row, = await pool.fetch("SELECT state, external_id FROM channel_outbox")
+                assert row["state"] != "superseded"
+                assert (row["state"], row["external_id"]) == ("sent", "om_sent")
+                if interrupt != "stop":
                     receipt = await send
                     assert receipt.success and receipt.external_ids == ("om_sent",)
-                row, = await pool.fetch("SELECT state, external_id FROM channel_outbox")
-                assert (row["state"], row["external_id"]) == ("sent", "om_sent")
                 assert len(sends) == 1
         finally:
             finish_write.set()

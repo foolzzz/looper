@@ -378,7 +378,7 @@ def test_dispatch_step_revalidates_cached_strong_profile_on_restart(
     h = Harness(tmp_path, claude, lambda env: None)
 
     async def run():
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         try:
             h.planner._execution = ProjectExecution.from_row({
                 "ladder": "on", "ladder_strong_profile": "deleted-profile",

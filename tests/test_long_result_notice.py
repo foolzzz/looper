@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents.acceptance_result import CheckCounts, ResultEvidence
+from looper.agents.delivery_state import TRIGGER_CHARS
 from looper.agents.links import DashboardUrl, task_link
 from looper.agents.message import TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, planner_address
 from looper.agents.task_notice import (
@@ -34,7 +35,7 @@ from looper.agents.task_notice import (
     chat_fact_link,
     lead,
     link_line,
-    load_verified_summary,
+    annotate_long_result,
     long_result_fact,
     notice_text,
     web_end_text,
@@ -43,6 +44,7 @@ from looper.agents.task_notice import (
 )
 from looper.agents.tiers.task import Task, TaskRouter
 from looper.db.connection import PoolNotInitializedError
+from looper.db.task_delivery import load_delivery_inputs
 from tests.db_support import DSN, run_db
 
 LONG = "x" * 36_000
@@ -134,11 +136,11 @@ def test_a_summary_of_36000_characters_opens_delivered_with_the_fact(channel: No
     assert link_line(task_link(DASHBOARD, TASK), channel) in fact
     assert lead_line == PLANNER_NOTE_LEAD
     assert rest.startswith(MODEL)
-    assert len(LONG) > LONG_RESULT_CHARS
+    assert len(LONG) > TRIGGER_CHARS
 
 
-@pytest.mark.parametrize("count", [LONG_RESULT_CHARS, LONG_RESULT_CHARS - 1])
-def test_at_or_below_4000_characters_the_notice_is_byte_identical(count: int) -> None:
+@pytest.mark.parametrize("count", [TRIGGER_CHARS, TRIGGER_CHARS - 1])
+def test_at_or_below_1000_characters_the_notice_is_byte_identical(count: int) -> None:
     stored = "y" * count
     built = _built()
     final = with_long_result_fact(
@@ -158,23 +160,22 @@ def test_at_or_below_4000_characters_the_notice_is_byte_identical(count: int) ->
 
 @pytest.mark.usefixtures("agent_db")
 def test_a_task_with_no_notice_target_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import looper.agents.task_notice as task_notice
-
+    run_no = 1  # The agent_db fixture reports run 1 as current.
     called: list[str] = []
 
-    async def load(task_id: str) -> str:
+    async def load(task_id: str) -> dict[str, object]:
         called.append(task_id)
-        return LONG
+        return {"summary": LONG, "run_no": run_no, "delivery": None}
 
-    monkeypatch.setattr(task_notice, "load_verified_summary", load)
+    monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", load)
     router = TaskRouter(runtime_root=tmp_path, dashboard_url=DASHBOARD)
     router._bus = SimpleNamespace(publish=AsyncMock())
     router._tasks["task-n1"] = Task(
         task_id="task-n1", requirement="Add division to calc.", goal_id="calc", work_dir="/w",
-        project_id="proj-1", origin_channel_id="channel-web", notify=None, title="calc")
+        project_id="proj-1", origin_channel_id="channel-web", notify=None, title="calc", run_no=run_no)
     envelope = MessageEnvelope.create(
         source=planner_address("task-n1"), target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
-        payload={"task_id": "task-n1", "status": "completed", "summary": SUMMARY})
+        payload={"task_id": "task-n1", "status": "completed", "run_no": run_no, "summary": SUMMARY})
     asyncio.run(router._handle_planner_status(envelope))
     passed = [call.args[0].payload for call in router._bus.publish.await_args_list]
     assert len(passed) == 1
@@ -205,7 +206,7 @@ def test_the_web_end_text_states_the_same_fact() -> None:
     assert lead_line == PLANNER_NOTE_LEAD
     assert rest.startswith(MODEL)
     short = web_end_text("completed", "calc", SUMMARY)
-    assert with_long_result_fact(short, "y" * LONG_RESULT_CHARS, link=web_fact_link(DASHBOARD, TASK), task_id=TASK) is short
+    assert with_long_result_fact(short, "y" * TRIGGER_CHARS, link=web_fact_link(DASHBOARD, TASK), task_id=TASK) is short
 
 
 def test_the_fact_line_precedes_the_model_text() -> None:
@@ -321,7 +322,7 @@ def test_short_and_missing_stored_results_leave_builders_byte_identical(origin_m
         "## Why it ended\nstopped\n\n## Done\n- nothing\n\n## Not done\n- nothing",
         "M" * 2500, "M" * 4500, "line one\nline two",
     )
-    stored_values: tuple[Any, ...] = (None, "", "y" * (LONG_RESULT_CHARS - 1), "y" * LONG_RESULT_CHARS)
+    stored_values: tuple[Any, ...] = (None, "", "y" * (TRIGGER_CHARS - 1), "y" * TRIGGER_CHARS)
     extras = (None, "Saved branch: topic")
     deliveries = (None, "Delivery complete")
     mismatches: list[str] = []
@@ -392,12 +393,11 @@ def test_the_read_uses_the_last_verified_step_even_when_its_summary_is_empty(mon
             "('old-long', 't-long', 0, 'earlier', 'verified', '{\"summary\": \"\"}'::jsonb), "
             "('last-long', 't-long', 1, 'last', 'verified', $1::jsonb)",
             json.dumps({"summary": "x" * 36000}))
-        assert await load_verified_summary("t-empty") is None
+        assert (await load_delivery_inputs("t-empty"))["summary"] == ""
         built = _built()
-        from looper.agents.task_notice import annotate_long_result
         final = await annotate_long_result(built, "t-empty", link="http://looper.test/#tasks/t-empty")
         assert final == built and final.encode() == built.encode() and "结果共" not in final
-        stored = await load_verified_summary("t-long")
+        stored = (await load_delivery_inputs("t-long"))["summary"]
         assert isinstance(stored, str) and len(stored) == 36000
 
     run_db(test, monkeypatch)
@@ -406,38 +406,37 @@ def test_the_read_uses_the_last_verified_step_even_when_its_summary_is_empty(mon
 def test_a_read_that_exceeds_the_deadline_leaves_the_notice_unchanged(monkeypatch, caplog) -> None:
     async def fetchrow(*_args, **_kwargs):
         await asyncio.sleep(1)
-        return ("x" * 36000,)
+        return {"summary": "x" * 36000, "run_no": 1, "delivery": None}
 
-    monkeypatch.setattr("looper.db.connection.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
+    monkeypatch.setattr("looper.db.task_delivery.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
     monkeypatch.setattr("looper.agents.task_notice.LONG_RESULT_READ_SECONDS", 0.05)
     built = _built()
     with caplog.at_level("WARNING"):
-        assert asyncio.run(load_verified_summary(TASK)) is None
-    from looper.agents.task_notice import annotate_long_result
+        assert asyncio.run(annotate_long_result(built, TASK, link=None)) is built
     final = asyncio.run(annotate_long_result(built, TASK, link="http://looper.test/#tasks/task-long"))
     assert final == built
     assert final.encode() == built.encode()
     assert "结果共" not in final
-    assert "cannot read the stored step summary" not in caplog.text
+    assert "cannot read long-result facts" not in caplog.text
 
 
 def test_a_missing_pool_or_an_unexpected_read_error_leaves_the_notice_unchanged(monkeypatch, caplog) -> None:
     def missing_pool():
         raise PoolNotInitializedError("no pool")
 
-    monkeypatch.setattr("looper.db.connection.get_pool", missing_pool)
+    monkeypatch.setattr("looper.db.task_delivery.get_pool", missing_pool)
     built = _built()
     with caplog.at_level("WARNING"):
-        assert asyncio.run(load_verified_summary(TASK)) is None
+        assert asyncio.run(annotate_long_result(built, TASK, link=None)) is built
     assert caplog.text == ""
 
     async def fetchrow(*_args, **_kwargs):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr("looper.db.connection.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
+    monkeypatch.setattr("looper.db.task_delivery.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
     with caplog.at_level("WARNING"):
-        assert asyncio.run(load_verified_summary(TASK)) is None
-    assert "cannot read the stored step summary" in caplog.text
+        assert asyncio.run(annotate_long_result(built, TASK, link=None)) is built
+    assert "cannot read long-result facts" in caplog.text
     assert with_long_result_fact(built, None, link=None, task_id=TASK) is built
 
 
@@ -454,12 +453,12 @@ def test_one_completion_turn_keeps_facts_already_read_and_drops_the_rest(monkeyp
     async def fetchrow(*_args, **_kwargs):
         calls["n"] += 1
         if calls["n"] <= 2:
-            return (LONG,)
+            return {"summary": LONG, "run_no": 1, "delivery": None}
         await asyncio.sleep(5)
-        return (LONG,)
+        return {"summary": LONG, "run_no": 1, "delivery": None}
 
-    monkeypatch.setattr("looper.db.connection.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
-    rows = [{"task_id": f"task-{index}"} for index in range(6)]
+    monkeypatch.setattr("looper.db.task_delivery.get_pool", lambda: SimpleNamespace(fetchrow=fetchrow))
+    rows = [{"task_id": f"task-{index}", "payload": {}} for index in range(6)]
     text = f"任务完成\n## Delivered\n{MODEL}"
     agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
     started = time.monotonic()
@@ -493,12 +492,12 @@ def _run_completion_facts(monkeypatch: pytest.MonkeyPatch, task_ids: tuple[str, 
                           stored: str | None) -> str:
     from looper.agents.tiers.background_turn import _with_long_result_facts
 
-    async def load(_task_id: str) -> str | None:
-        return stored
+    async def load(_task_id: str) -> dict[str, object]:
+        return {"summary": stored, "run_no": 1, "delivery": None}
 
-    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", load)
+    monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", load)
     agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
-    return asyncio.run(_with_long_result_facts(agent, [{"task_id": task_id} for task_id in task_ids], body))
+    return asyncio.run(_with_long_result_facts(agent, [{"task_id": task_id, "payload": {}} for task_id in task_ids], body))
 
 
 def test_a_completion_turn_with_one_long_result_has_no_planner_lead(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -554,16 +553,16 @@ def test_a_completion_turn_at_or_below_the_threshold_leaves_the_reply_byte_ident
     from looper.agents.tiers.background_turn import _with_long_result_facts
 
     body = _completion_body("任务做完了。", "细节看下面。", "[task-a](http://h/#tasks/a)")
-    rows = [{"task_id": "task-a"}, {"task_id": "task-b"}]
+    rows = [{"task_id": "task-a", "payload": {}}, {"task_id": "task-b", "payload": {}}]
     held: dict[str, str | None] = {"stored": None}
 
-    async def load(_task_id: str) -> str | None:
-        return held["stored"]
+    async def load(_task_id: str) -> dict[str, object]:
+        return {"summary": held["stored"], "run_no": 1, "delivery": None}
 
-    monkeypatch.setattr("looper.agents.task_notice.load_verified_summary", load)
+    monkeypatch.setattr("looper.db.task_delivery.load_delivery_inputs", load)
     agent = SimpleNamespace(_config=SimpleNamespace(dashboard_url=""))
     summary = "## Delivered\n" + MODEL
-    for stored in (None, "", "y" * (LONG_RESULT_CHARS - 1), "y" * LONG_RESULT_CHARS):
+    for stored in (None, "", "y" * (TRIGGER_CHARS - 1), "y" * TRIGGER_CHARS):
         held["stored"] = stored
         result = asyncio.run(_with_long_result_facts(agent, rows, body))
         assert result is body
