@@ -3454,27 +3454,32 @@ Manager tools.
   `userInfo` contents are never retained or shown. The suggested models
   are `auto`, `gpt-5.3-codex`, `gpt-5.6-sol-high`, `composer-2.5` and
   `gemini-3.7-flash-high`, without built-in prices.
-- **Agy** (`looper/agents/runtimes/agy.py` and `agy_channel.py`) serves
-  Worker and Reviewer runs. Looper lists the runtime by default and probes
-  the executable when installed. A missing executable appears as **Not installed**
-  in Settings → Agent Runtimes. The built-in **agy-login** OAuth provider uses
-  Agy's own login and starts with an empty model catalog. In LLM Providers,
-  add the exact model ID you use with Agy to the provider's Models list.
-  Create an Agent Profile with this runtime and that model, then select it
-  under Worker or Reviewer in **Model uses**. The registry and save API report
-  typed reasons for the other uses: resident-session and resume support for
-  Manager, Planner and their following uses; enforced read-only access for Explorer and
-  Consult; a no-tool launch for processor and other tool-less uses; and Claude
-  Code support for the task Manager. Explorer admission reports the same
-  `read_only_not_enforced` reason. Agy has no steering, resume, mid-turn input,
-  or plugin support and reports token usage. A run is one `agy acp --gemini-dir <private>
-  --log-file <private>/cli.log --disable-telemetry` process, ACP v1 on stdio, one session and one prompt:
-  Looper's prompt file and the task as two text parts, the model by
-  `session/set_model`, the run's MCP servers and extra directories in
-  `session/new` (never in a file). A refusal of the model or of a directory
-  ends the run before the prompt. The argv is fixed in code and never carries
-  the remote-agent, remote-control, skip-permissions or IDE flags; print mode
-  is not used, since it has no permission gate and no cancel.
+- **Agy** (`looper/agents/runtimes/agy.py`, `agy_channel.py`, and
+  `acp_resident.py`) serves single-shot runs (Worker, Reviewer, Explorer,
+  Consult, and no-tools roles) over `AgyChannel` and multi-turn resident
+  sessions (Manager, Planner, and task Manager when
+  `task_manager_direct_sandbox` is `not_required`) over `AcpResidentSession`.
+  Looper lists the runtime by default and probes the executable when installed.
+  A missing executable appears as **Not installed** in Settings → Agent
+  Runtimes. The built-in **agy-login** OAuth provider uses Agy's own login and
+  starts with an empty model catalog (or is auto-populated when switching to
+  the built-in `gemini` mode). Agy has no steering, mid-turn input, OS shell
+  sandbox, or plugin support and reports token usage. A single-shot run is one
+  `agy acp --gemini-dir <private> --log-file <private>/cli.log [--include-default-customizations=false] --disable-telemetry`
+  process, ACP v1 on stdio, one session and one prompt: Looper's prompt file
+  and the task as two text parts, the model by `session/set_model`, and the
+  run's MCP servers and extra directories in `session/new` (never in a file).
+  For `no_tools` launches, Looper passes `--include-default-customizations=false`,
+  sends empty MCP servers and directories, denies every permission request, and
+  fails closed if the runtime emits any `tool_call` update. Kept Worker and
+  Reviewer runs store their `--gemini-dir` under `<session_dir>/gemini`, and
+  read-only `consult` runs copy that directory into `<fork_dir>/gemini`, strip
+  MCP configs, and fork or load the saved session (`session/fork` with fallback
+  to `session/load`) under `READ_ONLY_KINDS` permission gating. A refusal of
+  the model or of a directory ends the run before the prompt. The argv is fixed
+  in code and never carries the remote-agent, remote-control, skip-permissions
+  or IDE flags; print mode is not used, since it has no permission gate and no
+  cancel.
   **Isolation:** `--gemini-dir` points agy at a per-run directory of Looper's
   (owner-only, MCP configuration empty, idle ones removed after a day)
   instead of the operator's `~/.gemini`; measured, the operator's MCP
@@ -3515,14 +3520,16 @@ Manager tools.
   Support/antigravity` or `~/Library/Keychains` (the login item). The task
   Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
-  run's access (a read-only gate of `read` and `search` stays in the channel as
-  a second line, though no read-only launch reaches it): a full
-  run `read`, `search`, `edit`, `delete`, `move`, `execute`, `fetch`
-  (agy's web tools cannot be turned off, and a Profile's `web_search: false` is Grok only) and `other` (its MCP tools); an unknown kind, a missing
-  kind, another session's request and every client file or terminal request
-  are refused and reported as permission denials. Tokens come from the end of
-  the prompt (`usage`, thinking counted as output); agy reports no money, so a
-  cost needs a price set for the model.
+  run's access (`ReadOnly.PERMISSIONS`): a `no_tools` run denies every
+  permission request and fails closed on any `tool_call` update; a read-only
+  run (Planner, Explorer, Consult, orchestrated task Manager, or side runs)
+  allows only `read` and `search`; a full run allows `read`, `search`, `edit`,
+  `delete`, `move`, `execute`, `fetch` (agy's web tools cannot be turned off,
+  and a Profile's `web_search: false` is Grok only) and `other` (its MCP
+  tools); an unknown kind, a missing kind, another session's request and every
+  client file or terminal request are refused and reported as permission
+  denials. Tokens come from the end of the prompt (`usage`, thinking counted as
+  output); agy reports no money, so a cost needs a price set for the model.
 - **Coco (TRAE CLI)** (`looper/agents/runtimes/coco.py`, the `coco` CLI)
   runs Manager and Planner through the Codex adapter's `exec --json` path.
   Workers and Reviewers use `coco app-server` and the shared `CodexChannel`
@@ -6482,7 +6489,17 @@ those counts. Running steps keep their starting Profile and stored overrides
 continue to apply.
 
 The built-in `claude` mode uses the built-in role defaults. The `deepseek` mode
-looks up the `dsh/deepseek-v4-pro` and `dsh/deepseek-flash` Profiles by name.
+looks up `dsh/deepseek-flash` by name (and atomically materializes it from a
+unique enabled DeepSeek Anthropic Messages flash model on `rt-dsh` when absent).
+The `gemini` mode assigns three tier-matched Agy Gemini 4 Profiles
+(`agy/gemini-4-neon-high` for `manager`, `planner`, `worker`, `reviewer`, and
+`advisor`; `agy/gemini-4-carbon-high` for `explorer`, `task_manager`,
+`advice_check`, `outbound_check`, `memory_draft`, and `memory_retro`; and
+`agy/gemini-4-hydrogen-medium` for `chat_router`, `leads_check`, and
+`processor.*`). When any of those models or Profiles is missing or `rt-agy`'s
+stored capabilities are stale, switching to `gemini` mode atomically refreshes
+`rt-agy`, inserts the missing Gemini 4 models on the unique enabled `agy-login`
+OAuth provider with four-field `0.0` prices, and creates the missing Profiles.
 The DSH runner uses the DeepSeek Anthropic Messages endpoint and a provider with
 an empty environment list. Complete all four catalog prices for each model
 before switching. The built-in price table gives these values in USD per million
