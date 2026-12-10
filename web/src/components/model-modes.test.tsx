@@ -116,3 +116,48 @@ it("acknowledges side effects when editing an active custom mode and refreshes u
     { name: "Custom", key: "mode-1", assignments: {}, acknowledge: true }, { signal: undefined });
   expect(onApplied).toHaveBeenCalledTimes(1);
 });
+
+it("renders built-in gemini mode alongside claude and deepseek as read-only and switchable", async () => {
+  const deepseek = {
+    key: "deepseek", name: "deepseek", builtin: true, usable: false, deviations: [],
+    items: [{ use_id: "manager", profile_id: null, profile_name: "dsh/deepseek-flash", follows: null, reasons: ["profile_missing"] }],
+  };
+  const gemini = {
+    key: "gemini", name: "gemini", builtin: true, usable: true, deviations: [],
+    items: [
+      { use_id: "manager", profile_id: "agent-neon", profile_name: "agy/gemini-4-neon-high", follows: null, reasons: [] },
+      { use_id: "explorer", profile_id: "agent-carbon", profile_name: "agy/gemini-4-carbon-high", follows: null, reasons: [] },
+      { use_id: "chat_router", profile_id: "agent-hydrogen", profile_name: "agy/gemini-4-hydrogen-medium", follows: null, reasons: [] },
+    ],
+  };
+  const onApplied = vi.fn();
+  root = createRoot(container);
+  call.mockResolvedValueOnce({
+    modes: [mode, deepseek, gemini], current_key: "claude", assignments: {}, matching_keys: [], operator: true,
+  });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => root.render(<ModelModes uses={[]} revision={0} locked={false} onApplied={onApplied} />));
+
+  expect(container.textContent).toContain("gemini");
+  expect(container.textContent).toContain("Gemini 4 三档分层");
+  expect(container.textContent).toContain("agy/gemini-4-neon-high");
+  expect(container.textContent).toContain("agy/gemini-4-carbon-high");
+  expect(container.textContent).toContain("agy/gemini-4-hydrogen-medium");
+  // Built-in modes cannot be edited or deleted.
+  expect([...container.querySelectorAll("button")].filter((el) => el.textContent === "编辑" || el.textContent === "删除")).toHaveLength(0);
+
+  const geminiRow = [...container.querySelectorAll("li")].find((li) => li.querySelector("h3")?.textContent === "gemini")!;
+  const switchBtn = [...geminiRow.querySelectorAll("button")].find((el) => el.textContent === "切换")!;
+  expect(switchBtn.disabled).toBe(false);
+
+  call.mockResolvedValueOnce({ status: "applied", mode: gemini });
+  call.mockResolvedValueOnce({
+    modes: [mode, deepseek, gemini], current_key: "gemini", active_key: "gemini", assignments: {}, matching_keys: [], operator: true,
+  });
+  call.mockResolvedValueOnce({ records: [] });
+  await act(async () => switchBtn.click());
+
+  expect(call).toHaveBeenCalledWith("/api/v1/model_modes/switch", { key: "gemini" }, { signal: undefined });
+  expect(container.textContent).toContain("当前模式 gemini");
+  expect(onApplied).toHaveBeenCalledTimes(1);
+});

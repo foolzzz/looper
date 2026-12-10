@@ -64,6 +64,12 @@ async function request<T>(action: string, body: Record<string, unknown>, signal?
 
 const selectClass = "w-full rounded-md border border-input bg-background px-2 py-2 text-sm focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:text-base";
 
+const BUILTIN_MODE_HINTS: Record<string, string> = {
+  claude: "Claude Code 内置默认基线",
+  deepseek: "DSH · DeepSeek-V4.1-Flash",
+  gemini: "Agy · Gemini 4 三档分层（Neon / Carbon / Hydrogen）",
+};
+
 export function ModelModes({ uses, revision, locked, onApplied }: {
   uses: ModelUseItem[];
   revision: number;
@@ -226,6 +232,9 @@ export function ModelModes({ uses, revision, locked, onApplied }: {
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <h3 className="break-all text-sm font-medium">{mode.name}</h3>
               <Badge variant="outline">{mode.builtin ? "内置" : "自定义"}</Badge>
+              {mode.builtin && BUILTIN_MODE_HINTS[mode.key] && (
+                <span className="text-xs text-muted-foreground">{BUILTIN_MODE_HINTS[mode.key]}</span>
+              )}
               {!mode.usable && <Badge variant="warning">不可用</Badge>}
             </div>
             <div className="flex flex-wrap gap-1">

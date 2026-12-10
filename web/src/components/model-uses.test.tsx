@@ -604,6 +604,7 @@ describe("Settings → 模型使用", () => {
               compatible: false,
               reasons: [
                 "not_claude_code",
+                "sandbox_required_runtime_unsupported",
                 "read_only_not_enforced",
                 "runtime_lacks_resident_session",
                 "runtime_excludes_role",
@@ -611,6 +612,8 @@ describe("Settings → 模型使用", () => {
                 "runtime_unknown",
                 "binding_invalid",
                 "restricted_sessions_unsupported",
+                "consult_fork_unsupported",
+                "side_run_unsupported",
               ],
             },
           ],

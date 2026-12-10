@@ -12,7 +12,7 @@ from typing import TypedDict
 
 from ..db.connection import PoolNotInitializedError, get_pool
 from .agent_settings import AgentProfile, AgentSettings, AgentType, Launch, Layer
-from .model_modes import CLAUDE, DEEPSEEK
+from .model_modes import CLAUDE, DEEPSEEK, GEMINI
 from .model_uses import REGISTRY, Follows
 from .profile_registry import ResolvedAgentProfile
 from .ops import ErrorCode, OpError, Turn
@@ -109,13 +109,14 @@ async def assignment_for(use_id: str, *, pool, role: AgentType | str | None = No
         return None
     row = await pool.fetchrow(
         """SELECT state.active_key, assignment.profile_id, policy.mode_id IS NOT NULL AS strict,
-                  (SELECT id FROM agent_profiles WHERE name = $2) AS deepseek_id
+                  (SELECT id FROM agent_profiles WHERE name = $2) AS deepseek_id,
+                  (SELECT id FROM agent_profiles WHERE name = $3) AS gemini_id
            FROM model_mode_state state
            LEFT JOIN model_mode_assignments assignment
              ON assignment.mode_id = state.active_key AND assignment.use_id = $1
            LEFT JOIN model_mode_strict policy ON policy.mode_id = state.active_key
            WHERE state.singleton AND state.active_key IS NOT NULL""",
-        target_id, DEEPSEEK.get(target_id),
+        target_id, DEEPSEEK.get(target_id), GEMINI.get(target_id),
     )
     if row is None:
         return None
@@ -125,6 +126,8 @@ async def assignment_for(use_id: str, *, pool, role: AgentType | str | None = No
         profile_id = CLAUDE.get(target_id)
     elif key == "deepseek":
         profile_id = row["deepseek_id"]
+    elif key == "gemini":
+        profile_id = row["gemini_id"]
     return Assignment(key, profile_id, row["strict"])
 
 
