@@ -667,6 +667,18 @@ def _relative(config: VaultConfig, raw: str, *, what: str, resolve: bool = True)
     return rel
 
 
+def _validate_under_folders(config: VaultConfig, under: Sequence[str]) -> tuple[PurePosixPath, ...]:
+    checked = []
+    for raw in under:
+        rel = _relative(config, raw, what="under folder")
+        if any((config.path.joinpath(*rel.parts[:n])).is_symlink() for n in range(1, len(rel.parts) + 1)):
+            raise OpError(ErrorCode.FORBIDDEN, "an under folder passes through a symbolic link")
+        if not (config.path / rel).is_dir():
+            raise OpError(ErrorCode.INVALID, "an under folder must exist")
+        checked.append(rel)
+    return tuple(checked)
+
+
 async def search(config: VaultConfig, query: str, limit: int | None = None, *,
                  under: Sequence[str] | None = None) -> dict:
     """Search Markdown paths and text in a thread, within the scan and snippet limits."""
@@ -689,15 +701,7 @@ async def search(config: VaultConfig, query: str, limit: int | None = None, *,
     if under is not None:
         if not isinstance(under, Sequence) or isinstance(under, (str, bytes)):
             raise OpError(ErrorCode.INVALID, "under must be a list of vault-relative folders")
-        checked = []
-        for raw in under:
-            rel = _relative(config, raw, what="under folder")
-            if any((config.path.joinpath(*rel.parts[:n])).is_symlink() for n in range(1, len(rel.parts) + 1)):
-                raise OpError(ErrorCode.FORBIDDEN, "an under folder passes through a symbolic link")
-            if not (config.path / rel).is_dir():
-                raise OpError(ErrorCode.INVALID, "an under folder must exist")
-            checked.append(rel)
-        folders = tuple(checked)
+        folders = await asyncio.to_thread(_validate_under_folders, config, under)
 
     def scan() -> dict:
         results: list[dict] = []
@@ -779,17 +783,7 @@ async def read(config: VaultConfig, path: str) -> dict:
     return await asyncio.to_thread(read_file)
 
 
-async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str, Any]:
-    """Fence imported inbox/ material only at model boundaries; filesystem reads and callers' backstops keep
-    the original text. Both task and Manager vault tools use this boundary."""
-    from . import untrusted
-
-    if not await untrusted.enabled():
-        # obs-srv's own untrusted marks matter only to the fence.
-        if "results" in result:
-            return {**result, "results": [{k: v for k, v in item.items() if k != "untrusted"}
-                                          for item in result["results"]]}
-        return {k: v for k, v in result.items() if k != "untrusted"}
+def _fence_result(config: VaultConfig, result: dict[str, Any], untrusted: Any) -> dict[str, Any]:
     fenced = False
 
     def note(item: dict[str, Any], field: str) -> dict[str, Any]:
@@ -820,6 +814,22 @@ async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str,
         result = {**result, "notice": f"{result['notice']} {untrusted.LEAD_LINE}" if result.get("notice")
                   else untrusted.LEAD_LINE}
     return result
+
+
+async def model_result(config: VaultConfig, result: dict[str, Any]) -> dict[str, Any]:
+    """Fence imported inbox/ material only at model boundaries; filesystem reads and callers' backstops keep
+    the original text. Both task and Manager vault tools use this boundary."""
+    from . import untrusted
+
+    if not await untrusted.enabled():
+        # obs-srv's own untrusted marks matter only to the fence.
+        if "results" in result:
+            return {**result, "results": [{k: v for k, v in item.items() if k != "untrusted"}
+                                          for item in result["results"]]}
+        return {k: v for k, v in result.items() if k != "untrusted"}
+    if config.backend == OBS_SRV:
+        return _fence_result(config, result, untrusted)
+    return await asyncio.to_thread(_fence_result, config, result, untrusted)
 
 
 async def rules_text(config: VaultConfig) -> tuple[str | None, str | None]:

@@ -58,6 +58,15 @@ _CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
 _SENDER_ID = re.compile((_FIELD % "sender_id").encode())
 
 
+def _check_downloaded_path(part: Path, saved: str) -> bool:
+    path = (part.parent / saved).resolve()
+    if path != part.resolve():
+        if path.is_relative_to(part.parent.resolve()) and path.is_file():
+            path.unlink()
+        return False
+    return True
+
+
 def event_line_cap(value: Any) -> int:
     """The configured ``max_event_bytes`` when it is an integer within bounds; otherwise the default, with one
     warning (a bad value never stops the channel)."""
@@ -672,10 +681,7 @@ class CliTransport:
         saved = data.get("saved_path") if isinstance(data, dict) else None
         if not isinstance(saved, str) or not saved:
             raise lark_cli.LarkCliError("lark-cli did not say where it saved the resource")
-        path = (part.parent / saved).resolve()
-        if path != part.resolve():
-            if path.is_relative_to(part.parent.resolve()) and path.is_file():
-                path.unlink()
+        if not await asyncio.to_thread(_check_downloaded_path, part, saved):
             raise lark_cli.LarkCliError("lark-cli saved the resource somewhere else")
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:
