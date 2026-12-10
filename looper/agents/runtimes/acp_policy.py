@@ -437,19 +437,32 @@ with open(target, 'w') as output: output.write('scratch-ok')
         return False
 
 
+def _make_policy_dirs(config_dir: str | Path) -> tuple[tempfile.TemporaryDirectory[str], Path, Path]:
+    temporary = tempfile.TemporaryDirectory(prefix="looper-acp-review-")
+    try:
+        scratch = Path(temporary.name).resolve(strict=True)
+        try:
+            config = Path(config_dir).expanduser().resolve(strict=True) if str(config_dir) else scratch
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise PolicyError(ConfigCheck(PolicyReason.UNREADABLE_CONFIG, f"unreadable CLI config dir: {config_dir}")) from exc
+    except BaseException:
+        temporary.cleanup()
+        raise
+    return temporary, scratch, config
+
+
+def _find_sandbox_exec() -> str | None:
+    return "/usr/bin/sandbox-exec" if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK) else None
+
+
 async def prepare_policy(command: Sequence[str], *, cwd: str | Path, inspect_roots: Sequence[str | Path] = (),
                          config_dir: str | Path = "", runtime_root: str | Path | None = None,
                          vault: str | Path | None = None, process_rules: str = "") -> WritePolicy:
     """Resolve, check and prove enforcement before the caller can spawn an agent."""
     protected = await asyncio.to_thread(_protected_paths, cwd,
         (*inspect_roots, *(path for path in (runtime_root, vault) if path is not None)))
-    temporary = tempfile.TemporaryDirectory(prefix="looper-acp-review-")
-    scratch = Path(temporary.name).resolve(strict=True)
+    temporary, scratch, config = await asyncio.to_thread(_make_policy_dirs, config_dir)
     try:
-        try:
-            config = Path(config_dir).expanduser().resolve(strict=True) if str(config_dir) else scratch
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise PolicyError(ConfigCheck(PolicyReason.UNREADABLE_CONFIG, f"unreadable CLI config dir: {config_dir}")) from exc
         if any(_ancestor(path, Path.home()) for path in (scratch, config)):
             raise PolicyError(ConfigCheck(PolicyReason.CONFIG_DIR_OVERLAPS, "writable directory contains operator HOME"))
         if any(_overlaps(scratch, path) for path in protected):
@@ -464,7 +477,7 @@ async def prepare_policy(command: Sequence[str], *, cwd: str | Path, inspect_roo
             ports = _proxy_ports(proxy_environment)
         except ValueError as exc:
             raise PolicyError(ConfigCheck(PolicyReason.UNKNOWN_CLI_CONFIG, "invalid or unsupported proxy configuration")) from exc
-        sandbox = "/usr/bin/sandbox-exec" if sys.platform == "darwin" and os.access("/usr/bin/sandbox-exec", os.X_OK) else None
+        sandbox = await asyncio.to_thread(_find_sandbox_exec)
         if not sandbox:
             raise PolicyError(ConfigCheck(PolicyReason.WRITE_POLICY_UNAVAILABLE,
                                          "write policy unavailable: no verified write policy on this host"))
@@ -477,5 +490,5 @@ async def prepare_policy(command: Sequence[str], *, cwd: str | Path, inspect_roo
                                          "write policy unavailable: enforcement preflight failed"))
         return policy
     except BaseException:
-        temporary.cleanup()
+        await asyncio.to_thread(temporary.cleanup)
         raise

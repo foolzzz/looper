@@ -10,7 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from ... import claude_cli
+from ... import claude_cli, file_io
 from ...run_usage import Price, Usage
 from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import ApiProtocol, StopMethod
@@ -189,7 +189,7 @@ class RunnerSession:
         key = (env or {}).get(KEY_ENV)
         if not key:
             raise OSError("the provider's API key did not reach the runner session")
-        prompt = Path(descriptor.system_prompt_file).read_text(encoding="utf-8")
+        prompt = await file_io.read_text(descriptor.system_prompt_file, encoding="utf-8")
         self._closing = False
         self._signature, self._totals = signature, totals if totals is not None else Usage(cost_usd=0)
         self._models = {}

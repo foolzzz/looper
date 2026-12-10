@@ -12,7 +12,7 @@ from uuid import uuid4
 from urllib.parse import urlparse
 
 from ....db import api_sessions
-from ... import claude_cli, log_redaction
+from ... import claude_cli, file_io, log_redaction
 from ...ops import OpError
 from ...run_usage import Price, Usage, run_usage
 from ...turn_request_cap import DEFAULT_REQUEST_CAP
@@ -139,7 +139,7 @@ class ApiSession:
             if name in os.environ:
                 raise OSError(f"{name} is set in looper serve's environment; the api runtime does not start with it, "
                               "because the SDK would add it to every request or log: unset it and restart the service")
-        prompt = Path(descriptor.system_prompt_file).read_text(encoding="utf-8")
+        prompt = await file_io.read_text(descriptor.system_prompt_file, encoding="utf-8")
         log_redaction.add_secret(key)
         for name in ("openai", "httpx2"):
             logging.getLogger(name).setLevel(logging.WARNING)
