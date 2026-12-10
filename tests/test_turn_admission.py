@@ -534,6 +534,7 @@ def test_resumed_planner_first_real_exchange_uses_recovery_only_once(
     async def run():
         planner = PlannerAgent(task_id="resume-admission", runtime_root=tmp_path, claude_bin=claude.bin)
         planner._bus = NS(publish=AsyncMock())
+        planner._run_no = 1
         planner._plan = TaskPlan("resume-plan", "resume-goal", "Finish saved work", str(tmp_path),
             status="executing", steps=[
                 PlanStep(step_id=f"saved-{index}", index=index, instruction="Finish saved work",

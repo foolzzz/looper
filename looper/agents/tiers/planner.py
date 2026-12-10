@@ -267,7 +267,7 @@ from ...db import waits as db_waits
 from ...db import room as db_room
 from ...db.agent_spawns import SpawnState
 from ...db.task_changes import TaskChanges
-from ...db.tasks import FailKind, update_task_phase
+from ...db.tasks import FailKind, settle_completion, update_task_phase
 
 # The pool reserves the channel's acceptance timeout; leave half a second for its
 # acknowledgement so refusal settles before this request expires.
@@ -617,6 +617,8 @@ class TaskPlan:
     # With step workspaces: the task directory's branch and its commit when the task dispatched its first step.
     start_branch: str = ""
     start_commit: str = ""
+    # The task run number that owns this plan row (task_plans.run_no); None for legacy rows saved before it existed.
+    run_no: int | None = None
     # Runtime projection only: never serialized into the plan or model context.
     network_pause: dict[str, Any] | None = None
 
@@ -716,6 +718,7 @@ class TaskPlan:
             "fail_reason": self.fail_reason,
             "start_branch": self.start_branch,
             "start_commit": self.start_commit,
+            "run_no": self.run_no,
         }
 
 
@@ -1042,6 +1045,7 @@ class PlannerAgent:
     def __init__(self, *, task_id: str, runtime_root: Path, claude_bin: str = "claude", ops: Any = None,
                  adopter: Callable[[str, RunHold], Awaitable[AdoptResult]] | None = None) -> None:
         self._task_id = task_id
+        self._run_no: int | None = None
         self._runtime_root = runtime_root
         self._claude_bin = claude_bin
         self._turn_kind: TurnKind | None = None
@@ -1049,6 +1053,8 @@ class PlannerAgent:
         self._last_record_id: int | None = None
         self._checkpointed: set[str] = set()  # the steps whose checkpoint consult this Planner started
         self._consults: dict[int, _Consult] = {}  # the consults of the advisor going now, by agent_spawns id
+        self._advisor_profile_state: str | None = None
+        self._advisor_init_pending: bool = False
         # The Planner's own platform tools (``ops.planner.PlannerOps``), and the token they know it by while it runs;
         # without them it has none.
         self._ops = ops
@@ -1149,12 +1155,18 @@ class PlannerAgent:
     def agent_address(self) -> AgentAddress:
         return planner_address(self._task_id)
 
-    async def start(self, bus: MessageBus) -> None:
+    async def start(self, bus: MessageBus, *, run_no: int) -> None:
+        # type() rejects bool, which is an int. A missing or non-positive number is a broken start.
+        if type(run_no) is not int or run_no <= 0:
+            raise ValueError(
+                f"task {self._task_id} cannot start with run number {run_no!r} ({type(run_no).__name__})"
+            )
         self._bus = bus
         self._replies: dict[int, str] = {}  # a supplement's journal id → the reply of the turn that delivered it
         self._running = True
         if self._ops is not None:
             self._token = self._ops.issue(self._task_id)  # the task's earlier Planner's stops working
+        self._run_no = run_no
         await self._load_plan()
         if self._plan is not None:
             # Only a restored owner can quarantine launches left by its predecessor.
@@ -1301,6 +1313,29 @@ class PlannerAgent:
             # TASK_RESUME yet. New recovery runs must not be adopted as old ones.
             self._failure_bootstrap_events.append(envelope)
             return
+        if envelope.message_type is MessageType.SYSTEM_EVENT:
+            from ..body_delivery import RESUME_EVENT
+
+            if envelope.payload.get("type") == RESUME_EVENT:
+                event_run = envelope.payload.get("run_no")
+                try:
+                    current = await db_tasks.get_task_run_no(self._task_id)
+                except Exception:
+                    logger.warning("task %s: discarded body resend for run %r; cannot check current run",
+                                   self._task_id, event_run)
+                    return
+                if (envelope.payload.get("task_id") != self._task_id or type(event_run) is not int
+                        or event_run != self._run_no or event_run != current):
+                    logger.info("task %s: discarded body resend for run %r; current run is %r",
+                                self._task_id, event_run, current)
+                    return
+                plan = self._plan
+                record = getattr(self, "_delivery_record", None)
+                if (plan is not None and plan.status in _LIVE and plan.is_complete and record is not None
+                        and (record.run_no, record.body_sha256)
+                        == (envelope.payload.get("run_no"), envelope.payload.get("body_sha256"))):
+                    await self._complete_plan(plan)
+                return
         self._condition_attempts.clear()
         # The running run is read again for this event, once, before its first wait check.
         self._run_deadline = None
@@ -1391,14 +1426,21 @@ class PlannerAgent:
         if problem:
             await self._fail_plan(plan, reason=f"Planning failed: {problem}")
             return
-        spend = await self._advice_offer(plan, None)
+        await self._refresh_advisor_state()
+        spend = await self._advice_offer(plan, None, allow_pending=True)
         offer: list[str] = []
+        if self._advisor_init_pending:
+            offer.append(
+                "Before you submit your plan (or ask the advisor), call looper_task_advisor_init with {} to inspect "
+                "compatible advisor profiles, then call it again with profile_id and reason. "
+                "Saving the plan without that choice turns the advisor off for this task."
+            )
         if spend is not None:
             from .planner_advice import offer_lines
 
-            offer = [*offer_lines(spend, [], plan=True), "",
-                     "Local material for a request (it stays here; restate it, do not copy it):",
-                     self._plan_material(plan)]
+            offer += [*offer_lines(spend, [], plan=True), "",
+                      "Local material for a request (it stays here; restate it, do not copy it):",
+                      self._plan_material(plan)]
         try:
             reply = await self._ask(TurnKind.PLAN, self._plan_message(plan, [*await self._template_lines(plan), *offer]),
                                     await self._asking(plan, None, self._plan_parser(advise=spend is not None)))
@@ -1477,19 +1519,45 @@ class PlannerAgent:
     async def _planned(self, plan: TaskPlan, reply: Any, changes: Any, envelope: MessageEnvelope) -> None:
         """Start executing the plan of a PLAN reply."""
         assert self._bus is not None
+        finalized: dict[str, Any] | None = None
+        after_write: Callable[[Any], Any] | None = None
+        if self._execution.advisor_on:
+            from .. import advisor_profile
+
+            last_rejected = self._ops.last_advisor_rejected(self._task_id) if self._ops is not None else None
+
+            async def _finalize_advisor(conn: Any) -> None:
+                nonlocal finalized
+                finalized = None
+                finalized = await advisor_profile.finalize_unset_advisor_profile(
+                    self._task_id, last_rejected=last_rejected, pool=conn,
+                )
+
+            after_write = _finalize_advisor
         steps = self._add_steps(plan, reply.steps)
         executing = replace(plan, status="executing")
         # Retry briefly for a transient write failure, using the same step IDs on every attempt.
         for delay in (0, 0.1, 0.2):
             if delay:
                 await asyncio.sleep(delay)
-            if await self._save(executing, *steps, plan_row=True):
+            if await self._save(executing, *steps, plan_row=True, after_write=after_write):
                 break
         else:
             plan.steps.clear()
+            if self._execution.advisor_on:
+                await self._refresh_advisor_state()
             await self._planning_failed(plan, PlannerTurnError("could not save the plan"))
             return
         plan.status = "executing"
+        if self._execution.advisor_on:
+            if finalized is not None:
+                await self._activity(
+                    "phase",
+                    f"Advisor profile not initialized by Planner: state={finalized['state']} "
+                    f"({finalized['code']}): {finalized['reason']}"[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+            await self._refresh_advisor_state()
         await self._mark_delivered(changes)
         await update_task_phase(self._task_id, "executing")
         await self._activity("phase", f"Plan created: {len(steps)} step(s): {self._describe(plan, steps)}", category=db_activity.ActivityCategory.PROGRESS)
@@ -1632,9 +1700,32 @@ class PlannerAgent:
     # plan, before there is one), and its outcome comes back as an ``advice`` event (``_consult_event``), whose
     # turn sends a request back, answers the advisor's questions, or decides with the answer or without it.
 
+    async def _refresh_advisor_state(self) -> str | None:
+        """Read the task's current ``advisor_profile_state`` when project advisor is on; None when off."""
+        if not self._execution.advisor_on:
+            self._advisor_profile_state = None
+            self._advisor_init_pending = False
+            return None
+        from ..advisor_profile import AdvisorProfileState
+
+        try:
+            task = await db_tasks.get_task(self._task_id)
+        except Exception:
+            logger.warning("planner %s cannot read its task's advisor profile state", self.agent_id, exc_info=True)
+            return self._advisor_profile_state
+        state = task.get("advisor_profile_state") if task is not None else None
+        self._advisor_profile_state = state
+        self._advisor_init_pending = state == AdvisorProfileState.PENDING.value
+        return state
+
     async def _checkpoints(self, plan: TaskPlan) -> None:
         """Before the first Worker of each ready critical work step starts, its plan is reviewed by the advisor."""
         from ...db import agent_spawns
+        from ..advisor_profile import allows_advice
+
+        await self._refresh_advisor_state()
+        if not allows_advice(self._advisor_profile_state):
+            return
 
         for step in plan.ready_steps(isolate_steps=self._execution.isolate_steps):
             if (step.difficulty != "critical" or step.gate is not None or step.wait is not None or step.reviews
@@ -1678,13 +1769,18 @@ class PlannerAgent:
                         reviewer=step.reviewer_id or "", review_outcome=str(result.get("verify_passed", "")),
                         instruction=digest("\n".join([step.instruction, *step.acceptance_criteria])))
 
-    async def _advice_offer(self, plan: TaskPlan, step: PlanStep | None) -> Any:
+    async def _advice_offer(self, plan: TaskPlan, step: PlanStep | None, *, allow_pending: bool = False) -> Any:
         """What a consult about ``step`` (None: the plan) may spend, when the Planner may ask for one now; None when
-        advise is not offered: the advisor off, a consult going about it, its last one failed with nothing new
-        known since (the RFC, section 12.2), or a limit the project set reached."""
+        advise is not offered: the advisor off, the task's advisor profile disabled (or pending outside [PLAN]),
+        a consult going about it, its last one failed with nothing new known since (the RFC, section 12.2), or a
+        limit the project set reached."""
         from ...db import agent_spawns
+        from ..advisor_profile import AdvisorProfileState, allows_advice
 
         if not self._execution.advisor_on:
+            return None
+        state = await self._refresh_advisor_state()
+        if not allows_advice(state) and not (allow_pending and state == AdvisorProfileState.PENDING.value):
             return None
         scope = step.step_id if step else None
         if any(c.step_id == scope for c in self._consults.values()):
@@ -1708,11 +1804,23 @@ class PlannerAgent:
                  if await agent_spawns.asked(self._task_id, scope, kind=kind, evidence=evidence)}
 
         def checked(text: str) -> Any:
+            from ..advisor_profile import AdvisorProfileState
+
             reply = parse(text)
             request = getattr(reply, "advice_request", None)
-            if isinstance(request, Mapping) and request.get("kind") in asked:
-                raise ProtocolError(f"you asked the advisor a {request['kind']} about this already, and nothing new "
-                                    "is known since: decide without it, or ask once something new is known")
+            if isinstance(request, Mapping):
+                if self._advisor_profile_state == AdvisorProfileState.PENDING.value:
+                    raise ProtocolError(
+                        "advisor_profile_unset: call looper_task_advisor_init to choose a compatible advisor "
+                        "profile before asking the advisor"
+                    )
+                if self._advisor_profile_state == AdvisorProfileState.OFF.value:
+                    raise ProtocolError(
+                        "advisor_off: the advisor is disabled for this task; plan or decide without advise"
+                    )
+                if request.get("kind") in asked:
+                    raise ProtocolError(f"you asked the advisor a {request['kind']} about this already, and nothing new "
+                                        "is known since: decide without it, or ask once something new is known")
             return reply
 
         return checked
@@ -1758,6 +1866,7 @@ class PlannerAgent:
         """Open a consult about ``step`` (None: the plan) and send its first request in the background: the step
         waits (``consulting``), the others go on."""
         from .. import advisor
+        from ..ops import OpError
 
         spend = await self._advice_budget(step)
         source = (advisor.Source.LADDER if consult.ladder
@@ -1765,11 +1874,36 @@ class PlannerAgent:
                   else advisor.Source.OPTIONAL)
         attempt = 1 if step is None else step.retries + (1 if consult.checkpoint else 2)
         kind = request.get("kind") if isinstance(request, Mapping) and isinstance(request.get("kind"), str) else None
-        consult.spawn_id = await advisor.open_consult(
-            advisor.Brief(self._task_id, step.step_id if step else None, attempt, source, self._last_record_id,
-                          asked=kind, evidence=(await self._evidence(plan, step)).fingerprint(),
-                          attempt_id=await self._attempt(step) if step is not None else None),
-            budget_usd=spend.consult_usd)
+        what = "the plan" if step is None else f"Step {step.label}"
+        try:
+            consult.spawn_id = await advisor.open_consult(
+                advisor.Brief(self._task_id, step.step_id if step else None, attempt, source, self._last_record_id,
+                              asked=kind, evidence=(await self._evidence(plan, step)).fingerprint(),
+                              attempt_id=await self._attempt(step) if step is not None else None),
+                budget_usd=spend.consult_usd)
+        except OpError as exc:
+            reason = (exc.details or {}).get("reason")
+            if reason not in ("advisor_default_unavailable", "advisor_off", "advisor_pending"):
+                raise
+            detail = str(exc)
+            if consult.checkpoint and step is not None:
+                await self._activity(
+                    "error",
+                    (f"The checkpoint of step {step.label} could not open an advisor consult ({detail}); "
+                     "it starts as planned")[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+                return
+            await self._activity(
+                "error",
+                f"{what}: could not open an advisor consult ({detail})"[:500],
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
+            await self._consult_ended(
+                plan, step, consult,
+                advisor.Ended(SpawnState.FAILED, failure="unavailable", detail=detail),
+            )
+            return
         if not consult.material:
             consult.material = self._plan_material(plan) if step is None else self._advice_material(
                 plan, step, consult.report)
@@ -1777,7 +1911,6 @@ class PlannerAgent:
         if step is not None:
             step.status = "consulting"
             await self._save(plan, step)
-        what = "the plan" if step is None else f"Step {step.label}"
         await self._activity("phase", f"{what}: asking the advisor ({source.value}"
                                       + (f", {kind}" if kind else "") + ")", category=db_activity.ActivityCategory.PROGRESS)
         self._resend(plan, consult, request, bindings)
@@ -5078,6 +5211,19 @@ class PlannerAgent:
             ))
             return
         if plan.status in ("completed", "failed"):
+            if plan.status == "completed" and self._run_no is not None and plan.run_no != self._run_no:
+                why = (f"Cannot resume after a server restart: the saved completed plan belongs to run {plan.run_no}, "
+                       f"not run {self._run_no}" if plan.run_no is not None
+                       else "Cannot resume after a server restart: the saved completed plan carries no run number")
+                await self._fail_plan(plan, reason=why)
+                return
+            if plan.status == "failed" and plan.run_no is not None and self._run_no is not None and plan.run_no != self._run_no:
+                await self._fail_plan(
+                    plan,
+                    reason=(f"Cannot resume after a server restart: the saved failed plan belongs to run {plan.run_no}, "
+                            f"not run {self._run_no}"),
+                )
+                return
             return  # it ended before this turn (at its spend cap)
         from ...db import network_pauses
         from .. import network_pause_settings, network_pause
@@ -5957,6 +6103,7 @@ class PlannerAgent:
         async with skill_proposal_sources.plan_message(self, kind, message) as message:
             reply = await run(message)
             await self._read_roles()  # a role the turn defined counts for its reply
+            await self._refresh_advisor_state()
             try:
                 parsed = parse(reply)
                 await self._apply_lesson_references(parsed)
@@ -5969,6 +6116,7 @@ class PlannerAgent:
                     f"Answer the same request again. End with exactly one ```json block in the {kind.value} shape."
                 )
                 await self._read_roles()
+                await self._refresh_advisor_state()
                 try:
                     parsed = parse(reply)
                     await self._apply_lesson_references(parsed)
@@ -7276,7 +7424,8 @@ class PlannerAgent:
                                     advisor=self._execution.advisor_on, acceptance_checks=self._execution.acceptance_checks)
             + ("\n" + self._ops.guide_for(roles=self._execution.roles_on, room=self._room is not None,
                                          vault=planner_guide(self._vault) if self._vault else "",
-                                         subagents=self._execution.subagents_on)
+                                         subagents=self._execution.subagents_on,
+                                         advisor_init=self._advisor_init_pending)
                if self._ops else ""),
             knowledge=knowledge,
         )
@@ -7652,6 +7801,29 @@ class PlannerAgent:
         await self._deliver_changes(plan)
         return plan.status in _LIVE and not plan.is_complete
 
+    async def _deliver_body(self, plan: TaskPlan) -> bool:
+        """Send a stored body longer than 1,000 characters before the task can complete.
+
+        At or below that length the sender is not used and the completion payload is unchanged.
+        ``delivery_failed`` stays not completed. ``delivered_full`` and ``delivered_partial`` may complete.
+        """
+        from .. import body_delivery
+        from ..delivery_state import DeliveryState, failure_reason
+
+        self._body_channel_pending = False
+        prepared = await body_delivery.prepare(self, plan)
+        if prepared.record is not None:
+            self._delivery_record = prepared.record
+        if prepared.blocked:
+            await self._activity("phase", failure_reason(prepared.record) if prepared.record is not None
+                                 else "Task run is unavailable for body delivery",
+                                 category=db_activity.ActivityCategory.PROGRESS)
+            return False
+        # No target: the record is not_applicable and the completion payload stays what it was.
+        if prepared.record is not None and prepared.record.state is not DeliveryState.NOT_APPLICABLE:
+            self._body_channel_pending = True
+        return True
+
     async def _complete_plan(self, plan: TaskPlan) -> None:
         assert self._bus is not None
         if self._verification_repair_required(plan):
@@ -7659,9 +7831,9 @@ class PlannerAgent:
             return
         if await self._late_messages_taken(plan):
             return  # its steps run, and their decisions complete the task
-        plan.status = "completed"
+        if not await self._deliver_body(plan):
+            return
         await self._clear_failure_holds()
-        await self._save(plan, plan_row=True)
         await self._activity("phase", "All steps verified — task completed", category=db_activity.ActivityCategory.STEP_FINISHED)
         await self._remove_workspaces()
         if self._execution.lessons_on and not await self._project_lessons_enabled():
@@ -7670,12 +7842,15 @@ class PlannerAgent:
         await self._vault_closeout(plan, "completed")
         # The closeout was the last use of the token: it stops working before the task shows as completed.
         self._retire_token()
-        await self._end_after_revoke(plan, "completed", self._send_completed(plan))
+        await self._end_after_revoke(plan, "completed", self._send_completed(plan), run_no=self._run_no)
 
     async def _send_completed(self, plan: TaskPlan) -> None:
-        """The task shows as completed and the router gets its final status, with the summary."""
+        """Settle the task and plan completion in one transaction, then emit the completion event."""
         assert self._bus is not None
-        await update_task_phase(self._task_id, "completed")
+        # A Planner is started with its task's run. Missing that number is a broken start, not a stale run,
+        # and an assertion would vanish under -O and bring the quiet return back.
+        if self._run_no is None:
+            raise RuntimeError(f"task {self._task_id} cannot complete without a run number")
 
         summary = plan.final_summary
         if not summary:
@@ -7700,12 +7875,34 @@ class PlannerAgent:
         process = await self._process_record(plan)
         if process is not None:
             summary += "\n\n" + workflows.process_record_summary(process)
+        body_channel = bool(getattr(self, "_body_channel_pending", False))
+        record = getattr(self, "_delivery_record", None)
+        if body_channel and record is not None:
+            from ..delivery_state import user_visible
+            summary = user_visible(summary, record)
+
+        # Check the run, write the task result and write the completed plan row in one transaction.
+        # An old Planner after a restart no longer owns the row: write nothing and emit no completion event.
+        if not await settle_completion(
+            self._task_id,
+            expected_run_no=self._run_no,
+            result_summary=summary,
+            plan=plan.row(),
+            process_record=process,
+        ):
+            logger.info("task %s: discarded completion for run %r; the run number did not match",
+                        self._task_id, self._run_no)
+            return
+
+        plan.status = "completed"
+        plan.run_no = self._run_no
         await self._bus.publish(MessageEnvelope.create(
             source=self.agent_address,
             target=TASK_ROUTER_ADDRESS,
             message_type=MessageType.GOAL_STATUS,
             payload={
                 "task_id": self._task_id,
+                "run_no": self._run_no,
                 "goal_id": plan.goal_id,
                 "plan_id": plan.plan_id,
                 "status": "completed",
@@ -7714,6 +7911,7 @@ class PlannerAgent:
                 **({"acceptance": evidence.payload()} if evidence else {}),
                 **({"process_record": process, "delivery_summary": workflows.process_record_summary(process)}
                    if process is not None else {}),
+                **({"body_channel": True} if body_channel else {}),
             },
             correlation_id=plan.correlation_id,
             metadata={"origin_channel_id": plan.origin_channel_id},
@@ -7721,17 +7919,25 @@ class PlannerAgent:
 
     async def _advisor_summary(self) -> str:
         """The task's consults of the advisor, as a line for its summary (``advisor_advice.summary_line``); empty
-        without the advisor or a consult."""
+        without the advisor or a consult. When the task's advisor state is ``off``, returns a typed line stating
+        why without mislabeling skipped checkpoints as failed."""
         if not self._execution.advisor_on:
             return ""
         from ...db import advisor_advice
+        from ..advisor_profile import AdvisorProfileState, off_summary_line
 
+        lines: list[str] = []
         try:
+            task = await db_tasks.get_task(self._task_id)
+            if task is not None and task.get("advisor_profile_state") == AdvisorProfileState.OFF.value:
+                lines.append(off_summary_line(task.get("advisor_profile_code"), task.get("advisor_profile_reason")))
             line = await advisor_advice.summary_line(self._task_id)
+            if line:
+                lines.append(line)
         except Exception:
             logger.warning("task %s: cannot read its consults for its summary", self._task_id, exc_info=True)
             return ""
-        return f"\n\n{advisor_advice.SUMMARY_HEADING}\n{line}" if line else ""
+        return f"\n\n{advisor_advice.SUMMARY_HEADING}\n" + "\n".join(lines) if lines else ""
 
     async def _cap_reached(self) -> float | None:
         """The task's cap once spent, or None when under it or its cost cannot be read."""
@@ -7933,14 +8139,16 @@ class PlannerAgent:
             logger.exception("planner %s: its %s ending broke off; it sends its final status anyway", self.agent_id,
                              status)
             why = f"Looper could not finish writing the task's ending ({type(exc).__name__}); see the server's log."
-            if status == "failed" and plan.fail_reason:
+            # Never publish ``completed`` if completion settlement did not commit.
+            fallback_status = "failed" if status == "completed" and plan.status != "completed" else status
+            if fallback_status == "failed" and plan.fail_reason:
                 why = f"{plan.fail_reason}\n\n{why}"
             await self._bus.publish(MessageEnvelope.create(
                 source=self.agent_address,
                 target=TASK_ROUTER_ADDRESS,
                 message_type=MessageType.GOAL_STATUS,
                 payload={"task_id": self._task_id, "goal_id": plan.goal_id, "plan_id": plan.plan_id,
-                         "status": status, "summary": why, **fields},
+                         "status": fallback_status, "summary": why, **fields},
                 correlation_id=plan.correlation_id,
                 metadata={"origin_channel_id": plan.origin_channel_id},
             ))
@@ -8021,6 +8229,7 @@ class PlannerAgent:
         self._skill_proposals = project.get("skill_proposals") == "on"
         self._workflow = project.get("task_workflow")
         self._execution = ProjectExecution.from_row(project).overlaid(self._workflow)
+        await self._refresh_advisor_state()
         self._template = project.get("task_template")
         self._scheduled = project.get("task_schedule_id") is not None
         self._schedule_id = project.get("task_schedule_id")
@@ -8042,6 +8251,7 @@ class PlannerAgent:
         if project is not None:
             self._workflow = project.get("task_workflow")
             self._execution = ProjectExecution.from_row(project).overlaid(self._workflow)
+        await self._refresh_advisor_state()
         return self._execution
 
     # --- The task's spend cap ---
@@ -8258,6 +8468,7 @@ class PlannerAgent:
         self, plan: TaskPlan, *steps: PlanStep, plan_row: bool = False, entries: Sequence[JournalEntry] = (),
         gate_messages: Sequence[Mapping[str, Any]] = (),
         expect: Mapping[str, Sequence[str]] | None = None,
+        after_write: Callable[[Any], Any] | None = None,
     ) -> bool:
         """Save ``steps`` (a gate step with its gate, a wait step with its wait), with ``plan_row`` the plan's own
         state, the journal ``entries`` (added to the plan's journal first) and the messages a gate's discussion
@@ -8291,6 +8502,8 @@ class PlannerAgent:
             if expect is not None and step.step_id in expect:
                 row["expect"] = list(expect[step.step_id])
             wait_rows.append(row)
+        if plan_row and self._run_no is not None:
+            plan.run_no = self._run_no
         saved = True
         try:
             await db_plans.save(self._task_id, plan=plan.row() if plan_row else None,
@@ -8298,7 +8511,8 @@ class PlannerAgent:
                                 journal=[entry.row() for entry in entries],
                                 **({"gates": gates} if gates else {}),
                                 **({"gate_messages": list(gate_messages)} if gate_messages else {}),
-                                **({"waits": wait_rows} if wait_rows else {}))
+                                **({"waits": wait_rows} if wait_rows else {}),
+                                **({"after_write": after_write} if after_write is not None else {}))
         except Exception:
             logger.exception("failed to save the plan of task %s", self._task_id)
             saved = False
@@ -8481,6 +8695,12 @@ class PlannerAgent:
             logger.exception("planner %s cannot read its saved plan", self.agent_id)
             return
         row = stored["plan"]
+        if "run_no" in row and row["run_no"] is None:
+            logger.warning(
+                "planner %s: saved plan %s has no run number; ignoring it during recovery",
+                self.agent_id, row.get("plan_id"),
+            )
+            return
         plan = TaskPlan(
             plan_id=row["plan_id"],
             goal_id=row.get("goal_id") or "",
@@ -8499,6 +8719,7 @@ class PlannerAgent:
             fail_reason=row.get("fail_reason") or "",
             start_branch=row.get("start_branch") or "",
             start_commit=row.get("start_commit") or "",
+            run_no=row.get("run_no"),
         )
         for sd in stored["steps"]:
             wait, forced_status = self._stored_wait(sd, stored.get("waits") or {})

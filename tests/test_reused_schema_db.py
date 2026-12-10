@@ -162,12 +162,13 @@ def test_a_reset_that_skips_a_table_fails_instead_of_handing_out_a_dirty_schema(
         baseline = await _baseline()
         async with fresh_connection() as conn:
             assert await schema_template.populate(conn, DSN)
-            await conn.execute("INSERT INTO projects (id, name) VALUES ('p_left', 'Left')")
-            async def skipping_projects(conn):
-                return [table for table in await schema_template._holding(conn) if table != "projects"]
+            # Pick a table with no FK to any seeded table so TRUNCATE ... CASCADE does not clear it indirectly.
+            await conn.execute("INSERT INTO workflows (key, name, definition) VALUES ('wf_left', 'Left', '{}'::jsonb)")
+            async def skipping_workflows(conn):
+                return [table for table in await schema_template._holding(conn) if table != "workflows"]
 
-            monkeypatch.setattr(schema_template, "_reset_targets", skipping_projects)
-            with pytest.raises(schema_template.ResetError, match="projects"):
+            monkeypatch.setattr(schema_template, "_reset_targets", skipping_workflows)
+            with pytest.raises(schema_template.ResetError, match="workflows"):
                 await schema_template.reset(conn, baseline)
 
     asyncio.run(main())

@@ -347,7 +347,7 @@ def test_release_before_resume_bootstrap_dispatches_exactly_once(monkeypatch, tm
             target={"kind": "reviewer" if review else "worker", "unit_step_id": "step", "source": source},
             result={"status": "failed", "summary": "Login required"})
         try:
-            await agent.start(bus)
+            await agent.start(bus, run_no=await pool.fetchval("SELECT run_no FROM tasks WHERE id = 'task'"))
             assert agent._failure_bootstrap_pending
             await service.release_hold("task", "step", handled.failure["id"], "retry", operator=True)
             released = MessageEnvelope.create(source=planner_address("task"), target=planner_address("task"),

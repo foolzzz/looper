@@ -95,6 +95,7 @@ class TurnToken:
     metrics_prepared: Prepared | None = field(default=None, repr=False)
     metrics_delivery: TurnDelivery | None = None
     abandoned: bool = False
+    stop_settlement: Any = field(default=None, repr=False)  # bus-owned Settlement for this stop's restart marker
     on_settle: Callable[[TurnToken], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:

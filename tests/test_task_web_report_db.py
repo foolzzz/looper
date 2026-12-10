@@ -145,7 +145,7 @@ def test_default_manager_task_reports_after_the_answer_ended_reach_the_thread(
         router._tasks[task_id] = Task.from_row(task_id, task)
         report = MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=kind,
-            payload={"task_id": task_id, **payload}, correlation_id=envelope.correlation_id,
+            payload={"task_id": task_id, "run_no": task["run_no"], **payload}, correlation_id=envelope.correlation_id,
             metadata={"origin_channel_id": task["origin_channel_id"]})
         if kind == MessageType.TASK_ACCEPTED:
             await router._handle_task_accepted(report)
@@ -321,7 +321,7 @@ def test_task_terminal_paths_record_one_outcome(monkeypatch, tmp_path, path, sta
         envelope = MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=MessageType.GOAL_STATUS,
             metadata={"cancel_by": path} if path in ("user", "manager") else {},
-            payload={"task_id": "task-result", "status": status,
+            payload={"task_id": "task-result", "run_no": 1, "status": status,
                      **({"fail_kind": "task_budget"} if path == "budget" else {}),
                      **({"outcome_failure_kind": failure} if path in ("steps", "error") else {}),
                      **({"outcome_failure_kind": "not-a-failure"} if path == "invalid" else {})})

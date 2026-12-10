@@ -25,7 +25,6 @@ looper/agents/channels/lark_stream.py	stream_events.answer_card	0	stop-or-cancel
 looper/agents/channels/lark_stream.py	stream_events.ping	0	stop-or-cancel-path
 looper/agents/channels/lark_stream.py	stream_events.receive	0	stop-or-cancel-path
 looper/agents/channels/lark_transport.py	_stop_consumer	0	stop-or-cancel-path
-looper/agents/channels/outbound.py	Outbox.send	0	stop-or-cancel-path
 looper/agents/channels/outbound.py	Outbox._run	0	stop-or-cancel-path
 looper/agents/channels/proactive.py	store_body	0	plain-timeout
 looper/agents/channels/status_line.py	StatusLines._trail	0	plain-timeout

@@ -1,6 +1,7 @@
 """Every Pi role uses the SDK runner pool unless the ops file sets cli."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -9,7 +10,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from ... import child_env
 from ..agent_settings import AgentType
@@ -23,6 +24,7 @@ from .pi import (
 from .channel import Fork
 from .runner.channel import RunnerChannel
 from .runner import pi_command
+from .runner.node_probe import NodeProbe, NodeProbeStatus, probe_node
 from .runner.session import Descriptor, RunnerSession
 from .runner.supervisor import RunnerSupervisor
 
@@ -249,26 +251,35 @@ async def configured_executable(database_url: str) -> str:
     return executables[0] if executables else PiRuntime.default_executable
 
 
-def enable(runtime_root: Path, executable: str = PiRuntime.default_executable) -> RunnerSupervisor | None:
+def enable(
+    runtime_root: Path,
+    executable: str = PiRuntime.default_executable,
+    *,
+    node_probe: NodeProbe | None = None,
+) -> RunnerSupervisor | None:
     """Install the adapter once at serve startup, retaining failures without a CLI fallback. ``executable`` is the
     registered Pi runtime's (``configured_executable``)."""
-    node, pi = shutil.which("node"), shutil.which(executable)
+    pi = shutil.which(executable)
+    node = shutil.which("node") if node_probe is None else node_probe.path
     if not node or not pi:
         unavailable = _opt_out(f"node 22.19+ and {executable} are not both on PATH")
     else:
-        try:
-            result = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=2, check=True)
-            version = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
-            if version is None or tuple(map(int, version.groups())) < (22, 19, 0):
-                unavailable = _opt_out(f"node {result.stdout.strip() or 'unknown'} is older than 22.19")
-            elif (23, 0, 0) <= tuple(map(int, version.groups())) < (23, 6, 0):
-                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
-            else:
+        probe = probe_node(which=lambda _: node, run=subprocess.run) if node_probe is None else node_probe
+        match probe.status:
+            case NodeProbeStatus.OK:
                 unavailable = None
-        except subprocess.TimeoutExpired:
-            unavailable = _opt_out("node --version did not finish within 2 seconds")
-        except (OSError, subprocess.SubprocessError) as exc:
-            unavailable = _opt_out(str(exc))
+            case NodeProbeStatus.MISSING:
+                unavailable = _opt_out(f"node 22.19+ and {executable} are not both on PATH")
+            case NodeProbeStatus.TIMED_OUT:
+                unavailable = _opt_out("node --version did not finish within 2 seconds")
+            case NodeProbeStatus.ERROR:
+                unavailable = _opt_out(probe.error or "node --version failed")
+            case NodeProbeStatus.TOO_OLD:
+                unavailable = _opt_out(f"node {probe.raw_version or 'unknown'} is older than 22.19")
+            case NodeProbeStatus.UNSUPPORTED_23:
+                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
+            case _:
+                assert_never(probe.status)
         if unavailable is None:
             found = _package_version(pi, _PI_PACKAGE)
             if found is not None and _PI_VERSION.fullmatch(found) is None:
@@ -287,3 +298,18 @@ def enable(runtime_root: Path, executable: str = PiRuntime.default_executable) -
     ADAPTERS["pi"] = PiRunnerRuntime(supervisor, pi=resolved)
     logger.info("Pi runner pool enabled for every Pi role (%s sessions per member)", SESSION_CAP)
     return supervisor
+
+
+_DEFAULT_ENABLE = enable
+
+
+async def enable_async(
+    runtime_root: Path,
+    executable: str = PiRuntime.default_executable,
+    *,
+    node_probe: NodeProbe | None = None,
+) -> RunnerSupervisor | None:
+    """Run ``enable`` off the event loop, reusing a pre-probed Node check when supplied."""
+    if enable is not _DEFAULT_ENABLE:
+        return enable(runtime_root, executable)
+    return await asyncio.to_thread(enable, runtime_root, executable, node_probe=node_probe)

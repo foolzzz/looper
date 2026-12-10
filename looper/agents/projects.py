@@ -648,6 +648,15 @@ async def create_task_core(
                                          project_mode=ProjectExecution.from_row(project).task_mode, visible_to=visible_to,
                                          task_filter=task_filter,
                                          **({"pool": conn} if conn is not None else {}))
+        from .advisor_profile import initial_task_advisor_fields
+        from .ops import OpError
+
+        try:
+            advisor_fields = await initial_task_advisor_fields(
+                project, advisor_profile_id=data.get("advisor_profile_id"), pool=conn,
+            )
+        except OpError as exc:
+            raise RequestError(HTTP_400, str(exc)) from None
         task = {
             "task_id": f"task-{uuid.uuid4().hex[:12]}",
             "requirement": requirement,
@@ -659,6 +668,7 @@ async def create_task_core(
             "workspace_mode": workspace["mode"],
             "workspace_base": workspace["base"],
             "title": db_tasks.task_title(data.get("title")),
+            **advisor_fields,
             **(task_fields or {}),
         }
         selected_profiles, selected_roles = dict(profiles or {}), list(roles)
@@ -1054,12 +1064,22 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
                 # The pause is durable before the TaskRouter consumes the Planner's status message.
                 phase = "waiting" if network_pause["state"] == network_pauses.State.PAUSED else "waiting_user"
     from . import admission
+    from ..db import task_delivery as db_task_delivery
+    from .delivery_state import DeliveryRecord, delivery_status_view
     # A turn of this task that account admission holds for usage now: typed, beside the activity text.
     usage_hold = admission.task_hold(task_id)
+    delivery_view = None
+    try:
+        delivery_record = DeliveryRecord.from_json(await db_task_delivery.read_delivery(task_id))
+        if delivery_record is not None and delivery_record.run_no == raw.get("run_no"):
+            delivery_view = delivery_status_view(delivery_record)
+    except Exception:
+        logger.debug("cannot read delivery state for task %s", task_id, exc_info=True)
     return {
         **({"holds": failure_holds} if failure_holds is not None else {}),
         **({"network_pause": network_pauses.view(network_pause)} if network_pause is not None else {}),
         **({"usage_hold": usage_hold.view()} if usage_hold is not None else {}),
+        **({"delivery": delivery_view} if delivery_view is not None else {}),
         "task_id": raw.get("id", ""),
         "requirement": raw.get("requirement", ""),
         "name": raw.get("name", ""),
@@ -1119,8 +1139,11 @@ async def task_detail(task_id: str, *, compact: bool = False) -> dict[str, Any]:
         # The role each Worker and Reviewer run that ran as one ran as, by agent id (task_roles.run_roles); only
         # in a task with such runs.
         **({"run_roles": ran_as} if ran_as else {}),
-        # Its Planner's consults of the advisor, oldest first (advisor_advice.consults_view); only in a task with some.
-        **({"advisor": {"consults": consults, "summary": consult_line or ""}} if consults else {}),
+        # Its Planner's consults of the advisor, oldest first (advisor_advice.consults_view); also shown with a
+        # typed summary line when the task's advisor state is off so skipped checkpoints are never mislabeled.
+        **({"advisor": {"consults": consults, "summary": consult_line or ""}} if consults else (
+            {"advisor": {"consults": [], "summary": _off_advisor_summary(raw)}}
+            if raw.get("advisor_profile_state") == "off" else {})),
         "origin_channel_id": raw.get("origin_channel_id", ""),
         "result_summary": raw.get("result_summary"),
         "process_record": raw.get("process_record"),
@@ -1404,6 +1427,10 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
                 status = reply.payload.get("status") or "not active"
                 raise RequestError(HTTP_409, f"task {task_id} is {status}: only a running task can be stopped")
             return
+        # No live router to wait for: revoke this run's send authorization immediately before publishing stop.
+        from .channels.outbound import revoke_send_authorization
+
+        revoke_send_authorization(task_id, target_run_no)
     if action in ("restart", "start_over"):
         if operator_actor is not None:
             from .failure_handling import get_service
@@ -1534,12 +1561,27 @@ PROFILES_NOTE = ("a Worker or Reviewer uses its new profile from its next step o
 
 async def agents_view(task: dict[str, Any]) -> dict[str, Any]:
     """Task ``task``'s agents, read now: each task role's Agent Profile and concurrency with their sources
-    (``agent_settings.task_agents_view``), the most a limit may be, and whether the task can change its own
-    choices (it has not completed)."""
+    (``agent_settings.task_agents_view``), the most a limit may be, whether the task can change its own
+    choices (it has not completed), and—only when its project's advisor is on—its advisor & advice_check view."""
     project_id = task.get("project_id")
     layers = index_layers(await db_layers.list_layers(project_id, task_id=task["id"]), project_id)
-    return {"roles": task_agents_view(layers, project_id), "concurrency_max": CONCURRENCY_MAX,
-            "editable": task.get("status") in AGENTS_EDITABLE_STATUSES}
+    result: dict[str, Any] = {
+        "roles": task_agents_view(layers, project_id),
+        "concurrency_max": CONCURRENCY_MAX,
+        "editable": task.get("status") in AGENTS_EDITABLE_STATUSES,
+    }
+    project = await db_projects.get_project(project_id) if project_id else None
+    if ProjectExecution.from_row(project).advisor_on:
+        from .advisor_profile import task_advisor_view
+
+        result["advisor"] = await task_advisor_view(task, project)
+    return result
+
+
+def _off_advisor_summary(task: Mapping[str, Any]) -> str:
+    from .advisor_profile import off_summary_line
+
+    return off_summary_line(task.get("advisor_profile_code"), task.get("advisor_profile_reason"))
 
 
 def _prompt_modes(raw: Any) -> dict[str, str | None]:

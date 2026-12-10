@@ -47,6 +47,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_reminder_list": INSIDE, "looper_reminder_create": OPERATOR, "looper_reminder_cancel": OPERATOR,
     "looper_task_pipeline": INSIDE, "looper_gates": "args",
     "looper_task_profiles": INSIDE, "looper_task_roles": INSIDE, "looper_task_profile_set": INSIDE,
+    "looper_task_advisor_init": INSIDE,
     "looper_task_role_set": INSIDE, "looper_task_concurrency": ORIGIN,
     "looper_room_roster": INSIDE, "looper_room_post": INSIDE, "looper_room_inbox": INSIDE, "looper_room_read": INSIDE,
     "looper_room_watch": INSIDE,
@@ -287,6 +288,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "message_collection.update": INSIDE,  # stores configuration without reading an account
     "message_collection.mode_update": INSIDE,  # changes Looper's ingestion state
     "message_collection.run_now": MACHINE,  # starts a local read-only collector CLI
+    "tasks.body_resend": EXTERNAL,  # re-sends missing body parts to the task's origin chat
     "tasks.changes": MACHINE,  # reads a local task repository with read-only git commands
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing

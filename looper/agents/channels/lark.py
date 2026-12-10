@@ -1467,6 +1467,8 @@ class LarkChannelAdapter(ChannelAdapter):
         """Send ``text`` as Markdown: a reply to the message ``reply_to`` (``om_...``) when given, which @-mentions
         nobody; else to ``target`` like an end notice (a user, or a group @-mentioning the requester). Lark sends one
         message per ``idempotency_key`` within an hour, so a post retried after a lost answer is not sent twice."""
+        from .outbound import SupersededDelivery, superseded_receipt
+
         text = files.redact(text, self._runtime_root)
         try:
             if reply_to:
@@ -1474,7 +1476,11 @@ class LarkChannelAdapter(ChannelAdapter):
                                                markdown=text, idempotency_key=idempotency_key, return_id=True)
             else:
                 message_id = await self._send_target(target, text, idempotency_key=idempotency_key, return_id=True)
+        except SupersededDelivery:
+            return superseded_receipt()
         except LarkCliError as exc:
+            if isinstance(exc, OutboundDeliveryError) and exc.receipt.result is PostOutcome.SUPERSEDED:
+                return exc.receipt
             # The error's text (lark-cli's own words, and whatever it printed) is in the receipt, not in the log.
             # Receipt parsing has a distinct type for metrics; keep the existing failed-post log classification.
             error_type = LarkCliError.__name__ if isinstance(exc, LarkCliOutputError) else type(exc).__name__
@@ -3047,11 +3053,15 @@ class LarkChannelAdapter(ChannelAdapter):
                 # An answer is stored once it was sent, or as not delivered (the Manager names its record).
                 with journal_answer(self._bus):
                     receipt = await self.deliver(envelope)
-                self.record_envelope_delivery(envelope, receipt)
-                # Settled with no await since the send returned, before the bookkeeping awaits below: a stop
-                # landing in them must not leave the sent message undelivered, or a restart would send it again.
-                if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
-                    settle_sent(self._bus, envelope)
+                # Register without yielding so a stop cannot drop the mark, then wait for delivered.txt to flush
+                # before post-processing or taking the next envelope. A cancellation during that wait still records
+                # the accepted delivery with the observer.
+                try:
+                    if not receipt.pending and (receipt.success or envelope.message_type == MessageType.CHAT_NOTICE):
+                        if (settlement := settle_sent(self._bus, envelope)) is not None:
+                            await settlement
+                finally:
+                    self.record_envelope_delivery(envelope, receipt)
                 if envelope.metadata.get("proactive"):
                     resolved = self._resolve_route(envelope)
                     chat = resolved.chat_id if resolved is not None else ""

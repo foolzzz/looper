@@ -107,8 +107,11 @@ def test_stop_while_the_turn_runs(agent_db: Any) -> None:
             envelope = _web("写一篇很长的文章")
             handling = asyncio.create_task(manager._handle(envelope))
             await until(session.running.is_set, timeout=10)
-            assert await manager.stop_turn(envelope.message_id, via="web") is StopResult.STOPPING
-            assert await manager.stop_turn(envelope.message_id, via="web") is StopResult.ALREADY_STOPPING
+            first_stop, second_stop = await asyncio.gather(
+                manager.stop_turn(envelope.message_id, via="web"),
+                manager.stop_turn(envelope.message_id, via="web"),
+            )
+            assert (first_stop, second_stop) == (StopResult.STOPPING, StopResult.ALREADY_STOPPING)
             await handling
             (reply,) = _replies(queue)
             assert reply["text"].endswith("（已停止）") and reply["text"].startswith("半截回复")

@@ -363,6 +363,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "model_modes.delete", "model_modes.copy", "model_modes.switch", "model_modes.save_current",
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
         "task_manager_direct_sandbox.get", "task_manager_direct_sandbox.update",  # operator-only, no Manager tool
+        "tasks.body_resend",  # operator-only re-send of missing body parts, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
@@ -387,6 +388,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "ladder_settings.get", "ladder_settings.update",
         # Host-level heavy-work admission: operator-only, no Manager tool.
         "host_admission.get", "host_admission.update", "host_admission.release",
+        # Task-level advisor/advice_check profile and operator-only project default.
+        "tasks.advisor_profile", "advisor_project_default.get", "advisor_project_default.update",
         # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
         "process_confinement.get", "process_confinement.update",
         "project_sandbox.get", "project_sandbox.update"}
@@ -409,5 +412,6 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
                 return value
             return replacements.get(str(value), str(value))
         assert _canonical(normalize(result)) == _canonical(frozen["create_result"])
+        assert row.pop("delivery") is None
         assert _canonical(normalize(row)) == _canonical(frozen["create_row"])
     run_db(check, monkeypatch)

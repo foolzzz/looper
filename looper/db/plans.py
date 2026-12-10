@@ -13,7 +13,7 @@ plan, its journal, its gates and its waits back with
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Any
 
 import asyncpg
@@ -31,12 +31,13 @@ _DONE_STEP_STATUSES = ("completed", "verified", "failed", "skipped")
 
 _SAVE_PLAN = """
 INSERT INTO task_plans (task_id, plan_id, status, correlation_id, origin_channel_id, final_summary, fail_reason,
-                        start_branch, start_commit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                        start_branch, start_commit, run_no)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, (SELECT run_no FROM tasks WHERE id = $1)))
 ON CONFLICT (task_id) DO UPDATE
 SET plan_id = EXCLUDED.plan_id, status = EXCLUDED.status, correlation_id = EXCLUDED.correlation_id,
     origin_channel_id = EXCLUDED.origin_channel_id, final_summary = EXCLUDED.final_summary,
     fail_reason = EXCLUDED.fail_reason, start_branch = EXCLUDED.start_branch, start_commit = EXCLUDED.start_commit,
+    run_no = COALESCE(EXCLUDED.run_no, task_plans.run_no),
     updated_at = now()
 """
 
@@ -106,11 +107,13 @@ async def save(
     gates: Sequence[Mapping[str, Any]] = (),
     gate_messages: Sequence[Mapping[str, Any]] = (),
     waits: Sequence[Mapping[str, Any]] = (),
+    after_write: Callable[[asyncpg.Connection], Awaitable[Any]] | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> None:
     """Write the plan's own row (when given), ``steps``' rows, ``journal``'s entries and the gates of gate steps
     with the messages they add to their discussions (``user_gates.write``), and waits (``waits.write``), in one
-    transaction.
+    transaction. ``after_write``, when given, runs on the same transaction connection after ``write`` so paired
+    transitions (such as unset advisor finalization on plan save) commit or roll back atomically with the plan.
 
     ``plan`` has ``plan_id``, ``status``, ``correlation_id``,
     ``origin_channel_id``, ``final_summary`` and ``fail_reason``, and may have
@@ -119,12 +122,15 @@ async def save(
     a step's columns, a missing one written as empty; each journal entry has
     ``step_id``, ``kind``, ``summary`` and ``learnings`` (``journal.insert``).
     """
-    if plan is None and not steps and not journal and not gates and not gate_messages and not waits:
+    if (plan is None and not steps and not journal and not gates and not gate_messages and not waits
+            and after_write is None):
         return
     pool = pool or get_pool()
     async with pool.acquire() as conn, conn.transaction():
         await write(conn, task_id, plan=plan, steps=steps, journal=journal, gates=gates,
                     gate_messages=gate_messages, waits=waits)
+        if after_write is not None:
+            await after_write(conn)
     if gates:  # after the commit: the ledger lists the gates that now wait for the user (a no-op while it is off)
         from . import ledger
 
@@ -147,7 +153,7 @@ async def write(
         await conn.execute(
             _SAVE_PLAN, task_id, plan["plan_id"], plan["status"], plan.get("correlation_id") or "",
             plan.get("origin_channel_id") or "", plan.get("final_summary") or "", plan.get("fail_reason") or "",
-            plan.get("start_branch") or "", plan.get("start_commit") or "",
+            plan.get("start_branch") or "", plan.get("start_commit") or "", plan.get("run_no"),
         )
     if steps:
         await conn.executemany(_SAVE_STEP, [_step_args(task_id, step) for step in steps])
