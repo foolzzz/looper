@@ -1,6 +1,0 @@
-### Fixed
-
-- **MessageBus shutdown journal drain**: wait unconditionally for all pending off-loop journal writes and cleanly join the journal executor before `MessageBus.shutdown()` returns, preventing temporary-directory cleanup races against late `delivered.txt` writes.
-- **RunnerBridge shielded future cleanup**: consume exceptions on cancelled `asyncio.shield()` wrappers and attach a done callback on `SessionEntry.settled` so runner-exit `ConnectionLost` errors are never logged as unretrieved futures.
-- **Eval scoring, observability, and model configurability**: persist parsed `final_summary_fields` alongside `final_summary` in prompt eval run files, require both create and update replies plus value-level leak checks in `evals/lark_group.py`, remove hardcoded model restrictions from `evals/processor/memory_retro.py` and `evals/dsh_density.py`, and add `--agent` / `--register-agent` (and `--model` where missing) flags across eval entry points.
-- **Test isolation and release fragment guard**: isolate `dsh` process-table credential probes with per-test synthetic keys passed only as SHA-256 digests (`--key-sha256`), stabilize timing-sensitive tests with proper settlement waits and `LOOPER_TEST_TIME_SCALE`, and add a static guard preventing tests from reading consumable `changes/` fragments without a `CHANGELOG.md` fallback.
