@@ -37,11 +37,50 @@ def test_discovered_operations_appear_in_openapi_exactly_once():
         "schedule_admin.create", "schedule_admin.update", "schedule_admin.delete",
         "schedule_admin.reset_planner_session", "schedule_admin.run",
     } <= operation_ids.keys()
-    for domain in api_v1.domains():
-        for operation in domain.OPERATIONS:
+    active_domains = api_v1._active_domains()
+    active_ops = {op.operation_id for domain in active_domains for op in api_v1._domain_operations(domain)}
+    for domain in active_domains:
+        for operation in api_v1._domain_operations(domain):
             assert operation_ids[operation.operation_id] == 1
             path = operation.path.removeprefix(api_v1.PREFIX)
             assert paths[path][operation.method.lower()]["operationId"] == operation.operation_id
+    for domain in api_v1.domains():
+        for operation in domain.OPERATIONS:
+            if operation.operation_id not in active_ops:
+                assert operation_ids[operation.operation_id] == 0
+
+
+def test_browser_and_desktop_v1_domain_subgating(monkeypatch):
+    from looper.agents.browser import browser_settings
+
+    monkeypatch.setattr(browser_settings, "_enabled", False)
+    monkeypatch.setattr(browser_settings, "_desktop", False)
+    api_v1._default_document.cache_clear()
+    api_v1._index.cache_clear()
+    try:
+        off_ids = {op.operation_id for op in api_v1.operations()}
+        assert "browser.settings_get" not in off_ids
+        assert "browser.desktop_pending_list" not in off_ids
+
+        browser_settings.set_enabled(True)
+        mode_a_ids = {op.operation_id for op in api_v1.operations()}
+        assert "browser.settings_get" in mode_a_ids
+        assert "browser.desktop_pending_list" not in mode_a_ids
+
+        browser_settings.apply_stored({
+            browser_settings.ENABLED_KEY: "true",
+            browser_settings.DESKTOP_KEY: "true",
+        })
+        mode_c_ids = {op.operation_id for op in api_v1.operations()}
+        assert {
+            "browser.settings_get",
+            "browser.desktop_pending_list",
+            "browser.desktop_grant_decide",
+            "browser.desktop_confirm",
+        } <= mode_c_ids
+    finally:
+        api_v1._default_document.cache_clear()
+        api_v1._index.cache_clear()
 
 
 @pytest.fixture

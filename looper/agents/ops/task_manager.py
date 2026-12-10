@@ -244,7 +244,7 @@ class TaskManagerOps:
                         ErrorCode.FORBIDDEN,
                         "Desktop automation is only available to an operator-initiated task Manager in direct mode.",
                     )
-                if optional_capabilities.is_desktop_write_tool(name) and not grant.in_turn:
+                if not grant.in_turn:
                     raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")
                 runtime_root = getattr(self._platform, "runtime_root", None)
                 result = await optional_capabilities.run_task_desktop_tool(
@@ -253,6 +253,7 @@ class TaskManagerOps:
                     task=task,
                     name=name,
                     raw_arguments=arguments,
+                    operator_present=grant.in_turn,
                     supports_vision=grant.vision,
                     runtime_root=runtime_root,
                 )

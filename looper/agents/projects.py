@@ -1452,6 +1452,9 @@ async def control_task(task_id: str, action: str, bus: MessageBus, source: Agent
 
         revoke_send_authorization(task_id, target_run_no)
     if action in ("restart", "start_over"):
+        from .ops import optional_capabilities
+
+        await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
         if operator_actor is not None:
             from .failure_handling import get_service
             service = get_service()

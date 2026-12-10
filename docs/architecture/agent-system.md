@@ -13253,13 +13253,15 @@ arguments, and OpenAPI operations remain unchanged.
   or a `TaskManager` in `direct` mode on an operator-initiated task (never
   exposed to Workers, Planners, Reviewers, scenario Managers, group chats, API
   clients, or orchestrated/background `TaskManager` sessions). `DesktopRuntimeManager`
-  routes per-owner sessions to `<runtime_root>/desktop/desktop.sock` via
+  routes per-owner sessions to `<runtime_root>/desktop-service/desktop.sock` via
   `asyncio.to_thread` serialized by a per-owner `asyncio.Lock`, marks
-  `turn.outside` tainted on `desktop_list_windows`/`desktop_snapshot`, revokes
-  per-turn `control` grants at turn end while preserving unexpired pending
-  confirmations, immediately runs `revoke_on_background(session)` when a
-  `TaskManager` leaves `direct` mode or is revoked, and stops all sessions on
-  server shutdown or switch-off. Models cannot self-grant apps or self-confirm
+  `turn.outside` tainted on `desktop_list_windows`/`desktop_snapshot`/vision
+  `desktop_screenshot`, redacts `desktop_type` text before audit and outbound
+  review, revokes per-turn `control` grants at turn end while preserving
+  unexpired pending confirmations, immediately runs `revoke_on_background(session)`
+  when a `TaskManager` leaves `direct` mode, is started/restarted into background
+  orchestration, or is revoked, and stops all sessions on server shutdown or
+  switch-off. Models cannot self-grant apps or self-confirm
   actions: `desktop_grant_app` and activating/secure/foreground actions return
   `needs_confirmation`, and operator-only `/api/v1/browser/desktop_pending_list`,
   `/api/v1/browser/desktop_grant_decide`, and `/api/v1/browser/desktop_confirm`

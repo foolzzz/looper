@@ -58,18 +58,18 @@ pytestmark = pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST
 def _short_runtime_root() -> Path:
     """Create a short temp directory under /tmp so AF_UNIX desktop.sock stays under 104 bytes on macOS."""
     root = Path(tempfile.mkdtemp(prefix="lp-desk-"))
-    (root / "desktop").mkdir(parents=True, exist_ok=True)
+    (root / "desktop-service").mkdir(parents=True, exist_ok=True)
     return root
 
 
 def _start_desktop_service(runtime_root: Path) -> tuple[DesktopService, SimulatedDesktopDriver, Path]:
-    sock = runtime_root / "desktop" / "desktop.sock"
+    sock = runtime_root / "desktop-service" / "desktop.sock"
     drv = SimulatedDesktopDriver()
     svc = DesktopService(
         sock,
         drv,
-        lease_dir=runtime_root / "desktop" / "lease",
-        audit_dir=runtime_root / "desktop" / "audit",
+        lease_dir=runtime_root / "desktop-service" / "lease",
+        audit_dir=runtime_root / "desktop-service" / "audit",
         enabled=True,
     )
     svc.start()
@@ -236,6 +236,10 @@ def test_default_manager_mode_c_end_to_end_taint_approvals_and_action_levels(
 
                 self_confirm = await ops.call("desktop_confirm", {"confirmation_id": cid}, binding="bind-m1")
                 assert self_confirm["status"] == "error" and self_confirm["error"]["code"] == "forbidden"
+                self_grant = await ops.call(
+                    "desktop_grant_decide", {"grant_request_id": gid_read, "decision": "approve"}, binding="bind-m1"
+                )
+                assert self_grant["status"] == "error" and self_grant["error"]["code"] == "forbidden"
 
                 # Operator sees pending confirmation with metadata.
                 pending2 = await browser_domain.run(
@@ -531,14 +535,25 @@ def test_task_manager_direct_lifecycle_background_revocation_and_role_exclusions
             assert DESKTOP_TOOL_NAMES <= listed
             assert "desktop_confirm" not in listed
 
-            # 2. Out-of-turn write calls return FORBIDDEN!
-            out_of_turn = await tm.call(hdr, "desktop_open_session", {})
-            assert out_of_turn["status"] == "error" and out_of_turn["error"]["code"] == "forbidden"
+            # 2. Out-of-turn calls (BOTH write and read!) return FORBIDDEN!
+            for read_or_write, args in (
+                ("desktop_open_session", {}),
+                ("desktop_status", {}),
+                ("desktop_list_windows", {}),
+                ("desktop_snapshot", {"bundle_id": "com.example.Notes"}),
+                ("desktop_screenshot", {"bundle_id": "com.example.Notes"}),
+            ):
+                out_of_turn = await tm.call(hdr, read_or_write, args)
+                assert out_of_turn["status"] == "error" and out_of_turn["error"]["code"] == "forbidden", read_or_write
 
-            # Model cannot call desktop_confirm even inside a turn.
+            # Model cannot call desktop_confirm or desktop_grant_decide even inside a turn.
             tm.begin_turn(tok)
             no_confirm = await tm.call(hdr, "desktop_confirm", {"confirmation_id": "c-1"})
             assert no_confirm["status"] == "error" and no_confirm["error"]["code"] == "forbidden"
+            no_grant_decide = await tm.call(
+                hdr, "desktop_grant_decide", {"grant_request_id": "g-1", "decision": "approve"}
+            )
+            assert no_grant_decide["status"] == "error" and no_grant_decide["error"]["code"] == "forbidden"
 
             # 3. In-turn: open session, grant read + control, snapshot, click -> needs_confirmation.
             opened = await tm.call(hdr, "desktop_open_session", {})
@@ -767,4 +782,194 @@ def test_http_desktop_v1_endpoints_are_switch_gated_and_operator_only(
 
         run_db(check, monkeypatch)
     finally:
+        shutil.rmtree(runtime_root, ignore_errors=True)
+
+
+def test_desktop_type_redacted_in_audit_and_outbound_review_and_screenshot_taint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """desktop_type never leaks plaintext text into audit/outbound review; vision screenshot taints turn."""
+    from looper.agents import outbound, outbound_hook
+    from looper.agents.ops import review as ops_review
+
+    runtime_root = _short_runtime_root()
+    svc, _drv, sock = _start_desktop_service(runtime_root)
+    try:
+
+        async def check(pool: Any) -> None:
+            _enable_desktop()
+            platform = service.Platform(bus=None, task_router=None, runtime_root=runtime_root)
+            ops = service.ManagerOps(platform, url="http://127.0.0.1:9/", token="tok")
+            secret_text = "SuperSecret-ModeC-Password-999"
+
+            # Non-vision turn: desktop_screenshot returns no image_base64 and does not taint turn.outside.
+            non_vision_turn = Turn(channel="web", chat="c-audit", message_id="m-nv", runtime=None)
+            ops.begin_turn(non_vision_turn, "bind-nv")
+            try:
+                assert (await ops.call("desktop_open_session", {}, binding="bind-nv"))["result"]["status"] == "ok"
+                req_read = await ops.call(
+                    "desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "read"}, binding="bind-nv"
+                )
+                req_ctrl = await ops.call(
+                    "desktop_grant_app", {"bundle_id": "com.example.Notes", "scope": "control"}, binding="bind-nv"
+                )
+                assert (
+                    await optional_capabilities.operator_decide_desktop_grant(
+                        req_read["result"]["grant_request_id"], "approve", runtime_root=runtime_root
+                    )
+                )["status"] == "ok"
+                assert (
+                    await optional_capabilities.operator_decide_desktop_grant(
+                        req_ctrl["result"]["grant_request_id"], "approve", runtime_root=runtime_root
+                    )
+                )["status"] == "ok"
+
+                non_vision_turn.outside.clear()
+                shot_nv = await ops.call(
+                    "desktop_screenshot", {"bundle_id": "com.example.Notes", "window_id": 101}, binding="bind-nv"
+                )
+                assert shot_nv["status"] == "ok" and "image_base64" not in shot_nv["result"]
+                assert non_vision_turn.outside == []
+
+                snap = await ops.call("desktop_snapshot", {"bundle_id": "com.example.Notes"}, binding="bind-nv")
+                obs_id = snap["result"]["observation_id"]
+
+                # Outbound review receives redacted content, never plaintext secret_text!
+                review_action = await ops_review.action_of(
+                    "desktop_type",
+                    {"observation_id": obs_id, "ref": "e1", "text": secret_text},
+                    ActionLevel.EXTERNAL,
+                )
+                assert secret_text not in review_action.content
+                assert "[redacted]" in review_action.content
+
+                seen_contents: list[str] = []
+                monkeypatch.setattr(outbound_hook, "known_enabled", lambda: True)
+
+                async def allow_and_capture(action: Any, asker: Any, origin: Any, **kwargs: Any) -> Any:
+                    seen_contents.append(action.content)
+                    return outbound.Review(decision=outbound.Decision.ALLOW, reason="ok")
+
+                monkeypatch.setattr(outbound, "review", allow_and_capture)
+
+                typed = await ops.call(
+                    "desktop_type",
+                    {"observation_id": obs_id, "ref": "e1", "text": secret_text},
+                    binding="bind-nv",
+                )
+                assert typed["status"] == "ok" and typed["result"]["status"] == "ok"
+                assert seen_contents and all(secret_text not in c and "[redacted]" in c for c in seen_contents)
+
+                # manager_actions DB row must ALSO hold "[redacted]" instead of secret_text!
+                rows = await pool.fetch("SELECT arguments FROM manager_actions WHERE tool = 'desktop_type'")
+                assert rows
+                for row in rows:
+                    serialized = json.dumps(row["arguments"], ensure_ascii=False)
+                    assert secret_text not in serialized
+                    assert "[redacted]" in serialized
+            finally:
+                ops.end_turn(non_vision_turn)
+
+            # Vision-capable turn: desktop_screenshot returns image_base64 and taints turn.outside!
+            vision_turn = Turn(channel="web", chat="c-audit", message_id="m-vis", runtime="claude-code")
+            ops.begin_turn(vision_turn, "bind-vis")
+            try:
+                shot_vis = await ops.call(
+                    "desktop_screenshot", {"bundle_id": "com.example.Notes", "window_id": 101}, binding="bind-vis"
+                )
+                assert shot_vis["status"] == "ok" and shot_vis["result"].get("image_base64")
+                assert ("desktop", "[desktop screenshot image]") in vision_turn.outside
+                await ops.call("desktop_release", {}, binding="bind-vis")
+            finally:
+                ops.end_turn(vision_turn)
+
+        run_db(check, monkeypatch)
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
+        shutil.rmtree(runtime_root, ignore_errors=True)
+
+
+def test_concurrent_drain_lifecycle_and_restart_revocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent _drain_lifecycle waiters both wait for completion; control_task restart revokes active lease."""
+    from looper.agents import projects as agent_projects
+
+    runtime_root = _short_runtime_root()
+    svc, _drv, sock = _start_desktop_service(runtime_root)
+    try:
+
+        async def check(pool: Any) -> None:
+            _enable_desktop()
+            monkeypatch.setattr(task_conversations_settings, "manager_active", lambda: True)
+
+            # 1. Two concurrent waiters on _drain_lifecycle both wait until the slow lifecycle task finishes.
+            mgr = desktop_runtime.DesktopRuntimeManager(runtime_root=runtime_root)
+            gate = asyncio.Event()
+            finished = False
+
+            async def slow_lifecycle() -> None:
+                nonlocal finished
+                await gate.wait()
+                finished = True
+
+            mgr._track_lifecycle("owner-race", slow_lifecycle())
+            results: list[bool] = []
+
+            async def waiter() -> None:
+                await mgr._drain_lifecycle("owner-race")
+                results.append(finished)
+
+            w1 = asyncio.create_task(waiter())
+            w2 = asyncio.create_task(waiter())
+            await asyncio.sleep(0.02)
+            assert results == []
+            gate.set()
+            await asyncio.gather(w1, w2)
+            assert results == [True, True]
+
+            # 2. control_task(..., "restart") and "start_over" revoke an active direct-mode desktop lease.
+            proj = await db_projects.create_project(name="RestartDesk", work_dir=str(runtime_root), pool=pool)
+            platform = service.Platform(bus=None, task_router=None, runtime_root=runtime_root)
+            tm = tm_ops.TaskManagerOps(platform, url="http://127.0.0.1:9/")
+
+            class _FakeBus:
+                def __init__(self) -> None:
+                    self.published: list[Any] = []
+
+                def has_pending_task_start(self, task_id: str) -> bool:
+                    return False
+
+                async def publish(self, envelope: Any) -> None:
+                    self.published.append(envelope)
+
+            for idx, action in enumerate(("restart", "start_over")):
+                tid = f"task-restart-desk-{idx}"
+                await db_tasks.create_task(
+                    task_id=tid,
+                    requirement="restart desktop test",
+                    project_id=proj["id"],
+                    work_dir=str(runtime_root),
+                    status="stopped",
+                    initiator="operator",
+                    pool=pool,
+                )
+                # Direct mode allows stopped tasks; open a desktop session and hold the lease.
+                tok = tm.issue(tid)
+                tm.begin_turn(tok)
+                opened = await tm.call(f"Bearer {tok}", "desktop_open_session", {})
+                assert opened["status"] == "ok" and opened["result"]["status"] == "ok"
+                assert svc.lease.current() is not None
+                tm.end_turn(tok)
+
+                bus = _FakeBus()
+                await agent_projects.control_task(
+                    tid, action, bus, AgentAddress("channel", "web")
+                )
+                assert svc.lease.current() is None, f"{action} did not revoke active desktop lease"
+                assert len(bus.published) == 1
+
+        run_db(check, monkeypatch)
+    finally:
+        svc.close()
+        sock.unlink(missing_ok=True)
         shutil.rmtree(runtime_root, ignore_errors=True)

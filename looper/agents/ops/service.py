@@ -1341,10 +1341,11 @@ class ManagerOps:
         task_id = tool.task_id(arguments)
         turn.task_ids.add(task_id)
         task_id = task_id or _created_task(result)
+        safe_arguments = optional_capabilities.redact_tool_arguments(tool.name, arguments)
         try:
             action_id = await db_actions.record(
                 channel=turn.channel, chat=turn.chat, message_id=turn.message_id, tool=tool.name,
-                arguments=arguments, risk=risk.value, status=status, error_code=error_code, result=result,
+                arguments=safe_arguments, risk=risk.value, status=status, error_code=error_code, result=result,
                 confirmation_id=confirmation_id, task_id=task_id, manager_id=self._scope.manager_id,
                 client_id=turn.client_id, **receipts.row_fields(watch), **_senders(turn, initiator),
             )

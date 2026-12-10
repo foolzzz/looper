@@ -114,7 +114,7 @@ def browser_needs_outbound_check(name: str, arguments: Mapping[str, Any]) -> boo
 
 
 def browser_untrusted_content_from_result(name: str, result: Any) -> str | None:
-    """Extract untrusted web or desktop text returned by snapshot/extract/window-list tools so the turn is marked tainted."""
+    """Extract untrusted web or desktop content returned by read/screenshot tools so the turn is marked tainted."""
     if name in ("browser_snapshot", "browser_extract_text"):
         if isinstance(result, Mapping) and result.get("ok") is True:
             content = result.get("content")
@@ -128,7 +128,26 @@ def browser_untrusted_content_from_result(name: str, result: Any) -> str | None:
                 if isinstance(text, str) and text:
                     return text
         return None
+    if name == "desktop_screenshot":
+        if isinstance(result, Mapping) and result.get("status") == "ok":
+            image_b64 = result.get("image_base64")
+            if isinstance(image_b64, str) and image_b64:
+                return "[desktop screenshot image]"
+        return None
     return None
+
+
+def redact_tool_arguments(name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Redact sensitive text inputs (such as ``desktop_type`` text or ``browser_fill`` values) before audit/review."""
+    if name == "desktop_type" and "text" in arguments:
+        return {**arguments, "text": "[redacted]"}
+    if name == "browser_fill" and isinstance(arguments.get("fields"), list):
+        redacted_fields = [
+            {**item, "value": "[redacted]"} if isinstance(item, Mapping) and "value" in item else item
+            for item in arguments["fields"]
+        ]
+        return {**arguments, "fields": redacted_fields}
+    return arguments
 
 
 def untrusted_content_from_result(name: str, result: Any) -> tuple[str, str] | None:
@@ -277,12 +296,15 @@ async def run_task_desktop_tool(
     task: Mapping[str, Any],
     name: str,
     raw_arguments: Any,
+    operator_present: bool = False,
     supports_vision: bool = False,
     runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     """Validate and execute one Mode C desktop tool call for a direct-mode ``TaskManager``."""
     if not desktop_v1_enabled():
         raise OpError(ErrorCode.FORBIDDEN, "Desktop automation capability is disabled.")
+    if not operator_present:
+        raise OpError(ErrorCode.FORBIDDEN, "not in a turn Looper sent")
     if not await task_desktop_allowed(task_id, task=task):
         raise OpError(
             ErrorCode.FORBIDDEN,
@@ -300,7 +322,7 @@ async def run_task_desktop_tool(
     checked = check_arguments(tool.schema, raw_arguments)
     caller = DesktopCaller(
         role="task_manager",
-        operator_present=True,
+        operator_present=bool(operator_present),
         is_default_manager=False,
         task_mode="direct",
         task_initiator="operator",

@@ -48,7 +48,7 @@ DESKTOP_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
     spec.name for spec in DESKTOP_TOOL_SPECS if spec.kind == "write"
 )
 DESKTOP_ALL_TOOL_NAMES: frozenset[str] = DESKTOP_TOOL_NAMES
-DESKTOP_FORBIDDEN_TOOL_NAMES: frozenset[str] = frozenset({"desktop_confirm"})
+DESKTOP_FORBIDDEN_TOOL_NAMES: frozenset[str] = frozenset({"desktop_confirm", "desktop_grant_decide"})
 
 
 @dataclass
@@ -87,7 +87,7 @@ class DesktopRuntimeManager:
             return self._socket_path
         root = Path(runtime_root) if runtime_root is not None else self._runtime_root
         if root is not None:
-            return root / "desktop" / "desktop.sock"
+            return root / "desktop-service" / "desktop.sock"
         return default_socket_path()
 
     def _lock_for(self, owner_key: str) -> asyncio.Lock:
@@ -98,7 +98,7 @@ class DesktopRuntimeManager:
         return lock
 
     async def _drain_lifecycle(self, owner_key: str) -> None:
-        while pending := self._pending_lifecycle.pop(owner_key, None):
+        while pending := [t for t in self._pending_lifecycle.get(owner_key, ()) if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def _drain_all_lifecycle(self) -> None:
