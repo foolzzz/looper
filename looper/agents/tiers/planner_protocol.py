@@ -500,8 +500,15 @@ class DecisionContext:
         if self.evidence is not None and not self.evidence.passed:
             # A budget error means the step's attempt checking budget is spent: retrying or rechecking the same
             # check suite would only exhaust the budget again; replan or fail instead.
-            allowed = [Decision.RETRY] if self.retries < self.max_retries and not self.evidence.budget_spent else []
-            if self.evidence.errored and self.evidence.rechecks_used < 2 and not self.evidence.budget_spent:
+            can_retry = (
+                self.retries < self.max_retries
+                and not self.evidence.budget_spent
+                and not self.escalate
+                and not self.verification_repair_required
+            )
+            allowed = [Decision.RETRY] if can_retry else []
+            if (self.evidence.errored and self.evidence.rechecks_used < 2
+                    and not self.evidence.budget_spent and not self.escalate):
                 allowed.append(Decision.RECHECK)
             return (*allowed, Decision.REPLAN, Decision.FAIL)
         if self.checkpoint:

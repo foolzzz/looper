@@ -445,15 +445,19 @@ class _SessionNotResumed(Exception):
     """Claude never started the saved session its process was told to resume; the message says so."""
 
 
+def _preserve_step_metadata(previous: dict[str, Any] | None, result: dict[str, Any]) -> dict[str, Any]:
+    """Keep step-level operator visibility markers (such as checkpoint ``review_skipped``) across result updates."""
+    if previous and "review_skipped" in previous and "review_skipped" not in result:
+        return {**result, "review_skipped": previous["review_skipped"]}
+    return result
+
+
 class _ContextOverflow(Exception):
     """The Planner's session exceeded the model's context window; rotate to a fresh session with a resume brief."""
 
 
 PLANNER_CONTEXT_ROTATE_RATIO = 0.85
 PLANNER_UNMEASURED_ROTATE_TURNS = 25
-_CONTEXT_OVERFLOW_RE = re.compile(
-    r"exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|"
-    r"prompt is too long|maximum context length|ran out of room in the model's context window", re.I)
 
 
 @dataclass(frozen=True)
@@ -1720,6 +1724,8 @@ class PlannerAgent:
 
         spend = await self._advice_offer(plan, step)
         if spend is None:
+            step.result = {**(step.result or {}), "review_skipped": "advisor unavailable before step start"}
+            await self._save(plan, step)
             await self._activity("phase", f"Step {step.label} is critical, but the advisor cannot be asked now: it "
                                           "starts without a review of its plan", category=db_activity.ActivityCategory.PROGRESS)
             return
@@ -1735,8 +1741,14 @@ class PlannerAgent:
         except PlannerTurnError as exc:
             if exc.fail_kind is FailKind.QUOTA_EXHAUSTED and plan.status == "failed":
                 return
-            await self._activity("error", f"The checkpoint of step {step.label} failed ({exc}); it starts as planned"
-                                 [:500], category=db_activity.ActivityCategory.PROGRESS)
+            reason = f"checkpoint failed: {exc}"[:300]
+            step.result = {**(step.result or {}), "review_skipped": reason}
+            await self._save(plan, step)
+            await self._activity(
+                "error",
+                f"Warning: step {step.label} proceeds without its checkpoint review ({exc}); it starts as planned"[:500],
+                category=db_activity.ActivityCategory.PROGRESS,
+            )
             return
         await self._start_consult(plan, step, reply.advice_request, reply.advice_bindings,
                                   _Consult.about(step, context, [], checkpoint=True, material=local))
@@ -2098,6 +2110,7 @@ class PlannerAgent:
         without a decision (no answer, or no valid turn) it starts as planned, marked."""
         step.status = "pending"
         if reply is None:
+            step.result = {**(step.result or {}), "review_skipped": "checkpoint consult did not finish"}
             await self._activity("phase", f"Step {step.label}: its checkpoint consult did not finish; it starts as "
                                           "planned", category=db_activity.ActivityCategory.PROGRESS)
             await self._save(plan, step)
@@ -2173,11 +2186,13 @@ class PlannerAgent:
         return [value for value in ids if value]
 
     async def _judged(self, step: PlanStep, context: DecisionContext) -> None:
-        """A result of the step's current attempt: a review's verdict, or a Worker that failed, says whether the
-        attempt passed; a Worker's success without a review waits for the Planner to accept it (``_decided``)."""
+        """A result of the step's current attempt: a review's verdict, or a Worker that failed (including
+        failed required acceptance checks), says whether the attempt passed; a Worker's success without a review
+        waits for the Planner to accept it (``_decided``)."""
+        evidence_failed = context.evidence is not None and not context.evidence.passed
         if context.result is ResultKind.REVIEW:
-            await self._settle_advice(step, context.succeeded)
-        elif not context.succeeded:
+            await self._settle_advice(step, context.succeeded and not evidence_failed)
+        elif not context.succeeded or evidence_failed:
             await self._settle_advice(step, False)
 
     async def _settle_advice(self, step: PlanStep, passed: bool) -> None:
@@ -3149,7 +3164,7 @@ class PlannerAgent:
     async def _attempt_failed(self, plan: TaskPlan, step: PlanStep, error: str) -> None:
         """A step's attempt could not start (``error`` says why): it failed, and the Planner decides what follows."""
         result = {"status": "failed", "error": error}
-        step.result = result
+        step.result = _preserve_step_metadata(step.result, result)
         await self._activity("error", result["error"][:500], worker=step.worker_id, category=db_activity.ActivityCategory.STEP_FAILED)
         context = DecisionContext(step=step.label, result=ResultKind.WORK, succeeded=False,
                                   review_required=self._needs_review(step), retries=step.retries,
@@ -3521,7 +3536,7 @@ class PlannerAgent:
             from ..acceptance_context import worker_result
 
             result = worker_result(result, step.result, step.retries + 1)
-        step.result = result
+        step.result = _preserve_step_metadata(step.result, result)
         if blocked := result.get("prompt_blocked"):
             step.status = "failed"
             await self._save(plan, step)
@@ -3944,6 +3959,11 @@ class PlannerAgent:
         # Saved with its result and the late messages, so a restart can take the decision again.
         await self._save(plan, step, entries=entries)
         context = await acceptance_decisions.decision_context(self, plan, step, context)
+        if context.evidence is not None and not context.evidence.passed:
+            if self._is_verification(step) and self._verification_exhausted(plan, entries):
+                context = replace(context, max_retries=min(context.max_retries, context.retries))
+            if (self._workflow or {}).get("escalate_on_exhaustion") and context.retries >= context.max_retries:
+                context = replace(context, escalate=True)
         for entry in entries:
             if entry.kind is JournalKind.VERIFICATION_ROUND:
                 await self._report_progress(plan, phase=Phase.VERIFICATION_ROUND,
@@ -3951,13 +3971,14 @@ class PlannerAgent:
             elif entry.kind is JournalKind.REVIEW_ROUND:
                 await self._report_progress(plan, phase=Phase.REVIEW_ROUND,
                     data={"step": step.label, "attempt": step.retries + 1, **json.loads(entry.summary)})
+        if self._execution.advisor_on:
+            await self._judged(step, context)
         if (self._execution.ladder_on and not context.checkpoint
                 and context.evidence is not None and not context.evidence.passed):
             if await self._handle_ladder(plan, step, context, report):
                 return
         advice_lines: list[str] = []
         if self._execution.advisor_on:
-            await self._judged(step, context)
             if (spend := await self._advice_offer(plan, step)) is not None:
                 from ...db import advisor_advice
                 from .planner_advice import earlier_lines, offer_lines
@@ -4351,6 +4372,9 @@ class PlannerAgent:
                            step.step_id, exc_info=True)
             spent = cap
         last_cost = await attempts.last_attempt_cost(self._task_id, step.step_id)
+        if last_cost is None:
+            logger.warning("Cannot read last attempt cost for ladder budget on step %s; failing closed on strong upgrade",
+                           step.step_id)
         return ladder.BudgetVerdict.evaluate(
             task_cap_usd=cap,
             spent_usd=spent,
@@ -4421,10 +4445,18 @@ class PlannerAgent:
         """Advance ``step`` on the escalation ladder when required checks fail.
 
         Returns True when the ladder handled the decision deterministically, or False to keep classic flow
-        (e.g. ladder off or no failed required check).
+        (e.g. ladder off, no failed required check, or classic limits/recheck require the classic path).
         """
         if not self._execution.ladder_on:
             return False
+        allowed = context.allowed()
+        if context.escalate or context.verification_repair_required:
+            return False
+        if context.evidence is not None:
+            if context.evidence.budget_spent:
+                return False
+            if context.evidence.errored and Decision.RECHECK in allowed:
+                return False
         current = current_override or await self._current_ladder_level(step)
         signatures, signature_counts = await self._ladder_signatures_and_counts(step, context)
         if not signatures:
@@ -4440,6 +4472,8 @@ class PlannerAgent:
         if (current is ladder.LadderLevel.ADVISOR and consult_state is ladder.ConsultState.ANSWERED
                 and consult_state_override is None and consult_row is not None
                 and not await self._ladder_advisor_retry_dispatched(step, consult_row)):
+            if Decision.RETRY not in allowed:
+                return False
             await self._recover_answered_ladder_consult(plan, step, context, consult_row)
             return True
         strong_profile_id = await self._resolve_ladder_strong_profile(project_id=plan.project_id or None)
@@ -4456,6 +4490,14 @@ class PlannerAgent:
         )
         if transition.reason == "no_required_check_failure":
             return False
+        if (transition.level in (ladder.LadderLevel.EVIDENCE_RETRY, ladder.LadderLevel.ADVISOR,
+                                 ladder.LadderLevel.STRONG)
+                and Decision.RETRY not in allowed):
+            return False
+        if transition.level is ladder.LadderLevel.HANDOFF:
+            needed = Decision.REPLAN if self._gate_policy is GatePolicy.ALLOWED else Decision.FAIL
+            if needed not in allowed:
+                return False
         await self._activity(
             "phase",
             f"Escalation ladder on step {step.index + 1} ({step.label}): "
@@ -4480,6 +4522,15 @@ class PlannerAgent:
             return True
         await self._ladder_handoff_gate(plan, step, context, signatures, transition)
         return True
+
+    @staticmethod
+    def _missed_message_lines(step: PlanStep) -> list[str]:
+        if not step.missed_messages:
+            return []
+        return [
+            "The user sent this to the step's Worker through you; delivery not confirmed; the Worker may already have acted on it:",
+            *(f"- {_clip(m, 500)}" for m in step.missed_messages),
+        ]
 
     async def _ladder_retry(
         self,
@@ -4519,7 +4570,11 @@ class PlannerAgent:
             "ladder_level": level.value,
             **({"ladder_strong_profile_id": strong_profile_id} if strong_profile_id else {}),
         }
-        step.feedback.append(acceptance_decisions.retry_feedback(step, context, note))
+        feedback = acceptance_decisions.retry_feedback(step, context, note)
+        if missed := self._missed_message_lines(step):
+            feedback = f"{feedback}\n\n" + "\n".join(missed)
+            step.missed_messages.clear()
+        step.feedback.append(feedback)
         step.reviewer_id, step.review_stage, step.review_position = None, None, None
         await self._save(plan, step, entries=[retried])
         await self._dispatch_step(plan, step)
@@ -4547,7 +4602,9 @@ class PlannerAgent:
                 consult_state_override=ladder.ConsultState.OVER_BUDGET,
             )
             return
-        local = self._advice_material(plan, step, report)
+        missed = self._missed_message_lines(step)
+        advice_report = [*report, *missed] if missed else report
+        local = self._advice_material(plan, step, advice_report)
         sig_labels = [f"{sig.check_id}:{sig.failure.value}" for sig in signatures]
         ask_context = DecisionContext(
             step=step.label, result=context.result, succeeded=False, review_required=False,
@@ -4555,10 +4612,12 @@ class PlannerAgent:
             checkpoint=True,
         )
         view = plan.view()
+        step.missed_messages.clear()
         try:
             reply = await self._ask(
                 TurnKind.DECISION,
-                ladder_message(step.label, step.index + 1, PLAN_VIEW, local, spend, sig_labels),
+                ladder_message(step.label, step.index + 1, PLAN_VIEW, local, spend, sig_labels,
+                               missed_messages=missed),
                 lambda text: parse_decision(text, ask_context, self._checked(view),
                                             lessons_enabled=self._lessons_enabled),
             )
@@ -4579,7 +4638,7 @@ class PlannerAgent:
         consult_context = replace(context, max_retries=max(context.max_retries, step.retries + 1))
         await self._start_consult(
             plan, step, reply.advice_request, reply.advice_bindings,
-            _Consult.about(step, consult_context, report, material=local, ladder=True),
+            _Consult.about(step, consult_context, advice_report, material=local, ladder=True),
         )
 
     async def _ladder_handoff_gate(
@@ -4596,9 +4655,14 @@ class PlannerAgent:
         if existing_gate is not None:
             if step.status == "deciding":
                 step.status = "skipped"
+                await self._drop_workspace(step)
+                if self._plan is None and step.accept_when is not None:
+                    await self._reset_reviews(plan, step, drop=True)
                 await self._save(plan, step)
             return
         sig_text = ", ".join(f"{sig.check_id} ({sig.failure.value})" for sig in signatures)
+        missed = self._missed_message_lines(step)
+        missed_suffix = ("\n\n" + "\n".join(missed)) if missed else ""
         if self._gate_policy is not GatePolicy.ALLOWED:
             if step.status == "failed":
                 return
@@ -4609,6 +4673,7 @@ class PlannerAgent:
                 failure_kind=acceptance_decisions.failure_kind(context) or attempts.FailureKind.CHECK_FAILED,
             )
             step.status = "failed"
+            step.missed_messages.clear()
             step.result = {
                 **(step.result or {}),
                 "ladder_level": ladder.LadderLevel.HANDOFF.value,
@@ -4617,7 +4682,7 @@ class PlannerAgent:
             reason_note = (
                 f"Escalation ladder exhausted for step {step.label} (reason: {transition.reason}); "
                 f"failing required check(s): {sig_text}. User gates are unavailable ({self._gate_policy.value}); "
-                "failing step."
+                f"failing step.{missed_suffix}"
             )
             plan.fail_reason = reason_note
             await self._activity("error", reason_note[:500], category=db_activity.ActivityCategory.PROGRESS)
@@ -4639,12 +4704,16 @@ class PlannerAgent:
                 (AgendaItem("q1", f"How should step {step.label} proceed after repeated required-check failures?"),),
                 findings=(
                     f"Escalation ladder handed off step {step.label} (reason: {transition.reason}). "
-                    f"Failing required check(s): {sig_text}."
+                    f"Failing required check(s): {sig_text}.{missed_suffix}"
                 )[:2000],
             ),
         )
         plan.steps.append(gate)
         step.status = "skipped"
+        step.missed_messages.clear()
+        await self._drop_workspace(step)
+        if self._plan is None and step.accept_when is not None:
+            await self._reset_reviews(plan, step, drop=True)
         step.result = {
             **(step.result or {}),
             "ladder_level": ladder.LadderLevel.HANDOFF.value,
@@ -5089,7 +5158,7 @@ class PlannerAgent:
                                    "verify_summary": result.get("summary") or result.get("error") or
                                                      "Review execution did not complete"}
                 else:
-                    step.result = result
+                    step.result = _preserve_step_metadata(step.result, result)
                 context = DecisionContext(step.label, ResultKind.REVIEW if review else ResultKind.WORK, False,
                     review or self._needs_review(step), step.retries, self._execution.step_retries)
                 decisions += 1
@@ -5782,7 +5851,7 @@ class PlannerAgent:
                 "summary": f"The Planner stopped this Reviewer: {reason}", "findings": []})
             return
         result = {"status": "stopped", "summary": f"The Planner stopped this Worker: {reason}"}
-        step.result = result
+        step.result = _preserve_step_metadata(step.result, result)
         context = DecisionContext(
             step=step.label, result=ResultKind.WORK, succeeded=False,
             review_required=self._needs_review(step), retries=step.retries,
@@ -6306,8 +6375,12 @@ class PlannerAgent:
         elif plan.session_id:
             rotate_switch = self._context_rotation_switch(plan, launch)
             if rotate_switch is not None:
-                await self._claude.stop()
-                await self._drop_session(plan, rotate_switch)
+                await self._activity(
+                    "phase",
+                    f"Rotating Planner session proactively ({rotate_switch.describe()})"[:500],
+                    category=db_activity.ActivityCategory.PROGRESS,
+                )
+                await self._switch_session(plan, rotate_switch, settings.timeout_seconds)
         label = self._directory_label(plan)
         if label == self.agent_id and not plan.session_id:
             # This fresh session is the task's, not the schedule's: the run gave the session up, it is
@@ -6887,7 +6960,8 @@ class PlannerAgent:
                     self._unmeasured_turns = 0
                 elif not error and not maintenance:
                     self._last_context_tokens = None
-                    self._unmeasured_turns += 1
+                    if process.launch.runtime.reports_request_context:
+                        self._unmeasured_turns += 1
                 await self._save_session_measurements(last_context, turn.usage.cost_usd)
             if self._scheduled and self._schedule_session_writes:
                 if maintenance and compacted is not None:
@@ -6985,6 +7059,10 @@ class PlannerAgent:
             return session_switch.context_full(
                 self._claude.context_tokens or 0, self._claude.context_limit,
                 runtime=plan.session_runtime, profile=plan.session_profile, provider=plan.session_provider)
+        # Self-compacting runtimes manage their own context window; only rotate externally when the
+        # runtime does not handle compaction itself.
+        if Capability.COMPACTION_EVENTS in launch.runtime.capabilities:
+            return None
         window = launch.settings.resolved_model.model.context_window
         if self._last_context_tokens is not None and window and window > 0:
             limit = int(window * PLANNER_CONTEXT_ROTATE_RATIO)
@@ -6992,7 +7070,9 @@ class PlannerAgent:
                 return session_switch.context_full(
                     self._last_context_tokens, limit,
                     runtime=plan.session_runtime, profile=plan.session_profile, provider=plan.session_provider)
-        if self._last_context_tokens is None and self._unmeasured_turns >= PLANNER_UNMEASURED_ROTATE_TURNS:
+        if (launch.runtime.reports_request_context
+                and self._last_context_tokens is None
+                and self._unmeasured_turns >= PLANNER_UNMEASURED_ROTATE_TURNS):
             return SessionSwitch(
                 SwitchReason.CONTEXT_FULL,
                 f"session context stayed unmeasured for {self._unmeasured_turns} turns; rotating to keep context bounded",
@@ -7002,8 +7082,12 @@ class PlannerAgent:
         return None
 
     def _is_context_overflow(self, result_event: dict[str, Any] | None, recorder: Any) -> bool:
-        if isinstance(self._claude, ReportsContext) and self._claude.context_full:
-            return True
+        failure = recorder.failure_signal() if hasattr(recorder, "failure_signal") else None
+        if failure is not None:
+            if failure.cause is failures.FailureCause.CONTEXT:
+                return True
+            if failure.cause is not failures.FailureCause.UNKNOWN:
+                return False
         if result_event is None:
             return False
         runner = result_event.get("runner")
@@ -7011,11 +7095,8 @@ class PlannerAgent:
             return True
         if result_event.get("error_kind") == "context_overflow":
             return True
-        failure = recorder.failure_signal() if hasattr(recorder, "failure_signal") else None
-        if failure is not None and failure.cause is failures.FailureCause.CONTEXT:
-            return True
-        texts = [str(result_event.get("result") or ""), *(str(e) for e in result_event.get("errors") or ())]
-        return any(_CONTEXT_OVERFLOW_RE.search(text) for text in texts)
+        errors = [str(e) for e in result_event.get("errors") or () if e]
+        return any(failures.CONTEXT_OVERFLOW_RE.search(text) for text in errors)
 
     async def _save_session_measurements(self, context_tokens: int | None, cost_usd: float | None) -> None:
         save = getattr(db_agent_sessions, "save_measurements", None)
@@ -7425,9 +7506,8 @@ class PlannerAgent:
             *report,
             *(["", acceptance_decisions.evidence_text(step, context.evidence)] if context.evidence else []),
         ]
-        if step.missed_messages:
-            lines += ["", "The user sent this to the step's Worker through you; delivery not confirmed; the Worker may already have acted on it:"]
-            lines += [f"- {_clip(m, 500)}" for m in step.missed_messages]
+        if missed := self._missed_message_lines(step):
+            lines += ["", *missed]
         if step.failure_history:
             lines += ["", "Consecutive execution failures (since the last successful execution):"]
             for failure in step.failure_history:

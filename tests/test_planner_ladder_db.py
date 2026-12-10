@@ -122,7 +122,7 @@ def test_ladder_enabled_escalates_base_evidence_advisor_strong_handoff(
     agent_db.get_task_project.return_value = {
         **_project(),
         "advisor": "on",
-        "max_step_retries": 1,
+        "max_step_retries": 3,
         "acceptance_checks": "local",
         "ladder": "on",
         "ladder_repeat": 2,
@@ -907,3 +907,139 @@ def test_ladder_restart_recovers_answered_consult_with_pre_attempt_link_db(
         assert step_obj.ladder_strong_profile_id == "agent-claude-code-opus"
 
     run_db(run, monkeypatch)
+
+
+def test_ladder_respects_max_step_retries_and_settles_advisor_advice(
+    planner_claude, agent_db, monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    history: list[dict[str, Any]] = []
+    _install_failing_check(monkeypatch, history)
+    consults = FakeConsults()
+    consults.install(monkeypatch)
+    monkeypatch.setattr(attempts, "dispatch_attempt", AsyncMock(side_effect=[1, 2]))
+    monkeypatch.setattr(attempts, "latest_ladder_level", AsyncMock(side_effect=["base", "base", "evidence_retry", "evidence_retry"]))
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+    monkeypatch.setattr(agent_spawns, "latest_ladder_consult", AsyncMock(return_value=None))
+
+    # max_step_retries=1: attempt 1 -> EVIDENCE_RETRY (retries becomes 1);
+    # attempt 2 -> retries == max_retries -> ladder must NOT retry again; classic DECISION turn runs (only replan/fail).
+    claude = planner_claude(
+        plan(step("s1")),
+        decide("fail", reason="Exhausted retries"),
+    )
+    agent_db.get_task_project.return_value = {
+        **_project(),
+        "advisor": "on",
+        "max_step_retries": 1,
+        "acceptance_checks": "local",
+        "ladder": "on",
+        "ladder_repeat": 2,
+        "ladder_strong_profile": "strong-worker",
+    }
+    h = drive(claude, lambda env: WORK_OK)
+    assert h.final().payload["status"] == "failed"
+    assert len(h.work_items) == 2
+    # Advisor advice was settled before the ladder ran on BOTH attempts (including the ladder-handled attempt 1).
+    step_id = h.work_items[0].payload["task_id"]
+    assert (step_id, 1, False) in consults.unlocked
+    assert (step_id, 2, False) in consults.unlocked
+    assert all(passed is False for *_, passed in consults.unlocked)
+
+
+def test_ladder_yields_to_recheck_on_errored_check_and_stops_on_budget_spent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+):
+    from looper.agents import acceptance_gate
+    from looper.agents.project_execution import ProjectExecution
+
+    planner = PlannerAgent(task_id="t-limits", runtime_root=tmp_path)
+    planner._execution = ProjectExecution.from_row({"ladder": "on", "advisor": "off"})
+    planner._activity = AsyncMock()
+    planner._ladder_retry = AsyncMock()
+    planner._ladder_handoff_gate = AsyncMock()
+
+    step_obj = PlanStep(
+        step_id="step-l1", index=0, instruction="x", key="s1", status="deciding",
+        checks=(CommandCheck(id="c1", criterion=1, command="pytest", required=True),),
+        retries=0,
+    )
+    plan_obj = TaskPlan(plan_id="p-l", goal_id="g-l", requirement="req", work_dir=str(tmp_path),
+                        steps=[step_obj], status="executing")
+
+    # 1) Errored required check with recheck allowed -> ladder returns False so classic RECHECK is offered.
+    errored_row = {**_failed_run("step-l1", 1), "state": "error", "error_kind": "timeout", "exit_code": None}
+    errored_gate = acceptance_gate.gate(step_obj.checks, [errored_row], ("deadbeef", "cafebabe"))
+    ctx_err = DecisionContext("s1", ResultKind.WORK, True, False, 0, 3, evidence=errored_gate)
+    assert asyncio.run(planner._handle_ladder(plan_obj, step_obj, ctx_err, [])) is False
+    planner._ladder_retry.assert_not_awaited()
+
+    # 2) Budget-spent check -> ladder returns False so classic REPLAN/FAIL runs.
+    budget_row = {**_failed_run("step-l1", 1), "state": "error", "error_kind": "budget", "exit_code": None}
+    budget_gate = acceptance_gate.gate(step_obj.checks, [budget_row], ("deadbeef", "cafebabe"))
+    assert budget_gate.budget_spent is True
+    ctx_budget = DecisionContext("s1", ResultKind.WORK, True, False, 0, 3, evidence=budget_gate)
+    assert asyncio.run(planner._handle_ladder(plan_obj, step_obj, ctx_budget, [])) is False
+    planner._ladder_retry.assert_not_awaited()
+
+    # 3) escalate_on_exhaustion (context.escalate=True) -> ladder returns False so classic escalation runs.
+    failed_gate = acceptance_gate.gate(step_obj.checks, [_failed_run("step-l1", 1)], ("deadbeef", "cafebabe"))
+    ctx_esc = DecisionContext("s1", ResultKind.WORK, True, False, 0, 3, escalate=True, evidence=failed_gate)
+    assert asyncio.run(planner._handle_ladder(plan_obj, step_obj, ctx_esc, [])) is False
+    planner._ladder_retry.assert_not_awaited()
+
+
+def test_ladder_carries_missed_messages_cleans_up_handoff_and_fails_closed_on_last_cost(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog,
+):
+    from looper.agents.ladder import BudgetVerdict, FailureClass, FailureSignature, LadderTransition
+    from looper.agents.project_execution import ProjectExecution
+    from looper.db import llm_records, step_attempts as db_step_attempts
+
+    # 1) attempts.last_attempt_cost returns None on DB error -> _ladder_budget fails closed on strong_ok.
+    monkeypatch.setattr(db_step_attempts, "last_attempt_cost", AsyncMock(side_effect=RuntimeError("db down")))
+    assert asyncio.run(attempts.last_attempt_cost("t-c", "s1")) is None
+    monkeypatch.setattr(llm_records, "task_costs", AsyncMock(return_value={"t-c": {"cost_usd": 1.0}}))
+    planner = PlannerAgent(task_id="t-c", runtime_root=tmp_path)
+    planner._execution = ProjectExecution.from_row({"ladder": "on", "task_budget_usd": 10.0, "user_gates": "on"})
+    step_obj = PlanStep(step_id="s1", index=0, instruction="x", key="s1", status="deciding",
+                        missed_messages=["Please also check edge case B"])
+    with caplog.at_level("WARNING"):
+        verdict = asyncio.run(planner._ladder_budget(step_obj))
+    assert verdict == BudgetVerdict(advisor_ok=True, strong_ok=False)
+    assert "failing closed" in caplog.text
+
+    # 2) _ladder_retry includes and clears step.missed_messages.
+    planner._save = AsyncMock()
+    planner._dispatch_step = AsyncMock()
+    planner._report_progress = AsyncMock()
+    planner._activity = AsyncMock()
+    planner._open_gate = AsyncMock()
+    planner._drop_workspace = AsyncMock()
+    planner._reset_reviews = AsyncMock()
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+    plan_obj = TaskPlan(plan_id="p-c", goal_id="g-c", requirement="req", work_dir=str(tmp_path),
+                        steps=[step_obj], status="executing")
+    planner._plan = plan_obj
+    step_obj.attempt_id = 1
+    step_obj.attempt_loaded = True
+    asyncio.run(planner._ladder_retry(
+        plan_obj, step_obj, DecisionContext("s1", ResultKind.WORK, False, False, 0, 3),
+        LadderTransition(LadderLevel.EVIDENCE_RETRY, "required_check_failed_first_time"),
+        level=LadderLevel.EVIDENCE_RETRY,
+    ))
+    assert step_obj.missed_messages == []
+    assert any("Please also check edge case B" in fb for fb in step_obj.feedback)
+
+    # 3) _ladder_handoff_gate cleans up step workspace & reviews when skipping the step.
+    step_obj.status = "deciding"
+    step_obj.missed_messages = ["Carry this note to handoff"]
+    asyncio.run(planner._ladder_handoff_gate(
+        plan_obj, step_obj, DecisionContext("s1", ResultKind.WORK, False, False, 2, 3),
+        (FailureSignature("c1", FailureClass.EXIT_NONZERO),),
+        LadderTransition(LadderLevel.HANDOFF, "no_strong_profile"),
+    ))
+    assert step_obj.status == "skipped"
+    assert step_obj.missed_messages == []
+    planner._drop_workspace.assert_awaited_once_with(step_obj)
+    gate = next(s for s in plan_obj.steps if s.gate is not None)
+    assert "Carry this note to handoff" in gate.gate.findings

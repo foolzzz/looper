@@ -89,18 +89,21 @@ NO_TOOLS_AUDIT = "looper_request_audit"
 # path of whatever the checked installation starts.
 _TOOL_LESS_UNSET_ENV = ("SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "PYTHONPATH")
 DSH_MAX_OUTPUT_TOKENS = 256_000  # DSH's own per-request output default
-DSH_SESSION_MAX_OUTPUT_TOKENS = 32_000  # per-request output ceiling for multi-turn sessions so compaction stays active
+DSH_SESSION_MAX_OUTPUT_TOKENS = 32_000  # fallback ceiling when context_window is unknown
 NO_TOOLS_MIN_OUTPUT_TOKENS = 1024
-_CONTEXT_OVERFLOW_RE = re.compile(
-    r"exceeds the available context size|context(?:_| )(?:length|window)(?:_| )exceeded|"
-    r"prompt is too long|maximum context length", re.I)
 
 
 def session_max_output_tokens(context_window: int | None) -> int:
-    """Output token ceiling for multi-turn DSH sessions so ``compaction-basic`` keeps a positive message budget."""
+    """Output token ceiling for multi-turn DSH sessions so ``compaction-basic`` keeps a positive message budget.
+
+    Only caps below ``DSH_MAX_OUTPUT_TOKENS`` when ``context_window`` requires headroom; models with
+    a 1M+ context window preserve the full ``DSH_MAX_OUTPUT_TOKENS`` output ceiling.
+    """
     if not context_window:
         return DSH_SESSION_MAX_OUTPUT_TOKENS
-    return max(NO_TOOLS_MIN_OUTPUT_TOKENS, min(DSH_SESSION_MAX_OUTPUT_TOKENS, context_window // 4))
+    if context_window >= 1_000_000:
+        return DSH_MAX_OUTPUT_TOKENS
+    return max(NO_TOOLS_MIN_OUTPUT_TOKENS, min(DSH_MAX_OUTPUT_TOKENS, context_window // 4))
 # The private paths and provider overlay are authoritative, even over explicit settings/provider env.
 _DIRECTORY_VARS = frozenset({
     "HOME", *child_env.RUNTIMES,
@@ -679,19 +682,22 @@ class DshRuntime(RuntimeAdapter):
         return None
 
     def failure_signal(self, result_event: dict[str, Any] | None, evidence: Evidence) -> Failure | None:
-        from ..failures import Failure, FailureCause, Signal
+        from ..failures import CONTEXT_OVERFLOW_RE, Failure, FailureCause, Signal
 
         if result_event is None or result_event.get("is_error") is not True:
             return None
         runner = result_event.get("runner")
         if isinstance(runner, dict) and runner.get("error_kind") == "CONTEXT_OVERFLOW":
             return Failure(FailureCause.CONTEXT)
-        if self._stop_error(result_event).get("code") == "CONTEXT_WINDOW_EXCEEDED":
+        stop_error = self._stop_error(result_event)
+        if stop_error.get("code") == "CONTEXT_WINDOW_EXCEEDED":
             return Failure(FailureCause.CONTEXT)
         if self.rate_limited(result_event):
             return Failure(FailureCause.RATE_LIMIT)
-        texts = [str(result_event.get("result") or ""), *(str(e) for e in result_event.get("errors") or ())]
-        if any(_CONTEXT_OVERFLOW_RE.search(text) for text in texts):
+        texts = [*(str(e) for e in result_event.get("errors") or () if e)]
+        if isinstance(stop_error.get("message"), str) and stop_error["message"]:
+            texts.append(stop_error["message"])
+        if any(CONTEXT_OVERFLOW_RE.search(text) for text in texts):
             return Failure(FailureCause.CONTEXT, Signal.TEXT)
         return None
 
