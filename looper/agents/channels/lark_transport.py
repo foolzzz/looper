@@ -48,6 +48,14 @@ SENT_THREAD_READ_SECONDS = 8.0
 # ``max_event_bytes`` setting changes the cap within these bounds.
 DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
 MIN_MAX_EVENT_BYTES = 64 * 1024
+MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
+OVERSIZED_EVENT = "looper.oversized_event"
+_OVERSIZED_HEAD_BYTES = 4096
+_FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
+_MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
+_CHAT_ID = re.compile((_FIELD % "chat_id").encode())
+_CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
+_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
 
 
 def _check_downloaded_path(part: Path, saved: str) -> bool:
@@ -57,14 +65,6 @@ def _check_downloaded_path(part: Path, saved: str) -> bool:
             path.unlink()
         return False
     return True
-MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
-OVERSIZED_EVENT = "looper.oversized_event"
-_OVERSIZED_HEAD_BYTES = 4096
-_FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
-_MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
-_CHAT_ID = re.compile((_FIELD % "chat_id").encode())
-_CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
-_SENDER_ID = re.compile((_FIELD % "sender_id").encode())
 
 
 def event_line_cap(value: Any) -> int:
