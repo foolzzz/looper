@@ -84,6 +84,45 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+_USAGE_TOKEN_KEYS = (
+    "inputTokens",
+    "outputTokens",
+    "thoughtTokens",
+    "cachedReadTokens",
+    "cachedWriteTokens",
+    "cacheCreationTokens",
+)
+
+
+def _extract_raw_usage(response: Mapping[str, Any] | None) -> dict[str, int]:
+    """Extract raw ACP token counters from a ``session/prompt`` response."""
+    result = response.get("result") if isinstance(response, Mapping) else None
+    if not isinstance(result, Mapping):
+        return {}
+    usage: Mapping[str, Any] = {}
+    if isinstance(result.get("usage"), Mapping):
+        usage = result["usage"]
+    elif isinstance(result.get("_meta"), Mapping) and isinstance(result["_meta"].get("usage"), Mapping):
+        usage = result["_meta"]["usage"]
+    if not usage:
+        return {}
+    extracted = {key: _count(usage.get(key)) for key in _USAGE_TOKEN_KEYS if key in usage}
+    return extracted if any(extracted.values()) else {}
+
+
+def _combine_raw_usage(prior: Mapping[str, int], current: Mapping[str, int]) -> dict[str, int]:
+    """Sum two raw ACP token counter maps without mutating either input."""
+    if not prior:
+        return dict(current)
+    if not current:
+        return dict(prior)
+    return {
+        key: prior.get(key, 0) + current.get(key, 0)
+        for key in _USAGE_TOKEN_KEYS
+        if key in prior or key in current
+    }
+
+
 def _cancelled(result: dict[str, Any]) -> dict[str, Any]:
     """Mark ``result`` as ended by user cancellation, preserving spent usage."""
     return {
@@ -379,17 +418,13 @@ class AcpResidentTurn:
         stop: str | None = None,
         denials: Sequence[dict[str, str]] = (),
         extra_error_fields: Mapping[str, Any] | None = None,
+        prior_usage: Mapping[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Flush pending assistant blocks and build the turn's final ``result`` event."""
         events = self._flush()
         result = response.get("result") if isinstance(response, Mapping) else None
         error = response.get("error") if isinstance(response, Mapping) else None
-        usage: Mapping[str, Any] = {}
-        if isinstance(result, Mapping):
-            if isinstance(result.get("usage"), Mapping):
-                usage = result["usage"]
-            elif isinstance(result.get("_meta"), Mapping) and isinstance(result["_meta"].get("usage"), Mapping):
-                usage = result["_meta"]["usage"]
+        usage = _combine_raw_usage(prior_usage or {}, _extract_raw_usage(response))
         reason = stop or (result.get("stopReason") if isinstance(result, Mapping) else None)
         event: dict[str, Any] = {
             "type": "result",
@@ -1038,8 +1073,13 @@ class AcpResidentSession:
                 await on_event(result)
                 return ResidentTurn(result, code, session_started=False, usage=Usage(), prompt_sent=False)
             if isinstance(exc, (AcpError, ConnectionError, TimeoutError)):
-                logger.warning("%s: %s could not start its session: %s", self._label, self.runtime_label, exc)
+                detail = str(exc) or type(exc).__name__
+                logger.warning("%s: %s could not start its session: %s", self._label, self.runtime_label, detail)
                 code = await self._lost()
+                if isinstance(exc, TimeoutError):
+                    result = self._setup_error_event(f"{self._spec.runtime_name} session setup timed out ({detail})")
+                    await on_event(result)
+                    return ResidentTurn(result, code, session_started=False, usage=Usage(), prompt_sent=False)
                 return ResidentTurn(None, code, session_started=False)
             self._ended = True
             await self._end_process()
@@ -1111,70 +1151,119 @@ class AcpResidentSession:
         started = time.monotonic()
         if self._tree is not None:
             self._tree.wake()
-        self._requests += 1
-        self._prompt_id = self._requests
         self._readying = False
         reason: str | None = None
         capped: CapStop | None = None
         user_stopped = False
         answered = False
         response: dict[str, Any] | None = None
+        continued_after_denial = False
+        prior_usage: dict[str, int] = {}
+        current_parts = prompt_parts
+        sent_init = False
         try:
             try:
-                self._writing = asyncio.ensure_future(
-                    self._send(
-                        {
-                            "id": self._prompt_id,
-                            "method": "session/prompt",
-                            "params": {"sessionId": session, "prompt": prompt_parts},
-                        }
+                while True:
+                    denials_before = len(self._denials)
+                    self._requests += 1
+                    self._prompt_id = self._requests
+                    self._writing = asyncio.ensure_future(
+                        self._send(
+                            {
+                                "id": self._prompt_id,
+                                "method": "session/prompt",
+                                "params": {"sessionId": session, "prompt": current_parts},
+                            }
+                        )
                     )
-                )
-                try:
-                    await self._writing
-                    cancel.sent()
-                    if new:
-                        self._new_session = False
-                except ConnectionError:
-                    if not cancel.requested:
-                        raise
-                    user_stopped = True
-                finally:
-                    self._writing = None
-                if not cancel.requested:
-                    if new and spec.on_new_session is not None:
-                        await asyncio.to_thread(spec.on_new_session, session)
-                    await on_event(turn.init(cwd=effective_cwd))
-                while not user_stopped:
-                    message = await self._inbox.get()
-                    if message is None:
-                        break
-                    if message is _USER_STOP:
+                    try:
+                        await self._writing
+                        cancel.sent()
+                        if new:
+                            self._new_session = False
+                    except ConnectionError:
+                        if not cancel.requested:
+                            raise
                         user_stopped = True
-                        response = await self._cancel(session)
-                        break
-                    if message.get("method") is None:
-                        response = message
-                        if cancel.requested:
-                            user_stopped = answered = True
-                        break
-                    if cancel.requested:
-                        user_stopped = True
-                        response = await self._cancel(session)
-                        break
-                    for event in turn.feed(message):
-                        if cancel.requested:
+                    finally:
+                        self._writing = None
+                    if not sent_init and not cancel.requested:
+                        if new and spec.on_new_session is not None:
+                            await asyncio.to_thread(spec.on_new_session, session)
+                        await on_event(turn.init(cwd=effective_cwd))
+                        sent_init = True
+                    while not user_stopped:
+                        message = await self._inbox.get()
+                        if message is None:
                             break
-                        await on_event(event)
-                        if reason is None and stop is not None and (capped := stop()) is not None:
-                            reason = "cap"
-                    if cancel.requested:
-                        continue
-                    if reason is None and spec.max_turns and turn.responses > spec.max_turns:
-                        reason = "max_turns"
-                    if reason is not None:
-                        response = await self._cancel(session)
-                        break
+                        if message is _USER_STOP:
+                            user_stopped = True
+                            response = await self._cancel(session)
+                            break
+                        if message.get("method") is None:
+                            response = message
+                            if cancel.requested:
+                                user_stopped = answered = True
+                            break
+                        if cancel.requested:
+                            user_stopped = True
+                            response = await self._cancel(session)
+                            break
+                        for event in turn.feed(message):
+                            if cancel.requested:
+                                break
+                            await on_event(event)
+                            if reason is None and stop is not None and (capped := stop()) is not None:
+                                reason = "cap"
+                        if cancel.requested:
+                            continue
+                        if reason is None and spec.max_turns and turn.responses > spec.max_turns:
+                            reason = "max_turns"
+                        if reason is not None:
+                            response = await self._cancel(session)
+                            break
+
+                    new_denials = self._denials[denials_before:]
+                    res_obj = response.get("result") if isinstance(response, dict) and "error" not in response else None
+                    if (
+                        not continued_after_denial
+                        and spec.read_only
+                        and isinstance(res_obj, Mapping)
+                        and res_obj.get("stopReason") == "end_turn"
+                        and new_denials
+                        and reason is None
+                        and capped is None
+                        and not user_stopped
+                        and not cancel.requested
+                    ):
+                        for event in turn._flush():
+                            if cancel.requested:
+                                user_stopped = answered = True
+                                break
+                            await on_event(event)
+                            if cancel.requested:
+                                user_stopped = answered = True
+                                break
+                            if capped is None and stop is not None and (capped := stop()) is not None:
+                                reason = "cap"
+                                break
+                        if not user_stopped and not cancel.requested and capped is None and not turn.final_text.strip():
+                            continued_after_denial = True
+                            prior_usage = _extract_raw_usage(response)
+                            denied_kinds = ", ".join(dict.fromkeys(d["tool"] for d in new_denials))
+                            current_parts = [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"[Looper read-only permission gate] Tool kind ({denied_kinds}) was denied "
+                                        "because this session is read-only (only read and search tools are permitted). "
+                                        "Continue using read/search tools only and produce your complete reply."
+                                    ),
+                                }
+                            ]
+                            response = None
+                            continue
+                    break
             except BaseException:
                 await self._abandon(session)
                 raise
@@ -1208,6 +1297,7 @@ class AcpResidentSession:
                 stop="cancelled" if answered else ("max_turns" if reason == "max_turns" else None),
                 denials=denials,
                 extra_error_fields=extra_error,
+                prior_usage=prior_usage,
             )
             for event in events[:-1]:
                 if cancel.requested:

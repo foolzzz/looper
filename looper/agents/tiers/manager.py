@@ -1223,6 +1223,12 @@ class ManagerAgent:
             path = root / name
             path.mkdir(mode=0o700, exist_ok=True)
             env[key] = str(path)
+        if launch.runtime.type == "agy":
+            # Agy isolates user-level configuration, MCP servers, rules, skills, and sessions via
+            # --gemini-dir (<session_root>/.local/agy/sessions/<label>), and finds its OAuth sign-in
+            # in the operator's login keychain through HOME (runtimes.agy).
+            env["HOME"] = str(original_home)
+            return env
         if launch.runtime is not CLAUDE_CODE:
             return env
         # Share only the CLI login, never its settings, projects, histories or plugin caches. The model has no

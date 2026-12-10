@@ -109,6 +109,7 @@ RUNTIME_ALLOW_DIRS = {
 RUNTIME_ALLOW_FILES = {
     "claude-subscription": (".claude.json",),
     "claude-api-key": (".claude.json",),
+    "agy-login": (".gemini/antigravity-cli/antigravity-oauth-token",),
 }
 _PROCESS_RULES = (
     "(deny process-info*)",
@@ -920,17 +921,19 @@ def _mask_bwrap(args: list[str], rules: _Rules) -> None:
         files.add(dest)
         args.extend(["--ro-bind", "/dev/null", dest])
 
-    for path in rules.read_denies:
-        if covered(path) or not os.path.isdir(path):
-            continue
-        real = os.path.realpath(path)
-        if real in tmpfs or covered(real) or not parent_ok(real):
-            continue
+    visited: set[str] = set()
+
+    def mask_dir(real: str) -> None:
+        if real in visited or real in tmpfs or covered(real) or not parent_ok(real):
+            return
+        visited.add(real)
+        if any(_under(os.path.realpath(exc), real) or _same_inode(real, exc) for exc in exceptions):
+            return
         if hole_inside(real):
             try:
                 children = list(Path(real).iterdir())
             except OSError:
-                continue
+                return
             for child in children:
                 child_path = str(child)
                 if any(_under(os.path.realpath(exc), child_path) or _same_inode(child_path, exc)
@@ -938,14 +941,21 @@ def _mask_bwrap(args: list[str], rules: _Rules) -> None:
                     continue
                 if child.is_dir():
                     child_real = os.path.realpath(child_path)
-                    if child_real not in tmpfs and parent_ok(child_real):
+                    if not child.is_symlink() or hole_inside(child_real):
+                        mask_dir(child_real)
+                    elif child_real not in tmpfs and parent_ok(child_real):
                         tmpfs.add(child_real)
                         args.extend(["--tmpfs", child_real])
                 else:
                     mask_file(child_path)
-            continue
+            return
         tmpfs.add(real)
         args.extend(["--tmpfs", real])
+
+    for path in rules.read_denies:
+        if covered(path) or not os.path.isdir(path):
+            continue
+        mask_dir(os.path.realpath(path))
     for path in (*rules.read_denies, *rules.unix_sockets):
         mask_file(path)
 

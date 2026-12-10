@@ -238,15 +238,19 @@ def test_a_private_gemini_dir_is_new_each_time_owner_only_and_holds_no_servers(t
         assert json.loads((home / "config" / "mcp_config.json").read_text()) == {"mcpServers": {}}
 
 
-def test_idle_run_homes_are_removed_and_others_kept(tmp_path):
+def test_idle_run_homes_are_removed_and_others_kept(tmp_path, user_home):
+    cli_dir = user_home / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    token_file = cli_dir / "antigravity-oauth-token"
+    token_file.write_text('{"token":"fresh"}\n', encoding="utf-8")
     old = write_gemini_dir(tmp_path)
     stale = 1_000_000
-    for path in (old / "config" / "mcp_config.json", old / "config", old):
-        os.utime(path, (stale, stale))
+    for path in (*sorted(old.rglob("*"), reverse=True), old):
+        os.utime(path, (stale, stale), follow_symlinks=False)
     keep = tmp_path / "agy" / "runs" / "not-a-run-home"
     keep.mkdir()
     write_gemini_dir(tmp_path)
-    assert not old.exists() and keep.exists()
+    assert not old.exists() and keep.exists() and token_file.is_file()
 
 
 # --- Environment: no vault variables, no key variables, the operator's HOME ---
@@ -261,6 +265,12 @@ def test_environment_has_no_vault_no_key_variables_and_keeps_the_operators_home(
     env = AGY.environment(launch)
     assert env["HOME"] == os.environ["HOME"] and env["KEEP_ME"] == "1"
     assert not (set(CREDENTIAL_VARS) | {"OBS_URL", "OBS_KEY", "OBS_TOKEN", "CODEX_HOME", "XAI_API_KEY", "ANTHROPIC_API_KEY"}) & env.keys()
+
+
+def test_environment_preserves_operator_home_even_when_launch_env_overrides_it(user_home):
+    launch = _launch(env=(("HOME", "/tmp/clobber-home"), ("KEEP_ME", "1")))
+    env = AGY.environment(launch)
+    assert env["HOME"] == str(user_home) and env["KEEP_ME"] == "1"
 
 
 def test_a_providers_own_variables_cannot_set_the_credential_variables():
@@ -283,6 +293,50 @@ def test_operator_mcp_servers_rules_and_skills_are_absent_from_the_private_home(
     assert operator["user_mcp_servers"] == ["obs"]
     assert operator["user_rules"] == ["operator.md"]
     assert operator["user_skills"] == ["operator"]
+
+
+def test_private_gemini_dirs_symlink_system_oauth_token_without_exposing_other_files(tmp_path, user_home):
+    cli_dir = user_home / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    token_file = cli_dir / "antigravity-oauth-token"
+    token_file.write_text('{"token":"synthetic"}\n', encoding="utf-8")
+    (cli_dir / "settings.json").write_text('{"model":"operator"}\n', encoding="utf-8")
+    (cli_dir / "conversations").mkdir()
+    (cli_dir / "conversations" / "private.pb").write_text("operator-chat", encoding="utf-8")
+
+    local = tmp_path / ".local"
+    run_home = write_gemini_dir(local)
+    session_home = owner_gemini_dir(local, "manager")
+    # Regular-file copy in a persistent session dir must be replaced by a symlink on re-prepare.
+    session_token = session_home / "antigravity-cli" / "antigravity-oauth-token"
+    session_token.unlink()
+    session_token.write_text("stale-copy", encoding="utf-8")
+    owner_gemini_dir(local, "manager")
+
+    prompt_file = local / "prompts" / "p.md"
+    prompt_file.parent.mkdir(parents=True, exist_ok=True)
+    prompt_file.write_text("prompt", encoding="utf-8")
+    kept_dir = tmp_path / "kept-session"
+    AGY.run_command("agy", cwd=tmp_path, prompt_file=prompt_file, launch=_launch(), session_dir=kept_dir)
+    kept_home = kept_dir / "gemini"
+
+    fork_dir = tmp_path / "fork-session"
+    AGY.consult_command(
+        "agy", cwd=tmp_path, prompt_file=prompt_file,
+        launch=_launch(role=AgentType.EXPLORER, access=Access.READ_ONLY),
+        session_id="agy-session-1", session_dir=kept_dir, fork_dir=fork_dir,
+    )
+    fork_home = fork_dir / "gemini"
+
+    for home in (run_home, session_home, kept_home, fork_home):
+        linked = home / "antigravity-cli" / "antigravity-oauth-token"
+        assert linked.is_symlink()
+        assert linked.resolve() == token_file.resolve()
+        assert json.loads((home / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {"mcpServers": {}}
+        assert not (home / "antigravity-cli" / "settings.json").exists()
+        assert not (home / "antigravity-cli" / "conversations").exists()
+        assert not (home / "rules").exists()
+        assert not (home / "skills").exists()
 
 
 def test_no_vault_variable_reaches_the_process(tmp_path, user_home, monkeypatch):

@@ -675,3 +675,194 @@ def test_denials_from_abandoned_turn_do_not_leak_to_next_turn(tmp_path: Path) ->
     assert denials_after_abandon == []
     assert "permission_denials" not in t2.result_event
 
+
+def test_read_only_permission_denial_empty_reply_auto_continues_once_and_sums_usage(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "perm_cancel_empty:execute")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> tuple[Any, Events]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn, events
+
+    turn, events = _go(run())
+    assert not turn.result_event["is_error"]
+    assert turn.result_event["result"] == "recovered via read"
+    assert turn.result_event["permission_denials"] == [{"tool": "execute", "input": '{"command": "touch x"}'}]
+    assert turn.result_event["usage"]["input_tokens"] == 200
+    assert turn.result_event["usage"]["output_tokens"] == 50
+    assert turn.result_event["usage"]["cache_read_input_tokens"] == 80
+    assert turn.usage.input_tokens == 200 and turn.usage.output_tokens == 50
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2
+    assert "read-only" in prompts[1]["params"]["prompt"][0]["text"]
+    assert events.kinds().count("system:init") == 1
+
+
+def test_read_only_permission_denial_continuation_is_bounded_to_one(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "perm_cancel_empty_twice")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn
+
+    turn = _go(run())
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2
+    assert turn.result_event["result"] == ""
+    assert len(turn.result_event["permission_denials"]) == 2
+    assert turn.result_event["usage"]["input_tokens"] == 200
+    assert turn.result_event["usage"]["output_tokens"] == 50
+
+
+def test_non_read_only_denial_empty_reply_does_not_auto_continue(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "perm_cancel_empty:unknown_kind")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="manager-full",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=False),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("do work", events)
+        await session.stop()
+        return turn
+
+    turn = _go(run())
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 1
+    assert turn.result_event["result"] == ""
+    assert turn.result_event["permission_denials"][0]["tool"] == "unknown_kind"
+
+
+def test_read_only_non_empty_reply_after_denial_does_not_continue_or_double_emit(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "perm:execute")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> tuple[Any, Events]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn, events
+
+    turn, events = _go(run())
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 1
+    assert turn.result_event["result"] == "done"
+    assert sum(1 for e in events.seen if e.get("type") == "assistant") == 1
+
+
+def test_read_only_continuation_preserves_prior_usage_on_second_prompt_error(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "perm_cancel_empty_then_error")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn
+
+    turn = _go(run())
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2
+    assert turn.result_event["is_error"] is True
+    assert turn.result_event["usage_complete"] is True
+    assert turn.result_event["usage"]["input_tokens"] == 100
+    assert turn.result_event["usage"]["output_tokens"] == 25
+    assert turn.usage.input_tokens == 100 and turn.usage.output_tokens == 25
+
+
+def test_cancel_during_pre_continuation_flush_does_not_dispatch_second_prompt(tmp_path: Path) -> None:
+    from looper.agents.runtimes.cancel import TurnCancel
+
+    executable, trace = _executable(tmp_path, "perm_cancel_empty_thinking")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> Any:
+        cancel = TurnCancel()
+        seen: list[dict[str, Any]] = []
+
+        async def on_event(event: dict[str, Any]) -> None:
+            seen.append(event)
+            if event.get("type") == "assistant":
+                cancel.request()
+
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", on_event, cancel=cancel)
+        await session.stop()
+        return turn
+
+    turn = _go(run())
+    prompts = [r for r in _requests(trace) if r.get("method") == "session/prompt"]
+    assert len(prompts) == 1
+    assert turn.stopped is StopMethod.CANCEL
+    assert turn.result_event["stop_reason"] == "cancelled"
+
+
+def test_session_setup_timeout_emits_descriptive_error_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from looper.agents.runtimes import acp_resident
+
+    monkeypatch.setattr(acp_resident, "SETUP_TIMEOUT_SEC", 0.2)
+    executable, _ = _executable(tmp_path, "session_timeout")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-timeout",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> tuple[Any, Events]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("plan", events)
+        await session.stop()
+        return turn, events
+
+    with caplog.at_level("WARNING"):
+        turn, events = _go(run())
+    assert turn.result_event is not None
+    assert turn.result_event["is_error"] is True
+    assert turn.session_started is False and turn.prompt_sent is False
+    assert "timed out" in turn.result_event["errors"][0]
+    assert events.seen and events.seen[-1]["is_error"] is True
+    assert any("TimeoutError" in rec.getMessage() for rec in caplog.records)
+
+

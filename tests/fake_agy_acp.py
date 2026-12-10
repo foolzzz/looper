@@ -190,6 +190,32 @@ def main() -> None:
                 output(id=prompt_id, error={"code": -32000, "message": "Authentication failed: please sign in again"})
             elif scenario == "prompt_rate_limit":
                 output(id=prompt_id, error={"code": 429, "message": "Too many requests"})
+            elif scenario.startswith("perm_cancel_empty:"):
+                if turn_no == 1:
+                    perm_seq += 1
+                    pending_perm_id = f"perm-{perm_seq}"
+                    output(id=pending_perm_id, method="session/request_permission", params={
+                        "sessionId": current_session, "toolCall": {"toolCallId": f"t{perm_seq}", "kind": scenario.split(":", 1)[1],
+                                                                 "title": "tool", "rawInput": {"command": "touch x"}},
+                        "options": [{"kind": "allow_once", "optionId": "yes", "name": "allow"},
+                                    {"kind": "reject_once", "optionId": "no", "name": "deny"}]})
+                else:
+                    finish("recovered via read")
+            elif scenario in {"perm_cancel_empty_twice", "perm_cancel_empty_thinking", "perm_cancel_empty_then_error"}:
+                if turn_no == 1 or scenario == "perm_cancel_empty_twice":
+                    if scenario == "perm_cancel_empty_thinking":
+                        update("agent_thought_chunk", content={"type": "text", "text": "considering tool"})
+                    perm_seq += 1
+                    pending_perm_id = f"perm-{perm_seq}"
+                    output(id=pending_perm_id, method="session/request_permission", params={
+                        "sessionId": current_session, "toolCall": {"toolCallId": f"t{perm_seq}", "kind": "execute",
+                                                                 "title": "tool", "rawInput": {"command": f"step {turn_no}"}},
+                        "options": [{"kind": "allow_once", "optionId": "yes", "name": "allow"},
+                                    {"kind": "reject_once", "optionId": "no", "name": "deny"}]})
+                elif scenario == "perm_cancel_empty_then_error":
+                    output(id=prompt_id, error={"code": 429, "message": "Too many requests"})
+                else:
+                    finish("recovered after thinking")
             elif scenario.startswith("perm:"):
                 perm_seq += 1
                 pending_perm_id = f"perm-{perm_seq}"
@@ -238,7 +264,12 @@ def main() -> None:
                 output(id=prompt_id, result={"stopReason": "cancelled"})
         elif message.get("id") in (pending_perm_id, "perm-1", "fs-1") and scenario != "perm_before_session":
             pending_perm_id = None
-            finish()
+            if scenario.startswith("perm_cancel_empty"):
+                output(id=prompt_id, result={"stopReason": "end_turn",
+                                             "usage": {"inputTokens": 100, "outputTokens": 20, "thoughtTokens": 5,
+                                                       "cachedReadTokens": 40, "totalTokens": 165}})
+            else:
+                finish()
 
 
 if __name__ == "__main__":
