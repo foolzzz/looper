@@ -22,6 +22,7 @@ All desktop operations are backed by ``DesktopClient`` over the local authentica
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import re
@@ -590,6 +591,7 @@ class DesktopToolRunner:
         confirmation_id: str,
         *,
         operator_approved: bool = False,
+        expected_binding_hash: str | None = None,
     ) -> dict[str, Any]:
         """Approve and execute a pending parameter- and observation-bound desktop action."""
         if operator_approved is not True:
@@ -603,13 +605,22 @@ class DesktopToolRunner:
         if err := _require_open_session(self.session):
             return err
         self.session.prune_expired_pending()
-        pending = self.session.pending_confirmations.pop(confirmation_id, None)
+        pending = self.session.pending_confirmations.get(confirmation_id)
         if pending is None:
             return {
                 "status": "error",
                 "code": "forbidden",
                 "message": "confirmation_id not found, expired, or already consumed",
             }
+        if expected_binding_hash is not None and not hmac.compare_digest(
+            pending.binding_hash, expected_binding_hash
+        ):
+            return {
+                "status": "error",
+                "code": "conflict",
+                "message": "expected_binding_hash does not match pending confirmation",
+            }
+        self.session.pending_confirmations.pop(confirmation_id, None)
         grant_resp = self.session.client.request(
             "grant",
             {

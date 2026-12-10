@@ -1377,6 +1377,9 @@ async def start_ready_task(task_id: str, bus: MessageBus, source: AgentAddress, 
         ))
     if task["status"] == db_tasks.DRAFT:
         await db_ledger.register_task(task_id, db=pool)
+    from .ops import optional_capabilities
+
+    await optional_capabilities.desktop_revoke_on_background(f"taskmgr:{task_id}")
     return {"started": task_id, "project_id": task["project_id"]}
 
 

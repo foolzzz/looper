@@ -1,4 +1,4 @@
-"""Switch-gated operator-only ``/api/v1/browser/*`` operations for Mode A managed browser."""
+"""Switch-gated operator-only ``/api/v1/browser/*`` operations for Mode A browser and Mode C desktop."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ from ..api_v1 import Operation, _BOOL, _INT, _NULL_OBJ, _NULL_STR, _OBJ, _STR, _
 from ..ops import ErrorCode, OpError, optional_capabilities
 
 _NULL_INT: dict = {"type": ["integer", "null"]}
+_NULL_BOOL: dict = {"type": ["boolean", "null"]}
+_NUM: dict = {"type": "number"}
 
 ENABLED_BY = optional_capabilities.browser_v1_enabled
 
@@ -138,7 +140,7 @@ def _op(
     )
 
 
-OPERATIONS = (
+BROWSER_OPERATIONS = (
     _op(
         "settings_get",
         "Read managed browser feature switches and retention settings.",
@@ -273,6 +275,121 @@ OPERATIONS = (
     ),
 )
 
+DESKTOP_OPERATIONS = (
+    _op(
+        "desktop_pending_list",
+        "List pending Mode C desktop grant requests and action confirmations.",
+        "List pending Mode C desktop grant requests and redacted bound action confirmations across active sessions.",
+        _object({}, closed=True),
+        _object(
+            {
+                "grants": _array(
+                    _object(
+                        {
+                            "grant_request_id": _STR,
+                            "bundle_id": _STR,
+                            "scope": _STR,
+                            "owner_key": _STR,
+                            "expires_at": _NUM,
+                        },
+                        closed=True,
+                    )
+                ),
+                "confirmations": _array(
+                    _object(
+                        {
+                            "confirmation_id": _STR,
+                            "binding_hash": _STR,
+                            "effect": _STR,
+                            "bundle_id": _STR,
+                            "ref": _NULL_STR,
+                            "role": _NULL_STR,
+                            "is_secure": _BOOL,
+                            "requires_foreground": _BOOL,
+                            "model_stated_purpose": _NULL_STR,
+                            "bound_arguments": _OBJ,
+                            "owner_key": _STR,
+                            "expires_at": _NUM,
+                        },
+                        closed=True,
+                    )
+                ),
+            },
+            closed=True,
+        ),
+    ),
+    _op(
+        "desktop_grant_decide",
+        "Approve or reject a pending Mode C desktop app grant request.",
+        "Approve or reject a pending Mode C desktop app grant request outside the model loop.",
+        _object(
+            {
+                "grant_request_id": {"type": "string", "minLength": 1},
+                "decision": {"type": "string", "enum": ["approve", "reject"]},
+            },
+            ["grant_request_id", "decision"],
+            closed=True,
+        ),
+        _object(
+            {
+                "status": _STR,
+                "grant_request_id": _NULL_STR,
+                "code": _NULL_STR,
+                "message": _NULL_STR,
+                "approved_by_operator": _NULL_BOOL,
+                "active_indicator": _NULL_STR,
+                "bundle_id": _NULL_STR,
+                "scope": _NULL_STR,
+                "turn_id": _NULL_STR,
+            },
+            ["status"],
+            closed=False,
+        ),
+        risk="write",
+        confirms=False,
+    ),
+    _op(
+        "desktop_confirm",
+        "Approve or reject a pending Mode C desktop action confirmation.",
+        "Approve or reject a pending parameter- and observation-bound Mode C desktop action confirmation.",
+        _object(
+            {
+                "confirmation_id": {"type": "string", "minLength": 1},
+                "decision": {"type": "string", "enum": ["approve", "reject"]},
+                "expected_binding_hash": _NULL_STR,
+            },
+            ["confirmation_id", "decision"],
+            closed=True,
+        ),
+        _object(
+            {
+                "status": _STR,
+                "confirmation_id": _NULL_STR,
+                "code": _NULL_STR,
+                "message": _NULL_STR,
+                "confirmed": _NULL_BOOL,
+                "approved_by_operator": _NULL_BOOL,
+                "active_indicator": _NULL_STR,
+            },
+            ["status"],
+            closed=False,
+        ),
+        risk="write",
+        confirms=False,
+    ),
+)
+
+OPERATIONS = (*BROWSER_OPERATIONS, *DESKTOP_OPERATIONS)
+
+
+def active_operations() -> tuple[Operation, ...]:
+    """Return active browser operations; Mode C desktop approval endpoints appear only when ``browser.desktop`` is on."""
+    if not optional_capabilities.browser_v1_enabled():
+        return ()
+    if optional_capabilities.desktop_v1_enabled():
+        return OPERATIONS
+    return BROWSER_OPERATIONS
+
 
 async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id == "browser.settings_update":
@@ -310,7 +427,7 @@ async def run(server, operation, arguments, principal, headers):
         if arguments.get("user_chrome") is True:
             raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
         try:
-            return await browser_settings.update(arguments)
+            return await optional_capabilities.browser_settings_update(arguments)
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
     if name == "browser.profile_get":
@@ -360,4 +477,22 @@ async def run(server, operation, arguments, principal, headers):
         if not ok:
             raise OpError(ErrorCode.NOT_FOUND, f"project {project_id!r} not found")
         return {"project_id": project_id, "browser": enabled}
+    if name in ("browser.desktop_pending_list", "browser.desktop_grant_decide", "browser.desktop_confirm"):
+        if not optional_capabilities.desktop_v1_enabled():
+            raise OpError(ErrorCode.FORBIDDEN, "Desktop automation capability is disabled.")
+        runtime_root = getattr(server, "_runtime_root", None)
+        if name == "browser.desktop_pending_list":
+            return await optional_capabilities.list_pending_desktop(runtime_root=runtime_root)
+        if name == "browser.desktop_grant_decide":
+            return await optional_capabilities.operator_decide_desktop_grant(
+                str(arguments["grant_request_id"]),
+                str(arguments["decision"]),
+                runtime_root=runtime_root,
+            )
+        return await optional_capabilities.operator_confirm_desktop(
+            str(arguments["confirmation_id"]),
+            str(arguments["decision"]),
+            expected_binding_hash=arguments.get("expected_binding_hash"),
+            runtime_root=runtime_root,
+        )
     raise OpError(ErrorCode.NOT_FOUND, f"unknown browser operation: {name}")

@@ -13242,19 +13242,29 @@ arguments, and OpenAPI operations remain unchanged.
   process with bounded IPC deadlines and drained stderr, and uses silent
   permission checks (`AXIsProcessTrusted()`,
   `CGPreflightScreenCaptureAccess()`) without triggering TCC prompts.
-- **Typed Tools and Standalone CLI** (`tools.py`, `cli_commands.py`,
-  `looper/cli.py`): `desktop_tools_for(caller)` exposes the 11 model-callable
-  typed `desktop_*` tools with strict argument validation, untrusted content
-  fencing (`[UNTRUSTED DESKTOP CONTENT app=... at=...]`), and the active
-  indicator `正在使用你的桌面` only when both switches are on and the caller is
-  the Default Manager on an operator-present web/DM turn or a `TaskManager` in
-  `direct` mode on an operator-initiated task (`revoke_on_background(session)`
-  immediately stops and revokes access when leaving `direct` mode). Models
-  cannot self-grant apps or self-confirm actions: `desktop_grant_app` and
-  activating/secure/foreground actions return `needs_confirmation`, and only
-  host-level operator callbacks (`grant_app_as_operator`,
-  `confirm_pending_action`) execute approval. The operator-only
-  `looper desktop-service` subcommand provides `serve` (refusing non-socket
-  paths and handling `SIGUSR1` emergency stops), `status`, `stop` (signaling
-  the live daemon PID), and `print-launchd-plist` (all refused inside a task
-  Manager).
+- **Typed Tools, Runtime Wiring, Operator Approval API, and Standalone CLI**
+  (`tools.py`, `runtime.py`, `ops/optional_capabilities.py`,
+  `v1_domains/browser.py`, `cli_commands.py`, `looper/cli.py`):
+  `desktop_tools_for(caller)` exposes the 11 model-callable typed `desktop_*`
+  tools with strict argument validation, untrusted content fencing
+  (`[UNTRUSTED DESKTOP CONTENT app=... at=...]`), and the active indicator
+  `正在使用你的桌面` only when both `browser.enabled` and `browser.desktop` are
+  on and the caller is the Default Manager on an operator-present web/DM turn
+  or a `TaskManager` in `direct` mode on an operator-initiated task (never
+  exposed to Workers, Planners, Reviewers, scenario Managers, group chats, API
+  clients, or orchestrated/background `TaskManager` sessions). `DesktopRuntimeManager`
+  routes per-owner sessions to `<runtime_root>/desktop/desktop.sock` via
+  `asyncio.to_thread` serialized by a per-owner `asyncio.Lock`, marks
+  `turn.outside` tainted on `desktop_list_windows`/`desktop_snapshot`, revokes
+  per-turn `control` grants at turn end while preserving unexpired pending
+  confirmations, immediately runs `revoke_on_background(session)` when a
+  `TaskManager` leaves `direct` mode or is revoked, and stops all sessions on
+  server shutdown or switch-off. Models cannot self-grant apps or self-confirm
+  actions: `desktop_grant_app` and activating/secure/foreground actions return
+  `needs_confirmation`, and operator-only `/api/v1/browser/desktop_pending_list`,
+  `/api/v1/browser/desktop_grant_decide`, and `/api/v1/browser/desktop_confirm`
+  (hidden while `browser.desktop` is off) execute approval or rejection outside
+  the model loop. The operator-only `looper desktop-service` subcommand provides
+  `serve` (refusing non-socket paths and handling `SIGUSR1` emergency stops),
+  `status`, `stop` (signaling the live daemon PID), and `print-launchd-plist`
+  (all refused inside a task Manager).
