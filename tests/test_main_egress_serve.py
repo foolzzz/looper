@@ -12,8 +12,9 @@ import pytest
 from evals.prompt_regression import runner
 from fake_claude import fake_claude
 from looper.agents.serve import seed_channel_configs
-from tests.db_support import DSN, fresh_database_without_recording
+from tests.db_support import DSN, complete_records, fresh_database_without_recording
 from tests.lark_cli_stand_in import BOT_MENTION, OPEN_ID
+from tests.time_scale_support import time_scale
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -61,16 +62,20 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
         with runner.running_server(database_url=url, runtime_root=runtime, bin_dir=bin_dir,
                 home=home, port=port, log_path=tmp_path / "serve.log", notes_root=home / "notes") as api:
             assert urlsplit(api.base_url).port == port != 8767
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + 45 * time_scale()
             while True:
                 rows = sql("SELECT id,output_text FROM llm_records WHERE metadata->>'autonomous'='true' AND status='completed'")
                 events = sql("SELECT state,reason,record_id FROM manager_events WHERE kind='autonomous'")
-                calls = ([json.loads(line) for line in lark_cli_stand_in.read_text().splitlines()]
-                         if lark_cli_stand_in.exists() else [])
-                sent_autonomous = any("AUTONOMOUS_REPLY" in arg for call in calls for arg in call)
+                calls = complete_records(lark_cli_stand_in.read_text()) if lark_cli_stand_in.exists() else []
+                deliveries = [
+                    call for call in calls
+                    if any(name in call for name in ("+messages-send", "+messages-reply", "+messages-edit", "patch"))
+                ]
+                sent_requested = any("REQUESTED_REPLY" in arg for call in deliveries for arg in call)
+                sent_autonomous = any("AUTONOMOUS_REPLY" in arg for call in deliveries for arg in call)
                 # The withheld row is inserted first; record_id is filled by the next statement.
                 linked = bool(events) and events[0]["record_id"] is not None
-                if rows and ((group and linked) or ((not group) and sent_autonomous)):
+                if rows and sent_requested and ((group and linked) or ((not group) and sent_autonomous)):
                     break
                 assert time.monotonic() < deadline, (tmp_path / "serve.log").read_text()[-10000:]
                 time.sleep(.1)
