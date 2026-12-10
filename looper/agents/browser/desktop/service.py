@@ -18,11 +18,14 @@ Owns all security and operational invariants on the host side:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import math
 import os
 import struct
 import threading
 import time
+import uuid
 import zlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -33,6 +36,7 @@ from typing import Any, Protocol
 from .contract import in_use_code
 from .lease import DEFAULT_LEASE_TTL_S, LeaseHeldError, MachineLease
 from .policy import (
+    ALLOWED_PRESS_KEYS,
     REDACTED_VALUE,
     ActionEffect,
     DesktopPolicy,
@@ -49,6 +53,76 @@ ACTIVE_INDICATOR = "正在使用你的桌面"
 DEFAULT_IDLE_TIMEOUT_S = 1800.0
 DEFAULT_RETENTION_DAYS = 7
 DEFAULT_MAX_AUDIT_BYTES = 2 * 1024 * 1024 * 1024
+SERVICE_PID_FILENAME = "service.pid"
+_STOP_RELEASE_TIMEOUT_S = 0.5
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte in ``data`` to ``fd``, retrying short writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write returned 0 bytes")
+        written += n
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n") or len(png_bytes) < 24:
+        return 0, 0
+    if png_bytes[12:16] != b"IHDR":
+        return 0, 0
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    return int(width), int(height)
+
+
+def transform_rects_to_image_pixels(
+    rects: Iterable[Mapping[str, Any]],
+    *,
+    capture_bounds: Mapping[str, Any] | None,
+    image_width: int,
+    image_height: int,
+) -> list[dict[str, float]]:
+    """Transform screen logical-point rects into capture-image backing pixels (handling origin + Retina scale)."""
+    if image_width <= 0 or image_height <= 0:
+        return []
+    origin_x = 0.0
+    origin_y = 0.0
+    scale_x = 1.0
+    scale_y = 1.0
+    if isinstance(capture_bounds, Mapping):
+        try:
+            origin_x = float(capture_bounds.get("x", 0.0))
+            origin_y = float(capture_bounds.get("y", 0.0))
+            logical_w = float(capture_bounds.get("width", 0.0))
+            logical_h = float(capture_bounds.get("height", 0.0))
+            if logical_w > 0 and logical_h > 0:
+                scale_x = float(image_width) / logical_w
+                scale_y = float(image_height) / logical_h
+        except (TypeError, ValueError):
+            origin_x = origin_y = 0.0
+            scale_x = scale_y = 1.0
+
+    transformed: list[dict[str, float]] = []
+    for raw in rects:
+        if not isinstance(raw, Mapping):
+            continue
+        try:
+            rx = float(raw["x"])
+            ry = float(raw["y"])
+            rw = float(raw["width"])
+            rh = float(raw["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rw <= 0 or rh <= 0:
+            continue
+        px = (rx - origin_x) * scale_x
+        py = (ry - origin_y) * scale_y
+        pw = rw * scale_x
+        ph = rh * scale_y
+        transformed.append({"x": px, "y": py, "width": pw, "height": ph})
+    return transformed
 
 
 class AuditStore(Protocol):
@@ -347,9 +421,18 @@ class DesktopService:
     def start(self) -> None:
         if not self.enabled:
             return
+        self.lease_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.lease_dir, 0o700)
         self.audit_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.audit_dir, 0o700)
-        self.endpoint.start()
+        # Reclaim any stale lease left behind by a SIGKILL'd prior daemon PID.
+        self.lease.clear_if_dead_pid()
+        self._write_pid_file()
+        try:
+            self.endpoint.start()
+        except Exception:
+            self._remove_pid_file()
+            raise
 
     def close(self) -> None:
         with self._sessions_lock:
@@ -357,6 +440,41 @@ class DesktopService:
         for sid in session_ids:
             self._revoke_session_state(sid, reason="service_closed", release_inputs=True)
         self.endpoint.close()
+        self._remove_pid_file()
+        try:
+            prune_audit_dir(
+                self.audit_dir,
+                retention_days=self.retention_days,
+                max_bytes=self.max_audit_bytes,
+            )
+        except Exception:
+            pass
+
+    def _write_pid_file(self) -> None:
+        pid_path = self.lease_dir / SERVICE_PID_FILENAME
+        tmp_path = self.lease_dir / f".{SERVICE_PID_FILENAME}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, f"{os.getpid()}\n".encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if pid_path.is_symlink():
+            pid_path.unlink(missing_ok=True)
+        os.replace(tmp_path, pid_path)
+
+    def _remove_pid_file(self) -> None:
+        pid_path = self.lease_dir / SERVICE_PID_FILENAME
+        try:
+            if pid_path.is_file() and not pid_path.is_symlink():
+                if pid_path.read_text(encoding="ascii").strip() == str(os.getpid()):
+                    pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def __enter__(self) -> DesktopService:
         self.start()
@@ -428,6 +546,14 @@ class DesktopService:
             result="ok",
             screenshots=[],
         )
+        try:
+            prune_audit_dir(
+                self.audit_dir,
+                retention_days=self.retention_days,
+                max_bytes=self.max_audit_bytes,
+            )
+        except Exception:
+            pass
 
     def _evict_idle_sessions(self) -> None:
         now = float(self._clock())
@@ -440,11 +566,29 @@ class DesktopService:
             self._revoke_session_state(sid, reason="idle_timeout", release_inputs=True)
             self.endpoint.drop_session(sid, reason="idle_timeout")
 
-    def _safe_release_inputs(self) -> None:
-        try:
-            self.driver.release_inputs()
-        except Exception:
-            pass
+    def _safe_release_inputs(self, *, timeout_s: float = _STOP_RELEASE_TIMEOUT_S) -> bool:
+        """Release held inputs with a strict bounded deadline; reset wedged drivers if blocked."""
+        done = threading.Event()
+
+        def _worker() -> None:
+            try:
+                self.driver.release_inputs()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, name="desktop-release-inputs", daemon=True)
+        t.start()
+        if done.wait(timeout=timeout_s):
+            return True
+        force_reset = getattr(self.driver, "force_reset", None)
+        if callable(force_reset):
+            try:
+                force_reset()
+            except Exception:
+                pass
+        return False
 
     def _handle(self, kind: str, body: Mapping[str, Any], session_id: str) -> tuple[str, dict[str, Any]]:
         # Priority out-of-band stop bypasses the normal operation serialization lock!
@@ -455,15 +599,12 @@ class DesktopService:
             return self._handle_serialized(kind, body, session_id)
 
     def _handle_stop(self, session_id: str) -> tuple[str, dict[str, Any]]:
-        with self._sessions_lock:
-            state = self._sessions.get(session_id)
-            if state is not None:
-                state.stopped.set()
-        self._safe_release_inputs()
+        # Revoke session state, grants, confirmations, and machine lease FIRST without blocking on driver I/O.
         self._revoke_session_state(session_id, reason="stop", release_inputs=False)
+        released = self._safe_release_inputs(timeout_s=_STOP_RELEASE_TIMEOUT_S)
         return "ok", {
             "stopped": True,
-            "inputs_released": True,
+            "inputs_released": released,
             "lease_revoked": True,
             "grants_revoked": True,
         }
@@ -771,12 +912,27 @@ class DesktopService:
             "active_indicator": ACTIVE_INDICATOR,
         }
 
-    def _collect_browser_windows(self) -> tuple[list[int], list[dict[str, float]]]:
+    def _collect_excluded_windows(
+        self,
+        session_id: str,
+        *,
+        windows: list[dict[str, Any]] | None = None,
+        exclude_ungranted: bool = False,
+    ) -> tuple[list[int], list[dict[str, float]]]:
+        """Collect window IDs and screen rects for browsers, forbidden apps, and optionally ungranted apps."""
+        win_list = (
+            windows
+            if windows is not None
+            else self.driver.list_windows(extra_browser_bundle_ids=self._extra_browsers)
+        )
         ids: list[int] = []
         rects: list[dict[str, float]] = []
-        for win in self.driver.list_windows(extra_browser_bundle_ids=self._extra_browsers):
+        for win in win_list:
             bid = str(win.get("bundle_id") or "")
-            if self.policy.is_browser_bundle(bid) or bool(win.get("is_browser")):
+            is_browser = self.policy.is_browser_bundle(bid) or bool(win.get("is_browser"))
+            is_forbidden = self.policy.is_forbidden_bundle(bid)
+            is_ungranted = exclude_ungranted and not self.policy.has_read_grant(session_id, bid)
+            if is_browser or is_forbidden or is_ungranted:
                 ids.append(int(win.get("window_id", 0)))
                 bounds = win.get("bounds")
                 if isinstance(bounds, Mapping):
@@ -797,18 +953,25 @@ class DesktopService:
         *,
         bundle_id: str | None,
         window_id: int | None,
+        capture_bounds: Mapping[str, Any] | None = None,
+        windows: list[dict[str, Any]] | None = None,
+        exclude_ungranted: bool = False,
         extra_mask_rects: Iterable[Mapping[str, Any]] = (),
         seq: int,
         suffix: str,
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """Capture and mask browser + secure rects; returns ``(result_dict, rel_path)`` or ``(None, None)``."""
-        browser_ids, browser_rects = self._collect_browser_windows()
+        """Capture and mask excluded windows + secure rects (accounting for origin and Retina scale)."""
+        excluded_ids, excluded_rects = self._collect_excluded_windows(
+            state.session_id,
+            windows=windows,
+            exclude_ungranted=exclude_ungranted,
+        )
         secure_rects = self.policy.latest_secure_rects(
             state.session_id,
             bundle_id=bundle_id,
             window_id=window_id,
         )
-        all_masks: list[dict[str, float]] = [*browser_rects, *secure_rects]
+        all_masks: list[dict[str, float]] = [*excluded_rects, *secure_rects]
         for r in extra_mask_rects:
             try:
                 all_masks.append({
@@ -823,15 +986,28 @@ class DesktopService:
         shot = self.driver.screenshot(
             bundle_id=bundle_id,
             window_id=window_id,
-            exclude_window_ids=browser_ids,
+            exclude_window_ids=excluded_ids,
             mask_rects=all_masks,
         )
         png_bytes = shot.get("png_bytes")
         if png_bytes is None and isinstance(shot.get("png_base64"), str):
             png_bytes = base64.b64decode(shot["png_base64"])
+
+        effective_bounds = shot.get("capture_bounds") if isinstance(shot.get("capture_bounds"), Mapping) else capture_bounds
         masked_png: bytes | None = None
         if isinstance(png_bytes, (bytes, bytearray)) and png_bytes:
-            masked_png = mask_png_rects(bytes(png_bytes), all_masks)
+            raw_png = bytes(png_bytes)
+            img_w, img_h = _png_dimensions(raw_png)
+            if img_w <= 0 or img_h <= 0:
+                img_w = int(shot.get("width", 0))
+                img_h = int(shot.get("height", 0))
+            pixel_masks = transform_rects_to_image_pixels(
+                all_masks,
+                capture_bounds=effective_bounds,
+                image_width=img_w,
+                image_height=img_h,
+            )
+            masked_png = mask_png_rects(raw_png, pixel_masks)
 
         rel_path: str | None = None
         if masked_png is not None:
@@ -845,7 +1021,7 @@ class DesktopService:
             fd = os.open(file_path, flags, 0o600)
             try:
                 os.fchmod(fd, 0o600)
-                os.write(fd, masked_png)
+                _write_all(fd, masked_png)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -855,7 +1031,7 @@ class DesktopService:
             "redacted": True,
             "password_controls": True,
             "browser_windows_excluded": True,
-            "excluded_window_ids": browser_ids,
+            "excluded_window_ids": excluded_ids,
             "masked_rects": all_masks,
             "width": int(shot.get("width", 0)),
             "height": int(shot.get("height", 0)),
@@ -870,29 +1046,70 @@ class DesktopService:
             state.paused_for_takeover = True
             return "forbidden", {"reason": "operator_takeover_paused"}
 
-        bundle_id = body.get("bundle_id")
-        window_id = body.get("window_id")
-        if bundle_id is not None:
-            if not isinstance(bundle_id, str) or not bundle_id.strip():
-                return "forbidden", {"reason": "invalid_bundle_id"}
-            if self.policy.is_browser_bundle(bundle_id):
-                return "browser_app", {"excluded": True, "bundle_id": bundle_id}
-            if self.policy.is_forbidden_bundle(bundle_id):
-                return "forbidden", {"reason": "forbidden_app", "bundle_id": bundle_id}
-            if not self.policy.has_read_grant(state.session_id, bundle_id):
-                return "forbidden", {"reason": "read_grant_required", "bundle_id": bundle_id}
+        raw_bundle = body.get("bundle_id")
+        raw_window_id = body.get("window_id")
+        if raw_bundle is not None and (not isinstance(raw_bundle, str) or not raw_bundle.strip()):
+            return "bad_request", {"reason": "invalid_bundle_id"}
+        if raw_window_id is not None and (isinstance(raw_window_id, bool) or not isinstance(raw_window_id, int)):
+            return "bad_request", {"reason": "invalid_window_id"}
+
+        windows = self.driver.list_windows(extra_browser_bundle_ids=self._extra_browsers)
+        target_bundle: str | None = raw_bundle.strip() if isinstance(raw_bundle, str) else None
+        target_window_id: int | None = int(raw_window_id) if raw_window_id is not None else None
+        capture_bounds: Mapping[str, Any] | None = None
+
+        # Always resolve window_id against live windows to enforce browser/forbidden/grant policy.
+        if target_window_id is not None:
+            matched = next((w for w in windows if int(w.get("window_id", -1)) == target_window_id), None)
+            if matched is None:
+                return "bad_request", {"reason": "window_not_found", "window_id": target_window_id}
+            resolved_bundle = str(matched.get("bundle_id") or "")
+            if target_bundle is not None and normalize_bundle_id(target_bundle) != normalize_bundle_id(resolved_bundle):
+                return "forbidden", {"reason": "window_bundle_mismatch"}
+            target_bundle = resolved_bundle
+            if isinstance(matched.get("bounds"), Mapping):
+                capture_bounds = matched["bounds"]
+        elif target_bundle is not None:
+            if self.policy.is_browser_bundle(target_bundle):
+                return "browser_app", {"excluded": True, "bundle_id": target_bundle}
+            if self.policy.is_forbidden_bundle(target_bundle):
+                return "forbidden", {"reason": "forbidden_app", "bundle_id": target_bundle}
+            if not self.policy.has_read_grant(state.session_id, target_bundle):
+                return "forbidden", {"reason": "read_grant_required", "bundle_id": target_bundle}
+            matched = next(
+                (w for w in windows if normalize_bundle_id(w.get("bundle_id")) == normalize_bundle_id(target_bundle)),
+                None,
+            )
+            if matched is not None:
+                target_window_id = int(matched.get("window_id", 0))
+                if isinstance(matched.get("bounds"), Mapping):
+                    capture_bounds = matched["bounds"]
+
+        if target_bundle is not None:
+            if self.policy.is_browser_bundle(target_bundle):
+                return "browser_app", {"excluded": True, "bundle_id": target_bundle}
+            if self.policy.is_forbidden_bundle(target_bundle):
+                return "forbidden", {"reason": "forbidden_app", "bundle_id": target_bundle}
+            if not self.policy.has_read_grant(state.session_id, target_bundle):
+                return "forbidden", {"reason": "read_grant_required", "bundle_id": target_bundle}
 
         health = self.driver.health()
         if not health.get("screen_recording_trusted", True):
             return "desktop_unavailable", {"reason": "screen_recording_not_trusted", "health": health}
+
+        # Full-desktop screenshot (target_window_id is None): exclude browsers, forbidden apps, AND ungranted apps.
+        exclude_ungranted = target_window_id is None and target_bundle is None
 
         seq = self._next_seq(state)
         shot_saved = True
         try:
             payload, rel_path = self._capture_masked_screenshot(
                 state,
-                bundle_id=bundle_id if isinstance(bundle_id, str) else None,
-                window_id=int(window_id) if isinstance(window_id, int) and not isinstance(window_id, bool) else None,
+                bundle_id=target_bundle,
+                window_id=target_window_id,
+                capture_bounds=capture_bounds,
+                windows=windows,
+                exclude_ungranted=exclude_ungranted,
                 seq=seq,
                 suffix="read",
             )
@@ -901,13 +1118,17 @@ class DesktopService:
             # while audit failure still fails closed.
             shot_saved = False
             rel_path = None
-            browser_ids, browser_rects = self._collect_browser_windows()
+            excluded_ids, excluded_rects = self._collect_excluded_windows(
+                state.session_id,
+                windows=windows,
+                exclude_ungranted=exclude_ungranted,
+            )
             payload = {
                 "redacted": True,
                 "password_controls": True,
                 "browser_windows_excluded": True,
-                "excluded_window_ids": browser_ids,
-                "masked_rects": browser_rects,
+                "excluded_window_ids": excluded_ids,
+                "masked_rects": excluded_rects,
                 "screenshot_saved": False,
                 "screenshot_path": None,
             }
@@ -920,8 +1141,8 @@ class DesktopService:
             session_id=state.session_id,
             seq=seq,
             tool="desktop.screenshot",
-            arguments={"bundle_id": bundle_id, "window_id": window_id},
-            target={"bundle_id": bundle_id, "window_id": window_id},
+            arguments={"bundle_id": target_bundle, "window_id": target_window_id},
+            target={"bundle_id": target_bundle, "window_id": target_window_id},
             kind="read",
             effect=ActionEffect.READ.value,
             decision="allowed",
@@ -941,7 +1162,14 @@ class DesktopService:
             "select",
             "coordinate_click",
         }:
-            return "forbidden", {"reason": "invalid_action"}
+            return "bad_request", {"reason": "invalid_action"}
+
+        key: str | None = None
+        if action_name == "press":
+            raw_key = body.get("key")
+            if not isinstance(raw_key, str) or raw_key not in ALLOWED_PRESS_KEYS:
+                return "bad_request", {"reason": "invalid_key"}
+            key = raw_key
 
         turn_id = body.get("turn_id")
         if not isinstance(turn_id, str) or not turn_id.strip():
@@ -959,7 +1187,7 @@ class DesktopService:
         if req_bundle is not None and normalize_bundle_id(str(req_bundle)) != normalize_bundle_id(obs.bundle_id):
             return "forbidden", {"reason": "observation_bundle_mismatch"}
         req_window = body.get("window_id")
-        if req_window is not None and (not isinstance(req_window, int) or req_window != obs.window_id):
+        if req_window is not None and (isinstance(req_window, bool) or not isinstance(req_window, int) or req_window != obs.window_id):
             return "forbidden", {"reason": "observation_window_mismatch"}
 
         denied = self.policy.check_bundle_access(obs.bundle_id)
@@ -970,24 +1198,30 @@ class DesktopService:
         x_val = body.get("x")
         y_val = body.get("y")
         if coordinate_fallback or x_val is not None or y_val is not None:
-            if not isinstance(x_val, (int, float)) or not isinstance(y_val, (int, float)):
-                return "forbidden", {"reason": "invalid_coordinates"}
+            if (
+                isinstance(x_val, bool)
+                or isinstance(y_val, bool)
+                or not isinstance(x_val, (int, float))
+                or not isinstance(y_val, (int, float))
+                or not math.isfinite(float(x_val))
+                or not math.isfinite(float(y_val))
+            ):
+                return "bad_request", {"reason": "invalid_coordinates"}
             hit = self.driver.hit_test(
                 float(x_val),
                 float(y_val),
                 extra_browser_bundle_ids=self._extra_browsers,
             )
-            if hit is not None:
-                hit_bundle = str(hit.get("bundle_id") or "")
-                if self.policy.is_browser_bundle(hit_bundle) or bool(hit.get("is_browser")):
-                    return "browser_app", {"reason": "browser_app", "bundle_id": hit_bundle}
-                if self.policy.is_forbidden_bundle(hit_bundle):
-                    return "forbidden", {"reason": "forbidden_app", "bundle_id": hit_bundle}
-                if int(hit.get("window_id", -1)) != obs.window_id:
-                    return "forbidden", {"reason": "coordinate_window_mismatch"}
-
-        if not self.policy.has_control_grant(state.session_id, obs.bundle_id, turn_id):
-            return "forbidden", {"reason": "control_grant_required", "bundle_id": obs.bundle_id, "turn_id": turn_id}
+            # Fail closed: NEVER click unverified screen coordinates when hit_test returns None or mismatched window.
+            if hit is None:
+                return "forbidden", {"reason": "coordinate_no_window"}
+            hit_bundle = str(hit.get("bundle_id") or "")
+            if self.policy.is_browser_bundle(hit_bundle) or bool(hit.get("is_browser")):
+                return "browser_app", {"reason": "browser_app", "bundle_id": hit_bundle}
+            if self.policy.is_forbidden_bundle(hit_bundle):
+                return "forbidden", {"reason": "forbidden_app", "bundle_id": hit_bundle}
+            if int(hit.get("window_id", -1)) != obs.window_id or normalize_bundle_id(hit_bundle) != normalize_bundle_id(obs.bundle_id):
+                return "forbidden", {"reason": "coordinate_window_mismatch"}
 
         ref = body.get("ref")
         element: ObservedElement | None = None
@@ -1007,7 +1241,6 @@ class DesktopService:
             live_before = None
 
         allow_foreground = bool(body.get("allow_foreground", False))
-        key = body.get("key") if isinstance(body.get("key"), str) else None
         effect = classify_ax_effect(
             None if element is None else element.role,
             action_name,
@@ -1024,17 +1257,29 @@ class DesktopService:
             coordinate_fallback=coordinate_fallback,
         )
 
-        # Build redacted params for binding hash and audit log (never persist raw secret text).
+        # Build redacted params for audit log (never persist raw secret text)
+        # AND binding params incorporating SHA-256 of raw secret text so confirmations cannot be replayed with different text.
         redacted_params: dict[str, Any] = {}
+        binding_params: dict[str, Any] = {}
         if "text" in body:
-            redacted_params["text"] = REDACTED_VALUE if is_secure else body["text"]
-        if "key" in body:
-            redacted_params["key"] = body["key"]
+            raw_text = str(body["text"]) if isinstance(body["text"], str) else ""
+            if is_secure:
+                redacted_params["text"] = REDACTED_VALUE
+                binding_params["text_sha256"] = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+            else:
+                redacted_params["text"] = body["text"]
+                binding_params["text"] = body["text"]
+        if key is not None:
+            redacted_params["key"] = key
+            binding_params["key"] = key
         if "option" in body:
             redacted_params["option"] = body["option"]
+            binding_params["option"] = body["option"]
         if coordinate_fallback:
             redacted_params["x"] = float(x_val)  # type: ignore[arg-type]
             redacted_params["y"] = float(y_val)  # type: ignore[arg-type]
+            binding_params["x"] = float(x_val)  # type: ignore[arg-type]
+            binding_params["y"] = float(y_val)  # type: ignore[arg-type]
 
         binding_hash = compute_action_binding_hash(
             session_id=state.session_id,
@@ -1044,15 +1289,25 @@ class DesktopService:
             window_id=obs.window_id,
             action=action_name,
             ref=ref if isinstance(ref, str) else None,
-            params=redacted_params,
+            params=binding_params,
             allow_foreground=allow_foreground,
         )
 
         confirmation_id = body.get("confirmation_id")
+        has_control = self.policy.has_control_grant(state.session_id, obs.bundle_id, turn_id)
         if needs_confirm:
-            if not isinstance(confirmation_id, str) or not self.policy.consume_confirmation(
+            if isinstance(confirmation_id, str) and self.policy.consume_confirmation(
                 state.session_id, confirmation_id, binding_hash
             ):
+                # Operator explicitly confirmed this exact single-use bound action.
+                pass
+            else:
+                if not has_control:
+                    return "forbidden", {
+                        "reason": "control_grant_required",
+                        "bundle_id": obs.bundle_id,
+                        "turn_id": turn_id,
+                    }
                 pending = self.policy.create_confirmation(
                     session_id=state.session_id,
                     observation_id=obs.observation_id,
@@ -1079,6 +1334,8 @@ class DesktopService:
                     "requires_foreground": allow_foreground,
                     "active_indicator": ACTIVE_INDICATOR,
                 }
+        elif not has_control:
+            return "forbidden", {"reason": "control_grant_required", "bundle_id": obs.bundle_id, "turn_id": turn_id}
 
         # Operator takeover check before foreground actions / write execution.
         target_win = {"bundle_id": obs.bundle_id, "window_id": obs.window_id, "pid": obs.pid}
@@ -1279,7 +1536,7 @@ class DesktopService:
                 fd = os.open(audit_file, flags, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
-                    os.write(fd, line)
+                    _write_all(fd, line)
                     os.fsync(fd)
                 finally:
                     os.close(fd)
@@ -1304,5 +1561,17 @@ def _element_state_changed(
         return False
     if before is None or after is None:
         return True
-    keys = ("value", "title", "description", "enabled", "role", "_press_count", "checked", "selected")
+    keys = (
+        "value",
+        "value_hash",
+        "value_length",
+        "title",
+        "description",
+        "enabled",
+        "role",
+        "_press_count",
+        "_last_nav_key",
+        "checked",
+        "selected",
+    )
     return any(before.get(k) != after.get(k) for k in keys)

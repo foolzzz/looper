@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import struct
 import threading
 import zlib
@@ -18,7 +19,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .contract import ContractError, in_use_code, is_in_use
-from .policy import BUILTIN_BROWSER_BUNDLE_IDS, normalize_bundle_id
+from .policy import (
+    BUILTIN_BROWSER_BUNDLE_IDS,
+    REDACTED_VALUE,
+    SAFE_NAVIGATION_KEYS,
+    is_secure_element,
+    normalize_bundle_id,
+)
 
 _BUSINESS = frozenset({"ok", "forbidden", "no_effect", "browser_app", "audit_unavailable", "desktop_unavailable"})
 
@@ -109,6 +116,7 @@ class SimulatedDesktopDriver:
         for wid, items in source_elements.items():
             self._elements[int(wid)] = [copy.deepcopy(dict(item)) for item in items]
         self.screenshot_size = screenshot_size
+        self.screenshot_scale: float = 1.0
         self.screenshot_rgb = screenshot_rgb
         self.accessibility_trusted = accessibility_trusted
         self.screen_recording_trusted = screen_recording_trusted
@@ -121,6 +129,8 @@ class SimulatedDesktopDriver:
         self.disappear_refs: set[str] = set()
         self.act_started: threading.Event | None = None
         self.act_gate: threading.Event | None = None
+        self.release_inputs_gate: threading.Event | None = None
+        self.force_reset_count: int = 0
 
         self.observed_bundles: list[str] = []
         self.screenshot_calls: list[dict[str, Any]] = []
@@ -206,7 +216,14 @@ class SimulatedDesktopDriver:
                 return None
             for item in self._elements.get(int(window_id), []):
                 if item.get("ref") == ref:
-                    return copy.deepcopy(item)
+                    copied = copy.deepcopy(item)
+                    if is_secure_element(copied.get("role"), subrole=copied.get("subrole"), is_secure=bool(copied.get("is_secure", False))):
+                        raw_val = str(copied.get("value") or "")
+                        copied["is_secure"] = True
+                        copied["value"] = REDACTED_VALUE
+                        copied["value_hash"] = hashlib.sha256(raw_val.encode("utf-8")).hexdigest()
+                        copied["value_length"] = len(raw_val)
+                    return copied
             return None
 
     def screenshot(
@@ -221,6 +238,7 @@ class SimulatedDesktopDriver:
             raise OSError("simulated screenshot failure")
         excluded = [int(wid) for wid in exclude_window_ids]
         masks = [dict(r) for r in mask_rects]
+        capture_bounds: dict[str, float] | None = None
         with self._lock:
             self.screenshot_calls.append({
                 "bundle_id": bundle_id,
@@ -228,12 +246,34 @@ class SimulatedDesktopDriver:
                 "exclude_window_ids": excluded,
                 "mask_rects": masks,
             })
-        png_bytes = make_solid_png(*self.screenshot_size, rgb=self.screenshot_rgb)
+            if window_id is not None:
+                for win in self._windows:
+                    if int(win.get("window_id", -1)) == int(window_id) and isinstance(win.get("bounds"), Mapping):
+                        b = win["bounds"]
+                        capture_bounds = {
+                            "x": float(b.get("x", 0.0)),
+                            "y": float(b.get("y", 0.0)),
+                            "width": float(b.get("width", self.screenshot_size[0])),
+                            "height": float(b.get("height", self.screenshot_size[1])),
+                        }
+                        break
+        if capture_bounds is None:
+            capture_bounds = {
+                "x": 0.0,
+                "y": 0.0,
+                "width": float(self.screenshot_size[0]),
+                "height": float(self.screenshot_size[1]),
+            }
+        scale = max(float(self.screenshot_scale), 1.0)
+        px_w = max(1, int(round(capture_bounds["width"] * scale)))
+        px_h = max(1, int(round(capture_bounds["height"] * scale)))
+        png_bytes = make_solid_png(px_w, px_h, rgb=self.screenshot_rgb)
         return {
             "png_bytes": png_bytes,
             "png_base64": base64.b64encode(png_bytes).decode("ascii"),
-            "width": self.screenshot_size[0],
-            "height": self.screenshot_size[1],
+            "width": px_w,
+            "height": px_h,
+            "capture_bounds": capture_bounds,
             "excluded_window_ids": excluded,
             "masked_rects": masks,
             "redacted": True,
@@ -266,7 +306,19 @@ class SimulatedDesktopDriver:
                         item["value"] = str(copied.get("text") or "")
                     elif act_name == "select":
                         item["value"] = str(copied.get("option") or "")
-                    elif act_name in {"click", "press"}:
+                    elif act_name == "press":
+                        key = str(copied.get("key") or "")
+                        if key in SAFE_NAVIGATION_KEYS:
+                            # Pure key navigation NEVER invokes kAXPressAction / button activation.
+                            item["_last_nav_key"] = key
+                            return {"ok": True, "changed": True}
+                        count = int(item.get("_press_count", 0)) + 1
+                        item["_press_count"] = count
+                        if item.get("role") == "AXCheckBox":
+                            item["value"] = "0" if str(item.get("value") or "0") == "1" else "1"
+                        else:
+                            item["value"] = f"activated:{count}"
+                    elif act_name == "click":
                         count = int(item.get("_press_count", 0)) + 1
                         item["_press_count"] = count
                         if item.get("role") == "AXCheckBox":
@@ -277,11 +329,22 @@ class SimulatedDesktopDriver:
         return {"ok": False, "changed": False}
 
     def release_inputs(self) -> dict[str, Any]:
+        gate = self.release_inputs_gate
+        if gate is not None:
+            gate.wait(timeout=5.0)
         with self._lock:
             self.released_inputs_count += 1
             if self.act_gate is not None:
                 self.act_gate.set()
         return {"released": True}
+
+    def force_reset(self) -> None:
+        with self._lock:
+            self.force_reset_count += 1
+            if self.act_gate is not None:
+                self.act_gate.set()
+            if self.release_inputs_gate is not None:
+                self.release_inputs_gate.set()
 
     def operator_took_over(
         self,

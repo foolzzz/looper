@@ -47,6 +47,7 @@ BUILTIN_BROWSER_BUNDLE_IDS: frozenset[str] = frozenset({
 
 BUILTIN_FORBIDDEN_BUNDLE_IDS: frozenset[str] = frozenset({
     "com.apple.keychainaccess",
+    "com.apple.Passwords",
     "com.apple.systempreferences",
     "com.apple.SystemSettings",
     "com.1password.1password",
@@ -54,7 +55,17 @@ BUILTIN_FORBIDDEN_BUNDLE_IDS: frozenset[str] = frozenset({
     "com.bitwarden.desktop",
     "com.apple.Terminal",
     "com.googlecode.iterm2",
+    "com.microsoft.VSCode",
+    "com.apple.dt.Xcode",
+    "com.todesktop.230313mzl4w4u92",
+    "com.jetbrains.intellij",
+    "com.jetbrains.pycharm",
+    "dev.zed.Zed",
 })
+
+BUILTIN_FORBIDDEN_BUNDLE_PREFIXES: tuple[str, ...] = (
+    "com.jetbrains.",
+)
 
 ACTIVATE_ROLES: frozenset[str] = frozenset({
     "AXButton",
@@ -146,10 +157,15 @@ def classify_ax_effect(
     if act == "select":
         return ActionEffect.ACTIVATE
     if act == "press":
-        if isinstance(key, str) and key in SAFE_NAVIGATION_KEYS:
+        if not isinstance(key, str) or key not in ALLOWED_PRESS_KEYS:
+            return ActionEffect.ACTIVATE
+        # Never downgrade press on an activating/interactive control to READ.
+        if isinstance(role, str) and role in ACTIVATE_ROLES:
+            return ActionEffect.ACTIVATE
+        if key in SAFE_NAVIGATION_KEYS:
             return ActionEffect.READ
-        if role in INPUT_ROLES and key in {"Enter", "Return"}:
-            return ActionEffect.SUBMIT if in_form else ActionEffect.INPUT
+        if key in {"Enter", "Return"}:
+            return ActionEffect.SUBMIT if (in_form or role in INPUT_ROLES) else ActionEffect.ACTIVATE
         return ActionEffect.ACTIVATE
 
     if secure:
@@ -325,9 +341,10 @@ class MemoryGrantStore:
         turn_id: str | None,
         granted_at: datetime,
     ) -> None:
-        self.rows[(session_id, bundle_id, scope)] = {
+        norm = normalize_bundle_id(bundle_id)
+        self.rows[(session_id, norm, scope)] = {
             "session_id": session_id,
-            "bundle_id": bundle_id,
+            "bundle_id": norm,
             "scope": scope,
             "turn_id": turn_id if scope == "control" else None,
             "granted_at": granted_at,
@@ -362,9 +379,12 @@ async def persist_grant_pg(
     turn_id: str | None = None,
     granted_at: datetime | None = None,
 ) -> None:
-    """Upsert a row into the PostgreSQL ``desktop_app_grants`` table."""
+    """Upsert a row into the PostgreSQL ``desktop_app_grants`` table (normalized lowercase bundle_id)."""
     if scope not in VALID_GRANT_SCOPES:
         raise ValueError(f"invalid grant scope: {scope!r}")
+    norm_bundle = normalize_bundle_id(bundle_id)
+    if not norm_bundle:
+        raise ValueError("bundle_id is required")
     ts = granted_at or datetime.now(timezone.utc)
     await conn.execute(
         "INSERT INTO desktop_app_grants (session_id, bundle_id, scope, turn_id, granted_at, revoked_at) "
@@ -372,7 +392,7 @@ async def persist_grant_pg(
         "ON CONFLICT (session_id, bundle_id, scope) DO UPDATE "
         "SET turn_id = EXCLUDED.turn_id, granted_at = EXCLUDED.granted_at, revoked_at = NULL",
         db_session_id,
-        bundle_id,
+        norm_bundle,
         scope,
         turn_id if scope == "control" else None,
         ts,
@@ -389,22 +409,23 @@ async def revoke_grants_pg(
 ) -> None:
     """Mark matching rows in PostgreSQL ``desktop_app_grants`` as revoked."""
     ts = revoked_at or datetime.now(timezone.utc)
-    if bundle_id is not None and scope is not None:
+    norm_bundle = normalize_bundle_id(bundle_id) if bundle_id is not None else None
+    if norm_bundle is not None and scope is not None:
         await conn.execute(
             "UPDATE desktop_app_grants SET revoked_at = $1 "
-            "WHERE session_id = $2 AND bundle_id = $3 AND scope = $4 AND revoked_at IS NULL",
+            "WHERE session_id = $2 AND LOWER(bundle_id) = $3 AND scope = $4 AND revoked_at IS NULL",
             ts,
             db_session_id,
-            bundle_id,
+            norm_bundle,
             scope,
         )
-    elif bundle_id is not None:
+    elif norm_bundle is not None:
         await conn.execute(
             "UPDATE desktop_app_grants SET revoked_at = $1 "
-            "WHERE session_id = $2 AND bundle_id = $3 AND revoked_at IS NULL",
+            "WHERE session_id = $2 AND LOWER(bundle_id) = $3 AND revoked_at IS NULL",
             ts,
             db_session_id,
-            bundle_id,
+            norm_bundle,
         )
     elif scope is not None:
         await conn.execute(
@@ -514,7 +535,11 @@ class DesktopPolicy:
 
     def is_forbidden_bundle(self, bundle_id: str | None) -> bool:
         norm = normalize_bundle_id(bundle_id)
-        return bool(norm) and norm in self._forbidden_bundles
+        if not norm:
+            return False
+        if norm in self._forbidden_bundles:
+            return True
+        return any(norm.startswith(prefix) for prefix in BUILTIN_FORBIDDEN_BUNDLE_PREFIXES)
 
     def check_bundle_access(self, bundle_id: str | None) -> str | None:
         """Return ``'browser_app'`` or ``'forbidden'`` if disallowed, else ``None``."""
@@ -523,7 +548,7 @@ class DesktopPolicy:
             return "forbidden"
         if norm in self._browser_bundles:
             return "browser_app"
-        if norm in self._forbidden_bundles:
+        if self.is_forbidden_bundle(norm):
             return "forbidden"
         return None
 
@@ -557,7 +582,7 @@ class DesktopPolicy:
                 assert bound_turn is not None
                 self._control_grants.setdefault(session_id, {})[norm] = bound_turn
             if self._grant_store is not None:
-                self._grant_store.record_grant(session_id, bundle_id, scope, bound_turn, now_utc)
+                self._grant_store.record_grant(session_id, norm, scope, bound_turn, now_utc)
         return "ok", {
             "bundle_id": bundle_id,
             "scope": scope,
@@ -641,7 +666,7 @@ class DesktopPolicy:
                             del controls[norm]
                             revoked += 1
             if self._grant_store is not None:
-                self._grant_store.record_revoke(session_id, bundle_id, scope, now_utc)
+                self._grant_store.record_revoke(session_id, norm, scope, now_utc)
         return revoked
 
     def revoke_session(self, session_id: str) -> None:

@@ -486,18 +486,35 @@ class Endpoint:
             decoded = loads(payload)
             request = parse_request(decoded)
         except ContractError as exc:
-            raw_sid = decoded.get("session_id") if isinstance(locals().get("decoded"), dict) else None
-            sid = raw_sid if isinstance(raw_sid, str) else None
-            self._record_disconnect(exc.code, peer, exc.message, session_id=sid)
+            # Never trust an unauthenticated caller-supplied session_id on parse failure.
+            self._record_disconnect(exc.code, peer, exc.message, session_id=None)
             _send_response(conn, Response(exc.code, exc.message, {}, "", ""))
             return
         response = self._dispatch(request, peer)
         if response is not None:
             _send_response(conn, response)
 
+    def _authenticated_session_id(self, request: Request, peer: PeerCredentials) -> str | None:
+        """Return ``session_id`` ONLY when the caller proved ownership via its valid capability token."""
+        if request.session_id is None or request.capability is None:
+            return None
+        with self._state_lock:
+            owner = self._by_token.get(request.capability)
+            session = self._sessions.get(request.session_id)
+        if (
+            session is None
+            or owner != request.session_id
+            or peer.uid != session.uid
+            or len(session.token) != len(request.capability)
+            or not hmac.compare_digest(session.token, request.capability)
+        ):
+            return None
+        return session.session_id
+
     def _dispatch(self, request: Request, peer: PeerCredentials) -> Response | None:
         if not self._take_nonce(request.nonce):
-            self._record_disconnect("nonce_replay", peer, request.kind, session_id=request.session_id)
+            auth_sid = self._authenticated_session_id(request, peer)
+            self._record_disconnect("nonce_replay", peer, request.kind, session_id=auth_sid)
             return Response("nonce_replay", "nonce replayed", {}, request.nonce, request.kind)
         if request.kind == "session.open":
             return self._open(request, peer)
@@ -555,14 +572,15 @@ class Endpoint:
             return None, Response("cross_session", "capability does not cross sessions", {}, request.nonce, request.kind)
         if (session is None or owner is None or len(session.token) != len(request.capability)
                 or not hmac.compare_digest(session.token, request.capability)):
-            self._record_disconnect("forbidden", peer, "capability", session_id=request.session_id)
+            # Unauthenticated capability failure: never revoke the claimed session_id.
+            self._record_disconnect("forbidden", peer, "capability", session_id=None)
             return None, Response("forbidden", "capability rejected", {}, request.nonce, request.kind)
         if self._clock() >= session.expires:
             self._drop(session, reason="capability_expired")
             self._record_disconnect("capability_expired", peer, "ttl", session_id=session.session_id)
             return None, Response("capability_expired", "capability expired", {}, request.nonce, request.kind)
         if peer.uid != session.uid:
-            self._record_disconnect("peer_mismatch", peer, "session uid", session_id=session.session_id)
+            self._record_disconnect("peer_mismatch", peer, "session uid", session_id=None)
             return None, Response("peer_mismatch", "peer uid mismatch", {}, request.nonce, request.kind)
         return session, None
 
@@ -673,7 +691,15 @@ def _darwin_peer(sock: socket.socket) -> PeerCredentials:
     return PeerCredentials(uid=int(uid.value), gid=int(gid.value), pid=pid)
 
 
-_DRIVER_CODES = frozenset({"ok", "forbidden", "no_effect", "browser_app", "audit_unavailable", "desktop_unavailable"})
+_DRIVER_CODES = frozenset({
+    "ok",
+    "forbidden",
+    "no_effect",
+    "browser_app",
+    "audit_unavailable",
+    "desktop_unavailable",
+    "bad_request",
+})
 
 
 def _driver_code(code: str) -> bool:

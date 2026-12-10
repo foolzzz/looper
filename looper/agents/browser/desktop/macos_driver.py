@@ -1,19 +1,20 @@
 """Native macOS AX/CG desktop driver backed by a single resident Swift helper process.
 
 Compiles ``native/macos_ax_helper.swift`` lazily into ``<state_dir>/bin/looper-desktop-helper``
-(mode ``0o700``), cached by the SHA-256 digest of the Swift source. Runs at most one resident
-child process for the lifetime of ``DesktopService`` — never spawns per-request helper
-processes. On non-macOS hosts or when silent TCC checks report missing Accessibility or Screen
-Recording trust, operations fail closed with ``DesktopUnavailableError`` carrying structured
-``health`` diagnostics.
+(mode ``0o700``), cached by the SHA-256 digest of the Swift source with symlink hardening and
+atomic replacement. Runs at most one resident child process for the lifetime of ``DesktopService``
+with bounded stdout read deadlines, a daemon stderr drain thread to prevent pipe deadlocks, and
+lock-free ``force_reset()`` so priority ``stop`` can never wedge behind a blocked helper call.
 """
 
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ from typing import Any
 HELPER_SOURCE = Path(__file__).resolve().parent / "native" / "macos_ax_helper.swift"
 HELPER_BINARY_NAME = "looper-desktop-helper"
 HELPER_HASH_NAME = "looper-desktop-helper.sha256"
+DEFAULT_IPC_TIMEOUT_S = 15.0
 
 
 class DesktopUnavailableError(RuntimeError):
@@ -38,6 +40,32 @@ class DesktopUnavailableError(RuntimeError):
 
 def helper_source_sha256(source_path: Path = HELPER_SOURCE) -> str:
     return hashlib.sha256(source_path.read_bytes()).hexdigest()
+
+
+def _write_atomic_text(path: Path, text: str, mode: int = 0o600) -> None:
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        raw = text.encode("utf-8")
+        written = 0
+        while written < len(raw):
+            n = os.write(fd, raw[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
 
 
 def compile_macos_helper(
@@ -54,19 +82,31 @@ def compile_macos_helper(
             "native macOS desktop helper requires darwin",
             health={"platform": sys.platform, "accessibility_trusted": False, "screen_recording_trusted": False},
         )
-    if not source_path.is_file():
-        raise DesktopUnavailableError(f"Swift helper source missing: {source_path}")
+    if not source_path.is_file() or source_path.is_symlink():
+        raise DesktopUnavailableError(f"Swift helper source missing or unsafe: {source_path}")
     if not Path(swiftc).exists():
         raise DesktopUnavailableError(f"swiftc compiler not found: {swiftc}")
 
-    bin_dir = Path(state_dir) / "bin"
+    state_root = Path(state_dir)
+    if state_root.is_symlink():
+        raise DesktopUnavailableError(f"refusing symlink state_dir: {state_root}")
+    bin_dir = state_root / "bin"
+    if bin_dir.is_symlink():
+        raise DesktopUnavailableError(f"refusing symlink bin_dir: {bin_dir}")
+
     bin_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(bin_dir, 0o700)
     binary = bin_dir / HELPER_BINARY_NAME
     hash_file = bin_dir / HELPER_HASH_NAME
+
+    if binary.is_symlink():
+        binary.unlink(missing_ok=True)
+    if hash_file.is_symlink():
+        hash_file.unlink(missing_ok=True)
+
     digest = helper_source_sha256(source_path)
 
-    if not force and binary.is_file() and hash_file.is_file():
+    if not force and binary.is_file() and not binary.is_symlink() and hash_file.is_file() and not hash_file.is_symlink():
         try:
             if hash_file.read_text(encoding="utf-8").strip() == digest:
                 os.chmod(binary, 0o700)
@@ -103,11 +143,21 @@ def compile_macos_helper(
         stderr = (proc.stderr or proc.stdout or "").strip()
         raise DesktopUnavailableError(f"swiftc compilation failed ({proc.returncode}): {stderr[:400]}")
 
+    if tmp_binary.is_symlink():
+        tmp_binary.unlink(missing_ok=True)
+        raise DesktopUnavailableError("compiled output unexpectedly became a symlink")
     os.chmod(tmp_binary, 0o700)
     os.replace(tmp_binary, binary)
-    hash_file.write_text(digest + "\n", encoding="utf-8")
-    os.chmod(hash_file, 0o600)
+    _write_atomic_text(hash_file, digest + "\n", mode=0o600)
     return binary
+
+
+def _drain_stderr(stream: Any, ring: collections.deque[str]) -> None:
+    try:
+        for line in stream:
+            ring.append(line.rstrip("\r\n")[:300])
+    except Exception:
+        pass
 
 
 class MacOSDesktopDriver:
@@ -121,14 +171,18 @@ class MacOSDesktopDriver:
         source_path: Path = HELPER_SOURCE,
         extra_browser_bundle_ids: Iterable[str] = (),
         takeover_idle_threshold_s: float = 0.5,
+        ipc_timeout_s: float = DEFAULT_IPC_TIMEOUT_S,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.swiftc = swiftc
         self.source_path = source_path
         self.extra_browser_bundle_ids = tuple(extra_browser_bundle_ids)
         self.takeover_idle_threshold_s = float(takeover_idle_threshold_s)
+        self.ipc_timeout_s = float(ipc_timeout_s)
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
         self._binary: Path | None = None
 
     def compile(self, *, force: bool = False) -> Path:
@@ -175,11 +229,22 @@ class MacOSDesktopDriver:
         with self._lock:
             self._ensure_running_locked()
 
+    def force_reset(self) -> None:
+        """Lock-free emergency kill for a wedged resident helper (called from priority stop)."""
+        proc = self._active_proc
+        self._active_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     def close(self) -> None:
         """Shut down the resident helper process cleanly."""
         with self._lock:
             proc = self._proc
             self._proc = None
+            self._active_proc = None
         if proc is None:
             return
         try:
@@ -204,8 +269,12 @@ class MacOSDesktopDriver:
             )
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        binary = self._binary if (self._binary is not None and self._binary.is_file()) else self.compile()
-        self._proc = subprocess.Popen(
+        binary = (
+            self._binary
+            if (self._binary is not None and self._binary.is_file() and not self._binary.is_symlink())
+            else self.compile()
+        )
+        proc = subprocess.Popen(
             [str(binary)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -213,24 +282,51 @@ class MacOSDesktopDriver:
             text=True,
             bufsize=1,
         )
-        return self._proc
+        self._proc = proc
+        self._active_proc = proc
+        if proc.stderr is not None:
+            t = threading.Thread(
+                target=_drain_stderr,
+                args=(proc.stderr, self._stderr_tail),
+                name="desktop-helper-stderr",
+                daemon=True,
+            )
+            t.start()
+        return proc
 
-    def _call(self, op: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def _call(
+        self,
+        op: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         req_id = uuid.uuid4().hex[:12]
         line = json.dumps({"id": req_id, "op": op, "params": dict(params or {})}, ensure_ascii=True)
+        deadline = self.ipc_timeout_s if timeout_s is None else float(timeout_s)
         with self._lock:
             proc = self._ensure_running_locked()
             assert proc.stdin is not None and proc.stdout is not None
             try:
                 proc.stdin.write(line + "\n")
                 proc.stdin.flush()
+                ready, _, _ = select.select([proc.stdout], [], [], deadline)
+                if not ready:
+                    proc.kill()
+                    self._proc = None
+                    self._active_proc = None
+                    raise DesktopUnavailableError(f"desktop helper timed out on {op}")
                 raw = proc.stdout.readline()
-            except OSError as exc:
+            except DesktopUnavailableError:
+                raise
+            except (OSError, ValueError) as exc:
                 self._proc = None
+                self._active_proc = None
                 raise DesktopUnavailableError(f"desktop helper IPC failed: {exc}") from exc
         if not raw:
             with self._lock:
                 self._proc = None
+                self._active_proc = None
             raise DesktopUnavailableError("desktop helper exited unexpectedly")
         try:
             resp = json.loads(raw)
@@ -257,7 +353,7 @@ class MacOSDesktopDriver:
                 "screen_recording_trusted": False,
             }
         try:
-            data = self._call("health")
+            data = self._call("health", timeout_s=5.0)
             data["driver"] = "macos"
             return data
         except DesktopUnavailableError as exc:
@@ -345,14 +441,17 @@ class MacOSDesktopDriver:
         return data
 
     def act(self, action: Mapping[str, Any]) -> dict[str, Any]:
-        return self._call("act", action)
+        params = dict(action)
+        params.setdefault("extra_browser_bundle_ids", list(self.extra_browser_bundle_ids))
+        return self._call("act", params)
 
     def release_inputs(self) -> dict[str, Any]:
         if sys.platform != "darwin":
             return {"released": False}
         try:
-            return self._call("release_inputs")
+            return self._call("release_inputs", timeout_s=0.4)
         except Exception:
+            self.force_reset()
             return {"released": False}
 
     def operator_took_over(
@@ -365,7 +464,7 @@ class MacOSDesktopDriver:
         if not foreground or sys.platform != "darwin":
             return False
         try:
-            data = self._call("idle_seconds")
+            data = self._call("idle_seconds", timeout_s=2.0)
             idle = float(data.get("idle_seconds", 999.0))
             return idle < self.takeover_idle_threshold_s
         except Exception:

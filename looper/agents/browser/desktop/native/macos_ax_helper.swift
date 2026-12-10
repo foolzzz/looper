@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CommonCrypto
 import CoreGraphics
 import Darwin
 import Foundation
@@ -10,11 +11,16 @@ import ImageIO
 // Safety invariants:
 // - Permission checks use silent AXIsProcessTrusted() (no interactive prompt option)
 //   and CGPreflightScreenCaptureAccess() (preflight only, never interactive request).
-// - Built-in browser bundle IDs are excluded from AX observe and masked/excluded on screenshot.
-// - AXSecureTextField values are NEVER read via kAXValueAttribute; they are reported as
-//   "[redacted]" with is_secure = true and their bounds are masked in screenshots.
-// - Actions prefer non-focus-stealing AXUIElementPerformAction / AXUIElementSetAttributeValue
-//   and refuse to steal focus unless allow_foreground == true is explicitly passed.
+// - Built-in browser and sensitive/credential/IDE bundle IDs are excluded from AX observe
+//   and masked/excluded on screenshot.
+// - AXSecureTextField values are NEVER returned raw; they are reported as "[redacted]"
+//   alongside a non-reversible SHA-256 value_hash and value_length for state-change checks,
+//   and their bounds are masked in screenshots (with origin + Retina backing scale transform).
+// - Actions prefer non-focus-stealing AX delivery; press NEVER calls kAXPressAction for
+//   navigation keys; foreground fallback hit-tests coordinates against live z-order windows
+//   before posting any CGEvent.
+
+private let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
 
 private let builtinBrowserBundles: Set<String> = [
     "com.google.chrome",
@@ -31,6 +37,53 @@ private let builtinBrowserBundles: Set<String> = [
     "com.kagi.kagimacos",
 ]
 
+private let builtinForbiddenBundles: Set<String> = [
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.apple.systempreferences",
+    "com.apple.systemsettings",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "com.microsoft.vscode",
+    "com.apple.dt.xcode",
+    "com.todesktop.230313mzl4w4u92",
+    "com.jetbrains.intellij",
+    "com.jetbrains.pycharm",
+    "dev.zed.zed",
+]
+
+private let builtinForbiddenPrefixes: [String] = [
+    "com.jetbrains.",
+]
+
+private let safeNavigationKeys: Set<String> = [
+    "Tab",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "PageUp",
+    "PageDown",
+]
+
+private let keyCodeByName: [String: CGKeyCode] = [
+    "Return": 36,
+    "Enter": 36,
+    "Tab": 48,
+    "Space": 49,
+    "Escape": 53,
+    "PageUp": 116,
+    "PageDown": 121,
+    "ArrowLeft": 123,
+    "ArrowRight": 124,
+    "ArrowDown": 125,
+    "ArrowUp": 126,
+]
+
 private typealias CGWindowListCreateImageFn = @convention(c) (
     CGRect,
     UInt32,
@@ -44,13 +97,34 @@ private typealias CGWindowListCreateImageFromArrayFn = @convention(c) (
     UInt32
 ) -> Unmanaged<CGImage>?
 
+private typealias AXUIElementGetWindowFn = @convention(c) (
+    AXUIElement,
+    UnsafeMutablePointer<CGWindowID>
+) -> AXError
+
+private func sha256Hex(_ input: String) -> String {
+    let data = Data(input.utf8)
+    var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    data.withUnsafeBytes { ptr in
+        _ = CC_SHA256(ptr.baseAddress, CC_LONG(data.count), &digest)
+    }
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
 private func isBrowserBundle(_ bundleId: String, extra: Set<String> = []) -> Bool {
     let norm = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return !norm.isEmpty && (builtinBrowserBundles.contains(norm) || extra.contains(norm))
 }
 
-private func parseExtraBrowsers(_ params: [String: Any]) -> Set<String> {
-    guard let list = params["extra_browser_bundle_ids"] as? [String] else {
+private func isForbiddenBundle(_ bundleId: String, extra: Set<String> = []) -> Bool {
+    let norm = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if norm.isEmpty { return false }
+    if builtinForbiddenBundles.contains(norm) || extra.contains(norm) { return true }
+    return builtinForbiddenPrefixes.contains { norm.hasPrefix($0) }
+}
+
+private func parseBundleSet(_ params: [String: Any], key: String) -> Set<String> {
+    guard let list = params[key] as? [String] else {
         return []
     }
     return Set(list.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
@@ -73,7 +147,7 @@ private func healthPayload() -> [String: Any] {
     ]
 }
 
-private func listWindowsPayload(extraBrowsers: Set<String>) -> [[String: Any]] {
+private func listWindowsPayload(extraBrowsers: Set<String>, extraForbidden: Set<String> = []) -> [[String: Any]] {
     let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
         return []
@@ -87,6 +161,7 @@ private func listWindowsPayload(extraBrowsers: Set<String>) -> [[String: Any]] {
         let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
         let bundleId = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
         let isBrowser = isBrowserBundle(bundleId, extra: extraBrowsers)
+        let isForbid = isForbiddenBundle(bundleId, extra: extraForbidden)
 
         var boundsDict: [String: Double] = ["x": 0.0, "y": 0.0, "width": 0.0, "height": 0.0]
         if let rawBounds = entry[kCGWindowBounds as String] as? [String: Any] {
@@ -101,17 +176,18 @@ private func listWindowsPayload(extraBrowsers: Set<String>) -> [[String: Any]] {
             "pid": Int(pid),
             "bundle_id": bundleId,
             "owner_name": ownerName,
-            "title": isBrowser ? "" : title,
+            "title": (isBrowser || isForbid) ? "" : title,
             "bounds": boundsDict,
             "layer": layer,
             "is_browser": isBrowser,
+            "is_forbidden": isForbid,
         ])
     }
     return results
 }
 
-private func hitTestPayload(x: Double, y: Double, extraBrowsers: Set<String>) -> [String: Any]? {
-    for win in listWindowsPayload(extraBrowsers: extraBrowsers) {
+private func hitTestPayload(x: Double, y: Double, extraBrowsers: Set<String>, extraForbidden: Set<String> = []) -> [String: Any]? {
+    for win in listWindowsPayload(extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) {
         guard let bounds = win["bounds"] as? [String: Double] else { continue }
         let wx = bounds["x"] ?? 0.0
         let wy = bounds["y"] ?? 0.0
@@ -137,6 +213,13 @@ private func axCopyString(_ element: AXUIElement, _ attribute: String) -> String
     return ""
 }
 
+private func axCopyInt(_ element: AXUIElement, _ attribute: String) -> Int? {
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+    guard err == .success, let n = value as? NSNumber else { return nil }
+    return n.intValue
+}
+
 private func axCopyBool(_ element: AXUIElement, _ attribute: String, defaultValue: Bool) -> Bool {
     var value: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
@@ -151,7 +234,9 @@ private func axCopyBounds(_ element: AXUIElement) -> [String: Double]? {
         AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posVal) == .success,
         AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeVal) == .success,
         let posRef = posVal,
-        let sizeRef = sizeVal
+        let sizeRef = sizeVal,
+        CFGetTypeID(posRef) == AXValueGetTypeID(),
+        CFGetTypeID(sizeRef) == AXValueGetTypeID()
     else {
         return nil
     }
@@ -173,6 +258,25 @@ private func axCopyBounds(_ element: AXUIElement) -> [String: Double]? {
     ]
 }
 
+private func axWindowId(_ element: AXUIElement) -> CGWindowID? {
+    guard let sym = dlsym(rtldDefault, "_AXUIElementGetWindow") else { return nil }
+    let fn = unsafeBitCast(sym, to: AXUIElementGetWindowFn.self)
+    var wid: CGWindowID = 0
+    if fn(element, &wid) == .success && wid > 0 {
+        return wid
+    }
+    return nil
+}
+
+private func boundsRoughlyMatch(_ a: [String: Double]?, _ b: [String: Double]?) -> Bool {
+    guard let a = a, let b = b else { return false }
+    let tol = 4.0
+    return abs((a["x"] ?? 0) - (b["x"] ?? 0)) <= tol
+        && abs((a["y"] ?? 0) - (b["y"] ?? 0)) <= tol
+        && abs((a["width"] ?? 0) - (b["width"] ?? 0)) <= tol
+        && abs((a["height"] ?? 0) - (b["height"] ?? 0)) <= tol
+}
+
 private func serializeAXElement(_ element: AXUIElement, ref: String) -> [String: Any] {
     let role = axCopyString(element, kAXRoleAttribute)
     let subrole = axCopyString(element, kAXSubroleAttribute)
@@ -180,17 +284,25 @@ private func serializeAXElement(_ element: AXUIElement, ref: String) -> [String:
     let desc = axCopyString(element, kAXDescriptionAttribute)
     let enabled = axCopyBool(element, kAXEnabledAttribute, defaultValue: true)
     let isSecure = (role == "AXSecureTextField" || subrole == "AXSecureTextField")
-    // NEVER read kAXValueAttribute on AXSecureTextField.
-    let valueStr: String = isSecure ? "[redacted]" : axCopyString(element, kAXValueAttribute)
+
     var item: [String: Any] = [
         "ref": ref,
         "role": role.isEmpty ? "AXUnknown" : role,
         "title": title,
         "description": desc,
-        "value": valueStr,
         "is_secure": isSecure,
         "enabled": enabled,
     ]
+    if isSecure {
+        // Never expose raw value of AXSecureTextField; emit non-reversible SHA-256 + length for no_effect checks.
+        let charCount = axCopyInt(element, kAXNumberOfCharactersAttribute)
+        let rawVal = axCopyString(element, kAXValueAttribute)
+        item["value"] = "[redacted]"
+        item["value_length"] = charCount ?? rawVal.count
+        item["value_hash"] = rawVal.isEmpty ? "" : sha256Hex(rawVal)
+    } else {
+        item["value"] = axCopyString(element, kAXValueAttribute)
+    }
     if !subrole.isEmpty {
         item["subrole"] = subrole
     }
@@ -211,43 +323,57 @@ private final class HelperState {
         guard AXIsProcessTrusted() else {
             return ["ok": false, "code": "desktop_unavailable", "error": "accessibility permission not granted"]
         }
-        let extra = parseExtraBrowsers(params)
+        let extraBrowsers = parseBundleSet(params, key: "extra_browser_bundle_ids")
+        let extraForbidden = parseBundleSet(params, key: "extra_forbidden_bundle_ids")
         let requestedBundle = (params["bundle_id"] as? String) ?? ""
-        if isBrowserBundle(requestedBundle, extra: extra) {
+        if isBrowserBundle(requestedBundle, extra: extraBrowsers) {
             return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+        }
+        if isForbiddenBundle(requestedBundle, extra: extraForbidden) {
+            return ["ok": false, "code": "forbidden", "error": "forbidden application"]
         }
         let requestedWindowId = (params["window_id"] as? NSNumber)?.intValue
         var targetPid = (params["pid"] as? NSNumber)?.int32Value ?? 0
         var resolvedBundle = requestedBundle
         var resolvedWindowId = requestedWindowId ?? 0
         var resolvedTitle = ""
+        var resolvedBounds: [String: Double]? = nil
 
-        if targetPid == 0 {
-            for win in listWindowsPayload(extraBrowsers: extra) {
-                let bid = (win["bundle_id"] as? String) ?? ""
-                let wid = (win["window_id"] as? Int) ?? 0
-                if let wantWid = requestedWindowId, wid != wantWid {
-                    continue
-                }
-                if !requestedBundle.isEmpty && bid.lowercased() != requestedBundle.lowercased() {
-                    continue
-                }
-                if isBrowserBundle(bid, extra: extra) {
-                    return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
-                }
-                targetPid = Int32((win["pid"] as? Int) ?? 0)
-                resolvedBundle = bid
-                resolvedWindowId = wid
-                resolvedTitle = (win["title"] as? String) ?? ""
-                break
+        for win in listWindowsPayload(extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) {
+            let bid = (win["bundle_id"] as? String) ?? ""
+            let wid = (win["window_id"] as? Int) ?? 0
+            if let wantWid = requestedWindowId, wid != wantWid {
+                continue
             }
+            if !requestedBundle.isEmpty && bid.lowercased() != requestedBundle.lowercased() {
+                continue
+            }
+            if targetPid > 0 && Int32((win["pid"] as? Int) ?? 0) != targetPid {
+                continue
+            }
+            if isBrowserBundle(bid, extra: extraBrowsers) {
+                return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+            }
+            if isForbiddenBundle(bid, extra: extraForbidden) {
+                return ["ok": false, "code": "forbidden", "error": "forbidden application"]
+            }
+            targetPid = Int32((win["pid"] as? Int) ?? 0)
+            resolvedBundle = bid
+            resolvedWindowId = wid
+            resolvedTitle = (win["title"] as? String) ?? ""
+            resolvedBounds = win["bounds"] as? [String: Double]
+            break
         }
+
         guard targetPid > 0 else {
             return ["ok": false, "code": "no_effect", "error": "target application window not found"]
         }
         if let appBundle = NSRunningApplication(processIdentifier: targetPid)?.bundleIdentifier {
-            if isBrowserBundle(appBundle, extra: extra) {
+            if isBrowserBundle(appBundle, extra: extraBrowsers) {
                 return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+            }
+            if isForbiddenBundle(appBundle, extra: extraForbidden) {
+                return ["ok": false, "code": "forbidden", "error": "forbidden application"]
             }
             if resolvedBundle.isEmpty {
                 resolvedBundle = appBundle
@@ -259,16 +385,34 @@ private final class HelperState {
 
         let appEl = AXUIElementCreateApplication(targetPid)
         var windowsRef: CFTypeRef?
-        let rootEl: AXUIElement
+        var rootEl: AXUIElement? = nil
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let axWindows = windowsRef as? [AXUIElement],
-           let firstWin = axWindows.first {
-            rootEl = firstWin
-            if resolvedTitle.isEmpty {
-                resolvedTitle = axCopyString(firstWin, kAXTitleAttribute)
+           let axWindows = windowsRef as? [AXUIElement] {
+            if let wantWid = requestedWindowId {
+                for candidate in axWindows {
+                    if let cid = axWindowId(candidate), Int(cid) == wantWid {
+                        rootEl = candidate
+                        break
+                    }
+                }
+                if rootEl == nil, let bounds = resolvedBounds {
+                    for candidate in axWindows {
+                        if boundsRoughlyMatch(axCopyBounds(candidate), bounds) {
+                            rootEl = candidate
+                            break
+                        }
+                    }
+                }
+                if rootEl == nil {
+                    return ["ok": false, "code": "no_effect", "error": "requested window_id not found in AX tree"]
+                }
+            } else {
+                rootEl = axWindows.first
             }
-        } else {
-            rootEl = appEl
+        }
+        let chosenRoot = rootEl ?? appEl
+        if resolvedTitle.isEmpty {
+            resolvedTitle = axCopyString(chosenRoot, kAXTitleAttribute)
         }
 
         // Clear prior cached refs for this pid/window before repopulating.
@@ -276,7 +420,7 @@ private final class HelperState {
         elementCache = elementCache.filter { !$0.key.hasPrefix(prefix) }
 
         var serialized: [[String: Any]] = []
-        var queue: [(AXUIElement, Int)] = [(rootEl, 0)]
+        var queue: [(AXUIElement, Int)] = [(chosenRoot, 0)]
         var counter = 0
 
         while !queue.isEmpty && counter < maxNodes {
@@ -330,6 +474,29 @@ private final class HelperState {
         ]
     }
 
+    private func verifyForegroundHit(
+        x: Double,
+        y: Double,
+        expectedWindowId: Int,
+        extraBrowsers: Set<String>,
+        extraForbidden: Set<String>
+    ) -> [String: Any]? {
+        guard let hit = hitTestPayload(x: x, y: y, extraBrowsers: extraBrowsers, extraForbidden: extraForbidden) else {
+            return ["ok": false, "code": "forbidden", "error": "no window at target coordinates"]
+        }
+        let bid = (hit["bundle_id"] as? String) ?? ""
+        if isBrowserBundle(bid, extra: extraBrowsers) || ((hit["is_browser"] as? Bool) ?? false) {
+            return ["ok": false, "code": "browser_app", "error": "target occluded by browser window"]
+        }
+        if isForbiddenBundle(bid, extra: extraForbidden) || ((hit["is_forbidden"] as? Bool) ?? false) {
+            return ["ok": false, "code": "forbidden", "error": "target occluded by forbidden application"]
+        }
+        if expectedWindowId > 0 && ((hit["window_id"] as? Int) ?? -1) != expectedWindowId {
+            return ["ok": false, "code": "forbidden", "error": "target occluded by another window"]
+        }
+        return nil
+    }
+
     func act(params: [String: Any]) -> [String: Any] {
         guard AXIsProcessTrusted() else {
             return ["ok": false, "code": "desktop_unavailable", "error": "accessibility permission not granted"]
@@ -339,6 +506,8 @@ private final class HelperState {
         let windowId = (params["window_id"] as? NSNumber)?.intValue ?? 0
         let ref = (params["ref"] as? String) ?? ""
         let allowForeground = (params["allow_foreground"] as? Bool) ?? false
+        let extraBrowsers = parseBundleSet(params, key: "extra_browser_bundle_ids")
+        let extraForbidden = parseBundleSet(params, key: "extra_forbidden_bundle_ids")
 
         if action == "coordinate_click" {
             guard allowForeground else {
@@ -347,6 +516,15 @@ private final class HelperState {
             guard let x = (params["x"] as? NSNumber)?.doubleValue,
                   let y = (params["y"] as? NSNumber)?.doubleValue else {
                 return ["ok": false, "code": "bad_request", "error": "coordinates required"]
+            }
+            if let denied = verifyForegroundHit(
+                x: x,
+                y: y,
+                expectedWindowId: windowId,
+                extraBrowsers: extraBrowsers,
+                extraForbidden: extraForbidden
+            ) {
+                return denied
             }
             let pt = CGPoint(x: x, y: y)
             if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
@@ -362,8 +540,7 @@ private final class HelperState {
             return ["ok": true, "result": ["ok": false, "changed": false, "reason": "element_not_found"]]
         }
 
-        // Default non-focus-stealing AX actions first.
-        if action == "click" || action == "press" {
+        if action == "click" {
             let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
             if err == .success {
                 return ["ok": true, "result": ["ok": true, "changed": true]]
@@ -374,6 +551,15 @@ private final class HelperState {
             if let bounds = axCopyBounds(element) {
                 let cx = (bounds["x"] ?? 0) + (bounds["width"] ?? 0) / 2.0
                 let cy = (bounds["y"] ?? 0) + (bounds["height"] ?? 0) / 2.0
+                if let denied = verifyForegroundHit(
+                    x: cx,
+                    y: cy,
+                    expectedWindowId: windowId,
+                    extraBrowsers: extraBrowsers,
+                    extraForbidden: extraForbidden
+                ) {
+                    return denied
+                }
                 let pt = CGPoint(x: cx, y: cy)
                 if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
                    let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
@@ -381,6 +567,41 @@ private final class HelperState {
                     up.post(tap: .cghidEventTap)
                     return ["ok": true, "result": ["ok": true, "changed": true]]
                 }
+            }
+            return ["ok": true, "result": ["ok": false, "changed": false]]
+        }
+
+        if action == "press" {
+            let key = (params["key"] as? String) ?? ""
+            guard let keyCode = keyCodeByName[key] else {
+                return ["ok": false, "code": "bad_request", "error": "unsupported key"]
+            }
+            // NEVER invoke kAXPressAction for navigation keys (Tab, Escape, Arrows, PageUp/Down).
+            if safeNavigationKeys.contains(key) {
+                if !allowForeground {
+                    return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
+                }
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                    return ["ok": true, "result": ["ok": true, "changed": true]]
+                }
+                return ["ok": true, "result": ["ok": false, "changed": false]]
+            }
+            // Enter / Return / Space (already gated as ACTIVATE/SUBMIT confirmation by service.py).
+            if !allowForeground {
+                let err = AXUIElementPerformAction(element, kAXPressAction as CFString)
+                if err == .success {
+                    return ["ok": true, "result": ["ok": true, "changed": true]]
+                }
+                return ["ok": true, "result": ["ok": false, "requires_foreground": true]]
+            }
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+               let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+                return ["ok": true, "result": ["ok": true, "changed": true]]
             }
             return ["ok": true, "result": ["ok": false, "changed": false]]
         }
@@ -423,18 +644,41 @@ private final class HelperState {
         let targetWindowId = (params["window_id"] as? NSNumber)?.uint32Value
         let excludeIds = Set(((params["exclude_window_ids"] as? [NSNumber]) ?? []).map { $0.uint32Value })
         let maskRects = parseRects(params["mask_rects"])
-        let extra = parseExtraBrowsers(params)
+        let extraBrowsers = parseBundleSet(params, key: "extra_browser_bundle_ids")
+        let extraForbidden = parseBundleSet(params, key: "extra_forbidden_bundle_ids")
+        let windows = listWindowsPayload(extraBrowsers: extraBrowsers, extraForbidden: extraForbidden)
 
         var captured: CGImage?
+        var captureBounds = CGDisplayBounds(CGMainDisplayID())
         if let wid = targetWindowId, wid > 0 {
+            if excludeIds.contains(wid) {
+                return ["ok": false, "code": "forbidden", "error": "target window is excluded"]
+            }
+            if let win = windows.first(where: { UInt32(($0["window_id"] as? Int) ?? 0) == wid }) {
+                let bid = (win["bundle_id"] as? String) ?? ""
+                if isBrowserBundle(bid, extra: extraBrowsers) || ((win["is_browser"] as? Bool) ?? false) {
+                    return ["ok": false, "code": "browser_app", "error": "browser windows are excluded"]
+                }
+                if isForbiddenBundle(bid, extra: extraForbidden) || ((win["is_forbidden"] as? Bool) ?? false) {
+                    return ["ok": false, "code": "forbidden", "error": "forbidden application"]
+                }
+                if let b = win["bounds"] as? [String: Double] {
+                    captureBounds = CGRect(
+                        x: b["x"] ?? 0.0,
+                        y: b["y"] ?? 0.0,
+                        width: max(b["width"] ?? 1.0, 1.0),
+                        height: max(b["height"] ?? 1.0, 1.0)
+                    )
+                }
+            }
             captured = captureSingleWindow(windowId: wid)
         } else {
-            let windows = listWindowsPayload(extraBrowsers: extra)
             var includedIds: [CGWindowID] = []
             for win in windows {
                 let wid = UInt32((win["window_id"] as? Int) ?? 0)
                 let isBrowser = (win["is_browser"] as? Bool) ?? false
-                if wid > 0 && !isBrowser && !excludeIds.contains(wid) {
+                let isForbid = (win["is_forbidden"] as? Bool) ?? false
+                if wid > 0 && !isBrowser && !isForbid && !excludeIds.contains(wid) {
                     includedIds.append(wid)
                 }
             }
@@ -444,7 +688,7 @@ private final class HelperState {
         guard let image = captured else {
             return ["ok": false, "code": "desktop_unavailable", "error": "screen capture returned no image"]
         }
-        let masked = maskCGImage(image, rects: maskRects) ?? image
+        let masked = maskCGImage(image, rects: maskRects, captureBounds: captureBounds) ?? image
         guard let pngData = encodePNG(masked) else {
             return ["ok": false, "code": "desktop_unavailable", "error": "png encoding failed"]
         }
@@ -454,6 +698,12 @@ private final class HelperState {
                 "png_base64": pngData.base64EncodedString(),
                 "width": masked.width,
                 "height": masked.height,
+                "capture_bounds": [
+                    "x": Double(captureBounds.origin.x),
+                    "y": Double(captureBounds.origin.y),
+                    "width": Double(captureBounds.size.width),
+                    "height": Double(captureBounds.size.height),
+                ],
                 "redacted": true,
                 "password_controls": true,
                 "excluded_window_ids": Array(excludeIds).map { Int($0) },
@@ -467,7 +717,6 @@ private final class HelperState {
             if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left) {
                 up.post(tap: .cghidEventTap)
             }
-            // Safe key-up for standard modifier keys (Command, Shift, Option, Control).
             for keyCode: CGKeyCode in [55, 56, 58, 59] {
                 if let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
                     keyUp.post(tap: .cghidEventTap)
@@ -501,7 +750,7 @@ private func parseRects(_ raw: Any?) -> [CGRect] {
 }
 
 private func captureSingleWindow(windowId: CGWindowID) -> CGImage? {
-    guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGWindowListCreateImage") else { return nil }
+    guard let sym = dlsym(rtldDefault, "CGWindowListCreateImage") else { return nil }
     let fn = unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
     let optionIncluding: UInt32 = 1 << 3 // kCGWindowListOptionIncludingWindow
     let imageBoundsIgnoreFraming: UInt32 = 1 << 0
@@ -510,7 +759,7 @@ private func captureSingleWindow(windowId: CGWindowID) -> CGImage? {
 
 private func captureWindowArray(windowIds: [CGWindowID]) -> CGImage? {
     guard !windowIds.isEmpty,
-          let sym = dlsym(dlopen(nil, RTLD_LAZY), "CGWindowListCreateImageFromArray") else {
+          let sym = dlsym(rtldDefault, "CGWindowListCreateImageFromArray") else {
         return nil
     }
     let fn = unsafeBitCast(sym, to: CGWindowListCreateImageFromArrayFn.self)
@@ -521,7 +770,7 @@ private func captureWindowArray(windowIds: [CGWindowID]) -> CGImage? {
     return fn(.null, cfArray, 0)?.takeRetainedValue()
 }
 
-private func maskCGImage(_ image: CGImage, rects: [CGRect]) -> CGImage? {
+private func maskCGImage(_ image: CGImage, rects: [CGRect], captureBounds: CGRect) -> CGImage? {
     if rects.isEmpty {
         return image
     }
@@ -541,11 +790,15 @@ private func maskCGImage(_ image: CGImage, rects: [CGRect]) -> CGImage? {
     }
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+    let scaleX = captureBounds.size.width > 0 ? CGFloat(width) / captureBounds.size.width : 1.0
+    let scaleY = captureBounds.size.height > 0 ? CGFloat(height) / captureBounds.size.height : 1.0
     for rect in rects {
-        // Flip top-left screen coordinates to CoreGraphics bottom-left canvas coordinates.
-        let flippedY = CGFloat(height) - rect.origin.y - rect.size.height
-        let flipped = CGRect(x: rect.origin.x, y: flippedY, width: rect.size.width, height: rect.size.height)
-        ctx.fill(flipped)
+        let localX = (rect.origin.x - captureBounds.origin.x) * scaleX
+        let localY = (rect.origin.y - captureBounds.origin.y) * scaleY
+        let localW = rect.size.width * scaleX
+        let localH = rect.size.height * scaleY
+        let flippedY = CGFloat(height) - localY - localH
+        ctx.fill(CGRect(x: localX, y: flippedY, width: localW, height: localH))
     }
     return ctx.makeImage()
 }
@@ -596,11 +849,24 @@ private func runMain() {
         case "health":
             response = ["ok": true, "result": healthPayload()]
         case "list_windows":
-            response = ["ok": true, "result": ["windows": listWindowsPayload(extraBrowsers: parseExtraBrowsers(params))]]
+            response = [
+                "ok": true,
+                "result": [
+                    "windows": listWindowsPayload(
+                        extraBrowsers: parseBundleSet(params, key: "extra_browser_bundle_ids"),
+                        extraForbidden: parseBundleSet(params, key: "extra_forbidden_bundle_ids")
+                    )
+                ],
+            ]
         case "hit_test":
             let x = (params["x"] as? NSNumber)?.doubleValue ?? 0.0
             let y = (params["y"] as? NSNumber)?.doubleValue ?? 0.0
-            if let hit = hitTestPayload(x: x, y: y, extraBrowsers: parseExtraBrowsers(params)) {
+            if let hit = hitTestPayload(
+                x: x,
+                y: y,
+                extraBrowsers: parseBundleSet(params, key: "extra_browser_bundle_ids"),
+                extraForbidden: parseBundleSet(params, key: "extra_forbidden_bundle_ids")
+            ) {
                 response = ["ok": true, "result": ["window": hit]]
             } else {
                 response = ["ok": true, "result": ["window": NSNull()]]

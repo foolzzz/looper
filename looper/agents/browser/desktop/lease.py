@@ -178,6 +178,21 @@ def _validate_ttl(ttl_s: float) -> float:
     return float(ttl_s)
 
 
+def _is_pid_dead(pid: int) -> bool:
+    """Return True only when the OS confirms ``pid`` no longer exists (ESRCH)."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return False
+
+
 class MachineLease:
     """Atomic file-backed machine-wide exclusive lease."""
 
@@ -187,11 +202,33 @@ class MachineLease:
         *,
         clock: Callable[[], float] | None = None,
         pid: int | None = None,
+        reclaim_dead_pid: bool = True,
     ) -> None:
         self.state_dir = Path(state_dir)
         self.path = self.state_dir / LEASE_FILENAME
         self._clock = time.time if clock is None else clock
         self._pid = os.getpid() if pid is None else pid
+        self._reclaim_dead_pid = reclaim_dead_pid
+
+    def _is_stale(self, record: LeaseRecord, now: float) -> bool:
+        if record.expires_at <= now:
+            return True
+        if self._reclaim_dead_pid and _is_pid_dead(record.pid):
+            return True
+        return False
+
+    def clear_if_dead_pid(self) -> bool:
+        """Clear an existing lease if its owning service PID is no longer alive."""
+        if not self.path.exists():
+            return False
+        with self._locked() as fd:
+            existing = self._read_fd(fd)
+            if existing is None:
+                return False
+            if _is_pid_dead(existing.pid):
+                self._write_fd(fd, None)
+                return True
+            return False
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[int]:
@@ -246,7 +283,7 @@ class MachineLease:
         with self._locked() as fd:
             now = float(self._clock())
             existing = self._read_fd(fd)
-            if existing is not None and existing.expires_at > now:
+            if existing is not None and not self._is_stale(existing, now):
                 raise LeaseHeldError(existing.session_id)
             token = secrets.token_urlsafe(32)
             record = LeaseRecord(
@@ -331,7 +368,7 @@ class MachineLease:
             existing = self._read_fd(fd)
             if existing is None:
                 return None
-            if existing.expires_at <= now:
+            if self._is_stale(existing, now):
                 self._write_fd(fd, None)
                 return None
             return existing

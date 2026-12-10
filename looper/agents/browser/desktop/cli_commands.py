@@ -1,9 +1,11 @@
 """Standalone ``looper desktop-service`` CLI for the Aqua LaunchAgent ``com.looper.desktop``.
 
 Runs completely independently of ``looper serve``:
-- ``serve``: starts ``DesktopService`` on the requested Unix domain socket;
-- ``status``: opens a transient status check against the running socket (or reports unavailable);
-- ``stop``: sends emergency stop and revokes any active machine lease;
+- ``serve``: starts ``DesktopService`` on the requested Unix domain socket and listens for
+  ``SIGUSR1`` emergency stop signals in addition to ``SIGINT``/``SIGTERM``;
+- ``status``: opens a transient status check against the running socket (or reports busy/unavailable);
+- ``stop``: signals the running daemon via ``<state-dir>/service.pid`` (``SIGUSR1``) to halt
+  any active session immediately, clears any active machine lease, and sends RPC ``stop`` if idle;
 - ``print-launchd-plist``: renders the macOS Aqua ``LaunchAgent`` plist XML for ``com.looper.desktop``.
 """
 
@@ -15,6 +17,7 @@ import os
 import plistlib
 import shutil
 import signal
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -24,7 +27,7 @@ from .client import DesktopClient
 from .fake_driver import SimulatedDesktopDriver
 from .lease import MachineLease
 from .macos_driver import MacOSDesktopDriver
-from .service import DEFAULT_IDLE_TIMEOUT_S, DesktopService
+from .service import DEFAULT_IDLE_TIMEOUT_S, SERVICE_PID_FILENAME, DesktopService
 
 DEFAULT_DESKTOP_LABEL = "com.looper.desktop"
 
@@ -133,24 +136,49 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0 if is_busy else 1
 
 
+def _signal_daemon_emergency_stop(state_dir: Path) -> bool:
+    pid_path = state_dir / SERVICE_PID_FILENAME
+    try:
+        if not pid_path.is_file() or pid_path.is_symlink():
+            return False
+        raw = pid_path.read_text(encoding="ascii").strip()
+        pid = int(raw)
+        if pid <= 0 or pid == os.getpid():
+            return False
+        sig = getattr(signal, "SIGUSR1", signal.SIGTERM)
+        os.kill(pid, sig)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _cmd_stop(args: argparse.Namespace) -> int:
     socket_path = Path(args.socket).expanduser() if args.socket else default_socket_path()
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else socket_path.parent
+
+    # 1. Signal the running daemon (if separate process) to invoke emergency_stop_all() immediately.
+    daemon_signaled = _signal_daemon_emergency_stop(state_dir)
+
+    # 2. Revoke machine lease directly on disk.
     lease = MachineLease(state_dir)
     revoked_lease = lease.force_revoke(None)
-    client = DesktopClient(socket_path)
+
+    # 3. Also issue an RPC stop when the socket is reachable and idle.
+    client = DesktopClient(socket_path, timeouts={"session.open": 1.0, "stop": 2.0})
     opened = client.open_session()
     stop_code = opened.code
     if opened.code == "ok":
         stop_resp = client.request("stop")
         stop_code = stop_resp.code
+
     payload = {
         "socket": str(socket_path),
+        "daemon_signaled": daemon_signaled,
         "lease_revoked": revoked_lease,
         "stop_code": stop_code,
     }
     _print_output(payload, as_json=bool(args.json))
-    return 0 if (revoked_lease or stop_code == "ok") else 1
+    return 0 if (daemon_signaled or revoked_lease or stop_code == "ok") else 1
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -161,11 +189,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state_dir, 0o700)
-    if socket_path.exists():
-        # Refuse to silently clobber a live listener; only clean stale socket on explicit startup if unconnectable.
+    if socket_path.exists() or socket_path.is_symlink():
+        st = socket_path.lstat()
+        if not stat.S_ISSOCK(st.st_mode):
+            print(f"error: refusing to overwrite non-socket path {socket_path}", file=sys.stderr)
+            return 1
+        # Refuse to silently clobber a live listener; only clean stale socket if unconnectable.
         probe = DesktopClient(socket_path, timeouts={"session.open": 0.5}).open_session()
         if probe.code == "ok":
-            DesktopClient(socket_path).request("stop", session_id=probe.body.get("session_id"), capability=probe.body.get("capability"))
+            DesktopClient(socket_path).request(
+                "stop",
+                session_id=probe.body.get("session_id"),
+                capability=probe.body.get("capability"),
+            )
             print(f"error: desktop-service already running on {socket_path}", file=sys.stderr)
             return 1
         if probe.code.startswith("in use by "):
@@ -188,19 +224,30 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         enabled=True,
     )
     stop_event = threading.Event()
+    emergency_event = threading.Event()
 
-    def _on_signal(_signum: int, _frame: Any) -> None:
+    def _on_shutdown(_signum: int, _frame: Any) -> None:
         stop_event.set()
+
+    def _on_emergency_stop(_signum: int, _frame: Any) -> None:
+        emergency_event.set()
 
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    has_usr1 = hasattr(signal, "SIGUSR1")
+    prev_usr1 = signal.getsignal(signal.SIGUSR1) if has_usr1 else None
+    signal.signal(signal.SIGINT, _on_shutdown)
+    signal.signal(signal.SIGTERM, _on_shutdown)
+    if has_usr1:
+        signal.signal(signal.SIGUSR1, _on_emergency_stop)
 
     try:
         service.start()
         print(f"looper desktop-service listening on {socket_path}", flush=True)
-        while not stop_event.wait(timeout=0.5):
+        while not stop_event.wait(timeout=0.25):
+            if emergency_event.is_set():
+                emergency_event.clear()
+                service.emergency_stop_all()
             if service.endpoint.failure is not None:
                 print(f"error: desktop listener failed: {service.endpoint.failure}", file=sys.stderr)
                 return 1
@@ -210,6 +257,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             driver.close()
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
+        if has_usr1 and prev_usr1 is not None:
+            signal.signal(signal.SIGUSR1, prev_usr1)
     return 0
 
 
