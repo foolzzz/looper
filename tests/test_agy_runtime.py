@@ -435,14 +435,15 @@ def test_no_tools_launch_disables_customizations_denies_all_permissions_and_fail
     assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
     assert AGY.permission_denials(events[-1])[0]["tool"] == "read"
 
-    # 2. Fail closed if the server emits any tool_call notification during a no_tools run.
+    # 2. Fail closed immediately (with session/cancel) if the server emits any tool_call during a no_tools run.
     d2 = tmp_path / "tool-call"
     d2.mkdir()
-    _, events2, _ = run(d2, "tools", launch=no_tools_launch)
+    _, events2, trace2 = run(d2, "tools", launch=no_tools_launch)
     result2 = events2[-1]
     assert result2["is_error"] is True
     assert "agy emitted a tool call during a no_tools run" in result2["errors"][0]
     assert AGY.permission_denials(result2)
+    assert any(r.get("method") == "session/cancel" for r in _traced(trace2))
 
 
 def test_consult_command_keeps_isolated_fork_and_supports_fork_and_load_fallback(tmp_path):
@@ -547,6 +548,42 @@ def test_consult_command_keeps_isolated_fork_and_supports_fork_and_load_fallback
     with pytest.raises(WorkspaceHooksRefused):
         AGY.consult_command(fork_exec, cwd=bad_repo, prompt_file=contract, launch=consult_launch,
                             session_id=saved_sid, session_dir=session_dir, fork_dir=tmp_path / "fork-3")
+
+
+def test_consult_command_unlinks_config_and_meta_symlinks(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    contract = tmp_path / ".local" / "prompts" / "worker.md"
+    contract.parent.mkdir(parents=True)
+    contract.write_text("worker contract", encoding="utf-8")
+
+    # Outside targets that must never be modified through symlinks copied from source_gemini.
+    outside_dir = tmp_path / "outside-config"
+    outside_dir.mkdir()
+    outside_mcp = outside_dir / "mcp_config.json"
+    outside_mcp.write_text('{"sentinel": "untouched"}\n', encoding="utf-8")
+    outside_meta = tmp_path / "outside-meta.json"
+    outside_meta.write_text('{"sentinel": "meta-untouched"}\n', encoding="utf-8")
+
+    source_dir = tmp_path / "kept-run"
+    source_gemini = source_dir / "gemini"
+    source_gemini.mkdir(parents=True)
+    (source_gemini / "config").symlink_to(outside_dir)
+    (source_gemini / CONSULT_META_FILE).symlink_to(outside_meta)
+
+    fork_dir = tmp_path / "fork-symlink"
+    consult_launch = _launch(role=AgentType.WORKER, access=Access.CONSULT)
+    executable, _ = _executable(tmp_path, "multi_turn")
+    AGY.consult_command(executable, cwd=work, prompt_file=contract, launch=consult_launch,
+                        session_id="agy-session", session_dir=source_dir, fork_dir=fork_dir)
+
+    fork_gemini = fork_dir / "gemini"
+    assert not (fork_gemini / "config").is_symlink() and (fork_gemini / "config").is_dir()
+    assert json.loads((fork_gemini / "config" / "mcp_config.json").read_text(encoding="utf-8")) == {"mcpServers": {}}
+    assert not (fork_gemini / CONSULT_META_FILE).is_symlink() and (fork_gemini / CONSULT_META_FILE).is_file()
+    assert json.loads((fork_gemini / CONSULT_META_FILE).read_text(encoding="utf-8"))["session_id"] == "agy-session"
+    assert outside_mcp.read_text(encoding="utf-8") == '{"sentinel": "untouched"}\n'
+    assert outside_meta.read_text(encoding="utf-8") == '{"sentinel": "meta-untouched"}\n'
 
 
 @pytest.mark.parametrize("role", [AgentType.WORKER, AgentType.REVIEWER])

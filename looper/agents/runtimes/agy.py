@@ -174,6 +174,8 @@ def _check_session_id(session_id: str) -> str:
 def _write_empty_mcp_configs(home: Path) -> None:
     """Ensure ``config/mcp_config.json`` (and any top-level ``mcp_config.json``) is empty (0o600)."""
     config = home / "config"
+    if config.is_symlink() or (config.exists() and not config.is_dir()):
+        config.unlink()
     config.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o700)
     os.chmod(config, 0o700)
@@ -525,6 +527,8 @@ class AgyRuntime(RuntimeAdapter):
         shutil.copytree(source_gemini, fork_gemini, symlinks=True, dirs_exist_ok=False)
         _write_empty_mcp_configs(fork_gemini)
         meta = fork_gemini / CONSULT_META_FILE
+        if meta.is_symlink():
+            meta.unlink()
         meta.write_text(
             json.dumps({"session_id": checked_id, "fork": True, "prompt_file": str(prompt_file)}) + "\n",
             encoding="utf-8",

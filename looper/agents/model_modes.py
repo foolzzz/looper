@@ -426,7 +426,7 @@ class Snapshot:
         ids_by_name: dict[str, list[str]] = {}
         for profile_id, name in self.names.items():
             ids_by_name.setdefault(name, []).append(profile_id)
-        self.deepseek_ids = ids_by_name
+        self.ids_by_name = ids_by_name
         self.deepseek_candidate = (
             _deepseek_materialization_candidate(runtimes, models, present)
             if not ids_by_name.get(DEEPSEEK_PROFILE_NAME) else None
@@ -519,7 +519,7 @@ class Snapshot:
                     if self.deepseek_candidate is not None:
                         profile = self.deepseek_candidate.profile
                     else:
-                        choices = self.deepseek_ids.get(assignment.profile_name, [])
+                        choices = self.ids_by_name.get(assignment.profile_name, [])
                         reasons.append("profile_name_ambiguous" if choices else "profile_missing")
                 elif mode.key == "gemini":
                     tier = (self.gemini_candidate.tiers.get(assignment.profile_name)
@@ -527,7 +527,7 @@ class Snapshot:
                     if tier is not None:
                         profile = tier.profile
                     else:
-                        choices = self.deepseek_ids.get(assignment.profile_name, [])
+                        choices = self.ids_by_name.get(assignment.profile_name, [])
                         reasons.append("profile_name_ambiguous" if choices else "profile_missing")
                 elif not use.no_default:
                     reasons.append("unknown_profile")

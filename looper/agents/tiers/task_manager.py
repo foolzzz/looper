@@ -218,6 +218,7 @@ class _DelegatedResident:
     def __init__(self, inner: Any, runtime_type: str) -> None:
         self._inner = inner
         self.runtime_type = runtime_type
+        self._in_turn = False
 
     @property
     def label(self) -> str:
@@ -258,13 +259,22 @@ class _DelegatedResident:
         await self._inner.start(*args, **kwargs)
 
     async def run_turn(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._inner.run_turn(*args, **kwargs)
+        self._in_turn = True
+        try:
+            return await self._inner.run_turn(*args, **kwargs)
+        finally:
+            self._in_turn = False
 
     async def stop(self, **kwargs: Any) -> None:
         await self._inner.stop(**kwargs)
 
     async def try_stop_if_idle(self) -> bool:
-        return await self._inner.try_stop_if_idle()
+        if not self.started or self._in_turn:
+            return False
+        if await self._inner.try_stop_if_idle():
+            await self.stop()
+            return True
+        return False
 
     async def interrupt(self) -> Any:
         return await self._inner.interrupt()
@@ -276,6 +286,21 @@ class _TaskRuntimeResident(_Owned, _DelegatedResident):
     def __init__(self, owner: TaskManagerAgent, runtime: Any) -> None:
         super().__init__(runtime.resident_session(f"task-manager-{owner.task_id}"), runtime.type)
         self.owner = owner
+
+    async def try_stop_if_idle(self) -> bool:
+        """Stop an idle delegated resident and release owner-held resources via ``_Owned.stop()``.
+
+        ``AcpResidentSession.try_stop_if_idle`` always returns False because ACP v1 has no
+        background-work quiescence acknowledgement; a task Manager on ACP runs no background
+        subagents, so ``started and not owner.busy and not _in_turn`` is idle and safe to evict
+        while keeping ``agent_sessions`` intact for ``session/load`` resume.
+        """
+        if not self.started or self.owner.busy or self._in_turn:
+            return False
+        if getattr(self._inner, "_done", None) is not None:
+            return False
+        await self.stop()
+        return True
 
 
 @dataclass(frozen=True)
@@ -581,12 +606,12 @@ class TaskManagerAgent:
                 if self.token is None:
                     self.token = self.pool.ops.issue(self.task_id)
                 library = await self.pool.ops.library_with_server(library, self.pool.runtime_root, self.token)
+            if runtime_resident and outbound_hook.known_enabled() and not ADAPTERS[settings.profile.runtime.type].tool_hook:
+                rt = ADAPTERS[settings.profile.runtime.type]
+                raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE,
+                              f"The outbound review is on and {rt.label} has no tool hook for it.")
             # A direct session carries no Looper hook: the sandbox is its boundary (``task_manager_sandbox``).
             if not direct and outbound_hook.known_enabled():
-                if runtime_resident and not ADAPTERS[settings.profile.runtime.type].tool_hook:
-                    rt = ADAPTERS[settings.profile.runtime.type]
-                    raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE,
-                                  f"The outbound review is on and {rt.label} has no tool hook for it.")
                 try:
                     hook = (self.pool.ops.tool_hook(self.token, self.task_id, self.pool.runtime_root,
                                                    self.pool.claude_bin, library) if self.pool.ops else None)

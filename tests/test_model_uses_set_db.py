@@ -681,6 +681,7 @@ print("1.5.25")
     from looper.agents import chat_settings
     from looper.agents.runtimes import ROLE_CAPABILITIES, agy_login
 
+    monkeypatch.setattr(agy_login, "_status", None)
     monkeypatch.setattr(chat_settings, "_task_manager_direct_sandbox", "not_required")
 
     async def check(pool):

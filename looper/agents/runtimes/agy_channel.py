@@ -366,6 +366,8 @@ class AgyChannel:
                             if isinstance(update, Mapping):
                                 for event in self._updates(update):
                                     yield event
+                                if self._no_tools_violated:
+                                    raise RuntimeError("agy emitted a tool call during a no_tools run")
                     continue
                 if type(ident) is not int or ident not in self._awaiting:
                     continue
