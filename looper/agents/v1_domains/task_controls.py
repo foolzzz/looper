@@ -103,5 +103,10 @@ async def run(server, operation, arguments, principal, headers):
         raise OpError(ErrorCode.REQUIREMENT_CHANGED, str(exc),
                       details={"current_version": exc.current_version}) from None
     except projects.RequestError as exc:
+        if exc.code is not None:
+            try:
+                raise OpError(ErrorCode(exc.code), str(exc), details=exc.details) from None
+            except ValueError:
+                pass
         code = next((code for code, status in STATUS.items() if status == exc.status), ErrorCode.INVALID)
-        raise OpError(code, str(exc)) from None
+        raise OpError(code, str(exc), details=exc.details) from None

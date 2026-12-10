@@ -97,3 +97,97 @@ def test_a_task_restarts_through_the_normal_path_after_a_stop(monkeypatch, tmp_p
         assert (await tasks.get_task("task-stop"))["status"] == "executing"
 
     run_db(run, monkeypatch, timeout=20)
+
+
+def test_stop_expected_run_no_and_claim_race_never_report_stopped_when_nothing_stops(monkeypatch, tmp_path):
+    """Cover both cases of #2297 with DB readback:
+    1) A stop addressed to run r while the task runs at r+1 returns 409 task_run_changed and leaves r+1 running.
+    2) A stop issued after the race with no expected_run_no stops the current active run (r+1) and persists stopped.
+    """
+    import asyncio
+    import json
+    from looper.agents.api_v1 import OPERATOR
+    from looper.agents.channels.web import WebChannelAdapter
+    from looper.agents.http_server import AgentHTTPServer
+    from looper.agents.ops.clients import ClientOps
+    from looper.agents.ops.service import Platform
+    from looper.agents import projects as project_ops
+
+    class _Writer:
+        def __init__(self) -> None:
+            self.data = b""
+
+        def write(self, data: bytes) -> None:
+            self.data += data
+
+        async def drain(self) -> None:
+            pass
+
+    async def _post_raw(server: AgentHTTPServer, path: str, body: dict):
+        w = _Writer()
+        await server._handle_v1("POST", path, {}, {}, json.dumps(body).encode(), w, OPERATOR)
+        head, _, payload = w.data.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(payload)
+
+    async def run(pool):
+        router, ended = await _setup(pool, tmp_path, db_status="executing")
+        # Advance run_no to 2 (simulating a claim/restart race where run 2 is now active).
+        await pool.execute("UPDATE tasks SET run_no = 2 WHERE id = 'task-stop'")
+
+        adapter = WebChannelAdapter()
+        adapter._bus = router._bus
+        router._running = True
+        loop_task = asyncio.create_task(router._message_loop())
+        server = AgentHTTPServer(
+            web_adapter=adapter,
+            task_router=router,
+            supervisor=SimpleNamespace(bus=router._bus),
+            runtime_root=tmp_path,
+            client_ops=ClientOps(Platform(bus=router._bus, task_router=router)),
+        )
+        try:
+            # Case 1a: explicit expected_run_no=1 while task runs at run_no=2 -> 409 task_run_changed.
+            status, body = await _post_raw(
+                server, "/api/v1/ops/task_control/stop", {"task_id": "task-stop", "expected_run_no": 1},
+            )
+            assert status == 409, body
+            assert body["error"]["code"] == "task_run_changed"
+            assert body["error"]["details"]["current_run_no"] == 2
+            row = await tasks.get_task("task-stop", pool=pool)
+            assert row["status"] == "executing" and row["run_no"] == 2
+            assert ended == []
+
+            # Case 1b: concurrent claim race bumps run_no after check_task_control snapshots run_no=2 -> 3
+            # before TaskRouter processes TASK_STOP -> must still answer 409 task_run_changed, NOT 200 stopped:true.
+            real_check = project_ops.check_task_control
+
+            async def racing_check(task_id, action, **kw):
+                snap = await real_check(task_id, action, **kw)
+                if action == "stop" and kw.get("expected_run_no") is None:
+                    await pool.execute("UPDATE tasks SET run_no = 3 WHERE id = $1", task_id)
+                return snap
+
+            monkeypatch.setattr(project_ops, "check_task_control", racing_check)
+            status, body = await _post_raw(server, "/api/v1/ops/task_control/stop", {"task_id": "task-stop"})
+            monkeypatch.setattr(project_ops, "check_task_control", real_check)
+            assert status == 409, body
+            assert body["error"]["code"] == "task_run_changed"
+            assert body["error"]["details"]["current_run_no"] == 3
+            row = await tasks.get_task("task-stop", pool=pool)
+            assert row["status"] == "executing" and row["run_no"] == 3
+            assert ended == []
+
+            # Case 2: stop issued after the race with NO expected_run_no stops the current active run (run_no=3).
+            status, body = await _post_raw(server, "/api/v1/ops/task_control/stop", {"task_id": "task-stop"})
+            assert status == 200, body
+            assert body["result"] == {"task_id": "task-stop", "stopped": True}
+            row = await tasks.get_task("task-stop", pool=pool)
+            assert row["status"] == "stopped" and row["run_no"] == 3
+            assert ended == [("task-stop", "stopped")]
+            assert not router.has_planner("task-stop")
+        finally:
+            router._running = False
+            loop_task.cancel()
+            await asyncio.gather(loop_task, return_exceptions=True)
+
+    run_db(run, monkeypatch, timeout=20)
