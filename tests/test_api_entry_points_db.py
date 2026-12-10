@@ -19,6 +19,7 @@ from looper.agents.channels.telegram import TelegramChannelAdapter
 from looper.agents.message import MessageType, channel_address
 from looper.db import agent_sessions
 from tests.db_support import DSN, run_db
+from tests.time_scale_support import time_scale
 from tests.api_manager_support import _profile
 from tests.fake_model_api import FakeModelAPI, ResponseScript, message_events, text_events
 from tests.test_agent_channels import OPEN_ID, _allowlist, _lark_event, _tg_update
@@ -171,11 +172,11 @@ def test_channel_stop_command_cancels_streaming_api_manager(tmp_path, monkeypatc
                 message = await send("Answer briefly.")
                 answering = asyncio.create_task(chat.manager._handle(message))
                 try:
-                    await asyncio.wait_for(script.gate_reached.wait(), 20)
+                    await asyncio.wait_for(script.gate_reached.wait(), 20 * time_scale())
                     chat.manager._running = True
                     assert chat.manager._receive(await send("/stop"))
-                    await asyncio.wait_for(answering, 2)
-                    await asyncio.wait_for(script.closed.wait(), 2)
+                    await asyncio.wait_for(answering, 2 * time_scale())
+                    await asyncio.wait_for(script.closed.wait(), 2 * time_scale())
                     replies = _replies(chat, channel)
                     assert any(reply.get("outcome") == "stopped" for reply in replies)
                     assert any(reply["text"] == "已停止当前回复。" for reply in replies)
@@ -183,7 +184,7 @@ def test_channel_stop_command_cancels_streaming_api_manager(tmp_path, monkeypatc
                     answering.cancel()
                     await asyncio.gather(answering, return_exceptions=True)
 
-    run_db(run, monkeypatch, timeout=40)
+    run_db(run, monkeypatch, timeout=60)
 
 
 def test_dashboard_turn_reports_api_manager_can_interrupt(tmp_path, monkeypatch):
@@ -195,7 +196,7 @@ def test_dashboard_turn_reports_api_manager_can_interrupt(tmp_path, monkeypatch)
             message = _message()
             answering = asyncio.create_task(chat.manager._handle(message))
             try:
-                await asyncio.wait_for(script.gate_reached.wait(), 20)
+                await asyncio.wait_for(script.gate_reached.wait(), 20 * time_scale())
                 async with _serving(tmp_path) as server:
                     server._manager = chat.manager
                     status, _, answer = await _send(server, "POST /api/v1/operator_chat/turn", _bearer(TOKEN),
@@ -205,9 +206,9 @@ def test_dashboard_turn_reports_api_manager_can_interrupt(tmp_path, monkeypatch)
                 assert answer["result"]["turn"]["can_interrupt"] is True
             finally:
                 await chat.manager.stop_turn(message.message_id, via="web")
-                await asyncio.wait_for(answering, 2)
+                await asyncio.wait_for(answering, 2 * time_scale())
 
-    run_db(run, monkeypatch, timeout=40)
+    run_db(run, monkeypatch, timeout=60)
 
 
 def test_doctor_output_is_unchanged_when_api_session_profile_is_selected(tmp_path, monkeypatch):

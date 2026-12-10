@@ -444,3 +444,80 @@ def test_disabled_calls_match_main_script(tmp_path, monkeypatch, telegram_http):
             await bot.stop()
             await bus.shutdown()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('tracked', [False, True])
+def test_direct_plain_text_fallback_never_resends_delivered_or_unknown_chunks(tmp_path, monkeypatch, tracked):
+    from types import SimpleNamespace
+    from telegram.error import BadRequest, TimedOut
+    from looper.agents.channels.base import PostOutcome, ReplyProgress, direct_reply
+
+    monkeypatch.setattr(chat_settings, '_outbound_enabled', False)
+
+    async def run():
+        bot_adapter = adapter()
+        bus = MessageBus(tmp_path)
+        bot_adapter._bus = bus
+        calls: list[tuple[str, str | None]] = []
+
+        async def reject_second(*, chat_id, text, **kwargs):
+            calls.append((text, kwargs.get('parse_mode')))
+            if text == 'chunk-1' and kwargs.get('parse_mode'):
+                raise BadRequest('cant parse entities')
+            return SimpleNamespace(message_id=len(calls))
+
+        bot_adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=reject_second))
+        bot_adapter._split_message = lambda text, max_len=4000: text.split('|')  # type: ignore[method-assign]
+        env = answer('chunk-0|chunk-1|chunk-2')
+        ctx = direct_reply(ReplyProgress(bus, env), 'text') if tracked else contextlib.nullcontext()
+        with ctx:
+            receipt = await bot_adapter._send_answer(7, 'chunk-0|chunk-1|chunk-2')
+        assert receipt.success
+        # chunk-0 is never resent; only chunk-1 retries as plain text and chunk-2 stays plain text.
+        assert calls == [
+            ('chunk-0', 'MarkdownV2'),
+            ('chunk-1', 'MarkdownV2'),
+            ('chunk-1', None),
+            ('chunk-2', None),
+        ]
+
+        # Unknown outcome (read timeout) on chunk-1 must NEVER fall back to plain text or resend chunk-1.
+        calls.clear()
+
+        async def timeout_second(*, chat_id, text, **kwargs):
+            calls.append((text, kwargs.get('parse_mode')))
+            if text == 'chunk-1':
+                raise TimedOut('read timed out')
+            return SimpleNamespace(message_id=len(calls))
+
+        bot_adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=timeout_second))
+        env2 = answer('chunk-0|chunk-1|chunk-2')
+        ctx2 = direct_reply(ReplyProgress(bus, env2), 'text') if tracked else contextlib.nullcontext()
+        with ctx2:
+            receipt2 = await bot_adapter._send_answer(7, 'chunk-0|chunk-1|chunk-2')
+        assert not receipt2.success and receipt2.result is PostOutcome.UNKNOWN
+        assert calls == [
+            ('chunk-0', 'MarkdownV2'),
+            ('chunk-1', 'MarkdownV2'),
+        ]
+
+        # When chunk-0 was already resumed after restart and chunk-1 is rejected even as plain text,
+        # the combined receipt must report UNKNOWN (not REJECTED) because chunk-0 was already delivered.
+        if tracked:
+            calls.clear()
+
+            async def reject_all(*, chat_id, text, **kwargs):
+                calls.append((text, kwargs.get('parse_mode')))
+                raise BadRequest('bad chat')
+
+            bot_adapter._app = SimpleNamespace(bot=SimpleNamespace(send_message=reject_all))
+            env3 = answer('chunk-0|chunk-1')
+            env3.metadata['delivered_reply_parts'] = ['text:0']
+            with direct_reply(ReplyProgress(bus, env3), 'text'):
+                receipt3 = await bot_adapter._send_answer(7, 'chunk-0|chunk-1')
+            assert not receipt3.success and receipt3.result is PostOutcome.UNKNOWN
+            assert calls == [('chunk-1', 'MarkdownV2'), ('chunk-1', None)]
+        await bus.shutdown()
+
+    import contextlib
+    asyncio.run(run())

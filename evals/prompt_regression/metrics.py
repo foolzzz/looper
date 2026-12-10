@@ -625,11 +625,32 @@ def bracketed_pairs(steps: Iterable[Mapping[str, Any]]) -> int:
                if before[a] & before[b] and any({a, b} <= upstream for upstream in before.values()))
 
 
+_FINAL_HEADING_BY_TITLE = {heading: key for key, heading in FINAL_HEADINGS.items()}
+_FINAL_SECTION_RE = re.compile(
+    r"^## (" + "|".join(re.escape(heading) for heading in FINAL_HEADINGS.values()) + r")[ \t]*\n",
+    re.MULTILINE,
+)
+
+
 def final_summary(detail: Mapping[str, Any]) -> int:
     """1 when the task's result is a final summary with every field (code writes one heading per field only when
     the Planner gave them all), else 0."""
     result = str(detail.get("result_summary") or "")
     return int(all(f"## {heading}\n" in result for heading in FINAL_HEADINGS.values()))
+
+
+def final_summary_fields(detail: Mapping[str, Any]) -> dict[str, str]:
+    """Parse ``FINAL_HEADINGS`` sections from ``detail.get('result_summary')`` into a field map."""
+    result = str(detail.get("result_summary") or "")
+    matches = list(_FINAL_SECTION_RE.finditer(result))
+    if not matches:
+        return {}
+    fields: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        key = _FINAL_HEADING_BY_TITLE[match.group(1)]
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(result)
+        fields[key] = result[match.end():end].strip()
+    return fields
 
 
 def planner_changed_files(
@@ -943,12 +964,14 @@ def task_metrics(
             "permission_denials": [{key: denial[key] for key in ("id", "tool") if key in denial}
                                    for denial in metadata.get("permission_denials") or []],
         })
+    summary_fields = final_summary_fields(detail)
     return {
         "status": status,
         "success": not problems,
         "problems": problems,
         **({"completion_checks_passed": completion_checks_passed} if record_completion_checks else {}),
         **observed,
+        **({"final_summary_fields": summary_fields} if summary_fields else {}),
         "planner_turns": kinds,
         "cost_usd": round(float(cost.get("cost_usd") or 0.0), 6),
         "cost_by_role": {name: round(float((value or {}).get("cost_usd") or 0.0), 6)

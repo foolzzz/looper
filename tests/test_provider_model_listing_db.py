@@ -12,6 +12,7 @@ import pytest
 from looper.agents.runtimes.pricing import BUILTIN_PRICES, PRICE_FIELDS
 from looper.db import profile_registry as db
 from tests.db_support import DSN, run_db, v1_api
+from looper.agents.agent_settings import AgentType
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 BUILTIN_NAME = next(iter(BUILTIN_PRICES))
@@ -145,7 +146,7 @@ def test_anthropic_saved_url_is_used_by_runs_and_listing(tmp_path, monkeypatch, 
             profile = (await profile_registry.create_profile({"name": "Saved profile",
                 "runtime_id": "rt-claude-code", "model_id": model["model_id"]}))["profile"]
             await agent_setting_layers.put_layer("role", "worker", None, {"profile_id": profile["profile_id"]})
-            assert Launch(await load_agent_settings("worker"), use_id="task_manager").environment()["ANTHROPIC_BASE_URL"] == expected
+            assert Launch(await load_agent_settings("worker"), role=AgentType.TASK_MANAGER, use_id="task_manager").environment()["ANTHROPIC_BASE_URL"] == expected
             requests = []
 
             def answer(request):

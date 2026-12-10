@@ -355,4 +355,5 @@ def test_ignored_web_files_allow_dashboard_and_full_upgrade_on_real_serve(tmp_pa
                          timeout=5) as response:
                 assert response.status == 200 and label in response.read().decode()
 
-    assert sum(argv[:2] == ["uv", "sync"] for argv in installed_commands) == 2  # pre-drain and post-stop
+    # WEB_ONLY does not sync. FULL --dry-run resolves the target once; the real upgrade prepares, then syncs after the stop.
+    assert sum(argv[:2] == ["uv", "sync"] for argv in installed_commands) == 3

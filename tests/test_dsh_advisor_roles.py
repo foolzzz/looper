@@ -31,7 +31,7 @@ from tests.launch_test_support import launch_use_id
 DSH = adapter("dsh")
 # What a DSH profile served before its tool-less launch, and the roles opened with it, in two stages.
 SERVED_BEFORE = {"manager", "planner", "worker", "explorer", "reviewer"}
-OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro", "processor", "leads_check"}
+OPENED = {"advisor", "advice_check", "outbound_check", "memory_draft", "memory_retro", "processor", "leads_check", "chat_router"}
 REFUSED = [role.value for role in NO_HARNESS_ROLES if role.value not in OPENED]
 
 
@@ -110,7 +110,7 @@ def test_dsh_does_not_claim_it_can_replace_its_prompt_for_launches_with_tools():
 
 @pytest.mark.parametrize("role, access", [
     (AgentType.MANAGER, None), (AgentType.PLANNER, None), (AgentType.WORKER, None), (AgentType.REVIEWER, None),
-    (AgentType.WORKER, Access.CONSULT), (AgentType.EXPLORER, Access.EXPLORE), (None, None),
+    (AgentType.WORKER, Access.CONSULT), (AgentType.EXPLORER, Access.EXPLORE), (AgentType.TASK_MANAGER, None),
 ], ids=lambda value: getattr(value, "value", str(value)))
 def test_a_dsh_launch_with_tools_still_appends_whatever_its_role_asks_for(tmp_path, role, access):
     """The silent-change regression: the Manager's and the Planner's built-in mode is replace, and DSH must keep

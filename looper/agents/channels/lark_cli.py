@@ -20,6 +20,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -34,6 +35,8 @@ from urllib.parse import quote
 
 from ... import child_env
 from .markdown_images import neutralize_images
+
+logger = logging.getLogger(__name__)
 
 # The event the adapter consumes: a message sent to the bot.
 RECEIVE_EVENT = "im.message.receive_v1"
@@ -257,6 +260,11 @@ def edit_command(message_id: str, *, text: str | None = None, markdown: str | No
         raise ValueError("edit with exactly one of text and markdown")
     body = _body(text, markdown)
     return [*_base(profile), "im", "+messages-edit", "--as", "bot", "--message-id", message_id, *body]
+
+
+def delete_command(message_id: str, *, profile: str | None = None) -> list[str]:
+    """The lark-cli argv that recalls/deletes, as the bot, a message it sent (``om_...``)."""
+    return [*_base(profile), "api", "DELETE", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}", "--as", "bot"]
 
 
 def reaction_command(message_id: str, emoji: str = "Get", *, profile: str | None = None) -> list[str]:
@@ -547,23 +555,31 @@ async def run(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS, cwd: Pa
               keep_result: bool = False) -> bytes:
     """Run a lark-cli call; its stdout, or ``LarkCliError`` with lark-cli's reason. ``keep_result`` is for sends
     only (``_joined``)."""
+    started = time.monotonic()
     try:
-        process = await _spawn(
-            *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError as exc:
-        raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
-    try:
-        stdout, stderr = await _joined(process, timeout, keep_result=keep_result)
-    except asyncio.TimeoutError:
-        raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
-    if process.returncode != 0:
-        parsed = _parsed_error(stderr or b"")
-        raise LarkCliError(f"lark-cli exited {process.returncode}: {failure(stderr or b'')}",
-                           code=failure_code(stderr or b""),
-                           error_type=_error_type(parsed) if parsed is not None else None,
-                           not_sent=_unsent_network(parsed))
-    return stdout
+        try:
+            process = await _spawn(
+                *argv, env=environment(), cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as exc:
+            raise LarkCliError(f"lark-cli could not start: {exc}", not_sent=True) from None
+        try:
+            stdout, stderr = await _joined(process, timeout, keep_result=keep_result)
+        except asyncio.TimeoutError:
+            raise LarkCliError(f"lark-cli did not answer within {timeout:g} s", error_type=TIMEOUT) from None
+        if process.returncode != 0:
+            parsed = _parsed_error(stderr or b"")
+            raise LarkCliError(f"lark-cli exited {process.returncode}: {failure(stderr or b'')}",
+                               code=failure_code(stderr or b""),
+                               error_type=_error_type(parsed) if parsed is not None else None,
+                               not_sent=_unsent_network(parsed))
+        return stdout
+    finally:
+        # Log the command family without profile names, message bodies, IDs or raw output.
+        index = 3 if argv[1:2] == ["--profile"] else 1
+        family = argv[index] if argv[:1] == ["lark-cli"] and index < len(argv) else "subprocess"
+        elapsed_ms = (time.monotonic() - started) * 1000
+        logger.info("lark-cli %s elapsed_ms=%.1f", family, elapsed_ms, extra={"elapsed_ms": elapsed_ms})
 
 
 async def run_json(argv: list[str], *, timeout: float = CALL_TIMEOUT_SECONDS,

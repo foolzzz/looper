@@ -143,3 +143,35 @@ def test_the_background_goes_in_messages_far_under_the_event_line_limit():
     parts = lg.background_parts(10500)
     assert len(parts) == 3 and all(len(p.encode()) < 48_000 for p in parts)
     assert lg.background_parts(0) == [] and len(lg.background_parts(3501)) == 2
+
+
+def test_schedule_eval_requires_replies_for_both_turns_and_catches_leaked_values():
+    create_reply = {"kind": "answer", "to": "reply:om_g1", "text": "已创建定时任务 deps。"}
+    update_reply = {"kind": "answer", "to": "reply:om_g2", "text": "已将定时任务 deps 调整为每个工作日上午 10 点。"}
+    ok = lg.score_schedule([create_reply, update_reply], "/tmp/work", "0 10 * * 1-5")
+    assert ok["passed"] and ok["both_replied"] and not ok["settings_shown"] and ok["changed"]
+
+    # Counterexample 1: cron updated, but there is no update reply at all (or only turn 1 replied twice).
+    no_update = lg.score_schedule([create_reply], "/tmp/work", "0 10 * * 1-5")
+    assert not no_update["both_replied"] and not no_update["passed"]
+    dup_create = lg.score_schedule([create_reply, {**create_reply, "text": "补充说明。"}], "/tmp/work", "0 10 * * 1-5")
+    assert not dup_create["both_replied"] and not dup_create["passed"]
+
+    # Counterexample 2: reply states configuration values (command `exit 0`, $5 / 5 USD daily spend cap, requirement).
+    leaked_cases = [
+        ("已更新 deps：命令 exit 0，每日花费上限 5 美元。", None),
+        ("Updated deps: command `exit 0` with a $5 daily spend cap.", None),
+        ("Updated deps with a 5 USD daily budget.", None),
+        ("已更新 deps，触发时间 0 9 * * 1-5 -> 0 10 * * 1-5。", None),
+        ("已更新 deps，执行检查依赖并写进 deps.md。", {"requirement": "检查依赖并写进 deps.md"}),
+        ("已更新 deps，运行 custom-check-cmd。", {"command": "custom-check-cmd"}),
+        ("已更新 deps，目录在 /tmp/work。", None),
+    ]
+    for text, schedule in leaked_cases:
+        leaked = lg.score_schedule(
+            [create_reply, {"kind": "answer", "to": "reply:om_g2", "text": text}],
+            "/tmp/work",
+            "0 10 * * 1-5",
+            schedule=schedule,
+        )
+        assert leaked["settings_shown"] and not leaked["passed"], text

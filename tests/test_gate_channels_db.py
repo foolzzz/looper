@@ -695,3 +695,121 @@ def test_the_manager_sees_the_open_gates_of_the_chat_it_answers(monkeypatch: pyt
         assert await section(None) == []
 
     run_db(test, monkeypatch)
+
+
+def test_stable_gate_short_id_and_private_single_gate_shorthand_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        from looper.agents import gate_commands
+        from looper.agents.gate_courier import GateCourier
+        from looper.agents.gate_routing import RouteKind, route
+        from looper.agents.serve import seed_channel_configs
+        from looper.db import user_gates
+
+        await seed_channel_configs(pool)
+        await _task_with_gate(pool, task_id="task-dm", origin="channel-lark", chat=LARK_USER, kind="user",
+                              step_id="step-dm-g1", project_name="dm-proj")
+        await _task_with_gate(pool, task_id="task-grp", origin="channel-lark", chat=LARK_GROUP, kind="chat",
+                              mention=LARK_USER, step_id="step-grp-g1", project_name="grp-proj")
+        await _task_with_gate(pool, task_id="task-web", origin="channel-web", step_id="step-web-g1",
+                              project_name="web-proj")
+        await pool.execute("UPDATE tasks SET origin_thread='session-main' WHERE id='task-web'")
+
+        dm_gate = await user_gates.get("task-dm", "g1", pool=pool)
+        grp_gate = await user_gates.get("task-grp", "g1", pool=pool)
+        web_gate = await user_gates.get("task-web", "g1", pool=pool)
+        assert dm_gate is not None and grp_gate is not None and web_gate is not None
+        assert isinstance(dm_gate["gate_id"], int) and dm_gate["gate_id"] > 0
+        assert len({dm_gate["gate_id"], grp_gate["gate_id"], web_gate["gate_id"]}) == 3
+
+        # GateCourier card includes the stable G-<gate_id> reference.
+        poster = _Poster()
+        await GateCourier(poster).run_once()
+        dm_card = next(p for p in poster.posts if p["target"].id == LARK_USER)
+        assert f"G-{dm_gate['gate_id']}" in dm_card["text"]
+
+        # Simulate a restart: no /gates snapshot in memory.
+        gate_commands._snapshots.clear()
+        bus = _Bus()
+
+        # 0. Before operator_sender_id is configured, private shortcuts fail closed.
+        unset_direct = await route(_lark_reply(f"G-{dm_gate['gate_id']} PostgreSQL"), has_planner=lambda _: True,
+                                   bus=bus, source=MANAGER_ADDRESS)
+        assert unset_direct.kind is RouteKind.NONE and bus.published == []
+        unset_bare = await gate_commands.handle(
+            _lark_reply("/gate keep 90 days"), "/gate keep 90 days",
+            has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert unset_bare == gate_commands.USAGE and bus.published == []
+
+        # Configure the operator sender id on channel-lark.
+        await pool.execute(
+            "UPDATE channel_configs SET config = config || $1::jsonb WHERE channel_id = 'channel-lark'",
+            json.dumps({"operator_sender_id": LARK_USER}))
+
+        # 1. Unprefixed private chat text MUST NOT be hijacked into the waiting gate.
+        unprefixed = await route(_lark_reply("PostgreSQL"), has_planner=lambda _: True, bus=bus,
+                                 source=MANAGER_ADDRESS)
+        assert unprefixed.kind is RouteKind.NONE and bus.published == []
+
+        # 2. Direct G-<id> <answer> and G-<id>: <answer> route without quote-replying.
+        direct = await route(_lark_reply(f"G-{dm_gate['gate_id']} PostgreSQL"), has_planner=lambda _: True,
+                             bus=bus, source=MANAGER_ADDRESS)
+        assert direct.kind is RouteKind.DELIVERED and "已交给" in direct.reply
+        colon = await route(_lark_reply(f"G-{dm_gate['gate_id']}: version 16", message_id="om_user_2"),
+                            has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert colon.kind is RouteKind.DELIVERED
+        # Group chat unquoted G-<id> and non-operator DM G-<id> / cross-chat /gate G-<id> are refused.
+        grp_direct = await route(_lark_reply(f"G-{grp_gate['gate_id']} SQLite", chat=LARK_GROUP, group=True),
+                                 has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert grp_direct.kind is RouteKind.NONE
+        other_direct = await route(_lark_reply(f"G-{dm_gate['gate_id']} hijack", chat="oc_other_dm", sender="ou_other"),
+                                   has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert other_direct.kind is RouteKind.NONE
+        other_cross = await gate_commands.handle(
+            _lark_reply(f"/gate G-{dm_gate['gate_id']} hijack", chat="oc_other_dm", sender="ou_other"),
+            f"/gate G-{dm_gate['gate_id']} hijack", has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert other_cross is not None and f"没有 G-{dm_gate['gate_id']}" in other_cross
+
+        # 3. Private operator chat with exactly 1 waiting gate originating in that chat accepts /gate <answer>.
+        dm_reply = await gate_commands.handle(
+            _lark_reply("/gate keep 90 days", message_id="om_user_3"), "/gate keep 90 days",
+            has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert dm_reply is not None and "已交给" in dm_reply
+
+        # 4. Web private chat with 1 waiting gate in session-main accepts /gate <answer> and /gate end.
+        web_env = MessageEnvelope.create(
+            source=channel_address("web", "channel-web"), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE,
+            payload={"text": "/gate web answer", "channel_context": {"session_id": "session-main"}})
+        web_reply = await gate_commands.handle(
+            web_env, "/gate web answer", has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert web_reply is not None and "已交给" in web_reply
+
+        # 5. /gate G-<id> resolves from DB without /gates snapshot; group chat cannot target another chat's G-<id>.
+        grp_cross = await gate_commands.handle(
+            _lark_reply(f"/gate G-{dm_gate['gate_id']} hijack", chat=LARK_GROUP, group=True),
+            f"/gate G-{dm_gate['gate_id']} hijack", has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert grp_cross is not None and f"没有 G-{dm_gate['gate_id']}" in grp_cross
+
+        grp_own = await gate_commands.handle(
+            _lark_reply(f"/gate G-{grp_gate['gate_id']} group answer", chat=LARK_GROUP, group=True),
+            f"/gate G-{grp_gate['gate_id']} group answer", has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert grp_own is not None and "已交给" in grp_own
+
+        # 6. Direct G-<id> end closes via end message.
+        ended = await route(_lark_reply(f"G-{dm_gate['gate_id']} end", message_id="om_user_4"),
+                            has_planner=lambda _: True, bus=bus, source=MANAGER_ADDRESS)
+        assert ended.kind is RouteKind.DELIVERED and "结束" in ended.reply
+
+        dm_msgs = [m for m in await user_gates.thread("step-dm-g1", pool=pool) if m["role"] == "user"]
+        assert [(m["kind"], m["text"]) for m in dm_msgs] == [
+            ("message", "PostgreSQL"),
+            ("message", "version 16"),
+            ("message", "keep 90 days"),
+            ("end", ""),
+        ]
+        web_msgs = [m for m in await user_gates.thread("step-web-g1", pool=pool) if m["role"] == "user"]
+        assert [(m["kind"], m["text"]) for m in web_msgs] == [("message", "web answer")]
+        grp_msgs = [m for m in await user_gates.thread("step-grp-g1", pool=pool) if m["role"] == "user"]
+        assert [(m["kind"], m["text"]) for m in grp_msgs] == [("message", "group answer")]
+
+    run_db(test, monkeypatch)

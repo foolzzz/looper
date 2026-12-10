@@ -82,7 +82,6 @@ _PROJECT_LABEL = "com.docker.compose.project"
 _SEP = "\t"
 _LIST_FORMAT = _SEP.join(("{{.ID}}", "{{.Names}}", "{{.State}}", f'{{{{.Label "{_PROJECT_LABEL}"}}}}',
                           f'{{{{.Label "{_WORKING_DIR_LABEL}"}}}}', f'{{{{.Label "{_ONEOFF_LABEL}"}}}}'))
-_DELETED_STATUS = "deleted"
 # ``docker stats`` is read-only and served by the daemon from the container's cgroup, so the same call works on a
 # native Linux daemon and on Docker Desktop (whose VM cgroup filesystem is not reachable from the host).
 _STATS_USAGE_FORMAT = "{{.MemUsage}}"

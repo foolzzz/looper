@@ -779,20 +779,243 @@ def test_abandoned_handoff_is_cleared_without_another_launch():
     assert dsh_key_handoff._TTL_SEC - 1 <= elapsed <= dsh_key_handoff._TTL_SEC + 2
 
 
-def test_dsh_key_handoff_left_behind_is_cleared_between_tests(tmp_path):
-    """A test that inspects a tool-less DSH environment or arms a handoff without spawning never leaks it to the next test."""
-    from tests.conftest import clear_dsh_key_handoff
+def _fail(ok: bool, message: str) -> None:
+    if not ok:
+        raise AssertionError(message)
 
+
+def _refuse_launches(monkeypatch: pytest.MonkeyPatch, reason: str) -> str:
+    monkeypatch.setattr(proc_tree, "_spawns_fenced", False)
+    monkeypatch.setattr(proc_tree, "_lease_uncertain", False)
+    if reason == "lost":
+        proc_tree.fence_spawns()
+        return "lost its lock"
+    proc_tree.set_lease_uncertain(True)
+    return "lock is uncertain"
+
+
+def _advisor(tmp_path: Path):
+    key = "DUMMY-DSH-KEY-" + secrets.token_hex(8)
+    return _with_key(_tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR), key)
+
+
+def _drop_taken(env: dict) -> None:
+    try:
+        _child, fd = dsh_key_handoff.take(env)
+    except RuntimeError:
+        return
+    if fd is not None:
+        os.close(fd)
+
+
+def test_dsh_key_handoff_left_behind_is_cleared_between_tests(tmp_path, request):
+    """A tool-less environment or an armed handoff must not reach the next test.
+
+    This test does not clear the handoff. The autouse fixture's teardown does, and the check runs on that
+    teardown boundary. Removing the fixture's autouse leaves the handoff armed and fails the test.
+    """
     launch_env = _tool_less(tmp_path, AgentType.ADVISOR, Access.ADVISOR).environment()
     direct_env = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-leftover")
     tokens = (launch_env[dsh_key_handoff.HANDOFF], direct_env[dsh_key_handoff.HANDOFF])
     timers = [dsh_key_handoff._timers[token] for token in tokens]
-    assert all(token in dsh_key_handoff._keys for token in tokens)
-    assert all(not timer.finished.is_set() for timer in timers)
-    clear_dsh_key_handoff()
-    assert dsh_key_handoff._keys == {}
-    assert dsh_key_handoff._timers == {}
-    assert all(timer.finished.is_set() for timer in timers)
-    for env in (launch_env, direct_env):
-        with pytest.raises(RuntimeError, match="not registered"):
-            dsh_key_handoff.take(env)
+    _fail(len(dsh_key_handoff._keys) == 2 and len(dsh_key_handoff._timers) == 2, "the handoff was not armed")
+    _fail(all(not timer.finished.is_set() for timer in timers), "the handoff timer was already finished")
+    request.node._dsh_handoff_leftover = {"envs": (launch_env, direct_env), "timers": timers}
+
+
+@pytest.mark.parametrize("reason", ["lost", "uncertain"])
+def test_refused_spawn_drops_the_provider_key_before_the_timer(tmp_path, monkeypatch, reason):
+    """Lost lock and an uncertain lease refuse the launch before take, and the handoff is already gone."""
+    launch = _advisor(tmp_path)
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+    env = launch.environment()
+    token = env[dsh_key_handoff.HANDOFF]
+    timer = dsh_key_handoff._timers[token]
+    match = _refuse_launches(monkeypatch, reason)
+
+    async def refused():
+        with pytest.raises(RuntimeError, match=match):
+            await proc_tree.spawn(sys.executable, "-c", "pass", env=env)
+
+    asyncio.run(refused())
+    _fail(token not in dsh_key_handoff._keys, "the refused launch left its handoff armed")
+    _fail(token not in dsh_key_handoff._timers, "the refused launch left its handoff timer")
+    _fail(timer.finished.is_set(), "the refused launch did not cancel its handoff timer")
+    _fail(len(dsh_key_handoff._keys) == 1, "the refused launch dropped another handoff")
+    dsh_key_handoff._expire(token)
+    _fail(len(dsh_key_handoff._keys) == 1, "a later timer callback changed another handoff")
+    _fail(other[dsh_key_handoff.HANDOFF] in dsh_key_handoff._keys, "the other handoff was not kept")
+    _drop_taken(other)
+    _fail(not dsh_key_handoff._keys and not dsh_key_handoff._timers, "the handoff table was not empty")
+    with pytest.raises(RuntimeError, match="not registered"):
+        dsh_key_handoff.take(env)
+
+
+@pytest.mark.parametrize("reason", ["lost", "uncertain"])
+def test_refused_advisor_run_drops_the_provider_key_before_the_timer(tmp_path, monkeypatch, reason):
+    """The advisor run registers the handoff and the real refusal drops it before the timer."""
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.single_run import run_once
+
+    launch = _advisor(tmp_path)
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+    captured: dict[str, dict] = {}
+    real = type(launch).environment
+
+    def capture(self):
+        env = real(self)
+        captured["env"] = env
+        return env
+
+    # Launch is frozen, so the wrapper lives on the class for this test only.
+    monkeypatch.setattr(type(launch), "environment", capture)
+    match = _refuse_launches(monkeypatch, reason)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    command = [sys.executable, "-c", "pass"]
+
+    async def refused():
+        recorder = ClaudeRunRecorder(
+            agent_id="advisor", task_id=None, command=command, cwd=str(cwd),
+            input_text="probe", launch=launch,
+        )
+        with pytest.raises(RuntimeError, match=match):
+            await run_once(recorder, command, cwd=str(cwd), prompt="probe", launch=launch,
+                           timeout=5, what="the advisor", label="advisor")
+
+    asyncio.run(refused())
+    env = captured["env"]
+    token = env[dsh_key_handoff.HANDOFF]
+    _fail(token not in dsh_key_handoff._keys, "the refused advisor run left its handoff armed")
+    _fail(len(dsh_key_handoff._keys) == 1, "the refused advisor run dropped another handoff")
+    dsh_key_handoff._expire(token)
+    _fail(other[dsh_key_handoff.HANDOFF] in dsh_key_handoff._keys, "a later timer callback changed another handoff")
+    _drop_taken(other)
+    with pytest.raises(RuntimeError, match="not registered"):
+        dsh_key_handoff.take(env)
+
+
+def test_exception_before_take_drops_the_provider_key(tmp_path, monkeypatch):
+    """An exception inside the launch, before take consumes the key, drops that handoff."""
+    def fail_take(_env):
+        raise RuntimeError("before take")
+
+    monkeypatch.setattr(dsh_key_handoff, "take", fail_take)
+    launch = _advisor(tmp_path)
+    env = launch.environment()
+    token = env[dsh_key_handoff.HANDOFF]
+
+    async def refused():
+        with pytest.raises(RuntimeError, match="before take"):
+            await proc_tree.spawn(sys.executable, "-c", "pass", env=env)
+
+    asyncio.run(refused())
+    _fail(token not in dsh_key_handoff._keys, "the failed launch left its handoff armed")
+    _fail(token not in dsh_key_handoff._timers, "the failed launch left its handoff timer")
+    dsh_key_handoff._expire(token)
+    _fail(not dsh_key_handoff._keys, "a later timer callback restored the handoff")
+
+
+def test_exception_after_registration_drops_the_provider_key(tmp_path, monkeypatch):
+    """An exception after the advisor run registers the key, and before spawn takes it, drops that handoff."""
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.single_run import run_once
+
+    async def fail_spawn(*_args, **_kwargs):
+        raise RuntimeError("before the process")
+
+    monkeypatch.setattr(proc_tree, "spawn", fail_spawn)
+    launch = _advisor(tmp_path)
+    captured: dict[str, dict] = {}
+    real = type(launch).environment
+
+    def capture(self):
+        env = real(self)
+        captured["env"] = env
+        return env
+
+    # Launch is frozen, so the wrapper lives on the class for this test only.
+    monkeypatch.setattr(type(launch), "environment", capture)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    command = [sys.executable, "-c", "pass"]
+
+    async def refused():
+        recorder = ClaudeRunRecorder(
+            agent_id="advisor", task_id=None, command=command, cwd=str(cwd),
+            input_text="probe", launch=launch,
+        )
+        with pytest.raises(RuntimeError, match="before the process"):
+            await run_once(recorder, command, cwd=str(cwd), prompt="probe", launch=launch,
+                           timeout=5, what="the advisor", label="advisor")
+
+    asyncio.run(refused())
+    token = captured["env"][dsh_key_handoff.HANDOFF]
+    _fail(token not in dsh_key_handoff._keys, "the failed advisor run left its handoff armed")
+    dsh_key_handoff._expire(token)
+    _fail(not dsh_key_handoff._keys, "a later timer callback restored the handoff")
+
+
+def test_timer_start_failure_drops_the_provider_key(monkeypatch):
+    """A timer that does not start leaves neither the key nor the timer, and the error propagates."""
+    import threading
+
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+
+    def fail_start(self):
+        raise RuntimeError("timer did not start")
+
+    monkeypatch.setattr(threading.Timer, "start", fail_start)
+    with pytest.raises(RuntimeError, match="timer did not start"):
+        dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-timer")
+    other_token = other[dsh_key_handoff.HANDOFF]
+    _fail(set(dsh_key_handoff._keys) == {other_token}, "a timer that did not start left its key registered")
+    _fail(set(dsh_key_handoff._timers) == {other_token}, "a timer that did not start left its timer registered")
+    _drop_taken(other)
+
+
+def test_oserror_while_preparing_the_environment_is_a_recorded_start_failure(tmp_path, monkeypatch):
+    """An OSError while preparing the launch environment is a recorded StartFailed and leaves no key."""
+    import threading
+
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.single_run import StartFailed, run_once
+
+    other = dsh_key_handoff.arm({}, "DUMMY-DSH-KEY-other")
+    launch = _advisor(tmp_path)
+
+    def fail_start(self):
+        raise OSError("environment preparation failed")
+
+    monkeypatch.setattr(threading.Timer, "start", fail_start)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    command = [sys.executable, "-c", "pass"]
+    recorder = ClaudeRunRecorder(
+        agent_id="advisor", task_id=None, command=command, cwd=str(cwd),
+        input_text="probe", launch=launch,
+    )
+
+    async def prepare():
+        await run_once(recorder, command, cwd=str(cwd), prompt="probe", launch=launch,
+                       timeout=5, what="the advisor", label="advisor")
+
+    raised: BaseException | None = None
+    try:
+        asyncio.run(prepare())
+    except BaseException as exc:
+        raised = exc
+    problems: list[str] = []
+    if not isinstance(raised, StartFailed):
+        problems.append("an OSError while preparing the environment was not a StartFailed")
+    elif "environment preparation failed" not in str(raised):
+        problems.append("StartFailed lost the environment preparation error")
+    if recorder._finished_status != "failed":
+        problems.append("the start failure was not recorded")
+    other_token = other[dsh_key_handoff.HANDOFF]
+    if set(dsh_key_handoff._keys) != {other_token}:
+        problems.append("environment preparation left a key registered")
+    if set(dsh_key_handoff._timers) != {other_token}:
+        problems.append("environment preparation left a timer registered")
+    _fail(not problems, "; ".join(problems))
+    _drop_taken(other)

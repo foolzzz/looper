@@ -11,7 +11,7 @@ import pytest
 from looper.agents.run_usage import Usage
 from looper.agents.runtimes.pricing import ModelPrice, usage_event
 from looper.agents.runtimes.runner import protocol as p
-from looper.agents.runtimes.runner.bridge import RpcFailure
+from looper.agents.runtimes.runner.bridge import ConnectionLost, RpcFailure
 from looper.agents.runtimes.runner.turn import RunnerTurn
 import runner_pipe_support
 from runner_pipe_support import send
@@ -1456,4 +1456,43 @@ def test_cancelled_health_accepts_only_its_correlated_late_reply(monkeypatch):
                 while not failures:
                     await asyncio.sleep(0.01)
             assert not bridge._abandoned_controls
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_cancelled_request_and_unawaited_settled_leave_no_unretrieved_connection_lost():
+    import gc
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+        try:
+            async with connection() as (bridge, reader, writer, _failures):
+                pending = asyncio.create_task(bridge.health())
+                await p.read_frame(reader)
+                # Fail the pending future with ConnectionLost in the same loop turn as caller cancellation:
+                # the shield wrapper finishes with ConnectionLost while the waiter wakes up with CancelledError.
+                bridge._fail(ConnectionLost("runner-exited: connection closed"))
+                pending.cancel()
+                with pytest.raises((asyncio.CancelledError, ConnectionLost)):
+                    await pending
+                await bridge.close()
+            # Also verify an unawaited entry.settled that fails with ConnectionLost is retrieved.
+            async with connection() as (bridge, reader, writer, _failures):
+                class FailingFinish(Turn):
+                    def finish(self, settled):
+                        raise RuntimeError("finish boom")
+
+                _, _, beginning, prompt = await open_turn(bridge, reader, writer, FailingFinish())
+                await accept(writer, prompt)
+                await beginning
+                await bridge.close()
+            gc.collect()
+            await asyncio.sleep(0)
+            gc.collect()
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(previous)
+
     asyncio.run(asyncio.wait_for(exercise(), 5))

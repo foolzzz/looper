@@ -5,9 +5,11 @@ import { Switch } from "@/components/ui/switch";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import { fetchManagers, type ManagerInfo } from "@/lib/api";
 import {
-  deleteChatBinding, fetchChannelChats, fetchChatBindings, putChatBinding, setBoundChatsOnly,
-  type Binding, type ChannelChats, type SeenChat,
+  ChatBindingConfirmation, confirmChatBinding, deleteChatBinding, fetchChannelChats, fetchChatBindings,
+  putChatBinding, setBoundChatsOnly,
+  type Binding, type ChannelChats, type PoolAccessScope, type PoolManagerInput, type SeenChat,
 } from "@/lib/chat-bindings-api";
+import type { V1PendingConfirmation } from "@/lib/v1";
 
 type Props = { channelId: string; botManagerId: string; botManagerName?: string };
 type Snapshot = { pages: ChannelChats[]; bindings: Binding[]; managers: ManagerInfo[] };
@@ -32,6 +34,9 @@ function ChatBindings({ channelId, botManagerId, botManagerName }: Props) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [confirmations, setConfirmations] = useState<Record<string, V1PendingConfirmation>>({});
+  const [poolDrafts, setPoolDrafts] = useState<Record<string, { managerId: string; accessScope: PoolAccessScope }>>({});
+  const [addingPool, setAddingPool] = useState<Record<string, boolean>>({});
   const [pending, setPending] = useState<Set<string>>(new Set());
   const alive = useRef(false);
   const generation = useRef(0);
@@ -95,15 +100,27 @@ function ChatBindings({ channelId, botManagerId, botManagerName }: Props) {
     writes.current.add(key);
     setPending(new Set(writes.current));
     setErrors((old) => ({ ...old, [key]: "" }));
+    setConfirmations((old) => {
+      if (!(key in old)) return old;
+      const next = { ...old };
+      delete next[key];
+      return next;
+    });
     invalidate();
     setLoading(false);
+    let needsConfirmation = false;
     try {
       await action();
     } catch (error) {
       if (!alive.current) return;
-      setErrors((old) => ({ ...old, [key]: failure(error) }));
+      if (error instanceof ChatBindingConfirmation) {
+        needsConfirmation = true;
+        setConfirmations((old) => ({ ...old, [key]: error.confirmation }));
+      } else {
+        setErrors((old) => ({ ...old, [key]: failure(error) }));
+      }
     } finally {
-      if (alive.current) {
+      if (alive.current && !needsConfirmation) {
         // Even a refused write may supersede an earlier successful write's
         // readback. Confirm all server state while preserving the write error.
         await load();
@@ -143,6 +160,7 @@ function ChatBindings({ channelId, botManagerId, botManagerName }: Props) {
       <p className="text-xs text-muted-foreground">
         Chat observation starts after this upgrade; earlier chats may be missing. Bindings and Only bound chats apply immediately,
         to future messages. Already admitted turns and tasks keep their Manager. Sender allowlists apply unless the chat is open to everyone. Lark group @-mentions still apply.
+        Binding a group to the default Manager gives non-operator members chat-only access (no Looper tools unless a legacy scope is selected); unbound default-Manager groups keep legacy any-audience tool access.
       </p>
       {loading && <p role="status" className="text-xs text-muted-foreground">Loading chats…</p>}
       {loadError && <p role="alert" className="text-xs text-destructive">{loadError} Refresh chats to retry or confirm server state.</p>}
@@ -186,6 +204,153 @@ function ChatBindings({ channelId, botManagerId, botManagerName }: Props) {
                 {target && !snapshot.managers.some((m) => m.id === target.manager_id) && <option value={target.manager_id} disabled>{target.manager_name} (unavailable)</option>}
                 {snapshot.managers.map((manager) => <option key={manager.id} value={manager.id}>{manager.name}{manager.enabled ? "" : " (off)"}</option>)}
               </select>
+              {target && (() => {
+                const pool = target.pool_managers ?? [];
+                const usedIds = new Set([target.manager_id, ...pool.map((pm) => pm.manager_id)]);
+                const available = snapshot.managers.filter((m) => !usedIds.has(m.id));
+                const draft = poolDrafts[key] ?? { managerId: available[0]?.id ?? "", accessScope: "all_admitted" as PoolAccessScope };
+                const selectedManagerId = available.some((m) => m.id === draft.managerId)
+                  ? draft.managerId
+                  : (available[0]?.id ?? "");
+                const toInputs = (list: typeof pool): PoolManagerInput[] =>
+                  list.map((pm) => ({ manager_id: pm.manager_id, access_scope: pm.access_scope, priority: pm.priority }));
+                return (
+                  <div className="space-y-2 rounded-md border border-border/70 bg-muted/20 p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium">Additional Managers (capability pool)</span>
+                      <span className="text-[11px] text-muted-foreground">{pool.length} / 7</span>
+                    </div>
+                    {pool.length > 0 && (
+                      <ul className="space-y-1">
+                        {pool.map((pm) => (
+                          <li key={pm.manager_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <span>{pm.manager_name}{pm.manager_deleted ? " (unavailable)" : pm.manager_enabled ? "" : " (off)"}</span>
+                              <Badge variant={pm.access_scope === "operator_only" ? "warning" : "default"}>
+                                {pm.access_scope === "operator_only" ? "Operator only" : "All admitted"}
+                              </Badge>
+                            </span>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={pending.has(key)}
+                              onClick={() => {
+                                const nextPool = toInputs(pool.filter((item) => item.manager_id !== pm.manager_id));
+                                void mutate(key, () => putChatBinding(channelId, chat.chat_id, target.manager_id, undefined, undefined, nextPool));
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {available.length > 0 && pool.length < 7 && (
+                      addingPool[key] ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Add Manager to ${name}`}
+                            className={`${SELECT} w-auto min-w-[10rem]`}
+                            value={selectedManagerId}
+                            disabled={pending.has(key)}
+                            onChange={(event) => setPoolDrafts((old) => ({
+                              ...old,
+                              [key]: { managerId: event.target.value, accessScope: draft.accessScope },
+                            }))}
+                          >
+                            {available.map((manager) => (
+                              <option key={manager.id} value={manager.id}>
+                                {manager.name}{manager.enabled ? "" : " (off)"}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            aria-label={`Access for additional Manager in ${name}`}
+                            className={`${SELECT} w-auto`}
+                            value={draft.accessScope}
+                            disabled={pending.has(key)}
+                            onChange={(event) => setPoolDrafts((old) => ({
+                              ...old,
+                              [key]: { managerId: selectedManagerId, accessScope: event.target.value as PoolAccessScope },
+                            }))}
+                          >
+                            <option value="all_admitted">All admitted</option>
+                            <option value="operator_only">Operator only</option>
+                          </select>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={pending.has(key) || !selectedManagerId}
+                            onClick={() => {
+                              if (!selectedManagerId) return;
+                              const nextPool: PoolManagerInput[] = [
+                                ...toInputs(pool),
+                                { manager_id: selectedManagerId, access_scope: draft.accessScope },
+                              ];
+                              setAddingPool((old) => ({ ...old, [key]: false }));
+                              void mutate(key, () => putChatBinding(channelId, chat.chat_id, target.manager_id, undefined, undefined, nextPool));
+                            }}
+                          >
+                            Add
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={pending.has(key)}
+                            onClick={() => setAddingPool((old) => ({ ...old, [key]: false }))}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={pending.has(key)}
+                          onClick={() => setAddingPool((old) => ({ ...old, [key]: true }))}
+                        >
+                          Add Manager
+                        </Button>
+                      )
+                    )}
+                  </div>
+                );
+              })()}
+              {confirmations[key] && (
+                <div role="alert" className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5 text-xs">
+                  <p>{confirmations[key].impact}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={pending.has(key)}
+                      onClick={() => {
+                        const pendingConfirmation = confirmations[key];
+                        void mutate(key, () => confirmChatBinding(pendingConfirmation));
+                      }}
+                    >
+                      Confirm
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pending.has(key)}
+                      onClick={() => setConfirmations((old) => {
+                        const next = { ...old };
+                        delete next[key];
+                        return next;
+                      })}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
               {target && <p className="text-xs text-muted-foreground">Binding this chat to another Manager clears its extra senders and resets its policy to listed senders; edit them in Settings → Managers.</p>}
               {policy && <p className="text-xs text-muted-foreground">Unbinding silences this chat while Only bound chats is on.</p>}
               {errors[key] && <p role="alert" className="text-xs text-destructive">{errors[key]}</p>}

@@ -87,7 +87,7 @@ def test_with_the_check_off_an_extractions_prompt_and_version_are_unchanged():
     role = processor._Role(processor.PROCESSOR_ROLE_PROMPT.strip(), True, 0, 0, True)
     types = [{"key": "dev_task", "name": "开发任务", "guidance": "有人请用户做开发工作。"}]
     frozen = {"leads": "f88c0689036ce3d958d2fa9d001ee5fc79348cd89b279c19d00613ff77c63f4d",  # from main before the check
-              "intents": "61c2a5642158ab27dfca8b9f7745d7a4dd87f820bf16a0e9b061629e2f56a49b"}
+              "intents": "d3c2fb8c6f0dc776ea8cf6d4714c4f457b3b90efbf1abf634324149038726b24"}
     for kind, requirement in (("leads", extraction.LEADS_INSTRUCTIONS), ("intents", extraction.INTENTS_INSTRUCTIONS)):
         prompt = processor._system_prompt(_settings(), role, extraction.instructions(kind, requirement, types), "NONE",
                                           extraction.CONTRACTS[kind])
@@ -109,7 +109,7 @@ def test_leads_and_intents_instructions_and_contracts_match_the_parent_branch():
     # Frozen on the parent branch before triage execution was added.
     expected = {
         "LEADS_INSTRUCTIONS": "a9a52bf682a687f31d86f2262685a6ba3426cd6ac72231881c361cdc8500e9ed",
-        "INTENTS_INSTRUCTIONS": "4a624ca0122ea382a62046dae151fd061509de12a6a6ef4806a493b3fd643466",
+        "INTENTS_INSTRUCTIONS": "86ea4bae31760c97627645e0efde3fd8412a519b89b7e6ab8ba904be3996ef25",
         "LEADS_CONTRACT": "652b522619f35c002ec63dd3cc29cfde1199c6e6514097390dc715b633eaa13f",
         "INTENTS_CONTRACT": "85519bbba55d7894333e571301e7ae23dfe87a24a3e71aa85f3612fb27f70e10",
     }

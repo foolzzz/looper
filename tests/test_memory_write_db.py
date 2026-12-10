@@ -229,7 +229,7 @@ def test_cleanup_timeout_after_merge_is_still_written_and_later_reaped(monkeypat
     run_db(check, monkeypatch, timeout=40)
 
 
-def test_source_deletion_waits_for_write_then_purges_written_metadata(monkeypatch, tmp_path):
+def test_source_deletion_does_not_block_on_git_and_reconciles_cleanly(monkeypatch, tmp_path):
     repo = repo_at(tmp_path)
     entered, release = threading.Event(), threading.Event()
     real_write = writer._write
@@ -242,20 +242,91 @@ def test_source_deletion_waits_for_write_then_purges_written_metadata(monkeypatc
     async def check(pool):
         cid = await setup(pool, repo, tmp_path)
         source = await pool.fetchval("SELECT manager_action_id FROM memory_candidate_sources WHERE candidate_id=$1", cid)
+        before_head = git(repo, "rev-parse", "HEAD")
         monkeypatch.setattr(writer, "_write", paused_write)
         task = asyncio.create_task(writer.MemoryWriteService(tmp_path / "runtime", db=pool).run_once())
         try:
             assert await asyncio.to_thread(entered.wait, 10)
-            deletion = asyncio.create_task(pool.execute("DELETE FROM manager_actions WHERE id=$1", source))
-            await asyncio.sleep(.05)
-            assert not deletion.done()
+            # Git runs outside any PostgreSQL transaction, so concurrent source deletion completes without blocking.
+            await asyncio.wait_for(pool.execute("DELETE FROM manager_actions WHERE id=$1", source), 5)
         finally:
             release.set()
         assert await task
-        await deletion
+        assert await store.get(cid, db=pool) is None
+        assert git(repo, "rev-parse", "HEAD") == before_head
+        assert not (repo / sup.NOTE["path"]).exists()
+        assert git(repo, "branch", "--list", "looper/memory/*") == ""
+        assert len(git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_source_deletion_mid_worktree_aborts_before_git_fast_forward(monkeypatch, tmp_path):
+    repo = repo_at(tmp_path)
+    committed, deleted = threading.Event(), threading.Event()
+    real_git = vault._git
+
+    def pause_after_worktree_commit(root, *args):
+        result = real_git(root, *args)
+        if "commit" in args and root != repo and not committed.is_set():
+            committed.set()
+            assert deleted.wait(10)
+        return result
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        source = await pool.fetchval("SELECT manager_action_id FROM memory_candidate_sources WHERE candidate_id=$1", cid)
+        before_head = git(repo, "rev-parse", "HEAD")
+        monkeypatch.setattr(vault, "_git", pause_after_worktree_commit)
+        task = asyncio.create_task(writer.MemoryWriteService(tmp_path / "runtime", db=pool).run_once())
+        try:
+            assert await asyncio.to_thread(committed.wait, 10)
+            await asyncio.wait_for(pool.execute("DELETE FROM manager_actions WHERE id=$1", source), 5)
+        finally:
+            deleted.set()
+        assert await task
+        assert await store.get(cid, db=pool) is None
+        assert git(repo, "rev-parse", "HEAD") == before_head
+        assert not (repo / sup.NOTE["path"]).exists()
+        assert git(repo, "branch", "--list", "looper/memory/*") == ""
+        assert len(git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_writeback_timeout_after_git_commit_recovers_on_next_pass(monkeypatch, tmp_path):
+    repo = repo_at(tmp_path)
+
+    async def check(pool):
+        await sup.configure_write(repo, pool)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        # Prime _reconciled as in a running server after startup.
+        assert not await service.run_once()
+        assert str(repo) in service._reconciled
+
+        cid = await setup(pool, repo, tmp_path)
+        before_head = git(repo, "rev-parse", "HEAD")
+        real_finish = writer.MemoryWriteService._finish
+        fail_once = [True]
+
+        async def flaky_finish(self, conn, row, commit):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise TimeoutError("simulated post-git writeback timeout")
+            return await real_finish(self, conn, row, commit)
+
+        monkeypatch.setattr(writer.MemoryWriteService, "_finish", flaky_finish)
+        with pytest.raises(TimeoutError):
+            await service.run_once()
+        committed_head = git(repo, "rev-parse", "HEAD")
+        assert committed_head != before_head
+        assert (await store.get(cid, db=pool))["candidate"]["state"] == "writing"
+        assert str(repo) not in service._reconciled
+
+        # Next pass on the same service reconciles the committed write instead of stranding `writing`.
+        assert not await service.run_once()
         row = (await store.get(cid, db=pool))["candidate"]
-        assert row["state"] == "written" and row["purged_at"] is not None
-        assert row["statement"] == "" and (repo / sup.NOTE["path"]).exists()
+        assert row["state"] == "written" and row["commit_sha"] == committed_head
+        assert git(repo, "rev-parse", "HEAD") == committed_head
+        assert len(git(repo, "log", "--format=%s").splitlines()) == 2
     run_db(check, monkeypatch, timeout=40)
 
 
@@ -496,4 +567,176 @@ def test_blocked_merge_keeps_memory_attempt_and_operator_attention_through_clean
         assert worktree.exists() and git(repo, 'rev-parse', branch) == notices[0]['commit']
         assert (repo / sup.NOTE['path']).read_text() == 'operator uncommitted note\n'
         assert git(repo, 'stash', 'list') == ''
+    run_db(check, monkeypatch, timeout=40)
+
+
+def test_still_writing_timeout_cancels_future_and_raises_retryable_timeout(monkeypatch, tmp_path):
+    repo = repo_at(tmp_path)
+    monkeypatch.setattr(writer, "STILL_WRITING_TIMEOUT_SECONDS", 0.05)
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        cancelled = asyncio.Event()
+        real_write = writer._write
+        in_still_writing = False
+
+        def hanging_write(cfg, st, found, r, runtime_root, still_writing=None):
+            nonlocal in_still_writing
+            assert still_writing is not None
+            in_still_writing = True
+            try:
+                still_writing()
+            finally:
+                in_still_writing = False
+            return real_write(cfg, st, found, r, runtime_root, still_writing)
+
+        class _SlowConn:
+            async def fetchrow(self, *_args, **_kwargs):
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+        real_db_conn = writer._db_conn
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def slow_on_check(db):
+            if in_still_writing:
+                yield _SlowConn()
+            else:
+                async with real_db_conn(db) as conn:
+                    yield conn
+
+        monkeypatch.setattr(writer, "_write", hanging_write)
+        monkeypatch.setattr(writer, "_db_conn", slow_on_check)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        with pytest.raises(TimeoutError):
+            await service.run_once()
+        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+        # Candidate stays in writing for reconcile rather than being misclassified as blocked/vault_problem.
+        row = (await store.get(cid, db=pool))["candidate"]
+        assert row["state"] == "writing"
+
+    run_db(check, monkeypatch, timeout=30)
+
+
+def test_deleted_candidate_after_commit_records_operator_attention_with_sha(monkeypatch, tmp_path):
+    from looper.agents import attention, vault_commit_attention
+
+    repo = repo_at(tmp_path)
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        real_write = writer._write
+        landed: dict[str, str] = {}
+
+        def delete_after_commit(cfg, st, found, r, runtime_root, still_writing=None):
+            commit = real_write(cfg, st, found, r, runtime_root, still_writing)
+            assert commit is not None
+            landed["commit"] = commit
+            return commit
+
+        monkeypatch.setattr(writer, "_write", delete_after_commit)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        orig_candidate = service._candidate
+        entered = 0
+
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def delete_before_tx2(conn, candidate_id):
+            nonlocal entered
+            entered += 1
+            if entered == 2:
+                await conn.execute("DELETE FROM memory_candidates WHERE id = $1", candidate_id)
+            async with orig_candidate(conn, candidate_id) as found:
+                yield found
+
+        monkeypatch.setattr(service, "_candidate", delete_before_tx2)
+        await service.run_once()
+        assert landed["commit"] == git(repo, "rev-parse", "HEAD")
+        notices = await vault_commit_attention.pending(db=pool)
+        assert len(notices) == 1
+        assert notices[0]["commit"] == landed["commit"]
+        assert model.format_id(cid) in notices[0]["reason"]
+        assert notices[0]["orphaned"] is True
+        items, total = await attention._vault_commits(None)
+        assert total == 1 and items[0]["facts"]["commit"] == landed["commit"]
+        rendered = attention.summary_text({"total": total, "sections": [{"kind": "vault_commits", "state": "ok",
+                                                                         "count": total, "items": items}]})
+        assert landed["commit"] in rendered
+
+    run_db(check, monkeypatch, timeout=40)
+
+
+@pytest.mark.parametrize("path", ["attempt-identity-mismatch", "reconcile-deleted"])
+def test_orphaned_commit_attention_recorded_on_identity_mismatch_and_reconcile_delete(monkeypatch, tmp_path, path):
+    from contextlib import asynccontextmanager
+    from looper.agents import vault_commit_attention
+
+    repo = repo_at(tmp_path)
+
+    async def check(pool):
+        cid = await setup(pool, repo, tmp_path)
+        service = writer.MemoryWriteService(tmp_path / "runtime", db=pool)
+        if path == "attempt-identity-mismatch":
+            real_write = writer._write
+            landed: dict[str, str] = {}
+
+            def capture_write(cfg, st, found, r, runtime_root, still_writing=None):
+                commit = real_write(cfg, st, found, r, runtime_root, still_writing)
+                assert commit is not None
+                landed["commit"] = commit
+                return commit
+
+            monkeypatch.setattr(writer, "_write", capture_write)
+            orig_candidate = service._candidate
+            entered = 0
+
+            @asynccontextmanager
+            async def bump_identity_before_tx2(conn, candidate_id):
+                nonlocal entered
+                entered += 1
+                if entered == 2:
+                    await conn.execute("UPDATE memory_candidates SET attempts = attempts + 1 WHERE id = $1",
+                                       candidate_id)
+                async with orig_candidate(conn, candidate_id) as found:
+                    yield found
+
+            monkeypatch.setattr(service, "_candidate", bump_identity_before_tx2)
+            await service.run_once()
+            expected_commit = landed["commit"]
+        else:
+            row = await sup.move(pool, cid, "writing", "claim")
+            settings, _ = await memory_settings.load(pool)
+            config, _ = await vault.load()
+            found = await store.get(cid, db=pool)
+            found["confirmation"] = dict(await pool.fetchrow(
+                "SELECT * FROM memory_candidate_events WHERE id = $1", row["confirmed_event_id"]))
+            expected_commit = await asyncio.to_thread(writer._write, config, settings, found, repo, tmp_path / "runtime")
+            assert expected_commit is not None
+            orig_candidate = service._candidate
+            entered = 0
+
+            @asynccontextmanager
+            async def delete_before_reconcile_tx2(conn, candidate_id):
+                nonlocal entered
+                entered += 1
+                if entered == 2:
+                    await conn.execute("DELETE FROM memory_candidates WHERE id = $1", candidate_id)
+                async with orig_candidate(conn, candidate_id) as snapshot:
+                    yield snapshot
+
+            monkeypatch.setattr(service, "_candidate", delete_before_reconcile_tx2)
+            await service.reconcile()
+
+        notices = await vault_commit_attention.pending(db=pool)
+        assert len(notices) == 1
+        assert notices[0]["commit"] == expected_commit
+        assert notices[0]["orphaned"] is True
+        assert model.format_id(cid) in notices[0]["reason"]
+
     run_db(check, monkeypatch, timeout=40)

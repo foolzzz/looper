@@ -147,3 +147,44 @@ def test_upgrade_backfills_possible_delivery_conservatively(monkeypatch):
         await connection.ensure_schema(pool)
         assert await pool.fetchval("SELECT count(*) FROM schema_migrations WHERE name='channel_outbox'") == 1
     run_db(check, monkeypatch)
+
+
+def test_reopen_transient_notice_is_bounded_and_selective(monkeypatch):
+    from looper.db import channel_outbox as db
+
+    async def check(pool):
+        # 1. Provably unsent transient notice reopens up to max_reopens times, then stays failed.
+        notice = await db.insert_or_get({**row('notice-transient'), 'source': 'notice'})
+        for expected_reopen in range(1, 4):
+            await db.mark_failed(notice['id'], 'transient', 'connect failed', clear_possible=True)
+            reopened = await db.reopen_transient_notice(notice['id'], max_reopens=3)
+            assert reopened['state'] == 'pending'
+            assert reopened['reopen_count'] == expected_reopen
+            assert reopened['attempts'] == 0
+        await db.mark_failed(notice['id'], 'transient', 'still unreachable', clear_possible=True)
+        capped = await db.reopen_transient_notice(notice['id'], max_reopens=3)
+        assert capped['state'] == 'failed' and capped['reopen_count'] == 3
+
+        # 2. Never reopens answers, sent/uncertain rows, rejected rows, or rows with first_possible_at set.
+        answer_row = await db.insert_or_get({**row('answer-transient'), 'source': 'answer'})
+        await db.mark_failed(answer_row['id'], 'transient', 'connect failed', clear_possible=True)
+        assert (await db.reopen_transient_notice(answer_row['id']))['state'] == 'failed'
+
+        possible_row = await db.insert_or_get({**row('notice-possible'), 'source': 'notice'})
+        await db.mark_sending(possible_row['id'])
+        await db.mark_attempted(possible_row['id'], datetime.now(timezone.utc))
+        await db.mark_failed(possible_row['id'], 'transient', 'late failure', clear_possible=False)
+        assert (await db.reopen_transient_notice(possible_row['id']))['state'] == 'failed'
+
+        uncertain_row = await db.insert_or_get({**row('notice-uncertain'), 'source': 'notice'})
+        await db.mark_uncertain(uncertain_row['id'], 'response lost')
+        assert (await db.reopen_transient_notice(uncertain_row['id']))['state'] == 'uncertain'
+
+        sent_row = await db.insert_or_get({**row('notice-sent'), 'source': 'notice'})
+        await db.mark_sent(sent_row['id'], 'm1')
+        assert (await db.reopen_transient_notice(sent_row['id']))['state'] == 'sent'
+
+        rejected_row = await db.insert_or_get({**row('notice-rejected'), 'source': 'notice'})
+        await db.mark_failed(rejected_row['id'], 'rejected', 'bad request', clear_possible=True)
+        assert (await db.reopen_transient_notice(rejected_row['id']))['state'] == 'failed'
+    run_db(check, monkeypatch)

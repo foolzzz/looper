@@ -106,23 +106,47 @@ describe("the dashboard keeps its place in the URL", () => {
     vi.useFakeTimers();
     await open("#tasks");
     const fetcher = vi.mocked(fetch);
-    const audited = ["project_admin/list", "ops/gates/list", "operator_chat/targets", "operator_chat/sessions", "tasks/page"];
-    for (const path of audited) {
+    const auditedTasks = ["project_admin/list", "ops/gates/list", "tasks/page"];
+    const auditedChat = ["operator_chat/targets", "operator_chat/sessions"];
+    for (const path of auditedTasks) {
       expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
+    }
+    // Inactive ChatPage on #tasks pauses chat conversation polling and session reads.
+    for (const path of ["operator_chat/sessions", "manager_session/get"]) {
+      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(false);
     }
     fetcher.mockClear();
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
     await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(fetcher.mock.calls.filter(([url]) => audited.some((path) => String(url).endsWith(path)))).toHaveLength(0);
+    expect(fetcher.mock.calls.filter(([url]) => auditedTasks.some((path) => String(url).endsWith(path)))).toHaveLength(0);
     await act(async () => {
       Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
       document.dispatchEvent(new Event("visibilitychange"));
       window.dispatchEvent(new Event("focus"));
     });
-    for (const path of audited) {
+    for (const path of auditedTasks) {
       expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
     }
     expect(fetcher.mock.calls.some(([url]) => String(url).endsWith("manager_session/get"))).toBe(false);
+
+    // Switching to #chat activates chat polling, which also pauses in a hidden tab and resumes on visible.
+    fetcher.mockClear();
+    await goto("#chat");
+    for (const path of auditedChat) {
+      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
+    }
+    fetcher.mockClear();
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(fetcher.mock.calls.filter(([url]) => auditedChat.some((path) => String(url).endsWith(path)))).toHaveLength(0);
+    await act(async () => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    for (const path of auditedChat) {
+      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
+    }
   });
 
   describe("a task's page", () => {

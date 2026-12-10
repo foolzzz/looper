@@ -280,6 +280,15 @@ async def has_source(step_id: str, source: str, *, pool: asyncpg.Pool | None = N
                                     "AND brief->>'source' = $2)", step_id, source))
 
 
+async def latest_ladder_consult(task_id: str, step_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
+    """The latest advisor consult started by the escalation ladder for ``step_id``."""
+    pool = pool or get_pool()
+    return _row(await pool.fetchrow(
+        "SELECT * FROM agent_spawns WHERE task_id = $1 AND step_id = $2 "
+        "AND kind = 'advisor' AND brief->>'source' = 'ladder' ORDER BY id DESC LIMIT 1",
+        task_id, step_id))
+
+
 async def asked(task_id: str, step_id: str | None, *, kind: str | None = None, evidence: str,
                 states: tuple[str, ...] = (), pool: asyncpg.Pool | None = None) -> bool:
     """Whether the task has a consult about ``step_id`` (None: the plan) asked with ``evidence``, of ``kind`` when

@@ -161,3 +161,15 @@ it("preserves pending binding policy and confirms only on explicit request in th
   expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ confirmation_id: "pending-example" });
   expect(fetcher.mock.calls[1][1].headers["X-Looper-Session"]).toBe(fetcher.mock.calls[0][1].headers["X-Looper-Session"]);
 });
+
+it("sends pool_managers only when supplied", async () => {
+  const fetcher = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => Response.json({ status: "ok", result: { binding } }));
+  vi.stubGlobal("fetch", fetcher);
+  await putChatBinding(binding.channel_id, binding.chat_id, binding.manager_id, undefined, undefined, [
+    { manager_id: "manager-qa", access_scope: "operator_only", priority: 50 },
+  ]);
+  const body = JSON.parse(String(fetcher.mock.calls[0][1]?.body));
+  expect(body.pool_managers).toEqual([{ manager_id: "manager-qa", access_scope: "operator_only", priority: 50 }]);
+  expect(body).not.toHaveProperty("allowed_senders");
+  expect(body).not.toHaveProperty("sender_policy");
+});

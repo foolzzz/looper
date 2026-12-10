@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.keeper import write_json
 from looper.agents.llmrec import STATE_FILE, TLS_ENV, LlmrecSkip, RouteFile, SkipReason
 from looper.agents.llmrec import control
@@ -28,7 +28,7 @@ def launch():
                                   base_url='https://model.example.invalid', api_key='test-key')
     profile = resolved_profile('test-agent', 'Test agent', RuntimeSpec('test-runtime', 'Claude Code', 'claude-code'),
                                provider, 'haiku')
-    return Launch(AgentSettings(profile=profile), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @pytest.mark.parametrize('enabled', [None, 'false', 'true'])
@@ -701,3 +701,50 @@ def test_resident_route_keeps_live_record_until_release(tmp_path, monkeypatch, l
         owner.release(12, end_route=False)
         route = RouteFile.read(path)
         assert route.record_id is None and route.last_record_id == 12
+
+
+def test_proxy_status_and_self_check_distinguish_unchecked_process_identity(tmp_path, monkeypatch, caplog):
+    import os
+    import subprocess
+    from looper.agents import api_v1, self_check
+    from looper.agents.llmrec import STATE_FILE
+
+    state_path = tmp_path / STATE_FILE
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({
+        'pid': os.getpid(), 'port': 43210, 'instance': 'inst-1', 'start_time': 'Fri Nov 13 04:05:06 2026',
+    }))
+
+    def denied(*args, **kwargs):
+        raise PermissionError(1, 'Operation not permitted', 'ps')
+
+    monkeypatch.setattr(subprocess, 'run', denied)
+    owner = control.ProxyControl(tmp_path, '', enabled=True)
+    monkeypatch.setattr(control, '_control', owner)
+    monkeypatch.setattr(self_check, '_llmrec_storage', AsyncMock(return_value=(0, 2048)))
+    try:
+        with caplog.at_level(logging.WARNING, logger=control.__name__):
+            status = asyncio.run(owner.status())
+        assert status['proxy']['state'] == 'unknown'
+        assert 'ps failed' in (status['proxy'].get('reason') or '')
+        assert 'Operation not permitted' in status['proxy']['reason']
+        api_v1.validate_arguments(
+            api_v1.find('POST', '/api/v1/llmrec_settings/get').result['properties']['proxy'],
+            status['proxy'],
+        )
+        assert any('process identity could not be checked' in r.message and 'Operation not permitted' in r.message
+                   for r in caplog.records)
+        check = asyncio.run(self_check.llmrec_check(proxy_status=status))
+        assert check.status == self_check.WARN
+        assert 'identity could not be checked' in check.detail
+        assert 'Operation not permitted' in check.detail
+        monkeypatch.setattr(self_check, '_translated_profile_rows', AsyncMock(return_value=[]))
+        from looper.db import system_settings
+        monkeypatch.setattr(system_settings, 'get_settings',
+                            AsyncMock(return_value={'gateway.enabled': 'true', 'gateway.port': '43210'}))
+        gw = asyncio.run(self_check.gateway_check(proxy_status=status))
+        assert gw.status == self_check.WARN
+        assert 'identity could not be checked' in gw.detail
+        assert 'Operation not permitted' in gw.detail
+    finally:
+        owner.release_state_file()

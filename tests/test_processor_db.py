@@ -119,9 +119,9 @@ def test_the_processor_runs_the_profile_of_its_last_layer_that_chooses_one(
         chosen = {"builtin": "claude-code/opus"}
         if "system" in layers:
             chosen["system"] = "system-default"
-            # The shared defaults serve the processor too: one that cannot run it is refused when it is saved.
-            with pytest.raises(agent_settings.SettingsError, match="cannot run processor"):
-                await agent_settings.update_system({"profile_id": await _tool_runtime_profile(pool)})
+            # Saving a non-no-tools profile on shared defaults succeeds with a typed warning for processor uses.
+            warned = await agent_settings.update_system({"profile_id": await _tool_runtime_profile(pool)})
+            assert warned["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
             await agent_settings.update_system({"profile_id": await _profile("system-default")})
         if "role" in layers:
             chosen["role"] = "processor-role"

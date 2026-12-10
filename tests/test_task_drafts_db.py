@@ -1,4 +1,8 @@
-"""Draft lifecycle, API boundaries and default-off compatibility on PostgreSQL."""
+"""Draft lifecycle, API boundaries and the explicit-off freeze on PostgreSQL.
+
+Work mode now defaults on when no setting row exists; the tests here pin the off behavior an installation keeps
+when it stores an explicit ``false``.
+"""
 
 import json
 from datetime import datetime
@@ -23,6 +27,7 @@ GOLDEN = Path(__file__).parent / "fixtures" / "work_mode_off.json"
 
 @pytest.fixture(autouse=True)
 def defaults(monkeypatch):
+    # Simulates an operator who explicitly turned work mode off; the read boundary is settings.enabled().
     monkeypatch.setattr(settings, "_enabled", False)
     monkeypatch.setattr(service, "_root", "")
 
@@ -38,6 +43,7 @@ async def draft(pool, tmp_path, **data):
 
 
 def test_create_draft_refused_when_off(monkeypatch, tmp_path):
+    """An explicit off (the fixture pins it) keeps the old 409 conflict and writes nothing."""
     op = api_v1.find("POST", "/api/v1/tasks/create_draft")
     assert op.operator_only and op.risk == "write" and op.level is ActionLevel.INSIDE
     async def check(pool):
@@ -47,6 +53,21 @@ def test_create_draft_refused_when_off(monkeypatch, tmp_path):
         assert status == 409 and body["error"]["code"] == "conflict"
         assert body["error"]["message"] == "work mode is off (tasks.conversations.enabled)"
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+    run_db(check, monkeypatch)
+
+
+def test_create_draft_allowed_with_no_setting_row(monkeypatch, tmp_path):
+    """With no stored row, load() applies the built-in default (on) and draft creation works."""
+    async def check(pool):
+        assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key=$1", settings.KEY) == 0
+        await settings.load()
+        assert settings.enabled() is True
+        owner = await project(pool, tmp_path)
+        async with v1_api(tmp_path, pool) as call:
+            status, body = await call("tasks.create_draft", {"project_id": owner["id"]})
+        assert status == 200, body
+        assert body["result"]["status"] == "draft"
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 1
     run_db(check, monkeypatch)
 
 
@@ -337,6 +358,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "attention.manager_ack_get", "attention.manager_ack_update",  # operator-only switch of the Manager's tools
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
+        # Model mode operations have no Manager tools.
+        "model_modes.list", "model_modes.get", "model_modes.create", "model_modes.update",
+        "model_modes.delete", "model_modes.copy", "model_modes.switch", "model_modes.save_current",
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
         "task_manager_direct_sandbox.get", "task_manager_direct_sandbox.update",  # operator-only, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",

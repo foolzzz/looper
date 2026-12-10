@@ -3,7 +3,7 @@
 from dataclasses import replace
 from typing import Any
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.profile_registry import (
     MODEL_FIELDS, CatalogModel, Endpoint, LegacyProviderSpec, ModelSpec, ProviderSpec, RegistryError,
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec, builtin_resolved_profile,
@@ -37,6 +37,7 @@ def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyP
 
 def builtin_launch(**fields: Any) -> Launch:
     """A launch of the built-in profile (Claude Code's own login) with its resolved model binding."""
+    fields.setdefault("role", AgentType.TASK_MANAGER)
     return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 

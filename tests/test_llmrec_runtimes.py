@@ -146,7 +146,7 @@ def test_not_covered_details(runtime_type, oauth, launcher, detail, include_oaut
                                   frozenset({api}), oauth_runtime_type=runtime_type if oauth else None)
     profile = resolved_profile("test-agent", "Test agent", RuntimeSpec("test-runtime", runtime_type, runtime_type,
                                launcher=launcher), provider, "test-model")
-    launch = Launch(AgentSettings(profile=profile), use_id="task_manager")
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     owner = control.ProxyControl(tmp_path, "", enabled=True, include_oauth=include_oauth)
     monkeypatch.setattr(owner, "_health", AsyncMock(side_effect=AssertionError("not-covered must not need proxy")))
     attached = asyncio.run(owner.attach(launch, agent_id="test-agent", task_id=None))

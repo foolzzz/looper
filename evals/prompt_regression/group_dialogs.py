@@ -172,8 +172,19 @@ def ask(api: Api, root: Path, dialog, text: str, *, sender: Literal["operator", 
             if row["delivery_failure"]:
                 raise EvalError(f"the group reply was not delivered: {row['delivery_failure']}")
             delivered = [json.loads(line) for line in (root / "delivered.jsonl").read_text().splitlines()]
-            if not any(d["method"] == "+messages-reply" and d["target"] == message_id
-                       and d["text"] == row["content"] for d in delivered):
+            reply_ids = {
+                d["message_id"]
+                for d in delivered
+                if d["method"] == "+messages-reply" and d["target"] == message_id and d.get("message_id")
+            }
+            if not any(
+                d["text"] == row["content"]
+                and (
+                    (d["method"] == "+messages-reply" and d["target"] == message_id)
+                    or (d["method"] == "+messages-edit" and d["target"] in reply_ids)
+                )
+                for d in delivered
+            ):
                 raise EvalError("the group reply did not pass through the native CLI stand-in")
             _check_manager_run(api, since, agent_id=agent)
             evidence = ", ".join(column if column in available else f"NULL::text AS {column}"

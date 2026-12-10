@@ -43,6 +43,7 @@ VIEW = _object({"mode": _MODE, **dict.fromkeys(settings.CAPS, _CAP), "roles": _R
                 "unanswered_pushes": _UNANSWERED,
                 "counters": _array(_COUNTER), "recent": _array(_RECENT),
                 "recommended_daily_usd": _CAP, "recommended_daily_equivalent_usd": _CAP,
+                "pending_terminal_writes": {"type": "integer", "minimum": 0},
                 "problem": _NULL_STR, "holds": _array(_HOLD)}, closed=True)
 VIEW["required"] = [name for name in VIEW["required"] if name not in ("holds", "unanswered_pushes")]
 _PATCH_ROLES = _object({role: _object(dict.fromkeys(settings.CAPS, _CAP), [], closed=True)

@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ...db import llm_records as db_llm_records, user_gates as db_user_gates
-from .. import failures, untrusted
+from .. import failures, turn_admission, untrusted
 from ..llmrec import control as llmrec
 from ..agent_settings import EMPTY_LIBRARY, Access, AgentSettings, AgentType, Launch
 from ..claude_cli import ClaudeRunRecorder, TurnBlocked
@@ -30,6 +30,7 @@ from ..runtimes import InProcessTools, ReadOnly, RuntimeUnsupported
 from ..runtimes.runner.bridge import RpcFailure
 from ..runtimes.runner.protocol import ProtocolError as RunnerProtocolError
 from ..user_gates import GateState, MessageRole, conclusion_text, resolved
+from . import manager_routing
 from .plan_view import render as render_plan_view
 from .planner_protocol import (
     ChatAction,
@@ -286,7 +287,7 @@ async def ask_gate(
     last_record_id: int | None = None
     limit = settings.timeout_seconds
 
-    async def run_side_turn(turn_text: str) -> str:
+    async def _one_gate_turn(turn_text: str) -> str:
         nonlocal last_record_id
         if not side_claude.started:
             try:
@@ -397,6 +398,22 @@ async def ask_gate(
             output = str(result_event.get("result") or "")
             await recorder.finish(output_text=output or None, result_event=result_event, error=None, usage=turn.usage)
             return output
+
+    async def run_side_turn(turn_text: str) -> str:
+        # Same account slot as a main [GATE] exchange, followed by a bounded resident slot on every turn so the
+        # provider -> resident lock order stays consistent across repair turns. timeout_seconds starts only after
+        # both slots are held.
+        async def admitted(agent, text, process, limit, *, maintenance=False, **kwargs):
+            from .manager import TurnFailed
+
+            del agent, process, limit, maintenance, kwargs
+            try:
+                async with manager_routing.pool.side_run_slot(side_label):
+                    return await _one_gate_turn(text)
+            except TurnFailed as exc:
+                raise PlannerTurnError(f"gate side-run could not acquire a resident slot: {exc.error}") from None
+
+        return await turn_admission.admitted_planner_exchange(admitted)(planner, turn_text, process, limit)
 
     accepted_raw = ""
 

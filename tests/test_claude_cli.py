@@ -32,7 +32,7 @@ def _priced_launch() -> Any:
                             base_url="https://example.invalid/anthropic", api_key="test-key",
                             catalog=(CatalogModel("m-main", input_usd_per_mtok=2.0, output_usd_per_mtok=10.0),))
     runtime = RuntimeSpec("rt-claude-code", "claude-code", "claude-code", "", adapter("claude-code").capabilities)
-    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")), use_id="task_manager")
+    return Launch(AgentSettings(profile=resolved_profile("agent-x", "claude-code/m-main", runtime, provider, "m-main")), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _builtin_launch(**fields: Any) -> Any:
@@ -40,6 +40,7 @@ def _builtin_launch(**fields: Any) -> Any:
     from looper.agents.agent_settings import AgentSettings, Launch
     from looper.agents.profile_registry import builtin_resolved_profile
 
+    fields.setdefault("role", AgentType.TASK_MANAGER)
     return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
 
 
@@ -560,7 +561,26 @@ class TestClaudeRunRecorder:
             "completed", "hi", "claude-x", "s-1")
         assert (finish["input_tokens"], finish["output_tokens"], finish["cost_usd"]) == (12, 3, 0.5)
         assert finish["error"] is None
-        assert finish["metadata"] == {"model_reported": "claude-x"}
+        assert finish["metadata"] == {"model_reported": "claude-x", "models_reported": ["claude-x"]}
+
+    def test_records_distinct_root_models_in_first_seen_order(self, agent_db: Any) -> None:
+        recorder = self._recorder()
+
+        async def run() -> None:
+            await recorder.start()
+            await recorder.record({"type": "system", "subtype": "init", "parent_tool_use_id": "subagent",
+                                   "model": "claude-other"})
+            await recorder.record({"type": "system", "subtype": "init", "model": "claude-sonnet"})
+            for model in ("claude-haiku", "claude-sonnet"):
+                await recorder.record({"type": "assistant", "message": {"model": model, "content": []}})
+            await recorder.record({"type": "assistant", "parent_tool_use_id": "subagent",
+                                   "message": {"model": "claude-other", "content": []}})
+            await recorder.finish(output_text="done", result_event={"type": "result", "subtype": "success"})
+
+        asyncio.run(run())
+        metadata = agent_db.finish_record.await_args.kwargs["metadata"]
+        assert metadata["model_reported"] == "claude-sonnet"
+        assert metadata["models_reported"] == ["claude-sonnet", "claude-haiku"]
 
     def test_the_calls_a_run_was_refused_and_how_a_turn_was_checked_are_kept(self, agent_db: Any) -> None:
         recorder = self._recorder()
@@ -934,7 +954,7 @@ class TestPermissionArgs:
 
         assert "EnterWorktree" in _denied(read_only_args(AgentLibrary(), cwd=tmp_path))
 
-    @pytest.mark.parametrize("role", [None, AgentType.MANAGER, AgentType.WORKER, AgentType.REVIEWER])
+    @pytest.mark.parametrize("role", [AgentType.TASK_MANAGER, AgentType.MANAGER, AgentType.WORKER, AgentType.REVIEWER])
     def test_every_launch_but_a_planners_carries_them_with_and_without_a_library(
         self, tmp_path: Path, role: AgentType | None,
     ) -> None:
@@ -1170,8 +1190,8 @@ def _denied(args: list[str]) -> list[str]:
 
 class TestOtherSessions:
     @pytest.mark.parametrize(("role", "teams", "consult", "peer_tools"), [
-        (None, False, False, ["ListAgents", "SendMessage"]),
-        (None, True, False, ["ListAgents"]),
+        (AgentType.TASK_MANAGER, False, False, ["ListAgents", "SendMessage"]),
+        (AgentType.TASK_MANAGER, True, False, ["ListAgents"]),
         (AgentType.MANAGER, False, False, ["ListAgents", "SendMessage"]),
         (AgentType.MANAGER, True, False, ["ListAgents"]),
         (AgentType.WORKER, False, False, ["ListAgents", "SendMessage"]),

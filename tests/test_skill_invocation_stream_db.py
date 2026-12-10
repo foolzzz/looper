@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from tests.db_support import DSN, run_db
+from looper.agents.agent_settings import AgentType
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 STREAM = Path(__file__).parent / "fixtures" / "skill_invocation" / "claude_skill_call.jsonl"
@@ -37,7 +38,7 @@ def test_the_worker_recorder_keeps_the_skill_call_intact_and_the_usage_query_rea
     async def _test(pool: Any) -> None:
         world: World = await _world(pool, name="probe-skill")
         task = await world.task()
-        launch = Launch(AgentSettings(profile=builtin_resolved_profile()), use_id="task_manager")
+        launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
         # The Worker's recorder: whole process, no ``keep`` filter.
         async with ClaudeRunRecorder(agent_id="worker-probe", task_id=task, command=["claude"], cwd="/scratch/cwd",
                                      input_text="use the skill", launch=launch, whole_process=True) as recorder:

@@ -37,7 +37,8 @@ def _launch(runtime: str, provider: ProviderSpec | None = None, *, role: AgentTy
     profile = resolved_profile(f"agent-{runtime}", f"{runtime}/gpt-5.5",
                            RuntimeSpec(f"rt-{runtime}", runtime, runtime, runtime, adapter(runtime).capabilities),
                            provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile), role=role, use_id=launch_use_id(role))
+    resolved_role = role or AgentType.WORKER
+    return Launch(AgentSettings(profile=profile), role=resolved_role, use_id=launch_use_id(resolved_role))
 
 
 def _repository(tmp_path: Path, **files: str) -> Path:

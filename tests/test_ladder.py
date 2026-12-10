@@ -114,6 +114,12 @@ def test_budget_verdict_compares_the_remaining_cap_with_each_upgrades_price(
     assert verdict == BudgetVerdict(advisor_ok=advisor_ok, strong_ok=strong_ok)
 
 
+def test_budget_verdict_fails_closed_on_strong_upgrade_when_last_attempt_cost_is_none():
+    verdict = BudgetVerdict.evaluate(task_cap_usd=10.0, spent_usd=1.0,
+                                     advisor_consult_budget_usd=1.0, last_attempt_cost_usd=None)
+    assert verdict == BudgetVerdict(advisor_ok=True, strong_ok=False)
+
+
 # --- next_level: every row of the ladder migration table ---
 
 
@@ -273,12 +279,11 @@ def test_the_ladder_is_default_off_and_absent_from_every_default_project_view():
     assert not any(field.startswith("ladder") for field in view)
 
 
-def test_ld1_has_no_planner_wiring_so_the_model_visible_layer_is_untouched():
-    # The Planner wiring is the next change (LD2): until then no tier module may import the ladder,
-    # which keeps every prompt and the allowed-decision contract byte-identical.
+def test_ladder_off_keeps_protocol_and_system_prompt_untouched():
+    # Planner wiring stays strictly behind the project's ``ladder`` switch: the reply contract
+    # and system prompt carry no ladder text, keeping ladder-off runs byte-identical.
     import pathlib
 
     agents = pathlib.Path(__file__).resolve().parents[1] / "looper" / "agents"
-    for module in (agents / "tiers" / "planner.py", agents / "tiers" / "planner_protocol.py",
-                   agents / "system_prompt.py"):
+    for module in (agents / "tiers" / "planner_protocol.py", agents / "system_prompt.py"):
         assert "ladder" not in module.read_text(encoding="utf-8").lower()

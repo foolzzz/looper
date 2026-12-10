@@ -68,7 +68,7 @@ LINKS = [(_relative_link, "outside"), (_absolute_link, "outside"), (_hard_link, 
 LINK_IDS = ["relative symlink", "absolute symlink", "hard link"]
 
 
-def _prompt(module: Any, runtime: str, cwd: Path, *, role: AgentType | None = None) -> str:
+def _prompt(module: Any, runtime: str, cwd: Path, *, role: AgentType = AgentType.WORKER) -> str:
     return module._prompt_text(LOOPER_PROMPT, _launch(runtime, role=role), cwd=cwd)
 
 

@@ -1530,7 +1530,8 @@ def run(
                 api.post("/api/v1/knowledge_vault/update", {
                     "path": str(vault_dir),
                     "writable": ["codex-mem"] if wants_vault else [],
-                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md"})
+                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md",
+                    **({"generated_folders": ["codex-mem"]} if wants_vault else {})})
             if wants_memory:
                 from looper.agents.memory_model import SETTING_KEY
                 _set_json(database_url, SETTING_KEY, json.dumps(MEMORY_WRITE, ensure_ascii=False))
@@ -1765,7 +1766,8 @@ def select_agent(api: Api, *, agent: str | None, model: str | None, provider: Pr
                  run_budget_usd: float | None = None) -> dict[str, Any]:
     """Make ``agent`` (a registered agent's name), else Claude Code with ``provider``, else Claude Code with
     ``model``, every role's agent (the system layer); returns it. Without any, every role keeps the built-in
-    agent. With ``provider``, the system layer also caps each run at ``run_budget_usd``."""
+    agent. With ``agent`` or ``provider`` and ``run_budget_usd``, the system layer also caps each run at
+    ``run_budget_usd``."""
     registry = api.post("/api/v1/registry/view", {})["result"]
     agents = {a["name"]: a for a in registry["profiles"]}
     if agent is not None:
@@ -1784,7 +1786,10 @@ def select_agent(api: Api, *, agent: str | None, model: str | None, provider: Pr
             "model": {"name": model, "protocol": "anthropic-messages"}, "agent": {"name": name}})
     else:
         return next(a for a in registry["profiles"] if a["builtin"])
-    api.post("/api/v1/agent_settings/update_system", {"values": {"profile_id": chosen["profile_id"]}})["result"]
+    values: dict[str, Any] = {"profile_id": chosen["profile_id"]}
+    if agent is not None and run_budget_usd is not None:
+        values["run_budget_usd"] = run_budget_usd
+    api.post("/api/v1/agent_settings/update_system", {"values": values})["result"]
     return chosen
 
 

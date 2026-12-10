@@ -56,7 +56,8 @@ async def _refused(name: str, arguments: dict, principal=api_v1.OPERATOR) -> OpE
     return caught.value
 
 
-async def _confirmed_subscription(pool, schedule_id: str, *, check_items: bool = False) -> None:
+async def _confirmed_subscription(pool, schedule_id: str, *, check_items: bool = False,
+                                  output_kind: str = "push") -> None:
     await stream.source(pool, f"src-{schedule_id}")
     await pool.execute("INSERT INTO projects (id, name) VALUES ('p-synthetic', 'Synthetic') ON CONFLICT DO NOTHING")
     await pool.execute(
@@ -65,8 +66,8 @@ async def _confirmed_subscription(pool, schedule_id: str, *, check_items: bool =
     await pool.execute(
         "INSERT INTO subscriptions (schedule_id, source_id, chat_kinds, sender_kinds, max_age_minutes, max_events, "
         "text_max_chars, output_kind, target_confirmed_at, target_confirmed_version, check_items) "
-        "VALUES ($1, $2, '{p2p}', '{user}', 180, 500, 200, 'push', $3, 'synthetic-version', $4)",
-        schedule_id, f"src-{schedule_id}", _NOW, check_items)
+        "VALUES ($1, $2, '{p2p}', '{user}', 180, 500, 200, $5, $3, 'synthetic-version', $4)",
+        schedule_id, f"src-{schedule_id}", _NOW, check_items, output_kind)
 
 
 def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
@@ -95,35 +96,53 @@ def test_set_writes_the_role_layer_through_update_role(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
-def test_set_refuses_dsh_runner_profile_for_explorer(monkeypatch) -> None:
+def test_set_accepts_dsh_runner_and_refuses_pi_runner_for_explorer(monkeypatch) -> None:
     from looper.agents.runtimes import ADAPTERS
     from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
     from looper.db.profile_registry import insert_provider
 
     monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+    monkeypatch.setitem(ADAPTERS, "pi", PiRunnerRuntime(None, pi=None))
 
     async def check(pool) -> None:
         async with pool.acquire() as conn:
-            provider = await insert_provider(conn, {
+            dsh_provider = await insert_provider(conn, {
                 "name": "Synthetic DSH", "vendor_type": "custom", "auth": "api_key",
                 "oauth_runtime_type": None, "max_concurrency": None,
                 "endpoints": [{"protocol": "anthropic-messages", "base_url": "http://127.0.0.1:9/v1"}],
             }, "synthetic-key")
+            pi_provider = await insert_provider(conn, {
+                "name": "Synthetic Pi", "vendor_type": "custom", "auth": "api_key",
+                "oauth_runtime_type": None, "max_concurrency": None,
+                "endpoints": [{"protocol": "openai-responses", "base_url": "http://127.0.0.1:9/v1"}],
+            }, "synthetic-key")
         await pool.execute(
             "INSERT INTO agent_runtimes (id, name, type, launcher, capabilities) "
-            "VALUES ('rt-test-dsh', 'Test DSH', 'dsh', 'native', $1)",
-            [item.value for item in adapter("dsh").capabilities])
+            "VALUES ('rt-test-dsh', 'Test DSH', 'dsh', 'native', $1), "
+            "('rt-test-pi', 'Test Pi', 'pi', 'native', $2)",
+            [item.value for item in adapter("dsh").capabilities],
+            [item.value for item in adapter("pi").capabilities])
         await pool.execute(
             "INSERT INTO llm_models (id, provider_id, name, protocol, input_usd_per_mtok, output_usd_per_mtok, "
             "cache_read_usd_per_mtok, cache_write_usd_per_mtok) "
-            "VALUES ('model-test-dsh', $1, 'deepseek-flash', 'anthropic-messages', 1, 2, 3, 4)", provider)
+            "VALUES ('model-test-dsh', $1, 'deepseek-flash', 'anthropic-messages', 1, 2, 3, 4), "
+            "('model-test-pi', $2, 'gpt-6-sol', 'openai-responses', 1, 2, 3, 4)",
+            dsh_provider, pi_provider)
         await pool.execute(
             "INSERT INTO agent_profiles (id, name, runtime_id, model_id) "
-            "VALUES ('profile-test-dsh', 'Test DSH', 'rt-test-dsh', 'model-test-dsh')")
-        refused = await _refused("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-dsh"})
+            "VALUES ('profile-test-dsh', 'Test DSH', 'rt-test-dsh', 'model-test-dsh'), "
+            "('profile-test-pi', 'Test Pi', 'rt-test-pi', 'model-test-pi')")
+
+        refused = await _refused("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-pi"})
         assert refused.code is ErrorCode.INVALID
         assert refused.details["reasons"] == ["runtime_lacks_cli_command"]
         assert await _role_rows(pool) == []
+
+        applied = await _call("model_uses.set", {"use_id": "explorer", "profile_id": "profile-test-dsh"})
+        assert applied["status"] == "applied"
+        assert applied["use"]["profile"]["profile_id"] == "profile-test-dsh"
+        assert await _role_rows(pool) == [("explorer", "profile-test-dsh")]
 
     run_db(check, monkeypatch)
 
@@ -360,10 +379,14 @@ def test_an_incompatible_profile_is_refused_with_typed_reasons_and_nothing_is_wr
         assert refused.details["reason"] == "incompatible_profile"
         assert "not_claude_code" in refused.details["reasons"]
         assert await _role_rows(pool) == []
-        # A compatible profile still goes through for the same uses.
+        # A compatible profile still goes through for the same uses: processor.* writes a per-use pin, task_manager
+        # writes its role layer.
         for use_id in ("processor.extraction", "task_manager"):
             assert (await _call("model_uses.set", {"use_id": use_id, "profile_id": _SONNET}))["status"] == "applied"
-        assert await _role_rows(pool) == [("processor", _SONNET), ("task_manager", _SONNET)]
+        assert await _role_rows(pool) == [("task_manager", _SONNET)]
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.extraction'",
+        ) == _SONNET
 
     run_db(check, monkeypatch)
 
@@ -397,7 +420,7 @@ def test_the_list_answer_reports_whether_the_caller_is_the_operator(monkeypatch)
 
 def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
     assert {use.id for use in REGISTRY if SideEffect.OPERATOR_ONLY in use.side_effects} == {
-        "outbound_check", "consult", "manager.background", "gate",
+        "outbound_check", "consult", "manager.background", "gate", "chat_router",
     }
 
     async def check(pool) -> None:
@@ -421,12 +444,15 @@ def test_outbound_check_still_needs_the_operator(monkeypatch) -> None:
 def test_clear_leaves_a_use_without_a_default_unconfigured(monkeypatch) -> None:
     async def check(pool) -> None:
         before = {row["id"]: row for row in (await list_uses())["uses"]}["memory_retro"]
-        assert before["no_default"] is True and "explicit profile" in before["problem"]
-        set_body = await _call("model_uses.set", {"use_id": "memory_retro", "profile_id": _SONNET})
+        assert before["no_default"] is False and before["problem"] is None
+        assert before["profile"]["profile_id"] == _SONNET and before["layer"] == "builtin"
+        set_body = await _call("model_uses.set", {"use_id": "memory_retro", "profile_id": _HAIKU})
         assert set_body["use"]["problem"] is None and set_body["use"]["layer"] == "role"
+        assert set_body["use"]["profile"]["profile_id"] == _HAIKU
         cleared = await _call("model_uses.clear", {"use_id": "memory_retro"})
         assert cleared["use"]["layer"] == "builtin"
-        assert "explicit profile" in cleared["use"]["problem"]
+        assert cleared["use"]["problem"] is None
+        assert cleared["use"]["profile"]["profile_id"] == _SONNET
         assert await _role_rows(pool) == []
 
     run_db(check, monkeypatch)
@@ -434,27 +460,81 @@ def test_clear_leaves_a_use_without_a_default_unconfigured(monkeypatch) -> None:
 
 def test_a_change_that_invalidates_confirmed_subscriptions_needs_acknowledgement(monkeypatch) -> None:
     async def check(pool) -> None:
-        await _confirmed_subscription(pool, "sub-global")
-        await _confirmed_subscription(pool, "sub-pinned")
+        await _confirmed_subscription(pool, "sub-global", output_kind="push")
+        await _confirmed_subscription(pool, "sub-ext", output_kind="leads")
+        await _confirmed_subscription(pool, "sub-pinned", output_kind="push")
         await pool.execute("INSERT INTO schedule_profile_overrides (schedule_id, role, profile_id) "
                            "VALUES ('sub-pinned', 'processor', $1)", _HAIKU)
-        arguments = {"use_id": "processor.extraction", "profile_id": _SONNET}
-        waiting = await _call("model_uses.set", arguments)
-        # Only the subscription that follows the global profile is counted; nothing is written.
+        # Changing processor.subscription invalidates only the unpinned push subscription, not the extraction or schedule-pinned one.
+        sub_args = {"use_id": "processor.subscription", "profile_id": _SONNET}
+        waiting = await _call("model_uses.set", sub_args)
         assert waiting["status"] == "needs_acknowledgement" and waiting["affected_subscriptions"] == 1
-        assert await _role_rows(pool) == []
-        applied = await _call("model_uses.set", {**arguments, "acknowledge_invalidation": True})
+        assert await pool.fetchval("SELECT count(*) FROM model_use_profile_overrides") == 0
+        applied = await _call("model_uses.set", {**sub_args, "acknowledge_invalidation": True})
         assert applied["status"] == "applied" and applied["affected_subscriptions"] == 1
-        assert await _role_rows(pool) == [("processor", _SONNET)]
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'",
+        ) == _SONNET
         # The same profile again changes nothing, so nothing is invalidated and no acknowledgement is asked.
-        again = await _call("model_uses.set", arguments)
+        again = await _call("model_uses.set", sub_args)
         assert again["status"] == "applied" and again["affected_subscriptions"] == 0
-        # Clearing goes back to the built-in profile: that invalidates the confirmation as well.
-        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill"})
+        # Changing processor.extraction independently invalidates only the confirmed extraction subscription.
+        ext_args = {"use_id": "processor.extraction", "profile_id": _HAIKU}
+        ext_waiting = await _call("model_uses.set", ext_args)
+        assert ext_waiting["status"] == "needs_acknowledgement" and ext_waiting["affected_subscriptions"] == 1
+        ext_applied = await _call("model_uses.set", {**ext_args, "acknowledge_invalidation": True})
+        assert ext_applied["status"] == "applied" and ext_applied["affected_subscriptions"] == 1
+        # processor.leads_backfill binds no confirmed subscription and pins independently without asking.
+        backfill = await _call("model_uses.set", {"use_id": "processor.leads_backfill", "profile_id": _SONNET})
+        assert backfill["status"] == "applied" and backfill["affected_subscriptions"] == 0
+        # Clearing processor.subscription returns it to the inherited profile, invalidating its push confirmation.
+        cleared = await _call("model_uses.clear", {"use_id": "processor.subscription"})
         assert cleared["status"] == "needs_acknowledgement" and cleared["affected_subscriptions"] == 1
-        assert await _role_rows(pool) == [("processor", _SONNET)]
-        cleared = await _call("model_uses.clear", {"use_id": "processor.leads_backfill", "acknowledge_invalidation": True})
-        assert cleared["status"] == "applied" and await _role_rows(pool) == []
+        cleared = await _call("model_uses.clear", {"use_id": "processor.subscription", "acknowledge_invalidation": True})
+        assert cleared["status"] == "applied"
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.extraction'",
+        ) == _HAIKU
+        assert await pool.fetchval(
+            "SELECT profile_id FROM model_use_profile_overrides WHERE use_id = 'processor.subscription'",
+        ) is None
+
+    run_db(check, monkeypatch)
+
+
+def test_processor_uses_pin_independently_and_resolve_per_use_id(monkeypatch) -> None:
+    async def check(pool) -> None:
+        await _call("model_uses.set", {"use_id": "processor.subscription", "profile_id": _SONNET})
+        await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _HAIKU})
+        listed = {row["id"]: row for row in (await list_uses())["uses"]}
+        assert listed["processor.subscription"]["profile"]["profile_id"] == _SONNET
+        assert listed["processor.extraction"]["profile"]["profile_id"] == _HAIKU
+        assert listed["processor.intent_recognition"]["profile"]["profile_id"] == "agent-claude-code-opus"
+        assert listed["processor.leads_backfill"]["profile"]["profile_id"] == "agent-claude-code-opus"
+        sub_settings = await load_agent_settings(AgentType.PROCESSOR, wait=False, use_id="processor.subscription")
+        ext_settings = await load_agent_settings(AgentType.PROCESSOR, wait=False, use_id="processor.extraction")
+        intent_settings = await load_agent_settings(AgentType.PROCESSOR, wait=False, use_id="processor.intent_recognition")
+        assert sub_settings.profile.id == _SONNET
+        assert ext_settings.profile.id == _HAIKU
+        assert intent_settings.profile.id == "agent-claude-code-opus"
+        # Clearing one pin leaves sibling pins intact and falls back to the processor role layer.
+        await agent_settings.update_role("processor", {"profile_id": _SONNET})
+        await _call("model_uses.clear", {"use_id": "processor.subscription"})
+        after_sub = await load_agent_settings(AgentType.PROCESSOR, wait=False, use_id="processor.subscription")
+        after_ext = await load_agent_settings(AgentType.PROCESSOR, wait=False, use_id="processor.extraction")
+        assert after_sub.profile.id == _SONNET  # falls back to processor role layer
+        assert after_ext.profile.id == _HAIKU   # independent pin stays
+
+    run_db(check, monkeypatch)
+
+
+def test_background_model_is_refused_with_catalog_bound(monkeypatch) -> None:
+    async def check(pool) -> None:
+        for op in ("model_uses.set", "model_uses.clear"):
+            args = {"use_id": "background_model", **({"profile_id": _SONNET} if op == "model_uses.set" else {})}
+            refused = await _refused(op, args)
+            assert refused.code is ErrorCode.INVALID
+            assert refused.details == {"reason": "catalog_bound"}
 
     run_db(check, monkeypatch)
 
@@ -484,26 +564,29 @@ def test_a_use_with_no_subscription_binding_never_asks(monkeypatch) -> None:
     run_db(check, monkeypatch)
 
 
-def test_a_shared_default_is_refused_when_a_use_inheriting_it_cannot_run(monkeypatch) -> None:
+def test_a_shared_default_saves_with_warning_when_a_no_tools_use_inheriting_it_cannot_run(monkeypatch) -> None:
     async def check(pool) -> None:
         codex = await _codex_profile(pool)
-        with pytest.raises(SettingsError) as caught:
-            await agent_settings.update_system({"profile_id": codex})
-        assert caught.value.details["reason"] == "default_cannot_run_uses"
-        assert caught.value.details["affected_uses"] == [
-            "processor.subscription", "processor.extraction", "processor.intent_recognition",
-            "processor.leads_backfill"]
-        assert "runtime_lacks_no_tools" in caught.value.details["reasons"]
-        assert await pool.fetchval("SELECT count(*) FROM agent_setting_layers WHERE scope = 'system'") == 0
-        # The v1 operation answers the same refusal, typed.
+        view = await agent_settings.update_system({"profile_id": codex})
+        assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
+        assert len(view.get("warnings") or []) == 1
+        assert view["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        assert "processor.subscription" in view["warnings"][0]["message"]
+        # The v1 operation answers the same non-blocking warning, typed.
         from looper.agents.v1_domains import global_settings
         operation = next(op for op in global_settings.OPERATIONS if op.operation_id == "agent_settings.update_system")
-        with pytest.raises(OpError) as refused:
-            await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
-        assert refused.value.details["reason"] == "default_cannot_run_uses"
-        # A role layer of its own shadows the default, so the processor is no longer affected.
+        result = await global_settings.run(None, operation, {"values": {"profile_id": codex}}, api_v1.OPERATOR, {})
+        api_v1.validate_arguments(operation.result, result)
+        assert result["warnings"][0]["reason"] == agent_settings.DEFAULT_CANNOT_RUN_USES_REASON
+        # Pinning only one processor use leaves the other three inheriting the shared default; setting the processor
+        # role layer (or all four pins) shadows the default so no warning returns.
         await _call("model_uses.set", {"use_id": "processor.extraction", "profile_id": _SONNET})
-        await agent_settings.update_system({"profile_id": codex})
+        partial = await agent_settings.update_system({"profile_id": codex})
+        assert "processor.extraction" not in partial["warnings"][0]["message"]
+        assert "processor.subscription" in partial["warnings"][0]["message"]
+        await agent_settings.update_role("processor", {"profile_id": _SONNET})
+        clean = await agent_settings.update_system({"profile_id": codex})
+        assert "warnings" not in clean
         assert await pool.fetchval("SELECT profile_id FROM agent_setting_layers WHERE scope = 'system'") == codex
 
     run_db(check, monkeypatch)
@@ -599,6 +682,7 @@ print("1.5.25")
         "manager": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "manager.background": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
         "manager.handoff": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
+        "background_model": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "planner": ["runtime_lacks_resident_session", "runtime_lacks_resume"],
         "gate": ["runtime_lacks_resident_session", "runtime_lacks_resume", "read_only_not_enforced"],
         "consult": ["read_only_not_enforced", "consult_fork_unsupported"],
@@ -607,7 +691,7 @@ print("1.5.25")
         **{key: ["runtime_lacks_no_tools"] for key in (
             "processor.subscription", "processor.extraction", "processor.intent_recognition",
             "processor.leads_backfill", "leads_check", "advisor", "advice_check",
-            "outbound_check", "memory_draft", "memory_retro")},
+            "outbound_check", "memory_draft", "memory_retro", "chat_router")},
     }
 
     async def check(pool):

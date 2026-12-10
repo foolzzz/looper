@@ -165,8 +165,8 @@ describe("LiveActivityFeed", () => {
     await act(async () => root.render(<TaskDetailRoute taskId="task-a" onBack={() => {}} />));
     expect(container.querySelector("h1")?.textContent).toBe("Example task");
     expect(container.textContent?.match(/Live Activity/g)).toHaveLength(1);
-    // The separate overview timeline keeps its existing 500-event read.
-    expect(vi.mocked(fetchTaskActivity).mock.calls).toEqual([["task-a", 0, 500], ["task-a", 0, 200]]);
+    // LiveActivityFeed is the single activity timeline on the Overview tab (the stale mount-only AgentTimeline was removed).
+    expect(vi.mocked(fetchTaskActivity).mock.calls).toEqual([["task-a", 0, 200]]);
     expect(streamTaskActivity).toHaveBeenCalledTimes(1);
   });
 });

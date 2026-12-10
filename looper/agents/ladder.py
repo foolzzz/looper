@@ -1,10 +1,10 @@
-"""The escalation ladder's typed state machine (the escalation ladder design, LD1).
+"""The escalation ladder's typed state machine (the escalation ladder design).
 
 Every function here is pure and derives its result only from durable observations
 (``step_check_runs`` and ``step_attempts`` rows, advisor consult states and the task's
 budget), so restarting a Planner computes the same level. This module does no IO and
-renders no model-visible text: the Planner wiring is a later change and, while the
-project's ``ladder`` switch is off, nothing in this module is reached.
+renders no model-visible text: while the project's ``ladder`` switch is off, nothing
+in this module is reached.
 """
 
 from __future__ import annotations
@@ -71,14 +71,14 @@ class BudgetVerdict:
 
     @classmethod
     def evaluate(cls, *, task_cap_usd: float | None, spent_usd: float,
-                 advisor_consult_budget_usd: float, last_attempt_cost_usd: float) -> BudgetVerdict:
+                 advisor_consult_budget_usd: float, last_attempt_cost_usd: float | None) -> BudgetVerdict:
         if task_cap_usd is None:
             return cls(True, True)
         remaining = max(0.0, task_cap_usd - spent_usd)
         if remaining <= 0:  # a spent cap affords nothing, whatever the last attempt cost
             return cls(False, False)
         return cls(advisor_ok=remaining >= advisor_consult_budget_usd,
-                   strong_ok=remaining >= last_attempt_cost_usd)
+                   strong_ok=last_attempt_cost_usd is not None and remaining >= last_attempt_cost_usd)
 
 
 class LadderTransition(NamedTuple):

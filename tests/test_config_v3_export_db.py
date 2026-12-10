@@ -1,4 +1,4 @@
-"""Portable v4 exports from normalized registry rows and disposable PostgreSQL."""
+"""Portable v5 exports from normalized registry rows and disposable PostgreSQL."""
 
 from __future__ import annotations
 
@@ -69,8 +69,8 @@ def _no_local_references(value, section=None):
             _no_local_references(nested, section)
 
 
-def test_format_and_sections_are_v4():
-    assert transfer.FORMAT == "looper-config/v4"
+def test_format_and_sections_are_v5():
+    assert transfer.FORMAT == "looper-config/v5"
     assert "models" in transfer.SECTIONS
 
 
@@ -106,7 +106,7 @@ def test_streamed_file_uses_only_portable_registry_fields(tmp_path, monkeypatch,
     path = tmp_path / "portable.json"
     summary = asyncio.run(transfer.write_export(conn, path, include_projects=False, include_secrets=include_secrets))
     data = json.loads(path.read_text())
-    assert data["format"] == "looper-config/v4"
+    assert data["format"] == "looper-config/v5"
     assert len(data["providers"]) == len(data["profiles"]) == 1
     assert len(data["models"]) == 2 and summary.counts["models"] == 2
     assert data["providers"][0]["api_key"] == (SECRET if include_secrets else transfer.PLACEHOLDER)
@@ -133,9 +133,9 @@ def test_models_have_natural_keys_and_preserve_price_metadata():
     async def test(pool):
         await _seed(pool)
         data, summary = await _export(pool)
-        assert data["format"] == "looper-config/v4"
+        assert data["format"] == "looper-config/v5"
         assert set(data) == {"format", "looper_version", "exported_at", "secrets", "runtimes",
-                             "providers", "models", "profiles", "settings", "channels", "installs", "catalog"}
+                             "providers", "models", "profiles", "settings", "channels", "installs", "catalog", "modes"}
         assert len(data["providers"]) == 2
         provider = data["providers"][0]
         assert provider == {

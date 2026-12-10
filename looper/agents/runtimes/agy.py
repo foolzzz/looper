@@ -205,6 +205,9 @@ class AgyRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     auth_kinds = frozenset({AuthKind.OAUTH})
     isolation_id = HOME_LAYOUT_ID
+    probe_env_vars = ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL")
+    default_probe_url = "https://generativelanguage.googleapis.com"
+    oauth_probe_url = "https://cloudcode-pa.googleapis.com"
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()
     # No read-only mode is claimed: agy's web tools cannot be switched off, whether its read, search and web tools ask

@@ -412,6 +412,11 @@ async def get_profile(profile_id: str, *, pool: asyncpg.Pool | asyncpg.Connectio
     return _json(row) if row else None
 
 
+async def get_profile_id_by_name(name: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
+    pool = pool or get_pool()
+    return await pool.fetchval("SELECT id FROM agent_profiles WHERE name = $1", name)
+
+
 async def insert_profile(fields: Mapping[str, Any], *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str:
     """Add an Agent Profile referencing an exact model, locking account before model. Raises
     ``asyncpg.UniqueViolationError`` for a name in use."""

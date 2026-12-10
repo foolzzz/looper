@@ -3,7 +3,7 @@ import { taskConversationHint, WORK_COMPOSER_COPY } from "@/components/work-conv
 import { ChatComposer } from "@/components/chat-composer";
 import { WorkTaskManagerModel, type TaskManagerSnapshot } from "@/components/work-task-manager-model";
 import { Button } from "@/components/ui/button";
-import { editTaskRequirement, type TaskDetail } from "@/lib/api";
+import { editTaskRequirement, startReadyTask, type TaskDetail } from "@/lib/api";
 import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
 import { errorText } from "@/lib/use-action";
@@ -71,7 +71,7 @@ function DraftTaskManager({ taskId }: { taskId: string }) {
   return <WorkTaskManagerModel mode="task" taskId={taskId} snapshot={snapshot} onReread={reread} />;
 }
 
-/** Unstarted task messages edit the requirement; only the separate Start control launches a Planner. */
+/** Unstarted task messages show immediate optimistic feedback, save the requirement, and start in 1 step by default. */
 export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
   task: TaskDetail;
   onRefresh: () => Promise<TaskDetail | undefined>;
@@ -80,6 +80,9 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
 }) {
   const composer = useWorkConversationState({ kind: "planner", taskId: task.task_id });
   const [busy, setBusy] = useState(false);
+  const [autoStart, setAutoStart] = useState(true);
+  const [optimistic, setOptimistic] = useState<{ text: string; phase: "saving" | "starting" } | null>(null);
+  const [statusNote, setStatusNote] = useState("");
   const [error, setError] = useState("");
   const [uncertain, setUncertain] = useState(false);
   const pending = useRef<{ requirement: string; text: string } | null>(null);
@@ -100,23 +103,27 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
   }, [busy]);
 
   const lock = (value: boolean) => { locked.current = value; setBusy(value); onBusy(value); };
-  const readback = async () => {
+  const readback = async (): Promise<TaskDetail | undefined> => {
     const current = await onRefresh();
-    if (!live.current) return;
+    if (!live.current) return undefined;
     if (!current || current.task_id !== task.task_id) throw new Error("尚未读到已保存的需求，请重新读取");
     if (current.requirement !== pending.current?.requirement)
       throw new Error("需求已在其他窗口修改，已显示最新版本；请核对后重新发送");
-    // Clear only after server readback, never an optimistic message bubble.
     if (composer.value.draft === pending.current.text) composer.setDraft("");
     composer.rememberHistory([...composer.value.history, pending.current.text]);
     pending.current = null;
-    setUncertain(false); setError(""); lock(false);
+    setUncertain(false); setError("");
+    return current;
   };
   const send = async (text: string) => {
     if (disabled || locked.current || !text.trim()) return;
     restoreFocus.current = !!footer.current?.contains(document.activeElement);
-    lock(true); setError("");
+    lock(true); setError(""); setStatusNote("");
+    // Show immediate optimistic feedback and clear composer before awaiting network round-trips.
+    setOptimistic({ text, phase: "saving" });
+    composer.setDraft("");
     let writing = false;
+    let savedTask: TaskDetail | undefined;
     try {
       // Append to a fresh server value, including edits made in the right panel.
       const current = await onRefresh();
@@ -128,9 +135,11 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
       writing = true;
       const version = Math.max(1, ...(current.requirement_versions ?? []).map(item => item.version));
       await editTaskRequirement(task.task_id, requirement, version);
-      if (live.current) await readback();
+      if (live.current) savedTask = await readback();
     } catch (err) {
       if (!live.current) return;
+      setOptimistic(null);
+      composer.setDraft(text);
       if (err instanceof V1Error && err.code === "requirement_changed") {
         pending.current = null; setUncertain(false);
         try {
@@ -140,6 +149,7 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
         } catch (refreshError) {
           if (live.current) setError(`需求已在其他窗口修改，读取最新需求失败：${errorText(refreshError)}`);
         }
+        lock(false);
         return;
       }
       setError(errorText(err));
@@ -147,8 +157,31 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
       const unknown = writing && !(err instanceof V1Error && err.status >= 400 && err.status < 500);
       setUncertain(unknown);
       if (!unknown) pending.current = null;
-    } finally {
-      if (live.current) lock(false);
+      lock(false);
+      return;
+    }
+
+    if (!live.current) return;
+    if (autoStart && savedTask) {
+      if (!savedTask.work_dir?.trim()) {
+        setOptimistic(null);
+        setStatusNote("需求已保存；请先选择有效目录后再点击「开始」。");
+        lock(false);
+        return;
+      }
+      setOptimistic({ text, phase: "starting" });
+      try {
+        await startReadyTask(task.task_id);
+        if (live.current) await onRefresh();
+      } catch (startErr) {
+        if (live.current) {
+          setError(`需求已保存，但启动任务失败：${errorText(startErr)}`);
+        }
+      }
+    }
+    if (live.current) {
+      setOptimistic(null);
+      lock(false);
     }
   };
   const retry = async () => {
@@ -166,14 +199,37 @@ export function WorkDraft({ task, onRefresh, disabled, onBusy }: {
       <section aria-label="需求草稿" className="space-y-3 p-4">
         <h2 className="text-sm font-semibold">需求草稿{version !== null && <span className="ml-2 text-xs font-normal text-muted-foreground">版本 {version}</span>}</h2>
         {task.requirement ? <p className="whitespace-pre-wrap break-words text-sm [overflow-wrap:anywhere]">{task.requirement}</p>
-          : <p className="text-sm text-muted-foreground">描述你想完成的任务。发送的内容会保存为需求草稿。</p>}
+          : !optimistic && <p className="text-sm text-muted-foreground">描述你想完成的任务。发送后将保存需求并直接开始任务。</p>}
+        {optimistic && (
+          <div data-draft-optimistic="" className="rounded-lg border border-border bg-card px-3 py-2 text-sm">
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{optimistic.text}</p>
+            <p role="status" className="mt-1 text-xs text-muted-foreground">
+              {optimistic.phase === "starting" ? "正在启动任务…" : "正在保存需求…"}
+            </p>
+          </div>
+        )}
       </section>
     </div>
     <div ref={footer} className="shrink-0 space-y-2 border-t border-border p-4">
-      <p className="text-xs text-muted-foreground">{taskConversationHint("zh", "before_start")}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          {autoStart ? "发送后将保存需求并立即开始任务。" : taskConversationHint("zh", "before_start")}
+        </p>
+        <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={autoStart}
+            disabled={disabled || busy}
+            onChange={(event) => setAutoStart(event.target.checked)}
+            className="h-3.5 w-3.5 rounded border-input accent-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          />
+          <span>发送后立即开始</span>
+        </label>
+      </div>
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
+      {statusNote && <p role="status" className="break-words text-xs text-muted-foreground">{statusNote}</p>}
       {uncertain && <Button variant="outline" onClick={() => void retry()}>重新读取需求</Button>}
-      {busy && !uncertain && <p role="status" className="text-xs text-muted-foreground">正在保存需求…</p>}
+      {busy && !uncertain && !optimistic && <p role="status" className="text-xs text-muted-foreground">正在保存需求…</p>}
       <ChatComposer draft={composer.value.draft} onDraft={composer.setDraft}
         staged={composer.value.staged} onStaged={composer.setStaged} history={composer.value.history}
         replying={false} canStop={false} onStop={() => {}} controls="neutral" copy={WORK_COMPOSER_COPY}

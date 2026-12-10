@@ -120,6 +120,8 @@ export interface MemorySettingsView {
   enabled: boolean;
   settings: Partial<MemorySettings> | null;
   problem: string | null;
+  /** Present for an obs-srv knowledge vault: obs-srv commits itself, so there is no branch or worktree. */
+  backend?: "obs-srv";
 }
 
 export interface MemoryCheck {

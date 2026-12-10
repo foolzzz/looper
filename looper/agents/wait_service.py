@@ -27,7 +27,7 @@ import logging
 import os
 import signal
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from .. import child_env
@@ -504,15 +504,18 @@ class WaitService:
         if check is not None and row["next_check_at"] is not None and row["next_check_at"] <= now:
             result, output, error, extra = await self._run_under_host_gate(task_id, step_id, check, row)
             now = clock()
-            # Keep the first view as the baseline: a change before due_at must still count afterwards.
+            # Keep the first view as the baseline so delta checks (head_changed, new_comments) can detect later
+            # changes; already-satisfied state checks (checks_finished, merged/closed PRs) remain ready immediately.
             baseline = None
-            if isinstance(check, GithubPrCheck) and row["baseline"] is None and result is not CheckResult.ERROR:
+            if (isinstance(check, GithubPrCheck) and row["baseline"] is None
+                    and result is not CheckResult.ERROR and extra.get("baseline") is not None):
                 baseline = extra["baseline"]
-                result = CheckResult.NOT_READY
-                output = f"baseline: head {baseline['head'][:7]}, {baseline['comments']} comments"
+                if check.ready_when.needs_baseline and result is not CheckResult.READY:
+                    output = f"baseline: head {baseline['head'][:7]}, {baseline['comments']} comments"
             recorded = await db_waits.record_check(
                 step_id, at=now, result=result.value, output=output, error=error,
-                next_check_at=now + timedelta(seconds=waits.effective_every(spec, waits.limits())), baseline=baseline)
+                next_check_at=waits.next_check_time(spec, waits.limits(), now=now, due_at=row["due_at"]),
+                baseline=baseline)
             logger.info("wait step %s task %s result %s exitcode %s", step_id, task_id, result.value,
                         extra.get("exit_code"))
             if not recorded:

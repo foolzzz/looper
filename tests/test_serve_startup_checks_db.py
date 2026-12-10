@@ -55,7 +55,7 @@ def test_http_answers_before_slow_advisory_check_finishes(monkeypatch, tmp_path,
             assert {c["id"] for c in result["checks"] if c["status"] == "pending"} == {
                 "claude_cli", "claude_login", "codex_login", "grok_login", "cursor_login", "ttadk",
                 "llmrec", "gateway", "lark_cli", "git", "projects_root", "process_confinement",
-                "provider_limits", "agy_login",
+                "provider_limits", "agy_login", "turn_context_off",
             }
             api_v1.validate_arguments(api_v1.find("POST", "/api/v1/system/status").result, result)
 

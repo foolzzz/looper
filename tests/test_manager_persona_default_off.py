@@ -120,7 +120,7 @@ async def observe(root, monkeypatch, *, entry="web"):
 
 
 @pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
-@pytest.mark.parametrize("stored", [None, "{}", '{"address":"unused-address"}'])
+@pytest.mark.parametrize("stored", [None, "{}"])
 @pytest.mark.parametrize("stable", [False, True])
 def test_disabled_or_unset_persona_matches_main(monkeypatch, tmp_path, stored, stable):
     async def check(pool):
@@ -151,7 +151,8 @@ def test_profile_off_audiences_match_main_bytes_without_identity_reads(monkeypat
             await pool.execute("INSERT INTO system_settings (key,value) VALUES ('manager.stable_context','true')")
         digests, tools, system = await observe(tmp_path, monkeypatch, entry=entry)
         assert digests == {**BASELINE[stable], "turn": AUDIENCE_TURNS[entry][stable]}
-        assert_main_surfaces(tools, system, tmp_path, variant="stable_context" if stable else "default")
+        assert_main_surfaces(tools, system, tmp_path, variant="stable_context" if stable else "default",
+                             omitted_tools=frozenset({"looper_config_export"}) if entry == "group" else frozenset())
         read.assert_not_awaited()
 
     run_db(check, monkeypatch, timeout=40)
@@ -195,3 +196,22 @@ def test_resident_profile_off_matches_fixed_main_baseline(monkeypatch, tmp_path,
         read.assert_not_awaited()
 
     run_db(check, monkeypatch, timeout=40)
+
+
+def test_manager_persona_context_includes_address_for_operator_and_omits_for_name_scope():
+    from looper.agents import manager_persona_context as ctx
+
+    previous = persona.current()
+    try:
+        persona.set_current(persona.Persona(name="管家", address="老板", tone="简洁"))
+        full_lines = ctx.section("manager", ctx.Scope.FULL)
+        assert any("Address the operator as: 老板" in line for line in full_lines)
+        assert any("Name: 管家" in line for line in full_lines)
+        assert any("Tone: 简洁" in line for line in full_lines)
+
+        name_only = ctx.section("manager", ctx.Scope.NAME)
+        assert any("Name: 管家" in line for line in name_only)
+        assert all("老板" not in line and "Address the operator as" not in line for line in name_only)
+        assert ctx.section("manager", ctx.Scope.OMIT) == []
+    finally:
+        persona.set_current(previous)

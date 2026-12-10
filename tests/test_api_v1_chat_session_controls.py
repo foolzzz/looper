@@ -168,10 +168,11 @@ def test_turn_reports_a_queued_token_as_received() -> None:
     assert body["turn"]["state"] == "received" and body["turn"]["stopping"] is False
 
 
-def test_stop_setting_is_off_by_default() -> None:
+def test_stop_setting_is_on_by_default(shipped_defaults: None) -> None:
     from looper.agents import chat_settings as fresh
 
-    assert fresh.DEFAULT_STOP_ENABLED is False
+    assert fresh.DEFAULT_STOP_ENABLED is True
+    assert fresh.stop_enabled() is True
 
 
 def test_stop_is_refused_and_changes_nothing_when_the_setting_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,16 +191,17 @@ def test_turn_keeps_working_when_the_setting_is_off(monkeypatch: pytest.MonkeyPa
 
 
 def test_the_dashboard_reads_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def ledger_off() -> bool:
-        return False
+    async def no_rows(keys, **_kwargs):
+        return {}
 
-    monkeypatch.setattr("looper.db.ledger.enabled", ledger_off)
+    monkeypatch.setattr(chat_settings.db_settings, "get_settings", no_rows)
     monkeypatch.setattr(chat_settings, "_stop_enabled", False)
-    assert _call(_Manager(), "POST", "/api/v1/chat_settings/get") == (
-        200, {"stop_enabled": False, "completion_turns": "off", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False})
+    view = {"stop_enabled": False, "completion_turns": "off", "completion_turns_is_default": True,
+            "research_order": False, "research_order_is_default": True,
+            "ledger_enabled": False, "ledger_enabled_is_default": True}
+    assert _call(_Manager(), "POST", "/api/v1/chat_settings/get") == (200, view)
     monkeypatch.setattr(chat_settings, "_stop_enabled", True)
-    assert _call(_Manager(), "POST", "/api/v1/chat_settings/get") == (
-        200, {"stop_enabled": True, "completion_turns": "off", "completion_turns_is_default": True, "research_order": False, "ledger_enabled": False})
+    assert _call(_Manager(), "POST", "/api/v1/chat_settings/get") == (200, {**view, "stop_enabled": True})
 
 
 @pytest.mark.parametrize("body", [b"{}", b'{"stop_enabled": "yes"}', b'{"stop_enabled": 1}', b'{"other": true}'])

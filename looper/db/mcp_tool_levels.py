@@ -13,7 +13,6 @@ from .connection import get_pool
 
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 TOOLS_MAX = 200
-LEVELS = ("inside",)
 
 
 class DeclarationError(ValueError):

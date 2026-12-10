@@ -112,6 +112,7 @@ class RefuseReason(str, Enum):
     # did not set the session up with the tools and directories Looper asked for.
     MCP_UNSUPPORTED_ON_RUNTIME = "mcp_unsupported_on_runtime"
     RUNNER_SETUP_MISMATCH = task_manager_safety.Reason.RUNNER_SETUP_MISMATCH.value
+    OUTSIDE_MODEL_MODE = "outside_model_mode"
 
 
 def _off_text(reason: RefuseReason) -> str:
@@ -238,6 +239,15 @@ class _InitMismatch(Exception):
 
 class _ResumeFailed(Exception):
     pass
+
+
+class _TurnStopped(Exception):
+    """The turn's ``TurnCancel`` was requested before a model turn began."""
+
+
+def _check_cancel(cancel: TurnCancel | None) -> None:
+    if cancel is not None and cancel.requested:
+        raise _TurnStopped()
 
 
 RESUME_EXIT_GRACE_SEC = 2.0  # how long a resume whose stdin closed may take to be seen as exited
@@ -397,21 +407,27 @@ class TaskManagerAgent:
     def _mcp_cwd(self) -> Path:
         return self.pool.runtime_root / "task-managers" / self.task_id / "mcp-cwd"
 
-    async def prepare(self, *, sink: TurnSink | None = None) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+    async def prepare(self, *, sink: TurnSink | None = None,
+                      cancel: TurnCancel | None = None) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
         """Read configuration afresh; no launch bypasses the direct-mode review checks."""
         try:
-            return await self._prepare()
+            return await self._prepare(sink=sink, cancel=cancel)
         except RuntimeUnsupported as exc:
             if not self.hosted:
                 raise
             await self.resident.stop(kill=True)
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED, str(exc)) from exc
+        except Refused:
+            await self.resident.stop(kill=True)
+            raise
         except BaseException:
             if not self.resident.started:
                 await self.resident.stop(kill=True)
             raise
 
-    async def _prepare(self) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+    async def _prepare(self, *, sink: TurnSink | None = None,
+                       cancel: TurnCancel | None = None) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+        _check_cancel(cancel)
         if (off := _off_reason()) is not None:
             raise Refused(off, _off_text(off))
         if self.pool.closing:
@@ -440,6 +456,15 @@ class TaskManagerAgent:
                           task_manager_runtime.sandbox_required_text(settings.profile.name))
         if settings.error or settings.profile_error:
             raise RuntimeError(settings.error or settings.profile_error)
+        from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+        source = source_for(settings)
+        if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+            try:
+                await check_choice("task_manager", settings.profile.id, source, task_id=self.task_id)
+            except OutsideModelMode as exc:
+                await self.resident.stop(kill=True)
+                raise Refused(RefuseReason.OUTSIDE_MODEL_MODE, str(exc)) from exc
         await self._select_resident(ADAPTERS[settings.profile.runtime.type])
         hosted = self.hosted
         project = await projects.get_task_project(self.task_id)
@@ -453,6 +478,7 @@ class TaskManagerAgent:
             reopened = await task_workspaces.reopen(task, runtime_root=self.pool.runtime_root, links=links, note=note)
         except task_workspaces.TaskWorkspaceError as exc:
             raise Refused(RefuseReason.WORKSPACE, str(exc)) from exc
+        _check_cancel(cancel)
         direct = (tasks.interaction_mode(task["status"]) is tasks.InteractionMode.DIRECT
                   and reopened.mode is task_workspaces.ReopenMode.WRITE)
         self.mode = "direct" if direct else "orchestrated"
@@ -493,7 +519,7 @@ class TaskManagerAgent:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.") from exc
                 if hook is None:
                     raise Refused(RefuseReason.OUTBOUND_REVIEW_UNAVAILABLE, "The outbound review hook is unavailable.")
-            run = Launch(settings=settings, library=library, role=None, use_id="task_manager",
+            run = Launch(settings=settings, library=library, role=AgentType.TASK_MANAGER, use_id="task_manager",
                          access=Access.FULL if direct else Access.READ_ONLY, tool_hook=hook)
             if direct:
                 allowed = task_conversations_settings.manager_mcp()
@@ -522,11 +548,13 @@ class TaskManagerAgent:
                     if agent is not self and agent.resident.started and agent.mode == "direct"]
 
         if direct:
+            _check_cancel(cancel)
             unconfined = await task_manager_dirs.unconfined_places()
             # Filesystem calls run in a thread so a slow mount does not stall the pool's event loop.
             problem, checked = await asyncio.to_thread(
                 task_manager_dirs.inspect, task, reopened.work_dir, environment=launch.runtime.environment(launch),
                 runtime_root=self.pool.runtime_root, live=live_direct(), unconfined=unconfined)
+            _check_cancel(cancel)
             if problem is not None:
                 task_manager_safety.record_refusal(task_manager_safety.Reason(problem.reason.value), phase)
                 raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
@@ -575,6 +603,7 @@ class TaskManagerAgent:
         async with self.pool._available:
             notified = False
             while not await self.pool._slot(self):
+                _check_cancel(cancel)
                 if self.pool.closing:
                     raise Refused(RefuseReason.SHUTTING_DOWN, "The task Manager is shutting down.")
                 if sink is not None and not notified:
@@ -582,6 +611,7 @@ class TaskManagerAgent:
                                                               "active": self.pool.working_count()})
                     notified = True
                 await self.pool._available.wait()
+            _check_cancel(cancel)
             if self.pool.closing:
                 raise Refused(RefuseReason.SHUTTING_DOWN, "The task Manager is shutting down.")
             restarting = not self.resident.started or self.resident.stale(signature)
@@ -589,6 +619,7 @@ class TaskManagerAgent:
             if restarting:
                 self.started_for_turn = "resume" if self.session_id else "launch"
                 await self.resident.stop()
+                _check_cancel(cancel)
                 if direct and not hosted:  # a fresh, empty start directory for the servers of the new process
                     await asyncio.to_thread(operator_mcp.reset_cwd, self._mcp_cwd())
                 launch = await configure()
@@ -607,12 +638,15 @@ class TaskManagerAgent:
                     logger.warning("task Manager %s: %s", self.task_id, warning)
                 settings_file = command[command.index("--settings") + 1] if "--settings" in command else ""
                 if direct and not hosted:
+                    _check_cancel(cancel)
                     problem = await task_manager_safety.gate(executable, cwd=reopened.work_dir, environment=self._cli_environment(launch),
                         phase=phase, settings_file=Path(settings_file), review_hook=False)
+                    _check_cancel(cancel)
                     if problem is not None:
                         await self.resident.stop(kill=True)
                         raise Refused(RefuseReason(problem.reason.value), problem.notice)
                 if direct:
+                    _check_cancel(cancel)
                     if self.dir_lock is not None:
                         self.dir_lock.release()
                         self.dir_lock = None
@@ -628,6 +662,7 @@ class TaskManagerAgent:
                         await self.resident.stop(kill=True)
                         raise Refused(RefuseReason(problem.reason.value), problem.text, problem.kind)
                     self.dir_lock = lock
+                _check_cancel(cancel)
                 if hosted:
                     if self.session_id:
                         command += launch.runtime.resume_args(self.session_id)
@@ -713,12 +748,14 @@ class TaskManagerAgent:
             await self._refuse_runner(f"tools/roots report {report!r} does not match {self._expected_tools()} {roots}",
                                       self.started_for_turn or "turn")
 
-    async def _verify(self, launch: Launch, reopened: Any) -> None:
+    async def _verify(self, launch: Launch, reopened: Any, *, cancel: TurnCancel | None = None) -> None:
         """Read back the CLI's effective settings before the turn's user message is written (direct sessions): any
         difference from what the launch injected, or a readback that cannot be done, refuses the turn and ends the
         process. At a launch or resume it is the first thing after the process starts."""
+        _check_cancel(cancel)
         if self.hosted:
             await self._verify_runner(reopened)
+            _check_cancel(cancel)
             return
         if self.mode != "direct":
             return
@@ -740,9 +777,27 @@ class TaskManagerAgent:
             known_tools=task_manager_readback.KNOWN_BUILTIN_TOOLS[task_manager_safety.VERIFIED_CLI_VERSION])
         self.init_tools = None
         try:
-            readback = await task_manager_readback.read(self.resident, phase)
+            read_task = asyncio.create_task(task_manager_readback.read(self.resident, phase))
+            unregister = cancel.on_request(read_task.cancel) if cancel is not None else (lambda: None)
+            try:
+                if cancel is not None and cancel.requested:
+                    read_task.cancel()
+                readback = await read_task
+            except asyncio.CancelledError:
+                if cancel is not None and cancel.requested:
+                    # Readback was interrupted mid-protocol; end the resident so no half-read stream survives.
+                    await self.resident.stop(kill=True)
+                    raise _TurnStopped() from None
+                raise
+            finally:
+                unregister()
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+            _check_cancel(cancel)
             mismatches = task_manager_readback.compare(readback, expected)
         except task_manager_readback.ReadbackUnavailable as exc:
+            _check_cancel(cancel)
             if phase == "resume" and await self.resident.gone(RESUME_EXIT_GRACE_SEC):
                 return  # a resume that exited at once is the turn's own ``_ResumeFailed`` (a fresh session follows)
             mismatches = [task_manager_readback.Mismatch(task_manager_safety.Reason.READBACK_UNAVAILABLE, exc.item,
@@ -763,11 +818,11 @@ class TaskManagerAgent:
         raise Refused(RefuseReason(reason.value),
                       task_manager_readback.notice(mismatches, task_manager_safety.VERIFIED_CLI_VERSION))
 
-    async def _prepare_turn(self) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
+    async def _prepare_turn(self, *, cancel: TurnCancel | None = None) -> tuple[Mapping[str, Any], Any, Launch, SystemPrompt]:
         """``prepare`` for a turn. A direct session of a worktree task is refused here too, after the directory check
         (``task_manager_dirs.check``) that refuses it before any launch: the turn's ref guard and end-of-turn commit
         were not reviewed for that combination."""
-        prepared = await self.prepare()
+        prepared = await self.prepare(cancel=cancel)
         if self.mode == "direct" and prepared[0].get("workspace_mode") == "worktree":
             task_manager_safety.record_refusal(task_manager_safety.Reason.WORKTREE_UNSUPPORTED, "turn")
             await self.resident.stop(kill=True)
@@ -778,6 +833,7 @@ class TaskManagerAgent:
         return prepared
 
     async def turn(self, request: _Request) -> None:
+        _check_cancel(request.cancel)
         try:
             gate = await task_budget.gate(self.task_id)
         except Exception:
@@ -785,13 +841,15 @@ class TaskManagerAgent:
             await activity.insert_activity(task_id=self.task_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="budget_unverifiable: cannot read task costs; allowing this task Manager turn")
             gate = None
+        _check_cancel(request.cancel)
         if gate is not None and not gate.allowed:
             raise Refused(RefuseReason.BUDGET, "这个任务已到花费上限，提高上限后再说")
         if gate is not None and gate.unknown_models:
             await activity.insert_activity(task_id=self.task_id, kind="error", category=activity.ActivityCategory.PROGRESS,
                 summary="Warning: task Manager cost is unknown for " + ", ".join(gate.unknown_models))
-        task, reopened, launch, prompt = await self._prepare_turn()
-        await self._verify(launch, reopened)
+        task, reopened, launch, prompt = await self._prepare_turn(cancel=request.cancel)
+        await self._verify(launch, reopened, cancel=request.cancel)
+        _check_cancel(request.cancel)
         # A worktree task never gets here in direct mode (``_prepare_turn``), so the worktree conditions below are
         # unreachable in v1.
         # An in-place direct session writes the real checkout: record its branches and tags and settle the task branch
@@ -800,6 +858,7 @@ class TaskManagerAgent:
         refs_before, task_branch = ((await task_manager_refs.begin_turn(task, reopened.work_dir, sink=request.sink, phase="turn",
                                                                        warnings=ref_warnings))
                                     if self.mode == "direct" and task.get("workspace_mode") != "worktree" else (None, ""))
+        _check_cancel(request.cancel)
         if not request.admitted.done():
             request.admitted.set_result(Submitted("started"))
         # After the readback and every gate that can refuse the turn: a refused turn does not use up the notice.
@@ -921,8 +980,8 @@ class TaskManagerAgent:
                         await request.sink.event(TaskManagerEvent.SESSION_FRESH,
                                                 {"reason": "resume_failed", "detail": str(exc)})
                         # Re-run all configuration and review gates before the one fresh attempt.
-                        task, reopened, launch, prompt = await self._prepare_turn()
-                        await self._verify(launch, reopened)
+                        task, reopened, launch, prompt = await self._prepare_turn(cancel=request.cancel)
+                        await self._verify(launch, reopened, cancel=request.cancel)
                         await self._notice_skipped(request.sink, request.message_id)
                         continue
                     text = str((result.result_event or {}).get("result") or "".join(pieces))
@@ -1079,9 +1138,18 @@ class TaskManagerPool:
             if (off := _off_reason()) is not None:
                 raise Refused(off, _off_text(off))
             await agent.turn(request)
+        except _TurnStopped:
+            if not agent.resident.started or agent.started_for_turn is not None:
+                await agent.resident.stop(kill=True)
+            if not request.admitted.done():
+                request.admitted.set_result(Submitted("started"))
+            await request.sink.event(TaskManagerEvent.STOPPED, {"method": "kill"})
+            await request.sink.final("", "stopped")
         except Refused as exc:
+            await agent.resident.stop(kill=True)
             await self._refuse(request, exc.reason, str(exc), exc.kind)
         except asyncio.CancelledError:
+            await agent.resident.stop(kill=True)
             if not request.admitted.done():
                 request.admitted.set_result(Submitted("refused", RefuseReason.SHUTTING_DOWN))
             raise  # Interrupted turns are not replayed on restart.
@@ -1094,7 +1162,7 @@ class TaskManagerPool:
         finally:
             task_manager_refs.close_turn(request.task_id)  # a turn that failed before its ref report
             async with self._lock:
-                agent.busy, agent.running, agent.last_used = False, None, self.clock()
+                agent.busy, agent.running, agent.started_for_turn, agent.last_used = False, None, None, self.clock()
                 self._active.pop(request.task_id, None)
                 self._available.notify_all()
                 await self._dispatch()
@@ -1120,6 +1188,8 @@ class TaskManagerPool:
         active = self._active.get(task_id)
         if active and active.message_id == message_id:
             active.cancel.request()
+            async with self._lock:
+                self._available.notify_all()
             return True
         async with self._lock:
             queued = next((r for r in self._pending if r.task_id == task_id and r.message_id == message_id), None)

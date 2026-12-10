@@ -556,22 +556,97 @@ def test_cancelled_waiter_does_not_leak_slot(controller):
     asyncio.run(scenario())
 
 
-def test_global_drain_blocks_unlimited_and_nested_runs(controller):
+def test_global_drain_blocks_top_level_and_orphan_runs_even_when_unlimited(controller):
     async def scenario():
+        from looper.db import profile_registry
+
         c = controller
+        profile_registry.get_provider.return_value["max_concurrency"] = None
         c.draining = lambda: True
-        await c.register("account", Lane.USER_TASK, "parent")
-        task = asyncio.create_task(
-            c.acquire("account", Lane.USER_TASK, "child", parent="parent")
+        top_level = asyncio.create_task(c.acquire("account", Lane.USER_TASK, "top-level"))
+        orphan_child = asyncio.create_task(
+            c.acquire("account", Lane.USER_TASK, "orphan", parent="not-running")
         )
         await tick()
-        assert not task.done()
+        assert not top_level.done() and not orphan_child.done()
         c.draining = lambda: False
         await c.wake()
-        await c.release("parent")
-        grant = await task
-        assert grant.owner == "child"
+        first, second = await asyncio.gather(top_level, orphan_child)
+        assert (first.owner, second.owner) == ("top-level", "orphan")
+        await c.release("top-level")
+        await c.release("orphan")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("borrow_parent", [True, False])
+def test_global_drain_allows_in_turn_child_of_running_parent_without_deadlock(controller, borrow_parent):
+    async def scenario():
+        c = controller
+        await c.register("account", Lane.USER_TASK, "planner-task")
+        c.draining = lambda: True
+        grant = await asyncio.wait_for(
+            c.acquire(
+                "account",
+                Lane.BACKGROUND,
+                "child",
+                parent="planner-task",
+                borrow_parent=borrow_parent,
+            ),
+            1,
+        )
+        assert grant.owner == "child" and grant.borrowed is True
         await c.release("child")
+        await c.release("planner-task")
+
+    asyncio.run(scenario())
+
+
+def test_global_drain_pumps_queued_child_of_running_parent_and_reacquiring_parent(controller):
+    async def scenario():
+        c = controller
+        await c.register("account", Lane.USER_TASK, "planner-task")
+        # Queued before drain (borrow_parent=False keeps normal concurrency limit).
+        queued_child = asyncio.create_task(
+            c.acquire(
+                "account",
+                Lane.USER_TASK,
+                "queued-explorer",
+                parent="planner-task",
+                borrow_parent=False,
+            )
+        )
+        await tick()
+        assert not queued_child.done()
+        c.draining = lambda: True
+        await c.wake()
+        grant = await asyncio.wait_for(queued_child, 1)
+        assert grant.owner == "queued-explorer" and grant.borrowed is True
+        await c.release("queued-explorer")
+
+        # A parent that lent its slot before drain must still be able to reclaim it during drain.
+        c.draining = lambda: False
+        lent_child = asyncio.create_task(c.acquire("account", Lane.USER_TASK, "lent-child"))
+        await tick()
+        entered = asyncio.Event()
+        finish_wait = asyncio.Event()
+
+        async def wait_and_timeout():
+            async with c.lend("planner-task", ["lent-child"]):
+                entered.set()
+                await finish_wait.wait()
+
+        waiter = asyncio.create_task(wait_and_timeout())
+        await entered.wait()
+        await lent_child
+        c.draining = lambda: True
+        finish_wait.set()
+        await tick()
+        assert not waiter.done()
+        await c.release("lent-child")
+        await asyncio.wait_for(waiter, 1)
+        assert "planner-task" in c.running
+        await c.release("planner-task")
 
     asyncio.run(scenario())
 

@@ -56,6 +56,9 @@ def test_cli_operator_can_list_without_a_client_file(tmp_path, monkeypatch, caps
     async def list_active():
         return []
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
     monkeypatch.setattr(api_clients, "list_active", list_active)
     monkeypatch.setattr(sys, "stdin", io.StringIO(TOKEN + "\n"))
     if source == "terminal":

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.room import MemberKind, RoomDelivery, RoomInput, RoomService, Seat, room_section
 from looper.agents.runtimes import ADAPTERS, Capability, RoomPush, room_push
 from looper.agents.runtimes.channel import DeliveryResult
@@ -26,7 +26,7 @@ from tests.run_handle_support import ScriptedRun
 
 
 def _launch(steer: bool, runtime_type: str = "codex") -> Launch:
-    launch = Launch(use_id="task_manager")
+    launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
     runtime = replace(launch.profile.runtime, type=runtime_type,
                       capabilities=(ADAPTERS[runtime_type].capabilities - {Capability.STEER})
                       | ({Capability.STEER} if steer else set()))

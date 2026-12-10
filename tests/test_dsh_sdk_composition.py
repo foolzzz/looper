@@ -107,7 +107,7 @@ def test_sandbox_approval_and_endpoint_are_fixed(tmp_path):
     assert "session-telemetry-otel" not in configs  # disabled, not configured
     adapter = configs["llm-deepseek"]
     assert adapter == {"apiKeyEnv": "DEEPSEEK_API_KEY", "baseURL": "http://127.0.0.1:9", "reasoningEffort": "max",
-                       "models": [{"id": "deepseek-flash", "contextWindow": 64000}]}
+                       "models": [{"id": "deepseek-flash", "maxTokens": 16000, "contextWindow": 64000}]}
     assert configs["agent-default-model"] == {"provider": "deepseek-official", "model": "deepseek-flash"}
     # Web, skills and sub-agents stay out: none has a config row, only a disabled one.
     assert not {"tool-web", "skill-filesystem"} & set(configs)

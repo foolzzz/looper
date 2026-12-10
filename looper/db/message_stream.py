@@ -16,9 +16,7 @@ import asyncpg
 
 from .connection import get_pool
 
-INGEST_MODES = ("off", "bridge", "collect")
 CHAT_KINDS = ("p2p", "group", "topic", "unknown")
-RUN_MODES = ("bridge", "collect", "listing", "import")
 STALE_AFTER_SECONDS = 3600
 _BATCH = 500
 _LOCK_CLASS = 0x6D736667  # "msfg"
@@ -394,20 +392,35 @@ async def delete_events(source_id: str, scope: str, *, message_id: str | None = 
     return {"deleted": int(result.rsplit(" ", 1)[-1]), "deletion_id": deletion_id}
 
 
-async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None) -> int:
-    """Daily per-source cleanup, including sources whose collector is off. Keep text and original byte counts."""
-    async with transaction(db) as conn:
-        await _mutation_lock(conn, source_id)
-        source = await conn.fetchrow(
-            "SELECT * FROM event_sources WHERE id = $1 AND (retention_last_at IS NULL "
-            "OR retention_last_at <= $2::timestamptz - interval '1 day') FOR UPDATE", source_id, now)
-        if source is None:
-            return 0
-        result = await conn.execute(
-            """UPDATE source_events SET body = NULL, body_dropped_at = $2
-               WHERE source_id = $1 AND body IS NOT NULL AND (
-                 (sender_kind = 'app' AND sent_at < $2::timestamptz - make_interval(days => $3))
-                 OR (sender_kind <> 'app' AND sent_at < $2::timestamptz - make_interval(days => $4)))""",
-            source_id, now, source["app_body_retention_days"], source["body_retention_days"])
-        await conn.execute("UPDATE event_sources SET retention_last_at = $2 WHERE id = $1", source_id, now)
-    return int(result.rsplit(" ", 1)[-1])
+RETAIN_BODIES_BATCH = 5000
+
+
+async def retain_bodies(source_id: str, *, now: datetime, db: Db | None = None,
+                        batch_size: int = RETAIN_BODIES_BATCH) -> int:
+    """Daily per-source cleanup in bounded batches, including sources whose collector is off. Keep text and byte counts."""
+    total = 0
+    while True:
+        async with transaction(db) as conn:
+            await _mutation_lock(conn, source_id)
+            source = await conn.fetchrow(
+                "SELECT app_body_retention_days, body_retention_days FROM event_sources "
+                "WHERE id = $1 AND (retention_last_at IS NULL "
+                "OR retention_last_at <= $2::timestamptz - interval '1 day') FOR UPDATE", source_id, now)
+            if source is None:
+                return total
+            result = await conn.execute(
+                """UPDATE source_events SET body = NULL, body_dropped_at = $2
+                   WHERE seq IN (
+                       SELECT seq FROM source_events
+                       WHERE source_id = $1 AND body IS NOT NULL AND (
+                         (sender_kind = 'app' AND sent_at < $2::timestamptz - make_interval(days => $3))
+                         OR (sender_kind <> 'app' AND sent_at < $2::timestamptz - make_interval(days => $4)))
+                       LIMIT $5
+                   )""",
+                source_id, now, source["app_body_retention_days"], source["body_retention_days"], batch_size)
+            count = int(result.rsplit(" ", 1)[-1])
+            total += count
+            if count < batch_size:
+                await conn.execute("UPDATE event_sources SET retention_last_at = $2 WHERE id = $1", source_id, now)
+                break
+    return total

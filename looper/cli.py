@@ -514,6 +514,9 @@ def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     upgrade = service_commands.add_parser(
         "upgrade", allow_abbrev=False, help="Plan, drain, install and restart the changed components.")
     upgrade.add_argument("--dry-run", action="store_true", help="Print the upgrade plan only.")
+    upgrade.add_argument("--full-sync", action="store_true",
+                         help="Run the dependency sync while the service is stopped even when the target's "
+                              "lock and environment match (default off).")
     upgrade.add_argument("--backup-before-stop", action="store_true",
                          help="Take a verified migration backup before draining (default off). Writes after its "
                               "snapshot are absent; reuse expires after 15 minutes. Registry upgrades still back up at startup.")
@@ -529,6 +532,9 @@ def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     upgrade.add_argument("--preflight-wait", type=float, default=0.0,
                          help="With --no-force on a control-plane upgrade, wait for non-keepable runs "
                               "before draining, polling every 15 seconds (default 0, disabled).")
+    upgrade.add_argument("--drain-runs", action="store_true",
+                         help="Wait for all active runs (including keepable runs) to reach a step boundary "
+                              "before stopping (default off).")
     restart.add_argument("--drain", action="store_true", help="Drain active runs before restarting.")
     for command in (upgrade, restart):
         command.add_argument("--drain-timeout", type=float, default=1200.0,
@@ -712,7 +718,8 @@ def _service(args: argparse.Namespace) -> int:
                                   timeout=args.timeout, drain_timeout=args.drain_timeout,
                                   turns_timeout=args.turns_timeout, no_force=args.no_force,
                                   preflight_wait=args.preflight_wait, backup_before_stop=args.backup_before_stop,
-                                  skip_ops_check=args.skip_ops_check))
+                                  skip_ops_check=args.skip_ops_check, full_sync=args.full_sync,
+                                  drain_runs=args.drain_runs))
         elif args.service_command == "restart":
             print(service.restart(host, label=args.label, timeout=args.timeout, drain=args.drain,
                                   drain_timeout=args.drain_timeout, no_force=args.no_force))

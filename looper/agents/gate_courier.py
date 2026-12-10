@@ -128,10 +128,16 @@ def message_text(row: Mapping[str, Any], chat: GateChat, *, dashboard_url: str =
     group = [GROUP_LINE] if chat.lark_group and waiting else []
     if chat.channel == "web":
         link = task_link(dashboard_url, row["task_id"])
-        answer = [f"[在任务页面作答]({link})"]
+        ref = [f"编号：G-{row['gate_id']}"] if row.get("gate_id") is not None else []
+        answer = [*ref, f"[在任务页面作答]({link})"]
     else:
         link = task_link_line(dashboard_url, row["task_id"], chat.channel, group=chat.in_group) or ""
-        answer = [ANSWER_LINE, *group, link, COMMANDS_LINE]
+        if row.get("gate_id") is not None:
+            ref = ([f"编号：G-{row['gate_id']}"] if chat.in_group else
+                   [f"编号：G-{row['gate_id']}（私聊可直接回复「G-{row['gate_id']} 回答」或「/gate 回答」）"])
+        else:
+            ref = []
+        answer = [ANSWER_LINE, *group, link, *ref, COMMANDS_LINE]
     agenda = row.get("agenda") or []
     findings = [f"目前的发现：{_clip(row['findings'], FINDINGS_CHARS)}"] if row.get("findings") else []
     match kind:
@@ -289,18 +295,29 @@ class GateCourier:
 
     @staticmethod
     async def _decide(row: Mapping[str, Any], chat: GateChat) -> delivery.Decision | None:
-        """Decide on a reminder or needs-you notice. User replies and the Planner's answers keep their own path."""
+        """Decide on a reminder or needs-you notice. User replies and the Planner's answers keep their own path.
+
+        The first needs-you notice of a gate and its first reminder stay blocking: they hold back a task, so neither
+        quiet hours nor the daily cap applies. From the second reminder on, the message is ordinary proactive traffic
+        and respects both."""
         message = MessageKind(row["kind"])
         if message not in WHILE_WAITING or not chat_settings.delivery_enabled():
             return None
         kind = delivery.ChatKind.GROUP if chat.in_group else delivery.ChatKind.DIRECT
         source = delivery.DeliveryKind.GATE_REMINDER if message is MessageKind.REMINDER else delivery.DeliveryKind.TASK_NOTICE
-        try:
+        later_reminder = message is MessageKind.REMINDER and int(row.get("reminder_ordinal") or 0) > 1
+        if later_reminder:
+            urgency = delivery.Urgency.NORMAL
+            last_user_message_at = await db_user_gates.last_user_message_at(row["step_id"])
+        else:
             # Blocking: neither the cap nor the grace after the user wrote applies, so no last message is looked up.
+            urgency = delivery.Urgency.BLOCKING
+            last_user_message_at = None
+        try:
             return await delivery.decide(
-                delivery.Delivery(source, delivery.Urgency.BLOCKING, kind),
+                delivery.Delivery(source, urgency, kind),
                 dedupe_key=_key(row), channel_id=chat.channel_id, chat=chat.target.id,
-                last_user_message_at=None, source_ref=row["step_id"], manager_id=row.get("manager_id"),
+                last_user_message_at=last_user_message_at, source_ref=row["step_id"], manager_id=row.get("manager_id"),
                 task_id=row["task_id"], step_id=row["step_id"], schedule_id=row.get("schedule_id"))
         except Exception:
             logger.exception("no delivery decision on gate message %s; posting it as with the layer off", row["id"])

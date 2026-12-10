@@ -57,7 +57,8 @@ def _launch(*, executable: str = "grok", library: AgentLibrary | None = None, re
     profile = ResolvedAgentProfile("agent-grok", "grok/grok-4.7",
                                    RuntimeSpec("rt-grok", "grok", "grok", executable, GROK.capabilities),
                                    resolved.model.id, effort or None, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(), use_id="task_manager")
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(),
+                  role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _read_only_launch() -> Launch:
@@ -363,7 +364,7 @@ def test_the_config_keeps_the_operators_and_other_tools_directories_out(
 
 
 @pytest.mark.parametrize(("role", "consult", "read_only"), [
-    (None, False, False),
+    (AgentType.TASK_MANAGER, False, False),
     (AgentType.WORKER, False, False),
     (AgentType.PLANNER, False, True),
     (AgentType.WORKER, True, True),
