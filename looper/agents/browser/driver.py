@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .policy import ElementFacts
+from .policy import ElementFacts, validate_ref
 
 MAX_TOTAL_TABS = 4
 MAX_SESSION_TABS = 2
@@ -59,6 +60,10 @@ class BrowserDriver(Protocol):
 
     async def blank_or_close_tab(self, session_key: str, tab_id: str) -> None: ...
 
+    async def current_url(self, session_key: str, tab_id: str) -> str: ...
+
+    async def active_element(self, session_key: str, tab_id: str) -> ElementFacts | None: ...
+
     async def snapshot(self, session_key: str, tab_id: str) -> RawSnapshot: ...
 
     async def extract_text(self, session_key: str, tab_id: str, ref: str | None = None) -> tuple[str, str]: ...
@@ -77,7 +82,7 @@ class BrowserDriver(Protocol):
 
     async def select(self, session_key: str, tab_id: str, ref: str, value: str) -> NavigationResult: ...
 
-    async def press(self, session_key: str, tab_id: str, key: str) -> NavigationResult: ...
+    async def press(self, session_key: str, tab_id: str, key: str, ref: str | None = None) -> NavigationResult: ...
 
     async def close_tab(self, session_key: str, tab_id: str) -> None: ...
 
@@ -98,8 +103,10 @@ class FakePage:
     body_text: str = ""
     redirect_to: str | None = None
     status_code: int = 200
+    active_ref: str | None = None
     on_click: Callable[[FakePage, str], str | None] | None = None
     on_fill: Callable[[FakePage, Sequence[tuple[str, str]], str | None], str | None] | None = None
+    on_press: Callable[[FakePage, str, str | None], str | None] | None = None
 
 
 @dataclass
@@ -110,6 +117,7 @@ class _FakeTab:
     title: str
     elements: list[ElementFacts]
     body_text: str
+    active_ref: str | None = None
     element_texts: dict[str, str] = field(default_factory=dict)
 
 
@@ -133,6 +141,7 @@ class FakeBrowserDriver:
         self.executed_writes: list[tuple[str, str, object]] = []
         self._tabs: dict[str, _FakeTab] = {}
         self._next_tab = 1
+        self._tab_lock = asyncio.Lock()
 
     def register_page(self, page: FakePage) -> None:
         self.pages[page.url] = page
@@ -163,43 +172,42 @@ class FakeBrowserDriver:
         return tab
 
     async def open_tab(self, session_key: str, url: str) -> NavigationResult:
-        self._maybe_crash()
-        session_tabs = [tab for tab in self._tabs.values() if tab.session_key == session_key]
-        if len(session_tabs) >= self.max_session_tabs:
-            raise BrowserDriverError(
-                "limit_tabs",
-                f"Session already has the maximum of {self.max_session_tabs} open tabs",
+        async with self._tab_lock:
+            self._maybe_crash()
+            session_tabs = [tab for tab in self._tabs.values() if tab.session_key == session_key]
+            if len(session_tabs) >= self.max_session_tabs:
+                raise BrowserDriverError(
+                    "limit_tabs",
+                    f"Session already has the maximum of {self.max_session_tabs} open tabs",
+                )
+            if len(self._tabs) >= self.max_total_tabs:
+                raise BrowserDriverError(
+                    "limit_tabs",
+                    f"Browser already has the maximum of {self.max_total_tabs} open tabs",
+                )
+            page = self._resolve_page(url)
+            tab_id = f"tab-{self._next_tab}"
+            self._next_tab += 1
+            self._tabs[tab_id] = _FakeTab(
+                tab_id=tab_id,
+                session_key=session_key,
+                url=page.url,
+                title=page.title,
+                elements=list(page.elements),
+                body_text=page.body_text,
+                active_ref=page.active_ref,
             )
-        if len(self._tabs) >= self.max_total_tabs:
-            raise BrowserDriverError(
-                "limit_tabs",
-                f"Browser already has the maximum of {self.max_total_tabs} open tabs",
-            )
-        page = self._resolve_page(url)
-        if page.status_code >= 500:
-            raise BrowserDriverError("site_error", f"Remote page returned HTTP {page.status_code}")
-        tab_id = f"tab-{self._next_tab}"
-        self._next_tab += 1
-        self._tabs[tab_id] = _FakeTab(
-            tab_id=tab_id,
-            session_key=session_key,
-            url=page.url,
-            title=page.title,
-            elements=list(page.elements),
-            body_text=page.body_text,
-        )
-        return NavigationResult(tab_id=tab_id, url=page.url, title=page.title, status_code=page.status_code)
+            return NavigationResult(tab_id=tab_id, url=page.url, title=page.title, status_code=page.status_code)
 
     async def navigate(self, session_key: str, tab_id: str, url: str) -> NavigationResult:
         self._maybe_crash()
         tab = self._require_tab(session_key, tab_id)
         page = self._resolve_page(url)
-        if page.status_code >= 500:
-            raise BrowserDriverError("site_error", f"Remote page returned HTTP {page.status_code}")
         tab.url = page.url
         tab.title = page.title
         tab.elements = list(page.elements)
         tab.body_text = page.body_text
+        tab.active_ref = page.active_ref
         return NavigationResult(tab_id=tab_id, url=page.url, title=page.title, status_code=page.status_code)
 
     async def blank_or_close_tab(self, session_key: str, tab_id: str) -> None:
@@ -207,16 +215,39 @@ class FakeBrowserDriver:
         if tab is not None and tab.session_key == session_key:
             del self._tabs[tab_id]
 
+    async def current_url(self, session_key: str, tab_id: str) -> str:
+        self._maybe_crash()
+        tab = self._require_tab(session_key, tab_id)
+        return tab.url
+
+    async def active_element(self, session_key: str, tab_id: str) -> ElementFacts | None:
+        self._maybe_crash()
+        tab = self._require_tab(session_key, tab_id)
+        if not tab.active_ref:
+            return None
+        for index, el in enumerate(tab.elements, start=1):
+            if f"e{index}" == tab.active_ref or el.ref == tab.active_ref:
+                return el
+        return None
+
     async def snapshot(self, session_key: str, tab_id: str) -> RawSnapshot:
         self._maybe_crash()
         tab = self._require_tab(session_key, tab_id)
         return RawSnapshot(url=tab.url, title=tab.title, elements=tuple(tab.elements), body_text=tab.body_text)
+
+    @staticmethod
+    def _validate_ref(ref: str) -> str:
+        try:
+            return validate_ref(ref)
+        except ValueError as exc:
+            raise BrowserDriverError("invalid_ref", str(exc)) from None
 
     async def extract_text(self, session_key: str, tab_id: str, ref: str | None = None) -> tuple[str, str]:
         self._maybe_crash()
         tab = self._require_tab(session_key, tab_id)
         if ref is None:
             return tab.url, tab.body_text
+        self._validate_ref(ref)
         for index, el in enumerate(tab.elements, start=1):
             if f"e{index}" == ref or el.ref == ref:
                 return tab.url, tab.element_texts.get(ref, el.name or el.value)
@@ -224,12 +255,16 @@ class FakeBrowserDriver:
 
     async def screenshot(self, session_key: str, tab_id: str, ref: str | None = None) -> bytes:
         self._maybe_crash()
-        self._require_tab(session_key, tab_id)
+        tab = self._require_tab(session_key, tab_id)
+        if ref is not None:
+            self._validate_ref(ref)
+            self._find_element_index(tab, ref)
         if self.fail_screenshots:
             raise BrowserDriverError("screenshot_failed", "Simulated screenshot capture failure")
         return _MINIMAL_PNG
 
     def _find_element_index(self, tab: _FakeTab, ref: str) -> int:
+        self._validate_ref(ref)
         for index, el in enumerate(tab.elements, start=1):
             if f"e{index}" == ref or el.ref == ref:
                 return index - 1
@@ -240,6 +275,7 @@ class FakeBrowserDriver:
         tab = self._require_tab(session_key, tab_id)
         idx = self._find_element_index(tab, ref)
         el = tab.elements[idx]
+        tab.active_ref = ref
         self.executed_writes.append(("click", tab_id, ref))
         page = self.pages.get(tab.url)
         if page is not None and page.on_click is not None:
@@ -276,6 +312,7 @@ class FakeBrowserDriver:
                 sensitive=el.sensitive,
                 selector_hint=el.selector_hint,
             )
+            tab.active_ref = ref
         if submit_ref is not None:
             self._find_element_index(tab, submit_ref)
         self.executed_writes.append(("fill", tab_id, (list(fields), submit_ref)))
@@ -305,13 +342,22 @@ class FakeBrowserDriver:
             sensitive=el.sensitive,
             selector_hint=el.selector_hint,
         )
+        tab.active_ref = ref
         self.executed_writes.append(("select", tab_id, (ref, value)))
         return NavigationResult(tab_id=tab_id, url=tab.url, title=tab.title)
 
-    async def press(self, session_key: str, tab_id: str, key: str) -> NavigationResult:
+    async def press(self, session_key: str, tab_id: str, key: str, ref: str | None = None) -> NavigationResult:
         self._maybe_crash()
         tab = self._require_tab(session_key, tab_id)
-        self.executed_writes.append(("press", tab_id, key))
+        if ref is not None:
+            self._find_element_index(tab, ref)
+            tab.active_ref = ref
+        self.executed_writes.append(("press", tab_id, (key, ref)))
+        page = self.pages.get(tab.url)
+        if page is not None and page.on_press is not None:
+            next_url = page.on_press(page, key, ref)
+            if next_url:
+                return await self.navigate(session_key, tab_id, next_url)
         return NavigationResult(tab_id=tab_id, url=tab.url, title=tab.title)
 
     async def close_tab(self, session_key: str, tab_id: str) -> None:

@@ -15,6 +15,21 @@ from enum import StrEnum
 
 from ..action_levels import ActionLevel
 
+REF_PATTERN = r"^e[1-9][0-9]*$"
+_REF_RE = None  # compiled lazily below
+
+
+def validate_ref(ref: object) -> str:
+    """Validate a snapshot element reference against ``^e[1-9][0-9]*$``."""
+    global _REF_RE
+    if _REF_RE is None:
+        import re
+
+        _REF_RE = re.compile(REF_PATTERN)
+    if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        raise ValueError(f"invalid element ref {ref!r}; expected format e1, e2, ...")
+    return ref
+
 DISALLOWED_SCHEMES = frozenset({
     "javascript",
     "data",

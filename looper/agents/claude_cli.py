@@ -171,7 +171,8 @@ def operator_settings_args(settings_dir: Path, content: Mapping[str, Any]) -> li
 def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = None,
                    settings_dir: Path | None = None, sealed: bool = False,
                    hooks: dict[str, Any] | None = None,
-                   sandbox: Mapping[str, Any] | None = None) -> list[str]:
+                   sandbox: Mapping[str, Any] | None = None,
+                   read_deny: Sequence[str] = ()) -> list[str]:
     """The flags that keep the operator's personal Claude Code configuration out of an agent run in ``cwd``.
 
     Every agent's command carries them, so the agents cannot diverge. A run
@@ -195,6 +196,8 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
     ``sandbox`` (the Manager's optional shell sandbox, ``task_manager_sandbox.ShellSandbox.settings``) goes in the
     settings too, which then are a private file, and no settings file loads: a project's hooks run outside the
     sandbox. ``disableAllHooks`` would also turn off the outbound review's hook, so it is not used for this.
+    ``read_deny`` adds Claude Code ``permissions.deny`` rules for sensitive runtime paths (such as the managed
+    browser profile directory) and disables project setting sources so the workspace cannot weaken them.
     """
     settings: dict[str, Any] = {"autoMemoryEnabled": False,
                                 "claudeMdExcludes": _outside_memory(Path(cwd), repository=not sealed),
@@ -205,13 +208,28 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
         settings["hooks"] = hooks
     if sandbox is not None:
         settings.update(sandbox)
+    deny_rules: list[str] = []
+    for raw_path in read_deny:
+        clean = str(Path(raw_path).resolve()).rstrip("/")
+        if not clean:
+            continue
+        for tool_name in ("Read", "Edit", "Write", "Glob", "Grep"):
+            deny_rules.append(f"{tool_name}(/{clean})")
+            deny_rules.append(f"{tool_name}(/{clean}/**)")
+    if deny_rules:
+        existing_perms = dict(settings.get("permissions") or {}) if isinstance(settings.get("permissions"), Mapping) else {}
+        existing_deny = list(existing_perms.get("deny") or ())
+        existing_perms["deny"] = list(dict.fromkeys((*existing_deny, *deny_rules)))
+        settings["permissions"] = existing_perms
     content = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
     if env is not None or sandbox is not None:
         if settings_dir is None:
             raise ValueError("runtime settings with environment values require a private settings directory")
         content = str(_private_settings_file(settings_dir, content))
+    elif deny_rules and settings_dir is not None:
+        content = str(_private_settings_file(settings_dir, content))
     return [
-        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None else "project",
+        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None or bool(deny_rules) else "project",
         "--strict-mcp-config",
         "--settings", content,
     ]

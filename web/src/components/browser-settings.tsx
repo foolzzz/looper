@@ -62,6 +62,26 @@ export interface BrowserActionView {
   created_at: string | null;
 }
 
+export interface BrowserProjectView {
+  project_id: string;
+  name: string;
+  browser?: boolean;
+}
+
+export interface PendingBrowserActionConfirmation {
+  confirmation_id: string;
+  session_id: number;
+  action_id: number;
+  tool: string;
+  effect: string;
+  level: string;
+  tab: string;
+  url: string;
+  snapshot_hash: string;
+  args_digest: string;
+  summary: string;
+}
+
 function parseHosts(raw: string): string[] {
   return raw
     .split(/[\n,]/)
@@ -84,20 +104,18 @@ async function fetchBootstrapSettings(): Promise<BrowserSettingsView> {
   return result;
 }
 
-async function saveBootstrapSettings(changes: Partial<BrowserSettingsView>): Promise<BrowserSettingsView> {
-  const result = await callV1<BrowserSettingsView>("/api/v1/system/capability_settings", {
+async function saveBootstrapSettings(
+  changes: Partial<BrowserSettingsView>,
+): Promise<BrowserSettingsView | V1PendingConfirmation> {
+  return callV1<BrowserSettingsView>("/api/v1/system/capability_settings", {
     capability: "browser",
     action: "update",
     changes,
   });
-  if ("status" in result) {
-    throw new Error(result.impact);
-  }
-  return result;
 }
 
-const LOGIN_BADGE_VARIANT: Record<LoginState, "secondary" | "default" | "destructive"> = {
-  never: "secondary",
+const LOGIN_BADGE_VARIANT: Record<LoginState, "outline" | "default" | "destructive"> = {
+  never: "outline",
   logged_in: "default",
   login_required: "destructive",
 };
@@ -117,7 +135,7 @@ export function BrowserSettingsSection() {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState("");
   const [settingsSaved, setSettingsSaved] = useState(false);
-  const [confirmToggle, setConfirmToggle] = useState(false);
+  const [pendingSettingsConfirm, setPendingSettingsConfirm] = useState<V1PendingConfirmation | null>(null);
 
   const [profile, setProfile] = useState<BrowserProfileView | null>(null);
   const [allowedHosts, setAllowedHosts] = useState("");
@@ -130,6 +148,14 @@ export function BrowserSettingsSection() {
   const [profileError, setProfileError] = useState("");
   const [profileSaved, setProfileSaved] = useState(false);
   const [pendingProfileConfirm, setPendingProfileConfirm] = useState<V1PendingConfirmation | null>(null);
+
+  const [projects, setProjects] = useState<BrowserProjectView[]>([]);
+  const [projectsError, setProjectsError] = useState("");
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [pendingProjectConfirm, setPendingProjectConfirm] = useState<V1PendingConfirmation | null>(null);
+
+  const [pendingActions, setPendingActions] = useState<PendingBrowserActionConfirmation[]>([]);
+  const [actionDecisionBusy, setActionDecisionBusy] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<BrowserSessionView[]>([]);
   const [expandedSession, setExpandedSession] = useState<number | null>(null);
@@ -149,6 +175,7 @@ export function BrowserSettingsSection() {
   const loadEnabledState = useCallback(async () => {
     setProfileError("");
     setAuditError("");
+    setProjectsError("");
     try {
       const prof = await callV1<BrowserProfileView>("/api/v1/browser/profile_get", {});
       if ("status" in prof) {
@@ -167,6 +194,25 @@ export function BrowserSettingsSection() {
     } catch (err) {
       setAuditError(errorText(err));
     }
+    try {
+      const proj = await callV1<{ projects: BrowserProjectView[] }>("/api/v1/project_admin/list", {});
+      if (!("status" in proj)) {
+        setProjects(proj.projects);
+      }
+    } catch (err) {
+      setProjectsError(errorText(err));
+    }
+    try {
+      const conf = await callV1<{ confirmations: PendingBrowserActionConfirmation[] }>(
+        "/api/v1/browser/confirmations_list",
+        {},
+      );
+      if (!("status" in conf)) {
+        setPendingActions(conf.confirmations);
+      }
+    } catch {
+      // Optional panel: keep quiet if server does not return pending list.
+    }
   }, [applyProfile]);
 
   const loadAll = useCallback(async () => {
@@ -181,6 +227,8 @@ export function BrowserSettingsSection() {
       } else {
         setProfile(null);
         setSessions([]);
+        setProjects([]);
+        setPendingActions([]);
       }
     } catch (err) {
       setSettingsError(errorText(err));
@@ -191,36 +239,91 @@ export function BrowserSettingsSection() {
     void loadAll();
   }, [loadAll]);
 
-  const saveSettings = async () => {
+  const saveSettings = async (confirmation?: V1PendingConfirmation) => {
     const parsedRetention = Number.parseInt(retentionDraft.trim(), 10);
-    if (!Number.isInteger(parsedRetention) || parsedRetention < 1 || parsedRetention > 3650) {
+    if (!confirmation && (!Number.isInteger(parsedRetention) || parsedRetention < 1 || parsedRetention > 3650)) {
       setSettingsError("Retention days must be a whole number from 1 to 3650.");
-      setConfirmToggle(false);
       return;
     }
     setSettingsBusy(true);
     setSettingsError("");
     setSettingsSaved(false);
     try {
-      const updated = await saveBootstrapSettings({
-        enabled: enabledDraft,
-        retention_days: parsedRetention,
-      });
-      setSettings(updated);
-      setEnabledDraft(updated.enabled);
-      setRetentionDraft(String(updated.retention_days));
+      const result = confirmation
+        ? await confirmV1<BrowserSettingsView>(confirmation.confirmation_id, confirmation.session)
+        : await saveBootstrapSettings({
+            enabled: enabledDraft,
+            retention_days: parsedRetention,
+          });
+      if ("status" in result) {
+        setPendingSettingsConfirm(result);
+        return;
+      }
+      setSettings(result);
+      setEnabledDraft(result.enabled);
+      setRetentionDraft(String(result.retention_days));
       setSettingsSaved(true);
-      setConfirmToggle(false);
-      if (updated.enabled) {
+      setPendingSettingsConfirm(null);
+      if (result.enabled) {
         await loadEnabledState();
       } else {
         setProfile(null);
         setSessions([]);
+        setProjects([]);
+        setPendingActions([]);
       }
     } catch (err) {
       setSettingsError(errorText(err));
+      setPendingSettingsConfirm(null);
     } finally {
       setSettingsBusy(false);
+    }
+  };
+
+  const toggleProjectBrowser = async (projectId: string, nextEnabled: boolean, confirmation?: V1PendingConfirmation) => {
+    setProjectBusy(true);
+    setProjectsError("");
+    try {
+      const result = confirmation
+        ? await confirmV1<{ project_id: string; browser: boolean }>(confirmation.confirmation_id, confirmation.session)
+        : await callV1<{ project_id: string; browser: boolean }>("/api/v1/browser/project_update", {
+            project_id: projectId,
+            browser: nextEnabled,
+          });
+      if ("status" in result) {
+        setPendingProjectConfirm(result);
+        return;
+      }
+      setProjects((prev) =>
+        prev.map((item) => (item.project_id === result.project_id ? { ...item, browser: result.browser } : item)),
+      );
+      setPendingProjectConfirm(null);
+    } catch (err) {
+      setProjectsError(errorText(err));
+      setPendingProjectConfirm(null);
+    } finally {
+      setProjectBusy(false);
+    }
+  };
+
+  const decidePendingAction = async (
+    item: PendingBrowserActionConfirmation,
+    decision: "approve" | "decline",
+  ) => {
+    setActionDecisionBusy(item.confirmation_id);
+    setAuditError("");
+    try {
+      await callV1("/api/v1/browser/confirm", {
+        confirmation_id: item.confirmation_id,
+        decision,
+        expected_args_digest: item.args_digest,
+      });
+      setPendingActions((prev) => prev.filter((row) => row.confirmation_id !== item.confirmation_id));
+      await loadEnabledState();
+    } catch (err) {
+      setAuditError(errorText(err));
+    } finally {
+      setActionDecisionBusy(null);
     }
   };
 
@@ -312,7 +415,7 @@ export function BrowserSettingsSection() {
                   <Switch
                     label="Enable managed browser"
                     checked={enabledDraft}
-                    disabled={settingsBusy || confirmToggle}
+                    disabled={settingsBusy || pendingSettingsConfirm !== null}
                     onChange={(checked) => {
                       setEnabledDraft(checked);
                       setSettingsSaved(false);
@@ -320,7 +423,7 @@ export function BrowserSettingsSection() {
                   />
                   <span className="text-sm font-medium">Enable managed browser</span>
                 </div>
-                <Badge variant={settings.enabled ? "default" : "secondary"}>
+                <Badge variant={settings.enabled ? "default" : "outline"}>
                   Saved: {settings.enabled ? "Enabled" : "Disabled"}
                 </Badge>
               </div>
@@ -334,7 +437,7 @@ export function BrowserSettingsSection() {
                   min={1}
                   max={3650}
                   value={retentionDraft}
-                  disabled={settingsBusy || confirmToggle}
+                  disabled={settingsBusy || pendingSettingsConfirm !== null}
                   onChange={(event) => {
                     setRetentionDraft(event.target.value);
                     setSettingsSaved(false);
@@ -345,8 +448,8 @@ export function BrowserSettingsSection() {
               <div className="flex flex-wrap items-center gap-3">
                 <Button
                   type="button"
-                  disabled={settingsBusy || !settingsDirty || confirmToggle}
-                  onClick={() => setConfirmToggle(true)}
+                  disabled={settingsBusy || !settingsDirty || pendingSettingsConfirm !== null}
+                  onClick={() => void saveSettings()}
                 >
                   Save browser settings
                 </Button>
@@ -379,23 +482,28 @@ export function BrowserSettingsSection() {
         </CardContent>
       </Card>
 
-      {confirmToggle && (
+      {pendingSettingsConfirm && (
         <ConfirmDialog
           title="Confirm browser settings"
           onClose={() => {
-            if (!settingsBusy) setConfirmToggle(false);
+            if (!settingsBusy) setPendingSettingsConfirm(null);
           }}
         >
-          <p className="text-sm">
-            {enabledDraft
-              ? `Enable Mode A managed browser with ${retentionDraft.trim()} day screenshot retention?`
-              : "Disable managed browser? All browser tools and /api/v1/browser/* endpoints will be hidden."}
-          </p>
+          <p className="whitespace-pre-wrap break-words text-sm">{pendingSettingsConfirm.impact}</p>
           <div className="flex gap-2">
-            <Button type="button" disabled={settingsBusy} onClick={() => void saveSettings()}>
+            <Button
+              type="button"
+              disabled={settingsBusy}
+              onClick={() => void saveSettings(pendingSettingsConfirm)}
+            >
               {settingsBusy ? "Saving…" : "Confirm"}
             </Button>
-            <Button type="button" variant="outline" disabled={settingsBusy} onClick={() => setConfirmToggle(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={settingsBusy}
+              onClick={() => setPendingSettingsConfirm(null)}
+            >
               Cancel
             </Button>
           </div>
@@ -566,6 +674,118 @@ export function BrowserSettingsSection() {
 
           <Card className="min-w-0">
             <CardHeader>
+              <CardTitle>Project Browser Access</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                Tasks inherit browser access only when initiated by the operator and enabled on their project.
+              </p>
+              {projectsError && (
+                <p role="alert" className="break-words text-sm text-destructive">
+                  {projectsError}
+                </p>
+              )}
+              {projects.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No projects found.</p>
+              ) : (
+                <ul className="space-y-2">
+                  {projects.map((proj) => {
+                    const enabled = Boolean(proj.browser);
+                    return (
+                      <li
+                        key={proj.project_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">{proj.name}</div>
+                          <div className="font-mono text-xs text-muted-foreground">{proj.project_id}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Switch
+                            label={`Enable browser for ${proj.name}`}
+                            checked={enabled}
+                            disabled={projectBusy || pendingProjectConfirm !== null}
+                            onChange={(checked) => void toggleProjectBrowser(proj.project_id, checked)}
+                          />
+                          <Badge variant={enabled ? "default" : "outline"}>{enabled ? "On" : "Off"}</Badge>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </CardContent>
+          </Card>
+
+          {pendingProjectConfirm && (
+            <ConfirmDialog
+              title="Confirm project browser access"
+              onClose={() => {
+                if (!projectBusy) setPendingProjectConfirm(null);
+              }}
+            >
+              <p className="whitespace-pre-wrap break-words text-sm">{pendingProjectConfirm.impact}</p>
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  disabled={projectBusy}
+                  onClick={() => void toggleProjectBrowser("", false, pendingProjectConfirm)}
+                >
+                  {projectBusy ? "Saving…" : "Confirm"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={projectBusy}
+                  onClick={() => setPendingProjectConfirm(null)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </ConfirmDialog>
+          )}
+
+          {pendingActions.length > 0 && (
+            <Card className="min-w-0">
+              <CardHeader>
+                <CardTitle>Pending Browser Write Confirmations</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                {pendingActions.map((item) => (
+                  <div key={item.confirmation_id} className="space-y-2 rounded-md border border-border p-3 text-sm">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge variant="outline">{item.tool}</Badge>
+                      <Badge variant="outline">{item.effect}</Badge>
+                      <span className="font-mono text-xs text-muted-foreground">{item.confirmation_id}</span>
+                    </div>
+                    <p className="break-words text-xs text-muted-foreground">{item.summary}</p>
+                    <div className="flex gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={actionDecisionBusy !== null}
+                        onClick={() => void decidePendingAction(item, "approve")}
+                      >
+                        Approve
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={actionDecisionBusy !== null}
+                        onClick={() => void decidePendingAction(item, "decline")}
+                      >
+                        Decline
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+
+          <Card className="min-w-0">
+            <CardHeader>
               <CardTitle>Recent Browser Sessions</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -587,7 +807,7 @@ export function BrowserSettingsSection() {
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-xs">#{session.id}</span>
                             <Badge variant="outline">{session.initiator}</Badge>
-                            <Badge variant={session.state === "open" ? "default" : "secondary"}>{session.state}</Badge>
+                            <Badge variant={session.state === "open" ? "default" : "outline"}>{session.state}</Badge>
                             <span className="text-xs text-muted-foreground">
                               {session.actions} actions · {session.screenshots} screenshots
                             </span>

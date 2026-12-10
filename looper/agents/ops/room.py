@@ -275,6 +275,7 @@ class RoomOps:
         self._notified.discard(run)
         for path in self._files.pop(run, set()):
             Path(path).unlink(missing_ok=True)
+        optional_capabilities.schedule_close_browser_session(f"run:{run}")
 
     def export_run(self, run: str) -> dict | None:
         """Persist a run's grant without its bearer token, ready for a planned restart."""
@@ -396,6 +397,8 @@ class RoomOps:
         if optional_capabilities.is_browser_tool(name):
             if not grant.browser:
                 return _error(ErrorCode.FORBIDDEN, "this run does not have managed browser access")
+            if grant.state is not GrantState.ACTIVE:
+                return _error(ErrorCode.UNAVAILABLE, "this run's managed browser tools are awaiting adoption")
             role_name = "worker" if grant.seat.kind is MemberKind.WORK else "reviewer"
             try:
                 result = await optional_capabilities.run_task_browser_tool(

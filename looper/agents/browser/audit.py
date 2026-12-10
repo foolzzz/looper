@@ -144,7 +144,7 @@ async def get_profile(profile_id: str = DEFAULT_PROFILE_ID, *, pool: Any = None)
     return _profile_dict(row) if row is not None else None
 
 
-async def update_profile(
+async def update_browser_profile(
     changes: Mapping[str, Any],
     *,
     profile_id: str = DEFAULT_PROFILE_ID,
@@ -161,12 +161,20 @@ async def update_profile(
     await ensure_profile(profile_id, pool=pool)
     updates: dict[str, Any] = {}
     if "login_url" in changes:
+        import urllib.parse
+
         val = changes["login_url"]
         if val is not None and not isinstance(val, str):
             raise ValueError("login_url must be a string or null")
         text = val.strip() if isinstance(val, str) else ""
-        if text and not text.startswith(("https://", "http://")):
-            raise ValueError("login_url must start with https:// or http://")
+        if text:
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+                raise ValueError("login_url must not contain control characters")
+            parsed = urllib.parse.urlsplit(text)
+            if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+                raise ValueError("login_url must be a valid https:// or http:// URL with a hostname")
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError("login_url must not contain embedded credentials")
         updates["login_url"] = text or None
     for key in ("login_hosts", "allowed_hosts", "write_hosts"):
         if key in changes:

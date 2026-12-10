@@ -441,12 +441,12 @@ async def _create(call: Call, *, origin_session: str | None = None) -> dict[str,
         initiator = "client"
     elif turn.group:
         initiator = "colleague"
-    elif call.manager_id == "manager":
+    elif call.manager_id == "manager" and not turn.autonomous:
         from ..operator_identity import is_operator, operator_sender_id
-        from ..message import builtin_channel_id
+        from ..message import BOT_CHANNEL_TYPES, builtin_channel_id
 
         operator_id = None
-        if turn.channel and turn.channel != "web":
+        if turn.channel_id or (turn.channel in BOT_CHANNEL_TYPES):
             cid = turn.channel_id or builtin_channel_id(turn.channel)
             try:
                 operator_id = await operator_sender_id(cid)

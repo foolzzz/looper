@@ -206,6 +206,8 @@ class _Grant:
     read_only: bool = False  # a memory closeout turn: list and run read tools only
     vault: VaultUsage = field(default_factory=VaultUsage)
     last_advisor_rejected: tuple[str, tuple[str, ...]] | None = None
+    browser_allowed: bool | None = None
+    vision: bool = False
 
 
 @dataclass(frozen=True)
@@ -270,7 +272,16 @@ class PlannerOps:
 
     def revoke_task(self, task_id: str) -> None:
         """Every token of ``task_id``'s Planner stops working: its task is about to end."""
+        from . import optional_capabilities
+
         self._drop(task_id)
+        optional_capabilities.schedule_close_browser_session(f"planner:{task_id}")
+
+    def set_browser_access(self, token: str, *, allowed: bool, vision: bool = False) -> None:
+        """Record whether the Planner runtime holding ``token`` may use browser tools and vision."""
+        if (grant := self._grants.get(_digest(token))) is not None:
+            grant.browser_allowed = allowed
+            grant.vision = vision
 
     async def _task_open(self, task_id: str) -> bool:
         """Whether ``task_id`` has not ended, read now. An ended (or deleted) task's tokens stop working here,
@@ -348,7 +359,11 @@ class PlannerOps:
                 tools += self._shown(grant, subagent_ops.TOOLS, researching=researching)
             from . import optional_capabilities
 
-            if optional_capabilities.browser_v1_enabled() and await optional_capabilities.task_browser_allowed(grant.task_id):
+            if (
+                grant.browser_allowed is not False
+                and optional_capabilities.browser_v1_enabled()
+                and await optional_capabilities.task_browser_allowed(grant.task_id)
+            ):
                 tools += [tool.listing() for tool in optional_capabilities.task_browser_tools_for("planner")]
         return tools
 
@@ -385,6 +400,11 @@ class PlannerOps:
         from . import optional_capabilities
 
         if optional_capabilities.is_browser_tool(name):
+            if grant.browser_allowed is False:
+                return _error(
+                    ErrorCode.FORBIDDEN,
+                    "This Planner runtime does not support browser path-deny isolation.",
+                )
             try:
                 runtime_root = getattr(self._platform, "runtime_root", None)
                 result = await optional_capabilities.run_task_browser_tool(
@@ -394,6 +414,7 @@ class PlannerOps:
                     name=name,
                     raw_arguments=raw,
                     read_only=True,
+                    supports_vision=grant.vision,
                     runtime_root=runtime_root,
                 )
             except OpError as exc:

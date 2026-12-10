@@ -7,12 +7,20 @@ are off. Do not bind ``Tool`` instances at module scope here.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ..action_levels import ActionLevel
 from . import ErrorCode, OpError, Tool, check_arguments
+
+logger = logging.getLogger(__name__)
+_background_cleanup_tasks: set[asyncio.Task[Any]] = set()
+_last_retention_cleanup_monotonic: float = 0.0
+_RETENTION_CLEANUP_INTERVAL_SECONDS = 3600.0
 
 
 def browser_v1_enabled() -> bool:
@@ -39,10 +47,39 @@ async def browser_settings_update(changes: Mapping[str, Any]) -> dict[str, Any]:
     return await browser_settings.update(changes)
 
 
+def all_browser_tool_names() -> frozenset[str]:
+    from ..browser import tools as browser_tools
+
+    return browser_tools.ALL_TOOL_NAMES
+
+
 def is_browser_tool(name: str) -> bool:
     from ..browser import tools as browser_tools
 
     return name in browser_tools.ALL_TOOL_NAMES
+
+
+def is_browser_write_tool(name: str) -> bool:
+    from ..browser import tools as browser_tools
+
+    return name in browser_tools.WRITE_TOOL_NAMES
+
+
+def browser_needs_outbound_check(name: str, arguments: Mapping[str, Any]) -> bool:
+    """Return True when a ``Risk.READ`` browser navigation tool must pass through ``_outbound_check``."""
+    _ = arguments
+    return name in ("browser_open", "browser_navigate", "browser_follow_link")
+
+
+def browser_untrusted_content_from_result(name: str, result: Any) -> str | None:
+    """Extract untrusted web text returned by snapshot/extract tools so the turn is marked tainted."""
+    if name not in ("browser_snapshot", "browser_extract_text"):
+        return None
+    if isinstance(result, Mapping) and result.get("ok") is True:
+        content = result.get("content")
+        if isinstance(content, str) and content:
+            return content
+    return None
 
 
 def manager_browser_tools() -> tuple[Tool, ...]:
@@ -64,6 +101,39 @@ def browser_tool_level(name: str, arguments: Mapping[str, Any]) -> ActionLevel:
     from ..browser import tools as browser_tools
 
     return browser_tools.tool_action_level(name, arguments)
+
+
+async def browser_tool_level_async(name: str, arguments: Mapping[str, Any]) -> ActionLevel:
+    """Compute browser ``ActionLevel`` using profile ``allowed_hosts`` when available (RFC §4.6)."""
+    from ..browser import audit, policy, tools as browser_tools
+
+    if name in ("browser_open", "browser_navigate"):
+        url = arguments.get("url") if isinstance(arguments.get("url"), str) else ""
+        if policy.has_query(url):
+            return ActionLevel.EXTERNAL
+        host = policy.extract_host(url)
+        if not host:
+            return ActionLevel.EXTERNAL
+        try:
+            profile = await audit.get_profile()
+        except Exception:
+            return ActionLevel.EXTERNAL
+        if profile is not None and policy.host_matches(host, profile.get("allowed_hosts") or ()):
+            return ActionLevel.INSIDE
+        return ActionLevel.EXTERNAL
+    return browser_tools.tool_action_level(name, arguments)
+
+
+def runtime_supports_browser_path_deny(runtime_type: str | None) -> bool:
+    """Only runtimes that receive and enforce ``permissions.deny`` rules may be granted task browser access."""
+    return runtime_type == "claude_code"
+
+
+def browser_profile_deny_paths(runtime_root: Path | None) -> tuple[str, ...]:
+    """Return the managed Mode A browser profile directory that task runtimes must never read."""
+    if runtime_root is None:
+        return ()
+    return (str((Path(runtime_root) / "browser" / "profile-a").resolve()),)
 
 
 def desktop_tools_for(role: str) -> tuple[Tool, ...]:
@@ -147,7 +217,87 @@ async def close_browser_session(owner_key: str, *, end_reason: str = "run_ended"
         await browser_tools._runtime_singleton.close_session_for(owner_key, end_reason=end_reason)
 
 
+def schedule_close_browser_session(owner_key: str, *, end_reason: str = "run_ended") -> None:
+    """Schedule async cleanup of a browser session from synchronous lifecycle hooks (e.g. ``revoke_run``)."""
+    from ..browser import tools as browser_tools
+
+    if browser_tools._runtime_singleton is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(close_browser_session(owner_key, end_reason=end_reason))
+    _background_cleanup_tasks.add(task)
+    task.add_done_callback(_background_cleanup_tasks.discard)
+
+
+async def shutdown_browser_runtime() -> None:
+    """Close any active managed browser sessions and stop Chromium cleanly on server shutdown."""
+    from ..browser import tools as browser_tools
+
+    runtime = browser_tools._runtime_singleton
+    if runtime is None:
+        return
+    try:
+        await runtime.close()
+    except Exception:
+        logger.warning("Failed to close managed browser runtime on shutdown", exc_info=True)
+    finally:
+        browser_tools.set_runtime(None)
+
+
 async def cleanup_browser_retention(runtime_root: Path) -> dict[str, int]:
     from ..browser import audit, browser_settings
 
     return await audit.cleanup_retention(runtime_root, retention_days=browser_settings.retention_days())
+
+
+async def run_browser_housekeeping_tick(runtime_root: Path) -> None:
+    """Periodic Mode A housekeeping: sweep idle sessions and run throttled retention cleanup (no-op while off)."""
+    global _last_retention_cleanup_monotonic
+    if not browser_v1_enabled():
+        return
+    from ..browser import tools as browser_tools
+
+    runtime = browser_tools._runtime_singleton
+    if runtime is not None:
+        try:
+            await runtime.sweep_idle_sessions()
+        except Exception:
+            logger.debug("Browser idle session sweep failed", exc_info=True)
+    now = time.monotonic()
+    if now - _last_retention_cleanup_monotonic >= _RETENTION_CLEANUP_INTERVAL_SECONDS:
+        _last_retention_cleanup_monotonic = now
+        try:
+            await cleanup_browser_retention(runtime_root)
+        except Exception:
+            logger.debug("Browser retention cleanup failed", exc_info=True)
+
+
+async def operator_confirm_browser(
+    confirmation_id: str,
+    decision: str,
+    *,
+    expected_args_digest: str | None = None,
+    runtime_root: Path | None = None,
+) -> dict[str, Any]:
+    """Operator-only execution of a pending bound browser confirmation."""
+    from ..browser import tools as browser_tools
+
+    runtime = browser_tools.get_runtime(runtime_root)
+    return await runtime.operator_confirm(
+        confirmation_id,
+        decision,
+        expected_args_digest=expected_args_digest,
+    )
+
+
+def list_pending_browser_confirmations(*, runtime_root: Path | None = None) -> list[dict[str, Any]]:
+    from ..browser import tools as browser_tools
+
+    runtime = browser_tools._runtime_singleton
+    if runtime is None:
+        return []
+    _ = runtime_root
+    return runtime.list_pending_confirmations()

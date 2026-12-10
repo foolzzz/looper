@@ -647,6 +647,9 @@ def _index() -> dict[tuple[str, str], Operation]:
     return _index_for(optional_capabilities.v1_state_key())
 
 
+_index.cache_clear = _index_for.cache_clear  # type: ignore[attr-defined]
+
+
 def find(method: str, path: str) -> Operation | None:
     """The operation for a request: exact path and method."""
     return _index().get((method, path))

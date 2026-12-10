@@ -279,9 +279,11 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                 env[AUTH_TOKEN] = launch.llmrec.local_token
         hook = launch.tool_hook if launch is not None else None
         box = launch.shell_sandbox if launch is not None else None
+        read_deny = launch.read_deny_paths if launch is not None else ()
         return claude_cli.isolation_args(cwd, env=env, settings_dir=settings_dir, sealed=sealed,
                                          hooks=hook.settings() if hook is not None else None,
-                                         sandbox=box.settings() if box is not None else None)
+                                         sandbox=box.settings() if box is not None else None,
+                                         read_deny=read_deny)
 
     def check_pairing(self, provider: ProviderSpec, model: str, effort: str | None = None, *,
                       executable: str | None = None, launcher: Launcher = Launcher.NATIVE) -> None:

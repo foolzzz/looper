@@ -1136,6 +1136,8 @@ class Launch:
     access: Access | None = None
     # Additional directories a read-only run may inspect, such as its steps' isolated worktrees.
     read_dirs: tuple[str, ...] = ()
+    # Absolute paths this run must never read or inspect (e.g. managed browser profile directory).
+    read_deny_paths: tuple[str, ...] = ()
     llmrec: LlmrecRoute | LlmrecSkip | None = None
     # The outbound review's PreToolUse hook (``outbound_hook.ToolHook``) on a runtime with one; None: no hook.
     tool_hook: Any = None

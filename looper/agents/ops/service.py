@@ -749,7 +749,8 @@ class ManagerOps:
             if risk is not Risk.READ and turn.autonomous:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "Looper changes things only in a turn that answers a user's "
                                                          "message; tell the user what you would do instead")
-            if risk is not Risk.READ and (blocked := await self._outbound_check(tool, arguments, turn, risk)):
+            if (risk is not Risk.READ or optional_capabilities.browser_needs_outbound_check(tool.name, arguments)) and (
+                    blocked := await self._outbound_check(tool, arguments, turn, risk)):
                 return blocked
             leads_seq_at_ask = self._leads_seq.get(resolved_session, 0)
             outside = (await self._outside_content(turn)
@@ -789,6 +790,10 @@ class ManagerOps:
             elif tool.name in attention_ack_tools.TOOL_NAMES and (titles := attention_ack_tools.outside_titles(result)):
                 # Titles of items other people wrote reach the model: the turn holds outside content from here on.
                 turn.outside.append(("leads", json.dumps(titles, ensure_ascii=False)))
+                await self._found_leads(session_key=resolved_session)
+            elif (web_text := optional_capabilities.browser_untrusted_content_from_result(tool.name, result)) is not None:
+                # Untrusted web page content reached the model: the turn holds outside content from here on.
+                turn.outside.append(("web", web_text))
                 await self._found_leads(session_key=resolved_session)
             elif tool.name in TAINTING_TOOLS and (tool.name != "looper_task_update" or "requirement" in arguments):
                 await self._mark_task(tool.task_id(arguments) or _created_task(result))
@@ -2054,7 +2059,10 @@ async def _read_bound_manager(channel_id: str, chat_id: str) -> str | None:
 
 
 def _private_group_tool(tool: Tool, turn: Turn) -> bool:
-    return bool(turn.group and tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS)
+    return bool(
+        turn.group
+        and (tool.name in session_visibility.OPERATOR_GROUP_DENIED_TOOLS or optional_capabilities.is_browser_tool(tool.name))
+    )
 
 
 def _tool_refusal(tool: Tool) -> str:

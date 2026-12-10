@@ -59,6 +59,8 @@ def redact_arguments(
 ) -> dict[str, Any]:
     """Return a JSON-safe copy of tool arguments with sensitive field values redacted."""
     elements = elements_by_ref or {}
+    target_ref = str(arguments.get("ref") or "") if isinstance(arguments.get("ref"), str) else ""
+    target_el = elements.get(target_ref) if target_ref else None
     out: dict[str, Any] = {}
     for key, value in arguments.items():
         if key == "fields" and isinstance(value, list):
@@ -76,6 +78,11 @@ def redact_arguments(
                 else:
                     redacted_fields.append({"ref": ref, "value": "" if raw_val is None else str(raw_val)})
             out[key] = redacted_fields
+        elif key == "value" and tool == "browser_select" and (
+            (target_el is not None and is_sensitive_element(target_el))
+            or _SENSITIVE_NAME_RE.search(target_ref)
+        ):
+            out[key] = REDACTED
         elif _SENSITIVE_NAME_RE.search(str(key)):
             out[key] = REDACTED
         else:

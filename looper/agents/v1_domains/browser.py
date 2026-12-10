@@ -210,6 +210,67 @@ OPERATIONS = (
         risk="write",
         confirms=False,
     ),
+    _op(
+        "confirm",
+        "Approve or decline a pending bound browser write confirmation.",
+        "Operator-only approval or refusal of a pending parameter- and page-state-bound browser write confirmation.",
+        _object(
+            {
+                "confirmation_id": {"type": "string", "minLength": 1},
+                "decision": {"type": "string", "enum": ["approve", "decline"]},
+                "expected_args_digest": _NULL_STR,
+            },
+            ["confirmation_id", "decision"],
+            closed=True,
+        ),
+        _object(
+            {
+                "ok": _BOOL,
+                "code": _NULL_STR,
+                "message": _NULL_STR,
+                "action_id": _NULL_INT,
+                "tab": _NULL_STR,
+                "url": _NULL_STR,
+                "title": _NULL_STR,
+                "effect": _NULL_STR,
+                "screenshots": _array(_STR),
+            },
+            ["ok"],
+            closed=False,
+        ),
+        risk="write",
+        confirms=False,
+    ),
+    _op(
+        "confirmations_list",
+        "List pending operator confirmations for managed browser writes.",
+        "List pending redacted parameter- and page-state-bound confirmations awaiting operator decision.",
+        _object({}, closed=True),
+        _object({"confirmations": _array(_OBJ)}, closed=True),
+    ),
+    _op(
+        "project_get",
+        "Read a project's managed browser access flag.",
+        "Read whether managed browser access is enabled for operator-initiated tasks in a project.",
+        _object({"project_id": {"type": "string", "minLength": 1}}, ["project_id"], closed=True),
+        _object({"project_id": _STR, "browser": _BOOL}, closed=True),
+    ),
+    _op(
+        "project_update",
+        "Enable or disable managed browser access for a project.",
+        "Toggle projects.browser for operator-initiated tasks in the named project (requires confirmation).",
+        _object(
+            {
+                "project_id": {"type": "string", "minLength": 1},
+                "browser": _BOOL,
+            },
+            ["project_id", "browser"],
+            closed=True,
+        ),
+        _object({"project_id": _STR, "browser": _BOOL}, closed=True),
+        risk="high",
+        confirms=True,
+    ),
 )
 
 
@@ -217,6 +278,8 @@ async def impact(server, operation, arguments, principal, headers):
     if operation.operation_id == "browser.settings_update":
         if not arguments:
             raise OpError(ErrorCode.INVALID, "give at least one browser setting to update")
+        if arguments.get("user_chrome") is True:
+            raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
         parts = ", ".join(f"{k}={v!r}" for k, v in sorted(arguments.items()))
         return f"Update managed browser settings ({parts})?"
     if operation.operation_id == "browser.profile_update":
@@ -224,16 +287,28 @@ async def impact(server, operation, arguments, principal, headers):
             raise OpError(ErrorCode.INVALID, "give at least one profile field to update")
         parts = ", ".join(f"{k}={v!r}" for k, v in sorted(arguments.items()))
         return f"Update managed browser profile-a policy ({parts})?"
+    if operation.operation_id == "browser.project_update":
+        from ...db import projects as db_projects
+
+        project_id = str(arguments["project_id"])
+        project = await db_projects.get_project(project_id)
+        if project is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"project {project_id!r} not found")
+        state = "Enable" if arguments["browser"] else "Disable"
+        return f"{state} managed browser access for project {project['name']!r} ({project_id})?"
     return None
 
 
 async def run(server, operation, arguments, principal, headers):
+    from ...db import projects as db_projects
     from ..browser import audit, browser_settings
 
     name = operation.operation_id
     if name == "browser.settings_get":
         return browser_settings.view()
     if name == "browser.settings_update":
+        if arguments.get("user_chrome") is True:
+            raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
         try:
             return await browser_settings.update(arguments)
         except ValueError as exc:
@@ -242,7 +317,7 @@ async def run(server, operation, arguments, principal, headers):
         return await audit.ensure_profile()
     if name == "browser.profile_update":
         try:
-            return await audit.update_profile(arguments)
+            return await audit.update_browser_profile(arguments)
         except ValueError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
     if name == "browser.sessions_list":
@@ -261,4 +336,28 @@ async def run(server, operation, arguments, principal, headers):
         return {"actions": actions}
     if name == "browser.login_complete":
         return await audit.set_login_state("logged_in")
+    if name == "browser.confirm":
+        runtime_root = getattr(server, "_runtime_root", None)
+        return await optional_capabilities.operator_confirm_browser(
+            str(arguments["confirmation_id"]),
+            str(arguments["decision"]),
+            expected_args_digest=arguments.get("expected_args_digest"),
+            runtime_root=runtime_root,
+        )
+    if name == "browser.confirmations_list":
+        runtime_root = getattr(server, "_runtime_root", None)
+        return {"confirmations": optional_capabilities.list_pending_browser_confirmations(runtime_root=runtime_root)}
+    if name == "browser.project_get":
+        project_id = str(arguments["project_id"])
+        project = await db_projects.get_project(project_id)
+        if project is None:
+            raise OpError(ErrorCode.NOT_FOUND, f"project {project_id!r} not found")
+        return {"project_id": project_id, "browser": bool(project.get("browser", False))}
+    if name == "browser.project_update":
+        project_id = str(arguments["project_id"])
+        enabled = bool(arguments["browser"])
+        ok = await db_projects.set_browser(project_id, enabled)
+        if not ok:
+            raise OpError(ErrorCode.NOT_FOUND, f"project {project_id!r} not found")
+        return {"project_id": project_id, "browser": enabled}
     raise OpError(ErrorCode.NOT_FOUND, f"unknown browser operation: {name}")

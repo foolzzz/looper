@@ -1011,6 +1011,7 @@ class AgentHTTPServer:
             data = self._v1_body(body)
             if data is None or data.get("capability") != "browser":
                 return api_v1.error(ErrorCode.INVALID, "capability must be 'browser'")
+            from .action_levels import ActionLevel
             from .ops import optional_capabilities
 
             action = data.get("action") or "get"
@@ -1018,13 +1019,77 @@ class AgentHTTPServer:
                 return api_v1.OK, {"status": "ok", "result": optional_capabilities.browser_settings_view()}
             if action == "update":
                 changes = data.get("changes")
-                if not isinstance(changes, dict):
-                    return api_v1.error(ErrorCode.INVALID, "changes must be a JSON object")
-                try:
-                    updated = await optional_capabilities.browser_settings_update(changes)
-                except ValueError as exc:
-                    return api_v1.error(ErrorCode.INVALID, str(exc))
-                return api_v1.OK, {"status": "ok", "result": updated}
+                if not isinstance(changes, dict) or not changes:
+                    return api_v1.error(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                if changes.get("user_chrome") is True:
+                    return api_v1.error(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                if self._client_ops is None:
+                    return api_v1.error(ErrorCode.UNAVAILABLE, "the API is not ready")
+
+                schema = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["changes"],
+                    "properties": {
+                        "changes": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "enabled": {"type": ["boolean", "null"]},
+                                "user_chrome": {"type": ["boolean", "null"]},
+                                "desktop": {"type": ["boolean", "null"]},
+                                "retention_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 3650},
+                            },
+                        },
+                    },
+                }
+
+                async def _cap_impact(call: Call) -> str:
+                    raw_changes = call.arguments["changes"]
+                    if not raw_changes:
+                        raise OpError(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    parts = ", ".join(f"{k}={v!r}" for k, v in sorted(raw_changes.items()))
+                    return f"Update managed browser capability settings ({parts})?"
+
+                async def _cap_run(call: Call) -> dict[str, Any]:
+                    raw_changes = call.arguments["changes"]
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    try:
+                        updated = await optional_capabilities.browser_settings_update(raw_changes)
+                    except ValueError as exc:
+                        raise OpError(ErrorCode.INVALID, str(exc)) from None
+                    logger.info(
+                        "operator %s updated browser capability settings: %s",
+                        principal.key,
+                        sorted(raw_changes.keys()),
+                    )
+                    return updated
+
+                async def _cap_level(arguments: Mapping[str, Any]) -> ActionLevel:
+                    _ = arguments
+                    return ActionLevel.INSIDE
+
+                tool = Tool(
+                    name="system.capability_settings_update",
+                    description="Update managed browser capability settings.",
+                    schema=schema,
+                    risk=Risk.HIGH,
+                    run=_cap_run,
+                    escalate=_cap_impact,
+                )
+                answer = await self._call_v1(
+                    principal,
+                    headers.get("x-looper-session") or DEFAULT_SESSION,
+                    tool.name,
+                    {"changes": changes},
+                    tool=tool,
+                    level_of=_cap_level,
+                    validator=api_v1.validate_arguments,
+                )
+                return api_v1.answer_status(answer), answer
             return api_v1.error(ErrorCode.INVALID, "action must be 'get' or 'update'")
         if operation is None:
             other = api_v1.allowed_method(path)
@@ -1085,7 +1150,8 @@ class AgentHTTPServer:
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
-            "dsh_plugins.switch_update")
+            "dsh_plugins.switch_update", "system.capability_settings_update",
+            "browser.settings_update", "browser.profile_update", "browser.project_update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 

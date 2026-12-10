@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -34,7 +35,7 @@ from .driver import (
     NavigationResult,
     RawSnapshot,
 )
-from .policy import ElementFacts, extract_host
+from .policy import ElementFacts, extract_host, validate_ref
 
 logger = logging.getLogger(__name__)
 
@@ -42,14 +43,23 @@ _MASK_SELECTOR = (
     'input[type="password"], '
     '[autocomplete*="password"], '
     '[autocomplete="cc-number"], '
+    '[autocomplete="cc-exp"], '
     '[autocomplete="cc-csc"], '
     '[autocomplete="one-time-code"]'
 )
 
 # Read-only DOM extraction script run internally by the driver to collect structured element facts.
-# No arbitrary JS execution tool is exposed to models.
+# Clears any page-authored or stale ``data-looper-ref*`` attributes before tagging with a
+# per-snapshot random nonce attribute name. No arbitrary JS execution tool is exposed to models.
 _EXTRACT_ELEMENTS_JS = """\
-() => {
+(attrName) => {
+  for (const node of document.querySelectorAll('*')) {
+    for (const attr of Array.from(node.attributes)) {
+      if (attr.name.startsWith('data-looper-ref')) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  }
   const selector = [
     'a[href]',
     'button',
@@ -126,7 +136,7 @@ _EXTRACT_ELEMENTS_JS = """\
     const sensitive = type === 'password' || autocomplete.includes('password');
     const idx = results.length + 1;
     const ref = `e${idx}`;
-    el.setAttribute('data-looper-ref', ref);
+    el.setAttribute(attrName, ref);
     results.push({
       ref,
       role,
@@ -146,6 +156,51 @@ _EXTRACT_ELEMENTS_JS = """\
 }
 """
 
+_ACTIVE_ELEMENT_JS = """\
+(attrName) => {
+  const el = document.activeElement;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  const tag = (el.tagName || '').toLowerCase();
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const explicitRole = (el.getAttribute('role') || '').toLowerCase();
+  let role = explicitRole;
+  if (!role) {
+    if (tag === 'a') role = 'link';
+    else if (tag === 'button') role = 'button';
+    else if (tag === 'textarea') role = 'textbox';
+    else if (tag === 'select') role = 'combobox';
+    else if (tag === 'input') {
+      if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') role = 'button';
+      else if (type === 'checkbox') role = 'checkbox';
+      else if (type === 'radio') role = 'radio';
+      else if (type === 'search') role = 'searchbox';
+      else role = 'textbox';
+    } else {
+      role = tag;
+    }
+  }
+  const form = el.closest('form');
+  const inForm = Boolean(form);
+  const formMethod = form ? ((form.getAttribute('method') || 'get').toLowerCase()) : '';
+  const ref = attrName ? (el.getAttribute(attrName) || '') : '';
+  const name = (el.getAttribute('aria-label') || el.getAttribute('name') || el.innerText || '').trim().slice(0, 200);
+  const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+  return {
+    ref,
+    role,
+    tag,
+    name,
+    input_type: type,
+    in_form: inForm,
+    form_method: formMethod,
+    href: tag === 'a' && el.href ? el.href : '',
+    value: '',
+    autocomplete,
+    sensitive: type === 'password' || autocomplete.includes('password'),
+  };
+}
+"""
+
 
 def _prepare_profile_dir(profile_dir: Path) -> Path:
     """Create the managed browser profile directory with ``0o700`` permissions."""
@@ -162,6 +217,7 @@ class _ManagedTab:
     url: str = ""
     title: str = ""
     elements: tuple[ElementFacts, ...] = field(default_factory=tuple)
+    ref_attr: str = ""
 
 
 class PlaywrightBrowserDriver:
@@ -191,14 +247,35 @@ class PlaywrightBrowserDriver:
         self._playwright: Any = None
         self._context: Any = None
         self._tabs: dict[str, _ManagedTab] = {}
+        self._pending_opens: list[str] = []
+        self._managed_pages: set[Any] = set()
+        self._opening_managed_page = False
+        self._popup_tasks: set[asyncio.Task[None]] = set()
+        self.closed_popups: int = 0
         self._next_tab = 1
         self._restarts = 0
         self._last_host_nav: dict[str, float] = {}
         self._start_lock = asyncio.Lock()
+        self._tab_lock = asyncio.Lock()
 
     @property
     def profile_dir(self) -> Path:
         return self._profile_dir
+
+    def _on_unsolicited_page(self, page: Any) -> None:
+        """Close any popup page not opened by ``open_tab`` (prevents script popups bypassing tab caps)."""
+        if self._opening_managed_page or page in self._managed_pages:
+            return
+        task = asyncio.create_task(self._close_unsolicited_page(page))
+        self._popup_tasks.add(task)
+        task.add_done_callback(self._popup_tasks.discard)
+
+    async def _close_unsolicited_page(self, page: Any) -> None:
+        try:
+            await page.close()
+            self.closed_popups += 1
+        except Exception:
+            logger.debug("Ignoring error while closing unsolicited popup page", exc_info=True)
 
     async def _ensure_started(self) -> Any:
         async with self._start_lock:
@@ -215,10 +292,12 @@ class PlaywrightBrowserDriver:
             await asyncio.to_thread(_prepare_profile_dir, self._profile_dir)
             try:
                 self._playwright = await async_playwright().start()
-                # Pipe transport (no --remote-debugging-port) and real OS keychain (no --use-mock-keychain).
+                # Pipe transport (no --remote-debugging-port), real OS keychain (no --use-mock-keychain),
+                # and downloads disabled by default.
                 self._context = await self._playwright.chromium.launch_persistent_context(
                     user_data_dir=str(self._profile_dir),
                     headless=self._headless,
+                    accept_downloads=False,
                     ignore_default_args=["--use-mock-keychain"],
                     args=[
                         "--disable-extensions",
@@ -226,6 +305,7 @@ class PlaywrightBrowserDriver:
                         "--no-default-browser-check",
                     ],
                 )
+                self._context.on("page", self._on_unsolicited_page)
             except Exception as exc:
                 await self._shutdown_context()
                 raise BrowserDriverError("browser_unavailable", f"Could not start managed browser: {exc}") from None
@@ -233,6 +313,11 @@ class PlaywrightBrowserDriver:
 
     async def _shutdown_context(self) -> None:
         self._tabs.clear()
+        self._managed_pages.clear()
+        self._pending_opens.clear()
+        for task in list(self._popup_tasks):
+            task.cancel()
+        self._popup_tasks.clear()
         ctx, pw = self._context, self._playwright
         self._context = None
         self._playwright = None
@@ -293,52 +378,102 @@ class PlaywrightBrowserDriver:
             raise BrowserDriverError("tab_not_found", f"Tab {tab_id!r} does not exist in this session")
         return tab
 
+    async def _locate_verified(self, tab: _ManagedTab, ref: str) -> Any:
+        """Validate ``ref``, locate via per-snapshot nonce attribute, and verify single matching DOM node."""
+        try:
+            clean_ref = validate_ref(ref)
+        except ValueError as exc:
+            raise BrowserDriverError("invalid_ref", str(exc)) from None
+        if not tab.ref_attr:
+            raise BrowserDriverError(
+                "element_not_found",
+                f"Element {clean_ref!r} requires a current snapshot; call browser_snapshot first",
+            )
+        expected = next((el for el in tab.elements if el.ref == clean_ref), None)
+        if expected is None:
+            raise BrowserDriverError("element_not_found", f"Element {clean_ref!r} is not in the current snapshot")
+        locator = tab.page.locator(f'[{tab.ref_attr}="{clean_ref}"]')
+        count = await locator.count()
+        if count != 1:
+            raise BrowserDriverError(
+                "element_not_found",
+                f"Element {clean_ref!r} matched {count} DOM nodes (expected exactly 1); re-snapshot the page",
+            )
+        live_meta = await locator.evaluate(
+            "(el) => ({ tag: (el.tagName || '').toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase() })"
+        )
+        if str(live_meta.get("tag") or "") != expected.tag.lower():
+            raise BrowserDriverError(
+                "element_not_found",
+                f"Element {clean_ref!r} changed tag since snapshot; call browser_snapshot again",
+            )
+        if expected.tag.lower() == "input" and str(live_meta.get("type") or "") != expected.input_type.lower():
+            raise BrowserDriverError(
+                "element_not_found",
+                f"Element {clean_ref!r} changed input type since snapshot; call browser_snapshot again",
+            )
+        return locator
+
     async def open_tab(self, session_key: str, url: str) -> NavigationResult:
-        session_tabs = [tab for tab in self._tabs.values() if tab.session_key == session_key]
-        if len(session_tabs) >= self._max_session_tabs:
-            raise BrowserDriverError(
-                "limit_tabs",
-                f"Session already has the maximum of {self._max_session_tabs} open tabs",
-            )
-        if len(self._tabs) >= self._max_total_tabs:
-            raise BrowserDriverError(
-                "limit_tabs",
-                f"Browser already has the maximum of {self._max_total_tabs} open tabs",
-            )
-        await self._throttle_host(url)
-        ctx = await self._ensure_started()
+        # Reserve a tab slot atomically under ``_tab_lock`` so concurrent calls cannot bypass caps.
+        async with self._tab_lock:
+            session_tabs = sum(1 for tab in self._tabs.values() if tab.session_key == session_key)
+            session_pending = sum(1 for owner in self._pending_opens if owner == session_key)
+            if session_tabs + session_pending >= self._max_session_tabs:
+                raise BrowserDriverError(
+                    "limit_tabs",
+                    f"Session already has the maximum of {self._max_session_tabs} open tabs",
+                )
+            if len(self._tabs) + len(self._pending_opens) >= self._max_total_tabs:
+                raise BrowserDriverError(
+                    "limit_tabs",
+                    f"Browser already has the maximum of {self._max_total_tabs} open tabs",
+                )
+            self._pending_opens.append(session_key)
+
         page = None
         try:
-            async with asyncio.timeout(self._navigate_timeout):
-                page = await ctx.new_page()
-                response = await page.goto(url, wait_until="domcontentloaded")
-                status = response.status if response is not None else 200
-                final_url = page.url
-                title = await page.title()
-        except Exception as exc:
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
-            await self._handle_driver_exception(exc)
-            raise  # unreachable
-        if status >= 500:
+            await self._throttle_host(url)
+            ctx = await self._ensure_started()
             try:
-                await page.close()
-            except Exception:
-                pass
-            raise BrowserDriverError("site_error", f"Remote page returned HTTP {status}")
-        tab_id = f"tab-{self._next_tab}"
-        self._next_tab += 1
-        self._tabs[tab_id] = _ManagedTab(
-            tab_id=tab_id,
-            session_key=session_key,
-            page=page,
-            url=final_url,
-            title=title,
-        )
-        return NavigationResult(tab_id=tab_id, url=final_url, title=title, status_code=status)
+                async with asyncio.timeout(self._navigate_timeout):
+                    async with self._tab_lock:
+                        self._opening_managed_page = True
+                        try:
+                            page = await ctx.new_page()
+                            self._managed_pages.add(page)
+                        finally:
+                            self._opening_managed_page = False
+                    response = await page.goto(url, wait_until="domcontentloaded")
+                    status = response.status if response is not None else 200
+                    final_url = page.url
+                    title = await page.title()
+            except Exception as exc:
+                if page is not None:
+                    self._managed_pages.discard(page)
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                await self._handle_driver_exception(exc)
+                raise  # unreachable
+            async with self._tab_lock:
+                tab_id = f"tab-{self._next_tab}"
+                self._next_tab += 1
+                self._tabs[tab_id] = _ManagedTab(
+                    tab_id=tab_id,
+                    session_key=session_key,
+                    page=page,
+                    url=final_url,
+                    title=title,
+                )
+            return NavigationResult(tab_id=tab_id, url=final_url, title=title, status_code=status)
+        finally:
+            async with self._tab_lock:
+                try:
+                    self._pending_opens.remove(session_key)
+                except ValueError:
+                    pass
 
     async def navigate(self, session_key: str, tab_id: str, url: str) -> NavigationResult:
         tab = self._require_tab(session_key, tab_id)
@@ -349,28 +484,64 @@ class PlaywrightBrowserDriver:
                 status = response.status if response is not None else 200
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
+                tab.ref_attr = ""
+                tab.elements = ()
         except Exception as exc:
             await self._handle_driver_exception(exc)
             raise
-        if status >= 500:
-            raise BrowserDriverError("site_error", f"Remote page returned HTTP {status}")
         return NavigationResult(tab_id=tab_id, url=tab.url, title=tab.title, status_code=status)
 
     async def blank_or_close_tab(self, session_key: str, tab_id: str) -> None:
         tab = self._tabs.pop(tab_id, None)
         if tab is None or tab.session_key != session_key:
             return
+        self._managed_pages.discard(tab.page)
         try:
             async with asyncio.timeout(self._action_timeout):
                 await tab.page.close()
         except Exception:
             logger.debug("Ignoring error while closing disallowed tab %s", tab_id, exc_info=True)
 
-    async def snapshot(self, session_key: str, tab_id: str) -> RawSnapshot:
+    async def current_url(self, session_key: str, tab_id: str) -> str:
+        tab = self._require_tab(session_key, tab_id)
+        try:
+            tab.url = str(tab.page.url)
+        except Exception as exc:
+            await self._handle_driver_exception(exc)
+            raise
+        return tab.url
+
+    async def active_element(self, session_key: str, tab_id: str) -> ElementFacts | None:
         tab = self._require_tab(session_key, tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
-                data = await tab.page.evaluate(_EXTRACT_ELEMENTS_JS)
+                item = await tab.page.evaluate(_ACTIVE_ELEMENT_JS, tab.ref_attr or "")
+                tab.url = tab.page.url
+        except Exception as exc:
+            await self._handle_driver_exception(exc)
+            raise
+        if not isinstance(item, dict):
+            return None
+        return ElementFacts(
+            ref=str(item.get("ref") or ""),
+            role=str(item.get("role") or ""),
+            tag=str(item.get("tag") or ""),
+            name=str(item.get("name") or ""),
+            input_type=str(item.get("input_type") or ""),
+            in_form=bool(item.get("in_form")),
+            form_method=str(item.get("form_method") or ""),
+            href=str(item.get("href") or ""),
+            value=str(item.get("value") or ""),
+            autocomplete=str(item.get("autocomplete") or ""),
+            sensitive=bool(item.get("sensitive")),
+        )
+
+    async def snapshot(self, session_key: str, tab_id: str) -> RawSnapshot:
+        tab = self._require_tab(session_key, tab_id)
+        attr_name = f"data-looper-ref-{secrets.token_hex(8)}"
+        try:
+            async with asyncio.timeout(self._action_timeout):
+                data = await tab.page.evaluate(_EXTRACT_ELEMENTS_JS, attr_name)
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
         except Exception as exc:
@@ -393,6 +564,7 @@ class PlaywrightBrowserDriver:
             for item in data.get("elements", ())
         )
         tab.elements = elements
+        tab.ref_attr = attr_name
         return RawSnapshot(
             url=tab.url,
             title=tab.title,
@@ -409,10 +581,8 @@ class PlaywrightBrowserDriver:
                         "() => document.body ? (document.body.innerText || document.body.textContent || '') : ''"
                     )
                 else:
-                    locator = tab.page.locator(f'[data-looper-ref="{ref}"]')
-                    if await locator.count() == 0:
-                        raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
-                    text = await locator.first.inner_text()
+                    locator = await self._locate_verified(tab, ref)
+                    text = await locator.inner_text()
                 tab.url = tab.page.url
         except Exception as exc:
             await self._handle_driver_exception(exc)
@@ -427,10 +597,8 @@ class PlaywrightBrowserDriver:
                 if ref is None:
                     data = await tab.page.screenshot(type="png", mask=mask)
                 else:
-                    locator = tab.page.locator(f'[data-looper-ref="{ref}"]')
-                    if await locator.count() == 0:
-                        raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
-                    data = await locator.first.screenshot(type="png", mask=mask)
+                    locator = await self._locate_verified(tab, ref)
+                    data = await locator.screenshot(type="png", mask=mask)
         except Exception as exc:
             await self._handle_driver_exception(exc)
             raise
@@ -440,10 +608,8 @@ class PlaywrightBrowserDriver:
         tab = self._require_tab(session_key, tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
-                locator = tab.page.locator(f'[data-looper-ref="{ref}"]')
-                if await locator.count() == 0:
-                    raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
-                await locator.first.click()
+                locator = await self._locate_verified(tab, ref)
+                await locator.click()
                 await tab.page.wait_for_load_state("domcontentloaded")
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
@@ -463,15 +629,11 @@ class PlaywrightBrowserDriver:
         try:
             async with asyncio.timeout(self._action_timeout):
                 for ref, value in fields:
-                    locator = tab.page.locator(f'[data-looper-ref="{ref}"]')
-                    if await locator.count() == 0:
-                        raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
-                    await locator.first.fill(value)
+                    locator = await self._locate_verified(tab, ref)
+                    await locator.fill(value)
                 if submit_ref is not None:
-                    submit_locator = tab.page.locator(f'[data-looper-ref="{submit_ref}"]')
-                    if await submit_locator.count() == 0:
-                        raise BrowserDriverError("element_not_found", f"Element {submit_ref!r} was not found")
-                    await submit_locator.first.click()
+                    submit_locator = await self._locate_verified(tab, submit_ref)
+                    await submit_locator.click()
                     await tab.page.wait_for_load_state("domcontentloaded")
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
@@ -484,10 +646,8 @@ class PlaywrightBrowserDriver:
         tab = self._require_tab(session_key, tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
-                locator = tab.page.locator(f'[data-looper-ref="{ref}"]')
-                if await locator.count() == 0:
-                    raise BrowserDriverError("element_not_found", f"Element {ref!r} was not found")
-                await locator.first.select_option(value=value)
+                locator = await self._locate_verified(tab, ref)
+                await locator.select_option(value=value)
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
         except Exception as exc:
@@ -495,11 +655,15 @@ class PlaywrightBrowserDriver:
             raise
         return NavigationResult(tab_id=tab_id, url=tab.url, title=tab.title)
 
-    async def press(self, session_key: str, tab_id: str, key: str) -> NavigationResult:
+    async def press(self, session_key: str, tab_id: str, key: str, ref: str | None = None) -> NavigationResult:
         tab = self._require_tab(session_key, tab_id)
         try:
             async with asyncio.timeout(self._action_timeout):
-                await tab.page.keyboard.press(key)
+                if ref is not None:
+                    locator = await self._locate_verified(tab, ref)
+                    await locator.press(key)
+                else:
+                    await tab.page.keyboard.press(key)
                 await tab.page.wait_for_load_state("domcontentloaded")
                 tab.url = tab.page.url
                 tab.title = await tab.page.title()
@@ -511,6 +675,7 @@ class PlaywrightBrowserDriver:
     async def close_tab(self, session_key: str, tab_id: str) -> None:
         tab = self._require_tab(session_key, tab_id)
         del self._tabs[tab_id]
+        self._managed_pages.discard(tab.page)
         try:
             async with asyncio.timeout(self._action_timeout):
                 await tab.page.close()

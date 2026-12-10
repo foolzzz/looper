@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
+import hmac
+import json
 import logging
 import time
 import uuid
@@ -24,6 +28,7 @@ from .policy import (
     extract_host,
     resolve_href,
     validate_post_redirect,
+    validate_ref,
     validate_url,
 )
 from .snapshot import PageSnapshot, build_snapshot, fence_web_content, redact_arguments
@@ -66,11 +71,12 @@ class _ActiveSession:
     tab_titles: dict[str, str] = field(default_factory=dict)
     tab_snapshots: dict[str, PageSnapshot] = field(default_factory=dict)
     generation: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass(frozen=True)
 class PendingBrowserConfirmation:
-    """Write confirmation bound to canonical redacted arguments and exact page state."""
+    """Write confirmation bound to canonical redacted arguments, raw-args digest, and exact page state."""
 
     confirmation_id: str
     session_id: int
@@ -79,6 +85,7 @@ class PendingBrowserConfirmation:
     tool: str
     canonical_args_redacted: dict[str, Any]
     raw_arguments: dict[str, Any]
+    raw_args_digest: str
     tab_id: str
     tab_url: str
     snapshot_hash: str
@@ -90,6 +97,20 @@ class PendingBrowserConfirmation:
     expires_monotonic: float
     generation: int
     summary: str
+
+
+def _canonical_args_digest(arguments: Mapping[str, Any]) -> str:
+    """Return a SHA-256 hex digest of the canonical JSON of raw arguments (never stored in plaintext)."""
+    canonical = json.dumps(dict(arguments), sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _fence_title(title: str, url: str) -> str:
+    """Wrap an untrusted page title inside the standard untrusted web content fence."""
+    if not title:
+        return ""
+    fenced, _ = fence_web_content(title, url=url, max_chars=500)
+    return fenced
 
 
 def _ok(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -127,6 +148,7 @@ class BrowserRuntime:
         self._pool = pool
 
         self._sessions: dict[str, _ActiveSession] = {}
+        self._sessions_lock = asyncio.Lock()
         self._confirmations: dict[str, PendingBrowserConfirmation] = {}
 
     def _get_driver(self) -> BrowserDriver:
@@ -172,48 +194,56 @@ class BrowserRuntime:
             self._confirmations.pop(cid, None)
 
     async def _get_or_open_session(self, caller: BrowserCaller) -> tuple[_ActiveSession | None, dict[str, Any] | None]:
-        now = self._clock()
-        current_gen = browser_settings.generation()
-        session = self._sessions.get(caller.owner_key)
-        if session is not None:
-            if session.generation != current_gen:
-                await self.close_session_for(caller.owner_key, end_reason="operator")
-                session = None
-            elif now - session.last_action_monotonic >= self._idle_close_seconds:
-                await self.close_session_for(caller.owner_key, end_reason="idle")
-                session = None
-            elif now - session.started_monotonic >= self._max_duration_seconds:
-                await self.close_session_for(caller.owner_key, end_reason="limit_duration")
-                return None, _err("limit_duration", "Browser session reached the 60-minute duration limit and was closed")
-            elif session.actions >= self._max_actions:
-                await self.close_session_for(caller.owner_key, end_reason="limit_actions")
-                return None, _err("limit_actions", f"Browser session reached the {self._max_actions}-action limit and was closed")
+        async with self._sessions_lock:
+            now = self._clock()
+            current_gen = browser_settings.generation()
+            session = self._sessions.get(caller.owner_key)
+            if session is not None:
+                if session.generation != current_gen:
+                    await self.close_session_for(caller.owner_key, end_reason="operator")
+                    session = None
+                elif now - session.last_action_monotonic >= self._idle_close_seconds:
+                    await self.close_session_for(caller.owner_key, end_reason="idle")
+                    session = None
+                elif now - session.started_monotonic >= self._max_duration_seconds:
+                    await self.close_session_for(caller.owner_key, end_reason="limit_duration")
+                    return None, _err(
+                        "limit_duration", "Browser session reached the 60-minute duration limit and was closed"
+                    )
+                elif session.actions >= self._max_actions:
+                    await self.close_session_for(caller.owner_key, end_reason="limit_actions")
+                    return None, _err(
+                        "limit_actions",
+                        f"Browser session reached the {self._max_actions}-action limit and was closed",
+                    )
 
-        if session is None:
-            try:
-                await audit.ensure_profile(pool=self._pool)
-                row = await audit.create_session(
-                    mode="profile",
-                    profile_id=audit.DEFAULT_PROFILE_ID,
+            if session is None:
+                try:
+                    await audit.ensure_profile(pool=self._pool)
+                    row = await audit.create_session(
+                        mode="profile",
+                        profile_id=audit.DEFAULT_PROFILE_ID,
+                        initiator=caller.initiator,
+                        record_id=caller.record_id,
+                        task_id=caller.task_id,
+                        pool=self._pool,
+                    )
+                except Exception as exc:
+                    logger.warning("Could not create browser session audit row: %s", exc)
+                    return None, _err(
+                        "audit_unavailable", "Browser audit database is unavailable; action was not executed"
+                    )
+                session = _ActiveSession(
+                    session_id=row["id"],
+                    owner_key=caller.owner_key,
                     initiator=caller.initiator,
-                    record_id=caller.record_id,
                     task_id=caller.task_id,
-                    pool=self._pool,
+                    started_monotonic=now,
+                    last_action_monotonic=now,
+                    generation=current_gen,
                 )
-            except Exception as exc:
-                logger.warning("Could not create browser session audit row: %s", exc)
-                return None, _err("audit_unavailable", "Browser audit database is unavailable; action was not executed")
-            session = _ActiveSession(
-                session_id=row["id"],
-                owner_key=caller.owner_key,
-                initiator=caller.initiator,
-                task_id=caller.task_id,
-                started_monotonic=now,
-                last_action_monotonic=now,
-                generation=current_gen,
-            )
-            self._sessions[caller.owner_key] = session
-        return session, None
+                self._sessions[caller.owner_key] = session
+            return session, None
 
     async def _load_profile(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         try:
@@ -336,10 +366,52 @@ class BrowserRuntime:
         session.tab_snapshots.pop(tab_id, None)
         return _err(check.code, check.message, final_url=final_url)
 
+    async def _ensure_fresh_snapshot(
+        self,
+        session: _ActiveSession,
+        profile: Mapping[str, Any],
+        tab_id: str,
+    ) -> tuple[PageSnapshot | None, dict[str, Any] | None]:
+        """Verify the tab's live URL is still allowed and return an up-to-date ``PageSnapshot``."""
+        driver = self._get_driver()
+        try:
+            live_url = await driver.current_url(session.owner_key, tab_id)
+        except BrowserDriverError as exc:
+            return None, _err(exc.code, exc.message)
+
+        redirect_err = await self._check_post_redirect(session, profile, tab_id, live_url)
+        if redirect_err is not None:
+            return None, redirect_err
+
+        snap = session.tab_snapshots.get(tab_id)
+        if snap is not None and snap.url == live_url:
+            return snap, None
+
+        try:
+            raw = await driver.snapshot(session.owner_key, tab_id)
+        except BrowserDriverError as exc:
+            return None, _err(exc.code, exc.message)
+
+        redirect_err = await self._check_post_redirect(session, profile, tab_id, raw.url)
+        if redirect_err is not None:
+            return None, redirect_err
+
+        snap = build_snapshot(url=raw.url, title=raw.title, raw_elements=raw.elements)
+        session.tab_snapshots[tab_id] = snap
+        session.tab_urls[tab_id] = snap.url
+        session.tab_titles[tab_id] = snap.title
+        return snap, None
+
     async def call(self, caller: BrowserCaller, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        """Dispatch one of the 12 typed browser tools or ``browser_confirm``."""
+        """Dispatch one of the 12 typed browser tools (never ``browser_confirm``)."""
         if not browser_settings.enabled():
             return _err("browser_disabled", "Managed browser capability is turned off")
+
+        if tool == "browser_confirm":
+            return _err(
+                "forbidden",
+                "Browser write confirmations can only be approved by the operator via /api/v1/browser/confirm",
+            )
 
         profile, profile_err = await self._load_profile()
         if profile_err is not None or profile is None:
@@ -355,34 +427,67 @@ class BrowserRuntime:
                 "Managed browser profile requires operator re-login before any browser action can run",
             )
 
-        if tool == "browser_confirm":
-            return await self._confirm(caller, profile, arguments)
-
         session, session_err = await self._get_or_open_session(caller)
         if session_err is not None or session is None:
             return session_err or _err("audit_unavailable", "Browser session unavailable")
 
-        if tool == "browser_open":
-            return await self._open_or_navigate(caller, session, profile, tool, arguments)
-        if tool == "browser_navigate":
-            return await self._open_or_navigate(caller, session, profile, tool, arguments)
-        if tool == "browser_snapshot":
-            return await self._snapshot(caller, session, profile, arguments)
-        if tool == "browser_extract_text":
-            return await self._extract_text(caller, session, profile, arguments)
-        if tool == "browser_screenshot":
-            return await self._screenshot(caller, session, profile, arguments)
-        if tool == "browser_follow_link":
-            return await self._follow_link(caller, session, profile, arguments)
-        if tool in ("browser_click", "browser_fill", "browser_select", "browser_press"):
-            return await self._interact(caller, session, profile, tool, arguments)
-        if tool == "browser_close":
-            return await self._close_tab(caller, session, profile, arguments)
-        return _err("invalid_tool", f"Unknown browser tool: {tool!r}")
+        async with session.lock:
+            if session.actions >= self._max_actions:
+                await self.close_session_for(caller.owner_key, end_reason="limit_actions")
+                return _err(
+                    "limit_actions",
+                    f"Browser session reached the {self._max_actions}-action limit and was closed",
+                )
+            if tool in ("browser_open", "browser_navigate"):
+                return await self._open_or_navigate(caller, session, profile, tool, arguments)
+            if tool == "browser_snapshot":
+                return await self._snapshot(caller, session, profile, arguments)
+            if tool == "browser_extract_text":
+                return await self._extract_text(caller, session, profile, arguments)
+            if tool == "browser_screenshot":
+                return await self._screenshot(caller, session, profile, arguments)
+            if tool == "browser_follow_link":
+                return await self._follow_link(caller, session, profile, arguments)
+            if tool in ("browser_click", "browser_fill", "browser_select", "browser_press"):
+                return await self._interact(caller, session, profile, tool, arguments)
+            if tool == "browser_close":
+                return await self._close_tab(caller, session, profile, arguments)
+            return _err("invalid_tool", f"Unknown browser tool: {tool!r}")
+
+    def list_pending_confirmations(self) -> list[dict[str, Any]]:
+        """Return redacted metadata for currently pending operator confirmations."""
+        now = self._clock()
+        items: list[dict[str, Any]] = []
+        for pending in self._confirmations.values():
+            if now > pending.expires_monotonic:
+                continue
+            items.append({
+                "confirmation_id": pending.confirmation_id,
+                "session_id": pending.session_id,
+                "action_id": pending.action_id,
+                "tool": pending.tool,
+                "effect": pending.effect.value,
+                "level": pending.level,
+                "tab": pending.tab_id,
+                "url": pending.tab_url,
+                "snapshot_hash": pending.snapshot_hash,
+                "canonical_args": pending.canonical_args_redacted,
+                "args_digest": pending.raw_args_digest,
+                "summary": pending.summary,
+            })
+        return items
 
     async def _status(self, caller: BrowserCaller, profile: Mapping[str, Any]) -> dict[str, Any]:
         session = self._sessions.get(caller.owner_key)
-        tabs = await self._get_driver().list_tabs(caller.owner_key) if self._driver is not None else []
+        raw_tabs = await self._get_driver().list_tabs(caller.owner_key) if self._driver is not None else []
+        tabs = [
+            {
+                "tab": str(item.get("tab") or ""),
+                "url": str(item.get("url") or ""),
+                "title": _fence_title(str(item.get("title") or ""), str(item.get("url") or "")),
+            }
+            for item in raw_tabs
+        ]
         remaining_actions = self._max_actions - (session.actions if session else 0)
         remaining_screenshots = self._max_read_screenshots - (session.read_screenshots if session else 0)
         return _ok({
@@ -465,6 +570,14 @@ class BrowserRuntime:
             return _err(decision.code, decision.reason)
 
         if decision.outcome is PolicyOutcome.CONFIRM:
+            bound_url = check.normalized_url
+            bound_hash = f"url:{check.normalized_url}"
+            if tab_id:
+                snap, snap_err = await self._ensure_fresh_snapshot(session, profile, tab_id)
+                if snap_err is not None or snap is None:
+                    return snap_err or _err("tab_not_found", f"Tab {tab_id!r} could not be snapshotted")
+                bound_url = snap.url
+                bound_hash = snap.snapshot_hash
             return await self._register_confirmation(
                 caller=caller,
                 session=session,
@@ -472,12 +585,8 @@ class BrowserRuntime:
                 arguments=arguments,
                 redacted_args=redact_arguments(tool, arguments),
                 tab_id=tab_id or "new",
-                tab_url=session.tab_urls.get(tab_id, check.normalized_url),
-                snapshot_hash=(
-                    session.tab_snapshots[tab_id].snapshot_hash
-                    if tab_id in session.tab_snapshots
-                    else f"url:{check.normalized_url}"
-                ),
+                tab_url=bound_url,
+                snapshot_hash=bound_hash,
                 decision=decision,
                 purpose=None,
                 target={"url": check.normalized_url},
@@ -519,12 +628,24 @@ class BrowserRuntime:
             await self._finish_audit(session, action_id, result=exc.code, screenshots=screenshots, started_monotonic=started)
             return _err(exc.code, exc.message, action_id=action_id)
 
+        # Always check post-redirect allowlist/login before reporting HTTP 5xx.
         redirect_err = await self._check_post_redirect(session, profile, nav.tab_id, nav.url)
         if redirect_err is not None:
             await self._finish_audit(
                 session, action_id, result=redirect_err["code"], url=nav.url, screenshots=screenshots, started_monotonic=started
             )
             return {**redirect_err, "action_id": action_id}
+
+        if nav.status_code >= 500:
+            if tool == "browser_open":
+                await self._get_driver().blank_or_close_tab(session.owner_key, nav.tab_id)
+                session.tab_urls.pop(nav.tab_id, None)
+                session.tab_titles.pop(nav.tab_id, None)
+                session.tab_snapshots.pop(nav.tab_id, None)
+            await self._finish_audit(
+                session, action_id, result="site_error", url=nav.url, screenshots=screenshots, started_monotonic=started
+            )
+            return _err("site_error", f"Remote page returned HTTP {nav.status_code}", action_id=action_id)
 
         session.tab_urls[nav.tab_id] = nav.url
         session.tab_titles[nav.tab_id] = nav.title
@@ -542,7 +663,7 @@ class BrowserRuntime:
             "action_id": action_id,
             "tab": nav.tab_id,
             "url": nav.url,
-            "title": nav.title,
+            "title": _fence_title(nav.title, nav.url),
             "effect": decision.effect.value,
         })
 
@@ -608,7 +729,7 @@ class BrowserRuntime:
             "action_id": action_id,
             "tab": tab_id,
             "url": snap.url,
-            "title": snap.title,
+            "title": _fence_title(snap.title, snap.url),
             "snapshot_hash": snap.snapshot_hash,
             "truncated": snap.truncated,
             "content": snap.fenced_text,
@@ -625,6 +746,11 @@ class BrowserRuntime:
         started = self._clock()
         tab_id = str(arguments.get("tab") or "")
         ref = arguments.get("ref")
+        if ref is not None:
+            try:
+                ref = validate_ref(ref)
+            except ValueError as exc:
+                return _err("invalid_ref", str(exc))
         max_chars = arguments.get("max_chars")
         url = session.tab_urls.get(tab_id)
         decision = evaluate_policy(
@@ -650,12 +776,34 @@ class BrowserRuntime:
             return audit_err
         assert action_id is not None
 
+        driver = self._get_driver()
         try:
-            current_url, text = await self._get_driver().extract_text(session.owner_key, tab_id, ref=ref)
+            live_url = await driver.current_url(session.owner_key, tab_id)
         except BrowserDriverError as exc:
             await self._finish_audit(session, action_id, result=exc.code, started_monotonic=started)
             return _err(exc.code, exc.message, action_id=action_id)
 
+        redirect_err = await self._check_post_redirect(session, profile, tab_id, live_url)
+        if redirect_err is not None:
+            await self._finish_audit(
+                session, action_id, result=redirect_err["code"], url=live_url, started_monotonic=started
+            )
+            return {**redirect_err, "action_id": action_id}
+
+        try:
+            current_url, text = await driver.extract_text(session.owner_key, tab_id, ref=ref)
+        except BrowserDriverError as exc:
+            await self._finish_audit(session, action_id, result=exc.code, started_monotonic=started)
+            return _err(exc.code, exc.message, action_id=action_id)
+
+        redirect_err = await self._check_post_redirect(session, profile, tab_id, current_url)
+        if redirect_err is not None:
+            await self._finish_audit(
+                session, action_id, result=redirect_err["code"], url=current_url, started_monotonic=started
+            )
+            return {**redirect_err, "action_id": action_id}
+
+        session.tab_urls[tab_id] = current_url
         fenced, truncated = fence_web_content(text, url=current_url, max_chars=max_chars)
         await self._finish_audit(
             session,
@@ -688,6 +836,11 @@ class BrowserRuntime:
             )
         tab_id = str(arguments.get("tab") or "")
         ref = arguments.get("ref")
+        if ref is not None:
+            try:
+                ref = validate_ref(ref)
+            except ValueError as exc:
+                return _err("invalid_ref", str(exc))
         url = session.tab_urls.get(tab_id)
         decision = evaluate_policy(
             ActionEffect.READ,
@@ -712,8 +865,24 @@ class BrowserRuntime:
             return audit_err
         assert action_id is not None and seq is not None
 
+        driver = self._get_driver()
         try:
-            png_bytes = await self._get_driver().screenshot(session.owner_key, tab_id, ref=ref)
+            live_url = await driver.current_url(session.owner_key, tab_id)
+        except BrowserDriverError as exc:
+            await self._finish_audit(session, action_id, result=exc.code, started_monotonic=started)
+            return _err(exc.code, exc.message, action_id=action_id)
+
+        redirect_err = await self._check_post_redirect(session, profile, tab_id, live_url)
+        if redirect_err is not None:
+            await self._finish_audit(
+                session, action_id, result=redirect_err["code"], url=live_url, started_monotonic=started
+            )
+            return {**redirect_err, "action_id": action_id}
+        session.tab_urls[tab_id] = live_url
+        url = live_url
+
+        try:
+            png_bytes = await driver.screenshot(session.owner_key, tab_id, ref=ref)
         except BrowserDriverError as exc:
             await self._finish_audit(session, action_id, result=exc.code, started_monotonic=started)
             return _err(exc.code, exc.message, action_id=action_id)
@@ -768,7 +937,10 @@ class BrowserRuntime:
         arguments: Mapping[str, Any],
     ) -> dict[str, Any]:
         tab_id = str(arguments.get("tab") or "")
-        ref = str(arguments.get("ref") or "")
+        try:
+            ref = validate_ref(arguments.get("ref"))
+        except ValueError as exc:
+            return _err("invalid_ref", str(exc))
         snap = session.tab_snapshots.get(tab_id)
         element = snap.by_ref(ref) if snap is not None else None
         if element is None:
@@ -807,10 +979,46 @@ class BrowserRuntime:
                     f"Key {key!r} is not in the allowed key whitelist",
                 )
 
-        snap = session.tab_snapshots.get(tab_id)
-        elements_by_ref = snap.element_map() if snap is not None else {}
-        tab_url = snap.url if snap is not None else (session.tab_urls.get(tab_id) or "")
-        host = extract_host(tab_url)
+        # Validate every supplied element ref up front before touching the driver or audit log.
+        if tool in ("browser_click", "browser_select"):
+            try:
+                validate_ref(arguments.get("ref"))
+            except ValueError as exc:
+                return _err("invalid_ref", str(exc))
+        elif tool == "browser_fill":
+            raw_fields = arguments.get("fields")
+            if not isinstance(raw_fields, list):
+                return _err("invalid", "fields must be a list of {ref, value} objects")
+            for item in raw_fields:
+                if not isinstance(item, Mapping):
+                    return _err("invalid", "Each entry in fields must be an object with ref and value")
+                try:
+                    validate_ref(item.get("ref"))
+                except ValueError as exc:
+                    return _err("invalid_ref", str(exc))
+            submit_ref_raw = arguments.get("submit")
+            if submit_ref_raw is not None and submit_ref_raw != "":
+                try:
+                    validate_ref(submit_ref_raw)
+                except ValueError as exc:
+                    return _err("invalid_ref", str(exc))
+        elif tool == "browser_press":
+            raw_press_ref = arguments.get("ref")
+            if raw_press_ref is not None and raw_press_ref != "":
+                try:
+                    validate_ref(raw_press_ref)
+                except ValueError as exc:
+                    return _err("invalid_ref", str(exc))
+
+        # Always ensure a fresh, post-redirect-verified snapshot BEFORE redaction, policy, and audit.
+        snap, snap_err = await self._ensure_fresh_snapshot(session, profile, tab_id)
+        if snap_err is not None or snap is None:
+            return snap_err or _err("tab_not_found", f"Tab {tab_id!r} could not be snapshotted")
+
+        elements_by_ref = snap.element_map()
+        tab_url = snap.url
+        policy_host = extract_host(tab_url)
+        redacted_args = redact_arguments(tool, arguments, elements_by_ref)
 
         target_element: ElementFacts | None = None
         target_info: dict[str, Any] | None = None
@@ -818,24 +1026,90 @@ class BrowserRuntime:
         has_submit = False
 
         if tool in ("browser_click", "browser_select"):
-            ref = str(arguments.get("ref") or "")
+            ref = str(arguments["ref"])
             target_element = elements_by_ref.get(ref)
-            if target_element is not None:
-                target_info = {"ref": target_element.ref, "role": target_element.role, "name": target_element.name}
-                if target_element.href:
-                    target_url = resolve_href(tab_url, target_element.href)
-            else:
-                target_info = {"ref": ref}
+            if target_element is None:
+                return _err(
+                    "element_not_found",
+                    f"Element {ref!r} is not present in the current snapshot; call browser_snapshot first",
+                )
+            target_info = {"ref": target_element.ref, "role": target_element.role, "name": target_element.name}
+            if tool == "browser_click" and target_element.href:
+                resolved_link = resolve_href(tab_url, target_element.href)
+                target_info["href"] = resolved_link
+                # Validate destination URL BEFORE executing or confirming.
+                link_check = validate_url(
+                    resolved_link,
+                    allowed_hosts=profile["allowed_hosts"],
+                    external_web=bool(profile["external_web"]),
+                )
+                if not link_check.allowed:
+                    action_id, _seq, audit_err = await self._begin_audit(
+                        session,
+                        tool=tool,
+                        arguments=redacted_args,
+                        url=resolved_link,
+                        target=target_info,
+                        kind="read",
+                        effect=ActionEffect.READ,
+                        purpose=purpose_text,
+                        level="external",
+                        decision="refused",
+                        result=link_check.code,
+                    )
+                    if audit_err is not None:
+                        return audit_err
+                    assert action_id is not None
+                    await self._finish_audit(session, action_id, result=link_check.code, started_monotonic=started)
+                    return _err(link_check.code, link_check.message, action_id=action_id)
+                target_url = link_check.normalized_url
+                policy_host = link_check.host
         elif tool == "browser_fill":
             submit_ref = arguments.get("submit")
             has_submit = isinstance(submit_ref, str) and bool(submit_ref.strip())
-            field_refs = [str(item.get("ref") or "") for item in (arguments.get("fields") or ()) if isinstance(item, Mapping)]
-            target_info = {"fields": field_refs, "submit": submit_ref if has_submit else None}
+            field_refs: list[str] = []
+            for item in arguments.get("fields") or ():
+                ref = str(item["ref"])
+                if ref not in elements_by_ref:
+                    return _err(
+                        "element_not_found",
+                        f"Field element {ref!r} is not present in the current snapshot; call browser_snapshot first",
+                    )
+                field_refs.append(ref)
+            if has_submit and str(submit_ref) not in elements_by_ref:
+                return _err(
+                    "element_not_found",
+                    f"Submit element {submit_ref!r} is not present in the current snapshot; call browser_snapshot first",
+                )
+            target_info = {"fields": field_refs, "submit": str(submit_ref) if has_submit else None}
         elif tool == "browser_press":
-            ref = arguments.get("ref")
-            if isinstance(ref, str) and ref:
-                target_element = elements_by_ref.get(ref)
-            target_info = {"key": str(arguments.get("key") or "")}
+            press_ref = arguments.get("ref")
+            if isinstance(press_ref, str) and press_ref:
+                target_element = elements_by_ref.get(press_ref)
+                if target_element is None:
+                    return _err(
+                        "element_not_found",
+                        f"Element {press_ref!r} is not present in the current snapshot; call browser_snapshot first",
+                    )
+                target_info = {
+                    "key": str(arguments.get("key") or ""),
+                    "ref": press_ref,
+                    "role": target_element.role,
+                    "tag": target_element.tag,
+                }
+            else:
+                # Query live document.activeElement BEFORE classifying effect.
+                try:
+                    target_element = await self._get_driver().active_element(session.owner_key, tab_id)
+                except BrowserDriverError as exc:
+                    return _err(exc.code, exc.message)
+                target_info = {
+                    "key": str(arguments.get("key") or ""),
+                    "active_ref": target_element.ref if target_element is not None else "",
+                    "active_role": target_element.role if target_element is not None else "",
+                    "active_tag": target_element.tag if target_element is not None else "",
+                    "active_in_form": target_element.in_form if target_element is not None else False,
+                }
 
         # Code computes ActionEffect strictly from typed facts; purpose is NEVER passed.
         effect = classify_effect(
@@ -848,13 +1122,12 @@ class BrowserRuntime:
         decision = evaluate_policy(
             effect,
             write_policy=profile["write_policy"],
-            host=host,
+            host=policy_host,
             allowed_hosts=profile["allowed_hosts"],
             write_hosts=profile["write_hosts"],
             query_read_hosts=caller.query_read_hosts,
             read_only_role=caller.read_only,
         )
-        redacted_args = redact_arguments(tool, arguments, elements_by_ref)
 
         if decision.outcome is PolicyOutcome.REFUSE:
             action_id, _seq, audit_err = await self._begin_audit(
@@ -877,18 +1150,6 @@ class BrowserRuntime:
             return _err(decision.code, decision.reason, effect=decision.effect.value, action_id=action_id)
 
         if decision.outcome is PolicyOutcome.CONFIRM:
-            # Ensure we have a current snapshot hash to bind confirmation to page state.
-            if snap is None:
-                try:
-                    raw = await self._get_driver().snapshot(session.owner_key, tab_id)
-                except BrowserDriverError as exc:
-                    return _err(exc.code, exc.message)
-                snap = build_snapshot(url=raw.url, title=raw.title, raw_elements=raw.elements)
-                session.tab_snapshots[tab_id] = snap
-                session.tab_urls[tab_id] = snap.url
-                session.tab_titles[tab_id] = snap.title
-                tab_url = snap.url
-                redacted_args = redact_arguments(tool, arguments, snap.element_map())
             return await self._register_confirmation(
                 caller=caller,
                 session=session,
@@ -936,6 +1197,8 @@ class BrowserRuntime:
         started_monotonic: float,
     ) -> dict[str, Any]:
         confirmation_id = f"bc-{uuid.uuid4().hex[:12]}"
+        raw_args_copy = dict(arguments)
+        raw_args_digest = _canonical_args_digest(raw_args_copy)
         action_id, seq, audit_err = await self._begin_audit(
             session,
             tool=tool,
@@ -977,7 +1240,8 @@ class BrowserRuntime:
             owner_key=caller.owner_key,
             tool=tool,
             canonical_args_redacted=redacted_args,
-            raw_arguments=dict(arguments),
+            raw_arguments=raw_args_copy,
+            raw_args_digest=raw_args_digest,
             tab_id=tab_id,
             tab_url=tab_url,
             snapshot_hash=snapshot_hash,
@@ -1012,32 +1276,44 @@ class BrowserRuntime:
             "url": tab_url,
             "snapshot_hash": snapshot_hash,
             "canonical_args": redacted_args,
+            "args_digest": raw_args_digest,
             "preview_screenshot": preview_path,
             "expires_in_seconds": int(self._confirmation_ttl_seconds),
             "summary": summary,
-            "message": "Operator confirmation is required before this browser action can execute.",
+            "message": (
+                "Operator confirmation is required before this browser action can execute. "
+                "The operator must approve or decline via /api/v1/browser/confirm."
+            ),
         }
 
-    async def _confirm(
+    async def operator_confirm(
         self,
-        caller: BrowserCaller,
-        profile: Mapping[str, Any],
-        arguments: Mapping[str, Any],
+        confirmation_id: str,
+        decision_choice: str,
+        *,
+        expected_args_digest: str | None = None,
     ) -> dict[str, Any]:
-        started = self._clock()
-        confirmation_id = str(arguments.get("confirmation_id") or "")
-        decision_choice = str(arguments.get("decision") or "")
+        """Operator-only confirmation handler (called exclusively by ``POST /api/v1/browser/confirm``)."""
+        if not browser_settings.enabled():
+            return _err("browser_disabled", "Managed browser capability is turned off")
         if decision_choice not in ("approve", "decline"):
             return _err("invalid", "decision must be 'approve' or 'decline'")
 
+        profile, profile_err = await self._load_profile()
+        if profile_err is not None or profile is None:
+            return profile_err or _err("audit_unavailable", "Browser profile unavailable")
+        if profile["login_state"] == "login_required":
+            return _err(
+                "login_expired",
+                "Managed browser profile requires operator re-login before any browser action can run",
+            )
+
+        started = self._clock()
         pending = self._confirmations.pop(confirmation_id, None)
         if pending is None:
             return _err("not_found", f"No pending browser confirmation {confirmation_id!r}")
-        if pending.owner_key != caller.owner_key:
-            self._confirmations[confirmation_id] = pending
-            return _err("forbidden", "Cannot confirm another session's pending browser action")
 
-        session = self._sessions.get(caller.owner_key)
+        session = self._sessions.get(pending.owner_key)
         if session is None or session.session_id != pending.session_id:
             try:
                 await audit.update_action_result(pending.action_id, decision="expired", result="expired", pool=self._pool)
@@ -1045,39 +1321,19 @@ class BrowserRuntime:
                 pass
             return _err("expired", "The browser session for this confirmation is no longer open")
 
-        if pending.generation != browser_settings.generation() or self._clock() > pending.expires_monotonic:
-            try:
-                await audit.update_action_result(pending.action_id, decision="expired", result="expired", pool=self._pool)
-            except Exception:
-                pass
-            return _err("expired", "Confirmation expired; it did not execute. Do not retry without re-reading the page.")
-
-        if decision_choice == "decline":
-            try:
-                await audit.update_action_result(pending.action_id, decision="declined", result="declined", pool=self._pool)
-            except Exception:
-                pass
-            return _err(
-                "declined",
-                "Action was declined by the operator and did not execute. Do not work around this refusal.",
-                confirmation_id=confirmation_id,
-            )
-
-        # Re-verify bound page state (URL + snapshot_hash) before executing!
-        if pending.tab_id and pending.tab_id != "new":
-            try:
-                raw = await self._get_driver().snapshot(session.owner_key, pending.tab_id)
-            except BrowserDriverError as exc:
+        async with session.lock:
+            if pending.generation != browser_settings.generation() or self._clock() > pending.expires_monotonic:
                 try:
-                    await audit.update_action_result(pending.action_id, decision="expired", result=exc.code, pool=self._pool)
+                    await audit.update_action_result(pending.action_id, decision="expired", result="expired", pool=self._pool)
                 except Exception:
                     pass
-                return _err("confirmation_invalidated", f"Target tab could not be re-verified: {exc.message}")
-            current_snap = build_snapshot(url=raw.url, title=raw.title, raw_elements=raw.elements)
-            if current_snap.url != pending.tab_url or current_snap.snapshot_hash != pending.snapshot_hash:
-                session.tab_snapshots[pending.tab_id] = current_snap
-                session.tab_urls[pending.tab_id] = current_snap.url
-                session.tab_titles[pending.tab_id] = current_snap.title
+                return _err("expired", "Confirmation expired; it did not execute. Do not retry without re-reading the page.")
+
+            # Verify raw arguments digest integrity (never exposes secrets, prevents parameter tampering).
+            actual_digest = _canonical_args_digest(pending.raw_arguments)
+            if not hmac.compare_digest(actual_digest, pending.raw_args_digest) or (
+                expected_args_digest is not None and not hmac.compare_digest(actual_digest, expected_args_digest)
+            ):
                 try:
                     await audit.update_action_result(
                         pending.action_id, decision="expired", result="confirmation_invalidated", pool=self._pool
@@ -1086,48 +1342,139 @@ class BrowserRuntime:
                     pass
                 return _err(
                     "confirmation_invalidated",
-                    "The page URL or state changed after confirmation was requested; re-read the page and ask again.",
-                    expected_url=pending.tab_url,
-                    actual_url=current_snap.url,
-                    expected_snapshot_hash=pending.snapshot_hash,
-                    actual_snapshot_hash=current_snap.snapshot_hash,
+                    "Confirmation argument digest mismatch; action was not executed.",
                 )
 
-        # Re-evaluate URL safety for confirmed navigate_query calls as well.
-        if pending.tool in ("browser_open", "browser_navigate"):
-            target_url = str(pending.raw_arguments.get("url") or "")
-            check = validate_url(
-                target_url,
-                allowed_hosts=profile["allowed_hosts"],
-                external_web=bool(profile["external_web"]),
+            if decision_choice == "decline":
+                try:
+                    await audit.update_action_result(pending.action_id, decision="declined", result="declined", pool=self._pool)
+                except Exception:
+                    pass
+                return _err(
+                    "declined",
+                    "Action was declined by the operator and did not execute. Do not work around this refusal.",
+                    confirmation_id=confirmation_id,
+                )
+
+            # Re-verify bound page state (URL + snapshot_hash) before executing!
+            current_snap: PageSnapshot | None = None
+            if pending.tab_id and pending.tab_id != "new":
+                try:
+                    raw = await self._get_driver().snapshot(session.owner_key, pending.tab_id)
+                except BrowserDriverError as exc:
+                    try:
+                        await audit.update_action_result(pending.action_id, decision="expired", result=exc.code, pool=self._pool)
+                    except Exception:
+                        pass
+                    return _err("confirmation_invalidated", f"Target tab could not be re-verified: {exc.message}")
+                redirect_err = await self._check_post_redirect(session, profile, pending.tab_id, raw.url)
+                if redirect_err is not None:
+                    try:
+                        await audit.update_action_result(
+                            pending.action_id, decision="expired", result=redirect_err["code"], pool=self._pool
+                        )
+                    except Exception:
+                        pass
+                    return redirect_err
+                current_snap = build_snapshot(url=raw.url, title=raw.title, raw_elements=raw.elements)
+                if current_snap.url != pending.tab_url or current_snap.snapshot_hash != pending.snapshot_hash:
+                    session.tab_snapshots[pending.tab_id] = current_snap
+                    session.tab_urls[pending.tab_id] = current_snap.url
+                    session.tab_titles[pending.tab_id] = current_snap.title
+                    try:
+                        await audit.update_action_result(
+                            pending.action_id, decision="expired", result="confirmation_invalidated", pool=self._pool
+                        )
+                    except Exception:
+                        pass
+                    return _err(
+                        "confirmation_invalidated",
+                        "The page URL or state changed after confirmation was requested; re-read the page and ask again.",
+                        expected_url=pending.tab_url,
+                        actual_url=current_snap.url,
+                        expected_snapshot_hash=pending.snapshot_hash,
+                        actual_snapshot_hash=current_snap.snapshot_hash,
+                    )
+                session.tab_snapshots[pending.tab_id] = current_snap
+
+                # Re-verify activeElement binding for ref-less browser_press.
+                if pending.tool == "browser_press" and not pending.raw_arguments.get("ref"):
+                    try:
+                        live_active = await self._get_driver().active_element(session.owner_key, pending.tab_id)
+                    except BrowserDriverError as exc:
+                        return _err("confirmation_invalidated", f"Active element could not be re-verified: {exc.message}")
+                    expected_target = pending.target or {}
+                    live_sig = (
+                        live_active.ref if live_active else "",
+                        live_active.role if live_active else "",
+                        live_active.tag if live_active else "",
+                        live_active.in_form if live_active else False,
+                    )
+                    expected_sig = (
+                        str(expected_target.get("active_ref") or ""),
+                        str(expected_target.get("active_role") or ""),
+                        str(expected_target.get("active_tag") or ""),
+                        bool(expected_target.get("active_in_form")),
+                    )
+                    if live_sig != expected_sig:
+                        try:
+                            await audit.update_action_result(
+                                pending.action_id, decision="expired", result="confirmation_invalidated", pool=self._pool
+                            )
+                        except Exception:
+                            pass
+                        return _err(
+                            "confirmation_invalidated",
+                            "The focused element changed after confirmation was requested; re-read the page and ask again.",
+                        )
+
+            # Re-evaluate URL safety for confirmed navigate_query calls AND link clicks.
+            if pending.tool in ("browser_open", "browser_navigate"):
+                target_url = str(pending.raw_arguments.get("url") or "")
+                check = validate_url(
+                    target_url,
+                    allowed_hosts=profile["allowed_hosts"],
+                    external_web=bool(profile["external_web"]),
+                )
+                if not check.allowed:
+                    return _err(check.code, check.message)
+            elif pending.tool == "browser_click" and current_snap is not None:
+                ref = str(pending.raw_arguments.get("ref") or "")
+                el = current_snap.by_ref(ref)
+                if el is not None and el.href:
+                    resolved = resolve_href(current_snap.url, el.href)
+                    check = validate_url(
+                        resolved,
+                        allowed_hosts=profile["allowed_hosts"],
+                        external_web=bool(profile["external_web"]),
+                    )
+                    if not check.allowed:
+                        return _err(check.code, check.message)
+
+            from .policy import PolicyDecision, PolicyOutcome as PO
+            from ..action_levels import ActionLevel
+
+            confirmed_decision = PolicyDecision(
+                outcome=PO.ALLOW,
+                kind="write",
+                effect=pending.effect,
+                level=ActionLevel(pending.level),
             )
-            if not check.allowed:
-                return _err(check.code, check.message)
-
-        from .policy import PolicyDecision, PolicyOutcome as PO
-        from ..action_levels import ActionLevel
-
-        confirmed_decision = PolicyDecision(
-            outcome=PO.ALLOW,
-            kind="write",
-            effect=pending.effect,
-            level=ActionLevel(pending.level),
-        )
-        return await self._execute_interaction(
-            session=session,
-            profile=profile,
-            tool=pending.tool,
-            arguments=pending.raw_arguments,
-            redacted_args=pending.canonical_args_redacted,
-            tab_id=pending.tab_id,
-            tab_url=pending.tab_url,
-            decision=confirmed_decision,
-            audit_decision="confirmed",
-            purpose=pending.purpose,
-            target=pending.target,
-            started_monotonic=started,
-            confirmation_id=confirmation_id,
-        )
+            return await self._execute_interaction(
+                session=session,
+                profile=profile,
+                tool=pending.tool,
+                arguments=pending.raw_arguments,
+                redacted_args=pending.canonical_args_redacted,
+                tab_id=pending.tab_id,
+                tab_url=pending.tab_url,
+                decision=confirmed_decision,
+                audit_decision="confirmed",
+                purpose=pending.purpose,
+                target=pending.target,
+                started_monotonic=started,
+                confirmation_id=confirmation_id,
+            )
 
     async def _capture_mandatory_screenshot(
         self,
@@ -1232,7 +1579,13 @@ class BrowserRuntime:
             elif tool == "browser_select":
                 nav = await driver.select(session.owner_key, tab_id, str(arguments["ref"]), str(arguments["value"]))
             elif tool == "browser_press":
-                nav = await driver.press(session.owner_key, tab_id, str(arguments["key"]))
+                press_ref = arguments.get("ref")
+                nav = await driver.press(
+                    session.owner_key,
+                    tab_id,
+                    str(arguments["key"]),
+                    ref=str(press_ref) if isinstance(press_ref, str) and press_ref else None,
+                )
             else:
                 await self._finish_audit(session, action_id, result="invalid_tool", started_monotonic=started_monotonic)
                 return _err("invalid_tool", f"Unsupported interaction tool: {tool!r}")
@@ -1242,6 +1595,7 @@ class BrowserRuntime:
             )
             return _err(exc.code, exc.message, action_id=action_id)
 
+        # Always check post-redirect allowlist/login before reporting HTTP 5xx.
         redirect_err = await self._check_post_redirect(session, profile, nav.tab_id, nav.url)
         if redirect_err is not None:
             await self._finish_audit(
@@ -1253,6 +1607,22 @@ class BrowserRuntime:
                 started_monotonic=started_monotonic,
             )
             return {**redirect_err, "action_id": action_id}
+
+        if nav.status_code >= 500:
+            if tool == "browser_open":
+                await driver.blank_or_close_tab(session.owner_key, nav.tab_id)
+                session.tab_urls.pop(nav.tab_id, None)
+                session.tab_titles.pop(nav.tab_id, None)
+                session.tab_snapshots.pop(nav.tab_id, None)
+            await self._finish_audit(
+                session,
+                action_id,
+                result="site_error",
+                url=nav.url,
+                screenshots=screenshots,
+                started_monotonic=started_monotonic,
+            )
+            return _err("site_error", f"Remote page returned HTTP {nav.status_code}", action_id=action_id)
 
         session.tab_urls[nav.tab_id] = nav.url
         session.tab_titles[nav.tab_id] = nav.title
@@ -1275,7 +1645,7 @@ class BrowserRuntime:
             "action_id": action_id,
             "tab": nav.tab_id,
             "url": nav.url,
-            "title": nav.title,
+            "title": _fence_title(nav.title, nav.url),
             "effect": decision.effect.value,
             "screenshots": screenshots,
         })

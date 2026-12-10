@@ -142,6 +142,6 @@ async def level_of(tool: Tool, arguments: Mapping[str, Any], turn: Turn) -> Acti
         from . import optional_capabilities
 
         if optional_capabilities.is_browser_tool(tool.name):
-            return optional_capabilities.browser_tool_level(tool.name, arguments)
+            return await optional_capabilities.browser_tool_level_async(tool.name, arguments)
         return ActionLevel.UNKNOWN
     return declared if isinstance(declared, ActionLevel) else await declared(arguments, turn)
