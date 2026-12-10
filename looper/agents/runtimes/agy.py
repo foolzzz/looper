@@ -20,10 +20,13 @@ against agy 1.5.27. CI uses a stand-in ACP server.
   refuse to start a run
   when the work directory, an added directory, their descendants or a parent up to the repository root holds
   ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
-- **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
-  there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
-  and Looper never reads, copies or passes the token. The key variables agy would take instead of that login
-  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
+- **Login.** agy keeps its system-logged-in OAuth account in the macOS login keychain (found through ``HOME``)
+  and/or ``~/.gemini/antigravity-cli/antigravity-oauth-token``. Every run therefore keeps the operator's real
+  ``HOME`` (never a private one), and every private ``--gemini-dir`` symlinks
+  ``antigravity-cli/antigravity-oauth-token`` to the operator's system token file when present (never copying it
+  and never linking any other file under ``~/.gemini``), so Looper reuses the system-logged-in agy account on
+  both macOS and Linux without reading or passing the token. The key variables agy would take instead of that
+  login (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
   sign-in notice come from ``agy_login``.
 - **Tools.** When ``launch.no_tools`` is set, agy runs with ``--include-default-customizations=false`` and empty
   ``mcp_config.json``, ``AgyChannel`` denies every ``session/request_permission`` and fails closed on any emitted
@@ -78,6 +81,7 @@ CREDENTIAL_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXA
 ARGV_TAIL = ("--disable-telemetry",)
 NO_TOOLS_FLAGS = ("--include-default-customizations=false",)
 CONSULT_META_FILE = ".looper-consult.json"
+OAUTH_TOKEN_REL = Path("antigravity-cli") / "antigravity-oauth-token"
 RUN_HOME_IDLE_SEC = 24 * 3600
 _PROBE_TIMEOUT_SEC = 15
 # What agy runs or loads from a workspace without being asked, and with no way to switch it off (measured with
@@ -91,8 +95,12 @@ _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
 def _base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """What an agy process gets: ``child_env.inherited()`` and ``extra``, less the other runtimes' logins and keys and
     ``CREDENTIAL_VARS``. ``HOME`` stays the operator's (the login lives in its keychain)."""
+    inherited = child_env.inherited()
     own = {*child_env.RUNTIMES, *CREDENTIAL_VARS}
-    return {name: value for name, value in {**child_env.inherited(), **dict(extra or {})}.items() if name not in own}
+    merged = {name: value for name, value in {**inherited, **dict(extra or {})}.items() if name not in own}
+    if "HOME" in inherited:
+        merged["HOME"] = inherited["HOME"]
+    return merged
 
 
 class WorkspaceHooksRefused(RuntimeUnsupported):
@@ -171,8 +179,39 @@ def _check_session_id(session_id: str) -> str:
     return session_id
 
 
+def _link_system_oauth_token(home: Path) -> None:
+    """Symlink ``<home>/antigravity-cli/antigravity-oauth-token`` to the operator's system login token when present.
+
+    Never copies the token (so refresh tokens never fork) and never links any other file from ``~/.gemini``.
+    """
+    operator_home = Path(child_env.inherited().get("HOME") or Path.home())
+    system_gemini = operator_home / ".gemini"
+    if os.path.realpath(home) == os.path.realpath(system_gemini):
+        return
+    target = (system_gemini / OAUTH_TOKEN_REL).absolute()
+    cli_dir = home / "antigravity-cli"
+    link = cli_dir / "antigravity-oauth-token"
+    if target.is_file():
+        if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
+            cli_dir.unlink()
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cli_dir, 0o700)
+        if link.is_symlink() and os.readlink(link) == str(target):
+            return
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+        elif link.is_dir():
+            shutil.rmtree(link)
+        elif link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    elif not cli_dir.is_symlink() and link.is_symlink() and not link.exists():
+        link.unlink()
+
+
 def _write_empty_mcp_configs(home: Path) -> None:
-    """Ensure ``config/mcp_config.json`` (and any top-level ``mcp_config.json``) is empty (0o600)."""
+    """Ensure ``config/mcp_config.json`` (and any top-level ``mcp_config.json``) is empty (0o600), and link
+    the system OAuth token file when present."""
     config = home / "config"
     if config.is_symlink() or (config.exists() and not config.is_dir()):
         config.unlink()
@@ -186,6 +225,7 @@ def _write_empty_mcp_configs(home: Path) -> None:
                 path.unlink()
             path.write_text(empty, encoding="utf-8")
             os.chmod(path, 0o600)
+    _link_system_oauth_token(home)
 
 
 def write_gemini_dir(local: Path) -> Path:
@@ -207,17 +247,15 @@ def owner_gemini_dir(local: Path, label: str) -> Path:
     """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
 
     Preserves saved agy ACP conversations across turns and server restarts while ensuring
-    ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load.
+    ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
+    and linking the system OAuth token file when present.
     """
     sessions = local / "agy" / "sessions"
     home = sessions / session_dir_name(label)
-    config = home / "config"
-    config.mkdir(parents=True, exist_ok=True)
-    for directory in (sessions.parent, sessions, home, config):
+    home.mkdir(parents=True, exist_ok=True)
+    for directory in (sessions.parent, sessions, home):
         os.chmod(directory, 0o700)
-    private = config / "mcp_config.json"
-    private.write_text(json.dumps({"mcpServers": {}}) + "\n", encoding="utf-8")
-    os.chmod(private, 0o600)
+    _write_empty_mcp_configs(home)
     return home
 
 

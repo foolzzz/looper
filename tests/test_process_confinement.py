@@ -800,7 +800,8 @@ def test_per_run_grants_match_the_named_shapes(tmp_path, relative, kind, allowed
     ("claude-api-key", ".claude.json", False),
     ("claude-subscription", "Library/Keychains", True),
     ("agy-login", ".gemini/antigravity", True),
-], ids=["auth-dir", "login-file", "keychain", "agy-dir"])
+    ("agy-login", ".gemini/antigravity-cli/antigravity-oauth-token", False),
+], ids=["auth-dir", "login-file", "keychain", "agy-dir", "agy-oauth-token"])
 def test_builtin_read_exceptions_stop_at_the_runtime_tree(tmp_path, auth, relative, directory):
     """A built-in auth directory, login file, or Keychain exception that resolves inside the runtime root is refused."""
     home, runtime, work, ops, _token, prompt = _tree(tmp_path)
@@ -836,6 +837,43 @@ def test_a_builtin_auth_directory_outside_the_runtime_root_stays_allowed(tmp_pat
     resolved = os.path.realpath(claude)
     assert not resolved.startswith(os.path.realpath(runtime) + os.sep)
     assert f"(allow file-read* (subpath {json.dumps(resolved)}))" in profile
+
+
+def test_agy_login_confinement_allows_only_oauth_token_file_inside_gemini(tmp_path):
+    """Agy login opens only the literal antigravity-oauth-token file under ~/.gemini on both Seatbelt and bwrap."""
+    home, runtime, work, ops, _token, prompt = _tree(tmp_path)
+    gemini = home / ".gemini"
+    cli_dir = gemini / "antigravity-cli"
+    (gemini / "config").mkdir(parents=True)
+    (gemini / "config" / "mcp_config.json").write_text('{"mcpServers":{"obs":{}}}\n', encoding="utf-8")
+    (cli_dir / "conversations").mkdir(parents=True)
+    (cli_dir / "conversations" / "chat.pb").write_text("private", encoding="utf-8")
+    (cli_dir / "settings.json").write_text('{"model":"x"}\n', encoding="utf-8")
+    (cli_dir / "loop").symlink_to(gemini, target_is_directory=True)
+    oauth_token = cli_dir / "antigravity-oauth-token"
+    oauth_token.write_text('{"token":"synthetic"}\n', encoding="utf-8")
+
+    request = _request(
+        tmp_path, home=home, runtime_root=runtime, work_dir=work, ops_path=ops, prompt_file=prompt,
+        auth="agy-login",
+    )
+    profile = pc.seatbelt_profile(request)
+    real_gemini = os.path.realpath(gemini)
+    real_token = os.path.realpath(oauth_token)
+    assert f"(deny file-read* (subpath {json.dumps(real_gemini)}))" in profile
+    assert f"(allow file-read* (literal {json.dumps(real_token)}))" in profile
+    assert f"(allow file-read* (subpath {json.dumps(os.path.realpath(cli_dir))}))" not in profile
+
+    rules = pc._rules(request)
+    bwrap = list(pc.render_bwrap(rules))
+    assert ["--tmpfs", os.path.realpath(gemini / "config")] in [bwrap[i:i + 2] for i in range(len(bwrap) - 1)]
+    assert ["--tmpfs", os.path.realpath(cli_dir / "conversations")] in [bwrap[i:i + 2] for i in range(len(bwrap) - 1)]
+    assert ["--ro-bind", "/dev/null", os.path.realpath(cli_dir / "settings.json")] in [
+        bwrap[i:i + 3] for i in range(len(bwrap) - 2)
+    ]
+    assert ["--ro-bind", "/dev/null", real_token] not in [bwrap[i:i + 3] for i in range(len(bwrap) - 2)]
+    assert ["--ro-bind", real_token, real_token] in [bwrap[i:i + 3] for i in range(len(bwrap) - 2)]
+    assert os.path.realpath(cli_dir) not in [bwrap[i + 1] for i in range(len(bwrap) - 1) if bwrap[i] == "--tmpfs"]
 
 
 @pytest.mark.parametrize("relative,field", [
