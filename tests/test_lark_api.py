@@ -637,3 +637,22 @@ def test_gateway_reset_header_is_retained_on_rate_limit(status, body, headers, d
                 await api.call('POST', '/synthetic')
             assert caught.value.retry_after == delay
     asyncio.run(run())
+
+
+def test_send_to_user_id_records_resolved_chat_id() -> None:
+    async def run() -> None:
+        def handle(request: httpx.Request) -> httpx.Response:
+            if "/auth/" in request.url.path:
+                return httpx.Response(200, json={"code": 0, "tenant_access_token": "mock-token", "expire": 7200})
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_u1", "chat_id": "oc_dm_99"}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            api = LarkApi("app", "secret", http=http, base_url="http://127.0.0.1")
+            assert api.user_chat_id("ou_user_1") is None
+            sent_id = await api.send(user_id="ou_user_1", text="hello")
+            assert sent_id == "om_u1"
+            assert api.user_chat_id("ou_user_1") == "oc_dm_99"
+            card_id, card_chat = await api.send_card({"header": {}}, user_id="ou_user_2")
+            assert (card_id, card_chat) == ("om_u1", "oc_dm_99")
+            assert api.user_chat_id("ou_user_2") == "oc_dm_99"
+    asyncio.run(run())

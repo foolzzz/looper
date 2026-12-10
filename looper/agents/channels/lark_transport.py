@@ -111,7 +111,7 @@ LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 
 LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
-                                 'chat_mode'})  # card authorization checks whether the source chat is direct
+                                 'chat_mode', 'user_chat_id'})  # card authorization checks whether the source chat is direct
 
 
 def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list[dict[str, Any]] | None:
@@ -353,6 +353,18 @@ class CliTransport:
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
         self.thread_inbox: LarkInbox | None = None
         self._card_events_seen: dict[str, None] = {}
+        self._user_chats: dict[str, str] = {}
+
+    def _note_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
+        if not user_id or not chat_id:
+            return
+        self._user_chats.pop(user_id, None)
+        self._user_chats[user_id] = chat_id
+        while len(self._user_chats) > 1_000:
+            del self._user_chats[next(iter(self._user_chats))]
+
+    def user_chat_id(self, user_id: str) -> str | None:
+        return self._user_chats.get(user_id)
 
     async def _history_chat_type(self, chat_id: str) -> str:
         # History omits chat mode. Never infer p2p from a missing mention: that would admit group chatter.
@@ -503,7 +515,8 @@ class CliTransport:
                 idempotency_key=idempotency_key)
         except ValueError as exc:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
-        return await self._message(argv, return_id=return_id, resolve_thread=chat_id is not None, chat_id=chat_id)
+        return await self._message(argv, return_id=return_id, resolve_thread=chat_id is not None, chat_id=chat_id,
+                                   user_id=user_id)
 
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, return_id: bool = False,
@@ -534,7 +547,7 @@ class CliTransport:
             return await read()
 
     async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False,
-                       chat_id: str | None = None, parent_id: str = "") -> str | None:
+                       chat_id: str | None = None, parent_id: str = "", user_id: str | None = None) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
         from .base import note_transport_accepted
 
@@ -547,6 +560,8 @@ class CliTransport:
             data = answer.get("data")
             if not isinstance(data, dict):
                 data = answer
+            if user_id and isinstance(sent_chat := data.get("chat_id"), str) and sent_chat:
+                self._note_user_chat(user_id, sent_chat)
             if inbox is not None or on_activity is not None:
                 known_chat = data.get("chat_id") or chat_id
                 thread_id = data.get("thread_id")
@@ -604,7 +619,10 @@ class CliTransport:
                                               idempotency_key=idempotency_key)
         except ValueError as exc:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
-        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+        sent_id, sent_chat = self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id, sent_chat
 
     async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
                          reply_in_thread: bool = False) -> tuple[str | None, str | None]:

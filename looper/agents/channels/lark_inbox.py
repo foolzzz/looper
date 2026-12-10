@@ -16,6 +16,7 @@ from .sqlite_inbox import SQLiteInbox, serialized
 PROCESSED_KEPT = 20_000
 THREADS_KEPT = 1_000
 THREAD_MAX_AGE = 7 * 24 * 60 * 60
+PENDING_SENT_THREAD_MAX_AGE = 7 * 24 * 60 * 60
 BOT_ACTIVITY_MAX_AGE = 7 * 24 * 60 * 60
 
 
@@ -64,7 +65,12 @@ class LarkInbox(SQLiteInbox):
         self._db.execute("CREATE TABLE IF NOT EXISTS thread_activity (chat_id TEXT NOT NULL, thread_id TEXT NOT NULL, "
                          "at REAL NOT NULL, PRIMARY KEY (chat_id, thread_id))")
         self._db.execute("CREATE TABLE IF NOT EXISTS pending_sent_threads (message_id TEXT PRIMARY KEY, "
-                         "chat_id TEXT NOT NULL, parent_id TEXT NOT NULL)")
+                         "chat_id TEXT NOT NULL, parent_id TEXT NOT NULL, created_at REAL NOT NULL DEFAULT 0)")
+        pending_columns = {row[1] for row in self._db.execute("PRAGMA table_info(pending_sent_threads)")}
+        if "created_at" not in pending_columns:
+            self._db.execute("ALTER TABLE pending_sent_threads ADD COLUMN created_at REAL NOT NULL DEFAULT 0")
+            self._db.execute("UPDATE pending_sent_threads SET created_at = ?", (time(),))
+        self._prune_pending_sent_threads(time())
         self._db.execute("CREATE TABLE IF NOT EXISTS bot_activity (chat_id TEXT PRIMARY KEY, at REAL NOT NULL)")
         for table in ("catchup_debt", "discovery"):
             columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
@@ -102,6 +108,7 @@ class LarkInbox(SQLiteInbox):
         self._db.commit()
         row = self._db.execute("SELECT at FROM boundary WHERE id = 1").fetchone()
         self.boundary: float | None = row[0] if row else None
+        self._pending_sent_threads: int = self._count_pending_sent_threads()
 
     @serialized
     def checkpoint(self, at: float) -> None:
@@ -231,11 +238,14 @@ class LarkInbox(SQLiteInbox):
                        "SELECT chat_id, start, end, attempts, thread_id FROM catchup_thread_debt ORDER BY start, end, chat_id")]
         from ..attention import DELIVERY_WINDOW
 
-        cutoff = time() - DELIVERY_WINDOW.total_seconds()
+        now = time()
+        cutoff = now - DELIVERY_WINDOW.total_seconds()
         with self._db:
             self._db.execute("DELETE FROM catchup_dropped WHERE recorded_at < ?", (cutoff,))
             self._db.execute("DELETE FROM catchup_unhandled WHERE recorded_at < ?", (cutoff,))
             self._db.execute("DELETE FROM catchup_unhandled_seen WHERE at < ?", (cutoff,))
+            self._prune_pending_sent_threads(now)
+        self._pending_sent_threads = self._count_pending_sent_threads()
         records = [self._record(row) for row in self._db.execute(f"SELECT {_RECORD_COLUMNS} FROM catchup_unhandled "
                                                                   "ORDER BY oldest, record_id")]
         covered = {key: record["record_id"] for record in records for key in record["window_keys"]}
@@ -379,13 +389,38 @@ class LarkInbox(SQLiteInbox):
         with self._db:
             self._store_thread(chat_id, thread_id, at)
 
+    @property
+    def pending_sent_threads(self) -> int:
+        return self._pending_sent_threads
+
+    def _prune_pending_sent_threads(self, at: float) -> None:
+        self._db.execute("DELETE FROM pending_sent_threads WHERE created_at < ?",
+                         (at - PENDING_SENT_THREAD_MAX_AGE,))
+
+    def _count_pending_sent_threads(self) -> int:
+        row = self._db.execute("SELECT count(*) FROM pending_sent_threads").fetchone()
+        return int(row[0]) if row else 0
+
     @serialized
-    def defer_sent_thread(self, message_id: str, chat_id: str, parent_id: str) -> None:
-        # Pending sends have no age or count cap. Keep each destination until its routing is resolved.
+    def defer_sent_thread(self, message_id: str, chat_id: str, parent_id: str, *, at: float | None = None) -> None:
+        # Pending sends are pruned only by age (no count cap), so any recent receipt can still resolve its route.
+        now = time() if at is None else at
         with self._db:
-            self._db.execute("INSERT INTO pending_sent_threads VALUES (?, ?, ?) ON CONFLICT(message_id) "
-                             "DO UPDATE SET chat_id = coalesce(nullif(excluded.chat_id, ''), chat_id)",
-                             (message_id, chat_id, parent_id))
+            self._prune_pending_sent_threads(now)
+            self._db.execute(
+                "INSERT INTO pending_sent_threads (message_id, chat_id, parent_id, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(message_id) "
+                "DO UPDATE SET chat_id = coalesce(nullif(excluded.chat_id, ''), chat_id)",
+                (message_id, chat_id, parent_id, now))
+        self._pending_sent_threads = self._count_pending_sent_threads()
+
+    @serialized
+    def pending_sent_thread_count(self, *, at: float | None = None) -> int:
+        now = time() if at is None else at
+        with self._db:
+            self._prune_pending_sent_threads(now)
+        self._pending_sent_threads = self._count_pending_sent_threads()
+        return self._pending_sent_threads
 
     @serialized
     def pending_sent_route(self, message_id: str) -> tuple[str, str] | None:
@@ -397,6 +432,8 @@ class LarkInbox(SQLiteInbox):
         with self._db:
             self._store_thread(chat_id, thread_id, at)
             self._db.execute("DELETE FROM pending_sent_threads WHERE message_id = ?", (message_id,))
+            self._prune_pending_sent_threads(at)
+        self._pending_sent_threads = self._count_pending_sent_threads()
 
     def _store_thread(self, chat_id: str, thread_id: str, at: float) -> None:
         self._db.execute("INSERT INTO thread_activity VALUES (?, ?, ?) ON CONFLICT(chat_id, thread_id) "
