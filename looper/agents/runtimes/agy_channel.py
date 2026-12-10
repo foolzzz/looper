@@ -58,10 +58,9 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
-def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
-    """Classify an agy JSON-RPC error response for login and rate-limit signals."""
+def _parse_acp_error(response: Mapping[str, Any], method: str) -> tuple[str, bool, bool | None]:
+    """Return ``(message, login_required, rate_limited)`` for an agy JSON-RPC error response."""
     from ..log_redaction import redact
-    from . import agy_login
 
     error = response.get("error")
     text = error.get("message") if isinstance(error, Mapping) else None
@@ -77,7 +76,14 @@ def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, An
         rate_limited = True
     elif _RATE_LIMIT_TEXT.search(text) and not login_required:
         rate_limited = False
-    message = f"agy {method} failed: {text}"
+    return f"agy {method} failed: {text}", login_required, rate_limited
+
+
+def classify_acp_error(response: Mapping[str, Any], method: str) -> dict[str, Any]:
+    """Classify an agy JSON-RPC error response for login and rate-limit signals."""
+    from . import agy_login
+
+    message, login_required, rate_limited = _parse_acp_error(response, method)
     fields: dict[str, Any] = {"errors": [message]}
     if rate_limited is not None:
         fields["api_error_status"] = 429
@@ -309,21 +315,12 @@ class AgyChannel:
 
     def _failed(self, response: Mapping[str, Any], method: str) -> str:
         """The error of a JSON-RPC error response, bounded; an authentication failure is marked."""
-        from ..log_redaction import redact
-
-        error = response.get("error")
-        text = error.get("message") if isinstance(error, Mapping) else None
-        text = redact(text)[:_ERROR_CHARS] if isinstance(text, str) else "no message"
-        if _AUTH_ERROR.search(text):
+        message, login_required, rate_limited = _parse_acp_error(response, method)
+        if login_required:
             self._login_required = True
-        data = error.get("data") if isinstance(error, Mapping) else None
-        statuses = (error.get("code") if isinstance(error, Mapping) else None,
-                    *((data.get(key) for key in ("status", "httpStatus", "statusCode")) if isinstance(data, Mapping) else ()))
-        if any(type(status) is int and status == 429 for status in statuses):
-            self._rate_limited = True
-        elif _RATE_LIMIT_TEXT.search(text) and not self._login_required:
-            self._rate_limited = False
-        return f"agy {method} failed: {text}"
+        if rate_limited is not None:
+            self._rate_limited = rate_limited
+        return message
 
     # --- The run ---
 

@@ -1,5 +1,6 @@
 """Bounded file metadata for a task; every command uses the shared read-only git runner."""
 
+import asyncio
 from collections.abc import Iterator
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -68,6 +69,20 @@ def _entries(data: bytes, subdir: str, *, porcelain: bool = False,
             yield {"path": path, "status": status, "old_path": old_path}
 
 
+def _resolve_repo_subdir(
+    top_raw: str, directory: str, row_subdir: str | None, check_dir: bool,
+) -> tuple[Path, str, bool]:
+    top = Path(top_raw).resolve()
+    subdir = row_subdir if row_subdir is not None else Path(directory).resolve().relative_to(top).as_posix()
+    if subdir == ".":
+        subdir = ""
+    if PurePosixPath(subdir).is_absolute() or ".." in PurePosixPath(subdir).parts:
+        return top, subdir, False
+    if check_dir and not (top / subdir).is_dir():
+        return top, subdir, False
+    return top, subdir, True
+
+
 @git_safe.attributed
 async def read(task_id: str, *, limit: int = 100) -> dict:
     """Read at most limit files (hard maximum 200); never prepare or reopen a workspace.
@@ -87,7 +102,7 @@ async def read(task_id: str, *, limit: int = 100) -> dict:
     removed = row is not None and row["state"] == "removed"
     directory = (row["repo_dir"] if removed else row["path"]) if row else (
         task.get("workspace_dir") or task.get("work_dir"))
-    if not directory or not Path(directory).is_dir():
+    if not directory or not await asyncio.to_thread(Path(directory).is_dir):
         return unavailable
     # Disable optional index refreshes for status; inherited repository redirects are cleared by _git.
     env = {"GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "0", "GIT_GLOB_PATHSPECS": "0",
@@ -96,13 +111,11 @@ async def read(task_id: str, *, limit: int = 100) -> dict:
         detected = await git._git(directory, "rev-parse", "--show-toplevel", check=False, env=env)
         if detected.returncode:
             return {**unavailable, "reason": "not_git" if detected.returncode == 128 else "git_error"}
-        top = Path(detected.stdout.decode("utf-8", "surrogateescape").removesuffix("\n")).resolve()
-        subdir = str(row.get("subdir") or "") if row else Path(directory).resolve().relative_to(top).as_posix()
-        if subdir == ".":
-            subdir = ""
-        if PurePosixPath(subdir).is_absolute() or ".." in PurePosixPath(subdir).parts:
-            return unavailable
-        if row and not removed and not (top / subdir).is_dir():
+        top_raw = detected.stdout.decode("utf-8", "surrogateescape").removesuffix("\n")
+        row_subdir = str(row.get("subdir") or "") if row else None
+        top, subdir, ok = await asyncio.to_thread(
+            _resolve_repo_subdir, top_raw, directory, row_subdir, bool(row and not removed))
+        if not ok:
             return unavailable
         pathspec = f":(top,literal){subdir}" if subdir else ":(top)"
         if row:

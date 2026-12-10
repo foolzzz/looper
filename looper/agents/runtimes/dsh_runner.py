@@ -1,16 +1,16 @@
 """Every DSH role uses the SDK runner pool unless the ops file sets cli."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 import functools
 import hashlib
 import json
 import logging
 from pathlib import Path
-import re
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from ... import child_env
 from ..agent_settings import AgentType
@@ -26,6 +26,7 @@ from .channel import Fork
 from .dsh import DshRuntime
 from .runner import dsh_command
 from .runner.channel import RunnerChannel
+from .runner.node_probe import NodeProbe, NodeProbeStatus, probe_node
 from .runner.session import Descriptor, RunnerSession
 from .runner.supervisor import RunnerSupervisor
 
@@ -282,28 +283,32 @@ def _package_version(executable: str, package: str) -> str | None:
     return ""
 
 
-def enable(runtime_root: Path) -> RunnerSupervisor | None:
+def enable(runtime_root: Path, *, node_probe: NodeProbe | None = None) -> RunnerSupervisor | None:
     """Install the adapter at startup, retaining failures without a CLI fallback."""
-    node, dsh = shutil.which("node"), shutil.which("dsh")
-    if not node or not dsh:
+    dsh_bin = shutil.which("dsh")
+    node = shutil.which("node") if node_probe is None else node_probe.path
+    if not node or not dsh_bin:
         unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
     else:
-        try:
-            result = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=2, check=True)
-            version = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
-            if version is None or tuple(map(int, version.groups())) < (22, 19, 0):
-                unavailable = _opt_out(f"node 22.19+ is required (found {result.stdout.strip() or 'unknown'})")
-            elif (23, 0, 0) <= tuple(map(int, version.groups())) < (23, 6, 0):
-                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
-            else:
+        probe = probe_node(which=lambda _: node, run=subprocess.run) if node_probe is None else node_probe
+        match probe.status:
+            case NodeProbeStatus.OK:
                 unavailable = None
-        except subprocess.TimeoutExpired:
-            unavailable = _opt_out(
-                "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
-        except (OSError, subprocess.SubprocessError) as exc:
-            unavailable = _opt_out(str(exc))
+            case NodeProbeStatus.MISSING:
+                unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
+            case NodeProbeStatus.TIMED_OUT:
+                unavailable = _opt_out(
+                    "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
+            case NodeProbeStatus.ERROR:
+                unavailable = _opt_out(probe.error or "node --version failed")
+            case NodeProbeStatus.TOO_OLD:
+                unavailable = _opt_out(f"node 22.19+ is required (found {probe.raw_version or 'unknown'})")
+            case NodeProbeStatus.UNSUPPORTED_23:
+                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
+            case _:
+                assert_never(probe.status)
         if unavailable is None:
-            found = _package_version(dsh, _DSH_PACKAGE)
+            found = _package_version(dsh_bin, _DSH_PACKAGE)
             if found is not None and found != _DSH_VERSION:
                 unavailable = _opt_out(
                     f"node 22.19+ and {_DSH_PACKAGE} {_DSH_VERSION} are required "
@@ -311,9 +316,9 @@ def enable(runtime_root: Path) -> RunnerSupervisor | None:
     if not unavailable:
         try:
             state = dsh_command.state_root(runtime_root)
-            supervisor = RunnerSupervisor(runtime_root, {"dsh": dsh_command.command(node, dsh, state)},
+            supervisor = RunnerSupervisor(runtime_root, {"dsh": dsh_command.command(node, dsh_bin, state)},
                                           session_cap=SESSION_CAP, startup_error=_opt_out, connect=dsh_command.connect)
-            resolved = Path(dsh).resolve()
+            resolved = Path(dsh_bin).resolve()
         except (RuntimeUnsupported, OSError, ValueError) as exc:
             unavailable = _opt_out(f"could not initialize ({exc}); node 22.19+ and dsh are required")
     if unavailable:
@@ -322,3 +327,17 @@ def enable(runtime_root: Path) -> RunnerSupervisor | None:
     ADAPTERS["dsh"] = DshRunnerRuntime(supervisor, dsh=resolved)
     logger.info("DSH runner pool enabled for every DSH role (%s sessions per member)", SESSION_CAP)
     return supervisor
+
+
+_DEFAULT_ENABLE = enable
+
+
+async def enable_async(
+    runtime_root: Path,
+    *,
+    node_probe: NodeProbe | None = None,
+) -> RunnerSupervisor | None:
+    """Run ``enable`` off the event loop, reusing a pre-probed Node check when supplied."""
+    if enable is not _DEFAULT_ENABLE:
+        return enable(runtime_root)
+    return await asyncio.to_thread(enable, runtime_root, node_probe=node_probe)

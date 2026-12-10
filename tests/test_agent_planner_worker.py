@@ -1322,7 +1322,7 @@ class TestWorkerInput:
             bus.subscribe_topic(MessageType.WORKER_INPUT_RESULT, acknowledgements.append)
             await web.start(bus)
             await pool.start(bus)
-            await planner.start(bus)
+            await planner.start(bus, run_no=1)
             try:
                 await bus.publish(MessageEnvelope.create(
                     source=TASK_ROUTER_ADDRESS, target=planner.agent_address, message_type=MessageType.TASK_REQUEST,

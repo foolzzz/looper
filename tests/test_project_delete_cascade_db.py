@@ -803,7 +803,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
 
         monkeypatch.setattr(tasks, "delete_task", checked_delete)
         await router.start(bus)
-        await planner.start(bus)
+        running = await tasks.get_task("task-running", pool=pool)
+        await planner.start(bus, run_no=running["run_no"])
         router._tasks["task-running"] = Task(task_id="task-running", requirement="Build", goal_id="", work_dir="",
                                               project_id=project["id"], status="running")
         router._planners["task-running"] = planner
@@ -813,7 +814,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
                 await bus.publish(MessageEnvelope.create(
                     source=planner_address("task-running"), target=TASK_ROUTER_ADDRESS,
                     message_type=MessageType.GOAL_STATUS,
-                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended."}))
+                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended.",
+                             **({"run_no": running["run_no"]} if end_kind == "completed" else {})}))
                 await asyncio.wait_for(stopping.wait(), 5)
             deleting = asyncio.create_task(_delete(project, tmp_path, bus, task_router=router))
             await asyncio.wait_for(stopping.wait(), 5)

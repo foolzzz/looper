@@ -72,12 +72,19 @@ class GatedRequest(HTTPXRequest):
         if method in WRITE_METHODS and self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
+            if method in WRITE_METHODS:
+                from .outbound import authorize_send
+
+                await authorize_send()
             code, payload = await raw(url=url, **kwargs)
             if method in WRITE_METHODS and code < 400:
                 note_transport_accepted()
             return code, payload
 
         async def call():
+            from .outbound import authorize_send
+
+            await authorize_send()
             try:
                 code, payload = await raw(url=url, **kwargs)
             except Exception as exc:

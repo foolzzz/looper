@@ -133,14 +133,16 @@ async def _read(call: Call) -> dict[str, Any]:
             # Rebuilt fallback text is returned when the latest matching event has no reusable
             # notice text, so annotate it too.
             result = await task_notice.annotate_long_result(
-                result, row["id"], link=task_notice.chat_fact_link(base, row["id"], channel, group=call.turn.group))
+                result, row["id"], expected_run_no=row["run_no"],
+                link=task_notice.chat_fact_link(base, row["id"], channel, group=call.turn.group))
             # Completion events retain the exact code notice, including evidence and
             # delivery details. Read only a notice addressed to this same chat.
             recorded = await pool.fetchval(
                 "SELECT fallback FROM manager_events WHERE task_id=$1 AND manager_id=$2 "
                 "AND channel_id=$3 AND target_kind=$4 AND (chat=$5 OR payload->>'chat_id'=$5) "
+                "AND (payload->>'run_no' = $6::text OR ($6::text = '1' AND NOT (payload ? 'run_no'))) "
                 "ORDER BY id DESC LIMIT 1", row["id"], call.manager_id, call.turn.channel_id,
-                "group" if call.turn.group else "dm", call.turn.chat)
+                "group" if call.turn.group else "dm", call.turn.chat, str(row["run_no"]))
             for item in json.loads(recorded) if isinstance(recorded, str) else (recorded or []):
                 notice = item.get("notice") if item.get("via") == "notice" else None
                 if isinstance(notice, Mapping) and isinstance(notice.get("text"), str):

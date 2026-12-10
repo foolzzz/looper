@@ -12,12 +12,14 @@ import pytest
 
 from looper.agents.projects import task_detail
 from looper.db import connection, migrations, tasks
-from looper.db.migrations import browser_tables, desktop_app_grants, tasks_initiator
+from looper.db.migrations import browser_tables, desktop_app_grants, task_research, tasks_initiator
 from tests.db_support import DSN, fresh_schema
 
 pytestmark = pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
 
-_NEW = ("browser_tables", "desktop_app_grants", "tasks_initiator")
+# task_research adds a column to tasks after tasks_initiator. Leaving it in the old schema would
+# record that column before initiator, which a fresh database never does.
+_NEW = ("browser_tables", "desktop_app_grants", "tasks_initiator", "task_research")
 _ORDERS = {"browser_tables": 2210, "desktop_app_grants": 2220, "tasks_initiator": 2230}
 _TABLES = ("browser_profiles", "browser_sessions", "browser_actions", "desktop_app_grants")
 
@@ -147,8 +149,9 @@ def test_fresh_and_upgraded_databases_match_and_task_json_gains_no_key(monkeypat
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
                 "WHERE table_schema = current_schema() AND table_name = 'tasks' AND column_name = 'initiator')")
             await upgraded.execute("INSERT INTO projects (id, name) VALUES ('project-one', 'One')")
-            await tasks.create_task(task_id="task-old", requirement="keep the old row", project_id="project-one",
-                                    pool=upgraded)
+            # The research column is one of the migrations under test, so this row is written without it.
+            await upgraded.execute(
+                "INSERT INTO tasks (id, requirement, project_id) VALUES ('task-old', 'keep the old row', 'project-one')")
             monkeypatch.setattr(connection, "_pool", upgraded)
             before = await tasks.get_task("task-old", pool=upgraded)
             before_detail = await task_detail("task-old")
@@ -173,7 +176,8 @@ def test_fresh_and_upgraded_databases_match_and_task_json_gains_no_key(monkeypat
             after = await tasks.get_task("task-old", pool=upgraded)
             after_detail = await task_detail("task-old")
             after_compact = await task_detail("task-old", compact=True)
-            assert set(after) == set(before)
+            assert set(after) - {"research"} == set(before)
+            assert "research" not in before and after["research"] is None
             assert "initiator" not in after
             assert "initiator" not in json.dumps(after_detail, default=str)
             assert "initiator" not in json.dumps(after_compact, default=str)
@@ -202,6 +206,7 @@ def test_fresh_and_upgraded_databases_match_and_task_json_gains_no_key(monkeypat
             await upgraded.execute(desktop_app_grants.rollback_ddl)
             await upgraded.execute(browser_tables.rollback_ddl)
             await upgraded.execute(tasks_initiator.rollback_ddl)
+            await upgraded.execute(task_research.rollback_ddl)
             assert await _new_objects_absent(upgraded)
             assert not await browser_tables.pending(upgraded)
             assert not await desktop_app_grants.pending(upgraded)
@@ -456,6 +461,9 @@ async def _shape(conn):
         "WHERE table_schema = current_schema() ORDER BY table_name, column_name") for value in row]
     # Keep row grouping: each row is five fields.
     grouped = [tuple(columns[index:index + 5]) for index in range(0, len(columns), 5)]
+    # Physical order follows which ADD COLUMN ran first. This two-phase setup adds a later
+    # column before an excluded earlier one, so compare columns by name.
+    grouped.sort(key=lambda item: (item[0], item[1]))
     constraints = [tuple(_strip_schema(str(value), schema) if isinstance(value, str) else value for value in row)
                    for row in await conn.fetch(
         "SELECT c.relname, k.contype::text, pg_get_constraintdef(k.oid), k.convalidated "

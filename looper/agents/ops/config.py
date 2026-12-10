@@ -14,6 +14,7 @@ enters it on the dashboard.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
@@ -875,7 +876,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
     if call.platform.runtime_root is None:
         raise OpError(ErrorCode.UNAVAILABLE, "this server has no runtime directory to write the file into")
     folder = Path(call.platform.runtime_root) / EXPORT_DIR
-    folder.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
     path = folder / f"looper-config-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}.json"
     include_projects = bool(call.arguments.get("include_projects"))
     async with get_pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):

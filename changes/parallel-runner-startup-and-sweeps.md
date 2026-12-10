@@ -1,0 +1,3 @@
+### Changed
+
+- **Faster parallel startup for Node runners, settings, and filesystem sweeps**: `looper serve` now probes `node --version` once off the event loop, enables the Pi and DSH runners concurrently, and reports runner setup under its own `runner_supervisors` startup step instead of counting it under `imports`. Independent database-backed settings loaders now run concurrently during startup, and startup filesystem sweeps (`proc_tree.sweep`, `kept_dirs.scan_at_start`, `step_workspaces.sweep`, and `task_workspaces.sweep`) run their directory walks and file metadata checks off the asyncio event loop.

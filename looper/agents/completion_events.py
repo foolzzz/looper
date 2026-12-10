@@ -100,6 +100,7 @@ def facts(envelope: MessageEnvelope, *, name: str = "", chat_id: str | None = No
     payload = envelope.payload
     return {"version": "completion_v1", "task_id": payload.get("task_id"), "name": name,
             "status": payload.get("status"), "fail_kind": payload.get("fail_kind"),
+            **({"run_no": payload["run_no"]} if "run_no" in payload else {}),
             "result": {"lead": lead(payload.get("summary"))[:LEAD_CHARS],
                        "delivery_summary": (payload.get("delivery_summary") or "")[:LEAD_CHARS],
                        "branch": payload.get("branch_line") or None},

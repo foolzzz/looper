@@ -113,7 +113,7 @@ def test_task_progress_reaches_original_chat_once(agent_db, tmp_path, monkeypatc
         router._bus = bus
         router._tasks["t1"] = Task.from_row("t1", {
             "requirement": "finish", "project_id": "p1", "correlation_id": "c1",
-            "origin_channel_id": channel_id, "origin_reply_route": route,
+            "origin_channel_id": channel_id, "origin_reply_route": route, "run_no": 1,
         })
         report = MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS, message_type=kind,
@@ -185,7 +185,7 @@ def test_start_over_keeps_chat_progress_silent_while_serving(agent_db, planner_c
     route = {"chat_id": "oc_original", "reply_to": "om_original"}
     agent_db.store.tasks["t1"] = {
         "requirement": "finish", "project_id": "p1", "work_dir": str(tmp_path), "status": "stopped",
-        "correlation_id": "c1", "origin_channel_id": channel_id, "origin_reply_route": route,
+        "correlation_id": "c1", "origin_channel_id": channel_id, "origin_reply_route": route, "run_no": 1,
     }
     monkeypatch.setattr(db_tasks, "reset_task_for_restart", AsyncMock(return_value=True))
     claude = planner_claude(plan(step("s1")))

@@ -520,7 +520,7 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
     run_id = uuid.uuid4().hex[:12]
     agent_id = f"{role.value}:{owner}"
     directory = runtime_root.absolute() / ".local" / "processor" / run_id
-    directory.mkdir(mode=0o700, parents=True)
+    await asyncio.to_thread(directory.mkdir, mode=0o700, parents=True)
     from . import admission
 
     async with AsyncExitStack() as stack:
@@ -611,7 +611,7 @@ async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: s
                                     detail=f"its runtime does not start: {exc}",
                                     engine_failure=recorder.failure_signal() if _prepared else None)
         finally:
-            shutil.rmtree(directory, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
     result, record_id = finished.result, recorder.record_id
     recorded: float | None = None
     try:

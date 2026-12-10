@@ -379,6 +379,29 @@ def test_an_adopted_run_continues_its_record(tmp_path, monkeypatch):
     run_db(run, monkeypatch, timeout=35)
 
 
+def test_a_run_adopted_for_a_research_task_is_launched_with_local_reading_only(tmp_path, monkeypatch):
+    from looper.agents import research
+
+    async def run(db):
+        async with _pools(db, tmp_path, monkeypatch) as case:
+            await _detach(case)
+            marker = research.marker(source_kind='intent', source_id='I-0001', budget_usd=3, created_via='test')
+            monkeypatch.setattr(research.db_tasks, 'get_task',
+                                AsyncMock(return_value={'id': 'task-adopt', 'research': marker}))
+            built = []
+            real_launch = worker.Launch
+
+            def spy(*args, **kwargs):
+                built.append(kwargs.get('access'))
+                return real_launch(*args, **kwargs)
+
+            monkeypatch.setattr(worker, 'Launch', spy)
+            await _adopt(case)
+            assert built == [agent_settings.Access.EXPLORE]
+
+    run_db(run, monkeypatch, timeout=35)
+
+
 def test_adopted_run_replaces_reported_bill_without_counting_replay_twice(tmp_path, monkeypatch):
     async def run(db):
         async with _pools(db, tmp_path, monkeypatch, run_prefix='worker-') as case:

@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 from ..broadcast import Broadcaster
 from ..chat_scopes import LaunchMode, PrincipalKind, ScopeAudience, ScopeInvariantViolation
 from ..drain import DrainState
-from ..bus import MessageBus
+from ..bus import MessageBus, Settlement
 from ..channels import lark_quote
 from ..channels.chat_history import CHAT_RECORD, chat_record
 from ..supervisor import cancel_and_wait
@@ -608,6 +608,8 @@ STOP_DONE_REPLY = "已停止当前回复。"
 STOP_IDLE_REPLY = "现在没有正在进行的回复。"
 # A runtime run per turn (Codex exec, OMP -p, Pi, DSH) has no interrupt: the stop is refused, the reply goes on.
 STOP_UNSUPPORTED_REPLY = "当前运行时不能中断回复，回复会照常完成。"
+STOP_UNCONFIRMED_REPLY = "已在当前进程请求停止，重启标记未确认；如发生异常重启，相关消息可能会重放。"
+STOP_SETTLE_TIMEOUT_SEC: float = 5.0
 
 
 def is_stop_command(text: str) -> bool:
@@ -873,6 +875,62 @@ class StopResult(str, Enum):
     NOT_RUNNING = "not_running"
     OTHER_MESSAGE = "other_message"
     CANNOT_INTERRUPT = "cannot_interrupt"  # the Manager's runtime has no interrupt (``can_interrupt``)
+    UNCONFIRMED = "unconfirmed"  # stop requested in this process, but the restart marker could not be confirmed
+
+
+@dataclass
+class DeferredStopMark:
+    """One stop's pending write-through settlement, collected during phase 1 of a multi-target stop."""
+
+    result: StopResult
+    settlement: Settlement | None
+    confirmed: bool = True
+
+
+_deferred_stop_marks: contextvars.ContextVar[list[DeferredStopMark] | None] = contextvars.ContextVar(
+    "looper_deferred_stop_marks", default=None
+)
+
+
+@contextmanager
+def defer_stop_marks() -> Iterator[list[DeferredStopMark]]:
+    """Defer awaiting stop markers so a batch stops every target and queues status before waiting on disk."""
+    marks: list[DeferredStopMark] = []
+    token = _deferred_stop_marks.set(marks)
+    try:
+        yield marks
+    finally:
+        _deferred_stop_marks.reset(token)
+
+
+async def confirm_stop_marks(marks: Sequence[DeferredStopMark]) -> bool:
+    """Await every deferred stop settlement under one bounded timeout; mark each entry confirmed or not."""
+    unique: list[Settlement] = []
+    seen: set[int] = set()
+    for item in marks:
+        if item.settlement is not None and id(item.settlement) not in seen:
+            seen.add(id(item.settlement))
+            unique.append(item.settlement)
+    if not unique:
+        return True
+    results: dict[int, bool] = {}
+    try:
+        async with asyncio.timeout(STOP_SETTLE_TIMEOUT_SEC):
+            outcomes = await asyncio.gather(*(settlement.wait() for settlement in unique))
+        for settlement, ok in zip(unique, outcomes):
+            results[id(settlement)] = bool(ok)
+    except TimeoutError:
+        logger.warning("timed out waiting to confirm %d stop settlement batch(es); bus still owns the writes",
+                       len(unique))
+        for settlement in unique:
+            results[id(settlement)] = settlement.done and settlement.ok
+    all_ok = True
+    for item in marks:
+        if item.settlement is not None:
+            item.confirmed = results.get(id(item.settlement), False)
+            if not item.confirmed:
+                all_ok = False
+    return all_ok
 
 
 class OverCap(RuntimeError):
@@ -1074,6 +1132,10 @@ class ManagerAgent:
         self._router = SessionRouter(self)  # the sessions' workers while session routing is on
         self._turns = TurnRegistry()  # every user message from its delivery to its end (stop_turn's targets)
         self._persisted: set[str] = set()  # user messages already stored in chat_messages
+        self._coalesced_children: dict[str, tuple[MessageEnvelope, ...]] = {}
+        self._coalesced_parents: dict[str, str] = {}
+        self._coalesced_primary_text: dict[str, str] = {}
+        self._coalesced_replied: set[str] = set()
         self._stop_tasks: set[asyncio.Task[Any]] = set()
         self._status_tasks: set[asyncio.Task[Any]] = set()
         # Completion turns past their deadline that did not end, and the stops of their runtimes (``_tell_completion``).
@@ -1445,12 +1507,27 @@ class ManagerAgent:
             if not self.can_interrupt and not any(token.admission_waiting for token in tokens):
                 await self._send_reply(envelope, STOP_UNSUPPORTED_REPLY, persist=False)
                 return
+            entries: list[tuple[StopResult, DeferredStopMark | None]] = []
+            with defer_stop_marks() as deferred:
+                for token in tokens:
+                    before = len(deferred)
+                    result = await self.stop_turn(token.message_id, via=channel)
+                    mark = deferred[-1] if len(deferred) > before else None
+                    entries.append((result, mark))
+            await confirm_stop_marks(deferred)
             stopped = 0
-            for token in tokens:
-                result = await self.stop_turn(token.message_id, via=channel)
+            unconfirmed = 0
+            for result, mark in entries:
                 if result in (StopResult.STOPPING, StopResult.ALREADY_STOPPING):
-                    stopped += 1
-            if stopped > 1:
+                    if mark is not None and not mark.confirmed:
+                        unconfirmed += 1
+                    else:
+                        stopped += 1
+                elif result is StopResult.UNCONFIRMED:
+                    unconfirmed += 1
+            if unconfirmed:
+                reply = STOP_UNCONFIRMED_REPLY
+            elif stopped > 1:
                 reply = f"已停止当前回复，另取消了 {stopped - 1} 条排队的消息。"
             else:
                 reply = STOP_DONE_REPLY if stopped else STOP_IDLE_REPLY
@@ -1480,6 +1557,10 @@ class ManagerAgent:
         # Preserve ownership before cancellation clears worker/token state; unrouted fleet replies use main.
         self.stopped_in_flight_sessions = {
             envelope.message_id: key for key, envelope in self._router._handling.items()}
+        for primary_id, children in self._coalesced_children.items():
+            if (session_key := self.stopped_in_flight_sessions.get(primary_id)) is not None:
+                for child in children:
+                    self.stopped_in_flight_sessions[child.message_id] = session_key
         for key, queue in self._router._queues.items():
             for _, item in (*queue.interactive, *queue.background):
                 if isinstance(item, MessageEnvelope):
@@ -1698,6 +1779,7 @@ class ManagerAgent:
                     await self._claude.discard_reserved_input(token.message_id)
             finally:
                 token.settle(token.outcome)
+                self._unbind_coalesced(envelope.message_id, settle_outcome=token.outcome, settle_tokens=True)
             self._last_activity = self._clock()
 
     async def _read_quote(self, envelope: MessageEnvelope, ref: lark_quote.QuoteRef) -> lark_quote.QuoteRead:
@@ -1736,9 +1818,68 @@ class ManagerAgent:
                         read.names_seconds, read.files_seconds)
         return read
 
+    def _bind_coalesced(self, primary: MessageEnvelope, absorbed: Sequence[MessageEnvelope]) -> None:
+        self._coalesced_children[primary.message_id] = tuple(absorbed)
+        raw_text = primary.payload.get("text", "")
+        self._coalesced_primary_text[primary.message_id] = raw_text if isinstance(raw_text, str) else ""
+        for child in absorbed:
+            self._coalesced_parents[child.message_id] = primary.message_id
+
+    def _unbind_coalesced(self, primary_id: str, *, settle_outcome: Any = None, settle_tokens: bool = False) -> None:
+        children = self._coalesced_children.pop(primary_id, ())
+        self._coalesced_primary_text.pop(primary_id, None)
+        self._coalesced_replied.discard(primary_id)
+        for child in children:
+            self._coalesced_parents.pop(child.message_id, None)
+            self._persisted.discard(child.message_id)
+            if settle_tokens and (child_token := self._turns.find(child.message_id)) is not None:
+                child_token.settle(settle_outcome)
+
+    def _stop_coalesced(self, token: TurnToken) -> list[str]:
+        children = self._coalesced_children.get(token.message_id, ())
+        via = token.stop.via if token.stop else "chat"
+        ids: list[str] = []
+        for child in children:
+            ids.append(child.message_id)
+            if (child_token := self._turns.find(child.message_id)) is not None:
+                child_token.request_stop(via)
+        return ids
+
+    async def _reply_coalesced(self, original: MessageEnvelope, text: str, *, error: str | None,
+                               outcome: ReplyOutcome) -> None:
+        children = self._coalesced_children.get(original.message_id)
+        if not children or original.message_id in self._coalesced_replied:
+            return
+        self._coalesced_replied.add(original.message_id)
+        from ..mid_turn_input import MERGED_REPLY
+
+        origin_channel = _message_origin(original)["channel"]
+        for child in children:
+            if origin_channel == "web" or outcome is ReplyOutcome.STOPPED:
+                merged_notice = outcome in (ReplyOutcome.ANSWERED, ReplyOutcome.CONFIRM)
+                await self._send_reply(
+                    child,
+                    MERGED_REPLY if merged_notice else text,
+                    error=error,
+                    outcome=outcome,
+                    persist=not merged_notice,
+                    ephemeral=merged_notice,
+                )
+
     async def _persist_user(self, envelope: MessageEnvelope, text: str) -> None:
+        children = self._coalesced_children.get(envelope.message_id)
+        if not children:
+            self._persisted.add(envelope.message_id)
+            await self._persist_chat(envelope, "user", text, envelope.message_id)
+            return
+        primary_text = self._coalesced_primary_text.get(envelope.message_id, text)
         self._persisted.add(envelope.message_id)
-        await self._persist_chat(envelope, "user", text, envelope.message_id)
+        await self._persist_chat(envelope, "user", primary_text, envelope.message_id)
+        for child in children:
+            self._persisted.add(child.message_id)
+            child_text = child.payload.get("text", "")
+            if isinstance(child_text, str):
+                await self._persist_chat(child, "user", child_text, child.message_id)
 
     async def _answer_stopped_early(self, envelope: MessageEnvelope, token: TurnToken, stopped: TurnStopped) -> None:
         """The user stopped the message before the model had it: nothing ran, and the reply says so."""
@@ -2674,32 +2815,54 @@ class ManagerAgent:
                     self._mid_turn.release_binding(token)  # a queued native turn may already own the bridge
                 self._last_activity = self._clock()
 
+    async def _confirm_stop_mark(self, result: StopResult, settlement: Settlement | None) -> StopResult:
+        if settlement is None:
+            return result
+        deferred = _deferred_stop_marks.get()
+        if deferred is not None:
+            deferred.append(DeferredStopMark(result=result, settlement=settlement))
+            return result
+        try:
+            async with asyncio.timeout(STOP_SETTLE_TIMEOUT_SEC):
+                ok = await settlement
+        except TimeoutError:
+            logger.warning("%s: timed out waiting to confirm stop marker for %s; bus still owns the write",
+                           self._log, settlement.message_ids)
+            return StopResult.UNCONFIRMED
+        return result if ok else StopResult.UNCONFIRMED
+
     async def stop_turn(self, message_id: str, *, via: str) -> StopResult:
         """Ask the user turn of ``message_id`` (the envelope's id or the web page's own), in any phase, to stop.
         Does not wait for the turn's lock: the turn ends by itself, replying with what it had written. Refused when
         the Manager's runtime cannot interrupt a turn (``can_interrupt``): its processes are never killed for it."""
         token = self._turns.find(message_id)
         if token is not None:
-            token = self._turns.find(self._mid_turn.parent(token.message_id))
+            parent_id = self._coalesced_parents.get(token.message_id, token.message_id)
+            token = self._turns.find(self._mid_turn.parent(parent_id))
         if token is None:
             return StopResult.NOT_RUNNING
         if token.phase is TurnPhase.STOPPING:
-            return StopResult.ALREADY_STOPPING
+            return await self._confirm_stop_mark(StopResult.ALREADY_STOPPING, token.stop_settlement)
         if not self.can_interrupt and not token.admission_waiting:
             return StopResult.CANNOT_INTERRUPT
         # Before anything is awaited: the stop is for this turn, never for one that starts meanwhile. Nothing below
-        # yields until the replies are queued, or the turn would end ahead of the stop's own answer.
+        # yields until the stop and its write-through marker batch are registered.
         if not token.request_stop(via):
             return StopResult.NOT_RUNNING
         if token.ops_turn is not None and self.ops is not None:
             # At once, before Claude is stopped: a call it still has under way asks the user nothing and runs nothing.
             self.ops.stop_turn(token.ops_turn)
-        marks = [token.message_id, *self._mid_turn.stop(token)]
+        marks = [token.message_id, *self._stop_coalesced(token), *self._mid_turn.stop(token)]
+        settlement: Settlement | None = None
         if self._bus is not None:
-            self._bus.settle_soon(marks)  # on the file-IO pool; a restart does not replay a message the user stopped
+            settlement = self._bus.settle_soon(marks)
+            token.stop_settlement = settlement
+            for child_id in marks[1:]:
+                if (child := self._turns.find(child_id)) is not None:
+                    child.stop_settlement = settlement
             if token.envelope is not None:
                 await self._send_status(token.envelope, "Stopping…", phase=True)
-        return StopResult.STOPPING
+        return await self._confirm_stop_mark(StopResult.STOPPING, settlement)
 
     def turn_for(self, message_id: str) -> TurnToken | None:
         """The live turn of a message, by the envelope's id or the web page's own."""
@@ -2772,6 +2935,19 @@ class ManagerAgent:
         await self._link_turn_task(recorder, ops_turn)
 
     async def _handle_goal_status(self, envelope: MessageEnvelope) -> None:
+        run_no = envelope.payload.get("run_no")
+        if run_no is not None and envelope.payload.get("status") == "completed":
+            task_id = envelope.payload.get("task_id")
+            try:
+                current_run = await db_tasks.get_task_run_no(task_id)
+            except Exception:
+                logger.warning("task %s: discarded completion notice for run %r; cannot check current run",
+                               task_id, run_no)
+                return
+            if current_run != run_no:
+                logger.info("task %s: discarded completion notice for run %r; current run is %r",
+                            task_id, run_no, current_run)
+                return
         goal_id = envelope.payload.get("goal_id", "")
         status = envelope.payload.get("status", "")
         if goal_id:
@@ -2796,7 +2972,7 @@ class ManagerAgent:
             text = web_end_text(status, title, summary, delivery_summary)
             task_key = str(envelope.payload.get("task_id") or "")
             if ends_task(status) and task_key:
-                text = await annotate_long_result(text, task_key,
+                text = await annotate_long_result(text, task_key, expected_run_no=run_no,
                                                   link=web_fact_link(self._config.dashboard_url, task_key))
             recorded = None
             if ends_task(status):
@@ -4627,6 +4803,7 @@ class ManagerAgent:
                 "manager_id": self.agent_id, "key": self._session_now().key, "session_id": resident_session_id}})
         await self._bus.publish(reply)
         await self._mid_turn.reply(original, text, error=error, outcome=outcome)
+        await self._reply_coalesced(original, text, error=error, outcome=outcome)
         token = self._turns.find(original.message_id) or self._metrics_reply_tokens.get(original.message_id)
         if token is not None and token.message_id == original.message_id and token.times is not None and text and error is None:
             if token.times.first_reply_at is None:

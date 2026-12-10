@@ -1927,12 +1927,13 @@ async def library_with_server(library: Any, runtime_root: Path, config: Mapping[
     catalog server of the same name; ``who`` is the agent it is for, as a warning names it."""
     import asyncio
 
+    from .. import file_io
     from ..library import ItemKind, LoadedItem
     from ..mcp import write_config
 
     servers: dict[str, Any] = {}
     if library.mcp_config:
-        servers = dict(json.loads(Path(library.mcp_config).read_text(encoding="utf-8")).get("mcpServers") or {})
+        servers = dict((await file_io.read_json(library.mcp_config)).get("mcpServers") or {})
     if SERVER_NAME in servers:
         logger.warning("the catalog's MCP server %r is replaced by Looper's own for %s", SERVER_NAME, who)
     servers[SERVER_NAME] = dict(config)

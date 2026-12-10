@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import unicodedata
@@ -277,11 +278,9 @@ SELECT id, raw_path, path, recheck FROM (
 """
 
 
-async def _directory_pairs(pool, ancestors: list[str]) -> list[tuple[str, str]]:
-    """Read only cached ancestor hits and potentially changed paths, then confirm ancestry."""
-    known = set(ancestors)
+def _resolve_directory_pairs(rows, known: set[str]) -> list[tuple[str, str]]:
     pairs = []
-    for row in await pool.fetch(_DIRECTORY_HITS, ancestors):
+    for row in rows:
         path = row["path"]
         raw = row["raw_path"]
         if row["recheck"]:
@@ -291,6 +290,15 @@ async def _directory_pairs(pool, ancestors: list[str]) -> list[tuple[str, str]]:
         if path in known:
             pairs.append((row["id"], path))
     return pairs
+
+
+async def _directory_pairs(pool, ancestors: list[str]) -> list[tuple[str, str]]:
+    """Read only cached ancestor hits and potentially changed paths, then confirm ancestry."""
+    known = set(ancestors)
+    rows = await pool.fetch(_DIRECTORY_HITS, ancestors)
+    if any(row["recheck"] for row in rows):
+        return await asyncio.to_thread(_resolve_directory_pairs, rows, known)
+    return [(row["id"], row["path"]) for row in rows if row["path"] in known]
 
 
 async def _recent(pool, see_all: bool) -> dict[str, Any]:
@@ -328,7 +336,7 @@ async def _recent(pool, see_all: bool) -> dict[str, Any]:
 
 async def _by_directory(pool, cwd: str, see_all: bool) -> dict[str, Any]:
     if cwd:
-        ancestors = _ancestors(cwd)
+        ancestors = await asyncio.to_thread(_ancestors, cwd)
         pairs = await _directory_pairs(pool, ancestors)
         deepest = pure.deepest_paths(ancestors[0], (path for _task_id, path in pairs))
         if deepest:

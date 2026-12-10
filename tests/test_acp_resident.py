@@ -492,3 +492,186 @@ def test_fallback_switches_mid_turn_on_acp_unavailable_and_emits_transport_event
     assert after == ("per-turn", False, False)
     assert turn.result_event["result"] == "per-turn:fallback-msg"
     assert {"type": "system", "subtype": "transport", "transport": "per-turn"} in events.seen
+
+
+# --- Regression tests for setup atomicity, fallback interrupt race, and denial isolation ---
+
+
+def test_set_model_failure_leaves_session_uncommitted_and_next_turn_sends_prompt_file(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "multi_turn")
+    gemini_dir = tmp_path / "session-dir"
+    contract = tmp_path / "prompt.md"
+    contract.write_bytes(b"contract text\n")
+
+    def parse(command: list[str]) -> AcpResidentSpec:
+        model = command[command.index("--model") + 1]
+        return _spec_parser(executable, gemini_dir, prompt_file=contract, model=model)(command)
+
+    session = AcpResidentSession(label="manager", runtime_label="Stub", parse_resident=parse)
+
+    async def run() -> Any:
+        events_bad = Events()
+        await session.start([executable, "acp", "--model", "bad-model"], cwd=str(tmp_path), signature="bad")
+        t_bad = await session.run_turn("hello", events_bad)
+        sid_after_bad = session.session_id
+        stale_after_bad = session.stale("bad")
+
+        # Next turn with a valid model must start a fresh session/new and send prompt_file (2 parts).
+        events_ok = Events()
+        await session.start([executable, "acp", "--model", "good-model"], cwd=str(tmp_path), signature="good")
+        t_ok = await session.run_turn("retry", events_ok)
+        await session.stop()
+        return t_bad, sid_after_bad, stale_after_bad, events_bad, t_ok
+
+    t_bad, sid_after_bad, stale_after_bad, events_bad, t_ok = _go(run())
+    assert t_bad.session_started is False and t_bad.result_event["is_error"] is True
+    assert t_bad.result_event["session_started"] is False
+    assert t_bad.result_event["session_id"] is None
+    assert sid_after_bad is None and stale_after_bad is True
+    assert events_bad.seen[-1]["session_started"] is False and events_bad.seen[-1]["session_id"] is None
+    assert t_ok.session_started is True and t_ok.result_event["result"] == "turn 1 | parts=2 | retry"
+    methods = [r.get("method") for r in _requests(trace) if r.get("method") in ("session/new", "session/load")]
+    assert methods == ["session/new", "session/new"]
+
+
+def test_cancel_during_set_model_does_not_commit_session_id(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "set_model_hang")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="manager", runtime_label="Stub", parse_resident=_spec_parser(executable, gemini_dir)
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        task = asyncio.create_task(session.run_turn("hello", events))
+        # Wait until session/set_model has been traced by the fake ACP server.
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline:
+            if any(r.get("method") == "session/set_model" for r in _requests(trace)):
+                break
+            await asyncio.sleep(0.02)
+        stopped = await session.interrupt()
+        turn = await task
+        sid = session.session_id
+        await session.stop()
+        return stopped, turn, sid
+
+    stopped, turn, sid = _go(run())
+    assert stopped is StopMethod.KILL and turn.stopped is StopMethod.KILL and turn.session_started is False
+    assert sid is None
+
+
+def test_unreadable_prompt_file_invalidates_session_and_marks_unstarted(tmp_path: Path) -> None:
+    executable, trace = _executable(tmp_path, "multi_turn")
+    gemini_dir = tmp_path / "session-dir"
+    missing_contract = tmp_path / "missing.md"
+    session = AcpResidentSession(
+        label="manager",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, prompt_file=missing_contract),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        t1 = await session.run_turn("first", events)
+        sid_after_fail = session.session_id
+        stale_after_fail = session.stale("sig")
+        pid_after_fail = session.pid
+
+        # Once prompt_file exists, a fresh turn creates a new session and sends both parts.
+        missing_contract.write_bytes(b"restored contract\n")
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig2")
+        t2 = await session.run_turn("second", events)
+        await session.stop()
+        return t1, sid_after_fail, stale_after_fail, pid_after_fail, t2
+
+    t1, sid_after_fail, stale_after_fail, pid_after_fail, t2 = _go(run())
+    assert t1.session_started is False and t1.result_event["is_error"] is True
+    assert t1.result_event["session_started"] is False and t1.result_event["session_id"] is None
+    assert sid_after_fail is None and stale_after_fail is True and pid_after_fail is None
+    assert t2.session_started is True and t2.result_event["result"] == "turn 1 | parts=2 | second"
+    methods = [r.get("method") for r in _requests(trace) if r.get("method") in ("session/new", "session/load")]
+    assert methods == ["session/new", "session/new"]
+
+
+def test_fallback_interrupt_during_handoff_aborts_before_transport_or_spawn(tmp_path: Path) -> None:
+    executable, _ = _executable(tmp_path, "v2")
+    gemini_dir = tmp_path / "session-dir"
+    acp = AcpResidentSession(
+        label="manager", runtime_label="Stub", parse_resident=_spec_parser(executable, gemini_dir)
+    )
+    fallback_turns: list[str] = []
+
+    class _TrackingPerTurn(_FakePerTurnSession):
+        async def run_turn(self, text: str, on_event: Any, **kwargs: Any) -> Any:
+            fallback_turns.append(text)
+            return await super().run_turn(text, on_event, **kwargs)
+
+    fallback = _TrackingPerTurn(label="manager")
+    session = FallbackAcpResidentSession(label="manager", acp=acp, fallback=fallback)
+
+    entered_handoff = asyncio.Event()
+    release_handoff = asyncio.Event()
+    orig_activate = session._activate_fallback
+
+    async def slow_activate(reason: str) -> None:
+        entered_handoff.set()
+        await release_handoff.wait()
+        await orig_activate(reason)
+
+    session._activate_fallback = slow_activate  # type: ignore[method-assign]
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn_task = asyncio.create_task(session.run_turn("hello", events))
+        await asyncio.wait_for(entered_handoff.wait(), 5)
+        interrupt_task = asyncio.create_task(session.interrupt())
+        await asyncio.sleep(0.05)
+        release_handoff.set()
+        stopped = await interrupt_task
+        turn = await turn_task
+        # Restarting via start() also cleanly stops any previously active fallback session.
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig2")
+        fallback_started_after_restart = fallback.started
+        await session.stop()
+        return stopped, turn, events, fallback_started_after_restart
+
+    stopped, turn, events, fallback_started_after_restart = _go(run())
+    assert stopped is StopMethod.KILL
+    assert turn.stopped is StopMethod.KILL and turn.prompt_sent is False and turn.result_event.get(USER_STOP) is True
+    assert fallback_turns == []
+    assert not any(e.get("subtype") == "transport" for e in events.seen)
+    assert fallback_started_after_restart is False
+
+
+def test_denials_from_abandoned_turn_do_not_leak_to_next_turn(tmp_path: Path) -> None:
+    executable, _ = _executable(tmp_path, "multi_turn")
+    gemini_dir = tmp_path / "session-dir"
+    session = AcpResidentSession(
+        label="planner-ro",
+        runtime_label="Stub",
+        parse_resident=_spec_parser(executable, gemini_dir, read_only=True),
+    )
+
+    async def run() -> Any:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        t1 = await session.run_turn("first", events)
+        # Simulate a recorded denial left over before an abandoned turn.
+        session._denials.append({"tool": "execute", "input": "stale"})
+        await session._abandon(session.session_id)  # type: ignore[arg-type]
+        denials_after_abandon = list(session._denials)
+        # Even if a stale denial existed before _run_turn, the next turn starts clean.
+        session._denials.append({"tool": "edit", "input": "pre-turn-stale"})
+        t2 = await session.run_turn("second", events)
+        await session.stop()
+        return t1, denials_after_abandon, t2
+
+    t1, denials_after_abandon, t2 = _go(run())
+    assert not t1.result_event["is_error"]
+    assert denials_after_abandon == []
+    assert "permission_denials" not in t2.result_event
+

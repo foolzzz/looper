@@ -1097,6 +1097,7 @@ class Access(str, Enum):
     """What a run may do (the advisor RFC, section 6). ``full``: every tool; ``read_only``: no change to files (a
     Planner's); ``consult``: only the reading tools, in a resumed fork of a seat's session (an agent room consult);
     ``explore``: fresh local reading tools without MCP, web or child agents;
+    ``research``: a research task's Planner: ``read_only`` without web tools and with Looper's own MCP server only;
     ``advisor``: no tool at all, its system prompt replaced (an advisor's, a judge's or an outbound review's run);
     ``platform_tools``: only session-bound server tools, with no local tools or installed capabilities."""
 
@@ -1104,6 +1105,7 @@ class Access(str, Enum):
     READ_ONLY = "read_only"
     CONSULT = "consult"
     EXPLORE = "explore"
+    RESEARCH = "research"
     ADVISOR = "advisor"
     PLATFORM_TOOLS = "platform_tools"  # routed Manager: only the session-bound server tools, no local tools
 
@@ -1164,6 +1166,8 @@ class Launch:
             object.__setattr__(self, "plugins_dropped", line)
             object.__setattr__(self, "settings", replace(self.settings, profile=replace(
                 profile, engine_options=engine_options.strip(options))))
+        if self.access is Access.RESEARCH:
+            self._check_research()
         if self.explore:
             from .runtimes import ReadOnlyNotEnforced, RuntimeUnsupported
 
@@ -1174,6 +1178,26 @@ class Launch:
             object.__setattr__(self, "library", EMPTY_LIBRARY)
             object.__setattr__(self, "knowledge", replace(self.knowledge, add_dirs=()))
             object.__setattr__(self, "read_dirs", ())
+
+    def _check_research(self) -> None:
+        """A research launch refuses what it cannot keep read-only before it runs: a runtime that only checks
+        afterwards, and any installed item but Looper's own MCP server."""
+        from .library import ItemKind
+        from .runtimes import RuntimeUnsupported
+
+        if self.read_only_mode is ReadOnly.CHECK:
+            raise RuntimeUnsupported(f"{self.runtime.label} cannot keep a research task read-only")
+        if not self.runtime.research_ignores_project:
+            raise RuntimeUnsupported(
+                f"{self.runtime.label} cannot keep a research task from loading its project configuration")
+        extra = [item.name for item in self.library.items if not (item.kind is ItemKind.MCP and item.name == "looper")]
+        if extra or self.library.plugin_dirs:
+            raise RuntimeUnsupported("a research task runs with Looper's own server only")
+
+    @property
+    def no_web(self) -> bool:
+        """Whether the run has no web tool of its own: an explorer's and a research Planner's."""
+        return self.access_level in (Access.EXPLORE, Access.RESEARCH)
 
     @property
     def explore(self) -> bool:

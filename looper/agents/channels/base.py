@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from ..bus import MessageBus, _journaled
+from ..bus import MessageBus, Settlement, _journaled
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
 from .startup_gate import OutboundStartupGate
@@ -81,18 +81,19 @@ async def await_accepted(send: Awaitable[_T], note: Callable[[], None]) -> _T:
     return result
 
 
-def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> None:
-    """Mark an envelope the channel finished sending as delivered, without an await a stop could land on.
+def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> Settlement | None:
+    """Register an envelope the channel finished sending for write-through settlement, without yielding.
 
-    Call it right after ``deliver`` returned, before the loop's next await. ``MessageBus.settle_soon`` counts the
-    id as delivered in memory at once and queues the durable write, which ``MessageBus.shutdown`` waits for; a
-    graceful shutdown's compaction drops the entry by the in-memory mark even if that write failed. So a stop
-    landing at any later await cannot leave a sent message undelivered, and a restart does not send it a second
-    time. An envelope whose send did not finish never reaches this call and stays undelivered for replay. A
-    transient envelope (a status) was never journaled and is not marked, as ``subscribe`` would not mark it.
+    Call it right after ``deliver`` returned, before any await, then await the returned ``Settlement`` before
+    post-processing or taking the next envelope. ``MessageBus.settle_soon`` starts a bus-owned write-through
+    task synchronously so a stop landing at the first await cannot drop the write; the id joins the journal's
+    delivered set only after ``delivered.txt`` is flushed, and ``MessageBus.shutdown`` waits for and retries
+    any failed batch. An envelope whose send did not finish never reaches this call and stays undelivered for
+    replay. A transient envelope (a status) was never journaled and returns ``None``.
     """
     if _journaled(envelope):
-        bus.settle_soon([envelope.message_id])
+        return bus.settle_soon([envelope.message_id])
+    return None
 
 
 class ReplyPartStage(StrEnum):
@@ -227,6 +228,7 @@ class PostOutcome(StrEnum):
     SENT = "sent"
     REJECTED = "rejected"
     UNKNOWN = "unknown"
+    SUPERSEDED = "superseded"
 
 
 class NotifyAnswer:
@@ -296,6 +298,7 @@ class PostReceipt:
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
     pending: bool = False
+    replaced: bool = False  # The group guard sent replacement text in place of the original.
     plain_text: bool = False
 
     @property
