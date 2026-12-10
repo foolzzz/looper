@@ -34,6 +34,7 @@ _CLAUDE_BY_ROLE = {
     "outbound_check": _SONNET,
     "memory_draft": _SONNET,
     "memory_retro": None,
+    "chat_router": "agent-claude-code-haiku-5-5",
 }
 CLAUDE = MappingProxyType({key: _CLAUDE_BY_ROLE.get(use.role.value, _OPUS) for key, use in SETTABLE.items()})
 DEEPSEEK_PROFILE_NAME = "dsh/deepseek-flash"

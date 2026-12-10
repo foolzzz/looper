@@ -293,6 +293,7 @@ ROLE_CAPABILITIES: Mapping[str, frozenset[Capability]] = {
     # Vault text is read only in a private run with no tool.
     "memory_draft": frozenset({Capability.RUN, Capability.NO_TOOLS}),
     "memory_retro": frozenset({Capability.RUN, Capability.NO_TOOLS}),
+    "chat_router": frozenset({Capability.RUN, Capability.NO_TOOLS}),
 }
 
 
@@ -326,6 +327,7 @@ ROLE_RESULT_SHAPES: Mapping[str, ResultShape] = {
     "outbound_check": ResultShape.REPLY_TEXT,
     "memory_draft": ResultShape.REPLY_TEXT,
     "memory_retro": ResultShape.REPLY_TEXT,
+    "chat_router": ResultShape.REPLY_TEXT,
 }
 
 

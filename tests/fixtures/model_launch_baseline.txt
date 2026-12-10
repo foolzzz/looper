@@ -20,6 +20,8 @@ looper/agents/advisor.py	_run	0	model_call.call	advisor,advice_check
 looper/agents/advisor.py	_run	1	model_call.call	advisor,advice_check
 looper/agents/advisor.py	_judge	0	load_agent_settings	advice_check
 looper/agents/advisor.py	_ask	0	load_agent_settings	advisor
+looper/agents/chat_router_role.py	run	0	load_agent_settings	chat_router
+looper/agents/chat_router_role.py	run	0	model_call.call	chat_router
 looper/agents/consult.py	ConsultService._consult	0	load_agent_settings	consult
 looper/agents/consult.py	ConsultService._execute	0	single_run.run_once	consult
 looper/agents/cost_guard.py	_schedule_launch	0	load_agent_settings	planner,processor.subscription
@@ -30,10 +32,10 @@ looper/agents/memory_draft_role.py	run	0	load_agent_settings	memory_draft
 looper/agents/memory_draft_role.py	run	0	model_call.call	memory_draft
 looper/agents/memory_retro_role.py	run	0	load_agent_settings	memory_retro
 looper/agents/memory_retro_role.py	run	0	model_call.call	memory_retro
-looper/agents/model_call.py	SubscriptionBackend.run	0	run_child	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/model_call.py	SubscriptionBackend.run	0	run_child	advisor,advice_check,chat_router,explorer,memory_draft,memory_retro,outbound_check
 looper/agents/model_call.py	SubscriptionBackend.run	0	processor.run	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
 looper/agents/model_use_override.py	load_override_settings	0	load_agent_settings	gate,manager.background
-looper/agents/model_uses.py	list_uses	0	load_agent_settings	advisor,advice_check,consult,explorer,gate,leads_check,manager,manager.background,manager.handoff,memory_draft,memory_retro,outbound_check,planner,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription,reviewer,task_manager,worker
+looper/agents/model_uses.py	list_uses	0	load_agent_settings	advisor,advice_check,chat_router,consult,explorer,gate,leads_check,manager,manager.background,manager.handoff,memory_draft,memory_retro,outbound_check,planner,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription,reviewer,task_manager,worker
 looper/agents/model_uses.py	manager_restricted_session_warning	0	load_agent_settings	manager
 looper/agents/msgflow_commands.py	_backfill.ask	0	model_call.call	processor.leads_backfill
 looper/agents/msgflow_commands.py	_retry_skipped.ask	0	model_call.call	processor.leads_backfill
@@ -49,8 +51,8 @@ looper/agents/processor.py	_run_once	0	load_agent_settings	leads_check,processor
 looper/agents/processor.py	_run_once	0	single_run.run_once	leads_check,processor.extraction,processor.intent_recognition,processor.leads_backfill,processor.subscription
 looper/agents/processor_provider_notice.py	_provider	0	load_agent_settings	processor.subscription
 looper/agents/projects.py	_refuse_room_for_plugin_worker	0	load_agent_settings	worker
-looper/agents/spawn.py	run_child	0	single_run.run_once	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
-looper/agents/spawn.py	spawn	0	model_call.call	advisor,advice_check,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/spawn.py	run_child	0	single_run.run_once	advisor,advice_check,chat_router,explorer,memory_draft,memory_retro,outbound_check
+looper/agents/spawn.py	spawn	0	model_call.call	advisor,advice_check,chat_router,explorer,memory_draft,memory_retro,outbound_check
 looper/agents/subagents.py	SpawnService._admit	0	load_agent_settings	explorer
 looper/agents/subagents.py	SpawnService._run	0	load_agent_settings	explorer
 looper/agents/subagents.py	SpawnService._run	0	run_child	explorer

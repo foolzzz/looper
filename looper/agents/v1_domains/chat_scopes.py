@@ -152,7 +152,9 @@ async def run(server, operation, arguments, principal, headers):
                     removed = await conn.fetch("DELETE FROM binding_principal_scopes WHERE channel_id = $1 "
                         "AND chat_id = $2 AND principal_id = $3 RETURNING sender_id", *address, arguments["principal_id"])
                     result = {"deleted": bool(removed)}
-        await reconcile(server, binding["manager_id"], arguments)
+                pool_manager_ids = await storage.binding_pool_manager_ids(*address, pool=conn)
+        for manager_id in pool_manager_ids or [binding["manager_id"]]:
+            await reconcile(server, manager_id, arguments)
         return result
     except ValueError as exc:
         raise OpError(ErrorCode.INVALID, str(exc)) from None

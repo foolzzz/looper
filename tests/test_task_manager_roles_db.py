@@ -14,7 +14,7 @@ from tests.db_support import run_db, v1_api
 
 
 SHARED_ROLES = ["manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check",
-                "leads_check", "outbound_check", "memory_draft", "memory_retro", "explorer"]
+                "leads_check", "outbound_check", "memory_draft", "memory_retro", "chat_router", "explorer"]
 GLOBAL_ROLE_NAMES = [*SHARED_ROLES, "task_manager"]
 
 

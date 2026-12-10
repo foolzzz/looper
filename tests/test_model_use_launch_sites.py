@@ -58,6 +58,7 @@ PROCESSOR_AND_LEADS_IDS = (
 SPAWN_AND_EXPLORER_IDS = (
     "advice_check",
     "advisor",
+    "chat_router",
     "explorer",
     "memory_draft",
     "memory_retro",

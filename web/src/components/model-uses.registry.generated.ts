@@ -14,6 +14,7 @@ export const MODEL_USE_REGISTRY: readonly ModelUseRegistryEntry[] = [
   { id: "manager", role: "manager", group: "conversation", follows: null, setting_scope: "role" },
   { id: "manager.background", role: "manager", group: "conversation", follows: "manager", setting_scope: "use" },
   { id: "manager.handoff", role: "manager", group: "conversation", follows: "previous_session", setting_scope: "follow" },
+  { id: "chat_router", role: "chat_router", group: "conversation", follows: null, setting_scope: "role" },
   { id: "planner", role: "planner", group: "task_execution", follows: null, setting_scope: "role" },
   { id: "worker", role: "worker", group: "task_execution", follows: null, setting_scope: "role" },
   { id: "reviewer", role: "reviewer", group: "task_execution", follows: null, setting_scope: "role" },
