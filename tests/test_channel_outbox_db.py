@@ -269,39 +269,18 @@ def test_rejected_outbox_row_cannot_reopen_after_its_task_restarts(monkeypatch, 
     run_db(check, monkeypatch)
 
 
-def test_channel_outbox_task_run_migration_records_marker_on_fresh_and_upgrade(monkeypatch):
+def test_channel_outbox_task_run_migration_records_marker_on_upgrade_only(monkeypatch):
     from looper.db import connection
     from looper.db.migrations import channel_outbox_task_run
 
     async def check(pool):
-        # Fresh database: ensure_schema recorded the marker even though fresh_ddl already satisfied the DDL.
+        # Fresh database: fresh_ddl already created the columns and constraints, so only the baseline marker is stored.
         fresh_marker = await pool.fetchval(
             "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
-        assert fresh_marker == 1
-
-        # Verify the DDL-skip branch on a fresh database without its marker: apply records the marker without re-running DDL.
-        await pool.execute("DELETE FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
+        assert fresh_marker == 0
         async with pool.acquire() as conn:
-            assert not await channel_outbox_task_run.pending(conn)
-            executed: list[str] = []
-
-            class RecordingConn:
-                def __init__(self, inner):
-                    self._inner = inner
-
-                async def fetchval(self, query, *args):
-                    return await self._inner.fetchval(query, *args)
-
-                async def execute(self, query, *args):
-                    executed.append(query)
-                    return await self._inner.execute(query, *args)
-
-            assert await channel_outbox_task_run.apply(RecordingConn(conn), sql="", state="empty") is True
-            assert not any("ALTER TABLE" in q for q in executed)
-            assert any("INSERT INTO schema_migrations" in q for q in executed)
+            assert await channel_outbox_task_run.pending(conn) is False
             assert await channel_outbox_task_run.apply(conn, sql="", state="current") is False
-            fresh_skip_marker = await conn.fetchval(
-                "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
 
         # Upgrade database: columns, constraints and marker absent before ensure_schema.
         await pool.execute("""
@@ -318,7 +297,7 @@ def test_channel_outbox_task_run_migration_records_marker_on_fresh_and_upgrade(m
             upgrade_marker = await conn.fetchval(
                 "SELECT count(*) FROM schema_migrations WHERE name = 'channel_outbox_task_run'")
 
-        assert fresh_marker == fresh_skip_marker == upgrade_marker == 1
+        assert upgrade_marker == 1
 
     run_db(check, monkeypatch, migrate=True)
 

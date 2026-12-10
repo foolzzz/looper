@@ -10,4 +10,6 @@
 - A task whose stored run number cannot own its body now ends as failed with a reason, instead of waiting for ever.
 - A task whose Planner fails to start for any reason now ends as failed with a reason instead of staying stuck.
 - An empty last verified summary continues to mean there is no body to send, matching existing behavior.
-- Known limitations not changed here: the body delivery chain has no overall time budget, and an emergency stop does not revoke a send that was already authorized, so a queued part may still go out.
+- Long-result delivery now has an explicit overall wall-clock time budget with a tail wind-down margin: no new parts or retries start once delivery enters wind-down, receipt waits stay within the remaining budget, and the task detail API, CLI, and chat channels share the same remaining-seconds calculation.
+- Stopping or cancelling a task immediately revokes outbound send authorization for that run, retiring unsent queued and pre-transport outbox rows while leaving confirmed, uncertain, and already-in-flight platform calls untouched.
+- Upgrading a database with pre-existing plans backfills `task_plans.run_no` from `tasks.run_no`, and recovery ignores any still-untagged plan row instead of misattributing its run.

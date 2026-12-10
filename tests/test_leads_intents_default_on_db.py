@@ -287,6 +287,7 @@ def _capture_notices(monkeypatch: pytest.MonkeyPatch, *, chat: bool = True) -> l
         )
 
     monkeypatch.setattr(admission_notices, "_sender", send)
+    monkeypatch.setattr(admission_notices, "_receipt_sender", None)
     monkeypatch.setattr(gate_service, "dashboard_target", target)
     return sent
 

@@ -51,7 +51,7 @@ def _discover_channel_senders() -> tuple[set[str], set[str]]:
             has_async_send = inspect.iscoroutinefunction(obj.__dict__.get("send"))
             if has_async_send or (issubclass(obj, HTTPXRequest) and obj is not HTTPXRequest):
                 sender_classes.add(obj.__name__)
-    adapters = {cls.__name__ for cls in _all_subclasses(ChannelAdapter)}
+    adapters = {cls.__name__ for cls in _all_subclasses(ChannelAdapter) if cls.__module__.startswith("looper.")}
     return adapters, sender_classes
 
 
@@ -399,5 +399,169 @@ def test_outbox_worker_barrier_immediately_before_platform_call_blocks_send(monk
         platform_send.assert_not_awaited()
         row = await pool.fetchrow("SELECT state FROM channel_outbox WHERE idempotency_key = 'outbox-barrier-1'")
         assert row["state"] == "superseded"
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_stopping_task_revokes_unsent_outbox_rows_and_preserves_settled_and_inflight(tmp_path, monkeypatch):
+    """Stopping a task revokes queued and claimed-not-yet-sent rows while keeping sent, uncertain, and in-flight rows."""
+    from datetime import datetime, timezone
+    from uuid import uuid4
+    from looper.agents import body_delivery
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.agents.tiers.task import STOP_RUN_NO, Task, TaskRouter
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+
+        def make_row(key: str, *, chat: str = "oc_stop") -> dict:
+            return {
+                "channel_id": "channel-lark",
+                "idempotency_key": key,
+                "kind": "send",
+                "chat": chat,
+                "reply_to": None,
+                "body": {"text": key},
+                "source": "post",
+                "task_id": TASK,
+                "run_no": 1,
+            }
+
+        row_sent = await channel_outbox.insert_or_get(make_row("stop-sent"))
+        tok_sent = uuid4()
+        assert await channel_outbox.mark_sending(row_sent["id"], claim_token=tok_sent)
+        await channel_outbox.mark_sent(row_sent["id"], "msg-sent", claim_token=tok_sent)
+
+        row_uncertain = await channel_outbox.insert_or_get(make_row("stop-uncertain"))
+        tok_unc = uuid4()
+        assert await channel_outbox.mark_sending(row_uncertain["id"], claim_token=tok_unc)
+        await channel_outbox.mark_uncertain(row_uncertain["id"], "timeout", claim_token=tok_unc)
+
+        row_inflight = await channel_outbox.insert_or_get(make_row("stop-inflight", chat="oc_stop_inflight"))
+        tok_inflight = uuid4()
+        assert await channel_outbox.mark_sending(row_inflight["id"], claim_token=tok_inflight)
+        assert await channel_outbox.mark_attempted(
+            row_inflight["id"], datetime.now(timezone.utc), claim_token=tok_inflight) is not None
+
+        row_claimed_pre = await channel_outbox.insert_or_get(make_row("stop-claimed-pre", chat="oc_stop_pre"))
+        tok_pre = uuid4()
+        assert await channel_outbox.mark_sending(row_claimed_pre["id"], claim_token=tok_pre)
+
+        row_pending = await channel_outbox.insert_or_get(make_row("stop-pending"))
+
+        router = TaskRouter(runtime_root=tmp_path)
+        router._bus = SimpleNamespace(publish=AsyncMock(), reply=lambda env: None)
+        router._tasks[TASK] = Task.from_row(TASK, await tasks.get_task(TASK))
+        await router._handle_stop(MessageEnvelope.create(
+            source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS,
+            message_type=MessageType.TASK_STOP,
+            payload={"task_id": TASK},
+            metadata={STOP_RUN_NO: 1},
+        ))
+
+        # Pending and claimed-not-yet-in-platform rows are retired immediately.
+        assert (await channel_outbox.get(row_pending["id"]))["state"] == "superseded"
+        assert (await channel_outbox.get(row_claimed_pre["id"]))["state"] == "superseded"
+        assert not await channel_outbox.can_dispatch(row_claimed_pre["id"], tok_pre)
+        with pytest.raises(SupersededDelivery):
+            await outbound.authorize_send(owner=(TASK, 1))
+
+        # Confirmed and uncertain receipts stay untouched.
+        sent_after = await channel_outbox.get(row_sent["id"])
+        assert sent_after["state"] == "sent" and sent_after["external_id"] == "msg-sent"
+        assert (await channel_outbox.get(row_uncertain["id"]))["state"] == "uncertain"
+
+        # Already-in-flight row stays 'sending' and records its true receipt once the platform responds.
+        assert (await channel_outbox.get(row_inflight["id"]))["state"] == "sending"
+        await channel_outbox.mark_sent(row_inflight["id"], "msg-inflight", claim_token=tok_inflight)
+        inflight_after = await channel_outbox.get(row_inflight["id"])
+        assert inflight_after["state"] == "sent" and inflight_after["external_id"] == "msg-inflight"
+
+        # Any new send attempt or resend on the stopped task is refused.
+        gw = outbound.Gateway("channel-lark")
+        platform_send = AsyncMock(side_effect=AssertionError("stopped task must not send"))
+        box = Outbox("channel-lark", SimpleNamespace(send=platform_send, reply=platform_send), gw)
+        try:
+            with body_post(retry_rejected=False, owner=(TASK, 1)):
+                late = await box.send("send", "oc_stop", {"text": "late"}, None, "stop-late", "post",
+                                      require_persistence=True)
+            assert late.result is PostOutcome.SUPERSEDED
+            platform_send.assert_not_awaited()
+        finally:
+            await box.stop()
+            await gw.stop()
+
+        with pytest.raises(body_delivery.DeliverySuperseded):
+            await body_delivery.resend_missing(TASK)
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_lark_cli_spawn_does_not_launch_after_restart_between_auth_and_popen(monkeypatch):
+    """Even if a restart commits after authorize_send returns and before Popen runs, Popen never starts."""
+
+    async def check(pool):
+        auth_done = threading.Event()
+        release = threading.Event()
+        real_auth = outbound.authorize_send
+        popen_calls: list[tuple] = []
+
+        async def observing_auth(*, owner=None, conn=None):
+            await real_auth(owner=owner, conn=conn)
+            auth_done.set()
+            await asyncio.to_thread(release.wait, 5.0)
+
+        def forbidden_popen(*args, **kwargs):
+            popen_calls.append(args)
+            raise AssertionError("Popen must not run after restart revoked the run")
+
+        monkeypatch.setattr(outbound, "authorize_send", observing_auth)
+        monkeypatch.setattr(subprocess, "Popen", forbidden_popen)
+
+        async def run_spawn():
+            with body_post(retry_rejected=False, owner=(TASK, 1)):
+                return await lark_cli._spawn("echo", "stale", env={}, authorize=True)
+
+        pending = asyncio.create_task(run_spawn())
+        try:
+            assert await asyncio.to_thread(auth_done.wait, 5.0)
+            async with pool.acquire() as conn:
+                await _restart_task(conn)
+            release.set()
+            with pytest.raises(SupersededDelivery):
+                await pending
+        finally:
+            release.set()
+            await asyncio.gather(pending, return_exceptions=True)
+
+        assert popen_calls == []
+
+    run_db(check, monkeypatch, setup=_seed_task)
+
+
+def test_web_channel_query_failure_does_not_publish_sse_for_task_body(monkeypatch):
+    """A DB error during task-bound chat save must not leak the body to live SSE subscribers."""
+    from looper.agents.message import MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS
+    from looper.db import chat as db_chat
+
+    async def check(pool):
+        async def broken_save(**kwargs):
+            raise RuntimeError("synthetic authorization query failure")
+
+        monkeypatch.setattr(db_chat, "save_message", broken_save)
+        web = WebChannelAdapter(port=18076)
+        sse = web._chats.subscribe("thread-1")
+        try:
+            envelope = MessageEnvelope.create(
+                source=TASK_ROUTER_ADDRESS, target=TASK_ROUTER_ADDRESS,
+                message_type=MessageType.AGENT_REPLY,
+                payload={"chat_session_id": "thread-1", "text": "old run body"},
+            )
+            with body_post(retry_rejected=False, owner=(TASK, 1)):
+                receipt = await web._add_to_chat("thread-1", envelope)
+            assert receipt.success is False
+            assert sse.empty()
+        finally:
+            web._chats.unsubscribe("thread-1", sse)
 
     run_db(check, monkeypatch, setup=_seed_task)

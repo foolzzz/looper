@@ -130,7 +130,9 @@ def test_a_step_that_fails_after_the_revoke_still_ends_the_task(tmp_path, monkey
         agent._advisor_summary = AsyncMock(side_effect=RuntimeError("cannot read the consults"))
     asyncio.run(_end(agent, _plan(ending), ending))
     [(payload, token_works)] = sent
-    assert payload["status"] == ending and payload["task_id"] == "t1" and token_works is False
+    # An uncommitted completed settlement must never publish ``completed``; it falls back to ``failed``.
+    expected_status = "failed"
+    assert payload["status"] == expected_status and payload["task_id"] == "t1" and token_works is False
     error = "ConnectionError" if broken == "phase" else "RuntimeError"
     assert f"could not finish writing the task's ending ({error})" in payload["summary"]
     if ending == "failed":

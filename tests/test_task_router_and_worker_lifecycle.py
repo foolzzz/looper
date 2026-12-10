@@ -923,6 +923,7 @@ def test_assign_task_unregisters_planner_and_fails_task_when_planner_start_raise
             work_dir=str(tmp_path),
             project_id="proj-1",
             status="pending",
+            run_no=1,
         )
         router._tasks[task.task_id] = task
         stop_mock = AsyncMock()

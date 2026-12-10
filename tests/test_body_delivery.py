@@ -363,7 +363,7 @@ def test_a_body_part_is_not_the_web_notice_clip():
 
 def test_task_delivery_migration_uses_its_reserved_order():
     found = next(item for item in migrations.discover() if item.name == "task_delivery")
-    assert (found.order, found.pending_order) == (2530, 2530)
+    assert (found.order, found.pending_order) == (2560, 2560)
     assert "delivery JSONB" in found.fresh_ddl
     assert "ADD COLUMN IF NOT EXISTS delivery" in found.fresh_ddl
     assert "not_applicable" in found.fresh_ddl
@@ -638,10 +638,11 @@ def test_a_body_channel_goal_updates_the_snapshot_and_sends_the_original_notice(
     async def main():
         from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
         from looper.agents.task_notice import Notice, NotifyChannel, NotifyTarget, TargetKind
-        from looper.agents.tiers.manager import ManagerAgent, ManagerConfig
+        from looper.agents.tiers.manager import GoalSnapshot, ManagerAgent, ManagerConfig
 
         manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
         manager._bus = SimpleNamespace(publish=AsyncMock())
+        manager._goal_snapshots["goal-1"] = GoalSnapshot(goal_id="goal-1", status="running")
         notice = Notice(NotifyChannel.TELEGRAM, NotifyTarget(TargetKind.CHAT, "123"), "ended",
                         channel_id="channel-telegram")
         envelope = MessageEnvelope.create(
@@ -652,7 +653,7 @@ def test_a_body_channel_goal_updates_the_snapshot_and_sends_the_original_notice(
             correlation_id="c1", metadata={"origin_channel_id": "channel-telegram"},
         )
         await manager._handle_goal_status(envelope)
-        assert manager._goal_snapshots["goal-1"].status == "completed"
+        assert "goal-1" not in manager._goal_snapshots
         assert manager._bus.publish.await_args.args[0].payload == notice.payload()
 
     asyncio.run(main())
@@ -953,3 +954,156 @@ def test_operator_notice_distinguishes_rejection_active_claim_and_confirmation(m
         assert await operator_notice_receipt(key, "stopped") is NoticeReceipt.PREVIOUSLY_CONFIRMED
 
     run_db(check, monkeypatch)
+
+
+def test_delivery_budget_stops_starting_new_parts_in_wind_down(monkeypatch):
+    """Once remaining time enters the wind-down margin, already-started parts keep their receipts
+    and no new parts start; delivery ends cleanly as failed with budget_exhausted=True."""
+    from datetime import datetime, timezone
+
+    body = "A" * 4000 + "B" * 4000 + "C" * 500  # 3 parts
+    now = [0.0]
+
+    def clock() -> float:
+        return now[0]
+
+    sent: list[str] = []
+    notified: list[str] = []
+
+    async def sender(text: str, *, key: str) -> PartOutcome:
+        sent.append(key)
+        now[0] += 4.0  # Part 1 ends at t=4, part 2 ends at t=8 (>= wind_down_at=7).
+        return PartOutcome.SENT
+
+    async def alert(text: str) -> bool:
+        notified.append(text)
+        return True
+
+    async def main():
+        agent = SimpleNamespace(_task_id="task-budget", _delivery_record=None, _operator_notice=alert)
+        record = await deliver(
+            agent, body, sender, run_no=1,
+            budget_seconds=10.0, wind_down_seconds=3.0,
+            clock=clock,
+            wall_clock=lambda: datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc),
+        )
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.budget_exhausted is True
+        assert record.parts_sent == 2
+        assert record.parts_total == 3
+        assert record.failed_part == 3
+        assert record.failed_message == "part:3"
+        assert record.budget_seconds == 10.0
+        assert record.wind_down_seconds == 3.0
+        assert record.started_at == "2026-12-10T00:00:00+00:00"
+        assert sent == ["body:task-budget:1:1", "body:task-budget:1:2"]
+        assert len(notified) == 1 and "time budget" in notified[0]
+
+    asyncio.run(main())
+
+
+def test_delivery_budget_bounds_retry_loop_before_wind_down(monkeypatch):
+    """Explicit rejections do not sleep past the wind-down boundary or run unbounded retries."""
+    from looper.agents.channels import outbound
+
+    body = "X" * 4500
+    now = [0.0]
+    pauses: list[float] = []
+
+    async def fake_pause(delay: float) -> None:
+        pauses.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(body_delivery, "_pause", fake_pause)
+    monkeypatch.setattr(outbound, "backoff", lambda attempt, *args: 4.0)
+
+    attempts = 0
+
+    async def sender(text: str, *, key: str) -> PartOutcome:
+        nonlocal attempts
+        attempts += 1
+        now[0] += 1.0
+        return PartOutcome.FAILED
+
+    async def main():
+        agent = SimpleNamespace(_task_id="task-retry-budget", _delivery_record=None)
+        record = await deliver(
+            agent, body, sender, run_no=1,
+            budget_seconds=10.0, wind_down_seconds=3.0,  # active window = 7s
+            clock=lambda: now[0],
+        )
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.budget_exhausted is True
+        # Attempt 1 finishes at t=1 (pause 4 -> t=5); attempt 2 finishes at t=6 (next pause 4 >= 1s left -> stop!).
+        assert attempts == 2
+        assert pauses == [4.0]
+        assert now[0] == 6.0
+
+    asyncio.run(main())
+
+
+def test_delivery_budget_times_out_hanging_sender_as_uncertain():
+    """A hanging sender is bounded by the overall budget and recorded as uncertain rather than unsent."""
+    body = "H" * 4500
+
+    async def hanging_sender(text: str, *, key: str) -> PartOutcome:
+        await asyncio.sleep(5.0)
+        return PartOutcome.SENT
+
+    async def main():
+        agent = SimpleNamespace(_task_id="task-hang-budget", _delivery_record=None)
+        record = await deliver(
+            agent, body, hanging_sender, run_no=1,
+            budget_seconds=0.15, wind_down_seconds=0.05,
+        )
+        assert record.state is DeliveryState.DELIVERY_FAILED
+        assert record.uncertain is True
+        assert record.budget_exhausted is True
+        assert record.inflight == "part:1"
+        assert record.failed_message == "part:1"
+
+    asyncio.run(main())
+
+
+def test_delivery_remaining_budget_seconds_is_consistent_across_views():
+    """Dashboard, CLI, and chat helpers all compute the exact same remaining N seconds."""
+    from datetime import datetime, timedelta, timezone
+    from looper.agents.delivery_state import (
+        DeliveryRecord,
+        delivery_retry_after_seconds,
+        delivery_status_view,
+    )
+
+    started = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    in_flight = DeliveryRecord(
+        state=DeliveryState.DELIVERY_FAILED,
+        parts_sent=1, parts_total=3, chars_sent=4000, chars_total=10000,
+        failed_part=None, run_no=1, inflight="part:2",
+        started_at=started.isoformat(), budget_seconds=300.0, wind_down_seconds=30.0,
+    )
+    at_90s = started + timedelta(seconds=90)
+    assert in_flight.in_progress is True
+    assert in_flight.remaining_budget_seconds(now=at_90s) == 210
+    assert delivery_retry_after_seconds(in_flight, now=at_90s) == 210
+    view = delivery_status_view(in_flight, now=at_90s)
+    assert view is not None
+    assert view["remaining_seconds"] == 210
+    assert view["budget_seconds"] == 300.0
+    assert view["wind_down_seconds"] == 30.0
+    assert view["in_progress"] is True
+    assert view["budget_exhausted"] is False
+
+    # Past hard deadline clamps cleanly at 0.
+    assert delivery_retry_after_seconds(in_flight, now=started + timedelta(seconds=350)) == 0
+
+    # Completed or non-in-progress records report remaining_seconds=None.
+    done = DeliveryRecord(
+        state=DeliveryState.DELIVERED_FULL,
+        parts_sent=3, parts_total=3, chars_sent=10000, chars_total=10000,
+        failed_part=None, run_no=1,
+        started_at=started.isoformat(), budget_seconds=300.0, wind_down_seconds=30.0,
+    )
+    assert done.in_progress is False
+    assert delivery_retry_after_seconds(done, now=at_90s) is None
+    assert delivery_status_view(done, now=at_90s)["remaining_seconds"] is None
+    assert delivery_status_view(None) is None

@@ -808,3 +808,127 @@ def test_cancelled_error_during_planner_start_removes_planner_from_router(tmp_pa
         stops.assert_not_awaited()
 
     run_db(check, monkeypatch, setup=seed)
+
+
+def test_delivery_budget_persists_and_surfaces_in_task_detail_and_outbox_wait_db(monkeypatch):
+    """Persisted delivery budget surfaces consistently on task_detail, and Outbox.send respects body_deadline."""
+    from datetime import datetime, timezone
+    import time
+    from types import SimpleNamespace
+    from looper.agents import projects
+    from looper.agents.channels import outbound
+    from looper.agents.delivery_state import DeliveryRecord, DeliveryState, delivery_retry_after_seconds
+
+    async def check(pool):
+        started = datetime.now(timezone.utc)
+        in_progress = DeliveryRecord(
+            state=DeliveryState.DELIVERY_FAILED,
+            parts_sent=1, parts_total=3, chars_sent=4000, chars_total=len(BODY),
+            failed_part=None, run_no=1, body_sha256=body_delivery.body_digest(BODY),
+            inflight="part:2",
+            started_at=started.isoformat(), budget_seconds=120.0, wind_down_seconds=20.0,
+        )
+        assert await task_delivery.write_delivery(TASK, in_progress.to_json())
+        detail = await projects.task_detail(TASK)
+        delivery_view = detail["delivery"]
+        assert delivery_view["state"] == "delivery_failed"
+        assert delivery_view["in_progress"] is True
+        assert delivery_view["budget_seconds"] == 120.0
+        assert delivery_view["wind_down_seconds"] == 20.0
+        assert delivery_view["budget_exhausted"] is False
+        expected_remaining = delivery_retry_after_seconds(in_progress)
+        assert delivery_view["remaining_seconds"] is not None
+        assert abs(delivery_view["remaining_seconds"] - expected_remaining) <= 1
+
+        # Outbox.send bounds its receipt wait to body_deadline instead of waiting the full SEND_WAIT_SECONDS.
+        never_finishes = asyncio.Event()
+
+        async def slow_send(**body):
+            await never_finishes.wait()
+            return "late"
+
+        gw = outbound.Gateway("channel-lark")
+        box = outbound.Outbox("channel-lark", SimpleNamespace(send=slow_send, reply=slow_send), gw)
+        try:
+            t0 = time.monotonic()
+            with outbound.body_post(retry_rejected=False, owner=(TASK, 1), deadline=t0 + 0.15):
+                receipt = await box.send("send", "7", {"text": "bounded"}, None,
+                                         "budget-bound-1", "post", require_persistence=True)
+            elapsed = time.monotonic() - t0
+            assert not receipt.success
+            assert receipt.result is outbound.PostOutcome.UNKNOWN
+            assert elapsed < 2.0
+        finally:
+            never_finishes.set()
+            await box.stop()
+            await gw.stop()
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+def test_rolled_back_completion_settlement_emits_failed_not_completed_db(tmp_path, monkeypatch):
+    """If completion settlement rolls back, Planner emits failed instead of completed and leaves plan executing."""
+    from looper.agents.tiers import planner as planner_mod
+    from looper.db import plans
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET status = 'running', phase = 'executing' WHERE id = $1", TASK)
+        initial = TaskPlan("plan-rb", "goal-1", "Write the report", str(tmp_path), status="executing", run_no=1,
+                           steps=[PlanStep("step", 1, "Write the report", status="verified",
+                                           result={"summary": "short"})])
+        await plans.save(TASK, plan=initial.row(), pool=pool)
+
+        async def broken_settle(*args, **kwargs):
+            raise RuntimeError("synthetic settlement rollback")
+
+        monkeypatch.setattr(planner_mod, "settle_completion", broken_settle)
+        async with started(tmp_path) as agent:
+            agent._activity = AsyncMock()
+            agent._remove_workspaces = AsyncMock()
+            agent._vault_closeout = AsyncMock()
+            agent._process_record = AsyncMock(return_value=None)
+            plan = TaskPlan("plan-rb", "goal-1", "Write the report", str(tmp_path), status="executing",
+                            final_summary="real report", run_no=1,
+                            steps=[PlanStep("step", 1, "Write the report", status="verified",
+                                            result={"summary": "short"})])
+            await agent._complete_plan(plan)
+            assert agent._bus.publish.await_count == 1
+            sent = agent._bus.publish.await_args.args[0]
+            assert sent.payload["status"] == "failed"
+            assert "RuntimeError" in sent.payload["summary"]
+            plan_row = await pool.fetchrow("SELECT status, final_summary FROM task_plans WHERE task_id = $1", TASK)
+            assert plan_row["status"] == "executing"
+            assert plan_row["final_summary"] == ""
+
+    run_db(check, monkeypatch, setup=seed)
+
+
+def test_task_plans_run_no_migration_backfills_and_null_plan_recovers_as_missing_db(tmp_path, monkeypatch, caplog):
+    """Upgrading backfills task_plans.run_no from tasks.run_no; a still-NULL row logs once and loads as no plan."""
+    from looper.db import connection
+    from looper.db.migrations import task_plans_run_no
+
+    async def check(pool):
+        await pool.execute("UPDATE tasks SET run_no = 3 WHERE id = $1", TASK)
+        await pool.execute("""
+            DELETE FROM schema_migrations WHERE name = 'task_plans_run_no';
+            ALTER TABLE task_plans DROP COLUMN run_no;
+            """)
+        await pool.execute(
+            "INSERT INTO task_plans (task_id, plan_id, status, final_summary) VALUES ($1, 'plan-pre', 'executing', '')",
+            TASK,
+        )
+        async with pool.acquire() as conn:
+            assert await task_plans_run_no.pending(conn) is True
+            await connection.ensure_schema(conn)
+            assert await task_plans_run_no.pending(conn) is False
+        assert await pool.fetchval("SELECT run_no FROM task_plans WHERE task_id = $1", TASK) == 3
+
+        # Simulate a still-NULL run_no row: recovery logs once and behaves as if there were no saved plan.
+        await pool.execute("UPDATE task_plans SET run_no = NULL WHERE task_id = $1", TASK)
+        caplog.set_level("WARNING", logger="looper.agents.tiers.planner")
+        async with started(tmp_path) as agent:
+            assert agent._plan is None
+            assert sum("has no run number" in r.message for r in caplog.records) == 1
+
+    run_db(check, monkeypatch, setup=seed, migrate=True)

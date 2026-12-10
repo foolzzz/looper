@@ -27,6 +27,7 @@ from looper.agents.links import DashboardUrl, task_link
 from looper.agents.message import TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, planner_address
 from looper.agents.task_notice import (
     LEAD_CHARS,
+    LONG_RESULT_CHARS,
     LONG_RESULT_READ_SECONDS,
     LONG_RESULT_TURN_SECONDS,
     PLANNER_NOTE_LEAD,
