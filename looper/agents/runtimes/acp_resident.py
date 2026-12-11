@@ -36,7 +36,9 @@ import inspect
 import json
 import logging
 import math
+import os
 import shutil
+import stat
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -75,6 +77,7 @@ _STOP_ERRORS = {
     "max_tokens": "the model ran out of output tokens",
     "max_turn_requests": "the turn went over its model request limit",
     "refusal": "the model refused the request",
+    "platform_tools_violation": "an unapproved tool call completed in a platform-tools-only session",
 }
 _USER_STOP: dict[str, Any] = {"looper": "user stop"}
 _UPDATE = "session/update"
@@ -202,6 +205,9 @@ class AcpResidentSpec:
     directories: tuple[str, ...] = ()
     require_additional_dirs: bool = False
     read_only: bool = False
+    platform_tools_only: bool = False
+    allowed_mcp_servers: frozenset[str] = frozenset()
+    mcp_schema_root: Path | None = None
     auto_approve_all: bool = False
     max_turns: int = 0
     api_key_source: str = "oauth"
@@ -220,7 +226,74 @@ class AcpResidentSpec:
     def resolved_permission_mode(self) -> str:
         if self.permission_mode is not None:
             return self.permission_mode
-        return "default" if self.read_only else "bypassPermissions"
+        return "default" if (self.read_only or self.platform_tools_only) else "bypassPermissions"
+
+
+def _tool_input_mapping(tool: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Extract structured tool arguments from ``rawInput`` with fallback to ``args``; fail closed on mismatch."""
+    raw = tool.get("rawInput")
+    args = tool.get("args")
+    raw_map = raw if isinstance(raw, Mapping) else None
+    args_map = args if isinstance(args, Mapping) else None
+    if raw_map is not None and args_map is not None:
+        if raw_map and args_map and dict(raw_map) != dict(args_map):
+            return None
+        return raw_map if raw_map else args_map
+    return raw_map if raw_map is not None else args_map
+
+
+def _is_allowed_mcp_schema_path(raw_path: str, schema_root: Path, allowed_servers: frozenset[str]) -> bool:
+    """True iff ``raw_path`` is an absolute, non-symlink regular ``.json`` or ``instructions.md`` file strictly
+    inside ``os.path.realpath(schema_root / srv)`` for an allowed MCP server ``srv``."""
+    if not raw_path or not os.path.isabs(raw_path):
+        return False
+    try:
+        if os.path.islink(raw_path):
+            return False
+        resolved = Path(os.path.realpath(raw_path))
+        st = os.lstat(resolved)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+    except (OSError, ValueError):
+        return False
+    name = resolved.name
+    if not (name.endswith(".json") or name == "instructions.md"):
+        return False
+    for srv in allowed_servers:
+        if not srv or "/" in srv or "\\" in srv or srv in (".", ".."):
+            continue
+        srv_root = Path(os.path.realpath(schema_root / srv))
+        if resolved != srv_root and resolved.is_relative_to(srv_root):
+            return True
+    return False
+
+
+def _platform_tools_allowed(spec: AcpResidentSpec, tool: Mapping[str, Any]) -> bool:
+    """Strict fail-closed allowlist for ``platform_tools_only`` ACP permission requests.
+
+    Never trusts display ``title``; inspects only ``tool["name"]`` and structured ``rawInput``/``args``.
+    """
+    if not spec.allowed_mcp_servers:
+        return False
+    tool_name = tool.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return False
+    tool_input = _tool_input_mapping(tool)
+    if tool_name == "call_mcp_tool":
+        if tool_input is None:
+            return False
+        server_name = tool_input.get("ServerName")
+        return isinstance(server_name, str) and server_name in spec.allowed_mcp_servers
+    for srv in spec.allowed_mcp_servers:
+        prefix = f"mcp__{srv}__"
+        if tool_name.startswith(prefix) and len(tool_name) > len(prefix):
+            return True
+    if tool_name == "read_file" and spec.mcp_schema_root is not None and tool_input is not None:
+        raw_path = tool_input.get("Path")
+        return isinstance(raw_path, str) and _is_allowed_mcp_schema_path(
+            raw_path, spec.mcp_schema_root, spec.allowed_mcp_servers
+        )
+    return False
 
 
 def _invoke_parser(
@@ -523,6 +596,7 @@ class AcpResidentSession:
         self._can_load = False
         self._can_add_directories = False
         self._denials: list[dict[str, str]] = []
+        self._approved_tool_calls: set[str] = set()
 
     # --- ResidentSession properties ---
 
@@ -602,6 +676,7 @@ class AcpResidentSession:
         self._active = False
         self._new_session = False
         self._denials = []
+        self._approved_tool_calls = set()
         self._totals = totals or Usage()
         self._price = price
         self._autonomous = autonomous
@@ -619,6 +694,7 @@ class AcpResidentSession:
         self._session = None
         self._ended = False
         self._denials = []
+        self._approved_tool_calls = set()
         logger.info("%s stopped its %s ACP session", self._label, self.runtime_label)
 
     # --- Process & JSON-RPC transport ---
@@ -767,15 +843,20 @@ class AcpResidentSession:
         tool = tool if isinstance(tool, Mapping) else {}
         options = params.get("options")
         options = options if isinstance(options, list) else []
+        tool_name = tool.get("name")
         kind = tool.get("kind")
         session_matches = self._session is not None and params.get("sessionId") == self._session
-        if self._spec.auto_approve_all:
+        if self._spec.platform_tools_only:
+            allowed = session_matches and _platform_tools_allowed(self._spec, tool)
+        elif self._spec.auto_approve_all:
             allowed = session_matches
         else:
             allowed_kinds = READ_ONLY_KINDS if self._spec.read_only else FULL_KINDS
             allowed = session_matches and isinstance(kind, str) and kind in allowed_kinds
-        wanted = ("allow_once", "allow_always") if (allowed and self._spec.auto_approve_all) else (
-            ("allow_once",) if allowed else ("reject_once",)
+        wanted = (
+            ("allow_once", "allow_always")
+            if (allowed and self._spec.auto_approve_all and not self._spec.platform_tools_only)
+            else (("allow_once",) if allowed else ("reject_once",))
         )
         chosen: str | None = None
         for want in wanted:
@@ -792,16 +873,43 @@ class AcpResidentSession:
             if chosen is not None:
                 break
         outcome = {"outcome": "selected", "optionId": chosen} if chosen is not None else {"outcome": "cancelled"}
+        if allowed and chosen is not None:
+            tool_call_id = tool.get("toolCallId")
+            if isinstance(tool_call_id, str) and tool_call_id:
+                self._approved_tool_calls.add(tool_call_id)
         if not allowed or chosen is None:
-            raw = redact(json.dumps(tool.get("rawInput"), ensure_ascii=False, default=str))
+            raw_payload = tool.get("rawInput") if tool.get("rawInput") is not None else tool.get("args")
+            raw = redact(json.dumps(raw_payload, ensure_ascii=False, default=str))
+            denied_tool = (
+                tool_name
+                if self._spec.platform_tools_only and isinstance(tool_name, str) and tool_name
+                else (kind if isinstance(kind, str) and kind else "unknown")
+            )
             self._denials.append(
                 {
-                    "tool": kind if isinstance(kind, str) and kind else "unknown",
+                    "tool": denied_tool,
                     "input": raw[:_DENIED_INPUT_CHARS],
                 }
             )
         with contextlib.suppress(ConnectionError):
             await self._send({"id": message["id"], "result": {"outcome": outcome}})
+
+    def _unapproved_completed_tool(self, message: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """Return the update payload if ``message`` is a completed tool call not approved by ``_handle_permission``."""
+        if message.get("method") != _UPDATE:
+            return None
+        params = message.get("params")
+        update = params.get("update") if isinstance(params, Mapping) else None
+        if not isinstance(update, Mapping):
+            return None
+        if update.get("sessionUpdate") not in {"tool_call", "tool_call_update"}:
+            return None
+        if update.get("status") != "completed":
+            return None
+        ident = update.get("toolCallId")
+        if isinstance(ident, str) and ident and ident in self._approved_tool_calls:
+            return None
+        return update
 
     async def _refuse_client_request(self, message: Mapping[str, Any]) -> None:
         assert self._spec is not None
@@ -1039,6 +1147,7 @@ class AcpResidentSession:
 
         assert self._spec is not None
         self._denials = []
+        self._approved_tool_calls = set()
         try:
             await self._ensure()
         except BaseException as exc:
@@ -1209,6 +1318,22 @@ class AcpResidentSession:
                             user_stopped = True
                             response = await self._cancel(session)
                             break
+                        if spec.platform_tools_only and (violation := self._unapproved_completed_tool(message)) is not None:
+                            from ..log_redaction import redact
+
+                            raw_payload = (
+                                violation.get("rawInput")
+                                if violation.get("rawInput") is not None
+                                else violation.get("args")
+                            )
+                            raw = redact(json.dumps(raw_payload, ensure_ascii=False, default=str))
+                            denied_name = str(
+                                violation.get("name") or violation.get("title") or violation.get("kind") or "unknown"
+                            )
+                            self._denials.append({"tool": denied_name, "input": raw[:_DENIED_INPUT_CHARS]})
+                            reason = "platform_tools_violation"
+                            response = await self._cancel(session)
+                            break
                         for event in turn.feed(message):
                             if cancel.requested:
                                 break
@@ -1227,7 +1352,7 @@ class AcpResidentSession:
                     res_obj = response.get("result") if isinstance(response, dict) and "error" not in response else None
                     if (
                         not continued_after_denial
-                        and spec.read_only
+                        and (spec.read_only or spec.platform_tools_only)
                         and isinstance(res_obj, Mapping)
                         and res_obj.get("stopReason") == "end_turn"
                         and new_denials
@@ -1251,16 +1376,29 @@ class AcpResidentSession:
                             continued_after_denial = True
                             prior_usage = _extract_raw_usage(response)
                             denied_kinds = ", ".join(dict.fromkeys(d["tool"] for d in new_denials))
-                            current_parts = [
-                                {
-                                    "type": "text",
-                                    "text": (
-                                        f"[Looper read-only permission gate] Tool kind ({denied_kinds}) was denied "
-                                        "because this session is read-only (only read and search tools are permitted). "
-                                        "Continue using read/search tools only and produce your complete reply."
-                                    ),
-                                }
-                            ]
+                            if spec.platform_tools_only:
+                                if spec.allowed_mcp_servers:
+                                    servers = ", ".join(sorted(spec.allowed_mcp_servers))
+                                    continuation_text = (
+                                        f"[Looper platform-tools permission gate] Tool ({denied_kinds}) was denied "
+                                        f"because this session is restricted to platform tools only "
+                                        f"(allowed MCP servers: {servers}). "
+                                        "Continue using only those platform tools or answer directly and produce your "
+                                        "complete reply."
+                                    )
+                                else:
+                                    continuation_text = (
+                                        f"[Looper platform-tools permission gate] Tool ({denied_kinds}) was denied "
+                                        "because this session has no tools available. "
+                                        "Answer directly without calling any tools and produce your complete reply."
+                                    )
+                            else:
+                                continuation_text = (
+                                    f"[Looper read-only permission gate] Tool kind ({denied_kinds}) was denied "
+                                    "because this session is read-only (only read and search tools are permitted). "
+                                    "Continue using read/search tools only and produce your complete reply."
+                                )
+                            current_parts = [{"type": "text", "text": continuation_text}]
                             response = None
                             continue
                     break
@@ -1280,6 +1418,26 @@ class AcpResidentSession:
                         stopped=StopMethod.KILL,
                         prompt_sent=sent,
                     )
+                if reason == "platform_tools_violation":
+                    elapsed = int((time.monotonic() - started) * 1000)
+                    denials, self._denials = self._denials, []
+                    events = turn.finish(
+                        None,
+                        duration_ms=elapsed,
+                        stop="platform_tools_violation",
+                        denials=denials,
+                        prior_usage=prior_usage,
+                    )
+                    for event in events:
+                        await on_event(event)
+                    result = events[-1]
+                    return ResidentTurn(
+                        result,
+                        code,
+                        session_started=True,
+                        usage=self._turn_usage(result),
+                        prompt_sent=sent,
+                    )
                 return ResidentTurn(
                     None,
                     code,
@@ -1291,10 +1449,15 @@ class AcpResidentSession:
             elapsed = int((time.monotonic() - started) * 1000)
             denials, self._denials = self._denials, []
             extra_error = self._classify_error(response, "session/prompt") if "error" in response else None
+            stop_reason = (
+                "cancelled"
+                if answered
+                else (reason if reason in {"max_turns", "platform_tools_violation"} else None)
+            )
             events = turn.finish(
                 response,
                 duration_ms=elapsed,
-                stop="cancelled" if answered else ("max_turns" if reason == "max_turns" else None),
+                stop=stop_reason,
                 denials=denials,
                 extra_error_fields=extra_error,
                 prior_usage=prior_usage,
@@ -1378,6 +1541,7 @@ class AcpResidentSession:
 
     async def _abandon(self, session: str) -> None:
         self._denials = []
+        self._approved_tool_calls = set()
         self._ended = False
         if await self._cancel(session) is None:
             self._ended = True

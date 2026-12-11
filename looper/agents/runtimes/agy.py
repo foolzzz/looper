@@ -30,7 +30,12 @@ against agy 1.5.27. CI uses a stand-in ACP server.
   sign-in notice come from ``agy_login``.
 - **Tools.** When ``launch.no_tools`` is set, agy runs with ``--include-default-customizations=false`` and empty
   ``mcp_config.json``, ``AgyChannel`` denies every ``session/request_permission`` and fails closed on any emitted
-  ``tool_call``/``tool_call_update``. Read-only runs (Explorer, Consult, Planner, orchestrated Task Manager) run with
+  ``tool_call``/``tool_call_update``. When ``launch.platform_tools_only`` is set (routed/restricted Manager resident
+  sessions), agy runs with ``--include-default-customizations=false``, no ``additionalDirectories``, a strict
+  ``antigravity-cli/settings.json`` denying built-in file/command/URL tools and requiring approval for MCP calls, and
+  ``AcpResidentSession`` enforces a strict allowlist permitting only the session's MCP servers (plus lazy MCP schema
+  reads inside ``<gemini-dir>/antigravity-cli/mcp/<server>/``) while failing closed on any unapproved completed tool
+  call. Read-only runs (Explorer, Consult, Planner, orchestrated Task Manager) run with
   ``ReadOnly.PERMISSIONS``: ``workspace_hooks_refusal`` rejects workspace hooks pre-spawn, and ACP ``READ_ONLY_KINDS``
   gates every ``session/request_permission`` and reports refusals in ``permission_denials``. Every tool call that
   needs permission asks the client first: a full run is allowed ``FULL_KINDS``; anything else is refused and reported.
@@ -82,6 +87,26 @@ ARGV_TAIL = ("--disable-telemetry",)
 NO_TOOLS_FLAGS = ("--include-default-customizations=false",)
 CONSULT_META_FILE = ".looper-consult.json"
 OAUTH_TOKEN_REL = Path("antigravity-cli") / "antigravity-oauth-token"
+SETTINGS_REL = Path("antigravity-cli") / "settings.json"
+# Verified on agy 1.5.29: with --include-default-customizations=false and this settings.json in --gemini-dir,
+# workspace read_file, write_file, run_command, and URL/web tools either fail immediately or send
+# session/request_permission so AcpResidentSession can strictly allow only the session's MCP servers.
+PLATFORM_TOOLS_SETTINGS: dict[str, Any] = {
+    "agentMode": "",
+    "toolPermission": "strict",
+    "allowNonWorkspaceAccess": False,
+    "permissions": {
+        "deny": [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "download_url(*)",
+        ],
+        "ask": ["mcp(*)"],
+    },
+}
 RUN_HOME_IDLE_SEC = 24 * 3600
 _PROBE_TIMEOUT_SEC = 15
 # What agy runs or loads from a workspace without being asked, and with no way to switch it off (measured with
@@ -243,12 +268,43 @@ def write_gemini_dir(local: Path) -> Path:
     return home
 
 
-def owner_gemini_dir(local: Path, label: str) -> Path:
+def _sync_platform_tools_settings(home: Path, *, platform_tools_only: bool) -> None:
+    """Write ``antigravity-cli/settings.json`` (0o600, refusing symlinks) for platform-tools-only sessions,
+    or remove a Looper-written one when switching back to a normal session."""
+    cli_dir = home / "antigravity-cli"
+    settings_path = home / SETTINGS_REL
+    if platform_tools_only:
+        if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
+            cli_dir.unlink()
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cli_dir, 0o700)
+        if settings_path.is_symlink():
+            settings_path.unlink()
+        elif settings_path.is_dir():
+            shutil.rmtree(settings_path)
+        payload = json.dumps(PLATFORM_TOOLS_SETTINGS, indent=2) + "\n"
+        fd = os.open(settings_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.chmod(settings_path, 0o600)
+        return
+    if cli_dir.is_symlink() or settings_path.is_symlink() or not settings_path.is_file():
+        return
+    try:
+        current = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if current == PLATFORM_TOOLS_SETTINGS:
+        settings_path.unlink(missing_ok=True)
+
+
+def owner_gemini_dir(local: Path, label: str, *, platform_tools_only: bool = False) -> Path:
     """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
 
     Preserves saved agy ACP conversations across turns and server restarts while ensuring
     ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
-    and linking the system OAuth token file when present.
+    linking the system OAuth token file when present, and syncing ``antigravity-cli/settings.json``
+    when ``platform_tools_only`` is toggled.
     """
     sessions = local / "agy" / "sessions"
     home = sessions / session_dir_name(label)
@@ -256,6 +312,7 @@ def owner_gemini_dir(local: Path, label: str) -> Path:
     for directory in (sessions.parent, sessions, home):
         os.chmod(directory, 0o700)
     _write_empty_mcp_configs(home)
+    _sync_platform_tools_settings(home, platform_tools_only=platform_tools_only)
     return home
 
 
@@ -279,6 +336,7 @@ def parse_resident_command(
     mcp_config: str | None = None
     directories: list[str] = []
     read_only = False
+    platform_tools_only = False
     max_turns = 0
     session_id: str | None = None
 
@@ -290,6 +348,9 @@ def parse_resident_command(
             i += 1
         elif flag == "--read-only":
             read_only = True
+            i += 1
+        elif flag == "--platform-tools-only":
+            platform_tools_only = True
             i += 1
         elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume") and i + 1 < len(args):
             value = args[i + 1]
@@ -319,10 +380,25 @@ def parse_resident_command(
     home = local / "agy" / "sessions" / session_dir_name(label)
     visible = {**child_env.inherited(), **dict(env or {})}
     servers, _ = acp_mcp_servers(SimpleNamespace(mcp_config=mcp_config), visible)
-    deduped_dirs = tuple(dict.fromkeys(directories))
+    deduped_dirs = () if platform_tools_only else tuple(dict.fromkeys(directories))
+    allowed_mcp_servers = (
+        frozenset(s["name"] for s in servers if isinstance(s.get("name"), str) and s["name"])
+        if platform_tools_only
+        else frozenset()
+    )
+    mcp_schema_root = (home / "antigravity-cli" / "mcp") if platform_tools_only else None
 
     return AcpResidentSpec(
-        argv=[executable, "acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *ARGV_TAIL],
+        argv=[
+            executable,
+            "acp",
+            "--gemini-dir",
+            str(home),
+            "--log-file",
+            str(home / "cli.log"),
+            *(NO_TOOLS_FLAGS if platform_tools_only else ()),
+            *ARGV_TAIL,
+        ],
         runtime_name="agy",
         executable=executable,
         session_id=session_id,
@@ -332,12 +408,15 @@ def parse_resident_command(
         mcp_servers=tuple(servers),
         pass_mcp_on_load=True,
         directories=deduped_dirs,
-        require_additional_dirs=bool(deduped_dirs),
+        require_additional_dirs=False if platform_tools_only else bool(deduped_dirs),
         read_only=read_only,
+        platform_tools_only=platform_tools_only,
+        allowed_mcp_servers=allowed_mcp_servers,
+        mcp_schema_root=mcp_schema_root,
         auto_approve_all=False,
         max_turns=max_turns,
         api_key_source="oauth",
-        prepare=lambda: owner_gemini_dir(local, label),
+        prepare=lambda: owner_gemini_dir(local, label, platform_tools_only=platform_tools_only),
         on_error_hook=classify_acp_error,
         on_success_hook=agy_login.note_run_succeeded,
     )
@@ -392,8 +471,9 @@ class AgyRuntime(RuntimeAdapter):
     task_manager_launch = True
     replaces_prompt_without_tools = True
     login_models = agy_login.SUGGESTED_MODELS
-    # Looper's own platform tools are not passed through its MCP entry in a verified way yet: the full set only.
-    launch_modes = frozenset({LaunchMode.FULL})
+    # Routed Manager sessions (Access.PLATFORM_TOOLS) run with --include-default-customizations=false,
+    # strict antigravity-cli/settings.json, no --add-dir, and strict MCP-only ACP permission gating.
+    launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     auth_kinds = frozenset({AuthKind.OAUTH})
@@ -463,6 +543,12 @@ class AgyRuntime(RuntimeAdapter):
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
         if launch.no_tools:
             return ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
+        if launch.platform_tools_only:
+            from ..agent_settings import AgentType
+
+            if launch.role is not AgentType.MANAGER:
+                raise RuntimeUnsupported("Agy restricts only a Manager session to platform tools")
+            return ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
         return ["acp", *ARGV_TAIL]
 
     def environment(self, launch: Launch) -> dict[str, str]:
@@ -477,18 +563,23 @@ class AgyRuntime(RuntimeAdapter):
         """Deterministic logical command for an Agy ACP resident session (Manager, Planner, or task Manager).
 
         Enforces provider binding, rejects no-tools/explore/consult launches on the resident path,
-        passes ``--read-only`` for read-only resident sessions, and enforces ``workspace_hooks_refusal``
-        before any session directory is written.
+        passes ``--platform-tools-only`` (Manager only, no ``--add-dir``) or ``--read-only`` as needed,
+        and enforces ``workspace_hooks_refusal`` before any session directory is written.
         """
+        from ..agent_settings import AgentType
+
         if launch.no_tools:
             raise RuntimeUnsupported("Agy resident sessions require tools")
         if launch.explore or launch.consult:
             raise RuntimeUnsupported("Agy explore and consult runs do not use resident sessions")
+        if launch.platform_tools_only and launch.role is not AgentType.MANAGER:
+            raise RuntimeUnsupported("Agy restricts only a Manager session to platform tools")
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
-        refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
+        directories = ([] if launch.platform_tools_only
+                       else list(dict.fromkeys([*launch.knowledge.add_dirs, *launch.read_dirs])))
+        refusal = workspace_hooks_refusal([cwd, *directories])
         if refusal is not None:
             raise refusal
-        directories = list(dict.fromkeys([*launch.knowledge.add_dirs, *launch.read_dirs]))
         return [
             executable,
             "acp",
@@ -498,6 +589,7 @@ class AgyRuntime(RuntimeAdapter):
             *(["--model", launch.model] if launch.model else []),
             *(["--mcp-config", str(launch.library.mcp_config)] if launch.library.mcp_config else []),
             *(arg for directory in directories for arg in ("--add-dir", directory)),
+            *(["--platform-tools-only"] if launch.platform_tools_only else []),
             *(["--read-only"] if launch.read_only else []),
             *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
         ]
@@ -509,6 +601,8 @@ class AgyRuntime(RuntimeAdapter):
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
         """``agy acp --gemini-dir <private> --log-file <private>/cli.log ...``; the prompt, the model, the servers and
         the directories travel over ACP, not on the command line."""
+        if launch.platform_tools_only:
+            raise RuntimeUnsupported("Agy restricts only a resident Manager session to platform tools")
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
         refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
         if refusal is not None:
@@ -647,6 +741,11 @@ class AgyRuntime(RuntimeAdapter):
         path = Path(cwd).absolute() / "AGENTS.md"
         return (InstructionFile(path),) if path.is_file() else ()
 
+    def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
+        if "--platform-tools-only" in command:
+            return []
+        return super().given_instructions(cwd, command)
+
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         from ..agent_settings import AgentType
 
@@ -655,9 +754,10 @@ class AgyRuntime(RuntimeAdapter):
         gemini_dir = ("private (per session)"
                       if launch.role in (AgentType.MANAGER, AgentType.PLANNER, AgentType.TASK_MANAGER)
                       else "private (per run)")
+        directories = 0 if launch.platform_tools_only else len([*launch.knowledge.add_dirs, *launch.read_dirs])
         return {"agy": {"gemini_dir": gemini_dir, "login": "operator keychain through HOME",
                         "mcp_servers": [server["name"] for server in passed], "skipped": skipped,
-                        "directories": len([*launch.knowledge.add_dirs, *launch.read_dirs])}}
+                        "directories": directories}}
 
     def loaded_sources(self, launch: Launch):
         from . import LoadedSources
