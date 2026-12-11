@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -74,7 +75,7 @@ def token_file(tmp_path: Path) -> Path:
 @pytest.fixture
 def config(fake: Fake, token_file: Path) -> vault.VaultConfig:
     return vault.check_config({"backend": "obs-srv", "obs_srv_scope": "whole_vault", "obs_srv_url": fake.url + "/", "obs_srv_token_file": str(token_file),
-                               "writable": ["codex-mem/"], "rules_file": "codex-mem/AGENTS.md"})
+                               "writable": ["codex-mem/"], "generated_folders": ["codex-mem/"], "rules_file": "codex-mem/AGENTS.md"})
 
 
 def error(status: int, code: str, message: str = "nope") -> tuple[int, dict]:
@@ -125,7 +126,7 @@ def test_search_keeps_limit_and_query_validation(config: vault.VaultConfig, fake
             asyncio.run(vault.search(config, query, limit))
         assert caught.value.code is ErrorCode.INVALID
     with pytest.raises(OpError, match="under"):
-        asyncio.run(vault.search(config, "x", 5, under=["codex-mem"]))
+        asyncio.run(vault.search(config, "x", 5, under="codex-mem"))
     assert fake.requests == []
     asyncio.run(vault.search(config, "x"))
     assert fake.requests[0]["body"]["limit"] == vault.SEARCH_DEFAULT_LIMIT
@@ -154,7 +155,7 @@ def test_read_small_note_and_invalid_path(config: vault.VaultConfig, fake: Fake)
 
 def write(config: vault.VaultConfig, path: str = "codex-mem/new.md", content: str = "new note",
           expected: str | None = None, reason: str = "add a note") -> dict:
-    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="t1", who="planner"))
+    return asyncio.run(vault.write(config, path, content, expected, reason, task_id="t1", who="planner", attended=True))
 
 
 def test_write_creates_with_an_empty_expected_hash(config: vault.VaultConfig, fake: Fake) -> None:
@@ -163,7 +164,7 @@ def test_write_creates_with_an_empty_expected_hash(config: vault.VaultConfig, fa
     result = write(config)
     assert fake.requests == [{"route": "/v1/apply", "auth": f"Bearer {TOKEN}", "body": {
         "ops": [{"op": "write", "path": "codex-mem/new.md", "content": "new note", "sha256": ""}],
-        "reason": "add a note"}}]
+        "reason": "looper: t1 planner: add a note"}}]
     assert result == {"path": "codex-mem/new.md", "sha256": "9" * 64, "bytes": 8, "commit": "c0ffee"}
 
 
@@ -266,6 +267,8 @@ def test_tools_run_through_the_same_dispatch_and_skip_local_git(config: vault.Va
     fake.respond = lambda route, body: (200, {"commit": "abcdef0123456789", "results": [{"op": "write", "path": "x",
                                                                                             "sha256": "5" * 64}]})
     usage = vault_ops.VaultUsage()
+    # A role write on obs-srv is unattended, so it has to name a registered folder. The dispatch itself is unchanged.
+    config = replace(config, generated=("codex-mem",))
     call = {"path": "codex-mem/n.md", "content": "text", "reason": "why"}
     result = asyncio.run(vault_ops.run_tool(config, vault_ops.WRITE, call, task_id="t", who="planner", worker="w",
                                             usage=usage))
@@ -394,7 +397,7 @@ def test_no_vault_header_unless_a_vault_is_set(config: vault.VaultConfig, fake: 
     asyncio.run(vault.read(named, "a.md"))
     write_ok = {"commit": None, "results": [{"op": "write", "path": "codex-mem/n.md", "sha256": "8" * 64}]}
     fake.respond = lambda route, body: (200, write_ok)
-    asyncio.run(vault.write(named, "codex-mem/n.md", "t", None, "why", task_id="t1", who="planner"))
+    asyncio.run(vault.write(named, "codex-mem/n.md", "t", None, "why", task_id="t1", who="planner", attended=True))
     assert fake.vault_headers[1:] == ["work", "work", "work"]
 
 
@@ -502,3 +505,35 @@ def test_a_conversation_cannot_carry_the_token_but_the_api_can(stored: dict[str,
     assert TOKEN not in str(caught.value)
     api = Call({"action": "knowledge_vault", "knowledge_vault": body}, Turn(channel=API_CHANNEL, chat=None), None)
     assert asyncio.run(ops_settings._vault_values(api))["obs_srv_token"] == TOKEN
+
+
+def test_search_under_narrows_by_space_on_the_server_and_by_folder_here(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (200, {"total": 4, "hits": [
+        {"path": "codex-mem/a/x.md", "matched_terms": 1, "snippet": "a"},
+        {"path": "codex-mem/ab/y.md", "matched_terms": 1, "snippet": "b"},
+        {"path": "codex-mem/c.md", "matched_terms": 1, "snippet": "c"},
+        {"path": "codex-mem-other/d.md", "matched_terms": 1, "snippet": "d"}]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a", "codex-mem/c.md"]))
+    assert [r["path"] for r in found["results"]] == ["codex-mem/a/x.md", "codex-mem/c.md"]
+    assert not found["truncated"] and found["matches"] == 2
+    body = fake.requests[0]["body"]
+    assert body["limit"] == 200 and body["spaces"] == ["codex-mem"]
+
+
+def test_search_under_says_when_the_server_cut_its_hits_short(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (200, {"total": 900, "hits": [
+        {"path": f"codex-mem/a/{n}.md", "matched_terms": 1, "snippet": ""} for n in range(200)]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a"]))
+    assert len(found["results"]) == 5 and found["truncated"]
+    fake.respond = lambda route, body: (200, {"total": 900, "hits": [
+        {"path": f"mine/{n}.md", "matched_terms": 1, "snippet": ""} for n in range(200)]})
+    found = asyncio.run(vault.search(config, "x", 5, under=["codex-mem/a"]))
+    assert found["results"] == [] and found["truncated"]  # the folder's notes may be among the 700 not returned
+
+
+def test_search_under_a_folder_in_no_space_finds_nothing(config: vault.VaultConfig, fake: Fake) -> None:
+    fake.respond = lambda route, body: (400, {"error": {"code": "bad_request", "message": 'unknown space "mem"'}})
+    found = asyncio.run(vault.search(config, "x", 5, under=["mem/prefs"]))
+    assert found["results"] == [] and not found["truncated"]
+    with pytest.raises(OpError):  # without a folder filter the same refusal is an error
+        asyncio.run(vault.search(config, "x", 5))

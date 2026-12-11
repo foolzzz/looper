@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -88,7 +89,21 @@ NO_TOOLS_AUDIT = "looper_request_audit"
 # path of whatever the checked installation starts.
 _TOOL_LESS_UNSET_ENV = ("SSH_AUTH_SOCK", "GIT_SSH_COMMAND", "PYTHONPATH")
 DSH_MAX_OUTPUT_TOKENS = 256_000  # DSH's own per-request output default
+DSH_SESSION_MAX_OUTPUT_TOKENS = 32_000  # fallback ceiling when context_window is unknown
 NO_TOOLS_MIN_OUTPUT_TOKENS = 1024
+
+
+def session_max_output_tokens(context_window: int | None) -> int:
+    """Output token ceiling for multi-turn DSH sessions so ``compaction-basic`` keeps a positive message budget.
+
+    Only caps below ``DSH_MAX_OUTPUT_TOKENS`` when ``context_window`` requires headroom; models with
+    a 1M+ context window preserve the full ``DSH_MAX_OUTPUT_TOKENS`` output ceiling.
+    """
+    if not context_window:
+        return DSH_SESSION_MAX_OUTPUT_TOKENS
+    if context_window >= 1_000_000:
+        return DSH_MAX_OUTPUT_TOKENS
+    return max(NO_TOOLS_MIN_OUTPUT_TOKENS, min(DSH_MAX_OUTPUT_TOKENS, context_window // 4))
 # The private paths and provider overlay are authoritative, even over explicit settings/provider env.
 _DIRECTORY_VARS = frozenset({
     "HOME", *child_env.RUNTIMES,
@@ -102,6 +117,20 @@ _USAGE_FIELDS = {"input_tokens": "inputTokens", "output_tokens": "outputTokens",
 
 def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _no_tools_secrets(launch: Launch | None) -> tuple[str, ...]:
+    """The provider key a tool-less stream must scrub. A launch with tools is left alone."""
+    if launch is None or not launch.no_tools:
+        return ()
+    key = launch.profile.provider.api_key
+    return (key,) if isinstance(key, str) and key else ()
+
+
+def _tool_less_node_options() -> str:
+    """The only Node option of a tool-less run: read the inherited key before the application loads."""
+    preload = Path(__file__).with_name("dsh_key_fd.cjs").resolve()
+    return "--require " + shlex.quote(str(preload))
 
 
 @dataclass
@@ -121,6 +150,7 @@ class DshStream:
     require_session: bool = False
     root_only: bool = False  # Only for a consult or tool-less run launched with auxiliary model calls disabled.
     no_tools: bool = False  # A tool-less run: any tool call is an error, whatever the configuration did.
+    secrets: tuple[str, ...] = ()  # Tool-less provider keys. Empty leaves every event byte-identical.
     usage: Usage = field(default_factory=Usage, init=False)
     _steps: set[tuple[int, int]] = field(default_factory=set, init=False)
     _open_steps: set[tuple[int, int] | None] = field(default_factory=set, init=False)
@@ -185,20 +215,44 @@ class DshStream:
     def _bounded(self, text: str) -> str:
         return text.encode("utf-8", errors="replace")[:self._DIAGNOSTIC_BYTES].decode("utf-8", errors="ignore")
 
+    def _redact(self, text: str) -> str:
+        """Scrub before the text is stored or yielded. No secret leaves the text unchanged."""
+        if not self.secrets or not text:
+            return text
+        from ..secret_text import scrub_text
+
+        return scrub_text(text, self.secrets)
+
+    def _redact_value(self, value: dict[str, Any]) -> dict[str, Any]:
+        if not self.secrets:
+            return value
+        from ..secret_text import scrub_value
+
+        scrubbed = scrub_value(value, self.secrets)
+        return scrubbed if isinstance(scrubbed, dict) else value
+
     def _error(self, message: str) -> None:
         self._startup_rejected = False
         if len(self._errors) < self._DIAGNOSTIC_LIMIT:
-            self._errors.append(self._bounded(message))
+            self._errors.append(self._bounded(self._redact(message)))
 
     def _diagnostic(self, raw: Mapping[str, Any], *, limited: bool = False) -> list[dict[str, Any]]:
         if limited:
             if self._diagnostics >= self._DIAGNOSTIC_LIMIT:
                 return []
             self._diagnostics += 1
-        text = json.dumps(raw, ensure_ascii=False)
+        # No secret: the historical dumps-then-bound path, byte for byte. A secret is removed from the
+        # structured value, including object keys, and only then serialized and truncated.
+        if self.secrets:
+            body = self._redact_value(dict(raw))
+            text = json.dumps(body, ensure_ascii=False)
+            event_type = self._redact(str(raw.get("type")))[:64]
+        else:
+            text = json.dumps(raw, ensure_ascii=False)
+            event_type = str(raw.get("type"))[:64]
         preview = self._bounded(text)
         return [{"type": "system", "subtype": "dsh_event", **self._base(),
-                 "event_type": str(raw.get("type"))[:64], "event": preview,
+                 "event_type": event_type, "event": preview,
                  "truncated": raw.get("truncated") is True or preview != text}]
 
     def _assistant(self, block: dict[str, Any], flags: dict[str, Any]) -> list[dict[str, Any]]:
@@ -264,7 +318,8 @@ class DshStream:
                 self._reason = None
             elif phase == "turn_end":
                 reason = raw.get("reason")
-                self._reason = dict(reason) if isinstance(reason, Mapping) else None
+                copied = dict(reason) if isinstance(reason, Mapping) else None
+                self._reason = self._redact_value(copied) if copied is not None else None
             elif phase == "step_start":
                 key = self._step_key(raw)
                 if key not in self._steps:
@@ -367,6 +422,7 @@ class DshRuntime(RuntimeAdapter):
     protocols = frozenset({ApiProtocol.ANTHROPIC_MESSAGES})
     auth_kinds = frozenset({AuthKind.API_KEY})
     effort_levels = EFFORT_LEVELS
+    default_probe_url = DEFAULT_BASE_URL
     supports_plugins = True
     isolation_id = HOME_LAYOUT_ID
     provider_env_owned = frozenset({KEY_ENV, *_DIRECTORY_VARS})
@@ -378,6 +434,10 @@ class DshRuntime(RuntimeAdapter):
     replaces_prompt_without_tools = True
     cache_writes_untimed = True
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
+    # CLI mode requires the Looper stdio MCP bridge for manager/planner roles, so it cannot build
+    # bridge-free side runs (EMPTY_LIBRARY); DshRunnerRuntime overrides this to True.
+    can_side_run = False
 
     def capabilities_for(self, version: str | None) -> frozenset[Capability]:
         return self.capabilities if version == SUPPORTED_VERSION else frozenset()
@@ -583,7 +643,8 @@ class DshRuntime(RuntimeAdapter):
         assert process.stdout is not None
         return DshStream(model=model, process=process, require_session=True,
                          root_only=launch is not None and _root_only(launch),
-                         no_tools=launch is not None and launch.no_tools).events(process.stdout)
+                         no_tools=launch is not None and launch.no_tools,
+                         secrets=_no_tools_secrets(launch)).events(process.stdout)
 
     def tool_summary(self, tool_name: str, tool_input: dict[str, Any]) -> str:
         # Headless may report malformed tool input as a string; never let activity rendering kill the run.
@@ -621,10 +682,23 @@ class DshRuntime(RuntimeAdapter):
         return None
 
     def failure_signal(self, result_event: dict[str, Any] | None, evidence: Evidence) -> Failure | None:
-        from ..failures import Failure, FailureCause
+        from ..failures import CONTEXT_OVERFLOW_RE, Failure, FailureCause, Signal
 
-        if result_event is not None and result_event.get("is_error") is True and self.rate_limited(result_event):
+        if result_event is None or result_event.get("is_error") is not True:
+            return None
+        runner = result_event.get("runner")
+        if isinstance(runner, dict) and runner.get("error_kind") == "CONTEXT_OVERFLOW":
+            return Failure(FailureCause.CONTEXT)
+        stop_error = self._stop_error(result_event)
+        if stop_error.get("code") == "CONTEXT_WINDOW_EXCEEDED":
+            return Failure(FailureCause.CONTEXT)
+        if self.rate_limited(result_event):
             return Failure(FailureCause.RATE_LIMIT)
+        texts = [*(str(e) for e in result_event.get("errors") or () if e)]
+        if isinstance(stop_error.get("message"), str) and stop_error["message"]:
+            texts.append(stop_error["message"])
+        if any(CONTEXT_OVERFLOW_RE.search(text) for text in texts):
+            return Failure(FailureCause.CONTEXT, Signal.TEXT)
         return None
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
@@ -791,7 +865,8 @@ class DshChannel:
 
     def __init__(self, runtime: DshRuntime, process: asyncio.subprocess.Process, *, launch: Launch) -> None:
         self._runtime, self._process = runtime, process
-        self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools)
+        self._stream = DshStream(model=launch.model, root_only=_root_only(launch), no_tools=launch.no_tools,
+                                 secrets=_no_tools_secrets(launch))
         self._spend = RunSpend(launch.price, launch.model, launch.max_budget_usd)
         self._session_lock = None
 
@@ -863,7 +938,7 @@ class DshChannel:
 
 
 def _web_search(launch: Launch) -> bool:
-    if launch.explore:
+    if launch.no_web:
         return False
     search = dict(launch.env).get("DSH_ALLOW_WEB_SEARCH", "false")
     if search not in ("true", "false"):
@@ -1019,12 +1094,14 @@ def _launch_patch(launch: Launch, cwd: str | Path) -> list[dict[str, Any]]:
     config = {
         "agent-default-model": {"provider": policy.route, "model": policy.model},
         "llm-deepseek": {"apiKeyEnv": KEY_ENV, "baseURL": policy.base_url, "reasoningEffort": policy.effort,
-                         "models": [{"id": policy.model, **({"contextWindow": window} if window else {})}]},
+                         "models": [{"id": policy.model,
+                                     **({"contextWindow": window} if window else {}),
+                                     **({} if launch.no_tools else {"maxTokens": session_max_output_tokens(window)})}]},
         "sandbox-policy": {"mode": "danger-full-access", "workspaceRoot": str(Path(cwd).absolute())},
         "approval": {"policy": "never"},
         "skill-filesystem": {"includeDefaultRoots": False, "customSkillDirs": list(catalog.skill_dirs), "watch": False},
         "session-telemetry-otel": {"mode": "DISABLED"},
-        "tool-web": {"fetch": not launch.explore, "search": search, "searchTimeoutMs": 60000, "fetchTimeoutMs": 30000,
+        "tool-web": {"fetch": not launch.no_web, "search": search, "searchTimeoutMs": 60000, "fetchTimeoutMs": 30000,
                      "fetchMaxOutputChars": 200000, "searchMaxQueries": 4, "searchMaxResults": 8},
         "compaction-basic": {"auto": True, "thresholdRatio": .8, "headroomTokens": 65536,
                              "retainRatio": .16, "maxTokens": 65536, "compactionRetries": 1,
@@ -1350,7 +1427,7 @@ def mcp_config(library: AgentLibrary, *, role: str | None = None, read_only: boo
     The required runner owns all entries, so there is no second, optional platform MCP activation.
     """
     role = role or library.role
-    bridge_required = role not in (None, "worker", "reviewer")
+    bridge_required = role not in (None, "worker", "reviewer", "explorer")
     if not library.mcp_config:
         # ConsultService intentionally resumes with no library or expired source-run token.
         # Workers and reviewers have no platform tools when both room and vault are off.
@@ -1451,11 +1528,22 @@ def _launch_environment(launch: Launch) -> dict[str, str]:
     _web_search(launch)
     binding = bind_provider(launch.profile.provider, launch.model, launch.effort)
     visible = _external_environment({**child_env.inherited(), **dict(launch.env)})
+    binding_env = dict(binding.env)
     if launch.no_tools:
-        visible = {k: v for k, v in visible.items() if k not in _TOOL_LESS_UNSET_ENV}
+        # One guard for every tool-less launch, CLI and runner. The key is not an environment variable;
+        # Node's own options cannot name anything except the preload that reads the inherited descriptor.
+        visible = {name: value for name, value in visible.items()
+                   if name not in _TOOL_LESS_UNSET_ENV and name not in (KEY_ENV, "NODE_OPTIONS")}
+        binding_env.pop(KEY_ENV, None)
+        binding_env.pop("NODE_OPTIONS", None)
     mcp = _mcp(launch)
-    return {**{k: v for k, v in visible.items() if k not in binding.unset}, **dict(binding.env),
-            **(mcp.env if mcp else {})}
+    env = {**{name: value for name, value in visible.items() if name not in binding.unset}, **binding_env,
+           **(mcp.env if mcp else {})}
+    if launch.no_tools:
+        env.pop(KEY_ENV, None)
+        env.pop("NODE_OPTIONS", None)
+        env["NODE_OPTIONS"] = _tool_less_node_options()
+    return env
 
 
 def _private_dir(directory: Path, *, root: Path) -> None:
@@ -1578,7 +1666,11 @@ def validate_provider(provider: ProviderSpec, model: str, effort: str | None = N
     if not model.strip():
         raise RuntimeUnsupported("DSH requires a model id")
     if effort not in (None, "", *EFFORT_LEVELS):
-        raise RuntimeUnsupported("DSH effort must be off, low, high or max, or empty for high")
+        raise RuntimeUnsupported(
+            "DSH effort must be off, low, high or max, or empty for high "
+            "(max is the highest tier; medium and xhigh are not supported)",
+            field="effort",
+        )
     try:
         _base_url(provider.base_url)
     except RegistryError as exc:

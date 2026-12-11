@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from tests.time_scale_support import time_scale
+
 DSN = os.environ.get("LOOPER_TEST_DATABASE_URL")
 # Switches whose missing row is on. Tests that pin another feature's catalog store explicit false.
 MESSAGE_SWITCHES_DEFAULT_ON = ("leads.enabled", "intents.enabled", "intents.on_request.enabled")
@@ -83,7 +85,7 @@ def fresh_database_without_recording(admin_url: str) -> Iterator[tuple[str, floa
     from looper.db.connection import ensure_schema
 
     async def configure(url: str) -> None:
-        conn = await asyncpg.connect(url, timeout=10, command_timeout=30)
+        conn = await asyncpg.connect(url, timeout=10 * time_scale(), command_timeout=30 * time_scale())
         try:
             await ensure_schema(conn)
             await conn.execute("INSERT INTO system_settings (key, value) VALUES ('llmrec.enabled', 'false')")
@@ -129,7 +131,7 @@ async def fresh_connection(*, command_timeout: float = 15) -> AsyncIterator[Any]
     """A direct connection in a fresh schema, for migration and constraint tests."""
     import asyncpg
 
-    conn = await asyncpg.connect(DSN, command_timeout=command_timeout)
+    conn = await asyncpg.connect(DSN, command_timeout=command_timeout * time_scale())
     schema = f"looper_test_{uuid.uuid4().hex}"
     await conn.execute(f'CREATE SCHEMA "{schema}"')
     await conn.execute(f'SET search_path TO "{schema}"')
@@ -177,41 +179,74 @@ async def _bounded(awaitable: Awaitable[Any], timeout: float | None, *, phase: s
     raise TimeoutError(f"{phase} exceeded {timeout:g}s")
 
 
+def _template_enabled() -> bool:
+    """Whether schemas are copied from the worker's template: not when a test replaced ``ensure_schema`` or the
+    switch is off."""
+    from looper.db import connection
+
+    ensure = connection.ensure_schema
+    return not (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0"
+                or getattr(ensure, "__module__", None) != connection.__name__ or not asyncio.iscoroutinefunction(ensure))
+
+
 async def _copy_template(pool: Any) -> bool:
     """Fill the new schema from the worker's template. False when this run must use the migrations."""
+    from tests import schema_template
+
+    return _template_enabled() and await schema_template.populate(pool, DSN)
+
+
+@asynccontextmanager
+async def reused_schema(*, max_size: int = 3) -> AsyncIterator[Any]:
+    """A pool on the worker's one schema, emptied back to the migrated template before the test and kept after it.
+
+    Creating and dropping a schema per test is what bloats the catalog (see ``tests/schema_template.py``). A test
+    that changes the schema with DDL does not break the next one: the schema is rebuilt when its structure differs
+    from the template's. Where the template cannot be copied this is a fresh migrated schema, dropped afterwards.
+    """
     from looper.db import connection
     from tests import schema_template
 
-    ensure = connection.ensure_schema
-    if (os.environ.get("LOOPER_TEST_SCHEMA_TEMPLATE") == "0" or getattr(ensure, "__module__", None) != connection.__name__
-            or not asyncio.iscoroutinefunction(ensure)):
-        return False
-    return await schema_template.populate(pool, DSN)
+    pool = await schema_template.reuse(DSN, max_size) if _template_enabled() else None
+    if pool is None:
+        async with fresh_schema(max_size=max_size) as pool:
+            await connection.ensure_schema(pool)
+            yield pool
+        return
+    try:
+        yield pool
+    finally:
+        await pool.close()
 
 
 def run_db(
     test: Callable[[Any], Awaitable[None]], monkeypatch: pytest.MonkeyPatch | None = None, *,
     before: str | Callable[[Any], Awaitable[None]] | None = None, setup: Callable[[Any], Awaitable[None]] | None = None,
-    timeout: float | None = None, max_size: int = 3, migrate: bool = False,
+    timeout: float | None = None, max_size: int = 3, migrate: bool = False, fresh: bool = False,
 ) -> None:
-    """Run ``test(pool)`` on a new, migrated schema. With ``monkeypatch`` the pool is also the server's pool.
+    """Run ``test(pool)`` on a migrated schema that holds only the template's rows. With ``monkeypatch`` the pool is
+    also the server's pool.
 
-    The schema is a copy of one the migrations built once for this worker (``tests/schema_template.py``). ``migrate``
-    runs ``ensure_schema`` into the new schema instead, for a test that is about the migration itself; so does a
-    ``before`` (the migration then meets a database that already has tables), a replaced ``ensure_schema``, and
-    ``LOOPER_TEST_SCHEMA_TEMPLATE=0``.
+    By default the schema is the worker's one reused schema, emptied before the test (``reused_schema``). A test that
+    needs a schema of its own says so: ``fresh=True`` for a new copy of the template (the test alters the schema
+    itself, or looks at what the schema's creation leaves), ``migrate=True`` to run ``ensure_schema`` into a new schema
+    (the test is about the migration itself). A ``before`` (the migration then meets a database that already has
+    tables), a replaced ``ensure_schema`` and ``LOOPER_TEST_SCHEMA_TEMPLATE=0`` also give a schema of its own.
 
     ``before`` (SQL, or a coroutine function of the pool) runs ahead of the migration, ``setup(pool)`` after it and
     ahead of the test. ``timeout`` bounds ``setup`` and the test body only. Opening the schema, ``before``, and
-    ``ensure_schema`` share a 30s budget, and dropping the schema has its own 30s budget. A timeout names the phase,
-    so a slow migration is schema setup and a slow body is still the test.
+    ``ensure_schema`` share a 30s base budget (scaled by ``LOOPER_TEST_TIME_SCALE``), and dropping the schema has its
+    own 30s base budget. A timeout names the phase, so a slow migration is schema setup and a slow body is still the
+    test.
     """
     if not DSN:
         pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
     from looper.db import connection
 
+    reuse = not (migrate or fresh or before) and _template_enabled()
+
     async def _main() -> None:
-        schema = fresh_schema(max_size=max_size)
+        schema = reused_schema(max_size=max_size) if reuse else fresh_schema(max_size=max_size)
         entered = False
 
         async def open_schema():
@@ -222,12 +257,12 @@ def run_db(
                 await before(pool)
             elif before:
                 await pool.execute(before)
-            if migrate or before or not await _copy_template(pool):
+            if not reuse and (migrate or before or not await _copy_template(pool)):
                 await connection.ensure_schema(pool)
             return pool
 
         try:
-            pool = await _bounded(open_schema(), SCHEMA_PHASE_TIMEOUT, phase="schema setup")
+            pool = await _bounded(open_schema(), SCHEMA_PHASE_TIMEOUT * time_scale(), phase="schema setup")
 
             async def exercise() -> None:
                 if monkeypatch is not None:
@@ -236,10 +271,11 @@ def run_db(
                     await setup(pool)
                 await test(pool)
 
-            await _bounded(exercise(), timeout, phase="test body")
+            await _bounded(exercise(), None if timeout is None else timeout * time_scale(), phase="test body")
         finally:
             if entered:
-                await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT, phase="schema teardown")
+                await _bounded(schema.__aexit__(None, None, None), SCHEMA_PHASE_TIMEOUT * time_scale(),
+                               phase="schema teardown")
 
     asyncio.run(_main())
 
@@ -313,7 +349,7 @@ async def dropped_tables(conn: Any, *tables: str) -> AsyncIterator[None]:
 async def until(check: Callable[[], Any], what: str = "the condition", timeout: float = 15.0) -> None:
     """Wait until ``check()`` holds, looking every 10 ms; fail after ``timeout`` seconds."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + timeout * time_scale()
     while not check():
         assert loop.time() < deadline, f"timed out waiting for {what}"
         await asyncio.sleep(0.01)
@@ -360,7 +396,7 @@ async def v1_api(tmp_path, pool):
     server._client_ops = ClientOps(Platform(bus=bus, task_router=router, runtime_root=tmp_path))
     await server.start()
     try:
-        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}", timeout=10,
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{server._port}", timeout=10 * time_scale(),
                                      limits=httpx.Limits(max_keepalive_connections=0)) as transport:
             async def call(action, body=None, *, client=False):
                 path = action if action.startswith("/") else "/api/v1/" + action.replace(".", "/")

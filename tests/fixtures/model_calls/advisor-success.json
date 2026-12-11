@@ -1002,6 +1002,9 @@
             "source": "builtin"
           },
           "model_reported": "claude-sonnet-5-5",
+          "models_reported": [
+            "claude-sonnet-5-5"
+          ],
           "pricing": {
             "builtin_prices_as_of": "2026-10-14",
             "cost_source": "runtime",
@@ -1134,6 +1137,9 @@
             "source": "builtin"
           },
           "model_reported": "claude-fable-5-2",
+          "models_reported": [
+            "claude-fable-5-2"
+          ],
           "pricing": {
             "builtin_prices_as_of": "2026-10-14",
             "cost_source": "runtime",

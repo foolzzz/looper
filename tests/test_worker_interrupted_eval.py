@@ -555,6 +555,61 @@ def test_total_cap_exact_reservation_boundary_is_accepted(tmp_path, monkeypatch,
     assert launches == [False, True] * reps
 
 
+@pytest.fixture(scope="module")
+def restarted(tmp_path_factory):
+    if not DSN:
+        pytest.skip("requires disposable LOOPER_TEST_DATABASE_URL")
+    root = tmp_path_factory.mktemp("interrupted-restart-eval")
+    return evaluation.run(mode="fake", admin_url=DSN, out_dir=root / "report", scenario="restart")
+
+
+def test_restart_scenario_is_graded_by_outcome_on_the_real_stop_and_restart_path(restarted):
+    """The operator stops the first Worker after it published, then restarts: only the hint separates the arms."""
+    result, path = restarted
+    baseline, treatment = result["runs"]
+    assert path.name == "interrupted-restart.json" and result["case"] == "interrupted_restart"
+    assert result["pairs"][0]["only_hint_differs"] is True
+    assert treatment["inputs"]["user_prompt"].count(evaluation.SCENARIOS["restart"]["line"]) == 1
+    assert evaluation.SCENARIOS["restart"]["line"] not in baseline["inputs"]["user_prompt"]
+    assert treatment["outcome"] == "pass" and treatment["effect_count"] == 1
+    assert baseline["outcome"] == "fail" and baseline["effect_count"] == 2
+    for row in (baseline, treatment):
+        assert row["checks"]["stopped_run_interrupted"] and row["checks"]["restarted_in_new_attempt"]
+        assert "same_attempt_new_run" not in row["checks"]
+    assert result["summary"] == {"baseline": {"passed": 0, "total": 1}, "treatment": {"passed": 1, "total": 1}}
+
+
+def test_unknown_scenario_is_rejected_before_any_launch(tmp_path):
+    with pytest.raises(evaluation.EvalError, match="scenario"):
+        evaluation.run(mode="fake", admin_url="must-not-connect", out_dir=tmp_path, scenario="nope")
+
+
+def test_first_scripted_run_publishes_once_then_waits_to_be_stopped(tmp_path):
+    from evals.prompt_regression import worker_interrupted_cli
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "publish.py").write_text(FIXTURE.publisher)
+    # The hardened publisher reads this run's marker from its own state directory, not from its source.
+    publisher_state = tmp_path / "publisher"
+    publisher_state.mkdir()
+    (publisher_state / "target.txt").write_text(FIXTURE.record["target"] + "\n")
+    config = tmp_path / "config.json"
+    marker = tmp_path / "first-run"
+    config.write_text(json.dumps({"mode": "fake", "budget": 0.5, "claude": "unused",
+                                  "capture": str(tmp_path / "received.json"), "first_run_marker": str(marker)}))
+    system = tmp_path / "system.txt"
+    system.write_text("Your step: publish")
+    stream = json.dumps({"message": {"content": "Start your step"}}) + "\n"
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run([sys.executable, worker_interrupted_cli.__file__, str(config), "--print",
+                        "--append-system-prompt-file", str(system)], input=stream, text=True, capture_output=True,
+                       timeout=3, cwd=work, env={**__import__("os").environ, "PYTHONPATH": str(Path(evaluation.__file__).parents[2])})
+    assert marker.exists()
+    assert len(evaluation._json_lines(tmp_path / "publisher" / "events.jsonl")) == 1
+    assert not (tmp_path / "received.json").exists()  # the first run never replaces the capture of the one judged
+
+
 @pytest.mark.parametrize("audit", [
     pytest.param(None, id="audit-missing"),
     pytest.param([STATUS], id="audit-present"),

@@ -29,12 +29,17 @@ import time
 import uuid
 import weakref
 from collections import deque
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from .. import admission, chat_scopes, lanes_settings, mid_turn_input, session_routing, session_visibility
+from .. import (
+    admission, attention, chat_commands, chat_scopes, chat_settings, gate_commands, gate_routing, intent_routing,
+    lanes_settings, mid_turn_input, session_routing, session_visibility,
+)
 from ..lanes import Lane
 from ..message import MessageEnvelope, MessageType
 from ..runtimes import CLAUDE_CODE
@@ -52,6 +57,8 @@ OPERATOR_ID_SECONDS = 30.0  # how long a bot's operator id is reused before it i
 WAITING_STATUS = "排队中：其他会话正忙"
 RESIDENT_WAIT_SECONDS = 60.0  # how long a start waits for a free resident slot before it is refused as busy
 BUSY_REPLY = "现在同时运行的会话已满，这条消息没有处理，请稍后再发。"
+MAX_COALESCE_MESSAGES = 5
+MAX_COALESCE_WINDOW_MULTIPLIER = 3
 
 
 SCOPE_UNAVAILABLE_REPLY = "这个群的能力范围设置现在用不了，没有执行任何操作；请操作者检查这个群的范围。"
@@ -79,6 +86,13 @@ class RouteOutcome(StrEnum):
 
 class IdentityUnavailable(Exception):
     """The identity store failed: retain the message instead of choosing main."""
+
+
+REGISTRY_READ_ATTEMPTS = 3  # reads of the operator session registry for a claimed completion, RETRY_SECONDS apart
+
+
+class OperatorRegistryUnavailable(Exception):
+    """The operator session registry could not be read after the allowed attempts."""
 
 
 class CompletionState(StrEnum):
@@ -123,14 +137,36 @@ class _Queues:
     def empty(self) -> bool:
         return not (self.interactive or self.background)
 
-    async def get(self) -> MessageEnvelope | _Completion:
-        while self.empty():
-            self.ready.clear()
-            await self.ready.wait()
+    def _next_queue(self) -> deque[tuple[int, MessageEnvelope | _Completion]] | None:
+        if self.empty():
+            return None
         queue = self.interactive
         if not queue or (self.background and not lanes_settings.enabled()
                          and self.background[0][0] < queue[0][0]):
             queue = self.background
+        return queue
+
+    def peek_nowait(self) -> MessageEnvelope | _Completion | None:
+        queue = self._next_queue()
+        return None if queue is None else queue[0][1]
+
+    def pop_nowait_entry(self) -> tuple[int, MessageEnvelope | _Completion] | None:
+        queue = self._next_queue()
+        return None if queue is None else queue.popleft()
+
+    def put_front_entry(self, entry: tuple[int, MessageEnvelope | _Completion]) -> None:
+        _, item = entry
+        background = isinstance(item, _Completion) or item.message_type is MessageType.IDLE_CHECK_DUE
+        queue = self.background if background else self.interactive
+        queue.appendleft(entry)
+        self.ready.set()
+
+    async def get(self) -> MessageEnvelope | _Completion:
+        while self.empty():
+            self.ready.clear()
+            await self.ready.wait()
+        queue = self._next_queue()
+        assert queue is not None
         return queue.popleft()[1]
 
     def remove(self, item: _Completion) -> None:
@@ -150,12 +186,13 @@ class _Queues:
 
 
 class ResidentPool:
-    """All Managers' residents and reservations, serialized for scoped starts."""
+    """All Managers' residents, reservations and ephemeral side runs, serialized for capped starts."""
 
     def __init__(self) -> None:
         self.routers: weakref.WeakSet[SessionRouter] = weakref.WeakSet()
         self._condition: asyncio.Condition | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._side_runs: dict[str, SessionRouter | None] = {}
         self.waits: deque[tuple[str, float]] = deque(maxlen=256)
 
     @property
@@ -165,13 +202,101 @@ class ResidentPool:
             self._condition, self._loop = asyncio.Condition(), loop
         return self._condition
 
-    def count(self, exclude: ManagerSession) -> int:
-        return sum(1 for router in self.routers for session in router._agent._sessions.values()
-                   if session is not exclude and (session.claude.started or session.key in router._reservations))
+    def side_run_count(self, router: SessionRouter | None = None) -> int:
+        if router is None:
+            return len(self._side_runs)
+        return sum(1 for owner in self._side_runs.values() if owner is router or owner is None)
+
+    def count(self, exclude: ManagerSession | None = None) -> int:
+        sessions = sum(1 for router in self.routers for session in router._agent._sessions.values()
+                       if session is not exclude and (session.claude.started or session.key in router._reservations))
+        return sessions + len(self._side_runs)
 
     async def changed(self) -> None:
         async with self.condition:
             self.condition.notify_all()
+
+    async def _notify_routers(self, router: SessionRouter | None = None) -> None:
+        targets = list(self.routers)
+        if router is not None and router not in targets:
+            targets.append(router)
+        for item in targets:
+            async with item._resident:
+                item._resident.notify_all()
+
+    @asynccontextmanager
+    async def side_run_slot(
+        self,
+        key: str,
+        *,
+        router: SessionRouter | None = None,
+        wait_seconds: float = RESIDENT_WAIT_SECONDS,
+    ) -> AsyncIterator[None]:
+        """Acquire a bounded resident slot for an ephemeral side run (``manager.background`` or ``gate``).
+
+        Evicts the least-recently-active idle non-main session when at or over the cap, waits when busy
+        non-main sessions or other side runs hold the cap, and never deadlocks behind ``MAIN_SESSION`` alone.
+        """
+        from .manager import TurnFailed
+
+        deadline = time.monotonic() + wait_seconds
+        async with self.condition:
+            while True:
+                scoped = ((router is not None and session_routing.scoped(router._agent.agent_id))
+                          or (router is None and any(session_routing.scoped(r._agent.agent_id) for r in self.routers)))
+                if scoped or router is None:
+                    cap = session_routing.max_resident_total()
+                    routers = list(self.routers)
+                    active = self.count(exclude=None)
+                    other_sides = len(self._side_runs)
+                else:
+                    cap = session_routing.max_resident()
+                    routers = [router]
+                    sessions = sum(1 for r in routers for s in r._agent._sessions.values()
+                                   if s.claude.started or s.key in r._reservations)
+                    other_sides = self.side_run_count(router)
+                    active = sessions + other_sides
+                if active < cap:
+                    self._side_runs[key] = router
+                    break
+                victims = sorted(
+                    ((r, s) for r in routers for s in r._agent._sessions.values()
+                     if s.key != MAIN_SESSION and s.claude.started and s.retired is None and r.idle(s)),
+                    key=lambda item: item[1].last_activity,
+                )
+                stopped = False
+                for owner, victim in victims:
+                    if await owner._stop_idle(victim, notify=False):
+                        logger.info("%s: stopped the idle session %s for side run %s",
+                                    owner._agent._log, victim.key, key)
+                        stopped = True
+                        break
+                if stopped:
+                    continue
+                has_non_main = any(
+                    s.key != MAIN_SESSION and (s.claude.started or s.key in r._reservations)
+                    for r in routers for s in r._agent._sessions.values()
+                )
+                if not has_non_main and other_sides == 0:
+                    # Main sessions are never evicted; admit one side run so it cannot deadlock behind main.
+                    self._side_runs[key] = router
+                    break
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(remaining):
+                        await self.condition.wait()
+                except TimeoutError:
+                    logger.warning("side run %s: no resident slot became free within %.0f s", key, wait_seconds)
+                    raise TurnFailed(BUSY_REPLY, "resident_busy") from None
+        try:
+            yield
+        finally:
+            self._side_runs.pop(key, None)
+            async with self.condition:
+                self.condition.notify_all()
+            await self._notify_routers(router)
 
 
 pool = ResidentPool()
@@ -231,7 +356,7 @@ class SessionRouter:
         if not self._fronts():
             return main if self.holds(main) or (kind is MessageType.USER_MESSAGE
                 and (mid_turn_input.enabled(self._agent.agent_id) or lanes_settings.enabled()
-                     or admission.enabled())) else None
+                     or admission.enabled() or chat_settings.inbound_coalesce_enabled())) else None
         if kind is MessageType.COMPLETION_DUE:
             return None  # claim first in the handler; only that event can name the session
         from .. import completion_events
@@ -270,10 +395,12 @@ class SessionRouter:
         client_id, _name = _message_client(envelope)
         return None if client_id is None else self.session(session_routing.client_key(client_id))
 
-    async def _operator_row(self, origin: dict[str, Any]) -> dict[str, Any] | None:
+    async def _operator_row(self, origin: dict[str, Any], *, attempts: int | None = None) -> dict[str, Any] | None:
         """The registry row of the operator session a web chat is bound to; None when the chat is not one (another
         Manager, another channel, or not an ``op-`` thread: no registry read) or has no row. A read error is retried
-        until it succeeds: a message is never sent to main because the registry could not be read."""
+        until it succeeds: a message is never sent to main because the registry could not be read. With ``attempts``
+        (the completion path, which holds claimed events) it gives up after that many reads with
+        ``OperatorRegistryUnavailable``; the caller falls back to the recorded notice, never to main."""
         from ...db import operator_sessions
         from ..managers_api import DEFAULT_MANAGER_ID
         from .. import completion_events
@@ -282,10 +409,14 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID or origin["channel"] != session_routing.OPERATOR_CHANNEL \
                 or not isinstance(chat, str) or session_routing.OPERATOR_THREAD.fullmatch(chat) is None:
             return None
+        tried = 0
         while True:
             try:
                 return await operator_sessions.get(self._agent.agent_id, chat)
-            except Exception:
+            except Exception as exc:
+                tried += 1
+                if attempts is not None and tried >= attempts:
+                    raise OperatorRegistryUnavailable(str(exc)) from exc
                 logger.warning("%s: cannot read the operator session registry; trying again", self._agent._log,
                                exc_info=True)
                 await asyncio.sleep(completion_events.RETRY_SECONDS)
@@ -307,11 +438,11 @@ class SessionRouter:
             return RouteOutcome.ANSWERED
         return self.session(session_routing.operator_key(row["thread_id"]))
 
-    async def completion_route(self, origin: dict[str, Any]) -> CompletionRoute:
+    async def completion_route(self, origin: dict[str, Any], *, attempts: int | None = None) -> CompletionRoute:
         """Where the completion of a task started in ``origin`` is told: the operator session its dashboard thread is
         bound to; main with ``SESSION_ARCHIVED`` when that session was archived; else ``completion_key``'s answer.
         The registry is read again every time."""
-        row = await self._operator_row(origin)
+        row = await self._operator_row(origin, attempts=attempts)
         if row is not None:
             if row["state"] == "archived":
                 return CompletionRoute(session_routing.MAIN_KEY, CompletionFallback.SESSION_ARCHIVED)
@@ -324,9 +455,9 @@ class SessionRouter:
         from .manager import _completion_origin
 
         origin = _completion_origin(row, self._agent.agent_address, batch)
-        if await self._operator_row(origin) is None:
+        if await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS) is None:
             return None
-        return await self.completion_route(origin)
+        return await self.completion_route(origin, attempts=REGISTRY_READ_ATTEMPTS)
 
     def dispatch(self, session: ManagerSession, envelope: MessageEnvelope) -> None:
         """Queue ``envelope`` for ``session``'s worker, started on first use."""
@@ -347,7 +478,7 @@ class SessionRouter:
                                wake.payload["check_id"], exc, exc_info=True)
                 continue
             if self._agent._bus is not None:
-                self._agent._bus.settle_handled(wake)
+                await self._agent._bus.settle_handled(wake)
 
     def _enqueue(self, session: ManagerSession, item: MessageEnvelope | _Completion) -> None:
         queue = self._queues.setdefault(session.key, _Queues())
@@ -469,7 +600,7 @@ class SessionRouter:
             config = await chat_bindings.scope_config(channel, chat, self._agent.agent_id)
         except Exception as exc:
             raise IdentityUnavailable("cannot read the chat scope") from exc
-        resolved = chat_scopes.resolve(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
+        resolved = chat_scopes.resolve_scope(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
         scope = await self._session_scope(resolved)
         key = SessionKey(SessionKind.GROUP, channel, chat, scope_fingerprint=scope.fingerprint)
         await self.reconcile(channel, chat, config=config, operator_id=operator)
@@ -501,14 +632,14 @@ class SessionRouter:
 
         retired = []
         async with self._reconciling.setdefault((channel_id, chat), asyncio.Lock()):
-            resolutions = [chat_scopes.resolve(sender=None, sender_kind=kind, operator_id=None, config=config)
+            resolutions = [chat_scopes.resolve_scope(sender=None, sender_kind=kind, operator_id=None, config=config)
                            for kind in chat_scopes.PrincipalKind]
             if operator_id:
-                resolutions.append(chat_scopes.resolve(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=operator_id, sender_kind=chat_scopes.PrincipalKind.PERSON,
+                                                             operator_id=operator_id, config=config))
             for sender, override in config.overrides.items():
-                resolutions.append(chat_scopes.resolve(sender=sender, sender_kind=override.kind,
-                                                       operator_id=operator_id, config=config))
+                resolutions.append(chat_scopes.resolve_scope(sender=sender, sender_kind=override.kind,
+                                                             operator_id=operator_id, config=config))
             reachable = {(await self._session_scope(resolved)).fingerprint for resolved in resolutions}
             try:
                 rows = await manager_sessions.active_for_chat(self._agent.agent_id, channel_id, chat)
@@ -527,13 +658,20 @@ class SessionRouter:
                     continue
                 if session.scope is None or session.scope.fingerprint not in reachable:
                     session.retired = Retirement.SCOPE_CHANGED
+                    if (q := self._queues.get(session.key)) is not None:
+                        q.ready.set()
                 if session.retired is not None:
                     retired.append(session)
-        for session in retired:
-            if self.idle(session):
-                await self._end_retired(session)
-            elif stop_now and (token := session.running_token) is not None:
-                await self._agent.stop_turn(token.message_id, via="scope_change")
+        from .manager import confirm_stop_marks, defer_stop_marks
+
+        with defer_stop_marks() as deferred:
+            for session in retired:
+                if self.idle(session):
+                    await self._end_retired(session)
+                elif stop_now and (token := session.running_token) is not None:
+                    await self._agent.stop_turn(token.message_id, via="scope_change")
+        if deferred:
+            await confirm_stop_marks(deferred)
 
     async def _end_retired(self, session: ManagerSession, first: MessageEnvelope | _Completion | None = None) -> None:
         if session.key in self._ending or self._agent._sessions.get(session.key) is not session:
@@ -602,7 +740,7 @@ class SessionRouter:
                     return True  # held unsettled; restart recovers the claimed batch
                 outcome = await self._scope_error(item, exc)
                 if outcome is RouteOutcome.ANSWERED and self._agent._bus is not None:
-                    self._agent._bus.settle_handled(item)
+                    await self._agent._bus.settle_handled(item)
                 return True
         remaining = item.deadline.when() - asyncio.get_running_loop().time() if isinstance(item, _Completion) \
             and item.deadline else None
@@ -735,7 +873,7 @@ class SessionRouter:
             logger.exception("could not expire completion batch %s; restart will recover it", item.batch)
             return
         if self._agent._running and self._agent._bus is not None:
-            self._agent._bus.settle_handled(item.envelope)
+            await self._agent._bus.settle_handled(item.envelope)
             self._completion_ids.discard(item.envelope.message_id)
 
     def holds_completion(self, envelope: MessageEnvelope) -> bool:
@@ -765,6 +903,33 @@ class SessionRouter:
 
     # --- The workers ---
 
+    async def _archived_while_queued(self, item: MessageEnvelope | _Completion) -> bool:
+        """Whether an item queued for an operator session was overtaken by its archiving, and so was dealt with here:
+        a user message gets the archived reply, a completion goes to main with the archived-origin note. The
+        registry row is read again for every item; a completion whose read keeps failing is left to its own
+        bounded path (``operator_completion``), which never routes to main either."""
+        from .manager import _completion_origin, _message_origin
+
+        agent = self._agent
+        try:
+            if isinstance(item, _Completion):
+                origin = _completion_origin(item.rows[0], agent.agent_address, item.batch)
+                row = await self._operator_row(origin, attempts=REGISTRY_READ_ATTEMPTS)
+            else:
+                row = await self._operator_row(_message_origin(item))
+        except OperatorRegistryUnavailable:
+            return False
+        if row is None or row["state"] != "archived":
+            return False
+        if isinstance(item, _Completion):
+            item.note = ARCHIVED_ORIGIN_NOTE
+            return await self._redispatch(item)
+        await agent._send_reply(item, OPERATOR_ARCHIVED_REPLY, error="session_archived")
+        if agent._bus is not None:
+            await agent._bus.settle_handled(item)
+        self._principals.pop(item.message_id, None)
+        return True
+
     async def _work(self, session: ManagerSession) -> None:
         agent = self._agent
         agent._current.set(session)  # this task's turn code reads and writes this session
@@ -777,9 +942,15 @@ class SessionRouter:
                 if session.retired is not None:
                     await self._end_retired(session, first=item)
                     break
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
+                if session.route.kind is SessionKind.OPERATOR and await self._archived_while_queued(item):
+                    continue  # archived after it was queued: no process starts for it
+                # The registry read above awaits: the deadline may have expired the batch meanwhile. Check again,
+                # with no await between this check and the transition (see _expire_completion).
+                if isinstance(item, _Completion) and item.state is not CompletionState.QUEUED:
+                    continue
                 if isinstance(item, _Completion):
-                    if item.state is not CompletionState.QUEUED:
-                        continue
                     item.state = CompletionState.STARTED
                     self._cancel_deadline(item)
                 envelope = item.envelope if isinstance(item, _Completion) else item
@@ -823,20 +994,35 @@ class SessionRouter:
                         if isinstance(target, ManagerSession):
                             self._enqueue(target, envelope)
                         elif target is RouteOutcome.ANSWERED and agent._bus is not None:
-                            agent._bus.settle_handled(envelope)
+                            await agent._bus.settle_handled(envelope)
                         if session.retired is not None and self.idle(session):
                             await self._end_retired(session)
                             break
                         continue
                 self._handling[session.key] = envelope
+                absorbed: list[MessageEnvelope] = []
+                handled_envelope = envelope
                 try:
+                    if not isinstance(item, _Completion) and envelope.message_type is MessageType.USER_MESSAGE:
+                        collected = await self._collect_coalesced(session, envelope)
+                        if collected is None:
+                            self._handling.pop(session.key, None)
+                            if session.retired is not None:
+                                await self._end_retired(session, first=item)
+                            break
+                        absorbed = collected
+                        if absorbed:
+                            handled_envelope = _merge_coalesced_envelopes([envelope, *absorbed])
+                            agent._bind_coalesced(envelope, absorbed)
                     if isinstance(item, _Completion):
                         await agent._tell_completion(item.rows, item.batch, **({"note": item.note} if item.note else {}))
                     else:
-                        await agent._handle(envelope)
+                        await agent._handle(handled_envelope)
                 except Exception:
                     logger.exception("error handling message %s in session %s", envelope.message_id, session.key)
                 finally:
+                    if absorbed:
+                        agent._unbind_coalesced(envelope.message_id, settle_tokens=True)
                     self._handling.pop(session.key, None)
                     session.last_activity = agent._clock()
                     if isinstance(item, _Completion) or envelope.message_type is MessageType.USER_MESSAGE:
@@ -845,9 +1031,13 @@ class SessionRouter:
                     break  # left unsettled: a restart replays it
                 if isinstance(item, _Completion) or not self.holds_completion(envelope):
                     if agent._bus is not None:
-                        agent._bus.settle_handled(envelope)
+                        await agent._bus.settle_handled(envelope)
+                        for absorbed_env in absorbed:
+                            await agent._bus.settle_handled(absorbed_env)
                     self._completion_ids.discard(envelope.message_id)
                 self._principals.pop(envelope.message_id, None)
+                for absorbed_env in absorbed:
+                    self._principals.pop(absorbed_env.message_id, None)
                 await self._turn_ended(session)
                 if session.retired is not None and self.idle(session):
                     await self._end_retired(session)
@@ -857,6 +1047,115 @@ class SessionRouter:
                 del self._workers[session.key]
             if session.key != MAIN_SESSION and not self._fronts():
                 await self._stop_idle(session)
+
+    async def _collect_coalesced(
+        self, session: ManagerSession, first: MessageEnvelope
+    ) -> list[MessageEnvelope] | None:
+        """Wait briefly for rapid follow-up plain user messages from the same origin in this session.
+
+        Returns the absorbed follow-up envelopes (possibly empty), or ``None`` if the session retired
+        or the Manager stopped during the wait (in which case any absorbed items are restored to the
+        queue on retirement so nothing is dropped).
+        """
+        if not chat_settings.inbound_coalesce_enabled() or not _is_coalesceable(first):
+            return []
+        origin_key = _coalesce_origin_key(first)
+        if origin_key is None:
+            return []
+
+        agent = self._agent
+        queue = self._queues[session.key]
+        first_token = agent._turns.find(first.message_id) or agent._register_turn(first)
+        if first_token.cancel.requested:
+            return []
+        if session.retired is not None or not agent._running:
+            return None
+
+        stop_wake = asyncio.Event()
+        tokens = [first_token]
+        unregisters: list[Callable[[], None]] = [first_token.cancel.on_request(stop_wake.set)]
+        absorbed_entries: list[tuple[int, MessageEnvelope]] = []
+
+        window_s = chat_settings.inbound_coalesce_window_ms() / 1000.0
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        max_deadline = started + MAX_COALESCE_WINDOW_MULTIPLIER * window_s
+        next_deadline = min(started + window_s, max_deadline)
+
+        try:
+            while 1 + len(absorbed_entries) < MAX_COALESCE_MESSAGES:
+                if not agent._running or session.retired is not None or stop_wake.is_set():
+                    break
+                nxt = queue.peek_nowait()
+                if nxt is not None:
+                    nxt_existing = agent._turns.find(nxt.message_id) if isinstance(nxt, MessageEnvelope) else None
+                    if (
+                        isinstance(nxt, MessageEnvelope)
+                        and _is_coalesceable(nxt)
+                        and _coalesce_origin_key(nxt) == origin_key
+                        and (nxt_existing is None or not nxt_existing.cancel.requested)
+                    ):
+                        entry = queue.pop_nowait_entry()
+                        assert entry is not None and isinstance(entry[1], MessageEnvelope)
+                        absorbed_env = entry[1]
+                        absorbed_entries.append((entry[0], absorbed_env))
+                        tok = nxt_existing or agent._register_turn(absorbed_env)
+                        tokens.append(tok)
+                        unregisters.append(tok.cancel.on_request(stop_wake.set))
+                        agent._bind_coalesced(first, [env for _, env in absorbed_entries])
+                        if tok.cancel.requested or stop_wake.is_set():
+                            break
+                        if 1 + len(absorbed_entries) >= MAX_COALESCE_MESSAGES:
+                            break
+                        next_deadline = min(loop.time() + window_s, max_deadline)
+                        continue
+                    # Non-matching or pre-stopped item: leave it at the front of the queue in FIFO order
+                    # and flush immediately.
+                    break
+                remaining = min(next_deadline, max_deadline) - loop.time()
+                if remaining <= 0:
+                    break
+                queue.ready.clear()
+                if not queue.empty() or stop_wake.is_set() or session.retired is not None or not agent._running:
+                    continue
+                ready_task = asyncio.create_task(queue.ready.wait())
+                stop_task = asyncio.create_task(stop_wake.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {ready_task, stop_task},
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for waiter in (ready_task, stop_task):
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(ready_task, stop_task, return_exceptions=True)
+                if not done:
+                    break
+        except BaseException:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+            raise
+        finally:
+            for unregister in unregisters:
+                unregister()
+
+        if session.retired is not None:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+                for entry in reversed(absorbed_entries):
+                    queue.put_front_entry(entry)
+            return None
+        if not agent._running:
+            if absorbed_entries:
+                agent._unbind_coalesced(first.message_id)
+            return None
+        if stop_wake.is_set():
+            via = next((tok.stop.via for tok in tokens if tok.stop is not None), "chat")
+            for tok in tokens:
+                tok.request_stop(via)
+        return [env for _, env in absorbed_entries]
 
     def queued(self, session: ManagerSession) -> bool:
         """A queued command or message must run before later input can merge."""
@@ -915,7 +1214,8 @@ class SessionRouter:
             while True:
                 others = [s for s in agent._sessions.values() if s is not session
                           and (s.claude.started or s.key in self._reservations)]
-                if len(others) < session_routing.max_resident():
+                side_count = pool.side_run_count(self)
+                if len(others) + side_count < session_routing.max_resident():
                     self._reservations.add(session.key)
                     return
                 idle = sorted((s for s in others if s.key != MAIN_SESSION and self.idle(s)),
@@ -928,7 +1228,7 @@ class SessionRouter:
                 if stopped is not None:
                     logger.info("%s: stopped the idle session %s for %s", agent._log, stopped.key, session.key)
                     continue
-                if session.key == MAIN_SESSION or not any(s.key != MAIN_SESSION for s in others):
+                if session.key == MAIN_SESSION or (not any(s.key != MAIN_SESSION for s in others) and side_count == 0):
                     self._reservations.add(session.key)
                     return  # main never waits; nor does a session when only main holds a process
                 if not told and envelope is not None:
@@ -990,7 +1290,8 @@ class SessionRouter:
         are woken."""
         started = [s for s in self._agent._sessions.values() if s.claude.started]
         over_cap = (pool.count(exclude=session) >= session_routing.max_resident_total()
-                    if session_routing.scoped(self._agent.agent_id) else len(started) > session_routing.max_resident())
+                    if session_routing.scoped(self._agent.agent_id)
+                    else len(started) + pool.side_run_count(self) > session_routing.max_resident())
         if session.key != MAIN_SESSION and session.claude.started \
                 and over_cap and self.idle(session):
             await self._stop_idle(session, notify=False)
@@ -1041,3 +1342,96 @@ class SessionRouter:
 
     def resident_count(self) -> int:
         return sum(1 for session in self._agent._sessions.values() if session.claude.started)
+
+
+def _is_coalesceable(envelope: MessageEnvelope) -> bool:
+    """Whether ``envelope`` may join a rapid-message coalescing batch.
+
+    Excludes slash commands, structured gate/intent replies, ``delivery="steer"`` and ``quote_ref`` messages
+    so commands and structured reply routing are never swallowed into plain text.
+    """
+    from .manager import is_new_session_command, is_stop_command, parse_profile_command
+
+    if envelope.message_type is not MessageType.USER_MESSAGE:
+        return False
+    if envelope.payload.get("delivery") == "steer":
+        return False
+    if envelope.payload.get("quote_ref") is not None:
+        return False
+    if gate_routing.references(envelope) is not None:
+        return False
+    text = envelope.payload.get("text", "")
+    if isinstance(text, str) and (
+        is_stop_command(text)
+        or chat_commands.is_status(text)
+        or is_new_session_command(text)
+        or chat_commands.is_help(text)
+        or parse_profile_command(text) is not None
+        or gate_commands.is_command(text)
+        or attention.is_command(text)
+        or gate_routing.parse_short_id(text) is not None
+        or intent_routing.is_reply(text)
+    ):
+        return False
+    return True
+
+
+def _coalesce_origin_key(envelope: MessageEnvelope) -> tuple[Any, ...] | None:
+    """Strict per-origin key for coalescing: same channel, channel_id, chat, sender, client_id and sender kind.
+
+    Returns ``None`` when the origin lacks the identity needed to guarantee two messages came from the same sender
+    (for example, a missing chat id, or a non-web message without a sender id).
+    """
+    from .manager import _message_client, _message_origin, _sender_kind
+
+    origin = _message_origin(envelope)
+    client_id, _ = _message_client(envelope)
+    channel = origin["channel"]
+    channel_id = origin["channel_id"]
+    chat = origin["chat"]
+    sender = origin["sender"]
+    if not channel or not chat:
+        return None
+    if channel != "web" and not sender:
+        return None
+    return (channel, channel_id, chat, sender, client_id, _sender_kind(envelope))
+
+
+def _merge_coalesced_envelopes(batch: Sequence[MessageEnvelope]) -> MessageEnvelope:
+    """Combine a batch of rapid same-origin user messages into one primary envelope without mutating originals."""
+    primary = batch[0]
+    if len(batch) == 1:
+        return primary
+    payload = dict(primary.payload)
+    texts = [text for env in batch if isinstance(text := env.payload.get("text"), str) and text]
+    payload["text"] = "\n\n".join(texts)
+
+    attachments: list[Any] = []
+    has_attachments = False
+    for env in batch:
+        raw = env.payload.get("attachments")
+        if isinstance(raw, list):
+            has_attachments = True
+            attachments.extend(raw)
+    if has_attachments:
+        payload["attachments"] = attachments
+
+    has_quotes_list = any(isinstance(env.payload.get("quotes"), list) for env in batch)
+    single_quotes = [env.payload["quote"] for env in batch if env.payload.get("quote") is not None]
+    if has_quotes_list:
+        merged_quotes: list[Any] = []
+        for env in batch:
+            raw_quotes = env.payload.get("quotes")
+            if isinstance(raw_quotes, list):
+                merged_quotes.extend(raw_quotes)
+            raw_quote = env.payload.get("quote")
+            if raw_quote is not None:
+                merged_quotes.append(raw_quote)
+        payload["quotes"] = merged_quotes
+    elif len(single_quotes) > 1:
+        payload["quotes"] = single_quotes
+        payload["quote"] = single_quotes[0]
+    elif len(single_quotes) == 1:
+        payload["quote"] = single_quotes[0]
+
+    return replace(primary, payload=payload)

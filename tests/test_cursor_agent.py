@@ -19,7 +19,7 @@ import pytest
 
 from fake_claude import fake_claude
 from looper import child_env
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.knowledge import AgentKnowledge
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (
@@ -75,7 +75,7 @@ def _launch(*, executable: str = "cursor-agent", library: AgentLibrary | None = 
         # Adapter inputs can predate the registry's credential validation; its launch gate must still refuse them.
         profile = LegacyAgentProfile(profile.id, profile.name, profile.runtime,
                                      dataclasses.replace(resolved.binding_provider(), env=provider_env), model_name)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge())
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _prompt(root: Path, text: str = "LOOPER PROMPT") -> Path:
@@ -504,6 +504,7 @@ else:
     if mode not in ("stderr-without-result", "init-without-result"):
         assert finish["output_text"] == final and finish["metadata"]["routed_model"] == "Grok 4.7"
         assert finish['metadata']['model_reported'] == 'Grok 4.7'
+        assert 'models_reported' not in finish['metadata']
         if mode == "recorded-report":
             messages = [call.kwargs["summary"] for call in agent_db.insert_activity.await_args_list
                         if call.kwargs["kind"] == "text"]
@@ -548,6 +549,8 @@ _RESIDENT_CURSOR = """
 import hashlib, json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if args and args[0] == 'acp':
+    sys.exit(1)
 config = Path(os.environ['CURSOR_CONFIG_DIR'])
 workspace = hashlib.md5(os.getcwd().encode()).hexdigest()
 owner = config.parent
@@ -640,7 +643,7 @@ def test_cursor_restart_uses_saved_cwd_and_keeps_other_partitions(
 
 
 def test_cursor_resident_command_accepts_a_launcher_path_and_rejects_wrong_prefixes() -> None:
-    session = CURSOR.resident_session("manager")
+    session = cursor_agent.ResidentCursor(label="manager")
     for program in (["cursor-agent"], ["PATH=/shim:/bin", "ttadk", "code", "-t", "cursor-cli", "--"]):
         base = ["env", "CURSOR_CONFIG_DIR=/run/config", "CURSOR_DATA_DIR=/run/data", *program,
                 "--model", MODEL]
@@ -671,11 +674,12 @@ def test_cursor_resident_turns_resume_in_owner_directories_after_restart(tmp_pat
 
         first = command("prompt A")
         session = CURSOR.resident_session("planner-task-1")
-        assert not session.can_interrupt
+        assert session.can_interrupt
         await session.start(first, cwd=str(tmp_path), signature="a", env=launch.environment())
         try:
             one = await session.run_turn("hello", on_event)
             assert one.session_started and one.result_event["result"] == "pong"
+            assert not session.can_interrupt and session.transport == "per-turn"
             manifest = owner / PLUGIN_DIR / ".cursor-plugin/plugin.json"
             unchanged = manifest.stat().st_mtime_ns
             obsolete = owner / PLUGIN_DIR / "obsolete.json"

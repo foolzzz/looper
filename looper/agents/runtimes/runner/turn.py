@@ -11,6 +11,7 @@ from typing import Any, Literal, TypedDict, get_args
 
 from ... import output_gate
 from ...run_usage import Price, Usage
+from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import pricing
 from ..api.loop import ToolCall, ToolOutcome, TurnTools
 from ..api.tools import invalid_arguments
@@ -109,13 +110,13 @@ def _drop_exception(task: asyncio.Task) -> None:
 
 
 class RunnerTurn:
-    def __init__(self, *, session_id: str, trace_id: str, role: Literal["manager", "planner", "worker", "reviewer"],
+    def __init__(self, *, session_id: str, trace_id: str, role: Literal["manager", "planner", "worker", "reviewer", "task_manager"],
                  tools: TurnTools, provider_id: str, model: str, price: Price | None,
-                 limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = 30,
+                 limits: Callable[[], Awaitable[TurnLimits]], max_requests: int = DEFAULT_REQUEST_CAP,
                  prior_totals: Usage | None = None, prior_model_usage: Mapping[str, Usage] | None = None,
                  cancel: Callable[[str], Awaitable[None]] | None = None) -> None:
-        if role not in ("manager", "planner", "worker", "reviewer"):
-            raise ValueError("a runner turn must be Manager, Planner, Worker or Reviewer")
+        if role not in ("manager", "planner", "worker", "reviewer", "task_manager"):
+            raise ValueError("a runner turn must be Manager, Planner, Worker, Reviewer or task Manager")
         if type(max_requests) is not int or max_requests <= 0:
             raise ValueError("max_requests must be a positive integer")
         self.session_id, self.trace_id, self.role = session_id, trace_id, role
@@ -164,8 +165,9 @@ class RunnerTurn:
                     raise ProtocolError(ErrorCode.INVALID_PARAMS)
             call = ToolCall(params["call_id"], params["name"], json.dumps(arguments, ensure_ascii=False))
             timeout = 120
-            wait = arguments.get("wait_seconds") if call.name == "looper_room_inbox" else None
-            if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+            wait = (arguments.get("wait_seconds")
+                    if call.name in {"looper_room_inbox", "looper_agent_spawn", "looper_agent_wait"} else None)
+            if isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait) and wait > 0:
                 timeout = max(timeout, float(wait) + 20)
             work = asyncio.create_task(self._tools.call(call))
             info = _Call(call.name, call.call_id, asyncio.get_running_loop().create_future())
@@ -314,7 +316,8 @@ class RunnerTurn:
         if reason:
             await self._cap(reason)
         return pricing.usage_event(self._model, usage, trace_id=self.trace_id,
-                                   request_id=params["request_id"], usage_complete=complete)
+                                   request_id=params["request_id"], request_kind=params["request_kind"],
+                                   usage_complete=complete)
 
     def stop(self) -> None:
         """Close admission synchronously; finish drains admitted platform work."""

@@ -16,6 +16,7 @@ from looper.agents import chat_settings
 from looper.agents.library import AgentLibrary, ItemKind, LoadedItem
 from looper.agents.research_order import ResearchSources, section
 from looper.agents.runtimes import ADAPTERS
+from looper.agents.agent_settings import AgentType
 
 FULL = ResearchSources(vault=True, records=True, leads=True, installed=("github", "lark-cli"), web=True)
 GOLDEN_FULL = """\
@@ -77,7 +78,7 @@ def library(tmp_path: Path) -> AgentLibrary:
 
 def _launch(runtime: str, library: AgentLibrary, *, web_search: bool = True, env: tuple = ()) -> Any:
     return SimpleNamespace(runtime=ADAPTERS[runtime], library=library, env=env, explore=False,
-                           profile=SimpleNamespace(web_search=web_search))
+                           no_web=False, profile=SimpleNamespace(web_search=web_search))
 
 
 def _claude_launch(library: AgentLibrary, *, base_url: str | None = None, env: tuple = ()) -> Any:
@@ -89,12 +90,12 @@ def _claude_launch(library: AgentLibrary, *, base_url: str | None = None, env: t
     from tests.runtime_model_helpers import resolved_profile
 
     if base_url is None:
-        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library)
+        return Launch(AgentSettings(profile=builtin_resolved_profile(), env=env), library, role=AgentType.TASK_MANAGER, use_id="task_manager")
     provider = LegacyProviderSpec("compatible", "Compatible", AuthKind.API_KEY, frozenset({ApiProtocol.ANTHROPIC_MESSAGES}),
                                   base_url=base_url, api_key="synthetic-key")
     profile = resolved_profile("compatible-agent", "Compatible agent",
                                RuntimeSpec("rt-claude", "Claude Code", "claude-code"), provider, "model-x")
-    return Launch(AgentSettings(profile=profile, env=env), library)
+    return Launch(AgentSettings(profile=profile, env=env), library, role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def test_the_installed_tools_are_what_the_runtime_really_loads(library: AgentLibrary) -> None:

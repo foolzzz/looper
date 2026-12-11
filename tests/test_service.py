@@ -190,6 +190,7 @@ def _host(tmp_path: Path, checkout: Path, fake, *, system: str, port_busy: bool 
         executable=str(checkout / ".venv" / "bin" / "python3"), cwd=checkout, run=fake,
         sleep=clock.sleep, clock=lambda: clock.now,
         get_status=lambda port, token, address="127.0.0.1": answer if fake.serving else None,
+        get_degraded_health=lambda port, address="127.0.0.1": None,
         port_in_use=lambda port, address="127.0.0.1": port_busy and not fake.serving,
     )
 
@@ -624,6 +625,56 @@ def test_install_and_restart_check_ipv6_loopback_for_wildcard_host(tmp_path, che
     host.get_status = status
     assert _looper(monkeypatch, host, "status", "--label", LABEL) == (1 if answer is None else 0)
     assert "http://[::1]:9876/api/v1/system/status:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_status_reports_the_degraded_database_state_with_the_hint(tmp_path, checkout, monkeypatch, capsys, system):
+    from looper.agents import degraded
+
+    fake = FakeLaunchd() if system == "Darwin" else FakeSystemd()
+    host = _host(tmp_path, checkout, fake, system=system)
+    root = tmp_path / "runtime"
+    _install(monkeypatch, host, root)
+    since = "2030-01-01T00:00:00+00:00"
+    body = {"state": "degraded", "reason": degraded.REASON, "since": since,
+            "attempts": 7, "last_error_class": "PostgresConnectionError"}
+    host.get_status = lambda port, token, address="127.0.0.1": None  # the database-backed API answers 503
+    received = []
+
+    def get_degraded_health(port, address="127.0.0.1"):
+        received.append((port, address))
+        return body
+
+    host.get_degraded_health = get_degraded_health
+    code = _looper(monkeypatch, host, "status", "--label", LABEL)
+    out = capsys.readouterr().out
+    assert code == 1  # the process answers, but the service is not healthy
+    assert received == [(9876, "127.0.0.1")]
+    assert f"/api/v1/system/health: degraded ({degraded.REASON})" in out
+    assert "7 database connection attempt(s); last error PostgresConnectionError" in out
+    assert degraded.HINT in out and since in out
+
+
+def test_get_degraded_health_reads_only_the_typed_body(monkeypatch):
+    import io
+
+    def opener_case(payload: str):
+        def open_request(request, *, timeout):
+            assert request.full_url == "http://127.0.0.1:18834/api/v1/system/health"
+            return io.BytesIO(payload.encode())
+
+        monkeypatch.setattr(service.urllib.request, "build_opener",
+                            lambda *args: SimpleNamespace(open=open_request))
+
+    degraded_body = ('{"state": "degraded", "reason": "database_unreachable", "since": "2030-01-01T00:00:00+00:00",'
+                     ' "attempts": 1, "last_error_class": "ConnectError"}')
+    opener_case(degraded_body)
+    answer = service._get_degraded_health(18834)
+    assert answer and answer["state"] == "degraded"
+    opener_case('{"status": "ok", "result": {"status": "ok"}}')  # a healthy server's projection is not degraded
+    assert service._get_degraded_health(18834) is None
+    opener_case('{"state": "degraded", "reason": "something_else"}')  # the typed reason must match
+    assert service._get_degraded_health(18834) is None
 
 
 def test_start_checks_dial_ipv6_loopback(monkeypatch):

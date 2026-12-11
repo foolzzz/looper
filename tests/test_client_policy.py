@@ -41,7 +41,9 @@ NEVER_READS = {"config_export"}  # a read a client may not make either
 # Operator-only operations never reach the table over /api/v1 (refused before it); their entries stay as the second
 # line, and the Manager tool "config_export" is judged by it.
 OPERATOR_ONLY_ENTRIES = {"config.export", "config.import_preview", "config.import_upload", "config.import_apply",
-                         "config.import_cancel", "system.check"}
+                         "config.import_cancel", "system.check",
+                         "model_modes.create", "model_modes.update", "model_modes.delete",
+                         "model_modes.copy", "model_modes.switch", "model_modes.save_current"}
 
 
 def _of(kind):
@@ -97,6 +99,9 @@ def test_what_is_never_for_clients():
         "models.create": Never.MODEL_ROUTING, "models.update": Never.MODEL_ROUTING,
         "models.delete": Never.MODEL_ROUTING, "model_uses.set": Never.MODEL_ROUTING,
         "model_uses.clear": Never.MODEL_ROUTING, "allowed_profiles.replace": Never.MODEL_ROUTING,
+        "model_modes.create": Never.MODEL_ROUTING, "model_modes.update": Never.MODEL_ROUTING,
+        "model_modes.delete": Never.MODEL_ROUTING, "model_modes.copy": Never.MODEL_ROUTING,
+        "model_modes.switch": Never.MODEL_ROUTING, "model_modes.save_current": Never.MODEL_ROUTING,
         "settings.allowed_profiles": Never.MODEL_ROUTING, "settings.gateway": Never.GATEWAY,
         "concurrency": Never.CONCURRENCY, "workspaces.discard": Never.WORKSPACE_DISCARD,
         "looper_task_gate_reply": Never.OPERATOR_CONVERSATION, "looper_confirm": Never.OPERATOR_CONVERSATION}
@@ -106,7 +111,7 @@ def test_every_import_section_is_known_and_a_clients_import_is_never():
     sections = set(CONFIG_IMPORT_DOCUMENT["properties"])
     assert sections == client_policy.IMPORT_SECTIONS | client_policy.IMPORT_METADATA
     for section in client_policy.IMPORT_SECTIONS:
-        assert client_policy.import_refusal({"format": "looper-config/v4", section: []}) == never_message(
+        assert client_policy.import_refusal({"format": "looper-config/v5", section: []}) == never_message(
             Never.CONFIGURATION_IMPORT), section
     assert client_policy.import_refusal({"format": "looper-config/v4", "exported_at": "x"}) is None
 
@@ -241,6 +246,14 @@ def test_an_own_task_write_runs_only_on_a_task_this_client_created(stored, opera
     *(("task_create", {"requirement": "r", "project": "Example", name: value}, True)
       for name, value in (("start", True), ("workflow", "w"), ("base", "main"), ("workspace_mode", "worktree"),
                           ("goal_id", "g"))),
+    # start=false is the default for a client-created task: accepted as a no-op, but only the typed boolean False
+    ("task_create", {"requirement": "r", "title": "t", "project": "Example", "start": False}, False),
+    ("task_create", {"requirement": "r", "project": "Example", "start": False}, False),
+    ("task_create", {"requirement": "r", "project": "Example", "start": "false"}, True),  # no string matching
+    ("task_create", {"requirement": "r", "project": "Example", "start": 0}, True),  # 0 is not the boolean False
+    ("task_create", {"requirement": "r", "project": "Example", "start": None}, True),
+    # the no-op does not loosen any other field
+    ("task_create", {"requirement": "r", "project": "Example", "start": False, "work_dir": "/w"}, True),
     ("tasks.create", {"requirement": "r", "project_id": "p1"}, False),
     ("tasks.create", {"requirement": "r", "project_id": "p2"}, True),
     ("tasks.create", {"requirement": "r"}, True),
@@ -255,3 +268,19 @@ def test_an_own_task_write_runs_only_on_a_task_this_client_created(stored, opera
 ])
 def test_an_allowlisted_write_carries_only_its_own_arguments(stored, operation_id, arguments, refused):
     assert _refusal(operation_id, arguments) == (MESSAGE if refused else None)
+
+
+def test_task_creation_normalizes_start_false_but_keeps_start_true_refused(stored):
+    # A client-created task is never started, so start=false is the same as omitting start: both pass and the
+    # task stays ready. start=true stays refused today (only an operator's own direct turn creates and starts in
+    # one call); any non-boolean value is refused too, and the caller's arguments are never mutated.
+    base = {"requirement": "r", "title": "t", "project": "Example"}
+    assert _refusal("task_create", dict(base)) is None
+    with_start_false = {**base, "start": False}
+    assert _refusal("task_create", with_start_false) is None
+    assert with_start_false["start"] is False  # normalization must not rewrite the caller's body
+    assert _refusal("task_create", {**base, "start": True}) == MESSAGE
+    for value in ("false", 0, 1, None):
+        assert _refusal("task_create", {**base, "start": value}) == MESSAGE, value
+    # an unrelated field alongside the no-op is still refused
+    assert _refusal("task_create", {**base, "start": False, "work_dir": "/w"}) == MESSAGE

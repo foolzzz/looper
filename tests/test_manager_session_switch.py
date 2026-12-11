@@ -207,7 +207,7 @@ def _new_chat(monkeypatch: pytest.MonkeyPatch, agent_db: Any, tmp_path: Path, me
         events.append(("save", pool, kwargs.get("clean_start")))
         await real_save(agent_id, *args, **kwargs)
 
-    async def _select(agent_id: str, profile_id: str | None, *, pool: Any = None) -> None:
+    async def _select(agent_id: str, profile_id: str | None, *, pool: Any = None, **_: Any) -> None:
         events.append(("select", pool, profile_id))
         await real_select(agent_id, profile_id)
 
@@ -329,7 +329,10 @@ class TestNewSessionWithProfile:
 
 def test_a_stop_during_the_handoff_keeps_the_old_session_and_the_next_message_hands_off_again(
         agent_db: Any, tmp_path: Path) -> None:
+    from looper.agents.agent_settings import AgentType
+    from looper.agents.system_prompt import SystemPrompt
     from looper.agents.tiers.manager import StopResult, _Process
+    from tests.runtime_model_helpers import builtin_launch
     from tests.test_manager_stop import _manager, _replies, _Session
 
     async def run() -> None:
@@ -338,7 +341,8 @@ def test_a_stop_during_the_handoff_keeps_the_old_session_and_the_next_message_ha
         manager._session_loaded = True
         manager._sessions["main"].session_id, manager._sessions["main"].session_runtime = "old-session", "omp"
         session.started = True
-        manager._process = _Process(["claude"], None, None, None)  # type: ignore[arg-type]
+        launch = builtin_launch(role=AgentType.MANAGER)
+        manager._process = _Process(["claude"], None, SystemPrompt("Manager"), launch)
         stops: list[str] = []
         session.stop = AsyncMock(side_effect=lambda **kw: stops.append("stop"))  # type: ignore[method-assign]
         first = _web("你好", 0)

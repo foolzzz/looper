@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from fake_claude import fake_claude
-from looper.agents.agent_settings import Access, AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, Access, AgentSettings, Launch
 from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, RuntimeSpec
 from tests.runtime_model_helpers import resolved_profile
 from looper.agents.run_usage import Usage
@@ -88,7 +88,7 @@ def _launch() -> Launch:
                             protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}),
                             base_url='https://pi.example.invalid/v1', api_key='test-key')
     profile = resolved_profile('test-pi', 'pi/test', RuntimeSpec('rt-pi', 'pi', 'pi'), provider, 'selected', 'high')
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _command(root: Path, executable: str, prompt: str = 'prompt A') -> list[str]:

@@ -70,6 +70,8 @@ class ErrorCode(str, Enum):
     FORBIDDEN = "forbidden"
     UNAUTHORIZED = "unauthorized"  # /api/v1 without a valid client token (the Manager never sees it)
     CONFLICT = "conflict"  # the target's state does not allow it (an ended task, a task not started)
+    TASK_ACTIVE = "task_active"  # the task is still active or stopping; wait before deleting
+    TASK_RUN_CHANGED = "task_run_changed"  # expected_run_no no longer matches the task's active run
     REQUIREMENT_CHANGED = "requirement_changed"  # a conditional requirement edit has an obsolete version
     TASK_MANAGER_OFF = "task_manager_off"  # tasks.conversations.manager_answers is off: no message goes to a task Manager
     MID_TURN_INPUT_OFF = "mid_turn_input_off"  # delivery=steer while mid-turn input is off: nothing was stored or sent
@@ -86,6 +88,7 @@ class ErrorCode(str, Enum):
 
 class ErrorDetails(TypedDict, total=False):
     current_version: int
+    current_run_no: int
     manager_id: str
     state: str
     phase: str | None
@@ -94,6 +97,7 @@ class ErrorDetails(TypedDict, total=False):
     supported: str
     reason: str  # a model_uses refusal's code (the use or profile cannot take this change)
     reasons: list[str]  # the profile's typed incompatibilities for the use
+    allowed_profile_ids: list[str]
     affected_uses: list[str]  # the use points a refused shared default would break
 
 
@@ -250,6 +254,49 @@ class Call:
     def scoped(self) -> bool:
         """The Manager sees and acts on its own tasks only."""
         return self.scope.scoped
+
+
+class ClientConfirm(str, Enum):
+    """Who confirms an API client's call of an operation: the client itself (``self``, the default: a ``high`` call
+    answers ``needs_confirmation`` and the same client confirms it) or only the operator (``operator``: the call is
+    stored as a request and nothing runs until the operator confirms it)."""
+
+    SELF = "self"
+    OPERATOR = "operator"
+
+
+def _carries(value: Any, field: str) -> bool:
+    if isinstance(value, Mapping):
+        return field in value or any(_carries(item, field) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_carries(item, field) for item in value)
+    return False
+
+
+@dataclass(frozen=True)
+class ClientConfirmRule:
+    """``who`` confirms; ``fields`` empty means every call, else only a call that carries one of the fields at any
+    depth of its arguments."""
+
+    who: ClientConfirm = ClientConfirm.SELF
+    fields: frozenset[str] = frozenset()
+
+    def applies(self, arguments: Any) -> bool:
+        """Whether a client's call with these arguments waits for the operator."""
+        return self.who is ClientConfirm.OPERATOR and (
+            not self.fields or any(_carries(arguments, field) for field in self.fields))
+
+
+SELF = ClientConfirmRule()
+
+
+def OPERATOR(*fields: str) -> ClientConfirmRule:  # noqa: N802 (reads as a declaration: ``client_confirm=OPERATOR("x")``)
+    return ClientConfirmRule(ClientConfirm.OPERATOR, frozenset(fields))
+
+
+# A tool's rule, by tool name. It is not a ``Tool`` field: an upgrade reads ``Tool``'s declaration from its target
+# byte for byte (``looper/_component_probe.py``). A domain operation declares its own (``Operation.client_confirm``).
+TOOL_CLIENT_CONFIRM: dict[str, ClientConfirmRule] = {}
 
 
 @dataclass(frozen=True)

@@ -570,3 +570,27 @@ def test_attaching_cancels_the_orphan_timer_and_detaching_restarts_it(tmp_path: 
                                       ["--dir", "unused", "--runtime-root", "unused", "--cwd", "unused", "--"]])
 def test_incomplete_keeper_arguments_return_a_usage_error(arguments: list[str]) -> None:
     assert main(arguments) == 2
+
+
+def test_a_setsid_grandchild_observed_while_running_is_cleaned_up_on_child_exit(
+    launch: Callable[..., Run],
+) -> None:
+    run = launch("""\
+import json, subprocess, sys, time
+grandchild = subprocess.Popen(
+    [sys.executable, '-c', 'import time; time.sleep(60)'],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+with open('tree.json', 'w') as output:
+    json.dump({'grandchild': grandchild.pid}, output)
+# Stay alive past one TurnTree ticker cycle so the keeper observes the detached descendant.
+time.sleep(1.0)
+print('child finished', flush=True)
+""")
+    tree = run.tree()
+    assert _live(list(tree.values())) == set(tree.values())
+    state = run.wait()
+    assert state["state"] == "exited" and state["end_reason"] == "exited" and state["exit_code"] == 0
+    assert (run.directory / keeper.STDOUT).read_bytes() == b"child finished\n"
+    assert not _live(list(tree.values()))

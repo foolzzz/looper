@@ -139,13 +139,14 @@ def test_first_github_check_only_baselines_then_unchanged_then_changed(
     run_db(test, monkeypatch)
 
 
-@pytest.mark.parametrize(("when", "changes"), [
-    ("checks_finished", {"statusCheckRollup": [{"status": "COMPLETED"}, {"state": "SUCCESS"}]}),
-    ("new_comments", {"comments": [{}], "reviews": [{}]}),
-    ("head_changed", {"state": "MERGED"}),
+@pytest.mark.parametrize(("when", "changes", "immediate"), [
+    ("checks_finished", {"statusCheckRollup": [{"status": "COMPLETED"}, {"state": "SUCCESS"}]}, True),
+    ("new_comments", {"comments": [{}], "reviews": [{}]}, False),
+    ("head_changed", {"state": "MERGED"}, True),
+    ("head_changed", {"state": "CLOSED"}, True),
 ])
-def test_github_first_success_is_only_baseline_even_if_already_ready(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str, changes: dict[str, Any],
+def test_github_first_success_baselines_only_delta_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, when: str, changes: dict[str, Any], immediate: bool,
 ) -> None:
     gh, payload = _gh(tmp_path)
 
@@ -153,13 +154,18 @@ def test_github_first_success_is_only_baseline_even_if_already_ready(
         await _open(pool, check=_check(when), directory=tmp_path)
         _view(payload, **({} if when == "new_comments" else changes))
         loop = _loop(gh=gh)
-        assert await loop.run_once(clock=lambda: NOW) == 0
+        moved = await loop.run_once(clock=lambda: NOW)
         row = await _row()
-        assert (row["checks"], row["last_result"], row["last_output"]) == (
-            1, "not_ready", "baseline: head abcdef0, 0 comments")
-        _view(payload, **changes)
-        assert await loop.run_once(clock=lambda: NOW + timedelta(seconds=300)) == 1
-        assert (await _row())["last_result"] == "ready"
+        if immediate:
+            assert moved == 1
+            assert (row["checks"], row["state"], row["last_result"]) == (1, "ready", "ready")
+        else:
+            assert moved == 0
+            assert (row["checks"], row["last_result"], row["last_output"]) == (
+                1, "not_ready", "baseline: head abcdef0, 0 comments")
+            _view(payload, **changes)
+            assert await loop.run_once(clock=lambda: NOW + timedelta(seconds=300)) == 1
+            assert (await _row())["last_result"] == "ready"
 
     run_db(test, monkeypatch)
 
@@ -707,9 +713,10 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
                                    task_ended=AsyncMock(), list_channels=lambda: [],
                                    observe_user=MagicMock())
 
-        bus = SimpleNamespace(shutdown=AsyncMock(), queue_ids=lambda: [],
+        bus = SimpleNamespace(shutdown=fake("bus").stop, queue_ids=lambda: [],
                               subscribe_topic=lambda *args, **kwargs: None,
-                              unsubscribe_topic=lambda *args, **kwargs: None)
+                              unsubscribe_topic=lambda *args, **kwargs: None,
+                              mark_send_returned=lambda: events.append("bus.mark_send_returned"))
         router = SimpleNamespace(has_planner=lambda task_id: task_id == "task-active")
         for name in ("Broadcaster", "ManagerConfig", "WorkerConfig"):
             monkeypatch.setattr(serve, name, MagicMock())
@@ -830,6 +837,7 @@ def test_serve_loads_wait_settings_and_owns_wait_service_lifecycle(
         assert events.count("registry.prepare_stop_all") == 1
         assert events.index("registry.prepare_stop_all") < events.index("waits.stop")
         assert events.index("waits.stop") < events.index("supervisor.stop")
+        assert events.index("registry.stop") < events.index("bus.mark_send_returned") < events.index("bus.stop")
 
     run_db(test, monkeypatch)
 

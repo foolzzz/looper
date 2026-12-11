@@ -24,6 +24,7 @@ import pytest
 from looper import cli
 from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
+from tests.time_scale_support import time_scale
 
 TOKEN = "operator_" + "a" * 32
 AGENT = "agent_" + "b" * 32
@@ -72,7 +73,7 @@ async def _exchange(port: int, request: str) -> tuple[int, dict[str, str], str]:
     try:
         writer.write(request.encode())
         await writer.drain()
-        raw = (await asyncio.wait_for(reader.read(), timeout=2)).decode()
+        raw = (await asyncio.wait_for(reader.read(), timeout=2 * time_scale())).decode()
     finally:
         writer.close()
         await writer.wait_closed()
@@ -170,7 +171,7 @@ import urllib.request
 request = urllib.request.Request(sys.argv[1], data=b'{}', method='POST',
                                  headers={'Content-Type': 'application/json'})
 try:
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=float(sys.argv[2])) as response:
         print(response.status)
 except urllib.error.HTTPError as error:
     print(error.code)
@@ -180,8 +181,9 @@ except urllib.error.HTTPError as error:
         async with _server(tmp_path) as port:
             result = await asyncio.to_thread(
                 subprocess.run,
-                [sys.executable, "-c", script, f"http://127.0.0.1:{port}/api/v1/tasks/role_update"],
-                env=dict(os.environ), capture_output=True, text=True, timeout=10,
+                [sys.executable, "-c", script, f"http://127.0.0.1:{port}/api/v1/tasks/role_update",
+                 str(5 * time_scale())],
+                env=dict(os.environ), capture_output=True, text=True, timeout=10 * time_scale(),
             )
             assert result.returncode == 0, result.stderr
             assert result.stdout.strip() == "401"
@@ -755,10 +757,10 @@ def test_a_fifo_in_the_token_files_place_is_refused_without_blocking(tmp_path: P
 
     thread = threading.Thread(target=ensure, daemon=True)
     thread.start()
-    thread.join(timeout=5)
+    thread.join(timeout=5 * time_scale())
     if thread.is_alive():  # a blocking open waits for a writer: give it one so the thread ends
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-        thread.join(timeout=5)
+        thread.join(timeout=5 * time_scale())
         pytest.fail("opening the token file blocked on a FIFO")
     assert isinstance(outcome[0], operator_auth.OperatorTokenError)
     assert "not a regular file" in str(outcome[0])
@@ -857,10 +859,10 @@ def test_unsafe_password_file_is_refused(tmp_path: Path, kind: str, monkeypatch:
 
     thread = threading.Thread(target=load, daemon=True)
     thread.start()
-    thread.join(2)
+    thread.join(2 * time_scale())
     if thread.is_alive():
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-        thread.join(2)
+        thread.join(2 * time_scale())
         pytest.fail("password reader blocked on FIFO")
     assert isinstance(outcomes[0], operator_auth.OperatorTokenError)
     assert str(path) in str(outcomes[0])
@@ -1689,7 +1691,7 @@ def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transpo
         def wrapper(*args: object, **kwargs: object) -> object:
             started.set()
             threads.append(threading.get_ident())
-            release.wait(10)
+            release.wait(10 * time_scale())
             return original(*args, **kwargs)
         return wrapper
 
@@ -1713,11 +1715,11 @@ def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transpo
                 while not started.is_set():
                     await asyncio.sleep(0.01)
                 # The write is parked in a worker thread; the loop answers another request meanwhile.
-                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5)
+                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5 * time_scale())
                 assert status == 200 and not task.done()
             finally:
                 release.set()
-            status, _, _ = await asyncio.wait_for(task, timeout=10)
+            status, _, _ = await asyncio.wait_for(task, timeout=10 * time_scale())
             assert status in (200, 303)
             assert threads and threads[0] != threading.get_ident()
     asyncio.run(run())

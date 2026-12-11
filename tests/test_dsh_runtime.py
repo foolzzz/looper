@@ -12,10 +12,11 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from looper.agents.agent_settings import Access
+from looper.agents.agent_settings import Access, AgentType
 from looper.agents import runtimes
 from looper.agents.profile_registry import (
     CatalogModel, LegacyProviderSpec as ProviderSpec, RegistryError, RuntimeSpec, check_pairing,
@@ -23,6 +24,7 @@ from looper.agents.profile_registry import (
 from tests.runtime_model_helpers import resolved_profile
 from looper.agents.runtimes import ApiProtocol, AuthKind, Launcher, RuntimeUnsupported
 from tests.test_dsh_installed import installation as installed_dsh
+from tests.launch_test_support import launch_use_id
 
 
 MODELS = ("deepseek-flash", "deepseek-flash[1m]", "deepseek-v4-pro", "deepseek-v4-pro[1m]")
@@ -108,7 +110,7 @@ def _prompt_launch(monkeypatch, custom=""):
     runtime = _register_prompt_runtime(monkeypatch)
     profile = resolved_profile("dsh-prompt", "DSH prompt", RuntimeSpec("dsh", "DSH", runtime.type),
                                PROVIDER, "deepseek-flash", custom_prompt=custom)
-    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER)
+    return Launch(AgentSettings(profile=profile), role=AgentType.WORKER, use_id="worker")
 
 
 def _node(tmp_path, script, *args):
@@ -315,10 +317,16 @@ def test_dsh_rejections_reach_registry_and_launch(dsh_policy, changes, model, ef
     from looper.agents.runtimes.dsh import validate_provider
 
     provider = replace(PROVIDER, **changes)
-    with pytest.raises(RegistryError):
+    with pytest.raises(RegistryError) as reg_exc:
         check_pairing(RuntimeSpec("test", "test", dsh_policy.type), provider, model, effort)
-    with pytest.raises(RuntimeUnsupported):
+    if effort in ("medium", "xhigh"):
+        assert reg_exc.value.field == "effort"
+        assert str(reg_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(reg_exc.value)
+    with pytest.raises(RuntimeUnsupported) as run_exc:
         validate_provider(provider, model, effort)
+    if effort in ("medium", "xhigh"):
+        assert run_exc.value.field == "effort"
     with pytest.raises(RuntimeUnsupported):
         dsh_policy.bind_provider(provider, model, effort)
 
@@ -352,6 +360,30 @@ def test_dsh_registration_does_not_change_other_pairings():
     assert runtimes.adapter("dsh").type == "dsh"
     # A default hook must leave existing runtime/model/effort combinations alone.
     check_pairing(RuntimeSpec("claude", "claude", "claude-code"), PROVIDER, "other-model", "xhigh")
+
+
+def test_profile_registry_effort_sets_field_on_all_validation_errors(monkeypatch):
+    from types import SimpleNamespace
+    from looper.agents import profile_registry
+
+    # 1. Adapter that takes no effort levels (levels == ()).
+    monkeypatch.setitem(runtimes.ADAPTERS, "no-effort-test", SimpleNamespace(label="NoEffort", effort_levels=()))
+    with pytest.raises(RegistryError, match="takes no effort level") as exc_none:
+        profile_registry._effort("high", RuntimeSpec("rt-none", "NoEffort", "no-effort-test"))
+    assert exc_none.value.field == "effort"
+
+    # 2. Adapter with a constrained set of effort levels (non-empty mismatch).
+    monkeypatch.setitem(
+        runtimes.ADAPTERS, "limited-effort-test", SimpleNamespace(label="Limited", effort_levels=("low", "high")),
+    )
+    with pytest.raises(RegistryError, match="Limited effort must be one of low, high") as exc_limited:
+        profile_registry._effort("medium", RuntimeSpec("rt-lim", "Limited", "limited-effort-test"))
+    assert exc_limited.value.field == "effort"
+
+    # 3. Unknown / invalid effort falling through to agent_settings.effort_level (SettingsError).
+    with pytest.raises(RegistryError) as exc_unknown:
+        profile_registry._effort("bogus-level", None)
+    assert exc_unknown.value.field == "effort"
 
 
 def test_deepseek_messages_preset_still_pairs_without_changing_its_catalog(dsh_policy):
@@ -489,7 +521,7 @@ def test_dsh_mcp_translation_keeps_stdio_and_secrets_in_child_environment(tmp_pa
                     "headers": {"Authorization": "Bearer catalog-secret"}},
     }}))
     library = AgentLibrary(mcp_config=str(source), role=role)
-    launch = replace(_prompt_launch(monkeypatch), library=library, role=AgentType(role))
+    launch = replace(_prompt_launch(monkeypatch), library=library, role=AgentType(role), use_id=launch_use_id(AgentType(role)))
     translated = dsh.mcp_config(library)
     own, catalog = translated.servers
     assert own["serverName"] == "looper" and own["transport"] == "stdio"
@@ -946,7 +978,7 @@ def _run_launch(tmp_path, *, budget=None, role="worker", model="deepseek-flash")
     profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "", runtime.capabilities),
                            PROVIDER, model, "high")
     return Launch(AgentSettings(profile=profile, max_budget_usd=budget),
-                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role))
+                  AgentLibrary(mcp_config=str(source), role=role), role=AgentType(role), use_id=launch_use_id(AgentType(role)))
 
 
 @pytest.mark.parametrize("window", [200_000, 100_000, None])
@@ -964,7 +996,9 @@ def test_dsh_cli_launch_sends_a_gateway_model_id_base_url_and_window(tmp_path, w
     assert configs["agent-default-model"] == {"provider": "deepseek-official", "model": "gateway/custom-model-v2"}
     assert configs["llm-deepseek"]["baseURL"] == "https://gateway.example/llm/v1"
     assert configs["llm-deepseek"]["models"] == [
-        {"id": "gateway/custom-model-v2", **({"contextWindow": window} if window else {})}]
+        {"id": "gateway/custom-model-v2",
+         **({"contextWindow": window} if window else {}),
+         "maxTokens": dsh.session_max_output_tokens(window)}]
     assert configs["compaction-basic"]["summarizationModel"] == "gateway/custom-model-v2"
 
 
@@ -973,8 +1007,9 @@ def test_dsh_roleless_launch_has_no_platform_tools(tmp_path, platform_bridge):
     from looper.agents.runtimes import dsh
 
     launch = _run_launch(tmp_path)
-    launch = replace(launch, role=None, library=replace(
+    launch = replace(launch, role=AgentType.TASK_MANAGER, use_id="task_manager", library=replace(
         launch.library, role=None, mcp_config=launch.library.mcp_config if platform_bridge else None))
+    object.__setattr__(launch, "role", None)
     executable = _headless_stand_in(tmp_path)
     prompt = tmp_path / ".local" / "prompts" / "system.md"
     prompt.parent.mkdir(parents=True)
@@ -2271,7 +2306,7 @@ def test_dsh_consult_resumes_without_the_original_runs_mcp_library(tmp_path):
     assert _tree_bytes(directory) == source
     with pytest.raises(RuntimeUnsupported, match="Looper stdio bridge"):
         runtime.run_command(executable, cwd=tmp_path, prompt_file=prompt,
-                            launch=replace(consult, access=None, role=AgentType.PLANNER))
+                            launch=replace(consult, access=None, role=AgentType.PLANNER, use_id="planner"))
 
 
 @pytest.mark.parametrize("consult,missing,with_mcp", [
@@ -2858,3 +2893,69 @@ def test_profile_problem_rejects_an_effort_dsh_cannot_run(effort):
     object.__setattr__(profile, "effort", effort)  # a stored profile bypasses the constructor's check
     problem = profile_problem(profile, AgentType.MANAGER)
     assert problem is not None and "effort" in problem
+
+
+def test_dsh_profile_create_and_update_reject_xhigh_with_effort_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    from looper.agents import profile_registry
+    from tests.db_support import DSN, run_db
+
+    if not DSN:
+        pytest.skip("LOOPER_TEST_DATABASE_URL is not set")
+
+    async def exercise(pool: Any) -> None:
+        from looper.db import profile_registry as db_reg
+
+        dsh_runtime = runtimes.adapter("dsh")
+        await db_reg.insert_builtin_runtime(
+            "rt-dsh-effort-test",
+            {
+                "name": "dsh-effort-test",
+                "type": "dsh",
+                "executable": "",
+                "version": "0.2.2-rc.5",
+                "capabilities": sorted(c.value for c in dsh_runtime.capabilities),
+                "probe_error": None,
+                "launcher": "native",
+            },
+            pool=pool,
+        )
+        created_provider = await profile_registry.create_provider({
+            "name": "dsh-effort-provider",
+            "vendor_type": "custom",
+            "endpoints": [{"protocol": "anthropic-messages", "base_url": "https://api.deepseek.com/anthropic"}],
+            "api_key": "synthetic-key",
+        })
+        provider_id = created_provider["provider"]["provider_id"]
+        created_model = await profile_registry.create_model({
+            "provider_id": provider_id,
+            "name": "deepseek-flash",
+            "protocol": "anthropic-messages",
+        })
+        model_id = created_model["model"]["model_id"]
+
+        with pytest.raises(RegistryError) as create_exc:
+            await profile_registry.create_profile({
+                "name": "dsh-bad-effort",
+                "runtime_id": "rt-dsh-effort-test",
+                "model_id": model_id,
+                "effort": "xhigh",
+            })
+        assert create_exc.value.field == "effort"
+        assert str(create_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(create_exc.value)
+
+        good = await profile_registry.create_profile({
+            "name": "dsh-good-effort",
+            "runtime_id": "rt-dsh-effort-test",
+            "model_id": model_id,
+            "effort": "max",
+        })
+        profile_id = good["profile"]["profile_id"]
+
+        with pytest.raises(RegistryError) as update_exc:
+            await profile_registry.update_profile(profile_id, {"effort": "xhigh"})
+        assert update_exc.value.field == "effort"
+        assert str(update_exc.value).startswith("DSH effort must be off, low, high or max, or empty for high")
+        assert "max is the highest tier; medium and xhigh are not supported" in str(update_exc.value)
+
+    run_db(exercise, monkeypatch, timeout=30)

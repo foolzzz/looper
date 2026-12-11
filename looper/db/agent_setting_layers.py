@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 from contextlib import nullcontext
 from collections.abc import Mapping
+from collections.abc import Collection
 from typing import Any
 
 import asyncpg
@@ -45,13 +46,16 @@ def _row(row: asyncpg.Record) -> dict[str, Any]:
     for key in ("env", "profile"):
         if isinstance(data.get(key), str):
             data[key] = json.loads(data[key])
+    if data.get("profile_chosen_by") is None:
+        data.pop("profile_chosen_by", None)
     return data
 
 
 async def list_layers(
     project_id: str | None = None, *, task_id: str | None = None, step_id: str | None = None,
     task_role: tuple[str, int] | None = None, manager_id: str | None = None,
-    with_session: bool = True, schedule_id: str | None = None, pool: asyncpg.Pool | None = None,
+    with_session: bool = True, schedule_id: str | None = None, operator_thread: str | None = None,
+    pool: asyncpg.Pool | None = None,
 ) -> list[dict[str, Any]]:
     """Every row outside projects (system and role layers), and ``project_id``'s rows when given, each with its
     ``profile`` (``profile_registry.PROFILE_JSON``, or None); with ``task_id``, also a ``task`` row per role the task
@@ -60,23 +64,24 @@ async def list_layers(
     Planner chose one for that step; with ``task_role`` too (a role's key and version), a ``task_role`` row for the
     role's kind when that version's profile is allowed by its project or its workflow snapshot; with ``manager_id``, a
     ``session`` row for that Manager when the user chose a profile for its current session (unless ``with_session``
-    is False) and, for a Manager other than ``manager``, a ``manager`` row when its definition has a profile; with
+    is False; with ``operator_thread``, the profile chosen in that operator session's registry row instead of the
+    Manager's saved session) and, for a Manager other than ``manager``, a ``manager`` row when its definition has a profile; with
     ``schedule_id``, a ``schedule`` row for the processor when that schedule chose its profile."""
     pool = pool or get_pool()
     rows = await pool.fetch(
         f"SELECT l.scope, l.role, l.project_id, l.harness_prompt, l.profile_id, l.env, l.run_budget_usd, "
-        f"l.max_concurrency, l.boundaries, l.system_prompt_mode, "
+        f"l.max_concurrency, l.boundaries, l.system_prompt_mode, l.profile_chosen_by, "
         f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = l.profile_id) AS profile "
         "FROM agent_setting_layers l WHERE l.project_id IS NULL OR l.project_id = $1 "
         "ORDER BY array_position(ARRAY['system', 'role', 'project', 'role_project'], l.scope), "
         "l.project_id NULLS FIRST, array_position(ARRAY['manager', 'planner', 'worker', 'reviewer', 'processor', "
-        "'advisor', 'advice_check', 'leads_check', 'outbound_check', 'memory_draft'], l.role)",
+        "'advisor', 'advice_check', 'leads_check', 'outbound_check', 'memory_draft', 'memory_retro', 'chat_router'], l.role)",
         project_id,
     )
     layers = [_row(r) for r in rows]
     if schedule_id is not None:
         chosen_schedule = await pool.fetch(
-            f"SELECT 'schedule' AS scope, o.role, o.profile_id, "
+            f"SELECT 'schedule' AS scope, o.role, o.profile_id, o.profile_chosen_by, "
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = o.profile_id) AS profile "
             "FROM schedule_profile_overrides o WHERE o.schedule_id = $1 AND o.role = 'processor'", schedule_id)
         layers += [_row(r) for r in chosen_schedule]
@@ -86,15 +91,23 @@ async def list_layers(
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = md.profile_id) AS profile "
             "FROM managers md WHERE md.id = $1 AND md.profile_id IS NOT NULL", manager_id)
         layers += [_row(r) for r in defined]
-    if manager_id is not None and with_session:
+    if manager_id is not None and operator_thread is not None:
+        chosen_operator = await pool.fetch(
+            f"SELECT 'session' AS scope, 'manager' AS role, s.selected_profile_id AS profile_id, 'operator' AS profile_chosen_by, "
+            f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = s.selected_profile_id) AS profile "
+            "FROM operator_sessions s WHERE s.manager_id = $1 AND s.thread_id = $2 "
+            "AND s.selected_profile_id IS NOT NULL", manager_id, operator_thread)
+        layers += [_row(r) for r in chosen_operator]
+    elif manager_id is not None and with_session:
         chosen_session = await pool.fetch(
             f"SELECT 'session' AS scope, 'manager' AS role, s.selected_profile_id AS profile_id, "
+            f"CASE WHEN s.selected_profile_by_operator THEN 'operator' ELSE 'user' END AS profile_chosen_by, "
             f"(SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = s.selected_profile_id) AS profile "
             "FROM agent_sessions s WHERE s.agent_id = $1 AND s.selected_profile_id IS NOT NULL", manager_id)
         layers += [_row(r) for r in chosen_session]
     if task_id:
         overrides = await pool.fetch(
-            f"SELECT COALESCE(t.role, c.role) AS role, t.profile_id, (SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} "
+            f"SELECT COALESCE(t.role, c.role) AS role, t.profile_id, t.profile_chosen_by, (SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} "
             "WHERE a.id = t.profile_id) AS profile, c.max_concurrency "
             "FROM (SELECT * FROM task_profile_overrides WHERE task_id = $1) t "
             "FULL JOIN (SELECT * FROM task_concurrency_limits WHERE task_id = $1) c ON c.role = t.role "
@@ -118,7 +131,8 @@ async def list_layers(
         if task_role is not None:
             role = await pool.fetch(
                 f"SELECT 'task_role' AS scope, CASE tr.kind WHEN 'work' THEN 'worker' ELSE 'reviewer' END AS role, "
-                f"tr.profile_id, (SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = tr.profile_id) AS profile "
+                f"tr.profile_id, CASE tr.via WHEN 'planner' THEN 'role' "
+                f"ELSE 'operator' END AS profile_chosen_by, (SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = tr.profile_id) AS profile "
                 "FROM task_roles tr JOIN tasks k ON k.id = tr.task_id "
                 "WHERE tr.task_id = $1 AND tr.role_key = $2 AND tr.version = $3 "
                 f"AND ({role_profile_allowed_sql('k', 'tr')} OR {profile_allowed_sql('k.project_id', 'tr.profile_id')})",
@@ -139,7 +153,8 @@ async def put_layer(
     values: Mapping[str, Any],
     *,
     expected_env: Mapping[str, str | None] | None = None,
-    pool: asyncpg.Pool | None = None,
+    profile_chosen_by: str | None = None,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
 ) -> None:
     """Set the fields in ``values`` on one layer (``None`` unsets a field; ``env`` replaces the list).
 
@@ -154,11 +169,13 @@ async def put_layer(
         return
     pool = pool or get_pool()
     stored = {k: (json.dumps(list(v or []), ensure_ascii=False) if k == "env" else v) for k, v in values.items()}
+    if "profile_id" in stored:
+        stored["profile_chosen_by"] = profile_chosen_by if stored["profile_id"] else None
     columns = list(stored)
     params = [scope, role, project_id, *stored.values()]
     placeholders = [f"${i}" + ("::jsonb" if c == "env" else "") for i, c in enumerate(columns, start=4)]
     assignments = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns)
-    async with pool.acquire() as conn, conn.transaction():
+    async with (pool.acquire() if isinstance(pool, asyncpg.Pool) else nullcontext(pool)) as conn, conn.transaction():
         if expected_env is not None:
             # Insert an empty row or take the existing one's lock, whichever it is: a change in flight is waited
             # for, and its environment is what comes back. The rollback of a refusal removes an inserted row.
@@ -186,11 +203,12 @@ async def put_layer(
         )
 
 
-async def set_profile_overrides(conn: asyncpg.Connection, task_id: str, profiles: Mapping[str, str]) -> None:
+async def set_profile_overrides(conn: asyncpg.Connection, task_id: str, profiles: Mapping[str, str], *,
+                                chosen_by_role: Collection[str] = ()) -> None:
     """Give task ``task_id`` the Agent Profile of each role in ``profiles`` (role -> profile id)."""
     await conn.executemany(
-        "INSERT INTO task_profile_overrides (task_id, role, profile_id) VALUES ($1, $2, $3)",
-        [(task_id, role, profile_id) for role, profile_id in profiles.items()],
+        "INSERT INTO task_profile_overrides (task_id, role, profile_id, profile_chosen_by) VALUES ($1, $2, $3, $4)",
+        [(task_id, role, profile_id, "role" if role in chosen_by_role else None) for role, profile_id in profiles.items()],
     )
 
 
@@ -205,6 +223,7 @@ async def set_task_limits(conn: asyncpg.Connection, task_id: str, limits: Mappin
 async def set_task_layer(task_id: str, *, profiles: Mapping[str, str | None] | None = None,
                          limits: Mapping[str, int | None] | None = None,
                          modes: Mapping[str, str | None] | None = None,
+                         profiles_chosen_by_role: bool = False,
                          pool: asyncpg.Pool | asyncpg.Connection | None = None) -> None:
     """Change task ``task_id``'s own choices, in one transaction: its Agent Profile of each role in ``profiles``
     (role -> profile id) and its concurrency limit of each role in ``limits`` (role -> limit) and its system prompt mode of each role in ``modes`` (role -> append or replace); None drops the task's
@@ -217,6 +236,12 @@ async def set_task_layer(task_id: str, *, profiles: Mapping[str, str | None] | N
             for role, value in values.items():
                 if value is None:
                     await conn.execute(f"DELETE FROM {table} WHERE task_id = $1 AND role = $2", task_id, role)
+                elif table == "task_profile_overrides":
+                    await conn.execute(
+                        "INSERT INTO task_profile_overrides (task_id, role, profile_id, profile_chosen_by) "
+                        "VALUES ($1, $2, $3, $4) ON CONFLICT (task_id, role) DO UPDATE SET "
+                        "profile_id = EXCLUDED.profile_id, profile_chosen_by = EXCLUDED.profile_chosen_by",
+                        task_id, role, value, "role" if profiles_chosen_by_role else None)
                 else:
                     await conn.execute(
                         f"INSERT INTO {table} (task_id, role, {column}) VALUES ($1, $2, $3) "

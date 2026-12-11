@@ -10,6 +10,7 @@ import { resetSessionGuard } from "@/lib/session";
 let container: HTMLDivElement;
 let root: Root;
 let phase: "serving" | "draining" | "drained";
+let waiting: { runs?: unknown[]; manager_turns?: string[]; planner_turns?: string[] } | undefined;
 let unavailable: boolean;
 let fetcher: ReturnType<typeof vi.fn>;
 
@@ -17,10 +18,12 @@ beforeEach(() => {
   vi.useFakeTimers();
   resetSessionGuard();
   phase = "serving";
+  waiting = undefined;
   unavailable = false;
   fetcher = vi.fn(async () => {
     if (unavailable) throw new TypeError("Connection unavailable");
-    return Response.json({ status: "ok", result: { drain: { phase } } });
+    const drain = waiting === undefined ? { phase } : { phase, scope: "runs" as const, waiting };
+    return Response.json({ status: "ok", result: { drain } });
   });
   vi.stubGlobal("fetch", fetcher);
   container = document.createElement("div");
@@ -65,4 +68,38 @@ it("keeps the last observed drain visible during a restart and stops polling on 
   await act(async () => vi.advanceTimersByTimeAsync(9000));
   expect(fetcher).toHaveBeenCalledTimes(calls);
   root = createRoot(container);
+});
+
+it("shows live active run and turn counts while draining and returns to plain copy once drained", async () => {
+  phase = "draining";
+  waiting = { runs: [{ worker_id: "w1" }], manager_turns: ["manager"], planner_turns: ["planner-t1"] };
+  await act(async () => root.render(<DrainBanner />));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "Upgrading: finishing 1 active run and 2 active turns before restart — new turns and runs start after the restart",
+  );
+
+  waiting = { runs: [{ worker_id: "w1" }, { worker_id: "w2" }], manager_turns: [], planner_turns: [] };
+  await act(async () => vi.advanceTimersByTimeAsync(3000));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "Upgrading: finishing 2 active runs before restart — new turns and runs start after the restart",
+  );
+
+  waiting = { runs: [], manager_turns: ["manager"], planner_turns: [] };
+  await act(async () => vi.advanceTimersByTimeAsync(3000));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "Upgrading: finishing 1 active turn before restart — new turns and runs start after the restart",
+  );
+
+  waiting = { runs: [], manager_turns: [], planner_turns: [] };
+  await act(async () => vi.advanceTimersByTimeAsync(3000));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "Upgrading: new turns and runs start after the restart",
+  );
+
+  phase = "drained";
+  waiting = { runs: [{ worker_id: "kept-w1" }], manager_turns: [], planner_turns: [] };
+  await act(async () => vi.advanceTimersByTimeAsync(3000));
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(
+    "Upgrading: new turns and runs start after the restart",
+  );
 });

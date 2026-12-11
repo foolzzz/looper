@@ -168,6 +168,12 @@ if args[:5] == ["im", "+messages-edit", "--as", "bot", "--message-id"] and len(a
     if args[5].endswith("gone"):
         refuse("the message was recalled or the bot did not send it")
     answer({{"ok": True, "identity": "bot", "data": {{"message_id": args[5]}}}})
+if args[:2] == ["api", "DELETE"] and args[2].startswith("/open-apis/im/v1/messages/") and args[3:] == ["--as", "bot"]:
+    from urllib.parse import unquote
+    message_id = unquote(args[2].rsplit("/", 1)[1])
+    if message_id.endswith("gone"):
+        refuse("the message was recalled or the bot did not send it", api_code=230011)
+    answer({{"ok": True, "identity": "bot", "data": {{}}}})
 if args[:4] == ["im", "+messages-resources-download", "--as", "bot"]:
     rest = dict(zip(args[4::2], args[5::2]))
     key, output = rest["--file-key"], rest["--output"]

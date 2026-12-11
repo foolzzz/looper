@@ -625,11 +625,32 @@ def bracketed_pairs(steps: Iterable[Mapping[str, Any]]) -> int:
                if before[a] & before[b] and any({a, b} <= upstream for upstream in before.values()))
 
 
+_FINAL_HEADING_BY_TITLE = {heading: key for key, heading in FINAL_HEADINGS.items()}
+_FINAL_SECTION_RE = re.compile(
+    r"^## (" + "|".join(re.escape(heading) for heading in FINAL_HEADINGS.values()) + r")[ \t]*\n",
+    re.MULTILINE,
+)
+
+
 def final_summary(detail: Mapping[str, Any]) -> int:
     """1 when the task's result is a final summary with every field (code writes one heading per field only when
     the Planner gave them all), else 0."""
     result = str(detail.get("result_summary") or "")
     return int(all(f"## {heading}\n" in result for heading in FINAL_HEADINGS.values()))
+
+
+def final_summary_fields(detail: Mapping[str, Any]) -> dict[str, str]:
+    """Parse ``FINAL_HEADINGS`` sections from ``detail.get('result_summary')`` into a field map."""
+    result = str(detail.get("result_summary") or "")
+    matches = list(_FINAL_SECTION_RE.finditer(result))
+    if not matches:
+        return {}
+    fields: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        key = _FINAL_HEADING_BY_TITLE[match.group(1)]
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(result)
+        fields[key] = result[match.end():end].strip()
+    return fields
 
 
 def planner_changed_files(
@@ -759,6 +780,50 @@ def vault_metrics(git_log: str, task_id: str) -> dict[str, Any]:
             "vault_paths": sorted(paths)}
 
 
+def _is_advisor_init_tool(name: Any) -> bool:
+    text = str(name or "")
+    return text == "looper_task_advisor_init" or text.endswith("__looper_task_advisor_init")
+
+
+def advisor_init_attempts(
+    records: Iterable[Mapping[str, Any]],
+    events: Mapping[int, list[Mapping[str, Any]]],
+) -> int:
+    """Count every Planner ``looper_task_advisor_init`` tool call attempted (succeeded or rejected)."""
+    count = 0
+    for record in records:
+        if role(record) != "planner":
+            continue
+        for row in events.get(int(record["id"]), ()):
+            event = row.get("event", row)
+            message = event.get("message") if isinstance(event, Mapping) else None
+            if not isinstance(event, Mapping) or event.get("type") != "assistant" or not isinstance(message, Mapping):
+                continue
+            for block in message.get("content") or ():
+                if (isinstance(block, Mapping) and block.get("type") == "tool_use"
+                        and _is_advisor_init_tool(block.get("name"))):
+                    count += 1
+    return count
+
+
+def first_planner_init_tools(
+    records: Iterable[Mapping[str, Any]],
+    events: Mapping[int, list[Mapping[str, Any]]],
+) -> list[str] | None:
+    """The ``tools`` list from the Planner's first turn ``system/init`` event, or None if not recorded."""
+    planner_records = sorted((r for r in records if role(r) == "planner"), key=lambda r: int(r["id"]))
+    if not planner_records:
+        return None
+    first_id = int(planner_records[0]["id"])
+    for row in events.get(first_id, ()):
+        event = row.get("event", row)
+        if isinstance(event, Mapping) and event.get("type") == "system" and event.get("subtype") == "init":
+            tools = event.get("tools")
+            if isinstance(tools, list):
+                return [str(tool) for tool in tools]
+    return None
+
+
 def task_metrics(
     *,
     detail: Mapping[str, Any],
@@ -834,6 +899,15 @@ def task_metrics(
     }
     if acceptance:
         observed.update(acceptance)
+    advisor_inits = sum(
+        1 for row in activity if "Planner initialized advisor profile:" in str(row.get("summary") or "")
+    )
+    advisor_init_calls = advisor_init_attempts(records, events)
+    if advisor_inits or "min_advisor_inits" in expect or "max_advisor_inits" in expect:
+        observed["advisor_inits"] = advisor_inits
+    if (advisor_init_calls or "min_advisor_init_calls" in expect or "max_advisor_init_calls" in expect
+            or "min_advisor_inits" in expect or "max_advisor_inits" in expect):
+        observed["advisor_init_calls"] = advisor_init_calls
     violations = contract_violation_counts(records, attempts_view)
     status = str(detail.get("status") or "")
     problems = []
@@ -890,12 +964,14 @@ def task_metrics(
             "permission_denials": [{key: denial[key] for key in ("id", "tool") if key in denial}
                                    for denial in metadata.get("permission_denials") or []],
         })
+    summary_fields = final_summary_fields(detail)
     return {
         "status": status,
         "success": not problems,
         "problems": problems,
         **({"completion_checks_passed": completion_checks_passed} if record_completion_checks else {}),
         **observed,
+        **({"final_summary_fields": summary_fields} if summary_fields else {}),
         "planner_turns": kinds,
         "cost_usd": round(float(cost.get("cost_usd") or 0.0), 6),
         "cost_by_role": {name: round(float((value or {}).get("cost_usd") or 0.0), 6)

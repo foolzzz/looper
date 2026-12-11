@@ -237,7 +237,7 @@ async def _git(cwd: str | Path, *args: str, identity: bool = False, check: bool 
     command_env = {"GIT_MERGE_AUTOEDIT": "no", **(env or {})}
     if identity:
         command_env.update(_IDENTITY)
-    if not Path(cwd).is_dir():
+    if not await asyncio.to_thread(Path(cwd).is_dir):
         raise GitError(f"cannot run git in {prompt_name(cwd)}: it is not a directory")
     try:
         process = await git_safe.spawn(
@@ -305,12 +305,30 @@ async def _changed(cwd: str | Path, old: str, new: str) -> list[str]:
     return [f for f in (await _git(cwd, "diff", "--name-only", "-z", old, new)).fields if f]
 
 
+def _stat_tree_entries(toplevel: Path, fields: Sequence[str], head_text: str) -> dict[str, str]:
+    state = {"": head_text}
+    index = 0
+    while index < len(fields):
+        entry, paths = fields[index], [fields[index][3:]]
+        if entry[:1] in ("R", "C"):  # a rename or copy: its source path follows
+            index += 1
+            paths.append(fields[index])
+        for path in paths:
+            try:
+                info = os.lstat(toplevel / path)
+                state[path] = f"{entry[:2]} {info.st_size} {info.st_mtime_ns}"
+            except OSError:
+                state[path] = f"{entry[:2]} gone"
+        index += 1
+    return state
+
+
 async def tree_state(cwd: str | Path) -> dict[str, str] | None:
     """What the git checkout of ``cwd`` holds now, to tell whether something changed it in between
     (``changed_between``): its ``HEAD`` (under the key ``""``) and each path ``git status`` lists, untracked ones too
     and ignored ones not, with its status, size and modification time. Reads only: git takes no optional lock and
     writes no index. None when ``cwd`` is in no git checkout or git fails."""
-    if not Path(cwd).is_dir() or not _in_repository(Path(cwd)):
+    if not str(cwd).strip() or not await asyncio.to_thread(_is_git_dir, Path(cwd)):
         return None
     try:
         toplevel = await _git(cwd, "rev-parse", "--show-toplevel", check=False)
@@ -320,22 +338,8 @@ async def tree_state(cwd: str | Path) -> dict[str, str] | None:
         status = await _git(cwd, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
     except GitError:
         return None
-    state = {"": head.text}
     fields = [f for f in status.fields if f]
-    index = 0
-    while index < len(fields):
-        entry, paths = fields[index], [fields[index][3:]]
-        if entry[:1] in ("R", "C"):  # a rename or copy: its source path follows
-            index += 1
-            paths.append(fields[index])
-        for path in paths:
-            try:
-                info = os.lstat(Path(toplevel.text) / path)
-                state[path] = f"{entry[:2]} {info.st_size} {info.st_mtime_ns}"
-            except OSError:
-                state[path] = f"{entry[:2]} gone"
-        index += 1
-    return state
+    return await asyncio.to_thread(_stat_tree_entries, Path(toplevel.text), fields, head.text)
 
 
 def changed_between(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
@@ -386,10 +390,23 @@ def _in_repository(directory: Path) -> bool:
     return any((candidate / ".git").exists() for candidate in (directory, *directory.parents))
 
 
+def _is_git_dir(directory: Path) -> bool:
+    return directory.is_dir() and _in_repository(directory)
+
+
+def _find_in_progress(toplevel: Path, names: Sequence[str], git_paths: Sequence[str]) -> str | None:
+    for name, path in zip(names, git_paths):
+        if (toplevel / path).exists():
+            return name
+    return None
+
+
 async def inspect(work_dir: str) -> Repo | Unusable:
     """Whether the task directory can have step workspaces (the RFC's D1), and its repository if it can."""
+    if not work_dir or not work_dir.strip():
+        return Unusable("the task directory is not in a git repository", repository=False)
     directory = Path(work_dir)
-    if not directory.is_dir() or not _in_repository(directory):
+    if not await asyncio.to_thread(_is_git_dir, directory):
         return Unusable("the task directory is not in a git repository", repository=False)
     try:
         version = await git_version()
@@ -411,9 +428,9 @@ async def inspect(work_dir: str) -> Repo | Unusable:
             return Unusable(f"{prompt_name(short_branch(branch.text))} has no commit yet", repository=True)
         names = list(_IN_PROGRESS)
         paths = (await _git(toplevel, "rev-parse", *(arg for name in names for arg in ("--git-path", name)))).text
-        for name, path in zip(names, paths.split("\n")):
-            if (Path(toplevel) / path).exists():
-                return Unusable(f"{_IN_PROGRESS[name]} is in progress in the task directory", repository=True)
+        active_op = await asyncio.to_thread(_find_in_progress, Path(toplevel), names, paths.split("\n"))
+        if active_op is not None:
+            return Unusable(f"{_IN_PROGRESS[active_op]} is in progress in the task directory", repository=True)
         size = await checkout_size(toplevel)
         if size > CHECKOUT_LIMIT_BYTES:
             return Unusable(f"the checkout is {_size_text(size)}, over the {_size_text(CHECKOUT_LIMIT_BYTES)} limit "
@@ -516,14 +533,19 @@ def new_workspace(repo: Repo, *, runtime_root: Path, workspace_id: int, task_id:
     )
 
 
+def _link_all(workspace: StepWorkspace, links: Sequence[str]) -> None:
+    for relative in links:
+        _link_one(workspace, relative)
+
+
 @git_safe.attributed
 async def ensure_worktree(workspace: StepWorkspace) -> None:
     """Make the workspace's worktree exist: from its start the first time, from its branch after it was lost."""
     path = Path(workspace.path)
-    if not (path / ".git").exists():
+    if not await asyncio.to_thread((path / ".git").exists):
         # Only this worktree's stale record, if git still has one; the user's other worktrees are left alone.
         await _git(workspace.repo_dir, "worktree", "remove", "--force", str(path), check=False)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
         branch = await _git(workspace.repo_dir, "rev-parse", "--verify", "-q", f"refs/heads/{workspace.branch}",
                             check=False)
         if branch.returncode == 0:
@@ -531,9 +553,9 @@ async def ensure_worktree(workspace: StepWorkspace) -> None:
         else:
             await _git(workspace.repo_dir, "worktree", "add", "-q", "-b", workspace.branch, str(path),
                        workspace.base_commit)
-        for relative in workspace.links:
-            _link_one(workspace, relative)  # a lost worktree gets its links back
-    Path(workspace.work_dir).mkdir(parents=True, exist_ok=True)
+        if workspace.links:
+            await asyncio.to_thread(_link_all, workspace, workspace.links)  # a lost worktree gets its links back
+    await asyncio.to_thread(Path(workspace.work_dir).mkdir, parents=True, exist_ok=True)
 
 
 def _in_worktree(workspace: StepWorkspace, relative: str) -> str:
@@ -605,10 +627,41 @@ def _files_detail(files: Sequence[str], limit: int = 20) -> str:
     return shown + (f" (+{len(files) - limit} more)" if len(files) > limit else "")
 
 
+def _still_links(work_dir: Path, links: Sequence[str]) -> tuple[str, ...]:
+    return tuple(p for p in links if (work_dir / p).is_symlink())
+
+
+def _partition_links(work_dir: Path, links: Sequence[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    still = tuple(p for p in links if (work_dir / p).is_symlink())
+    still_set = set(still)
+    replaced = tuple(p for p in links if p not in still_set and os.path.lexists(work_dir / p))
+    return still, replaced
+
+
+def _prepare_snapshot_paths(
+    toplevel: Path, paths_stdout: bytes, staged_stdout: bytes, pathspec: Path,
+) -> tuple[bool, list[bytes]]:
+    selected = set(paths_stdout.split(b"\0")) - {b""}
+    missing = []
+    for entry in staged_stdout.split(b"\0"):
+        if not entry:
+            continue
+        _, path = entry.split(b"\t", 1)
+        if path in selected or os.path.lexists(toplevel / os.fsdecode(path)):
+            selected.add(path)
+        else:
+            # New staged files removed from disk cannot be added by pathspec.
+            # Retain their staged blobs and modes after capturing the worktree.
+            missing.append(entry)
+    if selected:
+        pathspec.write_bytes(b"\0".join(sorted(selected)) + b"\0")
+    return bool(selected), missing
+
+
 @git_safe.attributed
 async def freeze_review(workspace: StepWorkspace, *, step_key: str) -> StepWorkspace:
     """Commit pending output before reviews start, retaining the active workspace and its reviewed HEAD."""
-    still = tuple(p for p in workspace.links if (Path(workspace.work_dir) / p).is_symlink())
+    still = await asyncio.to_thread(_still_links, Path(workspace.work_dir), workspace.links)
     try:
         frozen, _ = await _close_step_branch(workspace, step_key, still)
     except _Unmerged as exc:
@@ -619,7 +672,8 @@ async def freeze_review(workspace: StepWorkspace, *, step_key: str) -> StepWorks
 @git_safe.attributed
 async def snapshot_review(repo: Repo, *, task_id: str, step_key: str) -> str:
     """Freeze shared output without changing the workers' HEAD, index or working tree."""
-    with tempfile.TemporaryDirectory(prefix="looper-review-index-") as directory:
+    directory = await asyncio.to_thread(tempfile.mkdtemp, prefix="looper-review-index-")
+    try:
         env = {"GIT_INDEX_FILE": str(Path(directory) / "index")}
         await _git(repo.toplevel, "read-tree", repo.head, env=env)
         # An explicitly named ignored directory makes `git add` fail, even when it
@@ -628,21 +682,10 @@ async def snapshot_review(repo: Repo, *, task_id: str, step_key: str) -> str:
                            "--", repo.subdir or ".", env=env)
         # The real index also tracks new files explicitly added under ignored paths.
         staged = await _git(repo.toplevel, "ls-files", "-z", "--stage", "--", repo.subdir or ".")
-        selected = set(paths.stdout.split(b"\0")) - {b""}
-        missing = []
-        for entry in staged.stdout.split(b"\0"):
-            if not entry:
-                continue
-            _, path = entry.split(b"\t", 1)
-            if path in selected or os.path.lexists(Path(repo.toplevel) / os.fsdecode(path)):
-                selected.add(path)
-            else:
-                # New staged files removed from disk cannot be added by pathspec.
-                # Retain their staged blobs and modes after capturing the worktree.
-                missing.append(entry)
-        if selected:
-            pathspec = Path(directory) / "paths"
-            pathspec.write_bytes(b"\0".join(sorted(selected)) + b"\0")
+        pathspec = Path(directory) / "paths"
+        has_selected, missing = await asyncio.to_thread(
+            _prepare_snapshot_paths, Path(repo.toplevel), paths.stdout, staged.stdout, pathspec)
+        if has_selected:
             # Force only this selected set so tracked files under ignored parents update too.
             await _git(repo.toplevel, "--literal-pathspecs", "add", "-A", "-f", "--pathspec-file-nul",
                        f"--pathspec-from-file={pathspec}", env=env)
@@ -650,6 +693,8 @@ async def snapshot_review(repo: Repo, *, task_id: str, step_key: str) -> str:
             await _git(repo.toplevel, "update-index", "-z", "--index-info", env=env,
                        input=b"\0".join(missing) + b"\0")
         tree = (await _git(repo.toplevel, "write-tree", env=env)).text
+    finally:
+        await asyncio.to_thread(shutil.rmtree, directory, True)
     if tree == (await _git(repo.toplevel, "rev-parse", f"{repo.head}^{{tree}}")).text:
         return repo.head
     return (await _git(repo.toplevel, "commit-tree", "--no-gpg-sign", tree, "-p", repo.head,
@@ -673,8 +718,7 @@ async def merge(workspace: StepWorkspace, *, step_key: str, title: str,
     elif workspace.state is not StepWorkspaceState.MERGING:
         raise IllegalTransition(f"step workspace {workspace.id} is {workspace.state.value}; it cannot be merged")
     leftovers: str | None = None
-    still = tuple(p for p in workspace.links if (Path(workspace.work_dir) / p).is_symlink())
-    replaced = tuple(p for p in workspace.links if p not in still and os.path.lexists(Path(workspace.work_dir) / p))
+    still, replaced = await asyncio.to_thread(_partition_links, Path(workspace.work_dir), workspace.links)
     try:
         if workspace.result_commit is not None:
             await _check_frozen_result(workspace)
@@ -705,7 +749,7 @@ async def _check_frozen_result(workspace: StepWorkspace) -> None:
     if tip.returncode != 0 or tip.text != workspace.result_commit:
         raise _Unmerged(MergeError.STEP_BRANCH_CHANGED, "the step's branch no longer matches its frozen review result")
     path = Path(workspace.path)
-    if (path / ".git").exists():
+    if await asyncio.to_thread((path / ".git").exists):
         head = await _git(path, "symbolic-ref", "-q", "HEAD", check=False)
         if head.text != f"refs/heads/{workspace.branch}":
             raise _Unmerged(MergeError.STEP_BRANCH_CHANGED,
@@ -736,6 +780,10 @@ async def commit_pending(path: Path, links: Sequence[str], message: str) -> str 
     return await _rev(path, "HEAD")
 
 
+def _existing_literal_paths(path: Path, chosen: Sequence[str]) -> list[str]:
+    return [c for c in chosen if os.path.lexists(path / c[len(":(literal)"):])]
+
+
 async def commit_paths(path: Path, paths: Sequence[str], links: Sequence[str], message: str) -> str | None:
     """Commit only ``paths`` (relative to the checkout's top level) as Looper, leaving every other change, staged or
     not, where it is; paths at or under ``links`` are never committed. The commit, or None when nothing changed."""
@@ -745,7 +793,7 @@ async def commit_paths(path: Path, paths: Sequence[str], links: Sequence[str], m
         return None
     # ``add`` refuses a path that is gone from both the working tree and the index (a staged rename's old path);
     # ``commit --only`` still records its removal.
-    present = [c for c in chosen if os.path.lexists(path / c[len(":(literal)"):])]
+    present = await asyncio.to_thread(_existing_literal_paths, path, chosen)
     if present:
         await _git(path, "add", "-A", "--", *present)
     staged = await _git(path, "diff", "--cached", "--quiet", "--", *chosen, check=False)
@@ -764,7 +812,7 @@ async def _close_step_branch(workspace: StepWorkspace, step_key: str,
     workspace with its result commit, and that commit."""
     path = Path(workspace.path)
     leftovers: str | None = None
-    if (path / ".git").exists():
+    if await asyncio.to_thread((path / ".git").exists):
         head = await _git(path, "symbolic-ref", "-q", "HEAD", check=False)
         if head.text != f"refs/heads/{workspace.branch}":
             raise _Unmerged(MergeError.STEP_BRANCH_CHANGED,
@@ -837,6 +885,12 @@ async def _merge_into_target(workspace: StepWorkspace, step_key: str, title: str
 # --- Removing workspaces ---
 
 
+def _remove_worktree_dir(path: Path) -> None:
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    _remove_empty(path.parent)
+
+
 @git_safe.attributed
 async def remove(workspace: StepWorkspace, *, keep_branch: bool = False) -> StepWorkspace:
     """Delete the workspace's worktree and, unless ``keep_branch``, its branch; removed when both are gone.
@@ -844,13 +898,11 @@ async def remove(workspace: StepWorkspace, *, keep_branch: bool = False) -> Step
     A repository that no longer exists leaves only the directory to delete.
     """
     path = Path(workspace.path)
-    if Path(workspace.repo_dir).is_dir():
+    if await asyncio.to_thread(Path(workspace.repo_dir).is_dir):
         await forget_worktree(workspace.repo_dir, path)
         if not keep_branch:
             await _git(workspace.repo_dir, "branch", "-D", workspace.branch, check=False)
-    if path.exists():
-        await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
-    _remove_empty(path.parent)
+    await asyncio.to_thread(_remove_worktree_dir, path)
     return workspace if keep_branch else replace(workspace, removed_at=now())
 
 
@@ -933,7 +985,7 @@ async def forget_worktree(repo: str, path: Path) -> None:
     not with ``git worktree prune``, which would also drop the records of the user's own worktrees whose
     directories are missing."""
     await _git(repo, "worktree", "remove", "--force", str(path), check=False)
-    if path.exists():  # git could not remove it: delete it, then the record it leaves
+    if await asyncio.to_thread(path.exists):  # git could not remove it: delete it, then the record it leaves
         await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
         await _git(repo, "worktree", "remove", "--force", str(path), check=False)
 
@@ -948,7 +1000,7 @@ def _remove_empty(directory: Path) -> None:
 async def remove_orphan(path: Path, *, keep_branch: bool = False) -> None:
     """Delete a worktree directory no row knows: through its repository when git still knows it, with its
     ``looper/`` branch unless ``keep_branch``."""
-    if (path / ".git").is_file():
+    if await asyncio.to_thread((path / ".git").is_file):
         common = await _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
         branch = await _git(path, "symbolic-ref", "-q", "HEAD", check=False)
         if common.returncode == 0:
@@ -956,9 +1008,7 @@ async def remove_orphan(path: Path, *, keep_branch: bool = False) -> None:
             await forget_worktree(repo, path)
             if not keep_branch and branch.returncode == 0 and branch.text.startswith("refs/heads/looper/"):
                 await _git(repo, "branch", "-D", short_branch(branch.text), check=False)
-    if path.exists():
-        await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
-    _remove_empty(path.parent)
+    await asyncio.to_thread(_remove_worktree_dir, path)
 
 
 # --- A task's workspaces, and the sweep at startup ---
@@ -982,6 +1032,28 @@ async def remove_task(task_id: str, *, pool: Any = None) -> int:
     return removed
 
 
+def _resolve_paths(paths: Sequence[str]) -> set[Path]:
+    return {Path(p).resolve() for p in paths}
+
+
+def _find_orphan_worktrees(root: Path, known: set[Path]) -> tuple[list[Path], list[Path]]:
+    if not root.is_dir():
+        return [], []
+    orphans: list[Path] = []
+    task_dirs: list[Path] = []
+    for task_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        task_dirs.append(task_dir)
+        for path in sorted(p for p in task_dir.iterdir() if p.is_dir()):
+            if path.resolve() not in known:
+                orphans.append(path)
+    return orphans, task_dirs
+
+
+def _remove_empty_dirs(dirs: Sequence[Path]) -> None:
+    for directory in dirs:
+        _remove_empty(directory)
+
+
 async def sweep(runtime_root: Path) -> int:
     """At startup: remove the workspaces no task keeps. A completed task keeps none; a running, stopped or failed
     one keeps those not merged (until it is started over or deleted); a directory no row knows goes. Returns how many
@@ -989,7 +1061,7 @@ async def sweep(runtime_root: Path) -> int:
     from ..db import step_workspaces as db_step_workspaces
 
     kept = await db_step_workspaces.list_kept()
-    known = {Path(row["path"]).resolve() for row in kept}
+    known = await asyncio.to_thread(_resolve_paths, [row["path"] for row in kept])
     removed = 0
     for row in kept:
         workspace = StepWorkspace.from_row(row)
@@ -998,7 +1070,7 @@ async def sweep(runtime_root: Path) -> int:
                 workspace = workspace.moved(StepWorkspaceState.DISCARDED)
             workspace = await remove(workspace)
         elif workspace.state in (StepWorkspaceState.MERGED, StepWorkspaceState.DISCARDED) and \
-                Path(workspace.path).exists():
+                await asyncio.to_thread(Path(workspace.path).exists):
             # A merged one's commits are on the branch; a discarded one keeps its branch for its task.
             workspace = await remove(workspace, keep_branch=workspace.state is StepWorkspaceState.DISCARDED)
         else:
@@ -1006,11 +1078,10 @@ async def sweep(runtime_root: Path) -> int:
         await db_step_workspaces.save(workspace.row())
         removed += 1
     root = runtime_root / WORKTREES_DIR
-    if root.is_dir():
-        for task_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-            for path in sorted(p for p in task_dir.iterdir() if p.is_dir()):
-                if path.resolve() not in known:
-                    await remove_orphan(path)
-                    removed += 1
-            _remove_empty(task_dir)
+    orphans, task_dirs = await asyncio.to_thread(_find_orphan_worktrees, root, known)
+    for path in orphans:
+        await remove_orphan(path)
+        removed += 1
+    if task_dirs:
+        await asyncio.to_thread(_remove_empty_dirs, task_dirs)
     return removed

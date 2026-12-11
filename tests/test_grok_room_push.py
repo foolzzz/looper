@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from looper.db.activity import ActivityCategory
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.room import MemberKind, RoomDelivery, RoomInput, RoomService, Seat, room_section
 from looper.agents.runtimes import ADAPTERS, Capability, RoomPush
 from looper.agents.runtimes.channel import DeliveryResult
@@ -27,7 +27,7 @@ def test_grok_room_read_follows_receipts_without_timeout(tmp_path, agent_db, mon
     monkeypatch.setattr(worker, "ROOM_ITEM_TIMEOUT_SEC", 0.01)
 
     async def run():
-        launch = Launch()
+        launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
         runtime = replace(launch.profile.runtime, type="grok", capabilities=ADAPTERS["grok"].capabilities | {Capability.STEER})
         launch = replace(launch, settings=replace(launch.settings, profile=replace(launch.profile, runtime=runtime)))
         pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
@@ -117,7 +117,7 @@ def test_grok_room_push_can_accept_while_worker_consumes_a_tool_event(tmp_path, 
                                "FAKE_ACP_ROOT": str(tmp_path), "FAKE_ACP_STEER_RESULT": report},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         channel = GrokChannel(process, model="grok-4.7", cwd=str(tmp_path))
-        launch = Launch()
+        launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
         runtime = replace(launch.profile.runtime, type="grok", capabilities=probe.capabilities)
         launch = replace(launch, settings=replace(launch.settings, profile=replace(launch.profile, runtime=runtime)))
         pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)
@@ -251,7 +251,7 @@ def test_grok_room_delivery_after_last_tool_keeps_report_and_unread_cursor(
                 stdout.feed_eof()
 
         channel = GrokChannel(SimpleNamespace(stdin=Writer(), stdout=stdout), model="grok", cwd=str(tmp_path))
-        launch = Launch()
+        launch = Launch(role=AgentType.TASK_MANAGER, use_id="task_manager")
         runtime = replace(launch.profile.runtime, type="grok", capabilities=ADAPTERS["grok"].capabilities | {Capability.STEER})
         launch = replace(launch, settings=replace(launch.settings, profile=replace(launch.profile, runtime=runtime)))
         pool = WorkerPool(config=WorkerConfig(), runtime_root=tmp_path)

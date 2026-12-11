@@ -107,6 +107,9 @@ async def migrate(pool: Any, project_name: str, runtime_root: Path, *, execute: 
             raise ValueError("the knowledge vault is not configured")
         stored = json.loads(raw)
         config = vault.check_config(stored, validate_profile=False)
+        if config.backend != vault.FILES:
+            raise ValueError(f"project knowledge migration writes through a local git vault and needs the "
+                             f"{vault.FILES} knowledge vault backend; this vault uses {config.backend}")
         if stored.get("path") != str(config.path):
             raise ValueError("the configured vault path now resolves elsewhere")
         directory = knowledge_directory.validate(config, project["knowledge_dir"])

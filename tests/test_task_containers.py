@@ -28,7 +28,7 @@ RUNTIME = "/work"
 WORKTREE = "/work/task-worktrees/task-1"
 STEP_WORKTREE = "/work/worktrees/task-1/build-3"
 ROOTS = tc.roots_for("task-1", RUNTIME, worktree_path=WORKTREE)
-DEFAULTS = {"enabled": False, "stop_after_hours": 24, "remove_after_days": None}
+DEFAULTS = {"enabled": False, "stop_after_hours": 24, "remove_after_days": 7}
 
 
 def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=None):
@@ -39,7 +39,9 @@ def view(name="c1", *, state="running", directory=WORKTREE, oneoff=True, cid=Non
 class FakeDocker:
     """A stand-in Docker client: ``ps`` lists ``containers``; pause, unpause, stop and rm change them."""
 
-    def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0, slow=None, hang=()):
+    def __init__(self, containers=(), *, down=False, fail=(), raise_on=(), delay=0.0, slow=None, hang=(),
+                 mem_total=str(16 * 1024 ** 3), info_fail=False, update_fail=(), limits=None,
+                 mem_usage=None, stats_fail=(), stats_raise=()):
         self.containers = {c.id: c for c in containers}
         self.calls = []
         self.down = down
@@ -49,6 +51,13 @@ class FakeDocker:
         self.slow = dict(slow or {})  # verb: seconds that verb takes (the daemon still acts when the call ends)
         self.hang = set(hang)  # (verb, id): the client never answers; it must be cancelled
         self.cancelled = []  # argv of the calls that were cancelled (a real client would have been killed)
+        self.mem_total = mem_total  # what `docker info --format {{.MemTotal}}` prints; None/"" means unreadable
+        self.info_fail = info_fail  # `docker info` exits non-zero
+        self.update_fail = set(update_fail)  # container ids whose `docker update` exits non-zero
+        self.memory_limits = dict(limits or {})  # container id -> bytes, as `docker inspect` would report
+        self.mem_usage = dict(mem_usage or {})  # container id -> used bytes, as `docker stats` would report
+        self.stats_fail = set(stats_fail)  # container ids whose `docker stats` exits non-zero
+        self.stats_raise = set(stats_raise)  # container ids whose `docker stats` loses the daemon
 
     async def __call__(self, argv):
         self.calls.append(list(argv))
@@ -65,6 +74,28 @@ class FakeDocker:
         if self.down:
             raise tc.DockerUnavailable("no daemon")
         verb = argv[0]
+        if verb == "info":
+            if self.info_fail:
+                return tc.RunResult(1)
+            return tc.RunResult(0, "" if self.mem_total is None else str(self.mem_total))
+        if verb == "inspect":
+            ids = argv[1:argv.index("--format")]
+            return tc.RunResult(0, "\n".join(str(self.memory_limits.get(cid, 0)) for cid in ids))
+        if verb == "stats":
+            cid = argv[-1]
+            if cid in self.stats_raise:
+                raise tc.DockerUnavailable("the daemon went away")
+            if cid in self.stats_fail:
+                return tc.RunResult(1)
+            # A live container always uses some memory; 1 MiB is the stand-in's low-usage default.
+            return tc.RunResult(0, f"{self.mem_usage.get(cid, 1024 ** 2)} / {self.mem_total}\n")
+        if verb == "update":
+            cid = argv[-1]
+            if cid in self.update_fail:
+                return tc.RunResult(1)
+            cap = int(argv[argv.index("--memory") + 1])
+            self.memory_limits[cid] = cap
+            return tc.RunResult(0)
         if verb == "ps":
             lines = ["\t".join((c.id, c.name, c.state, c.project, c.working_dir, "True" if c.oneoff else "False"))
                      for c in self.containers.values()]
@@ -113,10 +144,13 @@ class FakeRegistry:
             "paused_at": None if state == "running" else ((old["paused_at"] if was_paused else now) if paused
                                                           else (old or {}).get("paused_at")),
             "stopped_at": ((old["stopped_at"] if was_stopped else now) if stopped else None),
-            "limit_outcome": (old or {}).get("limit_outcome")}
+            "limit_outcome": (old or {}).get("limit_outcome"),
+            "limit_detail": (old or {}).get("limit_detail")}
 
-    async def set_limit_outcome(self, task_id, container_id, outcome, *, pool=None):
-        self.rows[(task_id, container_id)]["limit_outcome"] = outcome
+    async def set_limit_outcome(self, task_id, container_id, outcome, *, detail=None, pool=None):
+        row = self.rows[(task_id, container_id)]
+        row["limit_outcome"] = outcome
+        row["limit_detail"] = detail
 
     async def forget(self, task_id, container_ids=None, *, pool=None):
         for key in [k for k in self.rows if k[0] == task_id and (container_ids is None or k[1] in container_ids)]:
@@ -166,6 +200,17 @@ def notes(monkeypatch):
 
     monkeypatch.setattr(db_activity, "insert_activity", insert)
     return written
+
+
+@pytest.fixture(autouse=True)
+def no_project_override(monkeypatch):
+    """The non-DB tests have no projects table: every task inherits the computed default cap."""
+
+    async def get_task_project(task_id, *, pool=None):
+        return None
+
+    monkeypatch.setattr(tc.db_projects, "get_task_project", get_task_project)
+    return get_task_project
 
 
 @pytest.fixture
@@ -359,16 +404,17 @@ def test_the_settings_are_default_off_validated_and_fail_closed(stored, monkeypa
     assert stored == {tc.ENABLED_KEY: "true"}
     assert asyncio.run(tc.update({"stop_after_hours": 6, "remove_after_days": 7})) == {
         "enabled": True, "stop_after_hours": 6, "remove_after_days": 7}  # only the fields given change
-    assert asyncio.run(tc.update({"remove_after_days": None}))["remove_after_days"] is None
+    assert asyncio.run(tc.update({"remove_after_days": 0}))["remove_after_days"] == 0  # 0 disables cleanup
+    assert asyncio.run(tc.update({"remove_after_days": None}))["remove_after_days"] == 7  # null restores the default
     assert asyncio.run(tc.update({"enabled": None, "stop_after_hours": None})) == DEFAULTS and stored == {}
     for bad in ({}, {"enabled": "true"}, {"enabled": 1}, {"enabled": True, "x": 1}, {"stop_after_hours": 0},
                 {"stop_after_hours": True}, {"stop_after_hours": 1.5}, {"remove_after_days": "7"},
-                {"remove_after_days": 0}, {"remove_after_days": 10 ** 6}):
+                {"remove_after_days": -1}, {"remove_after_days": 10 ** 6}):
         with pytest.raises(ValueError):
             asyncio.run(tc.update(bad))
     assert stored == {}
     stored.update({tc.ENABLED_KEY: "yes", tc.STOP_AFTER_KEY: "junk", tc.REMOVE_AFTER_KEY: "-3"})
-    assert asyncio.run(tc.config()) == tc.Config()
+    assert asyncio.run(tc.config()) == tc.Config()  # unreadable values fall back to the defaults
     monkeypatch.setattr(system_settings, "get_settings", AsyncMock(side_effect=RuntimeError("down")))
     assert asyncio.run(tc.enabled()) is False
 
@@ -411,7 +457,8 @@ def test_operator_readback_update_and_audit_row(tmp_path, monkeypatch, stored):
                 status, _, answer = await _send(server, f"POST /api/v1/task_container_guard/{action}",
                                                _bearer(TOKEN), json.dumps(body))
                 assert status == 200 and answer["result"] == expected, answer
-            for bad in ({"enabled": "yes"}, {"stop_after_hours": 0}, {"remove_after_days": "7"}, {}):
+            for bad in ({"enabled": "yes"}, {"stop_after_hours": 0}, {"remove_after_days": "7"},
+                        {"remove_after_days": -1}, {}):
                 status, _, answer = await _send(server, "POST /api/v1/task_container_guard/update", _bearer(TOKEN),
                                                json.dumps(bad))
                 assert status in (400, 422) and stored == {}, bad

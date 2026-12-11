@@ -102,8 +102,12 @@ async def run(tmp_path: Path, transport: OversizedTransport, **kwargs: Any) -> t
     return instance, bus
 
 
+def dropped_windows(instance: LarkChannelAdapter) -> list[dict[str, Any]]:
+    return [w for w in instance.healthcheck()["catchup"]["windows"] if w["state"] == "dropped"]
+
+
 def too_large_windows(instance: LarkChannelAdapter) -> list[dict[str, Any]]:
-    return [w for w in instance.healthcheck()["catchup"]["windows"] if w["reason"] == "too_large"]
+    return [w for w in dropped_windows(instance) if w["reason"] == "too_large"]
 
 
 def test_an_over_cap_message_is_fetched_and_delivered_like_any_other_and_dedups(tmp_path: Path) -> None:
@@ -130,10 +134,12 @@ def test_a_failed_fetch_retries_once_then_replies_once_and_records_without_conte
         instance, bus = await run(tmp_path, transport)
         try:
             assert transport.reads == ["om_big", "om_big"]  # one attempt plus one retry, the repeat not fetched again
-            assert [(c["chat_id"], c["text"]) for c in transport.sent()] == [("oc_dm", REPLY)]
-            (window,) = too_large_windows(instance)
+            assert [(c["chat_id"], c["text"]) for c in transport.sent()] == [("oc_dm", "未能读取这条消息，没有处理")]
+            (window,) = dropped_windows(instance)
             assert window["chat_id"] == "oc_dm" and window["state"] == "dropped"
-            assert window["note"] == "message_id=om_big size=300000"
+            assert window["reason"] == "retry_exhausted"
+            assert window["note"] == "message_id=om_big size=300000 cause=fetch_error"
+            assert too_large_windows(instance) == []
             assert SECRET not in json.dumps(instance.healthcheck())
             assert [m.payload["text"] for m in bus.journal.undelivered()] == ["next"]  # the stream went on
         finally:
@@ -165,7 +171,8 @@ def test_an_unknown_chat_is_recorded_without_a_reply(tmp_path: Path) -> None:
         instance, bus = await run(tmp_path, transport)
         try:
             assert transport.sent() == []
-            assert len(too_large_windows(instance)) == 1
+            (window,) = dropped_windows(instance)
+            assert window["reason"] == "retry_exhausted" and too_large_windows(instance) == []
         finally:
             await instance.stop()
             await bus.shutdown()
@@ -179,8 +186,9 @@ def test_an_unknown_id_is_not_fetched_and_the_stream_continues(tmp_path: Path) -
         instance, bus = await run(tmp_path, transport)
         try:
             assert transport.reads == []
-            (window,) = too_large_windows(instance)
-            assert window["note"] == "message_id=unknown size=300000"
+            (window,) = dropped_windows(instance)
+            assert window["reason"] == "fetch_failed" and too_large_windows(instance) == []
+            assert window["note"] == "message_id=unknown size=300000 cause=missing_message_id"
             assert [m.payload["text"] for m in bus.journal.undelivered()] == ["next"]
         finally:
             await instance.stop()
@@ -194,7 +202,9 @@ def test_a_sender_off_the_allowlist_gets_no_reply(tmp_path: Path) -> None:
         transport = OversizedTransport([marker(sender_id=OTHER_ID)])
         instance, bus = await run(tmp_path, transport)
         try:
-            assert transport.sent() == [] and len(too_large_windows(instance)) == 1
+            assert transport.sent() == []
+            (window,) = dropped_windows(instance)
+            assert window["reason"] == "retry_exhausted" and too_large_windows(instance) == []
         finally:
             await instance.stop()
             await bus.shutdown()

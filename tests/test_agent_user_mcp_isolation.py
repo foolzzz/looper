@@ -155,9 +155,15 @@ def _claude(settings_env: tuple[tuple[str, str], ...] = (), root: Path | None = 
     return dataclasses.replace(launch, settings=dataclasses.replace(launch.settings, env=settings_env))
 
 
+def _agy(settings_env: tuple[tuple[str, str], ...] = (), root: Path | None = None) -> Launch:
+    from tests.test_agy_runtime import _launch
+
+    return _launch(env=settings_env)
+
+
 LAUNCHES: dict[str, Callable[..., Launch]] = {
     "claude-code": _claude, "codex": _codex, "grok": _grok, "omp": _omp, "coco": _coco, "cursor-agent": _cursor,
-    "pi": _pi, "dsh": _dsh,
+    "pi": _pi, "dsh": _dsh, "agy": _agy,
 }
 
 
@@ -446,7 +452,7 @@ def test_cursor_resident_turns_keep_the_private_home(private_cursor_home: Path, 
     adapter = ADAPTERS["cursor-agent"]
     command = adapter.resident_command("cursor-agent", cwd=tmp_path, prompt_file=_prompt(tmp_path / "runtime"),
                                        launch=_cursor())
-    session = adapter.resident_session("label")
+    session = cursor_agent.ResidentCursor(label="label")
     session._base, _, _ = session._split(command)
     argv = session._turn_argv()
     session_home = Path(_assignments(argv)["HOME"])

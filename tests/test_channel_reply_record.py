@@ -43,7 +43,7 @@ def test_outage_observer_counts_only_actual_outbound_deliveries(tmp_path, lark_c
     envelope = MessageEnvelope.create(source=MANAGER_ADDRESS, target=channel_address(kind, f'channel-{kind}'),
         message_type=MessageType.STATUS_UPDATE, payload=payload, correlation_id='c1')
 
-    async def messages(_):
+    async def messages(_, settle=True):
         yield envelope
 
     adapter._bus = SimpleNamespace(subscribe=messages, runtime_root=tmp_path)

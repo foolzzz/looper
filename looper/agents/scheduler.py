@@ -71,7 +71,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -485,6 +485,7 @@ class Scheduler:
         # The one notice-retry task. The loop does not wait for it.
         self._notice_retries: asyncio.Task[Any] | None = None
         self._drain = drain
+        self.before_first_tick: Callable[[], Awaitable[None]] | None = None
         self._starting = 0
         self._gates: set[asyncio.Task[Any]] = set()  # the drain's gates: a task leaves when it ends, however it ends
 
@@ -550,9 +551,13 @@ class Scheduler:
                         schedule["id"], launched.run_id, launched.task_id)
             launched.task_id = None
 
-    async def start(self) -> None:
+    async def prepare(self) -> None:
+        """Prepare the standalone command runner before HTTP requests can trigger manual command runs."""
         if self._commands is not None:
             await asyncio.to_thread(self._commands.prepare)
+
+    async def start(self) -> None:
+        await self.prepare()
         # A gate cannot outlive the server that ran it. A notice claimed as sending cannot be told from one the
         # channel already accepted, so it is uncertain and is not sent again.
         async with db_connection.transaction() as conn:
@@ -645,6 +650,11 @@ class Scheduler:
             task.add_done_callback(self._gates.discard)
 
     async def _loop(self) -> None:
+        if self.before_first_tick is not None:
+            try:
+                await self.before_first_tick()
+            except Exception:
+                logger.exception("scheduler startup recovery failed; continuing with scheduled checks")
         while True:
             try:
                 await self.tick()
@@ -1235,6 +1245,7 @@ class Scheduler:
     async def _start_runner(self, schedule: Mapping[str, Any], spec: CommandSpec) -> None:
         assert self._commands is not None
         try:
+            await self.prepare()
             pid, started = await asyncio.to_thread(self._commands.spawn, spec)
         except (OSError, RuntimeError) as exc:
             async with db_connection.transaction() as conn:
@@ -1316,6 +1327,9 @@ class Scheduler:
             snapshot = effective.template.snapshot(effective.values, effective.roles)
             snapshot["inputs"] = [{**asdict(item), "value": effective.values.get(item.key, "")}
                                   for item in effective.template.inputs]
+        from .advisor_profile import initial_task_advisor_fields
+
+        advisor_fields = await initial_task_advisor_fields(project_id=schedule["project_id"], pool=conn)
         await db_tasks.create_task(
             task_id=task_id, requirement=requirement, project_id=schedule["project_id"],
             work_dir=effective.work_dir, status=db_tasks.READY, schedule_id=schedule["id"],
@@ -1323,9 +1337,15 @@ class Scheduler:
             workspace_dir=effective.work_dir, workspace_mode=effective.workspace_mode,
             manager_id=schedule["manager_id"],
             template=snapshot,
+            initiator="schedule",
+            **advisor_fields,
         )
         if effective.profiles:
-            await db_layers.set_profile_overrides(conn, task_id, effective.profiles)
+            agent_choices = await conn.fetch(
+                "SELECT role FROM schedule_profile_overrides WHERE schedule_id=$1 AND profile_chosen_by='role'",
+                schedule["id"])
+            await db_layers.set_profile_overrides(conn, task_id, effective.profiles,
+                                                 chosen_by_role={row["role"] for row in agent_choices})
         if schedule["task_limits"]:
             await db_layers.set_task_limits(conn, task_id, schedule["task_limits"])
         for role in effective.roles:

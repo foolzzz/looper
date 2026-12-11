@@ -3,6 +3,7 @@ import type { SettingWarning } from "@/lib/api";
 const REASON_LABELS: Record<string, string> = {
   restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
   task_manager_runtime_without_sandbox: "运行时没有 OS shell 沙箱（任务管家）",
+  default_cannot_run_uses: "共享默认已保存，但无工具角色需单独配置",
 };
 
 /** A non-blocking warning returned with a successful settings save: the value was stored, with fixes to apply. */

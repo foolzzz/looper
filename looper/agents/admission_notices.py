@@ -2,18 +2,24 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+import hashlib
 import logging
+from enum import StrEnum
+from uuid import uuid4
 
-from ..db import profile_registry, provider_limits, system_settings
+from ..db import channel_outbox, profile_registry, provider_limits, system_settings
+from .channels.base import PostOutcome, PostReceipt
 
 logger = logging.getLogger(__name__)
 Sender = Callable[..., Awaitable[tuple[bool, str | None]]]
 _sender: Sender | None = None
+_receipt_sender: Callable[..., Awaitable[PostReceipt]] | None = None
+NOTICE_LEASE_SECONDS = 120
 
 
-def configure(sender: Sender | None) -> None:
-    global _sender
-    _sender = sender
+def configure(sender: Sender | None, *, receipt_sender: Callable[..., Awaitable[PostReceipt]] | None = None) -> None:
+    global _sender, _receipt_sender
+    _sender, _receipt_sender = sender, receipt_sender
 
 
 async def freeze_alert(
@@ -99,29 +105,68 @@ async def pause_alert(
     return await operator_notice(f"{kind}:{provider_id}:{label}:{episode}", text)
 
 
+class NoticeReceipt(StrEnum):
+    CONFIRMED = "confirmed"
+    PREVIOUSLY_CONFIRMED = "previously_confirmed"
+    NOT_SENT = "not_sent"
+
+
 async def operator_notice(key: str, text: str) -> bool:
-    """Send ``text`` to the operator's dashboard chat once per ``key`` (the claim row); an unsent claim is released.
-    Never raises; False when nothing was sent now (no sender or chat yet, already sent, or a failed send)."""
+    """Whether this call sent the operator notice."""
+    return await operator_notice_receipt(key, text) is NoticeReceipt.CONFIRMED
+
+
+async def operator_notice_receipt(key: str, text: str) -> NoticeReceipt:
+    """Keep a lease distinct from a confirmed receipt and reuse a durable send on recovery."""
+    from .channels.outbound import derived_key, require_durable_post
     from .gate_service import dashboard_target
 
-    claimed = sent = False
+    sender, receipt_sender = _sender, _receipt_sender
+    sent = False
     try:
+        stored = (await system_settings.get_settings([key])).get(key)
+        if stored == "sent":
+            return NoticeReceipt.PREVIOUSLY_CONFIRMED
         chat = await dashboard_target()
-        if _sender is None or chat is None:
-            return False
-        claimed = await system_settings.claim(key, "sent")
+        if chat is None or (receipt_sender is None and sender is None):
+            return NoticeReceipt.NOT_SENT
+
+        if stored == "sending" and receipt_sender is not None:
+            # A pre-lease claim is recoverable only if the previous sender left a receipt.
+            for previous_key in (key, derived_key(chat.channel_id, key, 0)):
+                if await channel_outbox.has_sent_key(chat.channel_id, chat.target.id, previous_key):
+                    await system_settings.finish_lease(key, stored, receipt="sent")
+                    return NoticeReceipt.PREVIOUSLY_CONFIRMED
+            return NoticeReceipt.NOT_SENT
+
+        route = f"{chat.channel_id}/{chat.target.kind.value}/{chat.target.id}"
+        binding = hashlib.sha256(route.encode()).hexdigest()
+        owner = f"sending:{uuid4().hex}:{binding}"
+        claimed = await system_settings.claim_lease(key, owner, expired_pattern=f"sending:%:{binding}",
+                                                     seconds=NOTICE_LEASE_SECONDS)
         if not claimed:
-            return False
-        sent, error = await _sender(chat.channel_id, chat.target.id, text, group=chat.target.group,
-                                    idempotency_key=key)
-        if not sent:
+            stored = (await system_settings.get_settings([key])).get(key)
+            return NoticeReceipt.PREVIOUSLY_CONFIRMED if stored == "sent" else NoticeReceipt.NOT_SENT
+
+        if receipt_sender is not None:
+            idempotency_key = "notice:" + hashlib.sha256(key.encode()).hexdigest()[:40]
+            if await channel_outbox.has_sent_key(chat.channel_id, chat.target.id, idempotency_key):
+                await system_settings.finish_lease(key, owner, receipt="sent")
+                return NoticeReceipt.PREVIOUSLY_CONFIRMED
+            with require_durable_post():
+                result = await receipt_sender(chat.channel_id, chat.target, text, idempotency_key=idempotency_key)
+            sent, error = result.success, result.error
+            rejected = result.result is PostOutcome.REJECTED
+        else:
+            sent, error = await sender(chat.channel_id, chat.target.id, text, group=chat.target.group,
+                                        idempotency_key=key)
+            rejected = not sent
+        if sent:
+            await system_settings.finish_lease(key, owner, receipt="sent")
+        else:
+            if rejected:
+                await system_settings.finish_lease(key, owner, receipt=None)
             logger.error("cannot send operator notice %s: %s", key, error)
     except Exception:
         logger.error("cannot deliver operator notice %s", key, exc_info=True)
-    finally:
-        if claimed and not sent:
-            try:
-                await system_settings.put_settings({key: None})
-            except Exception:
-                logger.error("cannot release operator notice claim %s", key, exc_info=True)
-    return sent
+    return NoticeReceipt.CONFIRMED if sent else NoticeReceipt.NOT_SENT

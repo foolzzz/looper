@@ -48,6 +48,7 @@ _READ_TIMEOUT_SECONDS = 30.0
 _LABEL = "the uploaded file"
 # The file's own description, shown with the preview: a short string each, from the file's head.
 _ABOUT_FIELDS = ("format", "looper_version", "exported_at", "secrets")
+_LADDER_PROJECT_FIELDS = ("ladder", "ladder_strong_profile", "ladder_repeat")
 
 
 class ImportNotFound(LookupError):
@@ -107,6 +108,11 @@ async def authorize(data: dict[str, Any], policy: Literal["client", "operator"] 
            and "memory_closeout" in project["execution"] for project in data.get("projects", [])):
         raise OpError(ErrorCode.FORBIDDEN, "Memory closeout requires operator identity; "
                       "upload this configuration with an operator token")
+    if any(isinstance(project, dict) and isinstance(project.get("execution"), dict)
+           and any(key in project["execution"] for key in _LADDER_PROJECT_FIELDS)
+           for project in data.get("projects", [])):
+        raise OpError(ErrorCode.FORBIDDEN, "Escalation ladder settings require operator identity; "
+                      "upload this configuration with an operator token")
     if data.get("settings", {}).get("chat"):
         raise OpError(ErrorCode.FORBIDDEN, "Chat settings require operator identity; "
                       "upload this configuration with an operator token")
@@ -152,6 +158,9 @@ async def _run(data: dict[str, Any], *, apply: bool, client: bool = False) -> co
         await scheduler_settings.load()  # a minimum interval in the file applies at once
         await persona.load()  # the default Manager's persona applies at once
         await chat_settings.load()
+        from . import task_conversations_settings
+
+        await task_conversations_settings.load()
         if "manager_lanes" in data.get("settings", {}):
             from . import lanes_settings
 

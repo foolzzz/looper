@@ -369,7 +369,15 @@ def test_rich_posts_and_unsupported_types_through_the_cli_event_stream(
             await adapter.stop()
             await bus.shutdown()
 
-    direct, group, image, file = asyncio.run(main())
+    messages = asyncio.run(main())
+    dm_ids = [
+        m.payload["channel_context"]["message_id"]
+        for m in messages
+        if m.payload["channel_context"]["chat_id"] == "oc_dm"
+    ]
+    assert dm_ids == ["om_post", "om_image", "om_file"]
+    by_id = {m.payload["channel_context"]["message_id"]: m for m in messages}
+    direct, group, image, file = (by_id["om_post"], by_id["om_group_post"], by_id["om_image"], by_id["om_file"])
     assert direct.payload["text"] == (
         'Weekly\n**Hello** [Spec](https://example.com/spec)\n[image 1]\n\n'
         '```go\n    fmt.Println(1)\n```\n[file 2: a "q".pdf]')
@@ -408,11 +416,12 @@ def test_in_a_group_the_status_and_the_answer_reply_to_the_message_and_progress_
 
     assert asyncio.run(main()) == [True, True, True]
     calls = _calls(lark_cli_stand_in)
-    status, answer, closing, progress = calls
+    status, final_edit, progress = calls
     assert status[:-1] == reply_command("om_11", text="")[1:-1] and status[-1].startswith("⏳ 处理中")
-    assert answer == reply_command("om_11", markdown="任务已创建：**calc**")[1:]
-    # The status message the reply sent is edited in place.
-    assert closing[:6] == ["im", "+messages-edit", "--as", "bot", "--message-id", "om_r0001"]
+    # Single-bubble finalization replaces the status message in place with the Markdown answer.
+    assert final_edit == [
+        "im", "+messages-edit", "--as", "bot", "--message-id", "om_r0001", "--markdown", "任务已创建：**calc**",
+    ]
     assert progress == send_command(chat_id="oc_group", markdown="进度更新: 0/1 完成")[1:]
 
 
@@ -666,6 +675,7 @@ def test_a_stop_arriving_as_a_send_finishes_ends_and_records_it_once(
             assert outbound.done()
             sends = [call for call in _calls(lark_cli_stand_in) if "+messages-send" in call]
             assert len(sends) == 1 and "--idempotency-key" not in sends[0]
+            await bus.journal.run_exclusive(lambda: None)  # the queued delivered mark lands first
             delivered_log = tmp_path / ".local" / "agent-bus" / "delivered.txt"
             delivered = delivered_log.read_text().splitlines() if delivered_log.exists() else []
             assert recorded == [True]

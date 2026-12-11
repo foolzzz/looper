@@ -68,13 +68,14 @@ GROUP_LABEL = " · 全部消息"
 GROUP_REQUESTS_NOTE = """\
 ## Requests in group chats
 For chats marked 全部消息, messages that @-mention the user or were sent by the user still follow the scope
-above and all enabled Intent types. Only the other human messages use the following group rule instead of
-the user-only scope and type guidance above. Recognize development requests and bug reports in those messages
-regardless of whom they address (the group, a team, a named person, or nobody) and whether someone has accepted
-the work. Acceptance does not cancel the original request; do not make a separate intent for the acceptance.
-Use dev_task for a concrete requirement, change, scenario needing support or access request. Use bug_triage
-for reported broken behaviour, errors or incorrect data. A one-line bug report counts even with an @-mention
-of someone else, no explicit request to investigate, no detail and no link.
+above and all enabled Intent types (do not create an intent when the user (用户本人) volunteers for, claims, or
+states they are already taking on an alert or work themselves). Only the other human messages use the following
+group rule instead of the user-only scope and type guidance above. Recognize development requests and bug reports
+in those messages regardless of whom they address (the group, a team, a named person, or nobody) and whether
+someone has accepted the work. Acceptance does not cancel the original request; do not make a separate intent for
+the acceptance. Use dev_task for a concrete requirement, change, scenario needing support or access request. Use
+bug_triage for reported broken behaviour, errors or incorrect data. A one-line bug report counts even with an
+@-mention of someone else, no explicit request to investigate, no detail and no link.
 Exclude small talk, Q&A answers, agreement or echoes, and follow-ups, status updates or decisions with no new
 request or bug report. Merge messages raising the same matter into one intent with all their sources, or use
 same_as for a recent intent about that matter."""
@@ -111,8 +112,10 @@ INTENTS_INSTRUCTIONS = """\
 From the user's messages, find the things the user may need to act on, of the types listed below: something they
 are asked to do, or agreed to do, and alerts from the listed alert bots. Each m message was sent to the user in a
 direct chat, @-mentions the user in a group, was sent by the user, or comes from a listed alert bot. A message about
-someone else's work, an idea in passing or a question already answered is not one. Write the title and the summary
-in the language of the messages: what is asked, by whom, with the evidence given."""
+someone else's work, an idea in passing or a question already answered is not one. A message sent by the user
+(用户本人) claiming an alert or stating they are taking on or already handling work themselves (for example "I'll take
+this" / "我来看") is self-owned work, not an intent to raise for confirmation. Write the title and the summary in the
+language of the messages: what is asked, by whom, with the evidence given."""
 
 _REPLY_HEAD = """\
 ## Your reply
@@ -670,7 +673,7 @@ async def store_intents(conn: asyncpg.Connection, parsed: Parsed, *, source_id: 
         target = None
         if item["same_as"] is not None and not dropped and not (classification_on and item["type"] == leads_model.RULE_INTENT_TYPE):
             target = await conn.fetchval(
-                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND ((state IN ('pending', 'tasked') "
+                "SELECT id FROM intents WHERE id = $1 AND source_id = $2 AND via <> 'lead' AND ((state IN ('pending', 'tasked') "
                 "AND created_at >= $3) OR (state = 'rejected' AND created_at >= $4))",
                 item["same_as"], source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
         intent_id = await conn.fetchval(
@@ -787,7 +790,7 @@ async def recent_intents(conn: Any, source_id: str, *, now: datetime) -> list[di
         f"""
         SELECT i.id, i.type_key, i.state, i.title, i.created_at, COALESCE(NULLIF(c.name, ''), i.chat_id) AS chat_name
         FROM intents i LEFT JOIN source_chats c ON c.source_id = i.source_id AND c.chat_id = i.chat_id
-        WHERE i.source_id = $1 AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
+        WHERE i.source_id = $1 AND i.via <> 'lead' AND ((i.state IN ('pending', 'tasked') AND i.created_at >= $2)
                                     OR (i.state = 'rejected' AND i.created_at >= $3))
         ORDER BY i.created_at DESC, i.id DESC LIMIT {RECENT_INTENTS_MAX}
         """, source_id, now - SAME_MATTER_WITHIN, now - REJECTED_WITHIN)
@@ -1195,6 +1198,7 @@ async def execute(runs: Any, run_id: str, schedule: Mapping[str, Any], stream: M
     async def run(reminder: str, budget_usd: float, timeout_s: float) -> processor.ProcessorRun:
         nonlocal previous_record_id
         done = model_call.processor_result(await model_call.call(model_call.ProcessorCall(
+            use_id="processor.extraction",
             owner=schedule["id"], instructions=instructions(
                 kind, schedule["requirement"], types, group=bool(group and group.seqs), rules=rules_on)
             + (f"\n\n{reminder}" if reminder else ""), input_text=found.text, input_ref=reference,

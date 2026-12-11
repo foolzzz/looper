@@ -19,7 +19,7 @@ from looper.agents.runtimes.channel import DeliveryResult
 
 from fake_claude import fake_claude
 from looper import child_env
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.bus import MessageBus
 from looper.agents.message import MessageEnvelope, MessageType, planner_address, worker_address
 from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, RuntimeSpec
@@ -215,7 +215,7 @@ def _launch(executable: str, *, steer: bool = True) -> Launch:
     capabilities = CODEX.capabilities | {Capability.STEER} if steer else CODEX.capabilities
     profile = resolved_profile("profile", "codex/test", RuntimeSpec("runtime", "codex", "codex", executable,
                                                                 frozenset(capabilities)), provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @asynccontextmanager

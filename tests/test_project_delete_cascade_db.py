@@ -803,7 +803,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
 
         monkeypatch.setattr(tasks, "delete_task", checked_delete)
         await router.start(bus)
-        await planner.start(bus)
+        running = await tasks.get_task("task-running", pool=pool)
+        await planner.start(bus, run_no=running["run_no"])
         router._tasks["task-running"] = Task(task_id="task-running", requirement="Build", goal_id="", work_dir="",
                                               project_id=project["id"], status="running")
         router._planners["task-running"] = planner
@@ -813,7 +814,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
                 await bus.publish(MessageEnvelope.create(
                     source=planner_address("task-running"), target=TASK_ROUTER_ADDRESS,
                     message_type=MessageType.GOAL_STATUS,
-                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended."}))
+                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended.",
+                             **({"run_no": running["run_no"]} if end_kind == "completed" else {})}))
                 await asyncio.wait_for(stopping.wait(), 5)
             deleting = asyncio.create_task(_delete(project, tmp_path, bus, task_router=router))
             await asyncio.wait_for(stopping.wait(), 5)
@@ -895,7 +897,7 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         await _task(pool, project, "task-stopping", "stopping")
         await _task(pool, project, "task-done")
         await _schedule(pool, project)
-        bus = Bus()  # A fake runtime that receives the stop and does not stop.
+        bus = MessageBus(runtime_root=tmp_path)  # A bus with no router consuming the stop.
         planners = {"task-running"} if planner_pending else set()
         router = SimpleNamespace(has_planner=planners.__contains__, forget_task=planners.discard)
         with pytest.raises(projects.RequestError) as raised:
@@ -905,7 +907,11 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         assert "2 task(s) of project 'Example' are still stopping" in message
         assert "task-running" in message and "task-stopping" in message
         assert message.endswith("delete the project again to finish")
-        assert bus.of("task_stop") == ([] if planner_pending else ["task-running"])
+        queue = bus.get_queue(TASK_ROUTER_ADDRESS.agent_id)
+        if not planner_pending:
+            envelope = queue.get_nowait()
+            assert envelope.message_type is MessageType.TASK_STOP and envelope.payload["task_id"] == "task-running"
+        assert queue.empty()
         assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
         assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 3
@@ -914,6 +920,7 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         planners.clear()
         assert await _delete(project, tmp_path, bus, task_router=router) == {"deleted": project["id"]}
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+        await bus.shutdown()
 
     run_db(run, monkeypatch, timeout=15)
 

@@ -1,6 +1,5 @@
-"""Desktop RPC contract, client, and in-memory driver.
+"""Mode C desktop service, lease, policy, native macOS driver, and typed tools.
 
-Importing this package does not listen or start a process. The socket exists
-only when a caller passes ``enabled=True`` to the endpoint, which the service
-does not do.
+Importing this package does not listen on a socket, acquire a lease, compile
+or launch any helper process, or prompt for macOS permissions.
 """

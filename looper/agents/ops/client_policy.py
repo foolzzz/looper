@@ -158,6 +158,7 @@ _LATER_PLAIN = {
     # a task's requirement, configuration, roles and the rest beyond own-task input and control
     "task_update": "a task's requirement, title, directory or profiles",
     "tasks.requirement_update": "a task's requirement", "tasks.configure": "a task's configuration",
+    "tasks.advisor_profile": "a task's advisor profile",
     "tasks.role_update": "a task's role", "tasks.move": "a task's project", "tasks.continue": "a task's continuation",
     "tasks.delete": "a task", "waits.resume": "a task's wait", "waits.cancel": "a task's wait",
     # schedules other than the Planner session reset
@@ -169,7 +170,8 @@ _LATER_PLAIN = {
 
 POLICY: Mapping[str, Rule] = MappingProxyType({
     # ALLOW_OWN: a task of its own, created with a requirement and a title in an existing project; no project fields,
-    # Agent Profile, directory or task configuration (those wait for the operator)
+    # Agent Profile, directory or task configuration (those wait for the operator). ``start: false`` is normalized
+    # away as a no-op (``_without_noop_start``); ``start: true`` stays outside the allowed fields.
     "task_create": _own("create its own task", {"requirement", "title", "project"}, Target.NEW_TASK),
     "tasks.create": _own("create its own task", {"requirement", "project_id"}, Target.NEW_TASK,
                          _paths("project.", _PROJECT)),
@@ -193,7 +195,9 @@ POLICY: Mapping[str, Rule] = MappingProxyType({
        for name in ("providers.register", "providers.update")},
     **{name: _never(Never.MODEL_ROUTING, "model ids and routing")
        for name in ("models.create", "models.update", "models.delete", "model_uses.set", "model_uses.clear",
-                    "allowed_profiles.replace", "settings.allowed_profiles")},
+                    "allowed_profiles.replace", "settings.allowed_profiles",
+                    "model_modes.create", "model_modes.update", "model_modes.delete", "model_modes.copy",
+                    "model_modes.switch", "model_modes.save_current")},
     "settings.gateway": _never(Never.GATEWAY, "gateway aliases"),
     "concurrency": _never(Never.CONCURRENCY, "how many runs start on this machine"),
     "workspaces.discard": _never(Never.WORKSPACE_DISCARD, "discards a task's work"),
@@ -230,7 +234,7 @@ DECLARED_READ_WRITES = frozenset({"config.import_upload"})  # stages an uploaded
 
 # A configuration import's sections: a client's import is NEVER whatever it carries (``import_refusal``).
 IMPORT_SECTIONS = frozenset({"catalog", "channels", "installs", "managers", "profiles", "projects", "runtimes",
-                             "settings", "workflows", "gateway", "models", "providers", "secrets"})
+                             "settings", "workflows", "gateway", "models", "providers", "secrets", "modes"})
 IMPORT_METADATA = frozenset({"format", "exported_at", "looper_version"})
 
 
@@ -274,6 +278,21 @@ def never_field(operation_id: str, arguments: Mapping[str, Any]) -> Never | None
     return next((what for path, what in paths.items() if _carries(arguments, path)), None)
 
 
+# The Manager tool's task creation is the only creation whose schema carries ``start`` (the domain
+# ``tasks.create`` has no such field, so its closed-schema validation already refuses it). A client's task is
+# created ready and can never be started in the creation call, so an explicit ``start: false`` is just the default.
+_TASK_CREATE = "task_create"
+
+
+def _without_noop_start(operation_id: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Drop a task creation's ``start`` when it is the typed boolean False: the same as not sending it, because a
+    client-created task never starts anyway. Any other value (``true``, a string, a number, null) stays in place so
+    the field check refuses it. The caller's mapping is never mutated."""
+    if operation_id == _TASK_CREATE and arguments.get("start") is False:
+        return {key: value for key, value in arguments.items() if key != "start"}
+    return arguments
+
+
 async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool) -> str | None:
     """The refusal message for an API client's call of ``operation_id``; None when it may make it. ``write`` is the
     call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass, except ``NEVER``
@@ -288,6 +307,7 @@ async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, w
         return never_message(what)
     if rule is None or rule.kind is Class.AWAIT_REQUEST:
         return MESSAGE
+    arguments = _without_noop_start(operation_id, arguments)  # start=false on a creation is a no-op
     if rule.fields is not None and not set(arguments) <= rule.fields:
         return MESSAGE
     if rule.target is Target.OWN_TASK and not await _own_task(arguments.get("task_id"), client_id):

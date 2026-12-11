@@ -350,12 +350,16 @@ async def login_profile_count(runtime_type: str, *, pool: asyncpg.Pool | asyncpg
 # Planner choose any profile; that possibility selects none, so it does not count.)
 _PROFILE_SELECTIONS = (
     "SELECT profile_id FROM agent_setting_layers", "SELECT profile_id FROM managers",
-    "SELECT selected_profile_id FROM agent_sessions", "SELECT profile_id FROM task_profile_overrides",
+    "SELECT selected_profile_id FROM agent_sessions", "SELECT selected_profile_id FROM operator_sessions",
+    "SELECT profile_id FROM task_profile_overrides",
     "SELECT profile_id FROM task_planner_profiles", "SELECT profile_id FROM task_roles",
     "SELECT profile_id FROM project_role_templates", "SELECT profile_id FROM schedule_profile_overrides",
     "SELECT planner_profile_id FROM manager_task_templates", "SELECT worker_profile_id FROM manager_task_templates",
     "SELECT reviewer_profile_id FROM manager_task_templates",
     "SELECT profile_id FROM project_allowed_profiles",
+    "SELECT advisor_profile_id FROM tasks",
+    "SELECT advice_check_profile_id FROM tasks",
+    "SELECT advisor_default_profile_id FROM projects",
 )
 # Workflow presets name profiles in ``profiles`` (role -> profile) and in each custom role's ``profile_id``.
 _WORKFLOW_SELECTIONS = (
@@ -406,6 +410,11 @@ async def get_profile(profile_id: str, *, pool: asyncpg.Pool | asyncpg.Connectio
     pool = pool or get_pool()
     row = await pool.fetchval(f"SELECT {PROFILE_JSON} FROM {PROFILE_JOIN} WHERE a.id = $1", profile_id)
     return _json(row) if row else None
+
+
+async def get_profile_id_by_name(name: str, *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str | None:
+    pool = pool or get_pool()
+    return await pool.fetchval("SELECT id FROM agent_profiles WHERE name = $1", name)
 
 
 async def insert_profile(fields: Mapping[str, Any], *, pool: asyncpg.Pool | asyncpg.Connection | None = None) -> str:
@@ -463,9 +472,18 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "array_position(ARRAY['manager', 'planner', 'worker', 'reviewer'], l.role)", profile_id,
     )
     tasks = await pool.fetch(
-        "SELECT o.profile_id, count(DISTINCT o.task_id) AS n FROM task_profile_overrides o "
-        "JOIN tasks k ON k.id = o.task_id WHERE ($1::text IS NULL OR o.profile_id = $1) "
-        "AND ($2::text IS NULL OR k.manager_id = $2) GROUP BY o.profile_id", profile_id, manager_id,
+        "SELECT profile_id, count(DISTINCT task_id) AS n FROM ("
+        "  SELECT o.profile_id, o.task_id FROM task_profile_overrides o JOIN tasks k ON k.id = o.task_id "
+        "   WHERE ($1::text IS NULL OR o.profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2) "
+        "  UNION "
+        "  SELECT k.advisor_profile_id AS profile_id, k.id AS task_id FROM tasks k "
+        "   WHERE k.advisor_profile_id IS NOT NULL "
+        "     AND ($1::text IS NULL OR k.advisor_profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2) "
+        "  UNION "
+        "  SELECT k.advice_check_profile_id AS profile_id, k.id AS task_id FROM tasks k "
+        "   WHERE k.advice_check_profile_id IS NOT NULL "
+        "     AND ($1::text IS NULL OR k.advice_check_profile_id = $1) AND ($2::text IS NULL OR k.manager_id = $2)"
+        ") refs GROUP BY profile_id", profile_id, manager_id,
     )
     allowed = await pool.fetch(
         "SELECT l.profile_id, p.name FROM project_allowed_profiles l JOIN projects p ON p.id = l.project_id "
@@ -494,6 +512,11 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         "AS p(profile_id) WHERE m.deleted_at IS NULL AND p.profile_id IS NOT NULL "
         "AND ($1::text IS NULL OR p.profile_id = $1) AND ($2::text IS NULL OR m.id = $2) "
         "ORDER BY lower(m.name), t.key", profile_id, manager_id,
+    )
+    model_uses = await pool.fetch(
+        "SELECT profile_id, use_id FROM model_use_profile_overrides "
+        "WHERE ($1::text IS NULL OR profile_id = $1) AND $2::text IS NULL ORDER BY use_id",
+        profile_id, manager_id,
     )
     uses: dict[str, dict[str, Any]] = {}
 
@@ -524,6 +547,8 @@ async def profile_usage(profile_id: str | None = None, *, pool: asyncpg.Pool | a
         names = use(row["profile_id"])["workflows"]
         if row["name"] not in names:
             names.append(row["name"])
+    for row in model_uses:
+        use(row["profile_id"]).setdefault("model_uses", []).append(row["use_id"])
     return uses
 
 

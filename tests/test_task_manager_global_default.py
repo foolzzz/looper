@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import agent_settings, api_v1
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.ops import OpError
 from looper.agents.runtimes import adapter
 from looper.agents.task_manager_settings import load_task_manager_settings, set_task_manager_profile
@@ -69,7 +69,7 @@ def test_role_settings_save_a_claude_code_default_and_launch_uses_it(monkeypatch
         assert read["roles"]["task_manager"]["values"]["profile_id"] == _HAIKU
         assert await _role_profile(pool) == _HAIKU
         settings = await load_task_manager_settings(await _task(pool))
-        launch = Launch(settings=settings, role=None)
+        launch = Launch(settings=settings, role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert launch.profile.id == _HAIKU
         assert launch.model == "claude-haiku-5-5"
         assert launch.profile.runtime.type == "claude-code"
@@ -86,13 +86,13 @@ def test_a_task_override_still_wins_and_leaves_the_global_default(monkeypatch) -
         task = await _task(pool)
         await set_task_manager_profile(task["id"], _OPUS)
         overridden = await load_task_manager_settings(await tasks.get_task(task["id"], pool=pool))
-        launch = Launch(settings=overridden, role=None)
+        launch = Launch(settings=overridden, role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert launch.profile.id == _OPUS and launch.model == "opus"
         assert overridden.profile_source.value == "task"
         assert await _role_profile(pool) == _HAIKU
         await set_task_manager_profile(task["id"], None)
         restored = await load_task_manager_settings(await tasks.get_task(task["id"], pool=pool))
-        launch = Launch(settings=restored, role=None)
+        launch = Launch(settings=restored, role=AgentType.TASK_MANAGER, use_id="task_manager")
         assert launch.profile.id == _HAIKU and launch.model == "claude-haiku-5-5"
         assert restored.profile_source.value == "role"
         assert await _role_profile(pool) == _HAIKU

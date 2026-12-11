@@ -17,7 +17,6 @@ import mimetypes
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 import urllib.parse
@@ -27,6 +26,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .drain import DrainState
+from .degraded import HEALTH_PATH as DEGRADED_HEALTH_PATH
+from .degraded import HINT as DEGRADED_HINT
+from .degraded import REASON as DEGRADED_REASON
+from .degraded import DatabaseDegraded
 from ..db import api_clients as db_api_clients
 from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
@@ -42,11 +45,12 @@ from .message import AgentAddress
 from .channels.web import WebChannelAdapter
 from .channels.chat_routing import log_refusal
 from .channels.registry import ChannelRegistry
+from .channels.startup_gate import outbound_startup_status
 from .scheduler import Scheduler
 from .supervisor import AgentSupervisor, cancel_tasks
 from .task_roles import record_role
 from .ops import Call, ErrorCode, OpError, PublicOpError, Risk, Tool, check_arguments, client_policy
-from .ops.clients import DEFAULT_SESSION, ClientOps
+from .ops.clients import DEFAULT_SESSION, Admission, ClientOps
 from .ops.planner import PlannerOps
 from .ops.room import GrantState, RoomOps
 from .ops.task_manager import TaskManagerOps
@@ -118,6 +122,7 @@ class _FirstByteWriter:
 # wheel serves the copy staged into the package (looper/web/dashboard).
 _CHECKOUT_DASHBOARD = Path(__file__).resolve().parents[2] / "web" / "dist"
 _PACKAGED_DASHBOARD = Path(__file__).resolve().parents[1] / "web" / "dashboard"
+_DASHBOARD_BUILD_FIX = "Run `npm run build --prefix web` from the source checkout, then restart Looper"
 
 
 def default_static_dir() -> Path:
@@ -140,7 +145,6 @@ def _serialize(obj: Any) -> Any:
 
 
 HTTP_200 = "200 OK"
-HTTP_201 = "201 Created"
 HTTP_303 = "303 See Other"
 HTTP_400 = "400 Bad Request"
 HTTP_401 = "401 Unauthorized"
@@ -291,6 +295,7 @@ class AgentHTTPServer:
         drain: DrainState | None = None,
         startup_steps: dict[str, float] | None = None,
         loop_watch: LoopWatch | None = None,
+        degraded: DatabaseDegraded | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
@@ -314,6 +319,14 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        self._dashboard_assets_check: self_check.Check | None = None
+        if (static_dir is None and self._static_dir == _PACKAGED_DASHBOARD
+                and not (self._static_dir / "index.html").is_file()):
+            self._dashboard_assets_check = self_check.Check(
+                "dashboard_assets", "Dashboard assets", self_check.WARN,
+                "No dashboard index.html found in web/dist or looper/web/dashboard",
+                _DASHBOARD_BUILD_FIX,
+            )
         # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
         # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
         self._static_cache: dict[tuple[Path, int, int], bytes] = {}
@@ -363,8 +376,61 @@ class AgentHTTPServer:
         # One accepted task message per (task_id, message_id). A retry waits for that turn instead of starting another.
         self._task_message_claims: dict[tuple[str, str], _TaskMessageClaim] = {}
         self._task_message_claim_lock = asyncio.Lock()
+        # Set only while serve waits for an unreachable database; None on a normally started server.
+        self._degraded = degraded
+
+    @property
+    def listening(self) -> bool:
+        """Whether ``start`` opened a listener that still accepts connections (the degraded start does, before the
+        database answers). A listener closed by ``close_listener`` does not count: ``start`` opens a new one."""
+        return self._server is not None and self._server.is_serving()
+
+    def attach_services(self, *, drain: DrainState, web_adapter: WebChannelAdapter, task_router: TaskRouter,
+                        supervisor: AgentSupervisor, worker_pool: WorkerPool | None = None,
+                        manager: ManagerAgent | None = None, broadcaster: Broadcaster | None = None,
+                        self_checks: list[dict[str, str]] | None = None, claude_bin: str = "claude",
+                        scheduler: Scheduler | None = None, manager_ops: ManagerOps | None = None,
+                        managers: ManagerFleet | None = None, planner_ops: PlannerOps | None = None,
+                        task_manager_ops: TaskManagerOps | None = None, room_ops: RoomOps | None = None,
+                        client_ops: ClientOps | None = None, ops_config: OpsConfig | None = None,
+                        channels: ChannelRegistry | None = None,
+                        startup_steps: dict[str, float] | None = None) -> None:
+        """Replace the degraded-mode stubs with the fully started services on the already-listening server.
+
+        The listener, sessions and static cache stay untouched, so recovery needs no port rebind or restart;
+        clearing the degraded provider last restores normal routing atomically with the new dependencies.
+        """
+        self._drain = drain
+        self._web_adapter = web_adapter
+        self._task_router = task_router
+        self._worker_pool = worker_pool
+        self._manager = manager
+        self._supervisor = supervisor
+        self._broadcaster = broadcaster or Broadcaster()
+        self._self_checks = self_checks or []
+        self._claude_bin = claude_bin
+        self._scheduler = scheduler
+        self._manager_ops = manager_ops
+        self._client_ops = client_ops
+        self._managers = managers
+        self._planner_ops = planner_ops
+        self._task_manager_ops = task_manager_ops
+        self._room_ops = room_ops
+        self._ops_config = ops_config
+        self._channels = channels
+        self._startup_steps = startup_steps
+        if self.listening:
+            # The degraded start registered the status checks before any channel existed, so the Lark catch-up
+            # windows a recovery's channels report (dropped ones are a Needs-you item) are registered here.
+            attention.use_status_checks(self._checks_now, owner=self._checks_now,
+                                        catchup=getattr(channels, "catchup_checks", None))
+        self._degraded = None
 
     async def start(self) -> None:
+        # A degraded start already opened this listener and ran the preparation below; recovery reuses the same
+        # server, so a second start is a no-op rather than binding the port twice.
+        if self.listening:
+            return
         from .. import components
 
         # Snapshot the loaded installation once, before accepting requests.
@@ -377,6 +443,8 @@ class AgentHTTPServer:
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
+        if self._dashboard_assets_check is not None:
+            self_check.log_problems([self._dashboard_assets_check])
         catchup: attention.CatchupChecks | None = getattr(self._channels, "catchup_checks", None)
         attention.use_status_checks(self._checks_now, catchup=catchup)
         if self._port == 0:
@@ -614,6 +682,11 @@ class AgentHTTPServer:
                 writer.close()
                 return
 
+            # While the database is unreachable only liveness and the file-based dashboard paths work;
+            # every database-backed API is refused with one typed 503 before token validation (which needs the database).
+            if await self._handle_degraded(method, path, writer):
+                return
+
             if area is operator_auth.Access.OPERATOR and not await self._is_operator(headers, local=local):
                 credential = operator_auth.presented(headers, port=self._port)
                 reason = operator_auth.WRONG if credential else operator_auth.REFUSAL
@@ -765,6 +838,28 @@ class AgentHTTPServer:
             finally:
                 self._handlers.pop(connection_task, None)
 
+    async def _handle_degraded(self, method: str, path: str, writer: asyncio.StreamWriter) -> bool:
+        """Answer what still works without the database. True when this connection has its response already.
+
+        The liveness route stays open without a credential (nothing it returns is private, and probes carry no
+        database-backed session); sign-in and the dashboard pages are file-based and keep flowing through the
+        normal path; every other API gets the same typed 503 instead of reaching a database-backed operation.
+        """
+        if self._degraded is None:
+            return False
+        if method == "POST" and path == DEGRADED_HEALTH_PATH:
+            writer.write(_json_response(HTTP_200, self._degraded.health_body(), headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        if path.startswith("/api/") and path != operator_auth.SIGN_IN_LINK_PATH:
+            status, answer = api_v1.error(
+                ErrorCode.UNAVAILABLE, f"Looper is degraded: {DEGRADED_HINT}",
+                details={"reason": DEGRADED_REASON})
+            writer.write(_json_response(status, answer, headers=V1_HEADERS))
+            await writer.drain()
+            return True
+        return False
+
     async def _client_principal(self, headers: Mapping[str, str], *, local: bool = False) -> api_v1.Principal | None:
         """Who calls ``/api/v1``: the operator, an API client (a local, direct caller with an ``lpc_`` bearer token),
         or nobody. ``find`` raises when the database is down."""
@@ -910,6 +1005,92 @@ class AgentHTTPServer:
     async def _answer_v1(self, method: str, path: str, operation: api_v1.Operation | None,
                          headers: Mapping[str, str], body: bytes,
                          principal: api_v1.Principal) -> tuple[str, dict[str, Any]]:
+        if operation is None and method == "POST" and path == "/api/v1/system/capability_settings":
+            if principal.kind != "operator":
+                return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+            data = self._v1_body(body)
+            if data is None or data.get("capability") != "browser":
+                return api_v1.error(ErrorCode.INVALID, "capability must be 'browser'")
+            from .action_levels import ActionLevel
+            from .ops import optional_capabilities
+
+            action = data.get("action") or "get"
+            if action == "get":
+                return api_v1.OK, {"status": "ok", "result": optional_capabilities.browser_settings_view()}
+            if action == "update":
+                changes = data.get("changes")
+                if not isinstance(changes, dict) or not changes:
+                    return api_v1.error(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                if changes.get("user_chrome") is True:
+                    return api_v1.error(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                if self._client_ops is None:
+                    return api_v1.error(ErrorCode.UNAVAILABLE, "the API is not ready")
+
+                schema = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["changes"],
+                    "properties": {
+                        "changes": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "enabled": {"type": ["boolean", "null"]},
+                                "user_chrome": {"type": ["boolean", "null"]},
+                                "desktop": {"type": ["boolean", "null"]},
+                                "retention_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 3650},
+                            },
+                        },
+                    },
+                }
+
+                async def _cap_impact(call: Call) -> str:
+                    raw_changes = call.arguments["changes"]
+                    if not raw_changes:
+                        raise OpError(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    parts = ", ".join(f"{k}={v!r}" for k, v in sorted(raw_changes.items()))
+                    return f"Update managed browser capability settings ({parts})?"
+
+                async def _cap_run(call: Call) -> dict[str, Any]:
+                    raw_changes = call.arguments["changes"]
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    try:
+                        updated = await optional_capabilities.browser_settings_update(raw_changes)
+                    except ValueError as exc:
+                        raise OpError(ErrorCode.INVALID, str(exc)) from None
+                    logger.info(
+                        "operator %s updated browser capability settings: %s",
+                        principal.key,
+                        sorted(raw_changes.keys()),
+                    )
+                    return updated
+
+                async def _cap_level(arguments: Mapping[str, Any]) -> ActionLevel:
+                    _ = arguments
+                    return ActionLevel.INSIDE
+
+                tool = Tool(
+                    name="system.capability_settings_update",
+                    description="Update managed browser capability settings.",
+                    schema=schema,
+                    risk=Risk.HIGH,
+                    run=_cap_run,
+                    escalate=_cap_impact,
+                )
+                answer = await self._call_v1(
+                    principal,
+                    headers.get("x-looper-session") or DEFAULT_SESSION,
+                    tool.name,
+                    {"changes": changes},
+                    tool=tool,
+                    level_of=_cap_level,
+                    validator=api_v1.validate_arguments,
+                )
+                return api_v1.answer_status(answer), answer
+            return api_v1.error(ErrorCode.INVALID, "action must be 'get' or 'update'")
         if operation is None:
             other = api_v1.allowed_method(path)
             if other is not None:
@@ -940,7 +1121,16 @@ class AgentHTTPServer:
             if "action" in data and operation.action:
                 return api_v1.error(ErrorCode.INVALID, "action is part of the path")
             arguments = {**data, "action": operation.action} if operation.action else data
-            answer = await self._call_v1(principal, session, operation.tool, arguments)
+            call_kwargs: dict[str, Any] = {}
+            if operation.operation_id == "task_control.stop":
+                from .ops import check_arguments
+                stop_schema = {
+                    **operation.request,
+                    "properties": {**operation.request["properties"], "action": {"const": "stop"}},
+                    "required": [*(operation.request.get("required") or ()), "action"],
+                }
+                call_kwargs["validator"] = lambda _schema, raw, _s=stop_schema: check_arguments(_s, raw)
+            answer = await self._call_v1(principal, session, operation.tool, arguments, **call_kwargs)
         elif operation.operation_id == "confirm":
             confirmation_id = data.get("confirmation_id")
             if not isinstance(confirmation_id, str) or not confirmation_id:
@@ -960,18 +1150,14 @@ class AgentHTTPServer:
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
-            "dsh_plugins.switch_update")
+            "dsh_plugins.switch_update", "client_requests.confirm", "system.capability_settings_update",
+            "browser.settings_update", "browser.profile_update", "browser.project_update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 
-    async def _v1_domain(self, operation: api_v1.Operation, headers: Mapping[str, str], body: bytes,
-                         principal: api_v1.Principal, *, writer: asyncio.StreamWriter | None = None
-                         ) -> tuple[str, dict[str, Any]] | None:
-        domain = api_v1.domain_for(operation)
-        if operation.operator_only and principal.kind != "operator":
-            log_refusal(logger, operation, principal, "forbidden")
-            return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
-
+    def _domain_invoke(self, operation: api_v1.Operation, headers: Mapping[str, str],
+                       principal: api_v1.Principal) -> Callable[..., Awaitable[Any]]:
+        """Calls a domain callback as ``principal`` and maps what it raises to the operation's errors."""
         async def invoke(callback: Any, arguments: dict[str, Any], *extra: Any) -> Any:
             try:
                 return await callback(self, operation, arguments, principal, headers, *extra)
@@ -991,6 +1177,58 @@ class AgentHTTPServer:
             except Exception:
                 logger.warning("domain operation %s failed", operation.operation_id)
                 raise OpError(ErrorCode.UNAVAILABLE, "the operation failed; try again later") from None
+        return invoke
+
+    def _domain_tool(self, operation: api_v1.Operation, headers: Mapping[str, str],
+                     principal: api_v1.Principal) -> Tool:
+        """The domain operation as a ``Tool``: what a client's call runs, and what a stored client request is
+        rebuilt into when the operator confirms it."""
+        domain = api_v1.domain_for(operation)
+        invoke = self._domain_invoke(operation, headers, principal)
+        # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
+        bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
+                                           "installs.update", "dsh_plugins.register")
+
+        async def run(call: Call) -> dict[str, Any]:
+            if bound:
+                return await invoke(domain.run, call.arguments, call.confirmation)
+            return await invoke(domain.run, call.arguments)
+
+        async def impact(call: Call) -> str | None:
+            result = (await invoke(domain.impact, call.arguments, call.confirmation) if bound else
+                      await invoke(domain.impact, call.arguments))
+            if (operation.risk == "high" and not isinstance(result, str)
+                    and not (principal.kind == "operator" and operation.operation_id == "managers.update")):
+                raise OpError(ErrorCode.UNAVAILABLE, "the operation has no confirmation impact")
+            return result
+
+        return Tool(name=operation.operation_id, description=operation.description, schema=operation.request or {},
+                    risk=Risk(operation.risk), run=run,
+                    escalate=impact if callable(getattr(domain, "impact", None)) else None)
+
+    async def _resolve_request_tool(self, operation_id: str, principal: api_v1.Principal) -> Admission | None:
+        """The operation a stored client request names as it is now: its tool rebuilt to run as its client, with the
+        validator, the operator-only flag and the rule a new call would meet (``ClientOps.apply_request``)."""
+        if self._client_ops is not None and (tool := self._client_ops.tools.get(operation_id)) is not None:
+            return Admission(tool, operator_only=tool.name in api_v1.OPERATOR_ONLY_TOOLS)
+        operation = next((op for op in api_v1.operations() if op.operation_id == operation_id
+                          and api_v1.domain_for(op) is not None), None)
+        if operation is None:
+            return None
+        return Admission(self._domain_tool(operation, {}, principal),
+                         validator=getattr(api_v1.domain_for(operation), "validate_arguments",
+                                           api_v1.validate_arguments),
+                         operator_only=operation.operator_only, client_confirm=operation.client_confirm)
+
+    async def _v1_domain(self, operation: api_v1.Operation, headers: Mapping[str, str], body: bytes,
+                         principal: api_v1.Principal, *, writer: asyncio.StreamWriter | None = None
+                         ) -> tuple[str, dict[str, Any]] | None:
+        domain = api_v1.domain_for(operation)
+        if operation.operator_only and principal.kind != "operator":
+            log_refusal(logger, operation, principal, "forbidden")
+            return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+
+        invoke = self._domain_invoke(operation, headers, principal)
 
         try:
             data = self._v1_body(body)
@@ -1007,32 +1245,14 @@ class AgentHTTPServer:
             if self._client_ops is None:
                 raise OpError(ErrorCode.UNAVAILABLE, "the API is not ready")
 
-            # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
-            bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
-                                               "installs.update", "dsh_plugins.register")
-
-            async def run(call: Call) -> dict[str, Any]:
-                if bound:
-                    return await invoke(domain.run, call.arguments, call.confirmation)
-                return await invoke(domain.run, call.arguments)
-
-            async def impact(call: Call) -> str | None:
-                result = (await invoke(domain.impact, call.arguments, call.confirmation) if bound else
-                          await invoke(domain.impact, call.arguments))
-                if (operation.risk == "high" and not isinstance(result, str)
-                        and not (principal.kind == "operator" and operation.operation_id == "managers.update")):
-                    raise OpError(ErrorCode.UNAVAILABLE, "the operation has no confirmation impact")
-                return result
-
-            tool = Tool(name=operation.operation_id, description=operation.description, schema=operation.request or {},
-                        risk=Risk(operation.risk), run=run,
-                        escalate=impact if callable(getattr(domain, "impact", None)) else None)
+            tool = self._domain_tool(operation, headers, principal)
             async def level(arguments: Mapping[str, Any]) -> Any:
                 # where the operation's call reaches, for the outbound review (``Operation.level``)
                 return await operation.level_of(arguments) if operation.level_of is not None else operation.level
 
             answer = await self._call_v1(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
                                          tool.name, data, tool=tool, level_of=level,
+                                         client_confirm=operation.client_confirm,
                                          validator=getattr(domain, "validate_arguments", api_v1.validate_arguments))
             if answer.get("status") == "error":
                 log_refusal(logger, operation, principal, answer["error"]["code"])
@@ -1631,8 +1851,11 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
+        dashboard_assets_check: self_check.Check | None = getattr(self, "_dashboard_assets_check", None)
+        if dashboard_assets_check is not None:
+            checks.append(dashboard_assets_check.to_dict())
         if (registry := getattr(self, "_channels", None)) is not None:
-            checks.extend(registry.start_checks())
+            checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
         if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
             checks.append({"id": "sign_in_attempts", "status": "warn", "label": "P2: sign-in attempts",
                            "detail": f"{failed_sign_ins} failed sign-ins in the last "
@@ -1703,6 +1926,7 @@ class AgentHTTPServer:
             "channels": {"web": web_health},
             "checks": await self._checks_now(),
             "can_sign_out": await self._has_session(headers),
+            **outbound_startup_status(getattr(self, "_channels", None)),
         }
         channels: Callable[[], list[dict[str, Any]]] = getattr(getattr(self, "_channels", None), "list_channels", list)
         status["channels"].update({channel["channel_id"]: channel for channel in channels() if "catchup" in channel})
@@ -2025,17 +2249,6 @@ class AgentHTTPServer:
             raise projects.RequestError(
                 HTTP_409, f"the task's worktree was kept, so nothing is lost: {exc}") from None
 
-    # --- Task detail handlers ---
-
-    @staticmethod
-    async def _task_workspace(task: dict[str, Any]) -> dict[str, Any]:
-        return await projects.task_workspace_view(task)
-
-    @staticmethod
-    async def _task_workspaces(task_id: str, steps: list[dict[str, Any]], *,
-                               in_worktree: bool = False) -> dict[str, Any] | None:
-        return await projects.step_workspaces_view(task_id, steps, in_worktree=in_worktree)
-
     # --- Agent settings (the defaults every agent inherits) ---
 
     async def _apply_import(self, imports: config_imports.ConfigImports, import_id: str, *,
@@ -2267,29 +2480,22 @@ class AgentHTTPServer:
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
         query: Mapping[str, str] | None = None, local: bool = False,
     ) -> None:
-        page = path in ("/", "/index.html")
-        file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
-
-        try:
-            # is_file() reports an embedded NUL as missing and raises only for an
-            # overlong name, so resolve before the dashboard-page fallback.
-            resolved = file_path.resolve()
-            static_resolved = self._static_dir.resolve()
-            if not file_path.is_file():
-                index_path = self._static_dir / "index.html"
-                if index_path.is_file():
-                    file_path = index_path
-                    resolved = index_path.resolve()
-                    page = True
-                else:
-                    writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                    await writer.drain()
-                    return
-            if not resolved.is_relative_to(static_resolved):
-                writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                await writer.drain()
+        status, file_path, resolved, page = await asyncio.to_thread(_resolve_static_file, self._static_dir, path)
+        if status == "missing":
+            if (check := self._dashboard_assets_check) is not None:
+                await self._sign_in_response(
+                    writer, HTTP_503,
+                    '<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    "<title>Looper dashboard unavailable</title>"
+                    "<h1>Looper dashboard unavailable</h1>"
+                    f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
+                )
                 return
-        except (OSError, ValueError):
+            writer.write(_json_response(HTTP_404, {"error": "not found"}))
+            await writer.drain()
+            return
+        if status != "ok" or file_path is None or resolved is None:
             writer.write(_json_response(HTTP_404, {"error": "not found"}))
             await writer.drain()
             return
@@ -2343,3 +2549,26 @@ class AgentHTTPServer:
                 for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
                     del self._static_cache[stale_key]
         return data
+
+
+def _resolve_static_file(static_dir: Path, path: str) -> tuple[str, Path | None, Path | None, bool]:
+    page = path in ("/", "/index.html")
+    file_path = static_dir / ("index.html" if path == "/" else path.lstrip("/"))
+    try:
+        # is_file() reports an embedded NUL as missing and raises only for an
+        # overlong name, so resolve before the dashboard-page fallback.
+        resolved = file_path.resolve()
+        static_resolved = static_dir.resolve()
+        if not file_path.is_file():
+            index_path = static_dir / "index.html"
+            if index_path.is_file():
+                file_path = index_path
+                resolved = index_path.resolve()
+                page = True
+            else:
+                return ("missing", None, None, False)
+        if not resolved.is_relative_to(static_resolved):
+            return ("outside", None, None, False)
+    except (OSError, ValueError):
+        return ("error", None, None, False)
+    return ("ok", file_path, resolved, page)

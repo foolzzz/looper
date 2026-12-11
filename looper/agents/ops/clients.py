@@ -12,6 +12,7 @@ Which writes a client may make at all is ``client_policy``'s decision, asked bef
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -23,13 +24,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...db import manager_actions as db_actions, projects as db_projects, tasks as db_tasks, user_gates as db_user_gates
-from .. import gate_service, projects, receipts, receipts_settings
+from ...db import (api_clients as db_clients, client_requests as db_requests, manager_actions as db_actions, projects as db_projects,
+                   tasks as db_tasks, user_gates as db_user_gates)
+from .. import client_requests, gate_service, projects, receipts, receipts_settings
 from ..managers_api import DEFAULT_MANAGER_ID
 from ..message import CancelBy, channel_address
 from ..tiers.journal import clip
 from ..user_gates import MESSAGE_MAX_CHARS
-from . import API_CHANNEL, Call, ErrorCode, OpError, Risk, Tool, Turn, check_arguments
+from . import (API_CHANNEL, SELF, TOOL_CLIENT_CONFIRM, Call, ClientConfirmRule, ErrorCode, OpError, Risk, Tool, Turn,
+               check_arguments)
 from .config import answered
 from .service import (CONFIRM_TOOL, CONFIRMATION_CHATS, CONFIRMATION_SECONDS, MANAGER_TOOLS, Platform, _created_task,
                       _error, _plain, _senders)
@@ -189,6 +192,18 @@ CLIENT_TOOLS: tuple[Tool, ...] = (*(_client_tasks(t) if t.name == "looper_tasks"
                                   GATES_TOOL)
 
 
+@dataclass(frozen=True)
+class Admission:
+    """What a stored request is checked against when the operator confirms it: the operation as it is now. A new call
+    from the client meets the same three things: the current argument validator, whether the operation is still open
+    to a client, and the current rule that makes a client's call wait for the operator."""
+
+    tool: Tool
+    validator: Callable[[Mapping[str, Any], Any], dict[str, Any]] = check_arguments
+    operator_only: bool = False
+    client_confirm: ClientConfirmRule | None = None  # None: the tool's own rule (``TOOL_CLIENT_CONFIRM``)
+
+
 @dataclass
 class _Pending:
     """A ``high`` call waiting for its client's ``confirm``."""
@@ -209,6 +224,9 @@ class ClientOps:
         self.tools: Mapping[str, Tool] = {tool.name: tool for tool in (CLIENT_TOOLS if tools is None else tools)}
         # Per (client, session), at most one; the oldest key goes first.
         self._pending: OrderedDict[tuple[str, str], _Pending] = OrderedDict()
+        # The first use after a start settles the requests an earlier process left claimed (``_started``).
+        self._swept = False
+        self._sweep_lock = asyncio.Lock()  # a second first-use waits for the sweep instead of racing it
 
     def _turn(self, principal: Principal, session: str) -> Turn:
         return Turn(channel=API_CHANNEL, chat=session, message_id=f"api-{uuid.uuid4().hex[:12]}",
@@ -219,10 +237,12 @@ class ClientOps:
     async def call(self, principal: Principal, session: str, name: str, raw: Any, *,
                    tool: Tool | None = None, validator: Callable[[Mapping[str, Any], Any], dict[str, Any]] = check_arguments,
                    require_confirmation: bool = True,
-                   level_of: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None) -> dict[str, Any]:
+                   level_of: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None,
+                   client_confirm: ClientConfirmRule | None = None) -> dict[str, Any]:
         """Run one operation for ``principal``; the protocol's answer (``ok``, ``needs_confirmation`` or ``error``).
         ``level_of`` is where an ``/api/v1`` operation's call reaches (``Operation.level``); a client tool's is its
-        own (``ops.levels``)."""
+        own (``ops.levels``). ``client_confirm`` is a domain operation's rule (``Operation.client_confirm``); a tool's
+        is ``TOOL_CLIENT_CONFIRM``'s: a call that matches it from a client is stored as a request, not run."""
         if not SESSION.fullmatch(session):
             return _error(ErrorCode.INVALID, "X-Looper-Session: 1–64 of letters, digits, '.', '_', ':' or '-'")
         tool = tool or self.tools.get(name)
@@ -241,6 +261,9 @@ class ClientOps:
             if principal.kind != "operator" and risk is not Risk.READ \
                     and (blocked := await self._outbound_check(principal, turn, tool, arguments, risk, level_of)):
                 return blocked
+            rule = client_confirm or TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
+            if principal.kind != "operator" and rule.applies(arguments):
+                return await self._request(principal, session, turn, tool, arguments, watch, rule)  # nothing runs
             call = Call(arguments, turn, self._platform)
             impact = await receipts.escalate(tool, call, watch)
             if impact is not None:
@@ -329,6 +352,110 @@ class ClientOps:
                            watch=watch, initiator=turn)
         return _ok(result, turn)
 
+    async def started(self) -> None:
+        """Once per process, before a request is stored, listed or decided: a request claimed by an earlier process
+        and never finished becomes ``interrupted``. It is never run again; the operator checks what happened. Callers
+        that arrive during the sweep wait for it."""
+        if self._swept:
+            return
+        async with self._sweep_lock:
+            if not self._swept:
+                await db_requests.interrupt_applying()
+                self._swept = True
+
+    async def _request(self, principal: Principal, session: str, turn: Turn, tool: Tool,
+                       arguments: dict[str, Any], watch: receipts.Watch, rule: ClientConfirmRule) -> dict[str, Any]:
+        """Store the client's call as a request for the operator: it asks ``escalate`` for the impact and the snapshot
+        (which only read) and never calls ``tool.run``."""
+        await self.started()
+        if client_requests.invisible_in(arguments):  # what the operator reads must be what would be written
+            raise OpError(ErrorCode.INVALID, "the request carries control or invisible characters (escape codes, "
+                                             "zero-width or bidirectional marks); remove them and ask again")
+        call = Call(arguments, turn, self._platform)
+        impact = await receipts.escalate(tool, call, watch)
+        try:
+            row = await db_requests.create(
+                client_id=principal.client_id or "", client_name=principal.client_name or principal.client_id or "",
+                session=session, operation_id=tool.name, arguments=arguments, confirmation=dict(call.confirmation),
+                impact=impact)
+        except db_requests.LimitReached as exc:
+            raise OpError(ErrorCode.RATE_LIMITED, "too many requests wait for the operator"
+                          + (" from this client" if str(exc) == "client" else "") + "; try again later") from None
+        await self._record(turn, tool, arguments, Risk.HIGH, "needs_confirmation", confirmation_id=row["id"])
+        return {"status": "pending_operator", "request_id": row["id"], "expires_at": row["expires_at"].isoformat(),
+                "shown": client_requests.render(row, summary=_summary(tool.description), first=rule.fields)}
+
+    async def apply_request(self, request_id: str,
+                            resolve: Callable[[str, Principal], Awaitable[Admission | None]]) -> dict[str, Any]:
+        """The operator's confirmation of a request: claim it (one conditional update, so it applies exactly once),
+        admit it again under the rules of now, then run it as its client with the snapshot it stored. ``resolve``
+        rebuilds the operation from its id. A request stored before an upgrade that tightened the arguments, made the
+        operation operator-only or took the rule away ends ``failed`` and nothing runs. The result is recorded on the
+        request; nothing is run a second time."""
+        from ..api_v1 import Principal
+
+        await self.started()
+        row = await db_requests.claim(request_id)
+        if row is None:
+            raise await _unclaimable(request_id)
+        # the client as it is now (its current name), not as the request remembers it; claim refused a revoked one
+        name = (await db_clients.names([row["client_id"]])).get(row["client_id"], row["client_name"])
+        principal = Principal("client", row["client_id"], name)
+        initiator = self._turn(principal, row["session"])
+        turn = replace(initiator, recorded_kind="operator")  # audit attribution only: the client's identity stays
+        arguments = dict(row["arguments"])
+        watch = receipts.Watch()
+        admission = await resolve(row["operation_id"], principal)
+        if admission is None:
+            await db_requests.finish(row["id"], db_requests.FAILED, reason="stale")
+            raise OpError(ErrorCode.NOT_FOUND, f"the operation {row['operation_id']} no longer exists")
+        tool = admission.tool
+        try:
+            arguments = self._readmit(admission, arguments)
+        except OpError as exc:
+            await db_requests.finish(row["id"], db_requests.FAILED,
+                                     reason="invalid" if exc.code is ErrorCode.INVALID else "stale")
+            raise
+        try:
+            result = await self._run(tool, Call(arguments, turn, self._platform, confirmation=row["confirmation"]),
+                                     watch)
+        except OpError as exc:
+            _refused(watch, turn, tool, arguments, exc)
+            action_id = await self._record(turn, tool, arguments, Risk.HIGH, "error", error_code=exc.code.value,
+                                           result={"message": str(exc)}, confirmation_id=row["id"], watch=watch,
+                                           initiator=initiator)
+            await db_requests.finish(row["id"], db_requests.FAILED, reason=exc.code.value, action_id=action_id)
+            raise
+        except Exception as exc:
+            logger.exception("a client's confirmed request for %s failed", tool.name)
+            action_id = await self._record(turn, tool, arguments, Risk.HIGH, "error",
+                                           error_code=ErrorCode.UNAVAILABLE.value,
+                                           result={"message": f"{type(exc).__name__}: {exc}"},
+                                           confirmation_id=row["id"], watch=watch, initiator=initiator)
+            await db_requests.finish(row["id"], db_requests.FAILED, reason=ErrorCode.UNAVAILABLE.value,
+                                     action_id=action_id)
+            raise OpError(ErrorCode.UNAVAILABLE, f"the request could not be applied ({type(exc).__name__}); "
+                                                 "check its result before asking again") from None
+        action_id = await self._record(turn, tool, arguments, Risk.HIGH, "ok", result=result,
+                                       confirmation_id=row["id"], watch=watch, initiator=initiator)
+        if not await db_requests.finish(row["id"], db_requests.APPLIED, action_id=action_id):
+            # another process swept the row to interrupted meanwhile: it ran, but is not reported as applied
+            raise OpError(ErrorCode.CONFLICT, f"request {row['id']} ran but was no longer marked as applying; "
+                                              "check its result before asking again")
+        return {"request_id": row["id"], "state": db_requests.APPLIED, "result": result}
+
+    @staticmethod
+    def _readmit(admission: Admission, arguments: dict[str, Any]) -> dict[str, Any]:
+        """The stored arguments as the current rules take them; the error that stops a request they no longer admit."""
+        tool = admission.tool
+        if admission.operator_only:
+            raise OpError(ErrorCode.FORBIDDEN, f"{tool.name} is now for the operator only; the request is not applied")
+        checked = admission.validator(tool.schema, arguments)  # raises INVALID when the rules got stricter
+        rule = admission.client_confirm or TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
+        if not rule.applies(checked):
+            raise OpError(ErrorCode.CONFLICT, f"{tool.name} is no longer confirmed this way; the request is not applied")
+        return checked
+
     async def _outbound_check(self, principal: Principal, turn: Turn, tool: Tool, arguments: Mapping[str, Any],
                               risk: Risk, level_of: Callable[[Mapping[str, Any]], Awaitable[Any]] | None
                               ) -> dict[str, Any] | None:
@@ -401,6 +528,24 @@ class ClientOps:
             )
         except Exception:
             logger.warning("could not record an API client's call of %s", tool.name, exc_info=True)
+
+
+def _summary(description: str) -> str:
+    first = description.split(". ", 1)[0].strip()
+    return first if len(first) <= 120 else first[:119].rstrip() + "…"
+
+
+async def _unclaimable(request_id: str) -> OpError:
+    """Why a request cannot be claimed now: the error the operator is told."""
+    await db_requests.settle()
+    row = await db_requests.get(request_id)
+    if row is None:
+        return OpError(ErrorCode.NOT_FOUND, f"no request {request_id}")
+    if row["state"] == db_requests.EXPIRED:
+        return OpError(ErrorCode.EXPIRED, f"request {request_id} lapsed; the client must ask again")
+    if row["reason"] == "client_revoked":
+        return OpError(ErrorCode.FORBIDDEN, f"request {request_id} was made by a client that has been revoked")
+    return OpError(ErrorCode.CONFLICT, f"request {request_id} is already {row['state']}")
 
 
 def _refused(watch: receipts.Watch, turn: Turn, tool: Tool, arguments: Mapping[str, Any], error: OpError) -> None:

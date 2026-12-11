@@ -5,6 +5,7 @@ Only the container steward writes it (``looper.agents.task_containers``); everyt
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -19,7 +20,13 @@ _Pool = asyncpg.Pool | asyncpg.Connection | None
 async def list_for_task(task_id: str, *, pool: _Pool = None) -> list[dict[str, Any]]:
     rows = await (pool or get_pool()).fetch(
         "SELECT * FROM task_containers WHERE task_id = $1 ORDER BY container_id", task_id)
-    return [dict(row) for row in rows]
+    result = []
+    for row in rows:
+        item = dict(row)
+        if isinstance(item.get("limit_detail"), str):  # asyncpg hands JSONB back as text without a custom codec
+            item["limit_detail"] = json.loads(item["limit_detail"])
+        result.append(item)
+    return result
 
 
 async def task_ids(*, pool: _Pool = None) -> list[str]:
@@ -49,10 +56,21 @@ async def register(task_id: str, container_id: str, *, ownership: str, state: st
         task_id, container_id, ownership, state)
 
 
-async def set_limit_outcome(task_id: str, container_id: str, outcome: str, *, pool: _Pool = None) -> None:
-    await (pool or get_pool()).execute(
-        "UPDATE task_containers SET limit_outcome = $3 WHERE task_id = $1 AND container_id = $2",
-        task_id, container_id, outcome)
+async def set_limit_outcome(task_id: str, container_id: str, outcome: str, *, detail: dict[str, Any] | None = None,
+                            pool: _Pool = None) -> None:
+    """Record the typed cap outcome; ``detail`` (the planned cap and the usage read) is stored as JSONB and an
+    outcome without detail clears a previously stored one."""
+    db = pool or get_pool()
+    if detail is None:
+        await db.execute(
+            "UPDATE task_containers SET limit_outcome = $3, limit_detail = NULL "
+            "WHERE task_id = $1 AND container_id = $2",
+            task_id, container_id, outcome)
+        return
+    await db.execute(
+        "UPDATE task_containers SET limit_outcome = $3, limit_detail = $4::jsonb "
+        "WHERE task_id = $1 AND container_id = $2",
+        task_id, container_id, outcome, json.dumps(detail))
 
 
 async def forget(task_id: str, container_ids: Sequence[str] | None = None, *, pool: _Pool = None) -> None:

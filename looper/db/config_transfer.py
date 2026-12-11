@@ -16,7 +16,7 @@ from typing import Any
 import asyncpg
 
 ROLES = ("manager", "planner", "worker", "reviewer", "processor", "advisor", "advice_check", "leads_check",
-         "outbound_check", "memory_draft")
+         "outbound_check", "memory_draft", "memory_retro", "chat_router")
 
 
 def _json(value: Any) -> Any:
@@ -155,7 +155,9 @@ async def read_projects(conn: asyncpg.Connection) -> list[dict[str, Any]]:
     from .projects import EXECUTION_COLUMNS
 
     rows = await conn.fetch(
-        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, {', '.join(EXECUTION_COLUMNS)} FROM projects "
+        f"SELECT id, name, description, background, default_workflow, skill_proposals, acceptance_checks, memory_closeout, "
+        f"ladder, ladder_strong_profile, ladder_repeat, advisor_default_profile_id, "
+        f"sandbox_exemption, sandbox_exemption_reason, {', '.join(EXECUTION_COLUMNS)} FROM projects "
         "ORDER BY lower(name)"
     )
     return [dict(row) for row in rows]

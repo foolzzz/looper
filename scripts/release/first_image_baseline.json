@@ -1,0 +1,7 @@
+{
+  "first_image_version": "2.15.66",
+  "wheel_version": "2.15.64",
+  "url": "https://github.com/foolzzz/looper/releases/download/v2.15.64/looper-2.15.64-py3-none-any.whl",
+  "sha256": "772368367ac0cafeb183b41931cafe6dc9705ad8cf1a0cf328195e60f0170412",
+  "note": "Locked from the public v2.15.64 wheel asset. v2.15.64 and v2.15.65 stay wheel-only. v2.15.66 is the first image release. Re-lock this file to the public v2.15.65 wheel before the v2.15.66 tag: the release job rejects this file when a newer public release exists below the first image version."
+}

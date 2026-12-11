@@ -593,9 +593,9 @@ def test_a_restart_reply_that_cancels_the_last_open_gate_must_add_steps_or_carry
         await h.start()
         await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
         await h.planner.stop()  # the task stops while the gate waits
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"requirement": "build the calc package", "goal_id": "g1", "work_dir": str(h.work_dir),
@@ -775,9 +775,9 @@ def test_a_restart_gives_the_messages_a_failed_turn_kept_whatever_retries_were_s
         await _write(h, agent_db, "PostgreSQL")
         await h.until(lambda: ("looper", "error") in _messages(agent_db))
         await h.planner.stop()  # the task stops with the message not delivered
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"requirement": "build the calc package", "goal_id": "g1", "work_dir": str(h.work_dir),
@@ -885,3 +885,31 @@ def test_the_idle_check_goes_on_after_it_fails(
     # The automatic retry still came, from a later check.
     assert h.final().payload["status"] == "completed"  # type: ignore[union-attr]
     assert len(calls) > 1 and "- (dashboard) PostgreSQL" in claude.turns()[3]["text"]
+
+
+def test_gate_opened_progress_includes_persisted_gate_id(
+    planner_claude: Any, agent_db: Any, gates_on: None,
+) -> None:
+    from looper.agents import gate_commands
+
+    claude = planner_claude(
+        plan(GATE),
+        gate_reply("PostgreSQL then.", "close", SETTLED, summary=SUMMARY, action="add_steps", steps=[step("s1", "g1")]),
+        decide("accept"),
+    )
+
+    async def scenario(h: Any) -> None:
+        await h.start()
+        await h.until(lambda: (_gate(agent_db) or {}).get("state") == "open")
+        await _write(h, agent_db, "PostgreSQL")
+        await h.finished()
+
+    h = drive(claude, always(WORK_OK), scenario)
+    opened = [e.payload["gate_opened"] for e in h.statuses
+              if e.message_type == MessageType.GOAL_STATUS and e.payload.get("gate_opened")]
+    assert opened, "expected a gate_opened progress event"
+    gate = _gate(agent_db)
+    assert gate is not None
+    assert opened[0]["gate_id"] == gate["gate_id"]
+    notice = gate_commands.web_notice("session-main", "t1", opened[0], name="Example", manager_id="manager", token="tok-1")
+    assert f"（G-{gate['gate_id']}）" in notice

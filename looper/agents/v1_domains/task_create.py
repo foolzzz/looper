@@ -1,5 +1,7 @@
 """Full dashboard task creation through the shared task core; no Manager Tool changes."""
 
+import logging
+
 from ...db import agent_setting_layers, tasks, workflows as db_workflows
 from .. import projects, workflows, task_conversations_settings, task_manager_settings
 from .task_direct import PROFILE_VIEW
@@ -7,8 +9,11 @@ from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
+from ..profile_registry import selection_lock
 from ..project_execution import (ADVISOR_BUDGETS, ADVISOR_COUNTS, FIELDS, ROOM_LIMITS, SUBAGENT_FIELDS,
                                  SUBAGENT_BUDGETS, SUBAGENT_COUNTS, ProjectExecution, format_usd)
+
+logger = logging.getLogger(__name__)
 
 WORKSPACE_MODE = {"type": "string", "enum": ["in_place", "worktree"]}
 WORKSPACE_WARNING = _object({
@@ -63,6 +68,7 @@ REQUEST = {**_object({
     "work_dir": _STR, "config": {"type": "object"}, "goal_id": _STR, "workflow": _STR,
     "profile_overrides": _object({role: _STR
                                   for role in projects.TASK_PROFILE_ROLES}, [], closed=True),
+    "advisor_profile_id": {"type": ["string", "null"], "minLength": 1},
     "workspace_mode": WORKSPACE_MODE, "base": {"type": "string", "maxLength": projects.BASE_MAX_CHARS}},
     ["requirement"], closed=True), "oneOf": [{"required": ["project_id"]}, {"required": ["project"]}]}
 RESULTS = {}
@@ -116,6 +122,10 @@ async def _impact(arguments):
     if not new_project and not workflow:
         return None
     await answered(projects._profile_overrides(arguments.get("profile_overrides")))
+    if arguments.get("advisor_profile_id"):
+        from ..advisor_profile import prepare_task_advisor_on_create
+
+        await prepare_task_advisor_on_create(execution.view(), arguments.get("advisor_profile_id"))
     default_dir = fields.get("work_dir", "")
     root = projects.projects_root()
     if not default_dir and root and not (arguments.get("work_dir") or "").strip():
@@ -221,16 +231,42 @@ async def run(server, operation, arguments, principal, headers):
         if not task_conversations_settings.enabled():
             raise OpError(ErrorCode.CONFLICT, "work mode is off (tasks.conversations.enabled)")
         profile_id = arguments.get("task_manager_profile_id")
+        # An early refusal, before anything is created (no choice: the role default must be one the task Manager
+        # can run on); a chosen profile's decision that counts is made again under the lock.
         await task_manager_settings.validate_task_manager_profile(profile_id)
         result = await answered(projects.create_task_core(
-            arguments, draft=True, profiles={"task_manager": profile_id} if profile_id else {},
-            task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+            arguments, draft=True, task_fields={
+                "manager_id": "manager",
+                "client_id": principal.client_id,
+                "initiator": "operator" if principal.kind == "operator" else "client",
+            }))
+        if profile_id:
+            try:
+                # Only the re-read and the write run under the registry lock a runtime move of the profile takes
+                # (see ``selection_lock``), on the connection that holds it: the draft's creation (a workspace, a
+                # project row) must not hold it, and a second pool connection must not be waited for while holding it.
+                async with selection_lock() as locked:
+                    await task_manager_settings.validate_task_manager_profile(profile_id, pool=locked)
+                    await agent_setting_layers.set_task_layer(
+                        result["task_id"], profiles={"task_manager": profile_id}, pool=locked)
+            except Exception:
+                # The profile stopped being fit between the early check and the lock: no draft is left behind.
+                try:
+                    await answered(server._delete_task(result["task_id"]))
+                except Exception:
+                    logger.warning("task %s: could not remove the draft whose profile choice was refused",
+                                   result["task_id"], exc_info=True)
+                raise
         view = await task_manager_settings.task_manager_profile_get(await tasks.get_task(result["task_id"]))
         return {**{key: result[key] for key in ("task_id", "status", "created_at", "project_id", "workspace")},
                 "task_manager_profile": view}
     chosen = await answered(projects._profile_overrides(arguments.get("profile_overrides")))
     result = await answered(projects.create_task_core(
-        arguments, profiles=chosen, task_fields={"manager_id": "manager", "client_id": principal.client_id}))
+        arguments, profiles=chosen, task_fields={
+            "manager_id": "manager",
+            "client_id": principal.client_id,
+            "initiator": "operator" if principal.kind == "operator" else "client",
+        }))
     stored = await tasks.get_task(result["task_id"])
     profiles = await agent_setting_layers.profile_overrides(result["task_id"])
     expected = {"requirement": arguments["requirement"].strip(), "config": arguments.get("config", {}),

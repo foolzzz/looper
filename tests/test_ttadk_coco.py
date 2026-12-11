@@ -13,7 +13,7 @@ import pytest
 
 from fake_claude import fake_claude
 from looper.agents import agent_settings, profile_registry as registry
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.llmrec import control
 from looper.agents.profile_registry import Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec
 from looper.agents.runtimes import ApiProtocol, AuthKind, Capability, Launcher, VendorType, adapter, coco_login, ttadk
@@ -32,7 +32,7 @@ def _launch(executable="ttadk"):
     runtime = RuntimeSpec("rt-ttadk-coco", "ttadk-coco", "coco", executable, COCO.capabilities,
                           launcher=Launcher.TTADK, version="ttadk 1.0.37 / traecli 0.214.1")
     profile = ResolvedAgentProfile("profile-coco", "Coco", runtime, model.id, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile))
+    return Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 @pytest.fixture

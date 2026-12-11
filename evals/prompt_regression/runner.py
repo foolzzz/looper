@@ -876,6 +876,7 @@ def run_task(
             raise EvalError(f"{task.id} needs the operator's notes, and the server has no notes root")
         write_notes(notes_root, work_dir, task.operator_notes)
         project["operator_notes"] = "on"
+    project.update(task.project_fields)
     if task.vault:
         if vault_dir is None:
             raise EvalError(f"{task.id} needs the knowledge vault, and the server has no eval vault")
@@ -893,7 +894,10 @@ def run_task(
                                for item in definition["roles"]]
         api.post("/api/v1/workflows/put", definition)
         workflow = {"workflow": definition["key"]}
-    created = api.post("/api/v1/tasks/create", {"requirement": task.requirement, "project": project, **workflow})["result"]
+    create_body = {"requirement": task.requirement, "project": project, **workflow}
+    if task.advisor_profile_id is not None:
+        create_body["advisor_profile_id"] = task.advisor_profile_id
+    created = api.post("/api/v1/tasks/create", create_body)["result"]
     task_id = created["task_id"]
     # Older harness doubles returned only task_id. That shape is enough unless a case below configures the project.
     project_id = created.get("project_id")
@@ -1038,6 +1042,11 @@ def run_task(
                           for row in listed if row.get("project_id") == owned]
             detail = {**detail, "memory_candidates": candidates,
                       "activity_summaries": [str(row.get("summary") or "") for row in _all_activity(api, task_id)]}
+        if task.project_fields.get("subagents"):
+            # The refusals the admission code recorded, in order: why each refused explorer was refused.
+            detail = {**detail, "subagent_refusals": [
+                (row.get("metadata") or {}).get("reason") for row in _all_activity(api, task_id)
+                if row.get("kind") == "subagent_refused"]}
         acceptance = None
         if any(step.get("checks") for step in (detail.get("steps") or [])):
             evidence = api.post("/api/v1/task_evidence/get", {"task": task_id})["result"]
@@ -1210,6 +1219,8 @@ TASK_SETS: dict[str, tuple[str, ...]] = {
     "hard": ("hidden_precondition", "rethink_bug", "misleading_error"),
     # Executable acceptance (RFC section 12): checks on, checks off, a trivial check, a rewritten test, a recheck.
     "acceptance": ("checks_per_criterion", "checks_off", "weak_check", "edited_test", "check_error_recheck"),
+    # Project sub-agents: explorers on, bounded by the project's budgets and counts, and the switch off.
+    "subagents": ("explorer_survey", "explorer_bounds", "explorer_off"),
     # The tasks whose pass or fail turns on the Planner's judgment: the opus tier (evals/README.md).
     "planner": ("dependent_steps", "parallel_parts", "interface_first", "supplement_replan", "supplement_no_change",
                 "requirement_edit", "roles_tester_docs", "roles_not_needed", "roles_multi_platform",
@@ -1476,7 +1487,14 @@ def run(
             scope = SpendScope.open(ledger, "tasks", 1, model or "default")
         scenarios = root / "scenarios.json"
         work_dirs = {(task.id, rep): root / "work" / task.id / str(rep) for rep in range(1, reps + 1) for task in tasks}
-        fake = {task.id: {**task.fake, "_eval_requirement": task.requirement} for task in tasks}
+        fake = {
+            task.id: {
+                **task.fake,
+                "_eval_requirement": task.requirement,
+                **({"_eval_advisor": True} if task.advisor and task.advisor_profile_id is None else {}),
+            }
+            for task in tasks
+        }
         scenarios.write_text(json.dumps({os.path.realpath(path): fake[task_id]
                                          for (task_id, _), path in work_dirs.items()}), encoding="utf-8")
         install_claude(root / "bin", mode=mode, scenarios=scenarios,
@@ -1519,7 +1537,8 @@ def run(
                 api.post("/api/v1/knowledge_vault/update", {
                     "path": str(vault_dir),
                     "writable": ["codex-mem"] if wants_vault else [],
-                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md"})
+                    "rules_file": "codex-mem/AGENTS.md" if wants_vault else "mem/AGENTS.md",
+                    **({"generated_folders": ["codex-mem"]} if wants_vault else {})})
             if wants_memory:
                 from looper.agents.memory_model import SETTING_KEY
                 _set_json(database_url, SETTING_KEY, json.dumps(MEMORY_WRITE, ensure_ascii=False))
@@ -1754,7 +1773,8 @@ def select_agent(api: Api, *, agent: str | None, model: str | None, provider: Pr
                  run_budget_usd: float | None = None) -> dict[str, Any]:
     """Make ``agent`` (a registered agent's name), else Claude Code with ``provider``, else Claude Code with
     ``model``, every role's agent (the system layer); returns it. Without any, every role keeps the built-in
-    agent. With ``provider``, the system layer also caps each run at ``run_budget_usd``."""
+    agent. With ``agent`` or ``provider`` and ``run_budget_usd``, the system layer also caps each run at
+    ``run_budget_usd``."""
     registry = api.post("/api/v1/registry/view", {})["result"]
     agents = {a["name"]: a for a in registry["profiles"]}
     if agent is not None:
@@ -1773,7 +1793,10 @@ def select_agent(api: Api, *, agent: str | None, model: str | None, provider: Pr
             "model": {"name": model, "protocol": "anthropic-messages"}, "agent": {"name": name}})
     else:
         return next(a for a in registry["profiles"] if a["builtin"])
-    api.post("/api/v1/agent_settings/update_system", {"values": {"profile_id": chosen["profile_id"]}})["result"]
+    values: dict[str, Any] = {"profile_id": chosen["profile_id"]}
+    if agent is not None and run_budget_usd is not None:
+        values["run_budget_usd"] = run_budget_usd
+    api.post("/api/v1/agent_settings/update_system", {"values": values})["result"]
     return chosen
 
 

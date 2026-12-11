@@ -12,10 +12,10 @@ import json
 import logging
 from typing import Any, Mapping
 
-from ..db import connection, intent_rules as rule_store, proactive_deliveries
+from ..db import connection, intent_rules as rule_store, proactive_deliveries, tasks as db_tasks
 from . import leads_model, links, proactive_delivery as delivery, turn_metrics
 from .channels.base import PostOutcome
-from .message import channel_thread_id
+from .message import channel_thread_id, is_lark, parse_channel_id
 from .operator_identity import operator_dm_target, operator_sender_id
 from .subscription_runs import push_target
 
@@ -194,6 +194,25 @@ async def notice_visible(conn: Any, context: Mapping[str, Any]) -> bool:
     return True
 
 
+async def _last_user_message_at(conn: Any, channel_id: str, chat: str) -> datetime | None:
+    """Latest user message timestamp in the target chat, resolving Lark DM open_id to native oc_ chat sessions."""
+    sessions = [channel_thread_id(channel_id, chat, 'manager', 'manager')]
+    parsed = parse_channel_id(channel_id)
+    if parsed is not None and is_lark(parsed.channel_type) and chat.startswith('ou_'):
+        direct = await db_tasks.direct_chat_of(channel_id, chat, pool=conn)
+        if direct:
+            sessions.append(channel_thread_id(channel_id, direct, 'manager', 'manager'))
+        rows = await conn.fetch(
+            'SELECT session_id FROM chat_direct_threads WHERE channel_id = $1 AND sender_id = $2',
+            channel_id, chat)
+        for item in rows:
+            sessions.append(item['session_id'].split('#', 1)[0])
+    return await conn.fetchval(
+        "SELECT max(created_at) FROM chat_messages "
+        "WHERE split_part(session_id, '#', 1) = ANY($1::text[]) AND role='user'",
+        list(dict.fromkeys(sessions)))
+
+
 class NoticeDispatcher:
     def __init__(self, registry: Any, *, drain: Any = None, clock: Any = None, dashboard_url: str = ""):
         self._registry = registry
@@ -259,8 +278,7 @@ class NoticeDispatcher:
         channel, chat = target
         ref, key = source_ref(context), context['dedupe_key']
         now = self._clock()
-        thread = channel_thread_id(channel, chat, 'manager', 'manager')
-        spoke = await conn.fetchval("SELECT max(created_at) FROM chat_messages WHERE session_id=$1 AND role='user'", thread)
+        spoke = await _last_user_message_at(conn, channel, chat)
         decided = await delivery.decide(
             delivery.Delivery(delivery.DeliveryKind.INTENT, delivery.Urgency.NORMAL, delivery.ChatKind.DIRECT),
             dedupe_key=key, channel_id=channel, chat=chat, last_user_message_at=spoke, source_ref=ref,

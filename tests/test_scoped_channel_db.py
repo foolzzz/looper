@@ -52,8 +52,14 @@ def test_native_cli_group_message_runs_in_a_scoped_session(monkeypatch, tmp_path
         adapter._outbound_task = asyncio.create_task(adapter._outbound_loop())
         try:
             await asyncio.wait_for(adapter._run_event_consumer(), 10)
-            await until(lambda: any("+messages-reply" in call and "synthetic scoped reply" in call
-                                   for call in calls()), timeout=20)
+            await until(
+                lambda: any(
+                    any(op in call for op in ("+messages-reply", "+messages-edit"))
+                    and "synthetic scoped reply" in call
+                    for call in calls()
+                ),
+                timeout=20,
+            )
             row = await pool.fetchrow("SELECT * FROM manager_sessions WHERE manager_id = $1 AND session_key = $2",
                                       rig.manager.agent_id, session.key)
             assert row["scope_id"] == chat_scopes.CHAT_ONLY and row["audience"] == "shared"
@@ -64,8 +70,13 @@ def test_native_cli_group_message_runs_in_a_scoped_session(monkeypatch, tmp_path
                                   chat_scopes.PrincipalKind.PERSON, chat_scopes.CHAT_ONLY, 1)]
             recorded = calls()
             assert ["event", "consume", "im.message.receive_v1", "--as", "bot"] in recorded
-            reply = next(call for call in recorded if "+messages-reply" in call and "synthetic scoped reply" in call)
+            reply = next(call for call in recorded if "+messages-reply" in call)
             assert reply[reply.index("--message-id") + 1] == "om_synthetic_scoped"
+            assert any(
+                any(op in call for op in ("+messages-reply", "+messages-edit"))
+                and "synthetic scoped reply" in call
+                for call in recorded
+            )
         finally:
             await adapter.stop()
             await rig.close()

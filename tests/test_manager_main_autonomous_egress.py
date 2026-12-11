@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from looper.agents import session_routing
-from looper.agents.agent_settings import Launch
+from looper.agents.agent_settings import AgentType, Launch
 from looper.agents.bus import MessageBus
 from looper.agents.claude_cli import ResidentTurn
 from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
@@ -55,7 +55,7 @@ def _check(monkeypatch, tmp_path, routing, audience, *, routed):
             session = replace(manager._session_now(), key=route.text, route=route)
             token = manager._current.set(session)
         try:
-            run = await manager._autonomous_turns([], SystemPrompt("Synthetic test prompt"), Launch())(last)
+            run = await manager._autonomous_turns([], SystemPrompt("Synthetic test prompt"), Launch(role=AgentType.TASK_MANAGER, use_id="task_manager"))(last)
             result = {"type": "result", "subtype": "success", "is_error": False, "result": "Background complete"}
             await run.event(result)
             await run.end(ResidentTurn(result_event=result))

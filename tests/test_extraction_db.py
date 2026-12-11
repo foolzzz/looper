@@ -241,6 +241,23 @@ def test_intents_are_pending_or_merged_by_their_target_s_state_and_age(monkeypat
     run_db(test, monkeypatch)
 
 
+def test_an_intent_made_for_a_lead_is_never_a_merge_target(monkeypatch):
+    async def test(pool):
+        await stream(pool)
+        now = datetime.now(UTC)
+        e = await _events(pool, "please fix it", "again")
+        ordinary = await leads_support.intent(pool, [e[0]], created_at=now - timedelta(hours=1))
+        for_lead = await leads_support.intent(pool, [e[0]], via="lead", created_at=now - timedelta(hours=1))
+        refs = {"m1": e[1], "I1": ordinary, "I2": for_lead}
+        item = {"type": "bug_triage", "title": "Fix it", "summary": "asked again", "confidence": "high"}
+        await _store(pool, "intents", {"intents": [{**item, "sources": ["m1"], "same_as": "I1"}]}, refs, now=now)
+        await _store(pool, "intents", {"intents": [{**item, "sources": ["m1"], "same_as": "I2"}]}, refs, now=now)
+        rows = await pool.fetch("SELECT state, merged_into FROM intents WHERE id > $1 ORDER BY id", for_lead)
+        assert [(r["state"], r["merged_into"]) for r in rows] == [("merged", ordinary), ("pending", None)]
+
+    run_db(test, monkeypatch)
+
+
 # --- Runs ---
 
 LEADS_REPLY = json.dumps({"leads": [

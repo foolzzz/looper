@@ -32,9 +32,22 @@ TOMBSTONE_MAX_AGE = 600.0
 _LOCAL_CONTROLS = frozenset({"session/cancel", "session/close", "runner/health"})
 
 
-def _drop_task_exception(task: asyncio.Task) -> None:
+def _drop_task_exception(task: asyncio.Future) -> None:
     if not task.cancelled():
         task.exception()
+
+
+async def _shield(future: asyncio.Future):
+    """Shield ``future`` from caller cancellation without leaving its wrapper's exception unretrieved."""
+    shielded = asyncio.shield(future)
+    try:
+        return await shielded
+    except asyncio.CancelledError:
+        if shielded.done():
+            _drop_task_exception(shielded)
+        else:
+            shielded.add_done_callback(_drop_task_exception)
+        raise
 
 
 class State(StrEnum):
@@ -91,6 +104,8 @@ class SessionEntry:
     updates: deque = field(default_factory=deque, repr=False)
     worker: asyncio.Task | None = field(default=None, repr=False)
     traces: set[str] = field(default_factory=set, repr=False)
+    report: dict | None = field(default=None, repr=False)  # the startup report of session/new or session/load
+    turn_tools: list[str] | None = field(default=None, repr=False)  # the tool names the last prompt's result listed
 
 
 @dataclass
@@ -334,7 +349,7 @@ class RunnerBridge:
         try:
             async with asyncio.timeout(limit):
                 await self._write(p.Request(rpc_id, method, params), _entry, before_write=before_write)
-                return await asyncio.shield(future)
+                return await _shield(future)
         except TimeoutError:
             if method == "runner/health":
                 try:
@@ -373,7 +388,7 @@ class RunnerBridge:
         if sid in self.sessions or sid in self.tombstones:
             self._fail(ConnectionLost("runner protocol-error: duplicate session id"))
             raise self._error
-        entry.session_id, entry.state = sid, State.IDLE
+        entry.session_id, entry.state, entry.report = sid, State.IDLE, result.get("report")
         self.sessions[sid] = entry
         return sid
 
@@ -386,7 +401,8 @@ class RunnerBridge:
             self._fail(ConnectionLost("runner protocol-error: load returned another session"))
             raise self._error
         self.tombstones.pop(sid, None)
-        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE)
+        self.sessions[sid] = SessionEntry(params["session_key"], params["role"], sid, State.IDLE,
+                                          report=result.get("report"))
         return sid
 
     def _entry(self, session_id, trace_id=None):
@@ -413,6 +429,7 @@ class RunnerBridge:
         entry.updates.clear()
         entry.ready, entry.wake = asyncio.Event(), asyncio.Event()
         entry.settled = asyncio.get_running_loop().create_future()
+        entry.settled.add_done_callback(_drop_task_exception)
         entry.worker = asyncio.create_task(self._updates(entry))
         try:
             return await self.request("session/prompt", {"session_id": session_id, "trace_id": trace_id,
@@ -442,7 +459,7 @@ class RunnerBridge:
         entry = self._entry(session_id, trace_id)
         if entry.settled is None:
             raise p.ProtocolError(p.ErrorCode.NOT_RUNNING)
-        return await asyncio.shield(entry.settled)
+        return await _shield(entry.settled)
 
     async def cancel_turn(self, session_id, trace_id):
         entry = self._entry(session_id, trace_id)
@@ -494,8 +511,8 @@ class RunnerBridge:
             entry.stopped = True
             entry.close_task = asyncio.create_task(self._close_session(entry))
             # The bridge owns the attempt even if its caller stops waiting.
-            entry.close_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
-        return await asyncio.shield(entry.close_task)
+            entry.close_task.add_done_callback(_drop_task_exception)
+        return await _shield(entry.close_task)
 
     async def _close_session(self, entry: SessionEntry) -> CloseState:
         params = {"session_id": entry.session_id}
@@ -508,7 +525,7 @@ class RunnerBridge:
             if entry.settled is not None and not entry.settled.done():
                 # Settlement drains admitted tools, including user confirmations. A
                 # slow tool is not evidence that the shared control pipe is dead.
-                await asyncio.shield(entry.settled)
+                await _shield(entry.settled)
         except (Exception, asyncio.CancelledError) as error:
             if not self._error:
                 self._transition_close(entry, CloseState.CLOSE_FAILED, "close failed; retry retains ownership")
@@ -522,11 +539,12 @@ class RunnerBridge:
                     # settlement future. Restore them for local failure cleanup.
                     if entry.settled is None or entry.settled.cancelled():
                         entry.settled = asyncio.get_running_loop().create_future()
+                        entry.settled.add_done_callback(_drop_task_exception)
                     if entry.worker is None or entry.worker.done():
                         entry.worker = asyncio.create_task(self._updates(entry))
                     entry.wake.set()
                 if entry.settled is not None and not entry.settled.done():
-                    await asyncio.shield(entry.settled)
+                    await _shield(entry.settled)
                 self.tombstones[entry.session_id] = Tombstone(entry.session_id, entry.trace_id,
                     entry.summary.outcome if entry.summary else None, time.monotonic())
                 self._prune_tombstones()
@@ -566,6 +584,8 @@ class RunnerBridge:
                         result = p.decode_result(pending.method, message.result, pending.params)
                         if pending.entry is not None:
                             pending.entry.accepted = pending.entry.session_started = True
+                            # Before ``ready``: the turn's first event is delivered after the host saw what the runner admits.
+                            pending.entry.turn_tools = result.get("tools")
                             pending.entry.ready.set()
                         pending.future.set_result(result)
                 elif isinstance(message, p.Request):
@@ -836,4 +856,4 @@ class RunnerBridge:
     async def close(self, error=None):
         self._fail(ConnectionLost("runner-exited: connection closed" if error is None else
                                   "runner protocol-error: connection closed"))
-        await asyncio.shield(self._close_task)
+        await _shield(self._close_task)

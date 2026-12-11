@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from dsh_runner_support import OFFER, dsh_supervisor, raw_lease, raw_runner, require_dsh, session_params
+from dsh_runner_support import bare, OFFER, dsh_supervisor, raw_lease, raw_runner, require_dsh, session_params
 from looper.agents.runtimes.runner import dsh_command
 from test_dsh_runner import harness
 
@@ -57,7 +57,7 @@ def test_session_round_trip_and_single_owner(tmp_path):
             assert await client.call("session/close", {"session_id": sid}) == {}
             assert (await client.call("runner/health"))["sessions"] == 0
             loaded = await client.call("session/load", {**params, "session_id": sid})
-            assert loaded == {"session_id": sid, "resumed": True}
+            assert bare(loaded) == {"session_id": sid, "resumed": True}
             await client.call("session/load", {**params, "session_key": "other", "session_id": sid}, code=-32002)
             assert (await client.call("runner/health"))["sessions"] == 1
             await client.call("session/close", {"session_id": sid})
@@ -112,7 +112,7 @@ def test_load_refusals(tmp_path):
             await client.call("session/close", {"session_id": sid})
             other = raw_lease(tmp_path, "other")
             await client.call("session/load", {**params, "cwd": str(other.directory), "session_id": sid}, code=-32001)
-            assert await client.call("session/load", {**params, "session_id": sid}) == {
+            assert bare(await client.call("session/load", {**params, "session_id": sid})) == {
                 "session_id": sid, "resumed": True}
             await client.call("session/close", {"session_id": sid})
             directory = stored(dsh_command.state_root(lease.runner_root), sid)
@@ -214,7 +214,7 @@ def test_owner_session_survives_a_runner_kill(tmp_path):
         async with raw_runner(tmp_path, installed, state_root=state) as (_, send, receive):
             client = Client(send, receive)
             await client.start()
-            assert await client.call("session/load", {**params, "session_id": sid}) == {
+            assert bare(await client.call("session/load", {**params, "session_id": sid})) == {
                 "session_id": sid, "resumed": True}
             await client.call("session/close", {"session_id": sid})
     run(exercise())
@@ -278,7 +278,7 @@ rpc.method('test/slow-close', p => {{
         async with raw_runner(tmp_path, installed, state_root=state) as (_, send, receive):
             client = Client(send, receive)
             await client.start()
-            assert await client.call("session/load", {**params, "session_id": owner}) == {
+            assert bare(await client.call("session/load", {**params, "session_id": owner})) == {
                 "session_id": owner, "resumed": True}
             await client.call("session/close", {"session_id": owner})
     run(exercise())

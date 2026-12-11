@@ -68,7 +68,7 @@ def test_ttadk_cursor_command_preserves_native_arguments(builder: str, launch_pa
         if builder == "run":
             return CURSOR.run_command(executable, **kwargs)
         argv = CURSOR.resident_command(executable, **kwargs)
-        session = CURSOR.resident_session("cursor-command-test")
+        session = cursor_agent.ResidentCursor(label="cursor-command-test")
         session._base, session._session, program = session._split(argv)
         assert program == executable
         # A resumed chat retains the owner's instructions from its initial turn.

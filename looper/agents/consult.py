@@ -7,8 +7,9 @@ to the Planner with the reason (``room.FallbackReason``), as in R1a.
 
 - **What it resumes.** The pinned, finished record of the seat's last run (its step's Worker, or Reviewer): its
   session id, its runtime and provider, its system prompt. Claude Code keeps every session itself; Codex, OMP and pi only the
-  sessions of runs in a room (``room.run_session_dir``); Grok in the home its recorded command names. The seat's Agent Profile must still run on that runtime and
-  provider (a session belongs to both, as the Planner's does), else ``runtime_cannot``. A newer record of that run
+  sessions of runs in a room (``room.run_session_dir``); Grok in the home its recorded command names. The consult
+  uses its own pinned Agent Profile if configured, otherwise the seat's. The profile must match the recorded runtime
+  and provider, else ``runtime_cannot``. A newer record of that run
   makes the pin unusable (``no_session``), checked before and again after the session is copied (a seat's run
   writes its session only after its record exists), so a session being written is not consulted.
 - **A fork.** Claude Code ``--resume <id> --fork-session``; Codex and OMP a copy of the run's session directory;
@@ -60,10 +61,12 @@ from .supervisor import RECANCEL_SEC, cancel_tasks
 from . import git_jail, git_safe
 from .llmrec import control as llmrec
 from ..db import llm_records as db_llm_records, projects as db_projects, room as db_room, steps as db_steps
+from ..db import model_use_profiles
 from ..db import tasks as db_tasks
 from . import single_run
-from .agent_settings import Access, AgentType, Launch, load_agent_settings
+from .agent_settings import Access, AgentType, Launch, SettingsError, _check_profile_settings, load_agent_settings
 from .drain import DrainState
+from .model_uses import CONSULT, Incompatibility, consult_fork_supported
 from .runtimes import ReadOnly
 from .runtimes.channel import Fork, RunHandle, RunStartError
 from .room import FallbackReason, Member, MemberKind, RoomService, _line, run_session_dir
@@ -80,7 +83,7 @@ CONSULT_QUESTIONS_MAX_CHARS = 20_000
 GIT_TIMEOUT_SEC = 30
 # The runtimes with their own read-only restriction, so a consult runs where its step ran; the others run in a
 # throwaway checkout.
-RUNTIME_READ_ONLY = ("claude-code", "codex", "grok", "dsh", "pi")
+RUNTIME_READ_ONLY = ("claude-code", "codex", "grok", "dsh", "pi", "agy")
 
 CONSULT_CONTRACT = """\
 ## Your answer (required; code reads it)
@@ -149,6 +152,9 @@ class ConsultService:
         self.runtime_root = runtime_root
         self.claude_bin = claude_bin
         self._running: set[asyncio.Task[Any]] = set()
+        self._by_task: dict[str, set[asyncio.Task[Any]]] = {}
+        self._consult_task: dict[int, str] = {}
+        self._cancelling_tasks: dict[str, int] = {}
         self._stopping = False
         self._recovered = False
         self._drain = drain
@@ -168,7 +174,7 @@ class ConsultService:
         from .project_execution import ProjectExecution
 
         limits = ProjectExecution.from_row(project).room_limits
-        run = await self._last_run(task_id, member)
+        run = await self._last_run(task_id, member.seat, member.kind)
         if run is None:
             return FallbackReason.NO_SESSION
         record = await db_room.latest_run(task_id, run)
@@ -176,7 +182,7 @@ class ConsultService:
         if record is None or record["status"] == "running" or not record.get("session_id") or not runtime:
             return FallbackReason.NO_SESSION
         session_dir = self._session_dir(runtime, task_id, run, record)
-        if session_dir is not None and not session_dir.is_dir():
+        if session_dir is not None and not await asyncio.to_thread(session_dir.is_dir):
             return FallbackReason.NO_SESSION
         row, start = await db_room.admit_consult(task_id, seat=member.seat, question=int(question["id"]),
                                                  source_run=run, source_record=record["id"], runtime=runtime,
@@ -184,6 +190,7 @@ class ConsultService:
         if row is None:
             return FallbackReason.LIMIT
         if start:
+            self._consult_task[int(row["id"])] = task_id
             self._start(row["id"])
         return None
 
@@ -197,26 +204,40 @@ class ConsultService:
             command if isinstance(command, list) else [])
 
     @staticmethod
-    async def _last_run(task_id: str, member: Member) -> str | None:
+    async def _last_run(task_id: str, seat: str, kind: MemberKind) -> str | None:
         """The agent id of the seat's last run: its step's Worker, Reviewer or review role's Reviewer."""
-        step = next((s for s in await db_steps.list_steps(task_id) if (s.get("step_key") or s["id"]) == member.step_key),
+        role, _, step_key = seat.partition("@")
+        step = next((s for s in await db_steps.list_steps(task_id) if (s.get("step_key") or s["id"]) == step_key),
                     None)
         if step is None:
             return None
-        if member.kind is MemberKind.WORK:
+        if kind is MemberKind.WORK:
             return step.get("worker_id")
-        role_stage = member.role != "reviewer"
+        role_stage = role != "reviewer"
         if (step.get("review_stage") == "role") != role_stage and step.get("review_stage") is not None:
             return None  # its Reviewer now is the other review's
         return step.get("reviewer_id")
 
     def _start(self, consult_id: int) -> None:
         """Start a queued consult only after recovery has swept and requeued the previous server's consults."""
-        if self._stopping or not self._recovered:
+        task_id = self._consult_task.pop(int(consult_id), None)
+        if self._stopping or not self._recovered or (task_id is not None and task_id in self._cancelling_tasks):
             return
         task = asyncio.get_running_loop().create_task(self._run(consult_id))
         self._running.add(task)
-        task.add_done_callback(self._running.discard)
+        if task_id is not None:
+            self._by_task.setdefault(task_id, set()).add(task)
+
+        def _done(done_task: asyncio.Task[Any]) -> None:
+            self._running.discard(done_task)
+            if task_id is not None:
+                bucket = self._by_task.get(task_id)
+                if bucket is not None:
+                    bucket.discard(done_task)
+                    if not bucket:
+                        self._by_task.pop(task_id, None)
+
+        task.add_done_callback(_done)
 
     async def resume_all(self) -> None:
         """At the server's start: sweep and requeue unfinished consults before any queued consult can start."""
@@ -235,6 +256,7 @@ class ConsultService:
             seat = (row["task_id"], row["seat"])
             if seat not in seats:
                 seats.add(seat)
+                self._consult_task[int(row["id"])] = row["task_id"]
                 self._start(row["id"])
 
     # --- Running ---
@@ -245,15 +267,29 @@ class ConsultService:
         row = await db_room.get_consult(consult_id)
         if row is None or row["state"] != "queued":
             return
+        task_id = row["task_id"]
+        if task_id in self._cancelling_tasks:
+            return
+        current = asyncio.current_task()
+        registered = False
+        if current is not None and current not in self._by_task.get(task_id, ()):
+            self._by_task.setdefault(task_id, set()).add(current)
+            registered = True
         try:
             await self._run_queued(row)
         finally:
-            if not self._stopping:
-                await self._next(row["task_id"], row["seat"])
+            if registered and current is not None:
+                bucket = self._by_task.get(task_id)
+                if bucket is not None:
+                    bucket.discard(current)
+                    if not bucket:
+                        self._by_task.pop(task_id, None)
+            if not self._stopping and task_id not in self._cancelling_tasks:
+                await self._next(task_id, row["seat"])
 
     async def _next(self, task_id: str, seat: str) -> None:
         """Start the seat's next queued consult, once none of its consults runs."""
-        if self._stopping:
+        if self._stopping or task_id in self._cancelling_tasks:
             return
         try:
             rows = [c for c in await db_room.consults(task_id) if c["seat"] == seat]
@@ -261,6 +297,7 @@ class ConsultService:
             logger.warning("task %s: cannot read the consults of %s", task_id, seat, exc_info=True)
             return
         if not any(c["state"] == "running" for c in rows) and (queued := [c for c in rows if c["state"] == "queued"]):
+            self._consult_task[int(queued[0]["id"])] = task_id
             self._start(queued[0]["id"])
 
     async def _run_queued(self, row: Mapping[str, Any]) -> None:
@@ -288,6 +325,8 @@ class ConsultService:
                 async with self.worker_pool.slot_for(wp):
                     if self._drain is not None and self._drain.draining:
                         continue
+                    if self._stopping or task_id in self._cancelling_tasks:
+                        return
                     # Admission and counting are synchronous; a drain during start_consult waits for it.
                     self._active_consults += 1
                     admitted = True
@@ -298,8 +337,17 @@ class ConsultService:
                     return
         except asyncio.CancelledError:
             if not self._stopping:
-                await asyncio.shield(self._give_up(consult_id, task_id, seat_name, FallbackReason.STOPPED,
-                                                   "its run was stopped"))
+                if task_id in self._cancelling_tasks:
+                    try:
+                        await asyncio.shield(db_room.move_consult(
+                            consult_id, "failed", expect=("queued", "running"),
+                            fallback_reason=FallbackReason.STOPPED.value, detail="its task stopped"))
+                    except Exception:
+                        logger.debug("task %s: could not mark cancelled consult %s stopped", task_id, consult_id,
+                                     exc_info=True)
+                else:
+                    await asyncio.shield(self._give_up(consult_id, task_id, seat_name, FallbackReason.STOPPED,
+                                                       "its run was stopped"))
             raise
         except _Failed as failed:
             await self._give_up(consult_id, task_id, seat_name, failed.reason, str(failed))
@@ -326,22 +374,49 @@ class ConsultService:
         metadata = (record or {}).get("metadata") or {}
         if record is None or not record.get("session_id") or record["status"] == "running":
             raise _Failed(FallbackReason.NO_SESSION, "its last run kept no finished session")
-        await self._ensure_current(task_id, row, record, "its seat started another run meanwhile")
-        # The seat's profile now, which must still run where the session is: its runtime and its provider.
+        override = await model_use_profiles.selected(CONSULT.id)
+        check_seat = (seat_name, kind) if override is not None else None
+        await self._ensure_current(task_id, row, record, "its seat started another run meanwhile", seat=check_seat)
+        # Resolve the actual seat's settings and pin only the Profile when a consult choice exists.
         role_key = step.get("role_key") if kind is MemberKind.WORK else (
             step.get("review_role_key") if seat_name.split("@", 1)[0] != "reviewer" else None)
         version = step.get("role_version") if kind is MemberKind.WORK else step.get("review_role_version")
-        settings = await load_agent_settings(agent, task.get("project_id"), task_id, step_id=step["id"],
-                                             task_role=(role_key, int(version)) if role_key and version else None)
+        pin = {"profile_id": override, "static": True} if override is not None else {}
+        try:
+            settings = await load_agent_settings(
+                agent, task.get("project_id"), task_id, step_id=step["id"],
+                task_role=(role_key, int(version)) if role_key and version else None, **pin)
+        except SettingsError as exc:
+            if override is None:
+                raise
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, f"consult Profile {override!r}: {exc}") from None
+        if override is not None and settings.error:
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.error)
         if settings.profile_error:
             raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
+        if override is None:
+            from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                try:
+                    await check_choice("consult", settings.profile.id, source, role=agent, task_id=task_id)
+                except OutsideModelMode as exc:
+                    raise _Failed(FallbackReason.RUNTIME_CANNOT, str(exc)) from exc
         before = metadata.get("profile") or {}
         if (settings.profile.runtime.type, settings.profile.provider.id) != (
                 (before.get("runtime") or {}).get("type"), (before.get("provider") or {}).get("id")):
-            raise _Failed(FallbackReason.RUNTIME_CANNOT, "the seat's Agent Profile now runs on another runtime or "
+            choice = "the consult override" if override is not None else "the seat's Agent Profile"
+            raise _Failed(FallbackReason.RUNTIME_CANNOT, f"{choice} now runs on another runtime or "
                                                          "provider than its session")
+        if override is not None:
+            if not consult_fork_supported(settings.profile):
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, Incompatibility.CONSULT_FORK_UNSUPPORTED.value)
+            settings = await _check_profile_settings(settings, agent)
+            if settings.profile_error:
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, settings.profile_error)
         budget = min(limits.consult_budget_usd, settings.max_budget_usd or limits.consult_budget_usd)
-        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT)
+        launch = Launch(replace(settings, max_budget_usd=budget), role=agent, access=Access.CONSULT, use_id="consult")
         launch = await llmrec.attach(launch, agent_id=run_id, task_id=task_id)
         from .llmrec.gateway import price_blocks_cap
 
@@ -350,13 +425,15 @@ class ConsultService:
                                                          "room_consult_budget_usd cannot hold")
         runtime = launch.runtime
         if launch.read_only_mode is ReadOnly.CHECK:
+            if override is not None:
+                raise _Failed(FallbackReason.RUNTIME_CANNOT, Incompatibility.READ_ONLY_NOT_ENFORCED.value)
             raise _Failed(FallbackReason.RUNTIME_CANNOT, "its runtime, as probed, cannot be kept read-only "
                                                          "(OMP before 18.4.3 has no verified --tools)")
         # Where it runs: where the step ran, its runtime keeping it from writing; else a throwaway checkout.
-        cwd, snapshot = str(metadata.get("cwd") or task.get("work_dir") or ""), None
-        if not cwd or not Path(cwd).is_dir():
-            cwd = str(task.get("work_dir") or "")
-        if not cwd or not Path(cwd).is_dir():
+        cwd = await asyncio.to_thread(
+            _pick_consult_cwd, str(metadata.get("cwd") or ""), str(task.get("work_dir") or ""))
+        snapshot = None
+        if not cwd:
             raise _Failed(FallbackReason.NO_SNAPSHOT, "the directory its step ran in, and its task's, are gone")
         git_jail.add_workspace_root(self.runtime_root)
         fork_dir = self.runtime_root.absolute() / ".local" / runtime.type / "consult-sessions" / task_id / run_id
@@ -407,7 +484,8 @@ class ConsultService:
                 raise _Failed(FallbackReason.RUNTIME_CANNOT, str(exc)) from None
             # A run of the seat writes its session only after its record exists, so a record that is still missing
             # now means the copy above (Codex, OMP, Grok) is of a finished session.
-            await self._ensure_current(task_id, row, record, "its seat started another run while its session was copied")
+            await self._ensure_current(task_id, row, record, "its seat started another run while its session was copied",
+                                       seat=check_seat)
             asked = ", ".join(f"#{m['id']}" for m in questions)
             await self._note(task_id, run_id, f"Consulting {seat_name} for question(s) {asked} (read only: {read_only})")
             from . import admission
@@ -464,10 +542,12 @@ class ConsultService:
         finally:
             await asyncio.to_thread(_cleanup, snapshot, fork_dir)
 
-    @staticmethod
-    async def _ensure_current(task_id: str, row: Mapping[str, Any], record: Mapping[str, Any], why: str) -> None:
+    async def _ensure_current(self, task_id: str, row: Mapping[str, Any], record: Mapping[str, Any], why: str,
+                              *, seat: tuple[str, MemberKind] | None = None) -> None:
         """Raise ``no_session`` when the seat's run has a newer record than the pinned ``record``: its session is
         being written."""
+        if seat is not None and await self._last_run(task_id, *seat) != row["source_run"]:
+            raise _Failed(FallbackReason.NO_SESSION, why)
         latest = await db_room.latest_run(task_id, row["source_run"])
         if latest is not None and latest["id"] > record["id"]:
             raise _Failed(FallbackReason.NO_SESSION, why)
@@ -589,8 +669,39 @@ class ConsultService:
         except Exception:
             logger.debug("could not note a consult", exc_info=True)
 
+    async def cancel_task(self, task_id: str) -> None:
+        """Cancel every queued or running consult for ``task_id`` before task teardown frees worker slots."""
+        self._cancelling_tasks[task_id] = self._cancelling_tasks.get(task_id, 0) + 1
+        for cid in [cid for cid, tid in self._consult_task.items() if tid == task_id]:
+            self._consult_task.pop(cid, None)
+        try:
+            while tasks := list(self._by_task.get(task_id, ())):
+                await cancel_tasks(tasks, again_after=RECANCEL_SEC)
+            try:
+                rows = await db_room.consults(task_id)
+            except Exception:
+                logger.debug("task %s: cannot read queued consults during cancel", task_id, exc_info=True)
+                rows = []
+            for row in rows:
+                if row.get("state") in ("queued", "running"):
+                    try:
+                        await db_room.move_consult(
+                            int(row["id"]), "failed", expect=("queued", "running"),
+                            fallback_reason=FallbackReason.STOPPED.value, detail="its task stopped")
+                    except Exception:
+                        logger.debug("task %s: cannot mark consult %s stopped", task_id, row.get("id"), exc_info=True)
+        finally:
+            remaining = self._cancelling_tasks.get(task_id, 1) - 1
+            if remaining <= 0:
+                self._cancelling_tasks.pop(task_id, None)
+            else:
+                self._cancelling_tasks[task_id] = remaining
+
     async def stop(self) -> None:
         self._stopping = True
+        consult_task = getattr(self, "_consult_task", None)
+        if consult_task is not None:
+            consult_task.clear()
         # A consult still ending its process after the reap grace is cancelled again.
         await cancel_tasks(list(self._running), again_after=RECANCEL_SEC)
 
@@ -686,6 +797,14 @@ def _sweep(runtime_root: Path) -> None:
                 shutil.rmtree(child, ignore_errors=True)
             else:
                 child.unlink(missing_ok=True)
+
+
+def _pick_consult_cwd(step_cwd: str, task_cwd: str) -> str | None:
+    if step_cwd and Path(step_cwd).is_dir():
+        return step_cwd
+    if task_cwd and Path(task_cwd).is_dir():
+        return task_cwd
+    return None
 
 
 def consulting(rows: Sequence[Mapping[str, Any]]) -> set[str]:
