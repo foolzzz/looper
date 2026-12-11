@@ -18,6 +18,14 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.75] - 2026-12-10
+
+### Fixed
+
+- **Agy OAuth system-account reuse across all sessions and platforms**: `ManagerAgent._session_environment` now preserves the operator's `HOME` for `agy` sessions (so macOS keychain login works in routed group chats), `agy._base_env` prevents launch `env` overrides from replacing the inherited `HOME`, every private `--gemini-dir` symlinks `~/.gemini/antigravity-cli/antigravity-oauth-token` when present (never copying refresh tokens or linking any other `~/.gemini` files), and process confinement grants a literal read exception for that token file on both Seatbelt and Bubblewrap while keeping `~/.gemini` MCP servers, rules, skills, settings, and conversations isolated.
+- **Read-only ACP resident empty replies after permission denial**: `AcpResidentSession` now sends one bounded in-turn continuation prompt (and sums billable token usage across both prompts, including when the second prompt fails) when a read-only ACP session ends with an empty reply immediately after a non-read/search tool permission denial.
+- **ACP resident session setup timeout diagnostics**: `AcpResidentSession` now logs the exception class when `TimeoutError` has an empty message and emits a descriptive setup timeout error result event instead of an unlabelled exit.
+
 ## [2.15.74] - 2026-12-10
 
 ### Changed
