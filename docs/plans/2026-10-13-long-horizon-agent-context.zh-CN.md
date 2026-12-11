@@ -4,7 +4,7 @@
 - **依据：** [RFC：长程 Agent 的上下文体系 v0](../architecture/rfcs/long-horizon-agent-context-v0.zh-CN.md)。
   设计原则、分层模型和已作出的决定以 RFC 为准；本文只管"怎么分阶段做、做到什么算完成、现在做到哪了"。
 - **仓库：** `foolzzz/looper`，基线 `main`
-- **最近更新：** 2026-11-01
+- **最近更新：** 2026-12-09
 
 ## 1. 工作方式
 
@@ -34,6 +34,8 @@
 
 | 阶段 | 主题 | 状态 | 依赖 |
 |---|---|---|---|
+| 2026-12-09 | 管家一轮建并启动任务与 10 分钟确认 TTL（本分支）：明确且目标已有项目/目录无歧义、无破坏性/外部副作用的请求由管家一轮调用 `looper_task_create(..., start=True)` 直接创建并启动并回复回执，新建项目/目录、目标或需求有歧义或涉及破坏性/外部副作用仍走 1 步确认；待确认操作在 `CONFIRMATION_TTL_SECONDS = 600` 内跨只读追问轮保留同一个 `confirmation_id` 及卡片，遇确认、显式取消/拒绝、`/stop`、写操作、外部内容进入、替换、重置或超时立即失效。 | 进行中（本分支） | — |
+| 2026-12-08 | 准备 v2.15.71：合入 11 个功能/修复 PR（#2312 绑定群操作者权限与默认管家群范围收紧；#2353 管家回合锁与终态目标清理；#2354 Web SSE/Chat/Work 稳定性；#2355 冷启动提速；#2356 OpenAI/Pi/Grok 计费与 llmrec；#2357 事务隔离、连接池与在线热路径索引迁移 `hot_path_indexes`；#2358 子进程管道/Keeper/Explorer；#2360 TaskRouter/Consult 生命周期；#2361 Wait/Replan/验收预算/advice_lint/运行时中立；#2363 飞书流式背压/主动送达/单任务立即唤醒与 4000 字通知；#2364 Needs You 原地操作、Work 关键事件直出、Roles/Persona/晨报、配置 v1–v3 升级与 `loopercli` 本机 Token 自动发现）。 | 已合入 `main`，发布 PR #2368 门禁收尾中 | — |
 | 2026-11-19 | 发布 v2.15.17：包含消息流桥接与 `message_stream` 迁移（#1425）、processor 角色与 `no_tools` 能力及 `processor_role` 迁移（#1424）、测试泄漏与 macOS 卡死修复（#1427）、Manager 收尾 / 账本 / 晨报 RFC（#1426）。 |
 | 2026-11-19 | Manager 收尾、账本与晨报 RFC 的待定问题定稿（#1428，只改文档）：Q1–Q9 按推荐答案决定，第 11 节改为「已定的问题」；操作员 id 不预填，开启账本时列出未设操作员 id 的机器人；命令行写入保持 `via = cli` 并在账本页和晨报里标出；收尾回合沿用 Manager 角色已有的单次预算。 |
 | M0 | 项目背景；四类 agent 的 prompt 分层；记录并展示 system prompt | ✅ 已交付（looper #13） | — |
@@ -1327,6 +1329,10 @@ M7 先让计划状态有唯一来源（M7a），再在其上加任务记忆（M7
 - **管家读取运行日志**：让管家能读取命令型定时任务的运行日志。
 - **探活的维护窗口**：`looper service upgrade` 期间暂停告警。
 - **Telegram 探活**：外部探活支持通过 Telegram 发送告警和恢复通知。
+- **v2.15.71 之后的交互重塑与架构收敛待办**：
+  - **核心交互重塑**：一句话建任务默认一步启动（`start=True`）与确认单 10 分钟独立 TTL；私聊 Cost Hold 无金额回复「继续」自动顺延额度与单活跃 User Gate 直接回复；Web 一级导航收敛（合并 `#chat` 与 `#work/manager` 会话、收敛侧栏与设置分组）；飞书单卡片流式更新（消灭双气泡）与超 4,000 字结果改走文件/云文档交付；`PerTurnSession` 显式 `/stop` 与 Planner 停止、`turn.started` 首帧能力下发；`lark_bot` 大附件下载移出 `_ingress_lock` 与 SQLite Inbox 重启补收；`pi`/`dsh` Node Runner 并行启动。
+  - **设计理念与架构收敛**：`planner.py` 正式接入 `ladder.py` 升级阶梯与默认模型分层；Explorer 接入 `hosted_run` 解开 DeepSeek 模式互斥并补齐轻量内置 HTTP `NO_TOOLS` 通道；统一类型化 `SettingsRegistry` 与开箱预设；废除 Manager `_message_loop` 直跑统一归入 `SessionRouter`、合并同构 Outbox 表、拆解巨石模块并推进在跑任务无损升级（#2280）。
+  - **已建 Issue 跟踪的后续加固**：#2350、#2351、#2352（群权限收尾）；#2359、#2362、#2365、#2366、#2367（本轮评审后续加固）；以及已合入 PR 的事后复评并发边界（`db/tasks.py` 重启与验收锁顺序、`message_stream.py` 调大保留期首次清理阈值、`llmrec/capture.py` 带 `error` 的 `choices: null` SSE 帧等）。
 - **命令型定时任务的保留设置**：把日志总量上限（2 GiB）和每个定时任务至少保留的条数（100）做成设置。
 - **任务页「What each step ran on」改读精简的运行记录**：这张表现在用 `GET /api/llm-records?task_id=&role=worker|reviewer&limit=500` 读两个角色的完整记录（`list_records` 是 `SELECT *`，替身 Claude 下每条 12–13 KB，真实 prompt 更大），每当步骤变化就重读一次，长任务一次刷新可能有几 MB。改成只取表格要用的字段：`id`、`agent_id`、`status`、`created_at`、`metadata.step_id`、Profile 及其来源（含 effort）、`prompt_layers.task_role`（新参数或新接口均可，带测试），表格和测试相应改用它。
 - **定时任务的每日花费额度按各自时区清零**：每日额度（`daily_budget_usd`）现在在服务器时区的午夜清零，不看定时任务自己的 `timezone`；要按各定时任务的时区清零另做（2026-10-17 维护者决定暂不改）。

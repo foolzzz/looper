@@ -1,7 +1,7 @@
 """An isolated serve process authorizes high-risk calls and confirmations by sender identity.
 
 Real serve, HTTP and MCP path with a scripted Claude and the lark-cli stand-in (native CliTransport): the inbound
-group messages arrive through the Lark channel's event consumer. The turn-context switch is off (its default)."""
+bound group messages arrive through the Lark channel's event consumer. The turn-context switch is off (its default)."""
 
 import asyncio
 import json
@@ -16,11 +16,13 @@ from evals.prompt_regression import runner
 from fake_claude import fake_claude
 from looper.agents.serve import seed_channel_configs
 from manager_mcp_stand_in import _BODY
+from tests.time_scale_support import time_scale
 from tests.db_support import DSN, fresh_database_without_recording
 from tests.lark_cli_stand_in import BOT_MENTION, OPEN_ID, OTHER
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
+GROUP_CHAT = "oc_synthetic_group"
 DELETE = {"action": "delete", "project": "sample"}
 CONFIRM = {"confirmation_id": "<confirmation>"}
 # The group's messages in order: who says it, and what the scripted model then calls.
@@ -34,7 +36,7 @@ SCRIPT = [
 
 
 def _event(index, sender):
-    return {"type": "im.message.receive_v1", "chat_id": "oc_synthetic_group", "chat_type": "group",
+    return {"type": "im.message.receive_v1", "chat_id": GROUP_CHAT, "chat_type": "group",
             "message_id": f"om_synthetic_{index}", "message_type": "text", "sender_id": sender,
             "sender_type": "user", "content": f"@HelperBot step {index}", "mentions": [BOT_MENTION]}
 
@@ -74,6 +76,9 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
                     "UPDATE channel_configs SET enabled=true,config=$1::jsonb WHERE channel_id='channel-lark'",
                     json.dumps({"profile": "cli_main", "allowlist_app_id": "cli_main",
                                 "allowed_open_ids": [OPEN_ID, OTHER], "operator_sender_id": OPEN_ID}))
+                await conn.execute(
+                    "INSERT INTO manager_chat_bindings (channel_id, chat_id, manager_id) "
+                    "VALUES ('channel-lark', $1, 'manager')", GROUP_CHAT)
                 await conn.execute("INSERT INTO system_settings (key, value) VALUES ($1, $2) "
                                    "ON CONFLICT (key) DO UPDATE SET value = $2",
                                    "manager.session_routing.enabled", "true" if routed else "false")
@@ -91,13 +96,31 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
         with runner.running_server(database_url=url, runtime_root=runtime, bin_dir=bin_dir, home=home, port=port,
                                    log_path=tmp_path / "serve.log", notes_root=home / "notes") as api:
             assert urlsplit(api.base_url).port == port != 8767
-            deadline = time.monotonic() + 90
-            while True:
-                rows = sql("SELECT tool, status, error_code, result FROM manager_actions "
+            def delivered():
+                return sum(len(log.read_text().splitlines())
+                           for log in (runtime / ".local" / "manager-sessions").glob("*/work/turns.jsonl"))
+
+            def actions():
+                return sql("SELECT tool, status, error_code, result FROM manager_actions "
                            "WHERE tool IN ('looper_projects', 'looper_confirm') ORDER BY id")
-                if len(rows) >= len(SCRIPT) or (routed and time.monotonic() > deadline - 70) or time.monotonic() > deadline:
+
+            # Wait for the condition itself, not for a fixed time: the main session ends when every scripted call
+            # has an audit row; the routed session ends when every message reached the scripted model and the audit
+            # rows stopped changing (no tool is listed there, so none is expected).
+            deadline = time.monotonic() + 90 * time_scale()
+            rows = actions()
+            while time.monotonic() < deadline:
+                if routed:
+                    if delivered() >= len(SCRIPT):
+                        time.sleep(1)
+                        rows = actions()
+                        time.sleep(1)
+                        if len(actions()) == len(rows):
+                            break
+                elif len(rows) >= len(SCRIPT):
                     break
                 time.sleep(.2)
+                rows = actions()
             kept = bool(sql("SELECT 1 FROM projects WHERE name='sample'"))
             summary = [(row["tool"], row["status"], row["error_code"]) for row in rows]
             print("RESULT", "routed" if routed else "main", summary, "project_kept", kept)
@@ -110,12 +133,16 @@ sys.exit(main(['serve', '--host', '127.0.0.1', '--port', sys.argv[1], '--runtime
                 assert len((work / "turns.jsonl").read_text().splitlines()) == len(SCRIPT)
                 assert "looper_projects" not in json.loads((work / "tools.json").read_text())
                 return
-            assert summary == [
-                ("looper_projects", "needs_confirmation", None),
+            assert summary[:1] == [("looper_projects", "needs_confirmation", None)], summary
+            # The adapter can deliver the two rejected member calls in either order.
+            assert sorted(summary[1:-2]) == [
                 ("looper_confirm", "error", "forbidden"),
                 ("looper_projects", "error", "forbidden"),
+            ], summary
+            assert summary[-2:] == [
                 ("looper_projects", "needs_confirmation", None),
                 ("looper_projects", "ok", None),  # the confirmation runs the call and is audited as it
             ], (summary, (tmp_path / "serve.log").read_text()[-4000:])
             assert not kept  # only the operator's own confirmation ran the delete
-            assert json.loads(rows[1]["result"]) == {"reason": "operator_only"}
+            (confirmation,) = [row for row in rows if row["tool"] == "looper_confirm"]
+            assert json.loads(confirmation["result"]) == {"reason": "operator_only"}

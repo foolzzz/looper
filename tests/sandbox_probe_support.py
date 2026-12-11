@@ -21,7 +21,7 @@ from typing import Any
 
 from fake_anthropic_messages import FakeAnthropicMessages, text, tool_use  # noqa: F401  (re-exported for the probes)
 from looper.agents import operator_mcp, task_manager_sandbox, task_manager_tmpdir
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.library import EMPTY_LIBRARY, AgentLibrary
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
@@ -259,7 +259,7 @@ class SandboxProbe:
         return task_manager_sandbox.read_deny_paths(self.env, self.runtime_root)
 
     def launch(self, library: AgentLibrary = EMPTY_LIBRARY) -> Launch:
-        return Launch(AgentSettings(profile=builtin_resolved_profile()), library=library)
+        return Launch(AgentSettings(profile=builtin_resolved_profile()), library=library, role=AgentType.TASK_MANAGER, use_id="task_manager")
 
     def command(self, cwd: Path | None = None, *, library: AgentLibrary = EMPTY_LIBRARY, resume: str | None = None,
                 allowed_domains: tuple[str, ...] = (), control: str | None = None,

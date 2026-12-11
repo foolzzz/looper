@@ -20,7 +20,9 @@ import pytest
 
 from looper.agents.managers_api import ManagerDefinition, ManagerTools
 from looper.agents.message import MessageType
+from looper.agents.ops import Turn
 from looper.agents.ops.service import MANAGER_TOOLS, ManagerOps, Platform, scope_for
+from looper.agents.turn_context import SpeakerKind
 from tests.db_support import DSN, run_db
 from tests.test_gate_channels_db import _gate, _gate_step
 from tests.test_managers_schema_db import _manager
@@ -89,6 +91,23 @@ def _bump(pool: Any, **sets: str) -> Any:
 
 
 # --- The tool set ---
+
+
+def test_group_member_keeps_scenario_manager_task_scope(monkeypatch, tmp_path):
+    async def check(pool):
+        chat, _ = await _review(pool, tmp_path, tools="tasks", task_scope="own")
+        await _tasks(pool)
+        turn = Turn(channel="lark", channel_id="channel-lark", chat="oc_scenario", group=True,
+                    sender="ou_member", speaker=SpeakerKind.MEMBER)
+        chat.ops.begin_turn(turn, binding="member")
+        assert "looper_tasks" in {tool["name"] for tool in await chat.ops.current_listing()}
+        assert _listed(await chat.ops.call("looper_tasks", {"action": "list"}, binding="member")) == ["task-own"]
+        answer = await chat.ops.call("looper_task_instruct", {"task_id": "task-default", "text": "hello"},
+                                     binding="member")
+        assert _error(answer) == "forbidden"
+        assert "belongs to another Manager" in answer["error"]["message"]
+
+    run_db(check, monkeypatch)
 
 
 def test_a_managers_listing_is_its_scope_and_follows_the_database(monkeypatch: pytest.MonkeyPatch,
@@ -835,5 +854,27 @@ def test_project_scope_rechecks_pending_new_project_creation(monkeypatch: pytest
         assert _error(answer) == "forbidden"
         assert await tasks.list_tasks(pool=pool) == []
         assert await projects.find_project_by_name("new-project", pool=pool) is None
+
+    run_db(test, monkeypatch)
+
+
+def test_bounded_task_scope_fails_closed_for_nonexistent_task_before_handler(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    async def test(pool: Any) -> None:
+        chat, _ = await _review(pool, tmp_path, tools="tasks", task_scope="own")
+        handler_called: list[str] = []
+        orig_tool = chat.ops.scope.tools["looper_task_instruct"]
+
+        async def spy_run(call: Any) -> dict[str, Any]:
+            handler_called.append(call.arguments["task_id"])
+            return {"ok": True}
+
+        wrapped = replace(orig_tool, run=spy_run)
+        chat.ops.set_scope(replace(chat.ops.scope, tools={**chat.ops.scope.tools, wrapped.name: wrapped}))
+        (answer,) = await chat.say("missing", ("looper_task_instruct", {"task_id": "task-does-not-exist", "text": "hi"}))
+        assert _error(answer) == "not_found"
+        assert "task-does-not-exist" in answer["error"]["message"]
+        assert handler_called == []
 
     run_db(test, monkeypatch)

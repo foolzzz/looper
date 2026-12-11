@@ -141,13 +141,17 @@ def test_a_task_role_or_a_role_template_selecting_a_profile_counts_as_a_selectio
         pid = (await _profile("Selected"))["profile_id"]
         plain = (await _profile("Plain selected"))["profile_id"]
         for profile_id in (pid, plain):
+            # The full profile id keeps each role/template key unique. The old key used
+            # profile_id[:8], which keeps only two random hex chars after the shared "agent-"
+            # prefix, so the two profiles collided with probability 1/256 and violated the
+            # table's primary key.
             if table == "task_roles":
                 await pool.execute("INSERT INTO task_roles (task_id, role_key, version, kind, profile_id, role_prompt) "
-                                   "VALUES ('task-one', $1, 1, 'review', $2, 'Review it')", "r-" + profile_id[:8], profile_id)
+                                   "VALUES ('task-one', $1, 1, 'review', $2, 'Review it')", "r-" + profile_id, profile_id)
             else:
                 await pool.execute("INSERT INTO project_role_templates (project_id, template_key, kind, profile_id, "
                                    "role_prompt) VALUES ('project-one', $1, 'review', $2, 'Review it')",
-                                   "t-" + profile_id[:8], profile_id)
+                                   "t-" + profile_id, profile_id)
         assert await profile_registry._selected_roles(pid) == []  # an ordinary profile: as before
         assert await profile_registry._selected_roles(pid, role_definitions=True) == ["reviewer"]
         error = await _refused(profile_registry.update_profile(pid, {"engine_options": {"dsh_plugins": [entry()]}}),

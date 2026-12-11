@@ -148,6 +148,29 @@ def test_prepare_operator_and_read_only_commands(monkeypatch, tmp_path, setup_ma
     run_db(check, monkeypatch)
 
 
+def test_a_claude_code_launch_gets_the_default_brief_text(monkeypatch, tmp_path, setup_manager):
+    # The tier hands the brief ``shell_sandbox`` from the runtime: Claude Code keeps the default wording in both modes
+    # (no sandbox-dependent fake evaluation is needed to see it).
+    from looper.agents.task_manager_brief import instructions
+
+    async def check(db):
+        executable, create = setup_manager
+        task_id = await create(db)
+        pool = tm.TaskManagerPool(tmp_path / 'runtime', executable, max_resident=lambda: 2)
+        try:
+            agent = pool.agent(task_id)
+            _, _, _, direct = await agent.prepare()
+            assert direct.text.startswith(instructions('direct') + '\n\n'), direct.text[:300]
+            assert 'Claude Code session' in direct.text and 'is not sandboxed' not in direct.text
+            await tasks.update_task_status(task_id, 'pending', pool=db)
+            agent.session_id = 'task-session'
+            _, _, _, background = await agent.prepare()
+            assert background.text.startswith(instructions('orchestrated') + '\n\n'), background.text[:300]
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch)
+
+
 def test_direct_session_loads_only_looper_and_allowed_mcp_servers(monkeypatch, tmp_path, setup_manager):
     from types import SimpleNamespace
 
@@ -344,3 +367,29 @@ def test_a_direct_launch_warns_about_a_provider_credential_without_logging_it(mo
     assert bool(warned) is with_key and secret not in caplog.text
     if with_key:
         assert "ANTHROPIC_API_KEY" in warned[0]
+
+
+def test_a_research_task_s_manager_is_always_the_read_only_session_without_web(monkeypatch, tmp_path, setup_manager):
+    """A draft task would get the direct (writing) session; a research task never does, and its session has no web tool."""
+    from looper.agents import research
+
+    async def check(db):
+        executable, _ = setup_manager
+        directory = tmp_path / "r1"
+        directory.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(directory)], check=True, capture_output=True)
+        project = await projects.create_project(name="Project r1", work_dir=str(directory), pool=db)
+        marker = research.marker(source_kind="intent", source_id="I-0001", budget_usd=3, created_via="test")
+        await tasks.create_task(task_id="r1", requirement="Look", project_id=project["id"], status="draft",
+                                work_dir=str(directory), workspace_dir=str(directory), research=marker, pool=db)
+        pool = tm.TaskManagerPool(tmp_path / "runtime", executable, max_resident=lambda: 1)
+        try:
+            agent = pool.agent("r1")
+            await agent.prepare()
+            command = agent.resident.command
+            assert agent.mode == "orchestrated"
+            assert "WebFetch" not in command[command.index("--allowedTools") + 1]
+            assert "WebFetch" in command[command.index("--disallowedTools") + 1]
+        finally:
+            await pool.shutdown()
+    run_db(check, monkeypatch)

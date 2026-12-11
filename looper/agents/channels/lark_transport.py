@@ -20,19 +20,25 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
 from .. import chat_settings
 from . import lark_cli
 from .lark_content import ResourceRef
+from .lark_inbox import LarkInbox
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
 _CONSUMER_STDERR_LINES = 5
 _CONSUMER_STOP_GRACE_SEC = 5.0
+# Card-press event ids remembered to drop a redelivered press.
+_CARD_EVENTS_KEPT = 1024
 # A message read's first try; the rest of its time goes to the second. Measured through lark-cli: a single read
 # takes 4–5 s (about 1.5 s of it lark-cli's own start and sign-in, the rest the platform's), the batch read of
 # the same message about 3 s; on a long merged forward the platform sometimes gives up after about 5 s.
 READ_FIRST_SECONDS = 7.0
+SENT_THREAD_READ_SECONDS = 8.0
 # One event is one JSON line on lark-cli's stdout. ASSUMPTION: no official figure for the open platform's event or
 # message body size was found (a text message is documented at roughly 150 KB, a rich post or card at roughly
 # 30 KB); JSON escaping can inflate that several times, so the default cap is 4 MiB. A longer line is never
@@ -43,7 +49,6 @@ READ_FIRST_SECONDS = 7.0
 DEFAULT_MAX_EVENT_BYTES = 4 * 1024 * 1024
 MIN_MAX_EVENT_BYTES = 64 * 1024
 MAX_MAX_EVENT_BYTES = 64 * 1024 * 1024
-MAX_EVENT_LINE_BYTES = DEFAULT_MAX_EVENT_BYTES
 OVERSIZED_EVENT = "looper.oversized_event"
 _OVERSIZED_HEAD_BYTES = 4096
 _FIELD = r'"%s"\s*:\s*"([A-Za-z0-9_.\-]{1,128})"'
@@ -51,6 +56,15 @@ _MESSAGE_ID = re.compile((_FIELD % "message_id").encode())
 _CHAT_ID = re.compile((_FIELD % "chat_id").encode())
 _CHAT_TYPE = re.compile((_FIELD % "chat_type").encode())
 _SENDER_ID = re.compile((_FIELD % "sender_id").encode())
+
+
+def _check_downloaded_path(part: Path, saved: str) -> bool:
+    path = (part.parent / saved).resolve()
+    if path != part.resolve():
+        if path.is_relative_to(part.parent.resolve()) and path.is_file():
+            path.unlink()
+        return False
+    return True
 
 
 def event_line_cap(value: Any) -> int:
@@ -90,6 +104,7 @@ class LarkTransport(Protocol):
                     idempotency_key: str | None = None, return_id: bool = False,
                     reply_in_thread: bool = False) -> str | None: ...
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None: ...
+    async def delete(self, message_id: str) -> None: ...
     async def react(self, message_id: str) -> None: ...
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None: ...
     def events(self) -> AsyncIterator[dict[str, Any]]: ...
@@ -100,10 +115,12 @@ class LarkTransport(Protocol):
 
 # All protocol writes require explicit wrappers. Forward only reviewed reads/receive state, so a newly added
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'react'})
+# The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
+LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
+LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
-                                 'chat_mode'})  # card authorization checks whether the source chat is direct
+                                 'chat_mode', 'user_chat_id'})  # card authorization checks whether the source chat is direct
 
 
 def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list[dict[str, Any]] | None:
@@ -119,6 +136,22 @@ def _batch_items(batch: asyncio.Future[dict[str, Any]], message_id: str) -> list
             "merge_forward", "interactive"}:
         return None
     return items
+
+
+def _message_item(items: list[dict[str, Any]], message_id: str) -> dict[str, Any]:
+    return next((item for item in items if isinstance(item, dict) and item.get("message_id") == message_id), {})
+
+
+def _read_done(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _pending_write_done(write: asyncio.Future) -> None:
+    try:
+        write.result()
+    except Exception:
+        logger.exception("could not persist pending sent Lark thread")
 
 
 class _Child(Protocol):
@@ -327,6 +360,25 @@ class CliTransport:
         self.consumer_started = asyncio.Event()
         self._history_chat_types: dict[str, str] = {}
         self.on_thread_activity: Callable[[str, str], Awaitable[None]] | None = None
+        self.thread_inbox: LarkInbox | None = None
+        self._card_events_seen: dict[str, None] = {}
+        self._user_chats: dict[str, str] = {}
+
+    def _note_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
+        if not user_id or not chat_id:
+            return
+        chats = getattr(self, "_user_chats", None)
+        if chats is None:
+            chats = {}
+            self._user_chats = chats
+        chats.pop(user_id, None)
+        chats[user_id] = chat_id
+        while len(chats) > 1_000:
+            del chats[next(iter(chats))]
+
+    def user_chat_id(self, user_id: str) -> str | None:
+        chats = getattr(self, "_user_chats", None)
+        return chats.get(user_id) if chats is not None else None
 
     async def _history_chat_type(self, chat_id: str) -> str:
         # History omits chat mode. Never infer p2p from a missing mention: that would admit group chatter.
@@ -399,21 +451,45 @@ class CliTransport:
         ``upper_message_id``). The batch read runs beside that read and answers instead when it returns the
         message, not recalled, and it is neither a merged forward (whose children only the single read returns) nor
         a card; otherwise the single read answers (``_read_message``)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         single = asyncio.ensure_future(self._read_message(message_id, timeout=timeout))
         batch = asyncio.ensure_future(lark_cli.run_json(lark_cli.batch_message_command(
             message_id, profile=self._profile), timeout=min(timeout, READ_FIRST_SECONDS)))
-        try:
-            await asyncio.wait((single, batch), return_when=asyncio.FIRST_COMPLETED)
-            if not single.done() and (items := _batch_items(batch, message_id)) is not None:
-                return items
-            return await single
-        finally:
-            for task in (single, batch):
-                task.cancel()  # lark-cli's process is killed (``lark_cli.run``)
+        async with asyncio.timeout_at(deadline):
+            try:
+                await asyncio.wait((single, batch), return_when=asyncio.FIRST_COMPLETED)
+                items = None if single.done() else _batch_items(batch, message_id)
+                if items is None:
+                    items = await asyncio.shield(single)
+            finally:
+                for task in (single, batch):
+                    task.add_done_callback(_read_done)
+                    task.cancel()  # lark-cli's process is killed (``lark_cli.run``)
             await asyncio.wait((single, batch))
-            for task in (single, batch):
-                if not task.cancelled():
-                    task.exception()  # retrieved: the other read's failure is not the answer
+        if (inbox := self.thread_inbox) is not None:
+            item = _message_item(items, message_id)
+            if thread_id := item.get("thread_id"):
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        if route := await inbox.pending_sent_route(message_id):
+                            known_chat, parent_id = route
+                            chat_id = item.get("chat_id") or known_chat
+                            remaining = deadline - loop.time()
+                            if not chat_id and parent_id and remaining > 0:
+                                parent = asyncio.create_task(self._read_message(parent_id, timeout=remaining))
+                                parent.add_done_callback(_read_done)
+                                try:
+                                    parent_items = await asyncio.shield(parent)
+                                finally:
+                                    if not parent.done():
+                                        parent.cancel()
+                                chat_id = _message_item(parent_items, parent_id).get("chat_id")
+                            if chat_id:
+                                await inbox.finish_sent_thread(message_id, chat_id, thread_id, time.time())
+                except Exception:
+                    logger.debug("could not resolve pending sent Lark thread", exc_info=True)
+        return items
 
     async def _read_message(self, message_id: str, *, timeout: float) -> list[dict[str, Any]]:
         """The single read (``GET /open-apis/im/v1/messages/{id}``). When it fails or times out, the rest of
@@ -453,49 +529,150 @@ class CliTransport:
                 idempotency_key=idempotency_key)
         except ValueError as exc:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
-        return await self._message(argv, return_id=return_id, resolve_thread=chat_id is not None)
+        return await self._message(argv, return_id=return_id, resolve_thread=chat_id is not None, chat_id=chat_id,
+                                   user_id=user_id)
 
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, return_id: bool = False,
-                    reply_in_thread: bool = False) -> str | None:
+                    reply_in_thread: bool = False, chat_id: str | None = None) -> str | None:
         try:
             argv = lark_cli.reply_command(
                 message_id, text=text, markdown=markdown, profile=self._profile,
                 idempotency_key=idempotency_key, reply_in_thread=reply_in_thread)
         except ValueError as exc:
             raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
-        return await self._message(argv, return_id=return_id, resolve_thread=True)
+        return await self._message(argv, return_id=return_id, resolve_thread=True, chat_id=chat_id,
+                                   parent_id=message_id)
 
-    async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False) -> str | None:
+    async def _sent_thread_item(self, message_id: str) -> dict[str, Any]:
+        async def read() -> dict[str, Any]:
+            async with asyncio.timeout(SENT_THREAD_READ_SECONDS):
+                items = await self.get_message(message_id, timeout=SENT_THREAD_READ_SECONDS)
+            item = _message_item(items, message_id)
+            # The formatted fallback can return the content without routing metadata.
+            if not (item.get("chat_id") or item.get("thread_id")):
+                raise lark_cli.LarkCliError("the sent message read returned no routing metadata")
+            return item
+
+        # Retry the read once, even when the CLI reports a platform failure without a timeout subtype.
+        try:
+            return await read()
+        except (lark_cli.LarkCliError, TimeoutError):
+            return await read()
+
+    async def _message(self, argv: list[str], *, return_id: bool, resolve_thread: bool = False,
+                       chat_id: str | None = None, parent_id: str = "", user_id: str | None = None) -> str | None:
         """Remember successful thread sends without turning a bookkeeping error into a send retry."""
-        if return_id or self.on_thread_activity is not None:
+        from .base import note_transport_accepted
+
+        inbox, on_activity = self.thread_inbox, self.on_thread_activity
+        if return_id or inbox is not None or on_activity is not None:
             answer = await lark_cli.run_json(argv, keep_result=True)
-            data = answer.get("data", answer)
-            if self.on_thread_activity is not None:
+            sent_id = lark_cli.sent_message_id(answer)
+            # The platform has the message. Thread bookkeeping below is another await a stop can land on.
+            note_transport_accepted(sent_id)
+            data = answer.get("data")
+            if not isinstance(data, dict):
+                data = answer
+            if user_id and isinstance(sent_chat := data.get("chat_id"), str) and sent_chat:
+                self._note_user_chat(user_id, sent_chat)
+            if inbox is not None or on_activity is not None:
+                known_chat = data.get("chat_id") or chat_id
+                thread_id = data.get("thread_id")
                 try:
                     # Some shortcut versions return only the sent id and chat, omitting thread metadata.
-                    if (resolve_thread and not (data.get("thread_id") and data.get("chat_id"))
-                            and (sent_id := lark_cli.sent_message_id(answer))):
-                        result = await lark_cli.run_json(lark_cli.message_command(sent_id, profile=self._profile))
-                        items = result.get("data", result).get("items") or []
-                        data = items[0] if items else {}
-                    if data.get("chat_id") and data.get("thread_id"):
-                        await self.on_thread_activity(data["chat_id"], data["thread_id"])
+                    if resolve_thread and not (thread_id and known_chat) and sent_id:
+                        data = await self._sent_thread_item(sent_id)
+                    known_chat = data.get("chat_id") or known_chat
+                    thread_id = data.get("thread_id") or thread_id
+                    if known_chat and thread_id:
+                        if inbox is not None:
+                            await asyncio.shield(inbox.finish_sent_thread(sent_id, known_chat, thread_id, time.time()))
+                        elif on_activity is not None:
+                            await on_activity(known_chat, thread_id)
+                except asyncio.CancelledError:
+                    if inbox is not None and sent_id and resolve_thread and not (known_chat and thread_id):
+                        # The inbox submits eagerly and owns the write even after the caller exits.
+                        inbox.defer_sent_thread(sent_id, known_chat or "", parent_id).add_done_callback(_pending_write_done)
+                    raise
                 except Exception:
+                    thread_id = None
                     logger.warning("could not remember sent Lark thread", exc_info=True)
+                if inbox is not None and sent_id and resolve_thread and not (known_chat and thread_id):
+                    write = inbox.defer_sent_thread(sent_id, known_chat or "", parent_id)
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        write.add_done_callback(_pending_write_done)
+                        raise
+                    except Exception:
+                        logger.exception("could not persist pending sent Lark thread")
             from .lark_quote import capture_sent
 
-            if isinstance(data, dict) and data.get("message_id") == lark_cli.sent_message_id(answer):
+            if data.get("message_id") == sent_id:
                 capture_sent(data)
-            return lark_cli.sent_message_id(answer) if return_id else None
-        await lark_cli.run(argv, keep_result=True)
+            return sent_id if return_id else None
+        raw = await lark_cli.run(argv, keep_result=True)
+        note_transport_accepted()
+        if user_id and raw:
+            try:
+                answer = json.loads(raw)
+            except (ValueError, TypeError):
+                answer = None
+            if isinstance(answer, dict):
+                data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+                if isinstance(sent_chat := data.get("chat_id"), str) and sent_chat:
+                    self._note_user_chat(user_id, sent_chat)
         return None
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
         await lark_cli.run(lark_cli.edit_command(message_id, text=text, markdown=markdown, profile=self._profile))
 
+    async def delete(self, message_id: str) -> None:
+        await lark_cli.run(lark_cli.delete_command(message_id, profile=self._profile))
+
     async def react(self, message_id: str) -> None:
         await lark_cli.run(lark_cli.reaction_command(message_id, profile=self._profile))
+
+    async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None) -> tuple[str | None, str | None]:
+        """Send an interactive card as the bot: the message it became and its chat."""
+        try:
+            argv = lark_cli.send_card_command(card, chat_id=chat_id, user_id=user_id, profile=self._profile,
+                                              idempotency_key=idempotency_key)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        sent_id, sent_chat = self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id, sent_chat
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
+                         reply_in_thread: bool = False) -> tuple[str | None, str | None]:
+        try:
+            argv = lark_cli.reply_card_command(message_id, card, profile=self._profile,
+                                               idempotency_key=idempotency_key, reply_in_thread=reply_in_thread)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return self._sent_card(await lark_cli.run_json(argv, keep_result=True))
+
+    @staticmethod
+    def _sent_card(answer: dict[str, Any]) -> tuple[str | None, str | None]:
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else answer
+        chat = data.get("chat_id") if isinstance(data, dict) else None
+        return lark_cli.sent_message_id(answer), str(chat) if chat else None
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        """Replace a card the bot sent (everyone in the chat sees the new one)."""
+        await lark_cli.run(lark_cli.update_card_command(message_id, card, profile=self._profile))
+
+    async def chat_mode(self, chat_id: str) -> str | None:
+        """A chat's mode as the platform says it (``p2p``, ``group``, ``topic``)."""
+        info = await lark_cli.run_json([
+            *lark_cli._base(self._profile), "api", "GET", f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}",
+            "--as", "bot"])
+        data = info.get("data")
+        return data.get("chat_mode") if isinstance(data, dict) else None
 
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None:
         answer = await lark_cli.run_json(lark_cli.resource_command(
@@ -504,10 +681,7 @@ class CliTransport:
         saved = data.get("saved_path") if isinstance(data, dict) else None
         if not isinstance(saved, str) or not saved:
             raise lark_cli.LarkCliError("lark-cli did not say where it saved the resource")
-        path = (part.parent / saved).resolve()
-        if path != part.resolve():
-            if path.is_relative_to(part.parent.resolve()) and path.is_file():
-                path.unlink()
+        if not await asyncio.to_thread(_check_downloaded_path, part, saved):
             raise lark_cli.LarkCliError("lark-cli saved the resource somewhere else")
 
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]:
@@ -520,6 +694,68 @@ class CliTransport:
 
     async def aclose(self) -> None:
         self._history_chat_types.clear()
+
+    def _card_press(self, line: str) -> dict[str, Any] | None:
+        """One press as the adapter's ``_card_action`` takes it, or None for a line that is not a press of one of
+        our buttons (not JSON, no ``looper`` value in ``action_value``) or one seen before (by ``event_id``)."""
+        try:
+            raw = json.loads(line)
+            action = raw.get("action_value")
+            value = (json.loads(action) if isinstance(action, str) else action).get("looper")
+        except (ValueError, AttributeError):
+            logger.debug("skipping a card event that is not a press of our buttons")
+            return None
+        if not isinstance(value, str) or not value:
+            return None
+        event_id = raw.get("event_id")
+        if isinstance(event_id, str) and event_id:
+            if event_id in self._card_events_seen:
+                return None
+            self._card_events_seen[event_id] = None
+            while len(self._card_events_seen) > _CARD_EVENTS_KEPT:
+                del self._card_events_seen[next(iter(self._card_events_seen))]
+        return {"type": lark_cli.CARD_EVENT, "event_id": event_id if isinstance(event_id, str) else "",
+                "operator_id": str(raw.get("operator_id") or ""), "chat_id": str(raw.get("chat_id") or ""),
+                "message_id": str(raw.get("message_id") or ""), "value": value}
+
+    async def card_events(self) -> AsyncIterator[dict[str, Any]]:
+        """The presses one card consumer reports, until it ends; the process is stopped whenever this ends."""
+        process = await _spawn_consumer(lark_cli.card_consume_command(self._profile), lark_cli.environment())
+        assert process.stdout is not None and process.stderr is not None
+        stderr_tail: deque[str] = deque(maxlen=_CONSUMER_STDERR_LINES)
+
+        async def _read_stderr() -> None:
+            assert process.stderr is not None
+            async for raw in process.stderr:
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text:
+                    stderr_tail.append(text[:300])
+
+        stderr_task = asyncio.create_task(_read_stderr())
+        stopped = False
+        try:
+            async for raw_line in _bounded_lines(process.stdout, self._max_event_bytes):
+                if isinstance(raw_line, _Oversized):
+                    continue  # a press is small; a line over the cap is not one
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line and (press := self._card_press(line)) is not None:
+                    yield press
+        except (asyncio.CancelledError, GeneratorExit):
+            stopped = True
+            raise
+        finally:
+            await _stop_consumer(process)
+            close_pipes = getattr(process, "close_pipes", None)
+            if close_pipes is not None:
+                close_pipes()
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if not stopped and stderr_tail:
+                logger.warning("lark card consumer stopped (exit %s); its last output: %s",
+                               process.returncode, " | ".join(stderr_tail))
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         """Keep stdin open until cancellation, then let lark-cli end its subscription."""
@@ -586,6 +822,8 @@ class _MessageScope:
     chat: str | None = None
     durable: bool = True
     part: int = 0
+    answer_preview: str | None = None
+    answer_outbox: bool | None = None
 
 
 class OutboundDeliveryError(lark_cli.LarkCliError):
@@ -596,6 +834,7 @@ class OutboundDeliveryError(lark_cli.LarkCliError):
 
         super().__init__(receipt.error or "outbound delivery is still pending",
                          code=230011 if receipt.parent_gone else None)
+        self.receipt = receipt
         self._rejected = receipt.result is PostOutcome.REJECTED
 
     @property
@@ -609,6 +848,7 @@ class GatedLarkTransport:
     def __init__(self, inner: LarkTransport, gateway: Any, *, enabled: Callable[[], bool],
                  outbox: Any = None) -> None:
         self.inner = inner
+        self.startup_gate: OutboundStartupGate | None = None
         self.gateway = gateway
         self.outbox = outbox
         self._enabled = enabled
@@ -617,6 +857,10 @@ class GatedLarkTransport:
     @property
     def kind(self) -> LarkTransportKind | None:
         return getattr(self.inner, "kind", None)
+
+    async def _wait_for_startup(self, operation: str) -> None:
+        if self.startup_gate is not None:
+            await self.startup_gate.wait(f"{self.gateway.channel_id}.{operation}")
 
     def __getattr__(self, name: str) -> Any:
         if name in LARK_WRITE_METHODS or name not in _LARK_READ_ATTRIBUTES:
@@ -632,8 +876,21 @@ class GatedLarkTransport:
         finally:
             self._scope.reset(token)
 
+    @contextmanager
+    def answer_body(self, preview: str | None, *, outbox: bool | None = None):
+        scope = self._scope.get()
+        if scope is None:
+            yield
+            return
+        scope.answer_preview, scope.answer_outbox = preview, outbox
+        try:
+            yield
+        finally:
+            scope.answer_preview = scope.answer_outbox = None
+
     async def _message(self, kind: str, body: dict[str, Any], reply_to: str | None = None) -> str | None:
-        from .outbound import derived_key
+        from .base import current_transport_receipt
+        from .outbound import body_post_retry, derived_key, durable_post
 
         if body.get("idempotency_key") is not None:
             try:
@@ -646,9 +903,15 @@ class GatedLarkTransport:
                 return await self.inner.reply(reply_to, **body)
             return await self.inner.send(**body)
 
-        if not self._enabled():
-            return await direct()
+        await self._wait_for_startup(kind)
         scope = self._scope.get()
+        enabled = scope.answer_outbox if scope is not None and scope.answer_outbox is not None else self._enabled()
+        if durable_post.get() and self.outbox is None:
+            from .base import PostOutcome, PostReceipt
+
+            raise OutboundDeliveryError(PostReceipt(False, outcome=PostOutcome.UNKNOWN, error="outbox unavailable"))
+        if not enabled and not durable_post.get():
+            return await direct()
         if scope is not None and not scope.durable:
             body["idempotency_key"] = body.get("idempotency_key") or derived_key(
                 self.gateway.channel_id, f"status:{scope.message_id}", scope.part)
@@ -661,10 +924,24 @@ class GatedLarkTransport:
         scope.part += 1
         chat = scope.chat or body.get("chat_id") or body.get("user_id") or reply_to
         payload = {k: v for k, v in body.items() if k not in {"idempotency_key", "return_id"} and v is not None}
-        receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source)
+        wait_for_terminal = scope.answer_preview is not None
+        if wait_for_terminal:
+            payload["answer_preview"] = scope.answer_preview
+        opts = {"wait_for_terminal": True} if wait_for_terminal else {}
+        retry_rejected = True if durable_post.get() else body_post_retry.get()
+        if retry_rejected is not None:
+            opts.update(require_persistence=True, retry_rejected=retry_rejected)
+        with self.outbox.track_transport_receipt(key, current_transport_receipt()):
+            receipt = await self.outbox.send(kind, chat, payload, reply_to, key, scope.source, **opts)
         if not receipt.success:
             raise OutboundDeliveryError(receipt)
         return receipt.external_ids[0] if body.get("return_id") and receipt.external_ids else None
+
+    def skip_message_part(self) -> None:
+        """Keep the next outbox key in position when the journal already recorded a send."""
+        scope = self._scope.get()
+        if scope is not None and self._enabled() and self.outbox is not None:
+            scope.part += 1
 
     async def send(self, **kwargs: Any) -> str | None:
         return await self._message("send", kwargs)
@@ -673,15 +950,45 @@ class GatedLarkTransport:
         return await self._message("reply", kwargs, message_id)
 
     async def edit(self, message_id: str, **kwargs: Any) -> None:
+        await self._wait_for_startup("edit")
         if not self._enabled():
             return await self.inner.edit(message_id, **kwargs)
         await self.gateway.edit(message_id, lambda: self.inner.edit(message_id, **kwargs))
+
+    async def delete(self, message_id: str) -> None:
+        from .outbound import WriteKind
+
+        await self._wait_for_startup("delete")
+        if not self._enabled():
+            return await self.inner.delete(message_id)
+        await self.gateway.write(WriteKind.DELETE, lambda: self.inner.delete(message_id))
 
     async def aclose(self) -> None:
         await self.gateway.stop()
         await self.inner.aclose()
 
+    async def send_card(self, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("send_card")
+        if not self._enabled():
+            return await self.inner.send_card(card, **kwargs)
+        return await self.gateway.write("send", lambda: self.inner.send_card(card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def reply_card(self, message_id: str, card: dict[str, Any], **kwargs: Any) -> tuple[str | None, str | None]:
+        await self._wait_for_startup("reply_card")
+        if not self._enabled():
+            return await self.inner.reply_card(message_id, card, **kwargs)
+        return await self.gateway.write("reply", lambda: self.inner.reply_card(message_id, card, **kwargs),
+                                        keyed=kwargs.get("idempotency_key") is not None)
+
+    async def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        await self._wait_for_startup("update_card")
+        if not self._enabled():
+            return await self.inner.update_card(message_id, card)
+        await self.gateway.edit(message_id, lambda: self.inner.update_card(message_id, card))
+
     async def react(self, message_id: str) -> None:
+        await self._wait_for_startup("react")
         if not self._enabled():
             return await self.inner.react(message_id)
         await self.gateway.write("react", lambda: self.inner.react(message_id))

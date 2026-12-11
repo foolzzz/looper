@@ -7,6 +7,7 @@ its own: ``looper_task_pipeline`` and ``looper_gates``. It is not in a chat that
 does not wait for one: a write runs at once, as the operator's own request, and a ``high`` call is registered under
 the client and its session (``X-Looper-Session``) until the same client confirms it there, within
 ``CONFIRMATION_SECONDS``; nothing checks that a person saw it. Confirmations live in memory, as the Manager's do.
+Which writes a client may make at all is ``client_policy``'s decision, asked before a call reaches this module.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from ..message import CancelBy, channel_address
 from ..tiers.journal import clip
 from ..user_gates import MESSAGE_MAX_CHARS
 from . import (API_CHANNEL, SELF, TOOL_CLIENT_CONFIRM, Call, ClientConfirmRule, ErrorCode, OpError, Risk, Tool, Turn,
-               check_arguments, client_stopgap)
+               check_arguments)
 from .config import answered
 from .service import (CONFIRM_TOOL, CONFIRMATION_CHATS, CONFIRMATION_SECONDS, MANAGER_TOOLS, Platform, _created_task,
                       _error, _plain, _senders)
@@ -255,8 +256,6 @@ class ClientOps:
         arguments: dict[str, Any] = raw if isinstance(raw, dict) else {}
         watch = receipts.Watch()
         try:
-            if principal.kind != "operator" and (refused := client_stopgap.refusal(tool.name, arguments)):
-                raise OpError(ErrorCode.FORBIDDEN, refused)  # before validation: nothing is asked, nothing runs
             arguments = validator(tool.schema, raw)
             risk = tool.risk_of(arguments)
             if principal.kind != "operator" and risk is not Risk.READ \
@@ -294,6 +293,16 @@ class ClientOps:
                                                              f"{exc}); try again later"), turn)
         await self._record(turn, tool, arguments, risk, "ok", result=result, watch=watch)
         return _ok(result, turn)
+
+    async def refused(self, principal: Principal, session: str, name: str, raw: Any, risk: str | None) -> None:
+        """Record a call ``client_policy`` refused before it reached ``call``: by name and argument names only."""
+        if not SESSION.fullmatch(session):
+            session = DEFAULT_SESSION
+        arguments = {key: None for key in raw} if isinstance(raw, dict) else {}
+        tool = Tool(name=name, description="", schema={}, risk=Risk(risk) if risk in ("write", "high") else Risk.WRITE,
+                    run=_pipeline)
+        await self._record(self._turn(principal, session), tool, arguments, tool.risk, "error",
+                           error_code=ErrorCode.FORBIDDEN.value, result={"reason": "client_policy"})
 
     async def confirm(self, principal: Principal, session: str, confirmation_id: str) -> dict[str, Any]:
         """Run the ``high`` operation this client asked in this session and ``confirmation_id`` names."""

@@ -3,7 +3,7 @@
   "routing_off": {
     "inputs": [
       "6550d698f3ed9a0d1ac137ed66bf64d771abf6c7d5aad9751c7b808e9629b1e9",
-      "9d18aebc196e68d1c2c0804e38bb7b83ce0ab3362b2a0b633d2a4fc415439606"
+      "b2e1d92e903b4ac2a54f1c59a456e930614807981978f93ed9598a0db3150a08"
     ],
     "records": [
       {
@@ -20,7 +20,7 @@
         "duration_ms": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "model": "18ae98e48511fb2cc9b1f8a7a063eefa6aad3c73cb3287b92f4f0fec720faa4a",
         "error": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "metadata": "bc65172f87ea9fd6644a0b59e8b73d3739597a75200c105ae936a90d0bca7043",
+        "metadata": "78e8a4ae896aa4e5240baac2736441f531fb7acd70354e55505e271a23e329a6",
         "created_at": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "status": "7093fda846e50b267da144f7b3683ee1dd8838506939f6052b7370dd01fa2ad0",
         "cost_usd": "8fcc5c6f0961898684375872c220f93e8c6dbf05528cc8822600a5e3dfc39906",
@@ -35,7 +35,8 @@
         "run_kind": "ae4e94930bf9413d3ba9146faac20b2fd7d7ff84ce33ef29a4684397f862885f",
         "failure_class": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
         "failure_cause": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "mode_selection": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
       },
       {
         "id": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
@@ -51,7 +52,7 @@
         "duration_ms": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "model": "18ae98e48511fb2cc9b1f8a7a063eefa6aad3c73cb3287b92f4f0fec720faa4a",
         "error": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "metadata": "33420c9378a51851314e9fee9b5b77a6930111a3490a1ff9f0deff0190454f7d",
+        "metadata": "95357e8afb090635d663147a861c114239b84a16c899eca42768d43f9685bbdf",
         "created_at": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "status": "7093fda846e50b267da144f7b3683ee1dd8838506939f6052b7370dd01fa2ad0",
         "cost_usd": "8fcc5c6f0961898684375872c220f93e8c6dbf05528cc8822600a5e3dfc39906",
@@ -66,7 +67,8 @@
         "run_kind": "ae4e94930bf9413d3ba9146faac20b2fd7d7ff84ce33ef29a4684397f862885f",
         "failure_class": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
         "failure_cause": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "mode_selection": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
       }
     ],
     "replies": [
@@ -87,7 +89,7 @@
   "routing_on": {
     "inputs": [
       "6550d698f3ed9a0d1ac137ed66bf64d771abf6c7d5aad9751c7b808e9629b1e9",
-      "9d18aebc196e68d1c2c0804e38bb7b83ce0ab3362b2a0b633d2a4fc415439606"
+      "b2e1d92e903b4ac2a54f1c59a456e930614807981978f93ed9598a0db3150a08"
     ],
     "records": [
       {
@@ -104,7 +106,7 @@
         "duration_ms": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "model": "18ae98e48511fb2cc9b1f8a7a063eefa6aad3c73cb3287b92f4f0fec720faa4a",
         "error": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "metadata": "bc65172f87ea9fd6644a0b59e8b73d3739597a75200c105ae936a90d0bca7043",
+        "metadata": "78e8a4ae896aa4e5240baac2736441f531fb7acd70354e55505e271a23e329a6",
         "created_at": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "status": "7093fda846e50b267da144f7b3683ee1dd8838506939f6052b7370dd01fa2ad0",
         "cost_usd": "8fcc5c6f0961898684375872c220f93e8c6dbf05528cc8822600a5e3dfc39906",
@@ -119,7 +121,8 @@
         "run_kind": "ae4e94930bf9413d3ba9146faac20b2fd7d7ff84ce33ef29a4684397f862885f",
         "failure_class": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
         "failure_cause": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "mode_selection": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
       },
       {
         "id": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
@@ -135,7 +138,7 @@
         "duration_ms": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "model": "18ae98e48511fb2cc9b1f8a7a063eefa6aad3c73cb3287b92f4f0fec720faa4a",
         "error": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "metadata": "33420c9378a51851314e9fee9b5b77a6930111a3490a1ff9f0deff0190454f7d",
+        "metadata": "95357e8afb090635d663147a861c114239b84a16c899eca42768d43f9685bbdf",
         "created_at": "e3211fcaa17f10b959ba44ce80df884ffdc08fcfa32afe293ff9dc9960c142db",
         "status": "7093fda846e50b267da144f7b3683ee1dd8838506939f6052b7370dd01fa2ad0",
         "cost_usd": "8fcc5c6f0961898684375872c220f93e8c6dbf05528cc8822600a5e3dfc39906",
@@ -150,7 +153,8 @@
         "run_kind": "ae4e94930bf9413d3ba9146faac20b2fd7d7ff84ce33ef29a4684397f862885f",
         "failure_class": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
         "failure_cause": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
-        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
+        "attempt_id": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "mode_selection": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b"
       }
     ],
     "replies": [

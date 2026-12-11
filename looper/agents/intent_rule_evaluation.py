@@ -70,9 +70,6 @@ class PreparedMRBatch:
     def to_dict(self) -> dict[str, Any]:
         return {"candidates": [candidate.to_dict() for candidate in self.candidates], "generation": self.generation}
 
-    def for_index(self, index: int) -> PreparedCandidate | None:
-        return next((item for item in self.candidates if item.index == index), None)
-
 
 @dataclass(frozen=True)
 class RuleDecision:

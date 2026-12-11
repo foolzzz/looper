@@ -7,6 +7,7 @@ import asyncio
 import functools
 import json
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -160,7 +161,7 @@ def test_a_typed_confirmation_answers_its_card_too(monkeypatch: pytest.MonkeyPat
     run_db(test, monkeypatch, timeout=30)
 
 
-@pytest.mark.parametrize("how", ["cancel", "lapse", "expired", "off"])
+@pytest.mark.parametrize("how", ["cancel", "cancel-tool", "lapse", "expired", "off"])
 def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         monkeypatch: pytest.MonkeyPatch, how: str) -> None:
     async def test(pool: Any) -> None:
@@ -168,11 +169,21 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         await _switch(pool)
         ops = _ops()
         press = _presser(monkeypatch, ops)
-        _, turn = await _ask(ops)
+        asked, turn = await _ask(ops)
         if how == "cancel":
             assert (await press(_value(turn, "cancel"))).toast == "已取消"
-        elif how == "lapse":  # the user's next message did not confirm it
+        elif how == "cancel-tool":
             following = _turn("om_next")
+            ops.begin_turn(following)
+            cancelled = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"], "action": "cancel"})
+            assert cancelled == {"status": "ok", "result": {"confirmation_id": asked["confirmation_id"], "status": "cancelled"}}
+            ops.end_turn(following)
+            await asyncio.gather(*ops._lapsing)
+        elif how == "lapse":  # unheld next message lapses the confirmation and card at end_turn
+            following = _turn("om_next")
+            following.envelope = MessageEnvelope.create(
+                source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+                message_type=MessageType.USER_MESSAGE, payload={"text": "不删了"})
             ops.begin_turn(following)
             ops.end_turn(following)
             await asyncio.gather(*ops._lapsing)
@@ -183,7 +194,36 @@ def test_a_cancelled_lapsed_or_expired_card_or_buttons_turned_off_run_nothing(
         answer = await press(_value(turn))
         assert answer.toast == {"off": "按钮已关闭，请打字回复"}.get(how, "已处理") and answer.later is None
         assert await _exists(pool, project)
-        assert (await _card_row(pool))[3] == {"cancel": "cancelled", "lapse": "lapsed"}.get(how)
+        assert (await _card_row(pool))[3] == {"cancel": "cancelled", "cancel-tool": "lapsed", "lapse": "lapsed"}.get(how)
+
+    run_db(test, monkeypatch, timeout=30)
+
+
+def test_intervening_held_read_only_turn_keeps_card_live_for_button_confirmation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(pool: Any) -> None:
+        project = await _sample(pool)
+        await _switch(pool)
+        ops = _ops()
+        press = _presser(monkeypatch, ops)
+        asked, turn = await _ask(ops)
+        question = _turn("om_question")
+        question.envelope = MessageEnvelope.create(
+            source=channel_address("lark_bot", BOT), target=MANAGER_ADDRESS,
+            message_type=MessageType.USER_MESSAGE, payload={"text": "删掉之后任务记录还在吗？"})
+        note = ops.begin_turn(question)
+        assert asked["confirmation_id"] in note
+        held = await ops.call("looper_confirm", {"confirmation_id": asked["confirmation_id"], "action": "hold"})
+        assert held["status"] == "ok" and held["result"]["status"] == "held"
+        assert (await ops.call("looper_projects", {"action": "list"}))["status"] == "ok"
+        ops.end_turn(question)
+        await asyncio.gather(*ops._lapsing)
+        assert ops.has_confirmation(turn.chat_key)
+        answer = await press(_value(turn))
+        assert answer.toast == "已确认，正在执行" and answer.later is not None
+        await answer.later
+        assert not await _exists(pool, project)
+        assert await _card_row(pool) == (ASKER, "button", "confirm", "ok")
 
     run_db(test, monkeypatch, timeout=30)
 
@@ -226,7 +266,11 @@ LARK_USER = "ou_requester"
 @pytest.mark.parametrize(("on", "origin"), [(False, BOT), (True, "channel-lark")])
 def test_a_gate_message_posts_as_text_while_off_or_in_a_channel_without_buttons(
         monkeypatch: pytest.MonkeyPatch, on: bool, origin: str) -> None:
+    from looper.agents import card_actions
     from looper.agents.gate_courier import GateCourier
+
+    # A channel without buttons: the lark-cli channel has them now, so it stands in for one by leaving the set.
+    monkeypatch.setattr(card_actions, "BUTTON_CHANNELS", frozenset({"lark_bot", "telegram"}))
 
     async def test(pool: Any) -> None:
         await _switch(pool, on)
@@ -364,7 +408,8 @@ def test_a_typed_confirmation_and_a_press_that_race_run_the_call_exactly_once(
 
 
 @pytest.mark.parametrize(("channel", "channel_id", "chat", "other"), [
-    ("lark_bot", BOT, "oc_dm", "oc_team"), ("telegram", "channel-telegram", "4242", "-1004242")])
+    ("lark_bot", BOT, "oc_dm", "oc_team"), ("lark_bot", BOT, "oc_team", "oc_other"),
+    ("telegram", "channel-telegram", "4242", "-1004242")])
 def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, channel: str, channel_id: str,
                                             chat: str, other: str) -> None:
     """The asker's own token pressed from another chat, from a copy of the card's message, or from a message with
@@ -374,7 +419,23 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         await _switch(pool)
         ops = _ops()
         monkeypatch.setitem(card_actions._handlers, "confirmation", ops.press)
-        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id, speaker=SpeakerKind.OPERATOR)
+        group = chat == "oc_team"
+        if group:
+            from looper.agents.channels import chat_routing
+            from looper.agents.serve import seed_channel_configs
+
+            await seed_channel_configs(pool)
+            await chat_routing.bind_chat(channel_id, chat, "manager", pool=pool)
+        envelope = MessageEnvelope.create(
+            source=channel_address(channel, channel_id), target=MANAGER_ADDRESS, message_type=MessageType.USER_MESSAGE,
+            payload={"text": "Delete sample", "channel_context": {
+                "chat_id": chat, "chat_type": "group" if group else "p2p", "sender_id": ASKER,
+                "sender_kind": "person"}},
+            metadata={"explicit_chat_binding": True} if group else {})
+        turn = Turn(channel=channel, chat=chat, message_id="m-ask", sender=ASKER, channel_id=channel_id,
+                    speaker=SpeakerKind.OPERATOR, group=group, envelope=envelope)
+        confirmed = AsyncMock(wraps=ops._run_confirmed)
+        monkeypatch.setattr(ops, "_run_confirmed", confirmed)
         ops.begin_turn(turn)
         await ops.call("looper_projects", DELETE)
         ops.end_turn(turn)
@@ -393,6 +454,10 @@ def test_a_card_acts_only_where_it_was_sent(monkeypatch: pytest.MonkeyPatch, cha
         assert await pool.fetchval("SELECT handled_at FROM card_actions") is None
         answer = await press(chat, "m-card")
         await answer.later
+        confirmed.assert_awaited_once()
+        answered_turn = confirmed.call_args.args[1]
+        assert answered_turn.envelope is envelope
+        assert answered_turn.sender == ASKER and answered_turn.group is group
         assert not await _exists(pool, project)
 
     run_db(test, monkeypatch, timeout=30)
@@ -416,7 +481,64 @@ def test_a_claim_that_waited_for_the_rows_lock_past_the_expiry_does_not_handle_i
             await asyncio.sleep(1.0)  # the claim waits for the lock while the card expires
             assert not claim.done()
             await transaction.rollback()
-            assert await claim is False
+            assert await claim is None
         assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = 'tok'") is None
+
+    run_db(test, monkeypatch, timeout=30)
+
+
+def test_group_gate_button_rolls_back_claim_on_write_failure_and_persists_outside_content_once(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A group gate button persists its answer atomically with the card claim, marks it as outside content
+    (``from_operator=False``), rolls back the claim if the answer write fails, and ignores duplicate presses."""
+    from looper.agents import operator_identity
+    from looper.agents.gate_courier import GateCourier
+    from looper.db import user_gates
+
+    async def test(pool: Any) -> None:
+        await _switch(pool)
+        await _task_with_gate(pool, origin=BOT, chat="oc_group", kind="chat", mention=LARK_USER)
+        await pool.execute("UPDATE tasks SET chat_group = true WHERE id = 'task-a'")
+        texts, cards = _Poster(), _Poster()
+        await GateCourier(texts, post_card=cards).run_once()
+        assert texts.posts == [] and len(cards.posts) == 1
+        card = cards.posts[0]["text"]
+        await card_actions.bind(card, "om_group_1", "oc_group")
+        bus = _Bus()
+        monkeypatch.setitem(card_actions._handlers, "gate",
+                            functools.partial(card_actions.press_gate, bus=bus, has_planner=lambda task_id: True))
+        monkeypatch.setattr(operator_identity, "operator_sender_id", AsyncMock(return_value=LARK_USER))
+
+        event = card_actions.Press(BOT, LARK_USER, card.buttons[0].value, chat="oc_group", message_id="om_group_1")
+
+        # 1. Inject a database failure after claim_card inside add_user_message's transaction:
+        #    the transaction must roll back so the card stays unclaimed and the gate stays open.
+        with monkeypatch.context() as patch:
+            patch.setattr(user_gates, "_ADD_MESSAGE", "INSERT INTO task_user_gate_messages_missing_table VALUES ($1)")
+            with pytest.raises(Exception):
+                await card_actions.press(event)
+        assert await pool.fetchval("SELECT handled_at FROM card_actions WHERE token = $1", card.token) is None
+        assert await pool.fetchval("SELECT state FROM task_user_gates WHERE step_id = 'step-g1'") == "open"
+        assert [m for m in await user_gates.thread("step-g1", pool=pool) if m["role"] == "user"] == []
+        assert bus.published == []
+
+        # 2. Retrying the same button now succeeds, persists the answer as outside content, and claims the card.
+        answer = await card_actions.press(event)
+        assert answer.level == "success"
+        user_messages = [m for m in await user_gates.thread("step-g1", pool=pool) if m["role"] == "user"]
+        assert len(user_messages) == 1
+        assert user_messages[0]["from_operator"] is False
+        assert user_messages[0]["author"] == LARK_USER
+        assert user_messages[0]["option"] == "PostgreSQL"
+        assert user_messages[0]["via"] == "button:lark_bot"
+        card_row = await pool.fetchrow("SELECT handled_at, outcome FROM card_actions WHERE token = $1", card.token)
+        assert card_row["handled_at"] is not None and card_row["outcome"] == "answered"
+        assert [envelope.message_type for envelope in bus.published] == [MessageType.GATE_MESSAGE]
+
+        # 3. A second press after success returns HANDLED and does not write twice.
+        second = await card_actions.press(
+            card_actions.Press(BOT, LARK_USER, card.buttons[1].value, chat="oc_group", message_id="om_group_1"))
+        assert second.toast == card_actions.HANDLED
+        assert len([m for m in await user_gates.thread("step-g1", pool=pool) if m["role"] == "user"]) == 1
 
     run_db(test, monkeypatch, timeout=30)

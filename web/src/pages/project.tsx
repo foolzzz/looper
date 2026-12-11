@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, ArrowRight, Folder, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { Button } from "@/components/ui/button";
 import { ClampedText } from "@/components/clamped-text";
 import { ProjectAgentSettingsSection } from "@/components/project-agent-settings";
@@ -78,7 +79,7 @@ function OverviewCard({
     <section aria-label={title} className="flex flex-col rounded-lg border border-border bg-card px-5 py-4">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <h2 className="text-sm font-semibold">{title}</h2>
-        {meta && <span className="text-[11px] tabular-nums text-muted-foreground">{meta}</span>}
+        {meta && <span className="text-xs tabular-nums text-muted-foreground">{meta}</span>}
       </div>
       <div className="mt-3 flex-1 space-y-2">{children}</div>
       {action && <div className="mt-3 border-t border-border pt-3">{action}</div>}
@@ -88,7 +89,7 @@ function OverviewCard({
 
 function CardLink({ href, onClick, children }: { href?: string; onClick?: () => void; children: React.ReactNode }) {
   const className =
-    "inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+    "inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
   return href ? (
     <a href={href} className={className}>
       {children}
@@ -149,7 +150,7 @@ function TasksCard({ project }: { project: Project }) {
             <li key={task.task_id}>
               <a
                 href={`#tasks/${encodeURIComponent(task.task_id)}`}
-                className="flex items-center gap-2 rounded-sm text-sm hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex items-center gap-2 rounded-sm text-sm hover:underline pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 {/* A status is one word, shown capitalized; "Waiting for you" is shown as written. */}
                 <Badge
@@ -237,7 +238,7 @@ function SkillsCard({ project, onOpen }: { project: Project; onOpen: () => void 
                 <span className="break-all font-mono font-medium text-foreground">{entry.item.qualified_name}</span>
                 {!entry.enabled && <span className="text-muted-foreground">(off)</span>}
                 {entry.inherited && (
-                  <Badge variant="outline" className="py-0 text-[10px]">
+                  <Badge variant="outline" className="py-0 text-xs">
                     global
                   </Badge>
                 )}
@@ -456,6 +457,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
         <h1 className="flex items-center gap-2 text-2xl font-bold">
           <Folder className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 break-words">{project.name}</span>
+          <SandboxExemptBadge project={project} />
         </h1>
         {project.description && (
           <p className="whitespace-pre-wrap text-sm text-muted-foreground">{project.description}</p>
@@ -467,7 +469,7 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
             <span>No default directory</span>
           )}
           <span aria-hidden="true">·</span>
-          <a href={tasksHref(project.project_id)} className="underline-offset-2 hover:text-foreground hover:underline">
+          <a href={tasksHref(project.project_id)} className="inline-flex items-center underline-offset-2 hover:text-foreground hover:underline pointer-coarse:min-h-11">
             {project.task_count} {project.task_count === 1 ? "task" : "tasks"}
             {project.active_count > 0 && `, ${project.active_count} active`}
           </a>

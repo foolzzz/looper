@@ -194,6 +194,39 @@ def test_a_checkpoint_without_an_answer_starts_the_step_as_planned(
     assert "advisor_consult" not in h.work_items[0].payload
     phases = [call.kwargs.get("summary", "") for call in agent_db.insert_activity.await_args_list]
     assert any("its checkpoint consult did not finish; it starts as planned" in summary for summary in phases)
+    assert h.planner._plan.steps[0].result.get("review_skipped") == "checkpoint consult did not finish"
+
+
+def test_checkpoint_repair_failure_persists_review_skipped_and_survives_worker_result(
+    planner_claude: Any, agent_db: Any, advisor_on: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    FakeConsults().install(monkeypatch)
+    # Two malformed checkpoint replies (trailing prose after the ```json block) fail the repair round.
+    bad_reply = '```json\n{"decision": "advise"}\n```\nExtra trailing commentary.'
+    claude = planner_claude(
+        plan(_critical("s1")),
+        bad_reply,
+        bad_reply,
+        decide("accept"),
+    )
+    h = drive(claude, lambda envelope: WORK_OK)
+    # The repair prompt carried the exact ProtocolError message.
+    texts = _texts(claude)
+    assert "text after it" in texts[2]
+    # Activity clearly announced the skipped checkpoint review as an error.
+    error_activities = [
+        call.kwargs.get("summary", "")
+        for call in agent_db.insert_activity.await_args_list
+        if call.kwargs.get("kind") == "error"
+    ]
+    assert any("proceeds without its checkpoint review" in s for s in error_activities)
+    # review_skipped was persisted on step.result and preserved after the Worker result arrived.
+    step_result = h.planner._plan.steps[0].result
+    assert isinstance(step_result, dict)
+    assert "review_skipped" in step_result
+    assert "checkpoint failed:" in step_result["review_skipped"]
+    assert step_result["status"] == "completed"
+    assert h.final().payload["status"] == "completed"
 
 
 def test_after_a_failure_the_planner_asks_with_returns_and_questions_then_retries_in_its_own_words(
@@ -424,9 +457,9 @@ def test_a_restart_during_the_plans_consult_plans_again_told_it_was_interrupted(
         await h.until(lambda: len(consults.submitted) == 1)
         await h.planner.stop()  # the server stops while the plan's consult runs
         assert agent_db.store.plans["t1"]["status"] == "planning" and consults.expired == ["interrupted"]
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
             payload={"task_id": "t1"}, correlation_id="corr-1"))

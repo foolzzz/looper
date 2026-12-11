@@ -3,12 +3,13 @@
 from dataclasses import replace
 from typing import Any
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.profile_registry import (
-    MODEL_FIELDS, Endpoint, LegacyProviderSpec, ModelSpec, ProviderSpec, RegistryError,
+    MODEL_FIELDS, CatalogModel, Endpoint, LegacyProviderSpec, ModelSpec, ProviderSpec, RegistryError,
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec, builtin_resolved_profile,
 )
-from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType
+from looper.agents.runtimes import ApiProtocol, AuthKind, VendorType, adapter
+from tests.launch_test_support import launch_use_id
 
 
 def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyProviderSpec,
@@ -36,7 +37,18 @@ def resolved_profile(id: str, name: str, runtime: RuntimeSpec, provider: LegacyP
 
 def builtin_launch(**fields: Any) -> Launch:
     """A launch of the built-in profile (Claude Code's own login) with its resolved model binding."""
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields)
+    fields.setdefault("role", AgentType.TASK_MANAGER)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), **fields, use_id=launch_use_id(fields.get("role")))
+
+
+def dsh_explorer_profile() -> ResolvedAgentProfile:
+    model = CatalogModel("deepseek-flash", input_usd_per_mtok=1, output_usd_per_mtok=2,
+                         cache_read_usd_per_mtok=3, cache_write_usd_per_mtok=4)
+    provider = LegacyProviderSpec("test-provider", "Test provider", AuthKind.API_KEY,
+        frozenset({ApiProtocol.ANTHROPIC_MESSAGES}), base_url="http://127.0.0.1:9/v1",
+        api_key="synthetic-key", catalog=(model,))
+    runtime = RuntimeSpec("rt-test-dsh", "Test DSH", "dsh", capabilities=adapter("dsh").capabilities)
+    return resolved_profile("test-dsh", "Test DSH", runtime, provider, model.name)
 
 
 def with_model_name(profile: ResolvedAgentProfile, name: str) -> ResolvedAgentProfile:

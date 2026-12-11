@@ -22,7 +22,6 @@ WHERE o.ended_at >= $1 AND o.ended_at < $2 AND ($3::text IS NULL OR t.project_id
   AND ($5::text IS NULL OR EXISTS (SELECT 1 FROM step_attempts a JOIN task_steps s ON s.id = a.step_id
                                    WHERE a.task_id = o.task_id AND a.task_run_no = o.run_no AND s.difficulty = $5))
 """
-TASKS_IN_WINDOW = f"SELECT task_id FROM ({OUTCOMES_IN_WINDOW}) w"
 
 _ATTEMPT_COLUMNS = ("a.id, a.task_id, a.task_run_no, a.step_key, a.step_id, a.attempt, a.trigger, a.profile_id, "
                     "a.worker_runs, a.run_outcome, a.review_outcome, a.review_runs, a.blocking_findings, "

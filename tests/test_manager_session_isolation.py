@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.agents import session_routing
-from looper.agents.agent_settings import Access, AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, Access, AgentSettings, Launch
 from looper.agents.chat_scopes import LaunchMode
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.ops.service import ManagerOps, Platform
@@ -130,7 +130,7 @@ def test_isolated_config_reuses_the_login_namespace_not_its_histories(monkeypatc
     manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
     session = manager._router.session(SessionKey(SessionKind.GROUP, "synthetic-bot", "synthetic-chat"))
     manager._current.set(session)
-    environment = manager._session_environment(Launch(AgentSettings(profile=builtin_resolved_profile())))
+    environment = manager._session_environment(Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager"))
     # Claude's keychain service name otherwise acquires the new config directory's hash and cannot log in.
     namespace = str(tmp_path / config) if config else ("" if platform == "darwin" else str(original_home / ".claude"))
     assert environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == namespace
@@ -143,8 +143,48 @@ def test_isolated_config_reuses_the_login_namespace_not_its_histories(monkeypatc
             assert Path(environment["HOME"]) == original_home
 
 
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_isolated_group_session_keeps_operator_home_for_agy(monkeypatch: pytest.MonkeyPatch,
+                                                            tmp_path: Path, platform: str) -> None:
+    import sys
+
+    from looper.agents.profile_registry import (
+        Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
+    )
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, VendorType
+    from looper.agents.runtimes.agy import AgyRuntime
+
+    agy = AgyRuntime()
+    monkeypatch.setitem(ADAPTERS, "agy", agy)
+    original_home = tmp_path / "operator-home"
+    original_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(original_home))
+    monkeypatch.setattr(sys, "platform", platform)
+
+    provider = ProviderSpec("prov-agy", "agy", VendorType.AGY_LOGIN, AuthKind.OAUTH, "agy")
+    model = ModelSpec("model-agy", provider.id, "gemini-4-neon-high", ApiProtocol.OPENAI_RESPONSES)
+    resolved = ResolvedModel(model, provider, Endpoint(provider.id, model.protocol, ""))
+    profile = ResolvedAgentProfile(
+        "agent-agy", "agy/gemini-4-neon-high",
+        RuntimeSpec("rt-agy", "agy", "agy", "/usr/bin/agy", agy.capabilities),
+        model.id, None, resolved_model=resolved,
+    )
+    manager = ManagerAgent(config=ManagerConfig(work_dir=tmp_path), runtime_root=tmp_path)
+    session = manager._router.session(SessionKey(SessionKind.GROUP, "synthetic-bot", "synthetic-chat"))
+    manager._current.set(session)
+    session_root = manager._session_root()
+
+    environment = manager._session_environment(
+        Launch(AgentSettings(profile=profile), role=AgentType.MANAGER, use_id="manager")
+    )
+    assert Path(environment["HOME"]) == original_home
+    assert Path(environment["XDG_CONFIG_HOME"]).is_relative_to(session_root)
+    assert Path(environment["XDG_CACHE_HOME"]).is_relative_to(session_root)
+    assert Path(environment["TMPDIR"]).is_relative_to(session_root)
+
+
 def test_platform_tools_argv_excludes_builtin_tools_without_a_database() -> None:
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS, role=AgentType.TASK_MANAGER, use_id="task_manager")
     argv = CLAUDE_CODE.launch_args(launch)
     assert argv.count("--tools") == 1 and argv[argv.index("--tools") + 1] == ""
     assert "--dangerously-skip-permissions" not in argv
@@ -156,7 +196,7 @@ def test_platform_tools_argv_excludes_builtin_tools_without_a_database() -> None
 def test_unverified_platform_restriction_refuses_launch_without_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
     from looper.agents.runtimes import RuntimeUnsupported
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS)
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), access=Access.PLATFORM_TOOLS, role=AgentType.TASK_MANAGER, use_id="task_manager")
     monkeypatch.setattr(CLAUDE_CODE, "launch_modes", frozenset({LaunchMode.FULL}))
     with pytest.raises(RuntimeUnsupported, match="cannot restrict a routed Manager session"):
         launch.args()

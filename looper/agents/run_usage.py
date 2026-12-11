@@ -62,10 +62,33 @@ def _dollars(value: Any) -> float | None:
 
 
 class CostStatus(str, Enum):
-    """Shared price/cost coverage state; unknown dollars are never a free run."""
+    """Shared price/cost coverage state; unknown dollars are never a free run.
+
+    KNOWN: the runtime reported a final cost, or every token kind used was priced.
+    ESTIMATED: the runtime never reported a cost and Looper priced the recorded tokens itself.
+    SUBSCRIPTION_UNPRICED: a subscription (OAuth) run whose runtime has no per-token price; its usage is
+    governed by admission and usage windows, never counted in dollars.
+    UNKNOWN: a genuine price gap on a priced account, so the scope's cap cannot be verified.
+    """
 
     KNOWN = "known"
+    ESTIMATED = "estimated"
+    SUBSCRIPTION_UNPRICED = "subscription_unpriced"
     UNKNOWN = "unknown"
+
+
+# Worst coverage wins when a scope's records carry different statuses.
+_STATUS_ORDER = {
+    CostStatus.KNOWN: 0,
+    CostStatus.ESTIMATED: 1,
+    CostStatus.SUBSCRIPTION_UNPRICED: 2,
+    CostStatus.UNKNOWN: 3,
+}
+
+
+def worst_cost_status(*statuses: CostStatus) -> CostStatus:
+    """The least trustworthy status among ``statuses`` (KNOWN < ESTIMATED < SUBSCRIPTION_UNPRICED < UNKNOWN)."""
+    return max(statuses, key=lambda status: _STATUS_ORDER[status])
 
 
 def cost_status(cost: float | None) -> CostStatus:
@@ -222,11 +245,26 @@ def run_usage(result_event: dict[str, Any] | None, *, before: Usage | None = Non
 
 
 def request_context(event: dict[str, Any]) -> int | None:
-    """The prompt size of the main-loop model request behind an assistant message, else None.
+    """The prompt size of the main-loop model request behind an assistant message or runner usage event, else None.
 
     A subagent's messages (with a ``parent_tool_use_id``) are its own context, not the agent's.
     """
-    if event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+    if event.get("parent_tool_use_id"):
+        return None
+    kind = event.get("type")
+    if kind == "usage":
+        if event.get("request_kind") != "turn":
+            return None
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        parts = [_count(usage.get(key)) for key in
+                 ("input_tokens", "cache_read_tokens", "cache_creation_tokens")]
+        if parts[0] is None:
+            return None
+        total = sum(part or 0 for part in parts)
+        return total if total > 0 else None
+    if kind != "assistant":
         return None
     message = event.get("message")
     usage = message.get("usage") if isinstance(message, dict) else None

@@ -351,15 +351,26 @@ def test_held_chat_reply_survives_restart(agent_db, tmp_path, monkeypatch, chann
             answers = [call.kwargs for call in saved.await_args_list if call.kwargs["role"] == "assistant"]
             assert len(answers) == 1 and answers[0]["delivery_failure"] is None
             deliveries = replied.await_args_list if group else sent.await_args_list
-            final = [call for call in deliveries if call.kwargs.get("markdown", call.kwargs.get("text")) == "好的"]
-            assert len(final) == 1
-            if not restart_before_delivery:
-                assert len(deliveries) > 1  # the resumed turn's status also reached the chat
-            if group:
-                assert all(call.args == ("om_question",) for call in deliveries)
-                sent.assert_not_awaited()  # never broadcast the group reply
+            if channel != "telegram" and not restart_before_delivery:
+                # Single-bubble finalization: status message goes to the routed chat/parent and is edited in place.
+                assert len(deliveries) == 1
+                edits = [call for call in transport.edit.await_args_list if call.kwargs.get("markdown") == "好的"]
+                assert len(edits) == 1
+                if group:
+                    assert all(call.args == ("om_question",) for call in deliveries)
+                    sent.assert_not_awaited()  # never broadcast the group reply
+                else:
+                    assert deliveries[0].kwargs["chat_id"] == chat_id
             else:
-                assert final[0].kwargs["chat_id"] == chat_id
+                final = [call for call in deliveries if call.kwargs.get("markdown", call.kwargs.get("text")) == "好的"]
+                assert len(final) == 1
+                if not restart_before_delivery:
+                    assert len(deliveries) > 1  # the resumed turn's status also reached the chat
+                if group:
+                    assert all(call.args == ("om_question",) for call in deliveries)
+                    sent.assert_not_awaited()  # never broadcast the group reply
+                else:
+                    assert final[0].kwargs["chat_id"] == chat_id
             # An autonomous answer must carry the same route even after the cache is lost again.
             outbound._correlation_chat.clear()
             if group:

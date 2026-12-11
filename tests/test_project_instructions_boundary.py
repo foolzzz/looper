@@ -15,7 +15,6 @@ import signal
 import sys
 import tracemalloc
 from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -69,8 +68,8 @@ LINKS = [(_relative_link, "outside"), (_absolute_link, "outside"), (_hard_link, 
 LINK_IDS = ["relative symlink", "absolute symlink", "hard link"]
 
 
-def _prompt(module: Any, runtime: str, cwd: Path, **launch: Any) -> str:
-    return module._prompt_text(LOOPER_PROMPT, replace(_launch(runtime), **launch), cwd=cwd)
+def _prompt(module: Any, runtime: str, cwd: Path, *, role: AgentType = AgentType.WORKER) -> str:
+    return module._prompt_text(LOOPER_PROMPT, _launch(runtime, role=role), cwd=cwd)
 
 
 def _entries(runtime: str, cwd: Path) -> list[dict[str, Any]]:

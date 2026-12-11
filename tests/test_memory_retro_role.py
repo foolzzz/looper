@@ -19,7 +19,7 @@ def test_private_role_has_no_tools_harness_or_retained_text(tmp_path):
         profile.provider, profile.model), profile_source=Layer.ROLE)
     assert settings.system_prompt_mode is SystemPromptMode.REPLACE
     assert "PRIVATE" not in memory_retro_role.system_prompt(settings).text
-    launch = Launch(settings, role=AgentType.MEMORY_RETRO, access=Access.ADVISOR)
+    launch = Launch(settings, role=AgentType.MEMORY_RETRO, access=Access.ADVISOR, use_id="memory_retro")
     command = launch.runtime.run_command("claude", cwd=tmp_path, prompt_file=tmp_path / "prompt", launch=launch)
     assert command[command.index("--tools") + 1] == "" and "--plugin-dir" not in command
     value = memory_retro.RetroInput("task", "project", "synthetic journal", {"J1": 1}, {})
@@ -34,11 +34,16 @@ def test_private_role_has_no_tools_harness_or_retained_text(tmp_path):
     done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
         agent_settings=settings, role_config={"timeout_seconds": 500}, backend=Backend()))
     assert isinstance(done, model_call.CallOk)
-    for config, selected in (({"enabled": False}, settings), ({}, resolve(AgentType.MEMORY_RETRO, {}))):
-        done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
-            agent_settings=selected, role_config=config, backend=Backend()))
-        assert isinstance(done, model_call.CallFailed) and done.failure is model_call.CallFailure.UNAVAILABLE
-        assert done.cost_usd == 0
+    # Built-in default (claude-code/sonnet-5-5) now runs when enabled without requiring an explicit role override.
+    builtin = resolve(AgentType.MEMORY_RETRO, {})
+    assert builtin.profile.id == "agent-claude-code-sonnet-5-5"
+    builtin_done = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
+        agent_settings=builtin, role_config={}, backend=Backend()))
+    assert isinstance(builtin_done, model_call.CallOk)
+    disabled = asyncio.run(memory_retro_role.run(value, parent=SpawnParent("task"), runtime_root=tmp_path,
+        agent_settings=settings, role_config={"enabled": False}, backend=Backend()))
+    assert isinstance(disabled, model_call.CallFailed) and disabled.failure is model_call.CallFailure.UNAVAILABLE
+    assert disabled.cost_usd == 0
 
 
 def test_retro_profile_rejects_a_runtime_without_no_tools():

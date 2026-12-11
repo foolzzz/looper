@@ -224,21 +224,56 @@ def test_startup_failure_closes_the_pool_before_releasing_the_lease(monkeypatch,
     asyncio.run(run())
 
 
-def test_a_failed_database_check_runs_before_lock_acquisition(monkeypatch, tmp_path):
+def test_a_failed_database_check_enters_degraded_mode_before_lock_acquisition(monkeypatch, tmp_path, caplog):
     from unittest.mock import AsyncMock
+    from looper import db
     from looper.ops_config import KeeperMode, OpsConfig
     from looper.agents import operator_notes
 
     async def run():
         monkeypatch.setattr(operator_notes, "_root", str(tmp_path))
-        check = serve.self_check.Check("database", "Database", "fail", "unavailable")
+        check = serve.self_check.Check(
+            "database", "Database", "fail", "unavailable",
+            error=ConnectionRefusedError("synthetic outage"))
         monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=check))
         acquire = AsyncMock()
         monkeypatch.setattr(serve.ControlPlaneLease, "acquire", acquire)
+        init_pool = AsyncMock()
+        monkeypatch.setattr(db, "init_pool", init_pool)
+        started = []
+
+        class FakeServer:
+            listening = True
+
+            async def start(self) -> None:
+                started.append("started")
+
+            async def stop(self) -> None:
+                started.append("stopped")
+
+        captured: dict = {}
+
+        async def start_listener(**kwargs):
+            captured["state"] = kwargs["state"]
+            server = FakeServer()
+            await server.start()
+            return server
+
+        async def wait_for_database(dsn, state, stop_event):
+            assert state is captured["state"]  # one state object spans the listener and the retry loop
+            return False  # a shutdown signal during the outage
+
+        monkeypatch.setattr(serve, "_start_degraded_listener", start_listener)
+        monkeypatch.setattr(serve, "_wait_for_database", wait_for_database)
         ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.ON)
-        with pytest.raises(serve.StartupCheckFailed, match="unavailable"):
-            await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
-        acquire.assert_not_awaited()
+        # The process no longer exits: it stays up degraded, and the test's stop event ends the episode cleanly.
+        await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
+        acquire.assert_not_awaited()  # no control-plane lock while the database is unreachable
+        init_pool.assert_not_awaited()  # and no pool either
+        assert started == ["started", "stopped"]
+        assert captured["state"] is not None
+        assert "degraded: database unreachable since" in caplog.text
+    caplog.set_level("WARNING")
     asyncio.run(run())
 
 
@@ -270,3 +305,34 @@ def test_keeper_socket_length_is_checked_before_pool_creation(monkeypatch, tmp_p
                 await serve._run_agent_system_owned(ops=ops, runtime_root=root, work_dir=root)
             init_pool.assert_awaited_once()
     asyncio.run(run())
+
+
+def test_serve_shutdown_and_failed_start_close_vault_obs_srv_client(monkeypatch, tmp_path):
+    """Both graceful shutdown and failed-startup cleanup await vault_obs_srv.aclose()."""
+    from unittest.mock import AsyncMock
+    from looper import db
+    from looper.agents import operator_notes, vault_obs_srv
+    from looper.ops_config import KeeperMode, OpsConfig
+
+    # 1. Failed startup cleanup awaits vault_obs_srv.aclose().
+    async def check_failed_start():
+        aclose = AsyncMock()
+        monkeypatch.setattr(vault_obs_srv, "aclose", aclose)
+        monkeypatch.setattr(operator_notes, "_root", str(tmp_path))
+        monkeypatch.setattr(serve.self_check, "check_database", AsyncMock(return_value=SimpleNamespace(status="ok")))
+        monkeypatch.setattr(db, "init_pool", AsyncMock(side_effect=OSError("boom")))
+        monkeypatch.setattr(db, "close_pool", AsyncMock())
+        ops = OpsConfig(runtime_root=tmp_path, path=tmp_path / "ops.toml", keeper_mode=KeeperMode.OFF)
+        with pytest.raises(OSError, match="boom"):
+            await serve._run_agent_system_owned(ops=ops, runtime_root=tmp_path, work_dir=tmp_path)
+        aclose.assert_awaited_once()
+
+    asyncio.run(check_failed_start())
+
+    # 2. Graceful shutdown path wires await vault_obs_srv.aclose() before close_pool().
+    import inspect
+
+    source = inspect.getsource(serve._run_agent_system_watched)
+    shut_down_section = source.split("async def shut_down() -> None:", 1)[1].split("async def clean_up_failed_start()", 1)[0]
+    assert "await vault_obs_srv.aclose()" in shut_down_section
+    assert shut_down_section.index("await vault_obs_srv.aclose()") < shut_down_section.index("await close_pool()")

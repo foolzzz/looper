@@ -18,7 +18,6 @@ RETENTION_DAYS = 90
 # The end states that mean the operator was told, or was shown the items and the Manager judged them known: a later
 # check does not name the same item again.
 MENTIONED_STATES = ("silent", "sent", "uncertain")
-MENTIONED_DAYS = 7
 SETTLED_STATES = ("silent", "sent", "uncertain", "deferred", "failed", "preempted")
 IN_FLIGHT_STATES = ("running", "sending")
 _SETTLE_FROM: dict[str, tuple[str, ...]] = {

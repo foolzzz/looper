@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import threading
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 
+from .. import file_io
 from ..chat_attachments import TooLarge
 from .markdown_images import neutralize_images
 from .lark_cli import LarkCliError, MESSAGE_GONE_CODES, normalize_key, sent_message_id
@@ -43,6 +45,37 @@ class BotInfo(NamedTuple):
     open_id: str
 
 
+_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _open_download_part(part: Path, cancelled: threading.Event | None = None):
+    if cancelled is not None and cancelled.is_set():
+        return None
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        try:
+            os.close(fd)
+        finally:
+            part.unlink(missing_ok=True)
+        raise
+    if cancelled is not None and cancelled.is_set():
+        try:
+            stream.close()
+        finally:
+            part.unlink(missing_ok=True)
+        return None
+    return stream
+
+
+def _close_and_unlink(stream: Any, part: Path) -> None:
+    try:
+        stream.close()
+    finally:
+        part.unlink(missing_ok=True)
+
+
 class LarkApi:
     """One app's HTTP client, tenant token and cached contact names."""
 
@@ -58,6 +91,7 @@ class LarkApi:
         self._refresh_at = 0.0
         self._token_lock = asyncio.Lock()
         self._names: dict[str, tuple[float, str]] = {}
+        self._user_chats: dict[str, str] = {}
 
     @property
     def app_id(self) -> str:
@@ -120,8 +154,12 @@ class LarkApi:
 
     async def call(self, method: str, path: str, *, params: Any = None, body: Any = None) -> dict[str, Any]:
         """Call an API as the bot, refreshing an invalid token and retrying once."""
+        from .outbound import authorize_send
+
         for attempt in range(2):
             token = await self.tenant_token()
+            if method != "GET":
+                await authorize_send()
             response = await self._request(method, path, params=params, body=body,
                                            headers={"Authorization": f"Bearer {token}"})
             if response.status_code == 429:
@@ -184,15 +222,35 @@ class LarkApi:
             body["uuid"] = key
         return body
 
+    def _note_user_chat(self, user_id: str | None, chat_id: str | None) -> None:
+        if not user_id or not chat_id:
+            return
+        chats = getattr(self, "_user_chats", None)
+        if chats is None:
+            chats = {}
+            self._user_chats = chats
+        chats.pop(user_id, None)
+        chats[user_id] = chat_id
+        while len(chats) > 1_000:
+            del chats[next(iter(chats))]
+
+    def user_chat_id(self, user_id: str) -> str | None:
+        chats = getattr(self, "_user_chats", None)
+        return chats.get(user_id) if chats is not None else None
+
     async def send(self, *, chat_id: str | None = None, user_id: str | None = None, text: str | None = None,
                    markdown: str | None = None, idempotency_key: str | None = None) -> str | None:
         if (chat_id is None) == (user_id is None):
             raise ValueError("send to exactly one of a chat and a user")
         body = self._message(text, markdown, idempotency_key)
         body["receive_id"] = chat_id if chat_id is not None else user_id
-        return sent_message_id(await self.call("POST", "/open-apis/im/v1/messages",
-                                               params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
-                                               body=body))
+        answer = await self.call("POST", "/open-apis/im/v1/messages",
+                                 params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
+                                 body=body)
+        sent_id, sent_chat = self._sent(answer)
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id
 
     async def reply(self, message_id: str, *, text: str | None = None, markdown: str | None = None,
                     idempotency_key: str | None = None, reply_in_thread: bool = False) -> str | None:
@@ -204,6 +262,9 @@ class LarkApi:
 
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None:
         await self.call("PUT", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}", body=self._message(text, markdown))
+
+    async def delete(self, message_id: str) -> None:
+        await self.call("DELETE", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}")
 
     @staticmethod
     def _card(card: dict[str, Any], key: str | None) -> dict[str, Any]:
@@ -227,9 +288,13 @@ class LarkApi:
             raise ValueError("send to exactly one of a chat and a user")
         body = self._card(card, idempotency_key)
         body["receive_id"] = chat_id if chat_id is not None else user_id
-        return self._sent(await self.call("POST", "/open-apis/im/v1/messages",
-                                          params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
-                                          body=body))
+        sent_id, sent_chat = self._sent(await self.call(
+            "POST", "/open-apis/im/v1/messages",
+            params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
+            body=body))
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id, sent_chat
 
     async def reply_card(self, message_id: str, card: dict[str, Any], *, idempotency_key: str | None = None,
                          reply_in_thread: bool = False) -> tuple[str | None, str | None]:
@@ -286,21 +351,46 @@ class LarkApi:
                         if code == 99991672:
                             answer["msg"] = "missing scope im:message:readonly: " + str(answer.get("msg") or "access denied")
                         raise self._error(answer, response.status_code, token=token)
-                    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
-                        created = True
+                    cancelled = threading.Event()
+                    open_task = asyncio.create_task(asyncio.to_thread(_open_download_part, part, cancelled))
+                    try:
+                        stream = await asyncio.shield(open_task)
+                    except BaseException:
+                        cancelled.set()
+
+                        def _cleanup_abandoned(fut: asyncio.Task[Any]) -> None:
+                            if fut.cancelled() or fut.exception() is not None:
+                                return
+                            abandoned = fut.result()
+                            if abandoned is not None:
+                                try:
+                                    cleanup = asyncio.create_task(asyncio.to_thread(_close_and_unlink, abandoned, part))
+                                except RuntimeError:
+                                    _close_and_unlink(abandoned, part)
+                                    return
+                                _CLEANUP_TASKS.add(cleanup)
+                                cleanup.add_done_callback(_CLEANUP_TASKS.discard)
+
+                        open_task.add_done_callback(_cleanup_abandoned)
+                        raise
+                    created = True
+                    try:
                         size = len(first)
                         if size > max_bytes:
                             raise TooLarge
-                        stream.write(first)
+                        if first:
+                            await asyncio.to_thread(stream.write, first)
                         async for chunk in chunks:
                             size += len(chunk)
                             if size > max_bytes:
                                 raise TooLarge
-                            stream.write(chunk)
+                            await asyncio.to_thread(stream.write, chunk)
+                    finally:
+                        await asyncio.to_thread(stream.close)
                     return
         except BaseException as exc:
             if created:
-                part.unlink(missing_ok=True)
+                await file_io.unlink(part, missing_ok=True)
             if isinstance(exc, httpx.HTTPError):
                 raise LarkApiError(f"could not reach the Lark platform: {type(exc).__name__}") from None
             raise

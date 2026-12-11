@@ -49,3 +49,27 @@ def test_old_database_adds_missing_nullable_columns_idempotently(monkeypatch, re
         assert await pool.fetchval("SELECT count(*) FROM schema_migrations WHERE name='manager_session_bounds'") == 1
 
     run_db(check, monkeypatch)
+
+
+def test_save_session_clears_measurements_when_session_changes_or_drops(monkeypatch):
+    async def check(pool):
+        await agent_sessions.save_session("planner-t1", "sess-1", {"cost_usd": 0.5}, pool=pool)
+        await agent_sessions.save_measurements("planner-t1", context_tokens=115_000, last_turn_cost_usd=0.2, pool=pool)
+        # Re-saving the same session_id keeps its measurements.
+        await agent_sessions.save_session("planner-t1", "sess-1", {"cost_usd": 0.7}, pool=pool)
+        saved = await agent_sessions.get_session("planner-t1", pool=pool)
+        assert saved is not None and saved["context_tokens"] == 115_000
+
+        # Dropping the session (session_id=None) clears stale measurements so a fresh session never inherits them.
+        await agent_sessions.save_session("planner-t1", None, {}, pool=pool)
+        row = await pool.fetchrow("SELECT session_id, context_tokens, last_turn_cost_usd FROM agent_sessions WHERE agent_id='planner-t1'")
+        assert row["session_id"] is None and row["context_tokens"] is None and row["last_turn_cost_usd"] is None
+
+        # Switching directly to a different session_id also clears the old session's measurements.
+        await agent_sessions.save_session("planner-t1", "sess-2", {}, pool=pool)
+        await agent_sessions.save_measurements("planner-t1", context_tokens=98_000, last_turn_cost_usd=0.3, pool=pool)
+        await agent_sessions.save_session("planner-t1", "sess-3", {}, pool=pool)
+        row = await pool.fetchrow("SELECT session_id, context_tokens, last_turn_cost_usd FROM agent_sessions WHERE agent_id='planner-t1'")
+        assert row["session_id"] == "sess-3" and row["context_tokens"] is None and row["last_turn_cost_usd"] is None
+
+    run_db(check, monkeypatch)

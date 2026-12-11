@@ -555,19 +555,18 @@ describe("Work activity feed", () => {
     expect(container.querySelector("[data-now-error] p")?.textContent).toBe(long);
   });
 
-  it("collapses the now narrative below 800px and leaves an open gate outside that cap", async () => {
+  it("collapses the now narrative into a compact bar across all widths and leaves open gates uncapped", async () => {
     const open = gate({ agenda: [{ id: "q1", question: "选哪个方向？", options: [], status: "open", answer: "" }] });
     await show(feed(task("A", { status: "waiting_user", group: "needs_you", gates: [open] })));
     const now = container.querySelector("[data-now]")!;
-    expect(now.className).toContain("min-[801px]:max-h-[50dvh]");
-    expect(now.className).toContain("max-[800px]:max-h-none");
-    expect(now.className).not.toContain(" max-h-[50dvh]");
+    expect(now.className).not.toContain("50dvh");
     expect(now.parentElement?.className).toContain("max-[800px]:static");
     const toggle = button("展开");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.className).toContain("min-[801px]:hidden");
+    expect(toggle.className).not.toContain("hidden");
     const extra = container.querySelector("[data-now-extra]")!;
-    expect(extra.className).toContain("max-[800px]:hidden");
+    expect(extra.className).toContain("hidden");
+    expect(container.querySelector("[data-now-state]")?.className).toContain("line-clamp-1");
     const input = container.querySelector("#gate-decision-text")!;
     expect(extra.contains(input)).toBe(false);
     expect(now.contains(input)).toBe(true);
@@ -577,12 +576,65 @@ describe("Work activity feed", () => {
     expect(container.querySelector("[data-now-state]")?.className).not.toContain("line-clamp-1");
   });
 
+  it("renders Markdown cleanly in the now conclusion and completed summary", async () => {
+    await show(feed(task("A", {
+      status: "completed",
+      group: "completed",
+      result_summary: "## 交付结果\n\n- **构建通过** `npm run build`",
+    })));
+    await click(button("展开"));
+    const conclusion = container.querySelector("[data-now-conclusion]")!;
+    expect(conclusion.querySelector("h2")?.textContent).toBe("交付结果");
+    expect(conclusion.querySelector("strong")?.textContent).toBe("构建通过");
+    expect(conclusion.querySelector("code")?.textContent).toBe("npm run build");
+    expect(conclusion.textContent).not.toContain("## ");
+    expect(conclusion.textContent).not.toContain("**");
+  });
+
   it("states that a new task with no activity has not started", async () => {
     await show(feed(task("A", { status: "pending", group: "ready", steps: [] })));
     expect(container.querySelector("[data-now-state]")?.textContent).toBe("任务尚未开始");
     expect(container.querySelector("[data-now-conclusion]")?.textContent).toBe("还没有结论。");
     expect(container.querySelector("[data-now-idle]")?.textContent).toBe("不需要你操作");
     expect(container.textContent).toContain("暂无活动");
+  });
+
+  it("keeps critical task events and failed tools visible without expanding details, while collapsing routine tools", async () => {
+    const routineTool: WorkFeedRecord = {
+      source: "tool", id: "tool-ok", created_at: time, name: "read", args: { path: "README.md" }, result: "ok",
+    };
+    const failedTool: WorkFeedRecord = {
+      source: "tool", id: "tool-fail", created_at: time, name: "bash", args: { cmd: "pytest" }, result: "exit 1", isError: true,
+    };
+    const routineEvent: WorkFeedRecord = {
+      source: "task-event", id: "ev-routine", created_at: time, kind: "phase", text: "Routine status update",
+    };
+    const criticalEvents: Extract<WorkFeedRecord, { source: "task-event" }>[] = [
+      { source: "task-event", id: "ev-refused", created_at: time, kind: "refused", text: "Policy refused write" },
+      { source: "task-event", id: "ev-sandbox", created_at: time, kind: "sandbox_denial", text: "Sandbox blocked network", code: ["curl https://example.com"] },
+      { source: "task-event", id: "ev-queued", created_at: time, kind: "queued", text: "Queued waiting for worker" },
+      { source: "task-event", id: "ev-ref", created_at: time, kind: "ref_report", text: "Reference check reported diff" },
+      { source: "task-event", id: "ev-err", created_at: time, kind: "error", text: "Worker crashed" },
+      { source: "task-event", id: "ev-gate", created_at: time, kind: "gate_opened", text: "Gate opened for decision" },
+    ];
+    await show(feed(task(), [], [routineTool, failedTool, routineEvent, ...criticalEvents]));
+
+    // Critical events & failed tool are visible at top level BEFORE clicking "显示全部活动".
+    expect(container.querySelector('[data-feed-key="tool:tool-fail"]')).not.toBeNull();
+    expect(container.querySelector('[data-feed-key="tool:tool-ok"]')).toBeNull();
+    expect(container.querySelector('[data-feed-key="task-event:ev-routine"]')).toBeNull();
+    for (const ev of criticalEvents) {
+      const node = container.querySelector(`[data-feed-key="task-event:${ev.id}"]`);
+      expect(node).not.toBeNull();
+      expect(node?.textContent).toContain(ev.text);
+      expect(node?.querySelector(`[data-critical-event="${ev.kind}"]`)).not.toBeNull();
+    }
+    expect(container.querySelector('[data-feed-key="task-event:ev-sandbox"] code')?.textContent).toContain("curl https://example.com");
+
+    // Routine tool & routine event appear once "显示全部活动" is clicked.
+    await reveal();
+    expect(container.querySelector('[data-feed-key="tool:tool-ok"]')).not.toBeNull();
+    expect(container.querySelector('[data-feed-key="task-event:ev-routine"]')).not.toBeNull();
   });
 });
 

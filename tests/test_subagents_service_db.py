@@ -11,6 +11,7 @@ import pytest
 from looper.agents import subagents
 from looper.agents.agent_settings import AgentSettings
 from looper.agents.profile_registry import builtin_resolved_profile
+from looper.agents.runtimes import adapter
 from looper.agents.spawn import ChildResult, SpawnParent
 from looper.db import agent_spawns, llm_records
 from tests.db_support import run_db
@@ -33,6 +34,114 @@ async def setup(pool, root, monkeypatch, **project_values):
 
 def brief():
     return {"goal": "Find the parser", "deliverable": "Paths and evidence", "scope": ["."]}
+
+
+@pytest.mark.parametrize("runtime_type,reason,detail", [
+    ("cursor-agent", "profile", "Cursor Agent cannot launch a read-only explorer"),
+    ("api", "profile", "Model API (SDK) cannot launch a read-only explorer"),
+])
+def test_runtimes_without_read_only_refuse_new_and_queued_explorer_runs(
+        tmp_path, monkeypatch, runtime_type, reason, detail):
+    from tests.test_agy_runtime import _launch
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        queued = await service.admit(parent, brief(), key="queued-before-profile-change")
+        settings = _launch().settings
+        runtime = replace(settings.profile.runtime, type=runtime_type, capabilities=adapter(runtime_type).capabilities)
+        subagents.load_agent_settings.return_value = replace(settings, profile=replace(settings.profile, runtime=runtime))
+        run_child = AsyncMock(side_effect=AssertionError("an incompatible Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="new")
+        assert caught.value.reason.value == reason
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 1
+        result = await service.run(queued["id"])
+        assert result["state"] == "failed"
+        assert result["detail"] == detail
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+
+    run_db(check, monkeypatch)
+
+
+def test_agy_read_only_permissions_admits_explorer_and_check_mode_still_refuses(tmp_path, monkeypatch):
+    from looper.agents.runtimes import ReadOnly
+    from tests.test_agy_runtime import _launch
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        settings = _launch().settings
+        subagents.load_agent_settings.return_value = settings
+        # Agy declares ReadOnly.PERMISSIONS, so Explorer runs are admitted cleanly.
+        admitted = await service.admit(parent, brief(), key="agy-explorer-ok")
+        assert admitted["state"] == "queued"
+
+        # If an Agy adapter were downgraded back to ReadOnly.CHECK, both admit and queued run refuse with read_only_not_enforced.
+        monkeypatch.setattr(adapter("agy"), "read_only", ReadOnly.CHECK)
+        run_child = AsyncMock(side_effect=AssertionError("an incompatible Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="agy-check-refused")
+        assert caught.value.reason.value == "read_only_not_enforced"
+        result = await service.run(admitted["id"])
+        assert result["state"] == "failed"
+        assert result["detail"] == "read_only_not_enforced: Agy cannot launch a read-only explorer"
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+
+    run_db(check, monkeypatch)
+
+
+def test_dsh_runner_admits_explorer_and_pi_runner_refuses_before_starting(tmp_path, monkeypatch):
+    import subprocess
+
+    from looper.agents.profile_registry import CatalogModel, LegacyProviderSpec, RuntimeSpec
+    from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
+    from looper.agents.runtimes.dsh_runner import DshRunnerRuntime
+    from looper.agents.runtimes.pi import PiRuntime
+    from looper.agents.runtimes.pi_runner import PiRunnerRuntime
+    from tests.runtime_model_helpers import dsh_explorer_profile, resolved_profile
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+
+    pi_model = CatalogModel("gpt-6-sol", input_usd_per_mtok=1, output_usd_per_mtok=2,
+                            cache_read_usd_per_mtok=3, cache_write_usd_per_mtok=4)
+    pi_provider = LegacyProviderSpec(
+        "prov-pi-exp", "Pi test", AuthKind.API_KEY, frozenset({ApiProtocol.OPENAI_RESPONSES}),
+        base_url="http://127.0.0.1:9/v1", api_key="synthetic-key", catalog=(pi_model,),
+    )
+    pi_profile = resolved_profile(
+        "profile-pi-exp", "pi/gpt-6-sol",
+        RuntimeSpec("rt-pi-exp", "pi", "pi", "", PiRuntime().capabilities),
+        pi_provider, pi_model.name,
+    )
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        load = subagents.load_agent_settings
+        # DshRunnerRuntime unlocks Explorer via CLI delegation (explorer_run_command = True).
+        load.return_value = replace(load.return_value, profile=dsh_explorer_profile())
+        monkeypatch.setitem(ADAPTERS, "dsh", DshRunnerRuntime(None, dsh=None))
+        dsh_queued = await service.admit(parent, brief(), key="dsh-runner-explorer")
+        assert dsh_queued["state"] == "queued"
+
+        # PiRunnerRuntime still lacks explorer_run_command and refuses Explorer before starting.
+        load.return_value = replace(load.return_value, profile=pi_profile)
+        monkeypatch.setitem(ADAPTERS, "pi", PiRuntime())
+        queued = await service.admit(parent, brief(), key="queued-before-runner-mode")
+        monkeypatch.setitem(ADAPTERS, "pi", PiRunnerRuntime(None, pi=None))
+        run_child = AsyncMock(side_effect=AssertionError("unsupported Explorer must not start"))
+        monkeypatch.setattr(subagents.spawn, "run_child", run_child)
+        with pytest.raises(subagents.Refused) as caught:
+            await service.admit(parent, brief(), key="new")
+        assert caught.value.reason.value == "runtime_lacks_cli_command"
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 2
+        result = await service.run(queued["id"])
+        assert result["state"] == "failed" and "runtime_lacks_cli_command" in result["detail"]
+        assert result["child_record_id"] is None
+        run_child.assert_not_awaited()
+    run_db(check, monkeypatch)
 
 
 def test_same_key_and_different_keys_reserve_without_overselling(tmp_path, monkeypatch):
@@ -356,4 +465,27 @@ def test_unknown_parent_spend_warns_during_child_settlement(tmp_path, monkeypatc
         assert "claude-haiku-5-5" in caplog.text and "parent spend cap" in caplog.text
         if metadata.get("unknown_price_models"):
             assert "other-unknown" in caplog.text
+    run_db(check, monkeypatch)
+
+
+@pytest.mark.parametrize("role", ["planner", "worker"])
+def test_strict_active_mode_refuses_explicit_explorer_before_reservation(tmp_path, monkeypatch, role):
+    from looper.agents import model_modes
+
+    async def check(pool):
+        service, parent = await setup(pool, tmp_path, monkeypatch)
+        await pool.execute("UPDATE llm_records SET run_kind=$1, agent_id=$2 WHERE id=$3",
+                           role, f"{role}-parent", parent.parent.record_id)
+        parent = replace(parent, role=role)
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        with pytest.raises(subagents.Refused) as refused:
+            await service.admit(parent, brief(), key="outside", profile=model_modes.CLAUDE["worker"])
+        assert refused.value.reason is subagents.RefusalReason.OUTSIDE_MODEL_MODE
+        assert model_modes.CLAUDE["explorer"] in str(refused.value)
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 1
+        assert await pool.fetchval("SELECT count(*) FROM agent_spawns") == 0
+        expected = "planner" if role == "planner" else "role"
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals WHERE task_id='t'") == expected
+
     run_db(check, monkeypatch)

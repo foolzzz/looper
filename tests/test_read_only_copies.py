@@ -33,6 +33,7 @@ from looper.db import project_documents as db_documents
 from looper.db import projects as db_projects
 from looper.db import schedules as db_schedules
 from looper.db import tasks as db_tasks
+from looper.agents.agent_settings import AgentType
 
 
 def _sha(text: str) -> str:
@@ -309,7 +310,7 @@ def test_a_pi_home_stays_after_env_has_execed_the_agent(tmp_path: Path, content:
         "pi-test", "pi-test", RuntimeSpec("pi", "pi", "pi"),
         ProviderSpec("test", "test", auth=AuthKind.API_KEY, api_key="test-key",
                      protocols=frozenset({ApiProtocol.OPENAI_RESPONSES}), base_url="https://pi.example.invalid/v1"),
-        "selected")))
+        "selected")), role=AgentType.TASK_MANAGER, use_id="task_manager")
     prompt = tmp_path / ".local" / "prompts" / "test.md"
     prompt.parent.mkdir(parents=True)
     prompt.write_text("instructions")

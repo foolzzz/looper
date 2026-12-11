@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import chat_scopes as scopes, runtimes
-from looper.agents.agent_settings import Access, AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, Access, AgentSettings, Launch
 from looper.agents.managers_api import ManagerTools, TaskPolicy, TaskScope
 from looper.agents.profile_registry import builtin_resolved_profile
 
@@ -56,7 +56,7 @@ def _effective(*items):
 ], ids=["operator", "missing-kind", "bot-not-operator", "no-operator-id", "person-override", "bot-override",
         "bot-default-null", "bot-legacy", "person-legacy", "person-default-null", "unbound", "operator-first"])
 def test_resolve(sender, kind, operator, config, expected, audience):
-    result = scopes.resolve(sender=sender, sender_kind=kind, operator_id=operator, config=config)
+    result = scopes.resolve_scope(sender=sender, sender_kind=kind, operator_id=operator, config=config)
     assert result == scopes.Resolved(expected, audience, kind or BOT, config.legacy_allowed)
 
 
@@ -71,8 +71,8 @@ def test_resolved_rejects(scope, audience, legacy):
 @pytest.mark.parametrize("scope", ["full", "legacy"])
 def test_resolved_rejects_override(scope):
     with pytest.raises(scopes.ScopeInvariantViolation):
-        scopes.resolve(sender="member", sender_kind=PERSON, operator_id=None,
-                       config=_config(override={"member": scopes.Override("member", PERSON, scope)}))
+        scopes.resolve_scope(sender="member", sender_kind=PERSON, operator_id=None,
+                             config=_config(override={"member": scopes.Override("member", PERSON, scope)}))
 
 
 @pytest.mark.parametrize("scope,audience,items,mode,reason", [
@@ -250,7 +250,7 @@ def test_runtime_launch_modes(runtime):
     if PLATFORM not in runtime.launch_modes:
         profile = builtin_resolved_profile()
         profile = replace(profile, runtime=replace(profile.runtime, type=runtime.type), agent_teams=False)
-        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS)
+        launch = Launch(settings=AgentSettings(profile=profile), access=Access.PLATFORM_TOOLS, role=AgentType.TASK_MANAGER, use_id="task_manager")
         with pytest.raises(runtimes.RuntimeUnsupported, match="cannot restrict a routed Manager session"):
             launch.args()
 

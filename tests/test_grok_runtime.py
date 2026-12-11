@@ -37,6 +37,7 @@ from looper.agents.runtimes.grok import (
 )
 from looper.agents.runtimes.instructions import Delivery
 from looper.agents.system_prompt import SystemPrompt
+from tests.launch_test_support import launch_use_id
 
 GROK: GrokRuntime = adapter("grok")  # type: ignore[assignment]
 def _resolved_model(vendor: VendorType = VendorType.GROK_LOGIN, *, name: str = "grok-4.7", **settings: Any) -> ResolvedModel:
@@ -56,11 +57,12 @@ def _launch(*, executable: str = "grok", library: AgentLibrary | None = None, re
     profile = ResolvedAgentProfile("agent-grok", "grok/grok-4.7",
                                    RuntimeSpec("rt-grok", "grok", "grok", executable, GROK.capabilities),
                                    resolved.model.id, effort or None, resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge())
+    return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(), AgentKnowledge(),
+                  role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _read_only_launch() -> Launch:
-    return dataclasses.replace(_launch(), role=AgentType.PLANNER)
+    return dataclasses.replace(_launch(), role=AgentType.PLANNER, use_id="planner")
 
 
 def _prompt_file(root: Path, text: str = "LOOPER PROMPT: the contract comes last.") -> Path:
@@ -121,7 +123,7 @@ def test_a_consult_forks_one_session_into_a_home_of_its_own_and_takes_no_credent
     assert GROK.kept_session_dir(ran) == home
     before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file() and not p.is_symlink()}
     fork = root / ".local" / "grok" / "consult-sessions" / "task-1" / "consult-1"
-    launch = dataclasses.replace(_launch(), role=AgentType.WORKER, access=Access.CONSULT)
+    launch = dataclasses.replace(_launch(), role=AgentType.WORKER, use_id="consult", access=Access.CONSULT)
     command = GROK.consult_command("grok", cwd=tmp_path, prompt_file=_prompt_file(root, "THE CONSULT RULES"),
                                    launch=launch, session_id="sess-1", session_dir=home, fork_dir=fork, max_turns=20)
 
@@ -362,7 +364,7 @@ def test_the_config_keeps_the_operators_and_other_tools_directories_out(
 
 
 @pytest.mark.parametrize(("role", "consult", "read_only"), [
-    (None, False, False),
+    (AgentType.TASK_MANAGER, False, False),
     (AgentType.WORKER, False, False),
     (AgentType.PLANNER, False, True),
     (AgentType.WORKER, True, True),
@@ -371,7 +373,7 @@ def test_the_config_keeps_the_operators_and_other_tools_directories_out(
 def test_only_a_read_only_run_is_cut_down_to_the_reading_tools(
     role: AgentType | None, consult: bool, read_only: bool, tmp_path: Path,
 ) -> None:
-    launch = dataclasses.replace(_launch(), role=role, access=Access.CONSULT if consult else None)
+    launch = dataclasses.replace(_launch(), role=role, use_id=launch_use_id(role), access=Access.CONSULT if consult else None)
     assert launch.read_only is read_only and GROK.read_only is ReadOnly.TOOLS
     for command in (GROK.run_command("grok", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch),
                     GROK.resident_command("grok", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)):
@@ -834,7 +836,7 @@ def test_current_grok_binding_keeps_model_home_env_and_cost(
     monkeypatch.setenv("XAI_API_KEY", "inherited-secret")
     launch = _launch(resolved=_resolved_model(name="grok-4.7[1m]"), effort="xhigh",
                      env=(("CAPTURE_SETTING", "settings"),))
-    launch = dataclasses.replace(launch, role=AgentType.WORKER, settings=dataclasses.replace(launch.settings, system_prompt_mode=(
+    launch = dataclasses.replace(launch, role=AgentType.WORKER, use_id="worker", settings=dataclasses.replace(launch.settings, system_prompt_mode=(
         SystemPromptMode.REPLACE if replacing else SystemPromptMode.APPEND)))
     command = GROK.run_command("grok", cwd=tmp_path, prompt_file=_prompt_file(tmp_path / "runtime"), launch=launch)
     home = _home(command)

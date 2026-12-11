@@ -45,15 +45,7 @@ class IntentVia(StrEnum):
     SUBSCRIPTION = "subscription"
     FOLLOWED_GROUP = "followed_group"
     ON_REQUEST = "on_request"
-
-
-class OutputKind(StrEnum):
-    """What a subscription makes of its window (``subscriptions.output_kind``)."""
-
-    PUSH = "push"
-    LEADS = "leads"
-    INTENTS = "intents"
-    TRIAGE = "triage"
+    LEAD = "lead"  # made by the operator's request to research a message lead (``intents.research``)
 
 
 class SearchMode(StrEnum):

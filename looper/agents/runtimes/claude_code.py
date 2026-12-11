@@ -152,8 +152,14 @@ PROJECT_PROMPTS = "with-project-instructions"
 
 
 def _sealed(launch: Launch) -> bool:
-    """Whether the run loads no settings file and no instruction file by design (``claude_cli.isolation_args``)."""
-    return launch.no_tools or launch.explore or launch.platform_tools_only
+    """Whether the run loads no settings file and no instruction file by design (``claude_cli.isolation_args``).
+
+    A research launch is sealed the same way: a checkout's settings, hooks and instruction files stay unread.
+    """
+    from ..agent_settings import Access
+
+    return (launch.no_tools or launch.explore or launch.platform_tools_only
+            or launch.access_level is Access.RESEARCH)
 
 
 def _write_whole(path: Path, text: str) -> None:
@@ -205,6 +211,10 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                                     *BACKGROUND_MODEL_VARS})
     # A read-only run refuses what would change files and reports each refusal (claude_cli.read_only_args).
     read_only = ReadOnly.PERMISSIONS
+    can_fork_consult = True
+    probe_env_vars = (BASE_URL,)
+    default_probe_url = "https://api.anthropic.com"
+    oauth_probe_url = "https://api.anthropic.com"
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "init":
@@ -269,9 +279,11 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                 env[AUTH_TOKEN] = launch.llmrec.local_token
         hook = launch.tool_hook if launch is not None else None
         box = launch.shell_sandbox if launch is not None else None
+        read_deny = launch.read_deny_paths if launch is not None else ()
         return claude_cli.isolation_args(cwd, env=env, settings_dir=settings_dir, sealed=sealed,
                                          hooks=hook.settings() if hook is not None else None,
-                                         sandbox=box.settings() if box is not None else None)
+                                         sandbox=box.settings() if box is not None else None,
+                                         read_deny=read_deny)
 
     def check_pairing(self, provider: ProviderSpec, model: str, effort: str | None = None, *,
                       executable: str | None = None, launcher: Launcher = Launcher.NATIVE) -> None:
@@ -359,7 +371,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             *([*consult_args(), "--disable-slash-commands"] if launch.explore else
               consult_args() if launch.consult else
               read_only_args(launch.library, cwd=cwd if cwd is not None else Path.cwd(),
-                             add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs))
+                             add_dirs=(*launch.knowledge.add_dirs, *launch.read_dirs), web=not launch.no_web)
               if launch.read_only else
               SHELL_PERMISSION_ARGS if launch.shell_sandbox is not None else permission_args()),
             *peer_args(launch.agent_teams),
@@ -413,7 +425,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         from the final launch environment: a backend switch it keeps on (Bedrock, Vertex, Foundry and the others of
         ``TRANSLATED_BACKEND_ENV``, from the settings or inherited) takes it away, and so does a compatible or
         translated endpoint."""
-        if launch.explore:
+        if launch.no_web:
             return False
         try:
             environment = self.environment(launch)

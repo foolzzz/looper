@@ -163,7 +163,7 @@ async def _probe(root: Path, binary: str, fresh: bool = False) -> None:
                                 service=("127.0.0.1", port), allowed_domains=("*",), mcp_rules=("mcp__looper",),
                                 installation=(str(work / ".venv"), str(work / "looper")), checkout=str(work))
     launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER,
-                    library=AgentLibrary(mcp_config=str(mcp_config)), shell_sandbox=box)
+                    library=AgentLibrary(mcp_config=str(mcp_config)), shell_sandbox=box, use_id="manager")
     prompt = SystemPrompt("Synthetic probe prompt.").write_file(runtime)
     command = CLAUDE_CODE.resident_command(binary, cwd=work, prompt_file=prompt, launch=launch)
     resident = CLAUDE_CODE.resident_session("probe")

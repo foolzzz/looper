@@ -258,11 +258,6 @@ async def consults(task_id: str, *, pool: asyncpg.Pool | None = None) -> list[di
     return [dict(r) for r in await pool.fetch("SELECT * FROM room_consults WHERE task_id = $1 ORDER BY id", task_id)]
 
 
-async def consult_count(task_id: str, *, pool: asyncpg.Pool | None = None) -> int:
-    pool = pool or get_pool()
-    return int(await pool.fetchval("SELECT count(*) FROM room_consults WHERE task_id = $1", task_id))
-
-
 async def move_consult(consult_id: int, state: str, *, expect: Sequence[str],
                        pool: asyncpg.Pool | asyncpg.Connection | None = None, **columns: Any) -> dict[str, Any] | None:
     """Move consult ``consult_id`` to ``state`` (and set ``columns``) when it is in one of ``expect``; the row, or None

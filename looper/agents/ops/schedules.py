@@ -348,7 +348,9 @@ async def _create(call: Call) -> dict[str, Any]:
                for t in await schedules.notify_targets(manager_id=_notify_manager_id(call))):
             data["notify_target"] = asked
     await _check_notify_target(call, data)
-    view = (await answered(schedules.create_schedule(project["id"], data, created_via="manager")))["schedule"]
+    source = await _check_model_mode(call, data)
+    view = (await answered(schedules.create_schedule(project["id"], data, created_via="manager",
+                           **({"profile_chosen_by": source} if source else {}))))["schedule"]
     turn.created.add(view["schedule_id"])
     if turn.group:
         turn.blocks.append(GROUP_ENABLE_QUESTION)
@@ -377,7 +379,9 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
     await _check_notify_target(call, data)
     _refuse_other_owner_template(call, row, data)
     before = (await answered(schedules.get_schedule(row["id"])))["schedule"]
-    saved = await answered(schedules.update_schedule(row["id"], data, **expected))
+    source = await _check_model_mode(call, data)
+    saved = await answered(schedules.update_schedule(row["id"], data, **expected,
+                            **({"profile_chosen_by": source} if source else {})))
     view, provider_notices = saved["schedule"], processor_provider_notice.carried(saved)
     changed = await _changes(before, view)
     state = f"它现在{'已启用' if view['enabled'] else '是停用的'}。"
@@ -396,6 +400,18 @@ async def _update(call: Call, row: Mapping[str, Any], expected: Mapping[str, str
         call.turn.blocks.extend(processor_provider_notice.fact_lines(provider_notices))
     return {"schedule": _listed(await _in_scope(call, view)), "changed": [_ARGUMENT.get(key, key) for key in changed],
             "shown_to_user": told, **provider_notices}
+
+
+async def _check_model_mode(call: Call, data: Mapping[str, Any]) -> str | None:
+    from ..mode_selection import API_CHANNEL, ChoiceSource, check_manager_choices, strict_active
+
+    if call.turn.channel != API_CHANNEL and data.get("profile_overrides"):
+        if await strict_active():
+            profiles = await answered(schedules._profile_overrides(
+                data["profile_overrides"], roles=(*schedules.TASK_PROFILE_ROLES, "processor")))
+            await check_manager_choices(call.turn, profiles)
+        return ChoiceSource.ROLE
+    return None
 
 
 def _notify_manager_id(call: Call) -> str | None:

@@ -187,11 +187,17 @@ def test_channel_stop_command_cancels_api_manager_without_real_accounts(
                 await chat.bus.publish(message("/stop"))
                 await asyncio.wait_for(answering, 2)
                 queue = chat.bus.get_queue(source.agent_id)
-                replies = []
-                while not queue.empty():
-                    envelope = queue.get_nowait()
-                    if envelope.message_type == MessageType.AGENT_REPLY:
-                        replies.append(envelope.payload)
+                replies: list[dict[str, Any]] = []
+
+                def drain_replies() -> bool:
+                    while not queue.empty():
+                        envelope = queue.get_nowait()
+                        if envelope.message_type == MessageType.AGENT_REPLY:
+                            replies.append(envelope.payload)
+                    return (any(reply["text"] == "已停止当前回复。" for reply in replies)
+                            and any(reply.get("outcome") == "stopped" for reply in replies))
+
+                await until(drain_replies, timeout=5)
                 assert any(reply["text"] == "已停止当前回复。" for reply in replies)
                 assert any(reply.get("outcome") == "stopped" for reply in replies)
                 assert len(chat.model.requests) == 1
@@ -261,5 +267,136 @@ def test_stop_after_final_response_preserves_complete_usage_and_ends_stopped(
             assert record["cost_usd"] == pytest.approx(0.000034)
             stop = json.loads(record["metadata"])["user_stop"]
             assert stop["method"] == "cancel" and stop["usage_complete"] is True
+
+    run_db(run, monkeypatch, timeout=45)
+
+
+def test_web_stop_waits_for_marker_reuses_inflight_write_and_preserves_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Web stop waits for marker flush, shares the in-flight write on duplicate stop, and preserves phase/method."""
+    import threading
+    from looper.agents import api_v1
+    from looper.agents.bus import MessageJournal
+    from looper.agents.ops.clients import ClientOps
+    from looper.agents.ops.service import Platform
+
+    async def run(pool: Any) -> None:
+        script = ResponseScript(events=text_events("Partial answer.", usage=USAGE), gate=asyncio.Event())
+        async with _manager(pool, tmp_path, monkeypatch, [script]) as chat:
+            message = _message()
+            await chat.bus.publish(message)
+            # Take from queue to match _handle's direct invocation while keeping the journal entry on disk.
+            chat.bus.take_queue("manager")
+            answering = asyncio.create_task(chat.manager._handle(message))
+            entered, release = threading.Event(), threading.Event()
+            mark_calls = 0
+            real_mark = chat.bus.journal.mark_delivered_many
+
+            def gated_mark(ids: Any) -> None:
+                nonlocal mark_calls
+                mark_calls += 1
+                entered.set()
+                assert release.wait(10)
+                real_mark(ids)
+
+            monkeypatch.setattr(chat.bus.journal, "mark_delivered_many", gated_mark)
+            http_root = tmp_path / "http"
+            http_root.mkdir()
+            try:
+                await asyncio.wait_for(script.gate_reached.wait(), 30)
+                await until(lambda: chat.manager.turn_for(message.message_id).partial == "Partial answer.")
+                async with _serving(http_root, listen=True) as server:
+                    server._manager = chat.manager
+                    server._client_ops = ClientOps(Platform(bus=chat.bus, task_router=None, manager=chat.manager))
+                    api_v1.find("POST", "/api/v1/operator_chat/stop")
+                    first_req = asyncio.create_task(_send(
+                        server, "POST /api/v1/operator_chat/stop", _bearer(TOKEN),
+                        json.dumps({"message_id": message.message_id})))
+                    await asyncio.to_thread(entered.wait, 10)
+                    # Stopping status is already queued while marker write is blocked, and HTTP has not succeeded yet.
+                    assert not first_req.done()
+                    statuses = [e for e in chat.bus.take_queue("channel-web")
+                                if e.message_type is MessageType.STATUS_UPDATE and e.payload.get("text") == "Stopping…"]
+                    assert len(statuses) == 1
+                    second_req = asyncio.create_task(_send(
+                        server, "POST /api/v1/operator_chat/stop", _bearer(TOKEN),
+                        json.dumps({"message_id": message.message_id})))
+                    await asyncio.sleep(0.05)
+                    assert not first_req.done() and not second_req.done()
+                    # The turn can finish and drop from _turns while the stop marker wait is still open.
+                    await asyncio.wait_for(answering, 5)
+                    assert chat.manager.turn_for(message.message_id) is None
+                    assert not first_req.done() and not second_req.done()
+                    release.set()
+                    status1, _, body1 = await asyncio.wait_for(first_req, 5)
+                    status2, _, body2 = await asyncio.wait_for(second_req, 5)
+                assert status1 == 200 and body1["result"]["state"] == "stopping"
+                assert body1["result"]["phase"] == "running"
+                assert status2 == 200 and body2["result"]["state"] == "already_stopping"
+                assert mark_calls == 1
+                assert message.message_id not in {
+                    e.message_id for e in MessageJournal(chat.bus.journal._dir).undelivered()}
+            finally:
+                release.set()
+                answering.cancel()
+                await asyncio.gather(answering, return_exceptions=True)
+
+    run_db(run, monkeypatch, timeout=45)
+
+
+@pytest.mark.parametrize("failure_mode", ["io_error", "timeout"])
+def test_web_stop_and_channel_stop_report_unconfirmed_on_marker_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure_mode: str,
+) -> None:
+    """When marker persistence fails or times out, stop does not report success while the turn still stops."""
+    import threading
+    from looper.agents import api_v1
+    from looper.agents.ops.clients import ClientOps
+    from looper.agents.ops.service import Platform
+    from looper.agents.tiers import manager as manager_module
+
+    async def run(pool: Any) -> None:
+        script = ResponseScript(events=text_events("Partial.", usage=USAGE), gate=asyncio.Event())
+        async with _manager(pool, tmp_path, monkeypatch, [script]) as chat:
+            message = _message()
+            await chat.bus.publish(message)
+            chat.bus.take_queue("manager")
+            answering = asyncio.create_task(chat.manager._handle(message))
+            release = threading.Event()
+            real_mark = chat.bus.journal.mark_delivered_many
+            calls = 0
+
+            def failing_mark(ids: Any) -> None:
+                nonlocal calls
+                calls += 1
+                if failure_mode == "io_error" and calls == 1:
+                    raise OSError("synthetic disk error")
+                if failure_mode == "timeout" and calls == 1:
+                    release.wait(10)
+                real_mark(ids)
+
+            monkeypatch.setattr(chat.bus.journal, "mark_delivered_many", failing_mark)
+            if failure_mode == "timeout":
+                monkeypatch.setattr(manager_module, "STOP_SETTLE_TIMEOUT_SEC", 0.05)
+            http_root = tmp_path / "http"
+            http_root.mkdir()
+            try:
+                await asyncio.wait_for(script.gate_reached.wait(), 30)
+                await until(lambda: chat.manager.turn_for(message.message_id).partial == "Partial.")
+                async with _serving(http_root, listen=True) as server:
+                    server._manager = chat.manager
+                    server._client_ops = ClientOps(Platform(bus=chat.bus, task_router=None, manager=chat.manager))
+                    api_v1.find("POST", "/api/v1/operator_chat/stop")
+                    status, _, body = await _send(
+                        server, "POST /api/v1/operator_chat/stop", _bearer(TOKEN),
+                        json.dumps({"message_id": message.message_id}))
+                assert status == 503
+                assert body["error"]["details"]["state"] == "unconfirmed"
+                await asyncio.wait_for(answering, 5)
+            finally:
+                release.set()
+                answering.cancel()
+                await asyncio.gather(answering, return_exceptions=True)
 
     run_db(run, monkeypatch, timeout=45)

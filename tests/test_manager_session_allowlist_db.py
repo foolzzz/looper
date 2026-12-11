@@ -704,7 +704,8 @@ def test_legacy_shared_input_is_1a_plus_note(monkeypatch: Any, tmp_path: Path) -
                 baseline_sections = await rig.manager._sections(message)
                 baseline_prompt = rig.manager._composed_prompt(settings)
                 baseline_brief = await rig.manager._resume_brief(message, "legacy comparison")
-                baseline_tools = await rig.manager.ops.current_listing(session_key=session.key)
+                baseline_tools = [t for t in await rig.manager.ops.current_listing(session_key=session.key)
+                                  if t["name"] != "looper_config_export"]
             finally:
                 session.scope = scope
             await rig.bus.publish(message)

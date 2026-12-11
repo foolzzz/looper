@@ -13,8 +13,6 @@ stopped, because only the sdk entry loads plugins.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -172,10 +170,6 @@ class LaunchPlan:
     manifest: Mapping[str, Any]
     plugins: tuple[VerifiedPlugin, ...] = field(repr=False, default=())
 
-    @property
-    def argv_profile(self) -> str:
-        return self.composition.profile
-
 
 def manifest(composition: sdk.SdkComposition, plugins: Sequence[VerifiedPlugin]) -> dict[str, Any]:
     """The launch manifest: what ran, by name, version, fingerprint and hash, never the configuration itself."""
@@ -228,11 +222,3 @@ def plan_launch(*, profile: Any, role: str, runtime_root: Path, switch_on: bool,
     # The trees are read-only and sealed, but a launch trusts the hash and not the permissions: check once more.
     verify(options, runtime_root)
     return LaunchPlan(composition, manifest(composition, verified), verified)
-
-
-def manifest_text(plan: LaunchPlan) -> str:
-    return json.dumps(plan.manifest, sort_keys=True, ensure_ascii=False)
-
-
-def manifest_sha256(plan: LaunchPlan) -> str:
-    return hashlib.sha256(manifest_text(plan).encode()).hexdigest()

@@ -92,9 +92,10 @@ class Recorded:
 async def record(*, manager_id: str, task_id: str | None, origin: str, target_kind: str, channel_id: str, chat: str,
                  dedupe_key: str, payload: dict[str, Any], fallback: list[dict[str, Any]], state: str,
                  reason: str | None, schedule_run_id: str | None = None, session_key: str | None = None,
-                 kind: str = "task_end", pool: Db | None = None) -> Recorded:
+                 kind: str = "task_end", window_seconds: float | None = None, pool: Db | None = None) -> Recorded:
     """Insert the event, or read the one a replay already wrote."""
     db = pool or get_pool()
+    delay = float(WINDOW_SECONDS if window_seconds is None else window_seconds)
     values = {"manager_id": manager_id, "kind": kind, "task_id": task_id, "origin": origin,
               "schedule_run_id": schedule_run_id, "target_kind": target_kind, "channel_id": channel_id,
               "chat": chat, "session_key": session_key, "dedupe_key": dedupe_key,
@@ -102,12 +103,12 @@ async def record(*, manager_id: str, task_id: str | None, origin: str, target_ki
               "state": state, "reason": reason}
     marks = ", ".join(f"${n}" + ("::jsonb" if name in ("payload", "fallback") else "")
                       for n, name in enumerate(_COLUMNS, 1))
-    # A pending event is due when its gathering window closes.
+    # A pending event is due when its gathering window closes (0s when no concurrent tasks run).
     row = await db.fetchrow(
         f"INSERT INTO manager_events ({', '.join(_COLUMNS)}, due_at) VALUES ({marks}, "
         f"CASE WHEN ${_COLUMNS.index('state') + 1} = 'pending' "
         f"THEN now() + make_interval(secs => ${len(_COLUMNS) + 1}) END) "
-        "ON CONFLICT (dedupe_key) DO NOTHING RETURNING *", *(values[name] for name in _COLUMNS), float(WINDOW_SECONDS))
+        "ON CONFLICT (dedupe_key) DO NOTHING RETURNING *", *(values[name] for name in _COLUMNS), delay)
     if row is not None:
         return Recorded(dict(row), True)
     existing = await db.fetchrow("SELECT * FROM manager_events WHERE dedupe_key = $1", dedupe_key)
@@ -121,6 +122,26 @@ async def mark_sent(event_id: int, *, pool: Db | None = None) -> None:
     await (pool or get_pool()).execute(
         "UPDATE manager_events SET sent_at = now(), finished_at = COALESCE(finished_at, now()) "
         "WHERE id = $1 AND sent_at IS NULL", event_id)
+
+
+async def skip_pending(event_id: int, *, reason: str, pool: Db | None = None) -> bool:
+    """Move a pending event to ``skipped`` with ``reason`` before any turn or expiry can claim it."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE manager_events SET state = 'skipped', reason = $2, due_at = NULL, "
+        "finished_at = COALESCE(finished_at, now()) WHERE id = $1 AND state = 'pending'",
+        event_id, reason)
+    return result.endswith(" 1")
+
+
+async def skip_sending_fallback(event_id: int, *, reason: str, pool: Db | None = None) -> bool:
+    """Settle a fallback notice currently ``sending`` as ``skipped`` with ``reason`` when a product rule keeps it
+    off the chat, so ``settle_delivery`` and later retry passes do not send it again."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE manager_events SET state = 'skipped', reason = $2, delivery = NULL, delivery_at = NULL, "
+        "delivery_error = NULL, delivery_claim = NULL, finished_at = COALESCE(finished_at, now()) "
+        "WHERE id = $1 AND state = 'fallback' AND delivery = 'sending'",
+        event_id, reason)
+    return result.endswith(" 1")
 
 
 async def pending_one(manager_id: str, channel_id: str, chat: str, *, pool: Db | None = None) -> dict[str, Any] | None:

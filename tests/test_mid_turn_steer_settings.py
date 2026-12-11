@@ -80,7 +80,8 @@ def test_chat_settings_view_does_not_gain_the_key(settings):
     async def check():
         await chat_settings.load()
         assert set(await chat_settings.settings_view()) == {"stop_enabled", "completion_turns", "completion_turns_is_default",
-                                                            "research_order", "ledger_enabled"}
+                                                            "research_order", "research_order_is_default",
+                                                            "ledger_enabled", "ledger_enabled_is_default"}
         with pytest.raises(ValueError, match="unknown setting"):
             await chat_settings.update({"mid_turn_on_demand": True})
     asyncio.run(check())

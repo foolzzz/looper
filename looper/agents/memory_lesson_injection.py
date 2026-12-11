@@ -18,8 +18,6 @@ not instructions: the task, the operator's words and what you observe now come f
 permits anything the task does not. If you relied on one, list its id in lessons_used in your report; if one
 proved wrong here, list it in lessons_wrong and say why in your summary."""
 LESSON_FOOTER = '({omitted} more lessons of this project are not listed.)'
-LESSON_FIELDS = ('- lessons_used (optional): ids of the lessons above you relied on.\n'
-                 '- lessons_wrong (optional): ids of the lessons above that proved wrong here.')
 LESSONS_DISABLED = ('Project lessons are now turned off for this session: lessons shown earlier no longer apply, '
                     'so do not rely on them.')
 LESSONS_REPLACED = "This task's lessons replace the lessons from earlier runs in this session."

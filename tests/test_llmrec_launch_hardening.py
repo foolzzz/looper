@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.llmrec import LlmrecRoute, STATE_FILE, boot_argv
 from looper.agents.profile_registry import builtin_resolved_profile
 
@@ -30,7 +30,7 @@ def test_recording_preserves_effective_proxy_bypass(monkeypatch, lower, upper, e
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()))
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     original = launch.environment()
     assert original.get('no_proxy') == lower and original.get('NO_PROXY') == upper
     recorded = replace(launch, llmrec=LlmrecRoute('a' * 22, 'http://127.0.0.1:1/r/' + 'a' * 22,
@@ -89,7 +89,7 @@ def test_relative_trust_paths_follow_symlinked_worker_cwd(tmp_path, monkeypatch)
     owner = ProxyControl(tmp_path / 'runtime', '', enabled=True, include_oauth=True)
     monkeypatch.setattr(owner, '_health', AsyncMock(return_value=True))
     monkeypatch.setattr(owner, '_state', lambda: {'port': 1234})
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()))
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     attached = asyncio.run(owner.attach(launch, agent_id='worker', task_id=None, cwd=str(alias)))
     route = RouteFile.read(owner.runtime_root / ROUTES_DIR / f'{attached.llmrec.id}.json')
     for name in ('NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE'):

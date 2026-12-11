@@ -16,7 +16,7 @@ from typing import Any
 
 from ..db import (connection as db_connection, decision_snapshots, idle_checks, manager_events, proactive_deliveries,
                   schedules as db_schedules, llm_requests, channel_outbox, provider_admission)
-from . import admission, attention_acks, chat_attachments, scheduler_settings
+from . import admission, attention_acks, chat_attachments, scheduler_settings, task_containers
 from .command_runs import CommandRuns, Finished, Lost, LOGS_DIR, RUNNER_DIR, RUNS_DIR
 from .llmrec import ROUTES_DIR, RouteFile
 from .llmrec import settings as llmrec_settings
@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 INTERVAL = timedelta(hours=1)
 KEEP_LATEST_RUNS = 100
 PRUNE_BATCH = 5000
+SCHEDULED_TASKS_PRUNE_BATCH = 500
+LLM_RECORD_EVENTS_RETENTION_DAYS = 30
 LOG_TOTAL_MAX_BYTES = 2 * 1024**3
 ROTATE_AT_BYTES = 20 * 1024**2
 ROTATE_KEEP = 5
@@ -38,6 +40,8 @@ MIB = 1024**2
 class Report:
     runs: int = 0
     notifications: int = 0
+    scheduled_tasks: int = 0
+    llm_record_events: int = 0
     manager_events: int = 0
     channel_outbox: int = 0
     provider_admission_events: int = 0
@@ -209,6 +213,46 @@ def prune_route_files(directory: Path, now: datetime) -> int:
     return deleted
 
 
+async def _prune_llm_record_events(conn: Any, before: datetime, *, batch_size: int = PRUNE_BATCH) -> int:
+    """Delete one bounded batch of stream events belonging to finished records older than ``before``."""
+    result = await conn.execute(
+        "DELETE FROM llm_record_events WHERE (record_id, seq) IN ("
+        "SELECT e.record_id, e.seq FROM llm_record_events e "
+        "JOIN llm_records r ON r.id = e.record_id "
+        "WHERE e.created_at < $1 AND r.status <> 'running' LIMIT $2)",
+        before, batch_size,
+    )
+    return int(result.split()[-1])
+
+
+async def _prune_expired_scheduled_tasks(conn: Any, before: datetime, *,
+                                         batch_size: int = SCHEDULED_TASKS_PRUNE_BATCH) -> int:
+    """Delete one bounded batch of expired terminal scheduled tasks no longer referenced by runs, sessions, or
+    uncleaned on-disk worktrees."""
+    rows = await conn.fetch(
+        "SELECT t.id FROM tasks t "
+        "WHERE t.schedule_id IS NOT NULL "
+        "AND t.status IN ('completed', 'failed', 'cancelled', 'stopped') "
+        "AND COALESCE(t.completed_at, t.attempt_ended_at, t.updated_at, t.created_at) < $1 "
+        "AND NOT EXISTS (SELECT 1 FROM schedule_runs sr WHERE sr.task_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM schedules s WHERE s.planner_session_task_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM task_worktrees tw WHERE tw.task_id = t.id AND tw.state = 'active') "
+        "AND NOT EXISTS (SELECT 1 FROM step_workspaces sw WHERE sw.task_id = t.id AND sw.removed_at IS NULL) "
+        "ORDER BY t.created_at, t.id LIMIT $2 FOR UPDATE SKIP LOCKED",
+        before, batch_size,
+    )
+    task_ids = [row["id"] for row in rows]
+    if not task_ids:
+        return 0
+    await conn.execute("DELETE FROM task_steps WHERE task_id = ANY($1::text[])", task_ids)
+    await conn.execute("DELETE FROM activity WHERE task_id = ANY($1::text[])", task_ids)
+    await conn.execute("DELETE FROM task_plans WHERE task_id = ANY($1::text[])", task_ids)
+    await conn.execute("DELETE FROM agent_sessions WHERE agent_id = ANY($1::text[])",
+                       [f"planner-{tid}" for tid in task_ids])
+    result = await conn.execute("DELETE FROM tasks WHERE id = ANY($1::text[])", task_ids)
+    return int(result.split()[-1])
+
+
 async def _prune_llm_requests(report: Report, now: datetime) -> None:
     async with db_connection.transaction() as conn:
         retention = await llmrec_settings.settings_view(conn)
@@ -261,7 +305,8 @@ async def run_once(runtime_root: Path, now: datetime, *, current_runner: Path | 
         before = now - timedelta(days=days)
     if before is not None:
         # Release the transaction between batches so a large backlog does not hold locks for the whole pass.
-        for prune, counter in ((db_schedules.prune_runs, "runs"), (db_schedules.prune_notifications, "notifications")):
+        for prune, counter in ((db_schedules.prune_runs, "runs"), (db_schedules.prune_notifications, "notifications"),
+                               (_prune_expired_scheduled_tasks, "scheduled_tasks")):
             with _step(report, counter):
                 while True:
                     async with db_connection.transaction() as conn:
@@ -269,6 +314,15 @@ async def run_once(runtime_root: Path, now: datetime, *, current_runner: Path | 
                     setattr(report, counter, getattr(report, counter) + count)
                     if count == 0:
                         break
+
+    with _step(report, "llm record events"):
+        events_before = now - timedelta(days=LLM_RECORD_EVENTS_RETENTION_DAYS)
+        while True:
+            async with db_connection.transaction() as conn:
+                count = await _prune_llm_record_events(conn, events_before)
+            report.llm_record_events += count
+            if count == 0:
+                break
 
     with _step(report, "manager events"):
         while True:
@@ -337,6 +391,8 @@ async def run_once(runtime_root: Path, now: datetime, *, current_runner: Path | 
     with _step(report, "llm route files"):
         report.llm_route_files = await asyncio.to_thread(prune_route_files, runtime_root / ROUTES_DIR, now)
 
+    with _step(report, "task containers"):
+        task_containers.advance()  # queued for the steward: grace periods that ran out take effect
     with _step(report, "chat attachments"):
         report.chat_attachments = await asyncio.to_thread(chat_attachments.prune, runtime_root, now)
 
@@ -363,11 +419,13 @@ async def run_once(runtime_root: Path, now: datetime, *, current_runner: Path | 
         with _step(report, f"log rotation {name}"):
             if await asyncio.to_thread(rotate, runtime_root / "logs" / name, at_bytes=ROTATE_AT_BYTES, keep=ROTATE_KEEP):
                 report.rotated.append(name)
-    logger.info("housekeeping proactive_bodies_cleared=%d runs_deleted=%d notifications_deleted=%d manager_events_deleted=%d "
+    logger.info("housekeeping proactive_bodies_cleared=%d runs_deleted=%d notifications_deleted=%d "
+                "scheduled_tasks_deleted=%d llm_record_events_deleted=%d manager_events_deleted=%d "
                 "decision_snapshots_deleted=%d logs_deleted=%d log_bytes=%d "
                 "run_dirs=%d runner_files=%d llm_requests=%d llm_routes=%d llm_route_files=%d chat_attachments=%d "
                 "skill_tombstones=%d provider_admission_events=%d rotated=%s failed_steps=%s",
-                report.proactive_bodies, report.runs, report.notifications, report.manager_events, report.decision_snapshots, report.logs,
+                report.proactive_bodies, report.runs, report.notifications, report.scheduled_tasks,
+                report.llm_record_events, report.manager_events, report.decision_snapshots, report.logs,
                 report.log_bytes, report.run_dirs, report.runner_files,
                 report.llm_requests, report.llm_routes, report.llm_route_files, report.chat_attachments,
                 report.skill_tombstones, report.provider_admission_events, ",".join(report.rotated), report.failed_steps)

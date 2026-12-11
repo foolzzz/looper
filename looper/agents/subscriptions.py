@@ -420,6 +420,11 @@ def idempotency_keys(run_id: str, count: int) -> list[str]:
 # --- What the operator confirms ---
 
 
+def subscription_use_id(sub: Mapping[str, Any] | None) -> str:
+    """The processor model use id for ``sub``: ``processor.extraction`` for extractions, else ``processor.subscription``."""
+    return "processor.extraction" if is_extraction(sub) else "processor.subscription"
+
+
 async def config_version(schedule: Mapping[str, Any], *, profile: Mapping[str, Any] | None = None,
                          checker: Mapping[str, Any] | None = None) -> str:
     """What a push depends on, as one digest: where it goes, when it fires, the stream it reads and the processor
@@ -430,9 +435,10 @@ async def config_version(schedule: Mapping[str, Any], *, profile: Mapping[str, A
     from . import processor
     from .agent_settings import AgentType
 
-    # ``profile``: the facts of the Profile a run actually launched with; else what the schedule would use now.
-    profile = dict(profile) if profile is not None else await processor.run_facts(schedule["project_id"], schedule["id"])
     sub = schedule.get("subscription") or {}
+    # ``profile``: the facts of the Profile a run actually launched with; else what the schedule would use now.
+    profile = (dict(profile) if profile is not None
+               else await processor.run_facts(schedule["project_id"], schedule["id"], use_id=subscription_use_id(sub)))
     facts = {"channel": schedule.get("notify_channel"), "chat": schedule.get("notify_chat"), "cron": schedule["cron"],
              "timezone": schedule["timezone"], "source": sub.get("source_id"), "processor": profile,
              # Only when true, so a version made before this existed is still the version of a subscription that is not.
@@ -480,7 +486,7 @@ async def confirmation_text(schedule: Mapping[str, Any], *, now: datetime, actio
         lines.append("- 按触发时刻的本地日期占用名额（手动运行、补跑也计入；"
                      "静默、仅留在面板或已发送/发送状态不确定时保留名额；"
                      "失败或中断且无已发送/发送状态不确定的消息时释放名额）")
-    profile = await processor.chosen_profile(schedule["project_id"], schedule["id"])
+    profile = await processor.chosen_profile(schedule["project_id"], schedule["id"], use_id="processor.subscription")
     named = f"{profile.get('name')}（{profile.get('runtime')} · {profile.get('model') or '默认模型'}）"
     lines.append(f"- 处理 Profile：{named}，来源：{profile.get('source')}（processor.chosen_profile）")
     if profile.get("problem"):
@@ -551,7 +557,7 @@ async def _extraction_confirmation(schedule: Mapping[str, Any], *, now: datetime
     if groups:
         lines.insert(2, f"- 另读名单上的群：{groups} 个（各自从开始时间起人发的实时消息；每次最多 "
                      f"{extraction.GROUP_READ_RUN_MAX} 条，每个群每天最多 {extraction.GROUP_READ_DAY_MAX} 条）")
-    profile = await processor.chosen_profile(schedule["project_id"], schedule["id"])
+    profile = await processor.chosen_profile(schedule["project_id"], schedule["id"], use_id="processor.extraction")
     named = f"{profile.get('name')}（{profile.get('runtime')} · {profile.get('model') or '默认模型'}）"
     lines.append(f"- 处理 Profile：{named}，来源：{profile.get('source')}（processor.chosen_profile）")
     if profile.get("problem"):

@@ -44,7 +44,8 @@ def test_planner_lists_only_the_vault_tools_its_project_allows(
         await _room_task(pool, room="off", vault=enabled)
         if configured:
             await vault.update_settings({"path": str(_vault_path(tmp_path)),
-                                         "writable": ["codex-mem"] if writable else []})
+                                         "writable": ["codex-mem"] if writable else [],
+                                         "generated_folders": ["codex-mem"] if writable else []})
         ops = PlannerOps(SimpleNamespace(), url="http://127.0.0.1:9")
         header = f"Bearer {ops.issue('task-r')}"
         assert {t["name"] for t in await ops.listing(header) if t["name"].startswith("looper_vault_")} == expected
@@ -61,7 +62,7 @@ def test_planner_vault_write_needs_a_turn_and_records_writes_and_refusals(
     async def test(pool: Any) -> None:
         await _room_task(pool, vault="on")
         root = _vault_path(tmp_path)
-        await vault.update_settings({"path": str(root), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(root), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         ops = PlannerOps(SimpleNamespace(), url="http://127.0.0.1:9")
         token = ops.issue("task-r")
         header = f"Bearer {token}"
@@ -91,7 +92,7 @@ def test_run_token_carries_vault_tools_and_mcp_and_rechecks_the_project(
 
     async def test(pool: Any) -> None:
         project = await _room_task(pool, room="on" if room_on else "off", vault="on")
-        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         config = await vault.active()
         room, _ = _room()
         ops = RoomOps(room, url="http://127.0.0.1:9")
@@ -117,7 +118,7 @@ def test_run_token_limits_total_vault_writes(monkeypatch: pytest.MonkeyPatch, tm
 
     async def test(pool: Any) -> None:
         await _room_task(pool, room="off", vault="on")
-        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         room, _ = _room()
         ops = RoomOps(room, url="http://127.0.0.1:9")
         header = f"Bearer {ops.issue('task-r', BACKEND, room=False, vault=await vault.active())}"
@@ -161,7 +162,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
 
     async def test(pool: Any) -> None:
         await _room_task(pool, room="off", vault=enabled, operator_notes="off")
-        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         (tmp_path / "work").mkdir()
         bus = MessageBus(runtime_root=tmp_path)
         workers = WorkerPool(config=WorkerConfig(claude_bin=fake_claude(tmp_path / "claude", body)),
@@ -250,7 +251,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
         (tmp_path / "work").mkdir()
         baseline = await run_worker()
         if configured:
-            await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"]})
+            await vault.update_settings({"path": str(_vault_path(tmp_path)), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         await pool.execute("UPDATE projects SET vault = $2 WHERE id = $1", project["id"], enabled)
         record = await run_worker()
         assert record["prompt"] == baseline["prompt"]
@@ -280,7 +281,7 @@ def test_concurrent_planner_vault_calls_commit_once_and_record_one_write(
         git(root, "add", "--", "codex-mem/build.md")
         git(root, "-c", "commit.gpgsign=false", "commit", "-qm", "initial note")
         before = git(root, "rev-parse", "HEAD")
-        await vault.update_settings({"path": str(root), "writable": ["codex-mem"]})
+        await vault.update_settings({"path": str(root), "writable": ["codex-mem"], "generated_folders": ["codex-mem"]})
         config = await vault.active()
         expected = (await vault.read(config, "codex-mem/build.md"))["sha256"]
         ops = PlannerOps(SimpleNamespace(), url="http://127.0.0.1:9")

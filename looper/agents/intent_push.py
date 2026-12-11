@@ -11,11 +11,11 @@ from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
-from ..db import connection, intents as db_intents, proactive_deliveries as db_deliveries, schedules as db_schedules
-from ..db import subscriptions as db_subs
+from ..db import (connection, intents as db_intents, proactive_deliveries as db_deliveries, schedules as db_schedules,
+                  subscriptions as db_subs, tasks as db_tasks)
 from . import chat_settings, intent_cards, leads_model, proactive_delivery as delivery, subscriptions, turn_metrics
 from .channels.base import PostOutcome
-from .message import builtin_channel_id, channel_thread_id, parse_channel_id
+from .message import builtin_channel_id, channel_thread_id, is_lark, parse_channel_id
 from .operator_identity import operator_sender_id
 from .subscription_runs import push_target
 from .supervisor import cancel_tasks
@@ -121,6 +121,25 @@ async def target_for(schedule: Mapping[str, Any] | str | None) -> tuple[str, str
     return channel_id, chat
 
 
+async def _last_user_message_at(conn: Any, channel_id: str, chat: str) -> datetime | None:
+    """Latest user message timestamp in the target chat, resolving Lark DM open_id to native oc_ chat sessions."""
+    sessions = [channel_thread_id(channel_id, chat, "manager", "manager")]
+    parsed = parse_channel_id(channel_id)
+    if parsed is not None and is_lark(parsed.channel_type) and chat.startswith("ou_"):
+        direct = await db_tasks.direct_chat_of(channel_id, chat, pool=conn)
+        if direct:
+            sessions.append(channel_thread_id(channel_id, direct, "manager", "manager"))
+        rows = await conn.fetch(
+            "SELECT session_id FROM chat_direct_threads WHERE channel_id = $1 AND sender_id = $2",
+            channel_id, chat)
+        for item in rows:
+            sessions.append(item["session_id"].split("#", 1)[0])
+    return await conn.fetchval(
+        "SELECT max(created_at) FROM chat_messages "
+        "WHERE split_part(session_id, '#', 1) = ANY($1::text[]) AND role='user'",
+        list(dict.fromkeys(sessions)))
+
+
 class IntentPushService:
     def __init__(self, registry: Any, *, drain: Any = None, clock: Callable[[], datetime] | None = None,
                  interval: float = TICK_SECONDS) -> None:
@@ -200,7 +219,7 @@ class IntentPushService:
         rule_held = not await confirmation_allowed(conn, intent_id)
         if row["state"] == "merged" and row["merged_into"] is not None:
             rule_held = rule_held or not await confirmation_allowed(conn, row["merged_into"])
-        held = (rule_held or row["via"] == "on_request"
+        held = (rule_held or row["via"] in ("on_request", "lead")
                 or row["via"] == "followed_group" and not chat_settings.delivery_enabled())
         schedule = await db_schedules.get_schedule(row["schedule_id"], pool=conn) if row["schedule_id"] else None
         target = await target_for(schedule)
@@ -360,10 +379,7 @@ class IntentPushService:
         # Final edits and their fallback replies report an already handled intent, not a new suggestion.
         if post["kind"] in ("push", "progress") and chat_settings.delivery_enabled():
             try:
-                # The unsuffixed bot-owner conversation, as for the native incoming DM.
-                thread = channel_thread_id(post["channel_id"], post["chat"], "manager", "manager")
-                spoke = await conn.fetchval("SELECT max(created_at) FROM chat_messages "
-                                            "WHERE session_id=$1 AND role='user'", thread)
+                spoke = await _last_user_message_at(conn, post["channel_id"], post["chat"])
                 # An intent marked urgent is neither a blocking gate nor a user-set reminder.
                 decided = await delivery.decide(
                     delivery.Delivery(delivery.DeliveryKind.INTENT, delivery.Urgency.NORMAL, delivery.ChatKind.DIRECT),

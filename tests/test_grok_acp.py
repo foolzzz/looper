@@ -39,7 +39,7 @@ def _command(root: Path, executable: str, prompt: str = "prompt A", *, read_only
              max_turns: int = 0) -> list[str]:
     launch = _launch(executable=executable)
     if read_only:
-        launch = dataclasses.replace(launch, role=AgentType.PLANNER)
+        launch = dataclasses.replace(launch, role=AgentType.PLANNER, use_id="planner")
     return GROK.resident_command(executable, cwd=root, prompt_file=_prompt_file(root, prompt), launch=launch,
                                  max_turns=max_turns)
 

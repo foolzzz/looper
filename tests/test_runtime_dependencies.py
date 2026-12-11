@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OPTIONAL_LAZY_IMPORTS = {
     ("looper/agents/runtimes/api/messages.py", "httpx2"),
     ("looper/agents/runtimes/api/responses.py", "httpx2"),
+    ("looper/agents/browser/playwright_driver.py", "playwright"),
 }
 
 

@@ -406,6 +406,49 @@ def test_the_lease_restarts_only_after_the_bound_while_a_fresh_connection_shows_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("holder, exits", [(9999, True), (None, True), ("hang", False),
+                                           (OSError("connection refused"), False)])
+def test_only_a_positive_fresh_read_ends_the_server_with_75(monkeypatch, tmp_path, holder, exits):
+    async def run():
+        _fast(monkeypatch)
+        events, checks = [], []
+        fence = _fence(monkeypatch, tmp_path, events, kind=None, detached=())
+
+        async def query(*args):
+            await asyncio.sleep(6)  # the lock connection never answers in time
+
+        async def check():
+            checks.append(1)
+            if holder == "hang":
+                await asyncio.sleep(6)
+            if isinstance(holder, Exception):
+                raise holder
+            return holder
+
+        conn = Mock(fetchval=query, close=AsyncMock(), is_closed=Mock(return_value=False),
+                    get_server_pid=Mock(return_value=4242))
+        lease = control.ControlPlaneLease(conn, fence.lost, holder_check=check)
+        fence.lease = lease
+        lease._health_task = asyncio.create_task(lease._health())
+        try:
+            if exits:
+                await _until(lambda: ("exit", 75) in events, limit=3.0)
+                assert lease.loss_kind is control.LossKind.UNCONFIRMED and len(checks) == 1
+            else:
+                await _until(lambda: len(checks) >= 3, limit=3.0)
+                assert lease.state is control.LeaseState.UNCERTAIN and lease.loss_kind is None
+                assert not any(isinstance(event, tuple) and event[0] == "exit" for event in events)
+                assert "spawns fenced" not in events and "database fenced" not in events
+        finally:
+            await lease.release()
+            if fence._ending is not None:
+                await fence._ending
+            if fence._backstop is not None:
+                fence._backstop.cancel()
+
+    asyncio.run(run())
+
+
 def _dead_keeper_dir(root: Path) -> Path:
     directory = root / keeper.RUNS_DIR / "worker-late"
     directory.mkdir(parents=True)

@@ -77,11 +77,18 @@ def test_an_empty_database_reads_as_empty_and_writes_no_switch(monkeypatch: pyte
         assert "管家：空闲；排队 0 条" in text
         assert "任务：没有在跑的" in text
         assert "定时任务：没有待发的" in text
-        assert "等你" not in text and "提醒" not in text
+        assert "提醒" not in text
+        # attention.enabled defaults to on, so waiting is read on an empty database (no pending items).
+        assert sum(kind["count"] for kind in _section(card, "waiting")["kinds"]) == 0
         assert "recent" not in card and "lanes" not in card
         assert _section(card, "tasks")["count"] == 0
         assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key = $1",
                                    status_card.ENABLED_KEY) == 0
+        # Explicitly turning attention off omits the waiting line.
+        await pool.execute("INSERT INTO system_settings (key, value) VALUES ('attention.enabled', 'false')")
+        off_card = await status_card.snapshot(
+            fleet=_Fleet(), task_router=SimpleNamespace(running_planners=lambda: []), worker_pool=None, now=NOW)
+        assert "等你" not in off_card["text"] and "提醒" not in off_card["text"]
 
     run_db(test, monkeypatch)
 

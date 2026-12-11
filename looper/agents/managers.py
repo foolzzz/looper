@@ -27,8 +27,9 @@ from .message import MANAGER_ADDRESS, MessageEnvelope, MessageType, manager_addr
 from .ops.service import ManagerOps, Platform, scope_for
 from .supervisor import RECANCEL_SEC, AgentSupervisor, cancel_tasks
 from .tiers.manager import (
-    STOP_DONE_REPLY, STOP_IDLE_REPLY, STOP_UNSUPPORTED_REPLY, TURNED_OFF_REPLY, ManagerAgent, ManagerConfig,
-    ReplyOutcome, StopResult, default_definition, reply_envelope, stopped_reply,
+    STOP_DONE_REPLY, STOP_IDLE_REPLY, STOP_UNCONFIRMED_REPLY, STOP_UNSUPPORTED_REPLY, TURNED_OFF_REPLY,
+    DeferredStopMark, ManagerAgent, ManagerConfig, ReplyOutcome, StopResult, confirm_stop_marks,
+    default_definition, defer_stop_marks, reply_envelope, stopped_reply,
 )
 from .tiers.turn_token import TurnToken
 from .tiers.manager_session import MAIN_SESSION
@@ -60,6 +61,7 @@ class ChatStopSummary:
     stopping: int = 0
     already_stopping: int = 0
     unsupported: int = 0
+    unconfirmed: int = 0
     failures: list[str] = field(default_factory=list)  # owning Manager ids; details stay in the log
     matched: int = 0  # includes tokens that settled after the snapshot
     managers: int = 0
@@ -72,6 +74,8 @@ def chat_stop_reply(summary: ChatStopSummary) -> str:
     stopped = summary.stopping + summary.already_stopping
     if summary.failures:
         return "未能完整停止当前聊天的回复，部分回复可能仍会继续，请重试。"
+    if summary.unconfirmed:
+        return STOP_UNCONFIRMED_REPLY
     if summary.unsupported:
         if stopped:
             return "已请求停止可中断的回复；部分运行时不能中断，相关回复会照常完成。"
@@ -291,24 +295,40 @@ class ManagerFleet:
                     for agent in self.agents()]
         summary = ChatStopSummary(matched=sum(len(tokens) for _, tokens in snapshot),
                                   managers=sum(bool(tokens) for _, tokens in snapshot))
-        for agent, tokens in snapshot:
-            for token in tokens:
-                try:
-                    result = await agent.stop_turn(token.message_id, via=via)
-                except Exception:
-                    logger.exception("Manager %s could not stop chat turn %s", agent.agent_id, token.message_id)
-                    summary.failures.append(agent.agent_id)
-                    continue
-                if result is StopResult.STOPPING:
+        entries: list[tuple[StopResult, DeferredStopMark | None]] = []
+        with defer_stop_marks() as deferred:
+            for agent, tokens in snapshot:
+                for token in tokens:
+                    before = len(deferred)
+                    try:
+                        result = await agent.stop_turn(token.message_id, via=via)
+                    except Exception:
+                        logger.exception("Manager %s could not stop chat turn %s", agent.agent_id, token.message_id)
+                        summary.failures.append(agent.agent_id)
+                        continue
+                    mark = deferred[-1] if len(deferred) > before else None
+                    entries.append((result, mark))
+        await confirm_stop_marks(deferred)
+        for result, mark in entries:
+            if result is StopResult.STOPPING:
+                if mark is not None and not mark.confirmed:
+                    summary.unconfirmed += 1
+                else:
                     summary.stopping += 1
-                elif result is StopResult.ALREADY_STOPPING:
+            elif result is StopResult.ALREADY_STOPPING:
+                if mark is not None and not mark.confirmed:
+                    summary.unconfirmed += 1
+                else:
                     summary.already_stopping += 1
-                elif result is StopResult.CANNOT_INTERRUPT:
-                    summary.unsupported += 1
+            elif result is StopResult.UNCONFIRMED:
+                summary.unconfirmed += 1
+            elif result is StopResult.CANNOT_INTERRUPT:
+                summary.unsupported += 1
         boundary_log(logger, "chat_stop", channel_id=channel_id, chat_id=chat_id,
                      owners=[agent.agent_id for agent, tokens in snapshot if tokens],
                      stopped=summary.stopping + summary.already_stopping, cannot_interrupt=summary.unsupported,
-                     failed=len(summary.failures), action="stop", outcome="partial" if summary.failures or summary.unsupported else "completed")
+                     failed=len(summary.failures), action="stop",
+                     outcome="partial" if summary.failures or summary.unsupported or summary.unconfirmed else "completed")
         return summary
 
     def binding_report(self) -> dict[str, Any]:
@@ -477,9 +497,12 @@ class ManagerFleet:
                     if stopped and result != "deleted" and agent is not None:
                         # Rollback or a new dependent during drain: replay the interrupted turn before the queue,
                         # without journaling it again or settling any of the user's pending messages.
+                        # Read the journal first: nothing may await between taking the queue and putting it back, or a
+                        # message published meanwhile would jump ahead of the interrupted turn and the older queue.
+                        pending = {envelope.message_id
+                                   for envelope in await self._bus.journal.run_exclusive(self._bus.journal.undelivered)}
                         taken = self._bus.take_queue(manager_id)
                         queued = {envelope.message_id for envelope in taken}
-                        pending = {envelope.message_id for envelope in self._bus.journal.undelivered()}
                         queue = self._bus.get_queue(manager_id)
                         for envelope, _ in agent.stopped_in_flight:
                             if envelope.message_id in pending and envelope.message_id not in queued:
@@ -515,37 +538,38 @@ class ManagerFleet:
                                                  outcome=ReplyOutcome.STOPPED,
                                                  manager_session=agent.stopped_in_flight_sessions.get(
                                                      envelope.message_id, MAIN_SESSION)))
-                bus.settle(envelope.message_id)  # a user message's token ended as stopped
+                await bus.settle(envelope.message_id)  # a user message's token ended as stopped
         await self._deal_with(manager_id, taken)
         self._retiring.discard(manager_id)
         self._drop(manager_id)
 
-    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope]) -> None:
+    async def _deal_with(self, manager_id: str, taken: list[MessageEnvelope], *, defer_notices: bool = False) -> None:
         source = manager_address(manager_id)
         for envelope in taken:
             if envelope.message_type == MessageType.USER_MESSAGE:
                 # No session has taken this queued message: the fleet answers on main.
                 await self._bus.publish(reply_envelope(envelope, TURNED_OFF_REPLY, source,
                                                        manager_session=MAIN_SESSION))
-                self._bus.settle(envelope.message_id)
+                await self._bus.settle(envelope.message_id)
             elif envelope.message_type in _TASK_REPORTS:
                 await self._hand_over(envelope, manager_id)
             elif envelope.message_type == MessageType.COMPLETION_DUE:
-                await self._completion_off(envelope, ("pending",))
+                await self._completion_off(envelope, ("pending",), defer_notice=defer_notices)
             else:
-                self._bus.settle(envelope.message_id)
+                await self._bus.settle(envelope.message_id)
 
-    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str]) -> None:
+    async def _completion_off(self, envelope: MessageEnvelope, states: Sequence[str], *,
+                              defer_notice: bool = False) -> None:
         """A Manager that no longer runs cannot tell its chats that their tasks ended: their notices go instead
         (``completion_events``, reason ``manager_off``), and only then is the wake-up settled."""
         target = completion_events.Target.from_payload(envelope.payload)
         if target is not None:
             try:
                 await completion_events.fall_back(self._bus, manager_address(target.manager_id), target=target,
-                                                  reason="manager_off", states=states)
+                                                  reason="manager_off", states=states, defer_notice=defer_notice)
             except Exception:
                 logger.exception("could not send the notices of %s's completion events", target.manager_id)
-        self._bus.settle(envelope.message_id)
+        await self._bus.settle(envelope.message_id)
 
     async def _hand_over(self, envelope: MessageEnvelope, manager_id: str | None = None) -> None:
         """Pass a task's report to the default Manager (a new message), and only then settle the original: a crash
@@ -555,7 +579,7 @@ class ManagerFleet:
             source=envelope.source, target=MANAGER_ADDRESS, message_type=envelope.message_type,
             payload=envelope.payload, correlation_id=envelope.correlation_id,
             metadata={**envelope.metadata, "handed_over_from": origin}))
-        self._bus.settle(envelope.message_id)
+        await self._bus.settle(envelope.message_id)
 
     async def sweep(self) -> None:
         """After the supervisor started: deal with what the bus replayed to a Manager that does not run (turned
@@ -572,4 +596,5 @@ class ManagerFleet:
                 continue
             logger.warning("Manager %s does not run; dealing with its %d queued message(s)", manager_id,
                            self._bus.pending_count(manager_id))
-            await self._deal_with(manager_id, self._bus.take_queue(manager_id))
+            # The completion service will deliver any notices once the startup gate opens.
+            await self._deal_with(manager_id, self._bus.take_queue(manager_id), defer_notices=True)

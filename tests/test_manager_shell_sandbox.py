@@ -47,7 +47,7 @@ def _box(tmp_path: Path, **changes) -> sandbox.ShellSandbox:
 
 
 def _launch(**fields) -> Launch:
-    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields)
+    return Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.MANAGER, **fields, use_id="manager")
 
 
 # --- default off ---
@@ -72,7 +72,7 @@ def test_default_manager_command_matches_main(monkeypatch, agent_db):
     command = [argument.replace(root, "<runtime-root>") for argument in answer["argv"]]
     digest = hashlib.sha256(json.dumps(command, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     # The digest main's Manager command has with this fixture (tests/test_delivery_guard_default_off.py).
-    assert digest == "7edb2cf2ddfca62297eed3bb2831b8800c19478ef4c63ead868a3c480b1e8206"
+    assert digest == "f7393f13e7c80433aefc0343716a2cfad6b7723374b8a95336f36d56f2c82578"
 
 
 def test_a_launch_without_a_sandbox_adds_nothing(tmp_path):
@@ -848,10 +848,11 @@ EXPECTED_AUTO_LOAD = {
     "dsh": (("AGENTS.md", "CLAUDE.md", ".mcp.json"), (".dsh",)),
     "coco": (("AGENTS.md", "CLAUDE.md"), (".coco", ".trae")),
     "acp": (("AGENTS.md", "CLAUDE.md"), ()),
+    "agy": (("AGENTS.md",), (".agents",)),
 }
 
 
-def test_the_table_has_one_row_per_runtime_that_can_run_a_manager():
+def test_the_table_has_one_row_per_runtime_that_loads_workspace_configuration():
     from looper.agents.runtimes import ADAPTERS
 
     # ``api`` calls a model API and has no project directory to load from.

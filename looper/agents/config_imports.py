@@ -32,7 +32,7 @@ from ..db.channel_configs import BUILTIN_CHANNEL_IDS
 from . import chat_settings, config_transfer, persona, scheduler_settings
 from .config_transfer import ConfigFileError
 from .library import LIBRARY_MAX_BYTES
-from .ops import ErrorCode, OpError, client_stopgap
+from .ops import ErrorCode, OpError, client_policy
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ _READ_TIMEOUT_SECONDS = 30.0
 _LABEL = "the uploaded file"
 # The file's own description, shown with the preview: a short string each, from the file's head.
 _ABOUT_FIELDS = ("format", "looper_version", "exported_at", "secrets")
+_LADDER_PROJECT_FIELDS = ("ladder", "ladder_strong_profile", "ladder_repeat")
 
 
 class ImportNotFound(LookupError):
@@ -83,7 +84,7 @@ async def authorize(data: dict[str, Any], policy: Literal["client", "operator"] 
                                   "set to off or observe, then enable enforce through cost_guard.update "
                                   "with operator confirmation.")
         return data
-    if (refused := client_stopgap.import_refusal(data)) is not None:
+    if (refused := client_policy.import_refusal(data)) is not None:  # every section is the operator's
         raise OpError(ErrorCode.FORBIDDEN, refused)
     settings = data.get("settings", {})
     if any(isinstance(entry, dict) and entry.get("role") == "outbound_check"
@@ -106,6 +107,11 @@ async def authorize(data: dict[str, Any], policy: Literal["client", "operator"] 
     if any(isinstance(project, dict) and isinstance(project.get("execution"), dict)
            and "memory_closeout" in project["execution"] for project in data.get("projects", [])):
         raise OpError(ErrorCode.FORBIDDEN, "Memory closeout requires operator identity; "
+                      "upload this configuration with an operator token")
+    if any(isinstance(project, dict) and isinstance(project.get("execution"), dict)
+           and any(key in project["execution"] for key in _LADDER_PROJECT_FIELDS)
+           for project in data.get("projects", [])):
+        raise OpError(ErrorCode.FORBIDDEN, "Escalation ladder settings require operator identity; "
                       "upload this configuration with an operator token")
     if data.get("settings", {}).get("chat"):
         raise OpError(ErrorCode.FORBIDDEN, "Chat settings require operator identity; "
@@ -152,6 +158,9 @@ async def _run(data: dict[str, Any], *, apply: bool, client: bool = False) -> co
         await scheduler_settings.load()  # a minimum interval in the file applies at once
         await persona.load()  # the default Manager's persona applies at once
         await chat_settings.load()
+        from . import task_conversations_settings
+
+        await task_conversations_settings.load()
         if "manager_lanes" in data.get("settings", {}):
             from . import lanes_settings
 

@@ -126,16 +126,23 @@ async def _read(call: Call) -> dict[str, Any]:
         channel = task_notice.notify_channel(call.turn.channel_id)
         if channel is not None:
             router = getattr(call.platform, "task_router", None)
+            base = getattr(router, "_dashboard_url", "") or ""
             result = task_notice.notice_text(row["id"], row["title"] or row["id"], row["status"],
-                row["error"] if row["status"] == "failed" else row["result_summary"], channel=channel, group=call.turn.group,
-                dashboard_url=getattr(router, "_dashboard_url", ""))
+                row["error"] if row["status"] == "failed" else row["result_summary"], channel=channel,
+                group=call.turn.group, dashboard_url=base)
+            # Rebuilt fallback text is returned when the latest matching event has no reusable
+            # notice text, so annotate it too.
+            result = await task_notice.annotate_long_result(
+                result, row["id"], expected_run_no=row["run_no"],
+                link=task_notice.chat_fact_link(base, row["id"], channel, group=call.turn.group))
             # Completion events retain the exact code notice, including evidence and
             # delivery details. Read only a notice addressed to this same chat.
             recorded = await pool.fetchval(
                 "SELECT fallback FROM manager_events WHERE task_id=$1 AND manager_id=$2 "
                 "AND channel_id=$3 AND target_kind=$4 AND (chat=$5 OR payload->>'chat_id'=$5) "
+                "AND (payload->>'run_no' = $6::text OR ($6::text = '1' AND NOT (payload ? 'run_no'))) "
                 "ORDER BY id DESC LIMIT 1", row["id"], call.manager_id, call.turn.channel_id,
-                "group" if call.turn.group else "dm", call.turn.chat)
+                "group" if call.turn.group else "dm", call.turn.chat, str(row["run_no"]))
             for item in json.loads(recorded) if isinstance(recorded, str) else (recorded or []):
                 notice = item.get("notice") if item.get("via") == "notice" else None
                 if isinstance(notice, Mapping) and isinstance(notice.get("text"), str):
