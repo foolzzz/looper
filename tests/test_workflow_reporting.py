@@ -348,10 +348,12 @@ def test_telegram_delivery_record_plain_text_fallback_has_no_escaping():
                        delivery_summary=summary)
     sent = []
 
+    from telegram.error import BadRequest
+
     async def send_message(**kwargs):
         sent.append(kwargs)
         if 'parse_mode' in kwargs:
-            raise ValueError('MarkdownV2 parse failure')
+            raise BadRequest('MarkdownV2 parse failure')
         return SimpleNamespace(message_id=1)
 
     async def run():

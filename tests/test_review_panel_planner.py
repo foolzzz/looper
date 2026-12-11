@@ -956,10 +956,10 @@ def test_continue_at_cap_keeps_the_original_panel_snapshot(
         assert (await h.finished()).payload["fail_kind"] == "task_budget"
         await h.planner.stop()
         project["task_budget_usd"] = 2
-        agent_db.store.tasks["t1"] = {"requirement": "build", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build", "work_dir": str(h.work_dir), "run_no": 1}
         h.statuses.clear()
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(source=TASK_ROUTER_ADDRESS,
             target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
             payload={"restart": "at_cap", "project_id": "proj-1"}))

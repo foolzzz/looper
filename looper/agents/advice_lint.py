@@ -71,6 +71,15 @@ _PATHS = re.compile(
     r"(?<![\w.~:/\\-])/(?:[\w.@%+-]+/)+[\w.@%+-]*"
     r"|(?<![\w.~/-])~[\w.-]*/[^\s\"'`)]*"
     r"|(?<![\w])[A-Za-z]:\\[^\s\"'`)]*|(?<![\w\\])\\\\[\w.-]+\\[^\s\"'`)]*")
+# HTTP endpoint routes like `POST /api/v1/tasks` or `GET /v1/users/{id}/roles` are API paths, not host paths,
+# unless their first segment is an OS filesystem root or they contain parent-directory traversal (`..`).
+# Stop before query strings (`?`), fragments (`#`), and backslashes (`\`) so embedded local paths are still checked.
+_HTTP_ROUTE = re.compile(r"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+(/[^\s\"'`),;?#\\]+)")
+_HOST_ROOTS = frozenset({
+    "applications", "bin", "boot", "cygdrive", "dev", "etc", "home", "lib", "lib64",
+    "library", "media", "mnt", "opt", "private", "proc", "root", "run", "sbin",
+    "srv", "sys", "system", "tmp", "users", "usr", "var", "volumes",
+})
 _URLS = re.compile(r"\b[a-z][a-z0-9+.-]{0,31}://[^\s\"'`)]+|\bwww\.[^\s\"'`)]+"
                    r"|\b(?:data|mailto|urn|javascript|blob|tel|sms|magnet|cid|mid|news|sips?|xmpp|about):"
                    r"[^\s\"'`)]+", re.IGNORECASE)
@@ -108,15 +117,24 @@ class Hit:
     field: str
     start: int
     end: int
+    line: int | None = None
+    column: int | None = None
 
     def view(self) -> dict[str, object]:
-        return {"stage": "code", "category": self.category, "field": self.field, "start": self.start, "end": self.end}
+        data: dict[str, object] = {
+            "stage": "code", "category": self.category, "field": self.field, "start": self.start, "end": self.end,
+        }
+        if self.line is not None and self.column is not None:
+            data["line"] = self.line
+            data["column"] = self.column
+        return data
 
 
 _HOW = {
     "secret": "looks like a key, token or registered secret; remove it",
     "binding": "names what one of your aliases stands for; use the alias",
-    "local_path": "looks like a local path; name what the file does instead",
+    "local_path": "looks like a local path; name what the file does instead "
+                  "(for HTTP routes, include the HTTP method such as GET /api/...)",
     "url": "is a URL or an internal host name; describe what is there instead",
     "identity": "looks like an address, a person or an id; replace it with a role name",
     "raw_log": "is a raw log or stack trace; keep the exception type and the few relevant lines, without "
@@ -127,6 +145,20 @@ _HOW = {
 }
 
 
+def _line_col(text: str, offset: int) -> tuple[int, int]:
+    pos = max(0, min(offset, len(text)))
+    line = text.count("\n", 0, pos) + 1
+    last_nl = text.rfind("\n", 0, pos)
+    return line, pos - last_nl
+
+
+def _hit_location(hit: Hit) -> str:
+    span = f"{hit.start}–{hit.end}"
+    if hit.line is not None and hit.column is not None:
+        return f"{span} [line {hit.line}, col {hit.column}]"
+    return span
+
+
 def describe(hits: Iterable[Hit]) -> list[str]:
     """What to fix for each field and category hit, with positions and never what was matched."""
     grouped: dict[tuple[str, str], list[Hit]] = {}
@@ -134,7 +166,7 @@ def describe(hits: Iterable[Hit]) -> list[str]:
         grouped.setdefault((hit.field, hit.category), []).append(hit)
     lines = []
     for (field, category), found in grouped.items():
-        where = ", ".join(f"{h.start}–{h.end}" for h in found[:5]) + (" …" if len(found) > 5 else "")
+        where = ", ".join(_hit_location(h) for h in found[:5]) + (" …" if len(found) > 5 else "")
         what = "the request as a whole" if field == "*" else f"{field} (characters {where})"
         lines.append(f"{what} {_HOW[category]}")
     return lines
@@ -220,6 +252,31 @@ def _found(pattern: re.Pattern[str], views: Sequence[_View]) -> list[tuple[int, 
     return [view.span(m.start(), m.end()) for view in views for m in pattern.finditer(view.text) if m.end() > m.start()]
 
 
+def _http_route_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of URI routes preceded by an HTTP method, excluding OS roots and `..` traversals."""
+    spans = []
+    for m in _HTTP_ROUTE.finditer(text):
+        route = m.group(1)
+        segments = route.split("/")[1:]
+        root = segments[0].lower() if segments else ""
+        if root and root not in _HOST_ROOTS and ".." not in segments:
+            spans.append(m.span(1))
+    return spans
+
+
+def _paths(views: Sequence[_View]) -> list[tuple[int, int]]:
+    spans = []
+    for view in views:
+        exempt = _http_route_spans(view.text)
+        for m in _PATHS.finditer(view.text):
+            if m.end() <= m.start():
+                continue
+            if any(start <= m.start() and m.end() <= end for start, end in exempt):
+                continue
+            spans.append(view.span(m.start(), m.end()))
+    return spans
+
+
 def _ip6(views: Sequence[_View]) -> list[tuple[int, int]]:
     spans = []
     for view in views:
@@ -284,12 +341,13 @@ def lint(request: AdviceRequest, *, bindings: Sequence[Binding] = (), material: 
             for start, end in sorted(set(spans)):
                 if not any(s < end and start < e for s, e in taken):  # one category per span
                     taken.append((start, end))
-                    hits.append(Hit(category, field, start, end))
+                    line, col = _line_col(text, start)
+                    hits.append(Hit(category, field, start, end, line, col))
 
         views = _views(text)
         add("secret", _found(_SECRETS, views) + _literal(secret_values, views))
         add("binding", _literal((b.refers_to for b in bindings), views))
-        add("local_path", _found(_PATHS, views) + _literal(local_paths, views))
+        add("local_path", _paths(views) + _literal(local_paths, views))
         add("url", _found(_URLS, views) + _domains(domains, views))
         add("identity", _found(_EMAIL, views) + _found(_IP, views) + _ip6(views) + _found(_UUID, views)
             + _found(_HEX_ID, views) + _literal(ids, views))

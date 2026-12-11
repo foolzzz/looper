@@ -14,6 +14,7 @@ enters it on the dashboard.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import Awaitable, Iterable, Mapping, Sequence
@@ -859,7 +860,7 @@ async def _costs(call: Call) -> dict[str, Any]:
 # --- looper_config_export ---
 
 EXPORT_DIR = "exports"
-EXPORT_NOTE = ("The file uses looper-config/v4 and includes scenario Manager definitions and task templates "
+EXPORT_NOTE = ("The file uses looper-config/v5 and includes scenario Manager definitions and task templates "
                "when any exist. Secret values are placeholders: `loopercli config export <file> --include-secrets` includes them. "
                "Import with `loopercli config import <file>` (preview), then `loopercli config import --apply "
                "<import_id>` and `loopercli confirm <confirmation_id>`, or the dashboard's "
@@ -875,7 +876,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
     if call.platform.runtime_root is None:
         raise OpError(ErrorCode.UNAVAILABLE, "this server has no runtime directory to write the file into")
     folder = Path(call.platform.runtime_root) / EXPORT_DIR
-    folder.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
     path = folder / f"looper-config-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}.json"
     include_projects = bool(call.arguments.get("include_projects"))
     async with get_pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
@@ -887,7 +888,7 @@ async def _config_export(call: Call) -> dict[str, Any]:
 # --- The tools ---
 
 _PROJECT = {"type": "string", "minLength": 1, "description": "The project's name."}
-_ROLES = {"type": "array", "description": "Of manager (global only), planner, worker, reviewer; default all."}
+_ROLES = {"type": "array", "items": {"type": "string"}, "description": "Of manager (global only), planner, worker, reviewer; default all."}
 
 _PROTOCOL = {"type": "string", "enum": [p.value for p in ApiProtocol]}
 _PROVIDER_ENDPOINT = {
@@ -977,7 +978,7 @@ TOOLS: tuple[Tool, ...] = (
                 "action": {"type": "string", "enum": ["list", "register", "update"]},
                 "provider": {"type": "string", "minLength": 1, "description": "Account id or name (update)."},
                 "name": {"type": "string", "minLength": 1},
-                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v.value != "acp-command"]},
+                "vendor_type": {"type": "string", "enum": [v.value for v in VendorType if v not in (VendorType.ACP_COMMAND, VendorType.AGY_LOGIN)]},
                 # Structured arrays are checked by the shared HTTP registry, beyond check_arguments' subset.
                 "endpoints": {"oneOf": [{"type": "array", "items": _PROVIDER_ENDPOINT}]},
                 "env": {"oneOf": [{"type": "array", "items": {
@@ -1031,7 +1032,7 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         name="looper_config_export",
-        description="Export looper-config/v4 (profiles, providers, settings, channels, skills, MCP, and scenario "
+        description="Export looper-config/v5 (profiles, providers, settings, channels, skills, MCP, and scenario "
                     "Manager definitions and task templates when any exist) to a file on "
                     "this machine, never with secrets; include_projects adds each project and its schedules.",
         schema={"type": "object", "additionalProperties": False,

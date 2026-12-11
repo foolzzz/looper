@@ -6,15 +6,23 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import pkgutil
+import subprocess
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from looper.agents.action_levels import ActionLevel, highest
+from looper.agents.claude_code_mcp import TOOLS as CLAUDE_CODE_TOOLS
+from looper.agents.memory_model import Kind
 from looper.agents.ops import Tool, Turn
 from looper.agents.ops import levels as tool_levels
+from looper.agents.ops.memory_propose import _tool_for
+from looper.agents.ops.tasks import task_create_tool
+from tests.dsh_runner_support import require_node
 
 INSIDE, OPERATOR, ORIGIN, MACHINE, EXTERNAL, UNKNOWN = (ActionLevel.INSIDE, ActionLevel.OPERATOR, ActionLevel.ORIGIN,
                                                         ActionLevel.MACHINE, ActionLevel.EXTERNAL, ActionLevel.UNKNOWN)
@@ -39,6 +47,7 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
     "looper_reminder_list": INSIDE, "looper_reminder_create": OPERATOR, "looper_reminder_cancel": OPERATOR,
     "looper_task_pipeline": INSIDE, "looper_gates": "args",
     "looper_task_profiles": INSIDE, "looper_task_roles": INSIDE, "looper_task_profile_set": INSIDE,
+    "looper_task_advisor_init": INSIDE,
     "looper_task_role_set": INSIDE, "looper_task_concurrency": ORIGIN,
     "looper_room_roster": INSIDE, "looper_room_post": INSIDE, "looper_room_inbox": INSIDE, "looper_room_read": INSIDE,
     "looper_room_watch": INSIDE,
@@ -47,18 +56,76 @@ RFC_TABLE: dict[str, ActionLevel | str] = {
 }
 
 
-def _every_tool() -> dict[str, Tool]:
-    """Every tool any agent of Looper is given: each ``Tool`` the ops modules hold, alone or in a tuple."""
+def _declared_tools() -> Iterator[Tool]:
+    """Each tool declaration the ops modules hold, including variants with the same name."""
     import looper.agents.ops as ops
 
-    found: dict[str, Tool] = {}
     for info in pkgutil.iter_modules(ops.__path__):
         module = importlib.import_module(f"{ops.__name__}.{info.name}")
         for value in vars(module).values():
             for tool in value if isinstance(value, (tuple, list)) else (value,):
                 if isinstance(tool, Tool):
-                    found.setdefault(tool.name, tool)
+                    yield tool
+
+
+def _every_tool() -> dict[str, Tool]:
+    found: dict[str, Tool] = {}
+    for tool in _declared_tools():
+        found.setdefault(tool.name, tool)
     return found
+
+
+def _arrays_without_items(node: Any, path: str = "$") -> Iterator[str]:
+    if isinstance(node, Mapping):
+        kind = node.get("type")
+        if (kind == "array" or isinstance(kind, list) and "array" in kind) and "items" not in node:
+            yield path
+        for key, value in node.items():
+            yield from _arrays_without_items(value, f"{path}[{json.dumps(key)}]")
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _arrays_without_items(value, f"{path}[{index}]")
+
+
+def _assert_tool_arrays_declare_items(tools: Iterator[tuple[str, Mapping[str, Any]]]) -> None:
+    missing = {
+        f"{name} {path}"
+        for name, schema in tools
+        for path in _arrays_without_items(schema)
+    }
+    assert not missing, "Array schemas missing items:\n" + "\n".join(sorted(missing))
+
+
+def _model_tool_schemas() -> Iterator[tuple[str, Mapping[str, Any]]]:
+    yield from ((tool["name"], tool["inputSchema"]) for tool in CLAUDE_CODE_TOOLS)
+    task_create = task_create_tool(("example-template",), ("example-workflow",))
+    memory_propose = _tool_for(tuple(kind.value for kind in Kind), from_lead=True)
+    for tool in (*_declared_tools(), task_create, memory_propose):
+        listing = tool.listing()
+        yield listing["name"], listing["inputSchema"]
+
+
+def test_model_tool_arrays_declare_items() -> None:
+    _assert_tool_arrays_declare_items(_model_tool_schemas())
+
+
+def test_dsh_bash_tool_arrays_declare_items(tmp_path: Path) -> None:
+    node = require_node()
+    registered = subprocess.run(
+        [node, "--input-type=module", "-e", """
+import { apply } from './looper/agents/runtimes/dsh_plugins/bash/index.js';
+import { registerBash } from './runners/dsh/src/exec.ts';
+
+const tools = { register: ({name, parameters}) => console.log(JSON.stringify([name, parameters])) };
+apply({tools, effect() {}}, {cwd: process.argv[1], envNames: [], defaultTimeoutS: 1, maxTimeoutS: 1});
+registerBash({builtin: ['bash'], agentCtx: {tools}});
+""", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=10,
+    )
+    assert registered.returncode == 0, registered.stderr
+    schemas = [json.loads(line) for line in registered.stdout.splitlines()]
+    assert len(schemas) == 2
+    _assert_tool_arrays_declare_items(iter(schemas))
 
 
 def test_every_tool_of_every_agent_declares_its_level_and_the_table_is_the_rfcs() -> None:
@@ -221,8 +288,11 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "message_collection.update": INSIDE,  # stores configuration without reading an account
     "message_collection.mode_update": INSIDE,  # changes Looper's ingestion state
     "message_collection.run_now": MACHINE,  # starts a local read-only collector CLI
+    "tasks.body_resend": EXTERNAL,  # re-sends missing body parts to the task's origin chat
     "tasks.changes": MACHINE,  # reads a local task repository with read-only git commands
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
+    "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
+    "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
 }
 
 

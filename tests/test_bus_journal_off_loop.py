@@ -394,18 +394,39 @@ def test_a_batched_mark_is_one_write_and_idempotent_per_id(tmp_path: Path) -> No
     assert [e.message_id for e in journal.undelivered()] == [third.message_id]
 
 
-def test_a_mark_taken_without_waiting_is_written_before_shutdown_returns(tmp_path: Path) -> None:
-    """The stop path cannot yield, so it hands its marks over and moves on; shutdown still waits for them."""
+def test_a_mark_taken_without_waiting_is_written_before_shutdown_returns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write-through settlement does not report delivered before ``delivered.txt`` flushes; once flushed a fresh
+    journal reads the mark, and shutdown waits for an in-flight batch."""
     async def run() -> None:
         bus = MessageBus(tmp_path)
         first, second = _user(), _user()
         bus.journal.append(first)
         bus.journal.append(second)
-        bus.settle_soon([first.message_id])  # no await: counted at once, nothing is on disk yet
-        assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
-        assert not (tmp_path / ".local" / "agent-bus" / "delivered.txt").exists()
+        entered = threading.Event()
+        release = threading.Event()
+        real = MessageJournal.mark_delivered_many
+
+        def held(self: MessageJournal, ids: Any) -> None:
+            entered.set()
+            assert release.wait(5)
+            real(self, ids)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered_many", held)
+        settlement = bus.settle_soon([first.message_id])
+        assert settlement is not None
+        await asyncio.to_thread(entered.wait, 5)
+        assert not settlement.done and not settlement.ok
+        assert [e.message_id for e in bus.journal.undelivered()] == [first.message_id, second.message_id]
+        assert [e.message_id for e in MessageJournal(tmp_path / ".local" / "agent-bus").undelivered()] == [
+            first.message_id, second.message_id]
+        release.set()
+        assert await settlement is True
+        assert settlement.done and settlement.ok
+        assert [e.message_id for e in MessageJournal(tmp_path / ".local" / "agent-bus").undelivered()] == [
+            second.message_id]
         await bus.shutdown()
-        assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]
+        assert [e.message_id for e in MessageJournal(tmp_path / ".local" / "agent-bus").undelivered()] == [
+            second.message_id]
 
     _run(run())
 
@@ -454,7 +475,7 @@ def test_wait_for_delivered_returns_after_every_queued_mark(tmp_path: Path, monk
             bus.settle_soon([first.message_id])  # stop path: not awaited
             handled = asyncio.ensure_future(bus.settle_handled(second))
             await asyncio.to_thread(entered.wait, 5)
-            assert [e.message_id for e in bus.journal.undelivered()] == [second.message_id]  # in-memory note only
+            assert [e.message_id for e in bus.journal.undelivered()] == [first.message_id, second.message_id]  # not flushed yet
             barrier = asyncio.ensure_future(bus.wait_for_delivered())
             await asyncio.sleep(0.2)
             assert not barrier.done()  # the held writes have not run yet
@@ -498,5 +519,292 @@ def test_a_queued_mark_lands_on_disk_before_shutdown_returns(tmp_path: Path) -> 
             monkey.undo()
         restarted = MessageJournal(tmp_path / ".local" / "agent-bus")
         assert [e.message_id for e in restarted.undelivered()] == [second.message_id]
+
+    _run(run())
+
+
+def test_write_through_settlement_failure_keeps_state_until_shutdown_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed marker append reports False, keeps reply progress intact, and retries on graceful shutdown."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        first, second = _user(), _user()
+        await bus.publish(first)
+        await bus.publish(second)
+        bus.note_send_returned(first.message_id)
+        bus.note_reply_part(first.message_id, "text")
+        bus.note_reply_part_stage(first.message_id, "card:0", "in_flight")
+        calls = 0
+        real = MessageJournal.mark_delivered_many
+
+        def fail_once(self: MessageJournal, ids: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("synthetic write failure")
+            real(self, ids)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered_many", fail_once)
+        settlement = bus.settle_soon([first.message_id])
+        assert await settlement is False
+        assert settlement.done and not settlement.ok
+        assert first.message_id not in bus.journal._delivered
+        assert first.message_id in bus._send_returned
+        assert bus._reply_parts.get(first.message_id) == {"text"}
+        assert bus._reply_part_stages.get(first.message_id) == {"card:0": "in_flight"}
+        assert [e.message_id for e in MessageJournal(tmp_path / ".local" / "agent-bus").undelivered()] == [
+            first.message_id, second.message_id]
+        await bus.shutdown()
+        assert calls == 2
+        assert [e.message_id for e in MessageJournal(tmp_path / ".local" / "agent-bus").undelivered()] == [
+            second.message_id]
+
+    _run(run())
+
+
+def test_write_through_settlement_empty_batch_does_no_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def fail_if_called(self: MessageJournal, ids: Any) -> None:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("empty batch must not touch the journal")
+
+    monkeypatch.setattr(MessageJournal, "mark_delivered_many", fail_if_called)
+
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        ran: list[str] = []
+        asyncio.get_running_loop().call_soon(ran.append, "other")
+        settlement = bus.settle_soon([])
+        assert settlement.done and settlement.ok
+        assert await settlement is True
+        assert ran == []  # no hop to the pool
+        assert not (tmp_path / ".local" / "agent-bus" / "delivered.txt").exists()
+        await bus.shutdown()
+
+    _run(run())
+    assert calls == 0
+
+
+def test_write_through_settlement_survives_caller_cancel_and_races_compact_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the awaiting caller before the path lock is acquired still flushes after an in-flight compact."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        first, second = _user(), _user()
+        bus.journal.append(first)
+        bus.journal.append(second)
+        bus.journal.transition()
+        compacting = asyncio.Event()
+        release = threading.Event()
+        real_replace = bus.journal._replace
+        loop = asyncio.get_running_loop()
+
+        def paused_replace(path: Path, text: str) -> None:
+            loop.call_soon_threadsafe(compacting.set)
+            assert release.wait(5)
+            real_replace(path, text)
+
+        monkeypatch.setattr(bus.journal, "_replace", paused_replace)
+        compact_task = asyncio.create_task(bus.journal.run_exclusive(bus.journal.compact))
+        await compacting.wait()
+        settlement = bus.settle_soon([first.message_id])
+        waiter = asyncio.create_task(settlement.wait())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await compact_task
+        assert await settlement is True
+        restarted = MessageJournal(tmp_path / ".local" / "agent-bus")
+        assert [e.message_id for e in restarted.undelivered()] == [second.message_id]
+        await bus.shutdown()
+
+    _run(run())
+
+
+@pytest.mark.parametrize("phase", ["after_marker_on_disk", "before_marker_on_disk"])
+def test_sigkill_around_write_through_marker_decides_replay(tmp_path: Path, phase: str) -> None:
+    """A real SIGKILL after the marker is flushed suppresses replay; before flush, replay happens as today."""
+    import signal
+    import subprocess
+    import sys
+
+    ready = tmp_path / "ready.txt"
+    child_code = """
+import asyncio, pathlib, sys, threading
+from looper.agents.bus import MessageBus, MessageJournal
+from looper.agents.message import MANAGER_ADDRESS, MessageEnvelope, MessageType, channel_address
+
+root = pathlib.Path(sys.argv[1])
+ready = pathlib.Path(sys.argv[2])
+phase = sys.argv[3]
+
+async def main() -> None:
+    bus = MessageBus(root)
+    await bus.start()
+    env = MessageEnvelope.create(
+        source=MANAGER_ADDRESS,
+        target=channel_address("web"),
+        message_type=MessageType.AGENT_REPLY,
+        payload={"text": "sigkill-probe"},
+    )
+    await bus.publish(env)
+    if phase == "after_marker_on_disk":
+        assert await bus.settle_soon([env.message_id]) is True
+        ready.write_text(env.message_id, encoding="utf-8")
+        await asyncio.Event().wait()
+    else:
+        entered = threading.Event()
+        hold = threading.Event()
+        real = MessageJournal.mark_delivered_many
+        def blocked(self, ids):
+            entered.set()
+            hold.wait(30)
+            real(self, ids)
+        MessageJournal.mark_delivered_many = blocked
+        bus.settle_soon([env.message_id])
+        await asyncio.to_thread(entered.wait, 5)
+        ready.write_text(env.message_id, encoding="utf-8")
+        await asyncio.Event().wait()
+
+asyncio.run(main())
+"""
+    proc = subprocess.Popen([sys.executable, "-c", child_code, str(tmp_path), str(ready), phase])
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready.exists() or not ready.read_text(encoding="utf-8"):
+            assert proc.poll() is None, f"child exited early with code {proc.returncode}"
+            assert time.monotonic() < deadline, "timed out waiting for child barrier"
+            time.sleep(0.01)
+        message_id = ready.read_text(encoding="utf-8").strip()
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    async def verify() -> list[str]:
+        restarted = MessageBus(tmp_path)
+        await restarted.start()
+        replayed = [env.message_id for env in restarted.take_queue("channel-web")]
+        await restarted.shutdown()
+        return replayed
+
+    replayed = asyncio.run(verify())
+    if phase == "after_marker_on_disk":
+        assert replayed == []
+    else:
+        assert replayed == [message_id]
+
+
+def test_shutdown_waits_for_cancelled_delivered_write_even_without_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bus that was never started still drains in-flight delivered marks before shutdown returns,
+    so temporary directory cleanup cannot race a late write into agent-bus/."""
+    import shutil
+
+    async def run() -> None:
+        root = tmp_path / "ephemeral"
+        root.mkdir()
+        bus = MessageBus(root)
+        envelope = _user()
+        await bus.publish(envelope)
+        entered = threading.Event()
+        release = threading.Event()
+        real = MessageJournal.mark_delivered
+
+        def held(self: MessageJournal, message_id: str) -> None:
+            entered.set()
+            release.wait(5)
+            real(self, message_id)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered", held)
+        marking = asyncio.create_task(bus.settle_handled(envelope))
+        await asyncio.to_thread(entered.wait, 5)
+        marking.cancel()
+        await asyncio.gather(marking, return_exceptions=True)
+
+        shutdown = asyncio.create_task(bus.shutdown())
+        await asyncio.sleep(0.1)
+        assert not shutdown.done()
+        release.set()
+        await shutdown
+        shutil.rmtree(root)
+        assert not root.exists()
+
+    _run(run())
+
+
+def test_wait_for_delivered_and_shutdown_do_not_livelock_on_done_settling_task(tmp_path: Path) -> None:
+    """An already-done task still in ``_settling`` before its done-callback runs must not spin the loop."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        first, second = _user(), _user()
+        await bus.publish(first)
+        await bus.publish(second)
+
+        first_settlement = bus.settle_soon([first.message_id])
+        assert await first_settlement is True
+        first_task = first_settlement._task
+        assert first_task is not None and first_task.done()
+        # Same-tick state: task finished before loop.call_soon ran its _settling.discard callback.
+        bus._settling.add(first_task)
+        asyncio.get_running_loop().call_soon(bus._settling.discard, first_task)
+        assert first_task in bus._settling and first_task.done()
+        async with asyncio.timeout(1.0):
+            await bus.wait_for_delivered()
+        assert first_task not in bus._settling
+
+        second_settlement = bus.settle_soon([second.message_id])
+        assert await second_settlement is True
+        second_task = second_settlement._task
+        assert second_task is not None and second_task.done()
+        bus._settling.add(second_task)
+        asyncio.get_running_loop().call_soon(bus._settling.discard, second_task)
+        assert second_task in bus._settling and second_task.done()
+        async with asyncio.timeout(1.0):
+            await bus.shutdown()
+        assert second_task not in bus._settling
+        assert MessageJournal(tmp_path / ".local" / "agent-bus").undelivered() == []
+
+    _run(run())
+
+
+def test_cancelling_wait_for_delivered_does_not_cancel_inflight_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a caller of ``wait_for_delivered`` shields bus-owned settlement writes."""
+    async def run() -> None:
+        bus = MessageBus(tmp_path)
+        await bus.start()
+        envelope = _user()
+        await bus.publish(envelope)
+        entered = threading.Event()
+        release = threading.Event()
+        real = MessageJournal.mark_delivered_many
+
+        def held(self: MessageJournal, ids: Any) -> None:
+            entered.set()
+            assert release.wait(5)
+            real(self, ids)
+
+        monkeypatch.setattr(MessageJournal, "mark_delivered_many", held)
+        settlement = bus.settle_soon([envelope.message_id])
+        waiter = asyncio.create_task(bus.wait_for_delivered())
+        await asyncio.to_thread(entered.wait, 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        assert await settlement is True
+        assert _delivered_lines(tmp_path) == [envelope.message_id]
+        await bus.shutdown()
 
     _run(run())

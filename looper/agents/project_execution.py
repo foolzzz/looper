@@ -465,7 +465,26 @@ class ProjectExecution:
         if (raw_profile := (row or {}).get("ladder_strong_profile")) is not None:
             values["ladder_strong_profile"] = ladder_strong_profile(raw_profile)
         values["subagents_on"] = (row or {}).get("subagents") == "on"
-        return cls(**values)
+        execution = cls(**values)
+        # A row read for a research task (``db.projects.get_task_project``) carries the task's marker.
+        return execution.researched() if (row or {}).get("task_research") else execution
+
+    def researched(self) -> ProjectExecution:
+        """The settings of a research task's agents: no agent room, knowledge vault, advisor, explorers, lessons,
+        operator notes, roles, wait commands, acceptance checks or step worktrees, whatever the project says (a
+        research task only reads and reports, in the checkout it was given)."""
+        return replace(self, agent_room=AgentRoom.OFF, vault=VaultMode.OFF, advisor=AdvisorMode.OFF,
+                       subagents=SubagentsMode.OFF, subagents_on=False, distill_lessons=LessonsMode.OFF,
+                       memory_lessons=MemoryLessonsMode.OFF, operator_notes=OperatorNotesMode.OFF,
+                       planner_roles=PlannerRoles.OFF, wait_commands=WaitCommands.OFF,
+                       acceptance_checks=AcceptanceChecksMode.OFF,
+                       step_workspaces=StepWorkspaces.SHARED, workspace_links=())
+
+    @classmethod
+    def for_task(cls, project: Mapping[str, Any] | None, task: Mapping[str, Any] | None) -> ProjectExecution:
+        """The settings of ``project`` for ``task``: a research task's are ``researched``."""
+        execution = cls.from_row(project)
+        return execution.researched() if (task or {}).get("research") else execution
 
     @property
     def ladder_on(self) -> bool:

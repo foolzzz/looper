@@ -15,6 +15,10 @@ import {
   type SettingWarning,
 } from "@/lib/api";
 import { SettingWarnings } from "@/components/setting-warnings";
+import {
+  fetchMidTurnSettings, midTurnMode, updateMidTurnMode,
+  type MidTurnMode, type MidTurnSettings,
+} from "@/lib/api-mid-turn";
 import { errorText } from "@/lib/use-action";
 
 const SELECT = "mt-1 w-full max-w-sm rounded-md border border-input bg-transparent px-3 py-1.5 text-sm text-foreground "
@@ -45,9 +49,9 @@ const FALLBACK_REASONS: Record<string, string> = {
   target_changed: "the schedule's target changed",
 };
 
-/** Settings → Chat: whether a reply can be stopped (Esc, the Stop button, /stop; experimental, off by default),
+/** Settings → Chat: whether a reply can be stopped (Esc, the Stop button, /stop; on by default),
  * whether the Manager tells a direct chat or the dashboard chat that its task ended (on by default for direct chats and the console; scheduled runs only when set explicitly), with the last
- * 24 hours of task ends by how they were told, and the default Manager's persona (unset until the operator sets it). */
+ * 24 hours of task ends by how they were told, mid-turn input mode, and the default Manager's persona (unset until the operator sets it). */
 export function ChatSettingsSection() {
   const id = useId();
   const [settings, setSettings] = useState<ChatSettings | null>(null);
@@ -55,6 +59,10 @@ export function ChatSettingsSection() {
   const [outboundError, setOutboundError] = useState("");
   const [outboundAttempt, setOutboundAttempt] = useState(0);
   const [outboundSaving, setOutboundSaving] = useState(false);
+  const [midTurn, setMidTurn] = useState<MidTurnSettings | null>(null);
+  const [midTurnError, setMidTurnError] = useState("");
+  const [midTurnAttempt, setMidTurnAttempt] = useState(0);
+  const [midTurnSaving, setMidTurnSaving] = useState(false);
   const [summary, setSummary] = useState<CompletionSummary | null>(null);
   const [summaryError, setSummaryError] = useState("");
   const [error, setError] = useState("");
@@ -128,6 +136,16 @@ export function ChatSettingsSection() {
     return () => { alive = false; };
   }, [outboundAttempt]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchMidTurnSettings(controller.signal).then((value) => {
+      if (!controller.signal.aborted) { setMidTurn(value); setMidTurnError(""); }
+    }).catch((err: unknown) => {
+      if (!controller.signal.aborted) setMidTurnError(errorText(err));
+    });
+    return () => controller.abort();
+  }, [midTurnAttempt]);
+
   const save = async (body: ChatSettingsUpdate) => {
     setSaving(true);
     setError("");
@@ -198,6 +216,20 @@ export function ChatSettingsSection() {
     }
   };
 
+  const saveMidTurn = async (target: MidTurnMode) => {
+    if (!midTurn) return;
+    setMidTurnSaving(true);
+    setMidTurnError("");
+    try {
+      const next = await updateMidTurnMode(midTurn, target, (partial) => setMidTurn(partial));
+      setMidTurn(next);
+    } catch (err) {
+      setMidTurnError(errorText(err));
+    } finally {
+      setMidTurnSaving(false);
+    }
+  };
+
   const saveContext = async (body: TurnContextSettingsUpdate) => {
     setSaving(true);
     setContextError("");
@@ -246,8 +278,8 @@ export function ChatSettingsSection() {
               Allow stopping a reply
             </label>
             <p id={`${id}-stop-help`} className="text-xs text-muted-foreground">
-              Experimental, off by default: Esc, the Stop button, and /stop on Telegram and Lark. Telegram's command menu
-              lists /stop after the server restarts.
+              On by default (an explicit off stays off across upgrades): Esc, the Stop button, and /stop on Telegram and
+              Lark. Telegram's command menu lists /stop after the server restarts.
             </p>
           </div>
           <div className="space-y-1.5">
@@ -280,7 +312,7 @@ export function ChatSettingsSection() {
               账本：登记等你确认的事、决定和谁在做什么
             </label>
             <p id={`${id}-ledger-help`} className="text-xs text-muted-foreground">
-              默认关闭。打开后开始登记，默认管家得到账本工具；关掉后不再登记，已经记下的还在。
+              默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。
             </p>
             {missingBots.length > 0 && <BotsNotice text={LEDGER_NOTICE} bots={missingBots} />}
           </div>
@@ -327,7 +359,7 @@ export function ChatSettingsSection() {
               记录管家体验指标
             </label>
             <p id={`${id}-metrics-help`} className="text-xs text-muted-foreground">
-              每轮记下回执、首条回复、工具调用次数和是否交付；主动消息记一行。只记录，不改变管家的行为。
+              默认打开。没有存过这一项时是开的。每轮记下回执、首条回复、工具调用次数和是否交付；主动消息记一行。只记录，不改变管家的行为。显式关掉的安装升级后仍是关。
             </p>
             {metricsError && <p role="alert" className="break-words text-sm text-destructive">{metricsError}</p>}
           </div>
@@ -341,7 +373,7 @@ export function ChatSettingsSection() {
                 每轮上下文
               </label>
               <p id={`${id}-context-help`} className="text-xs text-muted-foreground">
-                默认关闭。设置会保存；每轮上下文功能接入后，管家才会获得本地时间、说话人、聊天来源和回复语言，并检查授权。
+                默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。
               </p>
               {context.turn_context_enabled && (context.missing_operator_ids?.length ?? 0) > 0 && (
                 <div role="alert" className="space-y-1 text-sm text-muted-foreground">
@@ -400,6 +432,33 @@ export function ChatSettingsSection() {
             <p role="alert" className="break-words text-sm text-destructive">出站设置不可用：{outboundError}</p>
             <Button variant="outline" disabled={outboundSaving} onClick={() => setOutboundAttempt((n) => n + 1)}>重试出站设置</Button>
           </div>}
+          {midTurn && <div className="space-y-1.5">
+            <label htmlFor={`${id}-mid-turn`} className="block text-sm font-medium">
+              Mid-turn input
+            </label>
+            <select
+              id={`${id}-mid-turn`}
+              aria-label="Mid-turn input"
+              value={midTurnMode(midTurn)}
+              disabled={midTurnSaving}
+              aria-describedby={`${id}-mid-turn-help`}
+              className={SELECT}
+              onChange={(event) => void saveMidTurn(event.target.value as MidTurnMode)}
+            >
+              <option value="off">Off — queue new messages for the next turn (default)</option>
+              <option value="on_demand">On demand — merge only messages sent with Steer</option>
+              <option value="all">All — merge eligible operator messages into the running turn</option>
+            </select>
+            <p id={`${id}-mid-turn-help`} className="text-xs text-muted-foreground">
+              Default off. Operator-only for the default Manager on runtimes that support mid-turn input: choose whether
+              messages sent during a reply wait for the next turn, join only when sent with Steer, or merge
+              automatically.
+            </p>
+          </div>}
+          {midTurnError && <div className="space-y-2">
+            <p role="alert" className="break-words text-sm text-destructive">Mid-turn input settings unavailable: {midTurnError}</p>
+            {!midTurn && <Button variant="outline" disabled={midTurnSaving} onClick={() => setMidTurnAttempt((n) => n + 1)}>Retry mid-turn settings</Button>}
+          </div>}
           <PersonaFields id={id} draft={draft} error={personaError} saving={savingPersona}
                          onDraft={setDraft} onSave={() => void savePersona()} />
           {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
@@ -427,7 +486,7 @@ function PersonaFields({ id, draft, error, saving, onDraft, onSave }: {
     <div className="space-y-3 border-t border-border pt-5">
       <div className="space-y-1">
         <p className="text-sm font-medium">管家人格</p>
-        <p className="text-xs text-muted-foreground">可保存默认管家的人格设置；目前尚未用于提示词，后续接入后生效。</p>
+        <p className="text-xs text-muted-foreground">设置默认管家的称呼、语气与备注；保存后会随对话上下文生效（群聊或他人会话中仅展示名称，不包含称呼等私有字段）。</p>
       </div>
       {PERSONA_FIELDS.map((field) => (
         <div key={field.key} className="space-y-1">

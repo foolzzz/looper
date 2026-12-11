@@ -66,10 +66,12 @@ def main(root: Path) -> None:
             text = text[1:]
         target_flag = next(key for key in ("--message-id", "--chat-id", "--user-id") if key in args)
         target = args[args.index(target_flag) + 1]
-        message_id = "om_eval" + str(time.time_ns())
+        message_id = target if args[1] == "+messages-edit" else "om_eval" + str(time.time_ns())
         with (root / "delivered.jsonl").open("a") as out:
-            out.write(json.dumps({"method": args[1], "target": target, "text": text}) + "\n")
+            out.write(json.dumps({"method": args[1], "target": target, "message_id": message_id, "text": text}) + "\n")
         ok({"message_id": message_id, "chat_id": CHAT})
+    elif args[:2] == ["api", "DELETE"]:
+        ok({})
     elif args[:3] == ["im", "reactions", "create"]:
         ok({"reaction_id": "re_eval", "reaction_type": {"emoji_type": "Typing"}})
     elif args[:3] == ["im", "reactions", "delete"]:

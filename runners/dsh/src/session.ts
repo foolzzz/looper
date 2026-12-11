@@ -2,11 +2,16 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, stat, realpath, readdir, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { addSecret, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { addSecretForms, diagnostic, onShutdown, RpcError, scrub } from '../../common/rpc.ts';
+import { stripKeyEnv } from './key-env.ts';
 import { consultDefaults, ctx, dsh, environment } from './sdk.ts';
 import { cancelTurn, onEvent, type Turn } from './turn.ts';
 import { killProcesses, pathGuard, registerBash } from './exec.ts';
 import type { Registration } from './tools.ts';
+
+export function sessionEnvironment(env: Record<string, string>): Record<string, string> {
+  return stripKeyEnv(env);
+}
 
 export type Session = {
   id: string; key: string; role: string; cwd: string; roots: string[]; env: Record<string, string>;
@@ -17,6 +22,12 @@ export type Session = {
   allowed: Set<string>; turn: Turn | null; activeRequest: string | null; closing: boolean;
 };
 export const SESSION_CAP = 32;
+export const DEFAULT_SESSION_MAX_TOKENS = 32000;
+export function sessionMaxTokens(contextWindow: number | null): number {
+  if (!contextWindow) return DEFAULT_SESSION_MAX_TOKENS;
+  // Cap output reservation at a quarter of the window so dsh-compaction-basic always has a positive message budget.
+  return Math.max(1024, Math.min(DEFAULT_SESSION_MAX_TOKENS, Math.floor(contextWindow / 4)));
+}
 export const sessions = new Map<string, Session>();
 const opening = new Set<string>(), loading = new Set<string>();
 const closing = new Map<string, Promise<void>>();
@@ -54,7 +65,7 @@ async function directory(path: unknown, noLink = false): Promise<boolean> {
 async function validate(params: Record<string, any>): Promise<{ roots: string[]; ephemeral: boolean }> {
   const provider = params.provider, prompt = params.system_prompt, tools = params.tools, limits = params.limits;
   // Even a rejected credential must be scrubbed before any SDK work or diagnostic.
-  if (typeof provider?.api_key === 'string') addSecret(provider.api_key);
+  if (typeof provider?.api_key === 'string') addSecretForms(provider.api_key);
   if (!nonempty(params.session_key) || !/^[A-Za-z0-9_-]+$/.test(params.session_key)
       || !['manager', 'planner', 'worker', 'reviewer', 'task_manager'].includes(params.role)
       // Looper's platform tools are the only tools beyond the built-ins: no session loads an MCP server.
@@ -101,7 +112,7 @@ export function getSession(params: Record<string, unknown>): Session {
 }
 export function newSession(params: Record<string, any>): Promise<object> { return compose(params, false); }
 export function loadSession(params: Record<string, any>): Promise<object> { return compose(params, true); }
-async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
+export async function compose(params: Record<string, any>, resumed: boolean): Promise<object> {
   const validated = await validate(params);
   if (resumed && 'fork_from' in params) throw new RpcError(-32602, 'cannot load a fork');
   if (resumed && !nonempty(params.session_id)) throw new RpcError(-32602, 'invalid session id');
@@ -117,7 +128,7 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
   if (resumed) loading.add(params.session_id);
   const provider = params.provider, wireModel = provider.model.replace(/\[1m\]$/, '');
   const record: Session = { id: resumed ? params.session_id : randomUUID(), key: params.session_key,
-    role: params.role, cwd: params.cwd, ...validated, env: { ...params.env }, home: params.home,
+    role: params.role, cwd: params.cwd, ...validated, env: sessionEnvironment(params.env), home: params.home,
     limits: { ...params.limits }, accountId: provider.account_id, model: provider.model, wireModel,
     route: 'looper-' + params.session_key, routeOwner: undefined, handle: undefined, agent: undefined,
     agentCtx: undefined, builtin: [...params.tools.builtin], readOnly: params.tools.read_only,
@@ -129,6 +140,7 @@ async function compose(params: Record<string, any>, resumed: boolean): Promise<o
     try {
       connection = dsh.deepseek.resolveAdapterOptions({ baseURL: provider.base_url,
         reasoningEffort: provider.effort ?? 'high', models: [{ id: wireModel,
+          maxTokens: sessionMaxTokens(provider.context_window),
           ...(provider.context_window ? { contextWindow: provider.context_window } : {}) }] }, environment);
     } catch { throw new RpcError(-32602, 'invalid provider endpoint'); }
     const key = provider.api_key;

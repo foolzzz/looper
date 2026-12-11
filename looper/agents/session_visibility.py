@@ -104,8 +104,10 @@ This session does not list ready tasks, open gates or goals; a missing section d
 # inbox, the reminder list, the config export) is not listed or run there: a group reply must not carry them. Everything else is as in main.
 OPERATOR_GROUP_DENIED_TOOLS = frozenset({
     "looper_session_search", "looper_leads_search", "looper_vault_search", "looper_vault_read",
-    "looper_memory_propose", "looper_reminder_list",
+    "looper_memory_propose", "looper_reminder_list", "looper_reminder_cancel",
+    "looper_intents_recognize", "looper_task_hold",
     "looper_attention_ack", "looper_attention_undo", "looper_attention_list",  # the operator's list is theirs, not the group's
+    "looper_skill_propose",  # a proposal reads whether a project skill exists, and which version
     "looper_config_export"})  # the export carries the persona's private fields (address, notes)
 SHARED_SPEAKERS_NOTE = "Several people may speak in this session; each message is labelled with its speaker."
 
@@ -241,9 +243,15 @@ def for_session(key: SessionKey, *, manager_id: str) -> SessionAllowlist | None:
 
 def denied_tools(key: SessionKey, *, manager_id: str) -> frozenset[str]:
     """Tools never listed or run in session ``key``: for the default Manager's operator group session (a group key
-    carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS``; none for any other session."""
+    carrying a scope fingerprint), ``OPERATOR_GROUP_DENIED_TOOLS`` plus any enabled browser tools; none otherwise."""
     from .managers_api import DEFAULT_MANAGER_ID
+    from .ops import optional_capabilities
 
     if manager_id == DEFAULT_MANAGER_ID and operator_group(key):
-        return OPERATOR_GROUP_DENIED_TOOLS
+        denied = OPERATOR_GROUP_DENIED_TOOLS
+        if optional_capabilities.browser_v1_enabled():
+            denied = denied | optional_capabilities.all_browser_tool_names()
+        if optional_capabilities.desktop_v1_enabled():
+            denied = denied | optional_capabilities.all_desktop_tool_names()
+        return denied
     return frozenset()

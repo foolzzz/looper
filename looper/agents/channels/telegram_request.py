@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
@@ -10,6 +11,7 @@ import httpx
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 
+from .base import note_transport_accepted
 from .outbound import ErrorClass, WriteKind
 
 
@@ -40,6 +42,15 @@ WRITE_METHODS = {
 outbox_attempt: ContextVar[bool] = ContextVar('telegram_outbox_attempt', default=False)
 
 
+@contextmanager
+def classify_write_only():
+    token = outbox_attempt.set(True)
+    try:
+        yield
+    finally:
+        outbox_attempt.reset(token)
+
+
 class TelegramWriteError(TelegramError):
     def __init__(self, message: str, error_class: ErrorClass, retry_after: float | None = None):
         super().__init__(message)
@@ -61,9 +72,19 @@ class GatedRequest(HTTPXRequest):
         if method in WRITE_METHODS and self.startup_gate is not None:
             await self.startup_gate.wait(f"{self.gateway.channel_id}.{method}")
         if method not in WRITE_METHODS or not (self.enabled() or outbox_attempt.get()):
-            return await raw(url=url, **kwargs)
+            if method in WRITE_METHODS:
+                from .outbound import authorize_send
+
+                await authorize_send()
+            code, payload = await raw(url=url, **kwargs)
+            if method in WRITE_METHODS and code < 400:
+                note_transport_accepted()
+            return code, payload
 
         async def call():
+            from .outbound import authorize_send
+
+            await authorize_send()
             try:
                 code, payload = await raw(url=url, **kwargs)
             except Exception as exc:
@@ -83,6 +104,7 @@ class GatedRequest(HTTPXRequest):
                                   ErrorClass.REJECTED if code < 500 else ErrorClass.UNKNOWN)
                 raise TelegramWriteError(response.get('description') or f'Telegram HTTP {code}',
                                          classification, retry_after)
+            note_transport_accepted()
             return code, payload
 
         if outbox_attempt.get():
@@ -99,9 +121,6 @@ class TelegramOutboxTransport:
         self.bot = bot
 
     async def send(self, *, idempotency_key: str, return_id: bool, **body) -> str:
-        token = outbox_attempt.set(True)
-        try:
+        with classify_write_only():
             message = await self.bot().send_message(**body)
             return str(message.message_id)
-        finally:
-            outbox_attempt.reset(token)

@@ -36,7 +36,7 @@ def test_a_processor_launch_runs_no_hook_of_a_project_or_the_user(tmp_path: Path
     prompt = tmp_path / "prompt.md"
     prompt.write_text("Reply with one word.")
     launch = Launch(replace(resolve(AgentType.PROCESSOR, {}), profile=builtin_resolved_profile()),
-                    role=AgentType.PROCESSOR)
+                    role=AgentType.PROCESSOR, use_id="processor.subscription")
     command = CLAUDE_CODE.run_command(os.environ["LOOPER_TEST_CLAUDE"], cwd=project, prompt_file=prompt, launch=launch)
     if not processor:  # the control: the same command loading the user's and the project's settings, hooks on
         at = command.index("--setting-sources")

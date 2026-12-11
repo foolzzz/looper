@@ -153,7 +153,9 @@ the commit, the date (`started_at`), the repetitions, the runtime version
 (`runtime_version`, the first line of `claude --version` on a real run; a fake
 run stores null; an older file may omit it) and every row. Refresh a whole tier
 before a release. A new case adds one row. A changed check voids that case's
-row. With `--baseline previous`, the newest earlier run of the same mode
+row. Changing the model means recording a new baseline and renaming the file
+to the new model ID (`real-<model id>.json`, `dialogs-real-<model id>.json`).
+With `--baseline previous`, the newest earlier run of the same mode
 and model in `--out-dir` is the base; or the run file `--baseline` names. It prints which
 base it used, with its commit and its reps. The default used to be the newest
 earlier run in `evals/runs/`, which differs from one checkout to the next: use
@@ -252,7 +254,12 @@ overlap (touching at a point is overlap). 「用例回退」 when a case with at
 two non-skipped reps on both sides went from all passes to any failure.
 「代价回退」 when mean cost per passing case rose by 25% or more (a base of 0
 and a new cost above 0 counts; 24% does not) or mean attempts rose by 0.5 or
-more. Dialogs do not get these columns or markers. Read the errors as well as `k/n`: a task
+more. Dialogs do not get these columns or markers. When the two runs used
+different resolved models for a shared role, the first line notes
+`model differs: <old> → <new>`, and a `model differs` line is not counted as a
+case regression (differing cases are excluded from 「用例回退」, and
+suite-level 「回退」 and 「代价回退」 are suppressed when any shared case
+differs). Read the errors as well as `k/n`: a task
 that never finishes is a `timeout` error, not a fail, so a change that makes
 the Planner loop shows up as more timeouts. The exit code is 0 only
 when every row ran and passed, 1 when a row failed, is an error or was
@@ -480,14 +487,29 @@ last has a default in `run`, `dialogs`, `resident-profile` and the operator-logi
 
 ### Real mode: the effect, on demand
 
-Runs real Claude Code (`haiku` by default; `--agent` or `--register-agent` choose another
+Runs real Claude Code (`claude-haiku-4-5-20251001` by default; `--agent` or `--register-agent` choose another
 runtime and model) and costs money. Real mode needs the `claude` CLI on PATH only when a Claude Code agent
 runs, and refuses to start without it then; the other runtimes' executables and logins are found by the
 eval's server, which says what is missing. Every Claude Code
 run gets `--max-budget-usd` (default 0.25), and the run stops once its tasks
 have spent `--total-cap-usd` (default 0.80); a task that reaches the cap is
 cancelled and the rest are skipped. `--model` sets the model in the system
-settings layer of the run's database, so every agent uses it. Measured at
+settings layer of the run's database, so every agent uses it. The default
+comparison looks up the committed baseline named after the compared model: the
+selected model for `run` (`--model` unless overridden by `--agent`,
+`--provider-preset` or `--register-agent`), and for `dialogs` the Manager's
+model (`--manager-model` or `--manager-agent` when given, otherwise `--model`
+unless overridden by `--agent` or `--register-agent`). With the default model
+and no model, agent or provider override for the compared role, that is the
+renamed pinned baseline (`baselines/real-claude-haiku-4-5-20251001.json` or
+`baselines/dialogs-real-claude-haiku-4-5-20251001.json`). When the compared
+model is the `haiku` alias (for example `--model haiku` with no model, agent or
+provider override for the compared role), the lookup is for `real-haiku.json`
+or `dialogs-real-haiku.json`, which are no longer committed after the rename;
+pass `--baseline <path>` to compare against an older alias-named baseline or to
+compare a `haiku` run against a renamed baseline. The pinned default is
+only a default: the eval does not check before starting whether the provider
+still serves that model. Measured at
 `c9ac42d5c` with `--reps 3 --jobs 4` (the committed baselines): all 35 tasks
 with haiku cost $12.30 in about 29 minutes, about $4.10 a rep, the costliest
 being `roles_multi_platform` (about $0.42) and `many_steps` (about $0.30); the
@@ -513,7 +535,7 @@ uv run --extra test python -m evals.prompt_regression run --mode real \
   --pg-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
 ```
 
-Options: `--model` (default `haiku`: every role runs Claude Code with its own login and this
+Options: `--model` (default `claude-haiku-4-5-20251001`: every role runs Claude Code with its own login and this
 model, the Agent Profile `claude-code/<model>`; ignored with `--agent` or `--register-agent`), `--agent <name>` (every role
 runs this Agent Profile instead: one registered in the eval's new database,
 such as the built-in `claude-code/opus`; the run records it as `agent`),
@@ -890,27 +912,27 @@ Once before a release, on the release candidate (`main` after every merge):
 - opus on the 24 Planner tasks: `run --mode real --model opus --reps 3
   --tasks planner --jobs 4 --max-budget-usd 3.0 --case-budget-usd 6.0
   --total-cap-usd 40` (the earlier baseline cost about $27.73);
-- haiku on all 119 dialogs: `dialogs --mode real --reps 3 --jobs 4
+- haiku on all 121 dialogs: `dialogs --mode real --reps 3 --jobs 4
   --max-budget-usd 1.0 --case-budget-usd 1.0 --total-cap-usd $HAIKU_DIALOG_CAP_USD`;
-- sonnet on all 119 dialogs: `dialogs --mode real --model sonnet --reps 3 --jobs 4
+- sonnet on all 121 dialogs: `dialogs --mode real --model sonnet --reps 3 --jobs 4
   --max-budget-usd 1.0 --case-budget-usd 1.0 --total-cap-usd $SONNET_DIALOG_CAP_USD`, refreshing
   `baselines/dialogs-real-sonnet.json`;
-- the opus xhigh Manager on all 119 dialogs: `dialogs --mode real --reps 3 --jobs 4
+- the opus xhigh Manager on all 121 dialogs: `dialogs --mode real --reps 3 --jobs 4
   --manager-model opus --manager-effort xhigh --max-budget-usd 3.0
   --case-budget-usd 3.0 --total-cap-usd $OPUS_DIALOG_CAP_USD`.
 
 Omitting `--dialogs` selects every dialog in `dialogs.select(None)`: currently
-119, or 357 case/reps per three-rep tier. A complete 119-dialog cost measurement is blocked
+121, or 363 case/reps per three-rep tier. A complete 121-dialog cost measurement is blocked
 pending evaluation credentials, a fresh disposable database/runtime root and
 an authorized budget. Set the three `*_DIALOG_CAP_USD` variables to explicitly
 authorized candidate measurement ceilings before running these commands;
 they are not measured release caps. No numeric full-dialog cap is recommended
 until each tier completes. Do not extrapolate from the committed 24-dialog
 reports: at clean commit `c9ac42d5c562306259203790cb23766d9abed34f`,
-`dialogs-real-haiku.json` covers 72 rows / $4.226970 and
+`dialogs-real-claude-haiku-4-5-20251001.json` covers 72 rows / $4.226970 and
 `dialogs-real-opus.json` covers 72 rows / $8.426588 (other roles on haiku).
-Neither measures the current 119-dialog selection; no Sonnet dialog report exists.
-After each full real candidate run, verify all 119 IDs at reps 1–3, no cap stop,
+Neither measures the current 121-dialog selection; no Sonnet dialog report exists.
+After each full real candidate run, verify all 121 IDs at reps 1–3, no cap stop,
 skipped or error rows, and reconcile row costs with the report total. Record
 the candidate commit, models/Manager effort, selected IDs/count, repetitions,
 row count and measured total here before deriving numeric caps with headroom.
@@ -935,7 +957,7 @@ instructions or preinstalled task roles. The intended delta is that the schedule
 instructions and use the saved role. All existing cases retain their original launch path.
 
 `template_config_export` checks the affected Manager export description and answer: the file is
-`looper-config/v4`, scenario Manager definitions and task templates travel, and the answer reports the count of
+`looper-config/v5`, scenario Manager definitions and task templates travel, and the answer reports the count of
 omitted added bots. Select only this dialog, with Sonnet at two reps and the Opus xhigh Manager at one rep.
 There is no committed baseline for either new case. During this change's isolated real-mode attempts, Sonnet
 (two reps), Opus (one rep), the prior path (two reps), and the export dialog all stopped without model output:
@@ -1378,7 +1400,7 @@ model's rate limit, so keep `--task-timeout` generous on a busy host.
 
 Each compares with the committed baseline of its model, or with a run of the
 base branch via `--baseline`. Update the model's committed baseline
-(`baselines/real-haiku.json`, `real-sonnet.json` or `real-opus.json`; for the
+(`baselines/real-claude-haiku-4-5-20251001.json`, `real-sonnet.json` or `real-opus.json`; for the
 dialogs, `dialogs-real-<model>.json` by the Manager's model) when an intended
 change moves the numbers, from a run with `--reps 3`; it holds numbers only,
 never transcripts or local paths (a dialog keeps each turn's tool calls and
@@ -1516,7 +1538,7 @@ no reply within `--timeout` (`timeout`) or the eval itself failed (`harness`,
 such as the slow task not getting under way); after an error its remaining
 turns are not sent and the run goes on with the next dialog. Fake mode plays
 the Manager with the stand-in, which makes each message's scripted calls over
-MCP; it takes about two minutes. Real mode now selects all 119 dialogs by
+MCP; it takes about two minutes. Real mode now selects all 121 dialogs by
 default. The committed cost references cover only 24 dialogs (see the release
 tiers above), so neither they nor the default `--total-cap-usd` (0.50)
 establish a sufficient cap. Use an explicitly authorized measurement ceiling
@@ -1535,7 +1557,7 @@ content in `<untrusted>` blocks; compare with the same dialogs without it),
 `--claude <executable>` (the real Claude Code CLI; default `claude` on PATH),
 `--manager-model opus --manager-effort xhigh` (the Manager alone on that
 model, the other roles on `--model`; the historical 24-dialog Opus report
-does not establish a cap for the current 119 dialogs; give it
+does not establish a cap for the current 121 dialogs; give it
 `--max-budget-usd 3.0`, `--case-budget-usd 3.0` with `--jobs 4` and a
 `--total-cap-usd "$OPUS_DIALOG_CAP_USD"` authorized for candidate measurement),
 `--switch-agent SPEC.json` (`session_profile_switch`: register that spec as the profile `eval/switch`, while the
@@ -1544,7 +1566,7 @@ the switch start a new session, and real mode reuses the selected Manager's runt
 `--register-agent SPEC.json` (as for `run`; `--dialogs status` with a Codex,
 OMP, Grok or Pi agent checks that runtime's tool calls), `--reps` (as for `run`),
 `--baseline <run.json>|previous` (the default is
-`baselines/dialogs-real-<model>.json` by the Manager's model: `haiku`, and
+`baselines/dialogs-real-<model>.json` by the Manager's model: `claude-haiku-4-5-20251001`, and
 `opus` for the run with the Manager on opus at xhigh), `--max-budget-usd`,
 `--total-cap-usd`, `--timeout` (seconds for each reply and each check),
 `--keep-work-dirs`. The run's JSON goes to
@@ -2655,3 +2677,38 @@ events and each turn's server-sent events, written before judging; the real CLI'
 case the codeword is said once in conversation and never written to a file (the file holds a different value), so later
 answers must come from the session; the read-only turn may be answered from the fenced excerpt if that turn starts a
 fresh session. Keep reports and logs local; do not commit raw artifacts.
+
+## Per-use side-run overrides (`evals/prompt_regression/side_run_override.py`)
+
+Paired baseline-vs-treatment eval comparing independent read-only side runs for `gate` and `manager.background`
+against main-session turns on identical inputs, each arm running in a fresh disposable PostgreSQL database and an
+isolated `looper serve`:
+
+- `gate`: runs an ambiguous settings-file task with `user_gates` enabled. Baseline leaves `gate` unset (follows
+  `planner` in the main Planner session); treatment pins `gate` via `model_uses.set` to a dedicated Agent Profile on
+  the same model and verifies that the `[GATE]` turn runs as a read-only side run (`metadata.side_run == true`,
+  `model_use == "gate"`), the next main Planner turn receives the provenance-tagged `[Gate side-run committed | ...]`
+  summary, and the delivered `settings.toml` matches the user's decision.
+- `background`: warms the main Manager session, completes a web-originated task so `CompletionService` fires a
+  completion turn, and asks a follow-up user turn (`What finished just now?`). Baseline runs completion in the main
+  Manager session; treatment pins `manager.background` to a dedicated Agent Profile and verifies that the completion
+  runs as a read-only side run (`model_use == "manager.background"`), the main Manager session ID is preserved, and
+  the next interactive user turn receives `[Looper background side-run | origin=completion ...]`.
+
+Start with fake mode (zero model calls):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression.side_run_override \
+  --mode fake --scenario all --reps 1 --pg-url "$LOOPER_EVAL_DATABASE_URL" \
+  --out-dir "$EVAL_OUT/side-run-override-fake"
+```
+
+Proposed real-model run (requires separate authorization; 4 arms × `$1.00` case budget = `$4.00` reserved under a `$5`
+total cap, keeping `--out-dir` outside the repository):
+
+```bash
+uv run --system-certs --python 3.11 --extra test python -m evals.prompt_regression.side_run_override \
+  --mode real --model sonnet --scenario all --reps 1 \
+  --case-budget-usd 1.00 --total-cap-usd 5.00 \
+  --pg-url "$LOOPER_EVAL_DATABASE_URL" --out-dir "$EVAL_OUT/side-run-override-real"
+```

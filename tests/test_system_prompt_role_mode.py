@@ -16,6 +16,7 @@ from looper.agents.agent_settings import (
 )
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.system_prompt_mode import SystemPromptMode
+from tests.launch_test_support import launch_use_id
 
 APPEND, REPLACE = SystemPromptMode.APPEND, SystemPromptMode.REPLACE
 
@@ -86,7 +87,7 @@ def _launch(role: AgentType | None, mode: SystemPromptMode | None, runtime_type:
     profile = _with_runtime(runtime_type)
     settings = replace(resolve(role, _layers(role, mode) if role and mode else {}), profile=profile)
     return Launch(replace(BUILTIN_SETTINGS, **{k: getattr(settings, k) for k in ("profile", "system_prompt_mode")}),
-                  role=role)
+                  role=role, use_id=launch_use_id(role))
 
 
 @pytest.mark.parametrize("role, mode, expected", [
@@ -107,7 +108,10 @@ RUNTIMES = ["claude-code", "codex", "grok", "omp"]
 @pytest.mark.parametrize("runtime_type", RUNTIMES)
 def test_a_launch_without_a_role_appends_on_every_runtime(runtime_type: str) -> None:
     profile = _with_runtime(runtime_type)
-    assert Launch(AgentSettings(profile=profile, system_prompt_mode=REPLACE)).system_prompt_mode is APPEND
+    launch = Launch(AgentSettings(profile=profile, system_prompt_mode=REPLACE), role=AgentType.TASK_MANAGER,
+                    use_id="task_manager")
+    object.__setattr__(launch, "role", None)
+    assert launch.system_prompt_mode is APPEND
 
 
 def test_a_runtime_that_cannot_replace_appends(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -117,7 +121,7 @@ def test_a_runtime_that_cannot_replace_appends(monkeypatch: pytest.MonkeyPatch) 
     profile = _with_runtime("codex")
     settings = replace(resolve(AgentType.PLANNER, {}), profile=profile)
     assert settings.system_prompt_mode is REPLACE
-    assert Launch(settings, role=AgentType.PLANNER).system_prompt_mode is APPEND
+    assert Launch(settings, role=AgentType.PLANNER, use_id="planner").system_prompt_mode is APPEND
 
 
 def _task_role_layers(role: AgentType) -> dict:
@@ -131,8 +135,11 @@ def test_every_other_claude_code_launch_appends(kind: str) -> None:
 
     role = {"worker": AgentType.WORKER, "reviewer": AgentType.REVIEWER}.get(kind.split("-")[-1])
     layers = _task_role_layers(role) if kind.startswith("task-role") and role else {}
-    launch = Launch(replace(resolve(role, layers), profile=builtin_resolved_profile()), role=role,
-                    access=Access.CONSULT if kind.startswith("consult") else None)
+    launch = Launch(replace(resolve(role, layers), profile=builtin_resolved_profile()),
+                    role=role or AgentType.TASK_MANAGER,
+                    access=Access.CONSULT if kind.startswith("consult") else None, use_id=launch_use_id(role))
+    if role is None:
+        object.__setattr__(launch, "role", None)
     runtime = adapter("claude-code")
     command = runtime.run_command(runtime.default_executable, cwd=Path("."), prompt_file=Path("prompt.md"),
                                   launch=launch)
@@ -190,8 +197,8 @@ def test_a_task_role_seat_follows_its_seat_kind() -> None:
 def test_a_consult_appends_whatever_the_seats_mode() -> None:
     layers = {(Layer.TASK, AgentType.WORKER): LayerValues(system_prompt_mode=REPLACE)}
     settings = resolve(AgentType.WORKER, layers)
-    assert Launch(settings, role=AgentType.WORKER).system_prompt_mode is REPLACE
-    assert Launch(settings, role=AgentType.WORKER, access=Access.CONSULT).system_prompt_mode is APPEND
+    assert Launch(settings, role=AgentType.WORKER, use_id="worker").system_prompt_mode is REPLACE
+    assert Launch(settings, role=AgentType.WORKER, access=Access.CONSULT, use_id="consult").system_prompt_mode is APPEND
 
 
 @pytest.mark.parametrize("role", list(AgentType))

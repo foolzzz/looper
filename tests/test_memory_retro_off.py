@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from looper.db.activity import ActivityCategory
+from tests.launch_test_support import launch_use_id
 REVISION = "ad62143e7fc02afa840cd6771a730836d72fed89"
 FOUNDATION_REVISION = "5f03d2929d14d21c6cc69ec053e0230370829f44"
 FIXTURE = Path(__file__).parent / "fixtures" / "memory_retro_off.json"
@@ -48,7 +49,8 @@ async def surfaces(project_mode=None):
         "planner:PLAN": agent._plan_message(plan),
         "planner:RESUME": agent._resume_brief(plan),
         "planner:LESSONS": agent._lessons_message(plan),
-        "planner:VAULT": agent._vault_message(plan, "completed", VaultConfig(Path("notes"), ("knowledge",), None), None),
+        "planner:VAULT": agent._vault_message(plan, "completed",
+                                                 VaultConfig(Path("notes"), ("knowledge",), None, generated=("knowledge",)), None),
         "project:execution": ProjectExecution().view(),
         "project:manager": _model_project({"id": "project-synthetic", "name": "Synthetic",
                                             **ProjectExecution().view()}),
@@ -93,7 +95,7 @@ async def surfaces(project_mode=None):
             RuntimeSpec("synthetic-runtime", runtime_name, runtime_name, runtime.default_executable, runtime.capabilities),
             model.id, "low", resolved_model=resolved)
         for role in (AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER):
-            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role)
+            launch = Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role, use_id=launch_use_id(role))
             values[f"argv:{runtime_name}:{role.value}"] = runtime.launch_args(
                 launch, **({"cwd": Path("/synthetic/project")} if runtime_name == "claude-code" else {}))
             values[f"permission:{runtime_name}:{role.value}"] = {
@@ -154,7 +156,7 @@ def test_disabled_retro_keeps_independent_vault_closeout(monkeypatch, tmp_path):
     async def check():
         forbidden = AsyncMock(side_effect=AssertionError("vault closeout started a retrospective"))
         monkeypatch.setattr(spawn, "run_child", forbidden)
-        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None)))
+        monkeypatch.setattr(vault, "active", AsyncMock(return_value=vault.VaultConfig(Path("notes"), ("knowledge",), None, generated=("knowledge",))))
         monkeypatch.setattr(vault, "rules_text", AsyncMock(return_value=(None, None)))
         monkeypatch.setattr(untrusted, "enabled", AsyncMock(return_value=False))
         agent = PlannerAgent(task_id="task-synthetic", runtime_root=tmp_path, ops=object())

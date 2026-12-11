@@ -74,7 +74,8 @@ def test_a_runtime_that_cannot_host_the_task_manager_is_unsupported_under_both_v
 def test_only_claude_code_declares_a_sandbox_and_the_launch():
     sandboxed = {name for name, item in ADAPTERS.items() if item.shell_sandbox}
     launching = {name for name, item in ADAPTERS.items() if item.task_manager_launch}
-    assert sandboxed == launching == {"claude-code"}
+    assert sandboxed == {"claude-code"}
+    assert launching == {"claude-code", "agy"}
 
 
 def test_the_default_is_not_required_and_comes_from_the_default(monkeypatch):

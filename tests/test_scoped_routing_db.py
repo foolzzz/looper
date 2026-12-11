@@ -408,12 +408,12 @@ def test_unknown_or_missing_sender_kind_is_routed_with_least_privilege(
 def test_invariant_holds_the_message(monkeypatch: Any, tmp_path: Path, caplog: Any) -> None:
     async def body(pool: Any) -> None:
         rig, residents = await _setup(pool, tmp_path, monkeypatch)
-        original = scopes.resolve
+        original = scopes.resolve_scope
         def invalid(**kwargs: Any) -> Any:
             if kwargs["sender"] == "synthetic-forged":
                 raise scopes.ScopeInvariantViolation("synthetic invalid scope")
             return original(**kwargs)
-        monkeypatch.setattr(scopes, "resolve", invalid)
+        monkeypatch.setattr(scopes, "resolve_scope", invalid)
         await rig.start()
         try:
             held = await _published(rig, _message(rig, "held", "synthetic-forged"))

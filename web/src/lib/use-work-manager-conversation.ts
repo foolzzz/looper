@@ -315,6 +315,13 @@ export function useWorkManagerConversation(): WorkConversationProps {
         onEvent: event => {
           if (!current()) return;
           if (event.kind === "answer.delta") updateReply(message => ({ ...message, content: message.content + String(event.payload.text || "") }));
+          else if (event.kind === "turn.started") {
+            thread.turnCap = {
+              ids: [id],
+              canInterrupt: event.payload.can_stop === true,
+              canSteer: event.payload.can_steer === true,
+            };
+          }
           else if (event.kind === "agent.phase") thread.phase = String(event.payload.label || "");
           else if (event.kind === "answer.final") {
             finalSeen = true;

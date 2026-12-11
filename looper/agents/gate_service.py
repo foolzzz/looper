@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import json
 from dataclasses import dataclass
@@ -45,19 +45,22 @@ VIA_DASHBOARD = "dashboard"
 REMINDER_CHECK_SEC = 300
 # The system setting naming the chat the gates of a task asked for on the dashboard go to: {"channel", "chat"}.
 DASHBOARD_TARGET_KEY = "user_gates.dashboard_target"
-_CHANNEL_WORDS = {NotifyChannel.LARK: "Lark", NotifyChannel.LARK_BOT: "Lark (bot token)",
-                  NotifyChannel.TELEGRAM: "Telegram"}
+_CHANNEL_WORDS = {"web": "Dashboard", NotifyChannel.LARK: "Lark",
+                  NotifyChannel.LARK_BOT: "Lark (bot token)", NotifyChannel.TELEGRAM: "Telegram"}
 
 
 @dataclass(frozen=True)
 class GateChat:
     """The chat a gate's messages go to: a channel and who in it (a Lark group @-mentions the requester)."""
 
-    channel: NotifyChannel
+    channel: NotifyChannel | Literal["web"]
     target: NotifyTarget
     channel_id: str = ""  # the bot's channel id; empty means the built-in row of ``channel``
 
     def __post_init__(self) -> None:
+        if self.channel == "web":
+            object.__setattr__(self, "channel_id", "channel-web")
+            return
         if not self.channel_id:
             object.__setattr__(self, "channel_id", builtin_channel_id(self.channel.value))
             return
@@ -66,9 +69,13 @@ class GateChat:
             raise ValueError(f"channel id {self.channel_id!r} is not a {self.channel.value} bot")
 
     @property
+    def channel_type(self) -> str:
+        return self.channel if self.channel == "web" else self.channel.value
+
+    @property
     def lark_group(self) -> bool:
         """A Lark group: a reply there reaches the bot only when it @-mentions it, which the messages say."""
-        return self.channel.is_lark and self.target.kind is TargetKind.CHAT
+        return is_lark(self.channel_type) and self.target.kind is TargetKind.CHAT
 
     @property
     def in_group(self) -> bool:
@@ -99,13 +106,32 @@ def gate_chat(task: Mapping[str, Any], dashboard: GateChat | None) -> GateChat |
             except ValueError:
                 return None
             kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-            return GateChat(channel, NotifyTarget(kind, chat))
+            group = chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+            return GateChat(channel, NotifyTarget(kind, chat, group=group))
         return dashboard
     channel = notify_channel(task.get("origin_channel_id"))
     if channel is not None:
         target = NotifyTarget.from_columns(task)
         return GateChat(channel, target, channel_id=task["origin_channel_id"]) if target is not None else None
     return dashboard
+
+
+async def task_dashboard_chat(task_id: str, *, pool=None) -> GateChat | None:
+    from ..db import operator_sessions
+
+    thread = await operator_sessions.task_thread(task_id, pool=pool)
+    return GateChat("web", NotifyTarget(TargetKind.WEB_SESSION, thread)) if thread else None
+
+
+async def main_dashboard_chat(*, pool=None) -> GateChat | None:
+    from ..db import chat, operator_sessions
+    from ..db.connection import get_pool
+
+    db = pool or get_pool()
+    if not await operator_sessions.in_use(pool=db):
+        return None
+    thread = await chat.latest_main_web_thread(db)
+    return GateChat("web", NotifyTarget(TargetKind.WEB_SESSION, thread)) if thread else None
 
 
 def _dashboard_chat(raw: Any) -> GateChat | None:
@@ -119,7 +145,10 @@ def _dashboard_chat(raw: Any) -> GateChat | None:
     if not (isinstance(chat, str) and chat):
         return None
     kind = TargetKind.USER if channel.is_lark and not chat.startswith("oc_") else TargetKind.CHAT
-    return GateChat(channel, NotifyTarget(kind, chat))
+    group = value["group"] if isinstance(value.get("group"), bool) else (
+        chat.startswith("oc_") if channel.is_lark else chat.startswith("-")
+    )
+    return GateChat(channel, NotifyTarget(kind, chat, group=group))
 
 
 async def _stored_dashboard_chat() -> GateChat | None:
@@ -128,7 +157,7 @@ async def _stored_dashboard_chat() -> GateChat | None:
 
 
 def _offered(chat: GateChat, targets: list[dict[str, Any]]) -> bool:
-    return any((t["channel"], t["chat"]) == (chat.channel.value, chat.target.id) for t in targets)
+    return any((t["channel"], t["chat"]) == (chat.channel_type, chat.target.id) for t in targets)
 
 
 async def dashboard_target() -> GateChat | None:
@@ -152,7 +181,7 @@ async def gate_settings() -> dict[str, Any]:
     if chat is not None and not _offered(chat, targets):
         problem = (f"{chat.label()} is no longer on the {_CHANNEL_WORDS[chat.channel]} channel's sender allowlist: "
                    "the gates of dashboard tasks go to the task page only")
-    return {"dashboard_target": {"channel": chat.channel.value, "chat": chat.target.id} if chat else None,
+    return {"dashboard_target": {"channel": chat.channel_type, "chat": chat.target.id} if chat else None,
             "dashboard_target_problem": problem, "targets": targets}
 
 
@@ -186,6 +215,9 @@ async def task_gate_chat(task: Mapping[str, Any] | None) -> GateChat | None:
     """``gate_chat`` of a task's row, with the dashboard setting read now."""
     if task is None:
         return None
+    if task.get("origin_channel_id") == "channel-web":
+        if dashboard_thread := await task_dashboard_chat(task["id"]):
+            return dashboard_thread
     if task.get("schedule_id"):
         from .schedules import notify_targets
 
@@ -224,7 +256,7 @@ def gate_view(row: Mapping[str, Any], chat: GateChat | None = None) -> dict[str,
         "reminders": row.get("reminders") or 0, "opened_at": row.get("opened_at"),
         "first_reply_at": row.get("first_reply_at"), "closed_at": row.get("closed_at"),
         "channel_posts": None if chat is None else {
-            "channel": chat.channel.value, "target": chat.label(), "sent": int(row.get("posts_sent") or 0),
+            "channel": chat.channel_type, "target": chat.label(), "sent": int(row.get("posts_sent") or 0),
             "failed": int(row.get("posts_failed") or 0), "last_error": row.get("post_last_error")},
     }
 
@@ -375,21 +407,27 @@ def _message(data: Mapping[str, Any], gate: Mapping[str, Any] | None, *, end: bo
             "agenda_item": item_id, "option": option}
 
 
-async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None) -> bool:
-    """Whether a Lark or Telegram user wrote as the operator: in a direct chat, with the operator's sender id
-    (``operator_identity.is_operator``). Not when the operator's id cannot be read: the message counts as outside
-    content, which only fences it."""
-    from .message import builtin_channel_id
-    from .operator_identity import is_operator, operator_sender_id
+async def sender_is_operator(channel_id: str | None, channel: str, *, group: bool, sender: str | None,
+                             principal_kind: object = None, bound: bool = False) -> bool:
+    """Whether a Lark or Telegram user wrote as the operator.
 
-    if group or not sender:
-        return False  # never the operator's own turn, whoever it is
+    A group text answer needs an explicit binding and the operator's person identity. A group gate button can
+    submit an answer under the card's own authorization, and its answer is stored as outside content. An
+    unavailable operator id also leaves the answer fenced."""
+    from .message import builtin_channel_id
+    from .operator_identity import is_operator, may_act_in_bound_group, operator_sender_id
+
+    if not sender:
+        return False
     try:
         operator = await operator_sender_id(channel_id or builtin_channel_id(channel))
     except Exception:
         logger.warning("could not read the operator's sender id of %s; the message counts as someone else's",
                        channel_id or channel, exc_info=True)
         return False
+    if group:
+        return may_act_in_bound_group(
+            bound=bound, sender=sender, operator_id=operator, principal_kind=principal_kind)
     return is_operator(channel=channel, group=group, sender=sender, client_id=None, operator_id=operator)
 
 
@@ -397,6 +435,7 @@ async def post_message(
     task_id: str, label: str, data: Mapping[str, Any], *, has_planner: bool, bus: MessageBus, source: AgentAddress,
     via: str = VIA_DASHBOARD, end: bool = False, origin: Mapping[str, Any] | None = None,
     from_operator: bool | None = None,
+    claim_card: Callable[[Any], Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:
     """Add the user's message (``end``: their end of the discussion) to the task's gate ``label``, and wake its
     Planner when it runs (``has_planner``). ``origin`` is the channel message it is, when it came from one
@@ -416,7 +455,8 @@ async def post_message(
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     message = {**_message(data, current, end=end), "via": via, "from_operator": from_operator,
                **{key: origin.get(key) for key in ("author", "channel", "channel_id", "chat", "external_id") if origin}}
-    gate, added = await db_user_gates.add_user_message(task_id, label, message)
+    write_kwargs = {"claim_card": claim_card} if claim_card is not None else {}
+    gate, added = await db_user_gates.add_user_message(task_id, label, message, **write_kwargs)
     if gate is None:
         raise RequestError(HTTP_404, f"task {task_id} has no gate {label}")
     if added is None:
@@ -455,9 +495,9 @@ def _hours(since: datetime | None) -> int:
 
 
 class GateReminders:
-    """Every ``interval`` seconds, note each gate that has waited for the user for its project's
-    ``gate_reminder_hours`` since it was last quiet: a reminder in its discussion and a line in its task's
-    activity."""
+    """Every ``interval`` seconds, note each gate whose next backoff point since it opened has passed: one reminder
+    in its discussion and a line in its task's activity, at one, two and four times the project's
+    ``gate_reminder_hours``, then no more (the gate stays in Needs you and the morning brief until answered)."""
 
     def __init__(self, *, interval: float = REMINDER_CHECK_SEC) -> None:
         self._interval = interval

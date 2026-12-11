@@ -158,6 +158,9 @@ async def _run(data: dict[str, Any], *, apply: bool, client: bool = False) -> co
         await scheduler_settings.load()  # a minimum interval in the file applies at once
         await persona.load()  # the default Manager's persona applies at once
         await chat_settings.load()
+        from . import task_conversations_settings
+
+        await task_conversations_settings.load()
         if "manager_lanes" in data.get("settings", {}):
             from . import lanes_settings
 

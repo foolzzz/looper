@@ -1,16 +1,16 @@
 """The chat's system settings (``system_settings``), edited in Settings → Chat.
 
 ``chat.stop_enabled``: whether a reply can be stopped (Esc and the Stop button in the dashboard,
-``POST /api/chat/stop``, ``/stop`` on Telegram and Lark). Experimental, and off by default until the criteria of chat-stop-v2 section 10 are met.
+``POST /api/chat/stop``, ``/stop`` on Telegram and Lark). On by default (an explicit stored false turns it off).
 
 ``manager.completion_turns``: whether a task's end in a direct chat or the dashboard chat is told by the Manager
 in a read-only turn of its own (``dm_only``) instead of the code notice (``dm_only`` is the default, ``off`` the earlier behaviour; manager completion
 ledger RFC section 3.7).
 
 ``manager.research_order``: whether the default Manager's contract says where to look things up, and in what order,
-before it asks the user (``research_order``; off by default).
+before it asks the user (``research_order``; on by default, an explicit stored false turns it off).
 
-``manager.metrics.enabled``: operator-only observational metrics, off by default; edited through
+``manager.metrics.enabled``: operator-only observational metrics, on by default (an explicit stored false turns it off); edited through
 ``manager_metrics_settings.get`` and ``manager_metrics_settings.update``, separately from client chat settings.
 
 ``channels.outbound.enabled``: the operator's shared write gateway and durable channel outbox
@@ -19,16 +19,21 @@ Lark is wired first; Telegram follows separately.
 
 ``manager.shell_sandbox.enabled`` / ``.allowed_domains``: the default Manager's optional shell sandbox, off by
 default; its v1 operations are ``manager_shell_sandbox.get`` and ``manager_shell_sandbox.update``.
-``manager.delivery_guard.enabled``: operator-only delivery guard configuration, disabled by default.
-The Manager behavior is wired separately; its v1 operations are ``delivery_guard.get`` and ``delivery_guard.update``.
+``manager.delivery_guard.enabled``: operator-only delivery guard configuration, enabled by default (an explicit stored false turns it off).
+The Manager reads it: a successful empty reply to a user turn continues the same session, at most twice. Its v1
+operations are ``delivery_guard.get`` and ``delivery_guard.update``.
 
 ``manager.mid_turn_input.enabled``: whether the default Manager merges eligible operator messages into a
 running user turn; disabled by default, configured only through ``mid_turn_input.get/update``.
 ``manager.mid_turn_input.on_demand``: a separate key; on (with ``enabled`` off) only messages sent with
 ``delivery=steer`` may join a running turn. Default off; configured only through ``mid_turn_steer.get/update``.
 
+``manager.inbound_coalesce.enabled`` and ``manager.inbound_coalesce.window_ms``: whether rapid consecutive messages
+from the same sender in the same chat within a short window (1500 ms default, 100..5000 ms) are combined into one
+Manager turn; disabled by default, configured only through ``inbound_coalesce.get/update``.
+
 ``ledger.enabled``: whether the ledger records what waits for the user, what was decided and who does what
-(off by default). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
+(on by default, an explicit stored false turns it off). The ledger reads it from the database (``db.ledger.enabled``); this module does not keep a
 second copy. Turning it on names the enabled bots that have no operator id.
 
 ``delivery.enabled``: whether proactive messages pass the delivery layer (``proactive_delivery``) before they go
@@ -38,6 +43,10 @@ out; off by default (proactive delivery RFC section 2). Operator-only, through `
 ``morning_brief.enabled``, ``morning_brief.time`` and ``morning_brief.cutoff``: the weekday morning brief
 (off by default, 09:15 to 12:00 local).
 Operator-only, through ``morning_brief.get`` and ``morning_brief.update``. Not part of the chat settings clients see.
+
+``morning_brief.task_sections``: whether the brief also renders the code-written "anomalies" and "tasks that ended"
+sections (off by default). It shares ``morning_brief.get`` / ``morning_brief.update``; while it is off those sections
+are neither read nor rendered, so the brief is byte-identical.
 
 ``manager.session_routing.enabled`` and ``manager.sessions.max_resident``: whether the default Manager gives each
 group and each other sender's direct chat a session of its own, and how many sessions keep a process resident
@@ -49,7 +58,9 @@ Turn context, timezone and reply language have separate operator-only
 
 Stop, completion turns, research order, metrics, delivery guard, outbound writes, turn context, the delivery
 layer, session routing and the morning brief are kept in memory: ``load`` reads them at startup and updates
-refresh them. Until loaded, the switches are off and the brief's time is 09:15.
+refresh them. Until loaded, stopping a reply, research order, metrics, the delivery guard and turn context are on;
+outbound writes, the delivery layer, session routing and the morning brief are off, and the brief's
+time is 09:15. Completion turns are ``dm_only``.
 """
 
 from __future__ import annotations
@@ -70,17 +81,17 @@ from ..db import ledger as db_ledger
 from ..db import system_settings as db_settings
 
 STOP_ENABLED_KEY = "chat.stop_enabled"
-DEFAULT_STOP_ENABLED = False
+DEFAULT_STOP_ENABLED = True
 COMPLETION_TURNS_KEY = "manager.completion_turns"
 RESEARCH_ORDER_KEY = "manager.research_order"
-DEFAULT_RESEARCH_ORDER = False
+DEFAULT_RESEARCH_ORDER = True
 METRICS_ENABLED_KEY = "manager.metrics.enabled"
-DEFAULT_METRICS_ENABLED = False
+DEFAULT_METRICS_ENABLED = True
 DELIVERY_GUARD_KEY = "manager.delivery_guard.enabled"
 SHELL_SANDBOX_KEY = "manager.shell_sandbox.enabled"
 SHELL_SANDBOX_DOMAINS_KEY = "manager.shell_sandbox.allowed_domains"
 DEFAULT_SHELL_SANDBOX_DOMAINS: tuple[str, ...] = ("*",)
-DEFAULT_DELIVERY_GUARD_ENABLED = False
+DEFAULT_DELIVERY_GUARD_ENABLED = True
 # Whether a runtime must give the task Manager's direct session an OS shell sandbox. Absent means not_required;
 # nothing migrates a value in. It never changes Claude Code's launch: that stays sandboxed under both values.
 TASK_MANAGER_DIRECT_SANDBOX_KEY = "task_manager.direct_sandbox"
@@ -90,6 +101,12 @@ MID_TURN_INPUT_KEY = "manager.mid_turn_input.enabled"
 DEFAULT_MID_TURN_INPUT_ENABLED = False
 MID_TURN_ON_DEMAND_KEY = "manager.mid_turn_input.on_demand"
 DEFAULT_MID_TURN_ON_DEMAND = False
+INBOUND_COALESCE_ENABLED_KEY = "manager.inbound_coalesce.enabled"
+DEFAULT_INBOUND_COALESCE_ENABLED = False
+INBOUND_COALESCE_WINDOW_MS_KEY = "manager.inbound_coalesce.window_ms"
+DEFAULT_INBOUND_COALESCE_WINDOW_MS = 1500
+INBOUND_COALESCE_WINDOW_MS_RANGE = (100, 5000)
+INBOUND_COALESCE_FIELDS = ("enabled", "window_ms")
 OUTBOUND_ENABLED_KEY = "channels.outbound.enabled"
 DEFAULT_OUTBOUND_ENABLED = False
 OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_in_flight=4)
@@ -100,9 +117,11 @@ DEFAULT_DELIVERY_ENABLED = False
 MORNING_BRIEF_ENABLED_KEY = "morning_brief.enabled"
 MORNING_BRIEF_TIME_KEY = "morning_brief.time"
 MORNING_BRIEF_CUTOFF_KEY = "morning_brief.cutoff"
+MORNING_BRIEF_TASK_SECTIONS_KEY = "morning_brief.task_sections"
 DEFAULT_MORNING_BRIEF_ENABLED = False
 DEFAULT_MORNING_BRIEF_TIME = "09:15"
 DEFAULT_MORNING_BRIEF_CUTOFF = "12:00"
+DEFAULT_MORNING_BRIEF_TASK_SECTIONS = False
 _MORNING_BRIEF_TIME = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 FIELDS = ("stop_enabled", "completion_turns", "research_order", "ledger_enabled")
 OPERATOR_FIELDS = ("ledger_enabled",)  # only the operator sets the ledger
@@ -112,9 +131,17 @@ logger = logging.getLogger(__name__)
 TURN_CONTEXT_KEY = "manager.turn_context.enabled"
 TIMEZONE_KEY = "user.timezone"
 REPLY_LANGUAGE_KEY = "user.reply_language"
-_turn_context_enabled = False
+DEFAULT_TURN_CONTEXT_ENABLED = True
+_turn_context_enabled = DEFAULT_TURN_CONTEXT_ENABLED
+_turn_context_explicit = False
 _timezone: str | None = None
 _reply_language = "zh-CN"
+
+
+def _stored_flag(stored: Mapping[str, Any], key: str, default: bool) -> bool:
+    """A stored switch: no row takes the default, an explicit row is on only when it is ``true``."""
+    value = stored.get(key)
+    return default if value is None else value == "true"
 
 
 def turn_context_enabled() -> bool:
@@ -146,19 +173,25 @@ _completion_turns = DEFAULT_COMPLETION_TURNS
 # Whether the operator stored a value: the built-in default covers runs a person started, not scheduled ones.
 _completion_turns_explicit = False
 _research_order = DEFAULT_RESEARCH_ORDER
+_research_order_explicit = False
 _metrics_enabled = DEFAULT_METRICS_ENABLED
+_metrics_explicit = False
 _outbound_enabled = DEFAULT_OUTBOUND_ENABLED
 _outbound_limits = dict(OUTBOUND_DEFAULTS)
 _delivery_guard_enabled = DEFAULT_DELIVERY_GUARD_ENABLED
+_delivery_guard_explicit = False
 _shell_sandbox_enabled = False
 _task_manager_direct_sandbox = DEFAULT_TASK_MANAGER_DIRECT_SANDBOX
 _shell_sandbox_domains = DEFAULT_SHELL_SANDBOX_DOMAINS
 _mid_turn_input_enabled = DEFAULT_MID_TURN_INPUT_ENABLED
 _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
+_inbound_coalesce_enabled = DEFAULT_INBOUND_COALESCE_ENABLED
+_inbound_coalesce_window_ms = DEFAULT_INBOUND_COALESCE_WINDOW_MS
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
 _morning_brief_cutoff: str | None = None
+_morning_brief_task_sections = DEFAULT_MORNING_BRIEF_TASK_SECTIONS
 
 
 def stop_enabled() -> bool:
@@ -208,15 +241,18 @@ def set_metrics_enabled(value: bool) -> None:
 
 
 def metrics_view() -> dict[str, bool]:
-    return {"enabled": _metrics_enabled}
+    """``enabled_is_default`` is true when no ``manager.metrics.enabled`` row is stored."""
+    return {"enabled": _metrics_enabled, "enabled_is_default": not _metrics_explicit}
 
 
 async def update_metrics(value: bool | None) -> dict[str, bool]:
-    """Persist the operator-only metrics switch separately from client chat settings."""
+    """Persist the operator-only metrics switch separately from client chat settings. Null clears the row."""
+    global _metrics_explicit
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({METRICS_ENABLED_KEY: None if value is None else ("true" if value else "false")})
     set_metrics_enabled(DEFAULT_METRICS_ENABLED if value is None else value)
+    _metrics_explicit = value is not None
     return metrics_view()
 
 
@@ -301,24 +337,27 @@ def delivery_guard_enabled() -> bool:
 
 
 def set_delivery_guard_enabled(value: bool) -> None:
-    """Apply the delivery setting in memory; Manager wiring is a separate change."""
+    """Apply the delivery setting in memory. The Manager reads this on the user turn."""
     global _delivery_guard_enabled
     _delivery_guard_enabled = value
 
 
 def delivery_guard_view() -> dict[str, bool]:
-    return {"enabled": _delivery_guard_enabled}
+    """``enabled_is_default`` is true when no ``manager.delivery_guard.enabled`` row is stored."""
+    return {"enabled": _delivery_guard_enabled, "enabled_is_default": not _delivery_guard_explicit}
 
 
 async def update_delivery_guard(value: bool | None) -> dict[str, bool]:
-    """Persist an operator's choice; null restores the disabled default.
+    """Persist an operator's choice; null restores the built-in default, which is enabled.
 
     Separate from ``update`` so existing chat settings exposed to clients stay unchanged.
     """
+    global _delivery_guard_explicit
     if value is not None and not isinstance(value, bool):
         raise ValueError("enabled must be true, false or null")
     await db_settings.put_settings({DELIVERY_GUARD_KEY: None if value is None else ("true" if value else "false")})
     set_delivery_guard_enabled(DEFAULT_DELIVERY_GUARD_ENABLED if value is None else value)
+    _delivery_guard_explicit = value is not None
     return delivery_guard_view()
 
 
@@ -402,6 +441,75 @@ async def update_mid_turn_steer(value: bool | None) -> dict[str, bool]:
     return mid_turn_steer_view()
 
 
+def checked_inbound_coalesce_window_ms(value: Any) -> int:
+    """Validate a coalescing window in milliseconds (``100..5000``)."""
+    low, high = INBOUND_COALESCE_WINDOW_MS_RANGE
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"window_ms must be an integer from {low} to {high}")
+    return value
+
+
+def inbound_coalesce_enabled() -> bool:
+    return _inbound_coalesce_enabled
+
+
+def inbound_coalesce_window_ms() -> int:
+    return _inbound_coalesce_window_ms
+
+
+def inbound_coalesce_snapshot() -> dict[str, Any]:
+    return {"enabled": _inbound_coalesce_enabled, "window_ms": _inbound_coalesce_window_ms}
+
+
+def set_inbound_coalesce(enabled: bool, window_ms: int | None = None) -> None:
+    """Apply coalescing settings in memory (``load`` and ``update_inbound_coalesce`` store them; tests use directly)."""
+    global _inbound_coalesce_enabled, _inbound_coalesce_window_ms
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be true or false")
+    if window_ms is not None:
+        window_ms = checked_inbound_coalesce_window_ms(window_ms)
+    _inbound_coalesce_enabled = enabled
+    if window_ms is not None:
+        _inbound_coalesce_window_ms = window_ms
+
+
+def checked_inbound_coalesce(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate operator-only inbound coalescing controls before confirmation or write."""
+    if unknown := [key for key in body if key not in INBOUND_COALESCE_FIELDS]:
+        raise ValueError(f"unknown inbound_coalesce setting {unknown[0]!r}")
+    if not body:
+        raise ValueError(f"give at least one of {', '.join(INBOUND_COALESCE_FIELDS)} (null: the default)")
+    values: dict[str, Any] = {}
+    if "enabled" in body:
+        value = body["enabled"]
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("enabled must be true, false or null")
+        values["enabled"] = value
+    if "window_ms" in body:
+        value = body["window_ms"]
+        values["window_ms"] = None if value is None else checked_inbound_coalesce_window_ms(value)
+    return values
+
+
+async def update_inbound_coalesce(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist operator-only inbound coalescing controls; null restores the default."""
+    values = checked_inbound_coalesce(body)
+    stored: dict[str, str | None] = {}
+    enabled = _inbound_coalesce_enabled
+    window_ms = _inbound_coalesce_window_ms
+    if "enabled" in values:
+        value = values["enabled"]
+        stored[INBOUND_COALESCE_ENABLED_KEY] = None if value is None else ("true" if value else "false")
+        enabled = DEFAULT_INBOUND_COALESCE_ENABLED if value is None else value
+    if "window_ms" in values:
+        value = values["window_ms"]
+        stored[INBOUND_COALESCE_WINDOW_MS_KEY] = None if value is None else str(value)
+        window_ms = DEFAULT_INBOUND_COALESCE_WINDOW_MS if value is None else value
+    await db_settings.put_settings(stored)
+    set_inbound_coalesce(enabled, window_ms)
+    return inbound_coalesce_snapshot()
+
+
 def delivery_enabled() -> bool:
     return _delivery_enabled
 
@@ -473,22 +581,36 @@ def set_morning_brief_cutoff(value: str | None) -> None:
     _morning_brief_cutoff = value
 
 
+def morning_brief_task_sections() -> bool:
+    return _morning_brief_task_sections
+
+
+def set_morning_brief_task_sections(value: bool) -> None:
+    """Apply a value in memory only (``load`` and ``update_morning_brief`` store it; tests use this directly)."""
+    global _morning_brief_task_sections
+    _morning_brief_task_sections = value
+
+
 def morning_brief_view() -> dict[str, Any]:
     return {"enabled": _morning_brief_enabled, "time": _morning_brief_time, "cutoff": _morning_brief_cutoff_view(morning_brief_cutoff()),
-            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived"}
+            "cutoff_source": "stored" if _morning_brief_cutoff is not None else "derived",
+            "task_sections": _morning_brief_task_sections}
 
 
 def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
     """Validate the complete prospective window before confirmation or any write."""
-    unknown = [key for key in body if key not in ("enabled", "time", "cutoff")]
+    unknown = [key for key in body if key not in ("enabled", "time", "cutoff", "task_sections")]
     if unknown:
-        raise ValueError(f"unknown setting {unknown[0]!r}; the morning brief has enabled, time, cutoff")
+        raise ValueError(f"unknown setting {unknown[0]!r}; the morning brief has enabled, time, cutoff, task_sections")
     if not body:
-        raise ValueError("give at least one of enabled, time, cutoff (null: the default)")
+        raise ValueError("give at least one of enabled, time, cutoff, task_sections (null: the default)")
     enabled = body["enabled"] if "enabled" in body else None
     when = body["time"] if "time" in body else None
     if "enabled" in body and enabled is not None and not isinstance(enabled, bool):
         raise ValueError("enabled must be true, false or null")
+    task_sections = body["task_sections"] if "task_sections" in body else None
+    if "task_sections" in body and task_sections is not None and not isinstance(task_sections, bool):
+        raise ValueError("task_sections must be true, false or null")
     cutoff = body.get("cutoff")
     for name, value in (("time", when), ("cutoff", cutoff)):
         if name in body and value is not None and (not isinstance(value, str) or _MORNING_BRIEF_TIME.fullmatch(value) is None):
@@ -499,7 +621,9 @@ def checked_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("cutoff must be later than time")
     effective_cutoff = time.fromisoformat(chosen_cutoff) if chosen_cutoff is not None else derived_morning_brief_cutoff(effective_time)
     return {"enabled": (DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled) if "enabled" in body else _morning_brief_enabled,
-            "time": effective_time, "cutoff": _morning_brief_cutoff_view(effective_cutoff)}
+            "time": effective_time, "cutoff": _morning_brief_cutoff_view(effective_cutoff),
+            "task_sections": ((DEFAULT_MORNING_BRIEF_TASK_SECTIONS if task_sections is None else task_sections)
+                              if "task_sections" in body else _morning_brief_task_sections)}
 
 
 async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -513,6 +637,9 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         stored[MORNING_BRIEF_TIME_KEY] = body["time"]
     if "cutoff" in body:
         stored[MORNING_BRIEF_CUTOFF_KEY] = body["cutoff"]
+    if "task_sections" in body:
+        sections = body["task_sections"]
+        stored[MORNING_BRIEF_TASK_SECTIONS_KEY] = None if sections is None else ("true" if sections else "false")
     await db_settings.put_settings(stored)
     if "enabled" in body:
         set_morning_brief_enabled(DEFAULT_MORNING_BRIEF_ENABLED if enabled is None else enabled)
@@ -521,6 +648,8 @@ async def update_morning_brief(body: Mapping[str, Any]) -> dict[str, Any]:
         set_morning_brief_time(DEFAULT_MORNING_BRIEF_TIME if when is None else when)
     if "cutoff" in body:
         set_morning_brief_cutoff(body["cutoff"])
+    if "task_sections" in body:
+        set_morning_brief_task_sections(DEFAULT_MORNING_BRIEF_TASK_SECTIONS if sections is None else sections)
     return morning_brief_view()
 
 
@@ -544,11 +673,13 @@ async def load() -> bool:
     from . import operator_profile, receipts_settings, status_card
     from .browser import browser_settings
 
-    global _turn_context_enabled, _timezone, _reply_language
+    global _turn_context_enabled, _turn_context_explicit, _timezone, _reply_language
+    global _metrics_explicit, _research_order_explicit, _delivery_guard_explicit
     try:
         stored = await db_settings.get_settings([
             STOP_ENABLED_KEY, COMPLETION_TURNS_KEY, RESEARCH_ORDER_KEY, METRICS_ENABLED_KEY, DELIVERY_GUARD_KEY,
             MID_TURN_INPUT_KEY, MID_TURN_ON_DEMAND_KEY,
+            INBOUND_COALESCE_ENABLED_KEY, INBOUND_COALESCE_WINDOW_MS_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
             session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
             session_routing.MAX_RESIDENT_KEY,
@@ -559,6 +690,7 @@ async def load() -> bool:
             browser_settings.RETENTION_DAYS_KEY,
             *("channels.outbound." + key for key in OUTBOUND_DEFAULTS),
             MORNING_BRIEF_ENABLED_KEY, MORNING_BRIEF_TIME_KEY, MORNING_BRIEF_CUTOFF_KEY,
+            MORNING_BRIEF_TASK_SECTIONS_KEY,
             SHELL_SANDBOX_KEY, SHELL_SANDBOX_DOMAINS_KEY, TASK_MANAGER_DIRECT_SANDBOX_KEY,
         ])
     except Exception as exc:
@@ -569,19 +701,33 @@ async def load() -> bool:
     _load_task_manager_direct_sandbox(stored.get(TASK_MANAGER_DIRECT_SANDBOX_KEY))
     session_routing.apply_stored(stored)
     await operator_profile.backfill_held(stored)
-    _turn_context_enabled = stored.get(TURN_CONTEXT_KEY) == "true"
+    _turn_context_enabled = _stored_flag(stored, TURN_CONTEXT_KEY, DEFAULT_TURN_CONTEXT_ENABLED)
+    _turn_context_explicit = TURN_CONTEXT_KEY in stored
     _timezone = stored.get(TIMEZONE_KEY)
     _reply_language = stored.get(REPLY_LANGUAGE_KEY, "zh-CN")
     if _reply_language not in ("zh-CN", "en"):
         _reply_language = "zh-CN"
-    set_stop_enabled(stored.get(STOP_ENABLED_KEY) == "true")
-    set_metrics_enabled(stored.get(METRICS_ENABLED_KEY) == "true")
-    set_research_order(stored.get(RESEARCH_ORDER_KEY) == "true")
-    set_delivery_guard_enabled(stored.get(DELIVERY_GUARD_KEY) == "true")
+    set_stop_enabled(_stored_flag(stored, STOP_ENABLED_KEY, DEFAULT_STOP_ENABLED))
+    set_metrics_enabled(_stored_flag(stored, METRICS_ENABLED_KEY, DEFAULT_METRICS_ENABLED))
+    _metrics_explicit = METRICS_ENABLED_KEY in stored
+    set_research_order(_stored_flag(stored, RESEARCH_ORDER_KEY, DEFAULT_RESEARCH_ORDER))
+    _research_order_explicit = RESEARCH_ORDER_KEY in stored
+    set_delivery_guard_enabled(_stored_flag(stored, DELIVERY_GUARD_KEY, DEFAULT_DELIVERY_GUARD_ENABLED))
+    _delivery_guard_explicit = DELIVERY_GUARD_KEY in stored
     set_manager_shell_sandbox(stored.get(SHELL_SANDBOX_KEY) == "true",
                               _stored_shell_sandbox_domains(stored.get(SHELL_SANDBOX_DOMAINS_KEY)))
     set_mid_turn_input_enabled(stored.get(MID_TURN_INPUT_KEY) == "true")
     set_mid_turn_on_demand(stored.get(MID_TURN_ON_DEMAND_KEY) == "true")
+    raw_coalesce_window = stored.get(INBOUND_COALESCE_WINDOW_MS_KEY)
+    coalesce_window = DEFAULT_INBOUND_COALESCE_WINDOW_MS
+    if raw_coalesce_window is not None:
+        try:
+            coalesce_window = checked_inbound_coalesce_window_ms(int(raw_coalesce_window))
+        except (ValueError, TypeError):
+            logger.warning("Ignoring invalid %s %r; using default %d ms",
+                           INBOUND_COALESCE_WINDOW_MS_KEY, raw_coalesce_window, DEFAULT_INBOUND_COALESCE_WINDOW_MS)
+            coalesce_window = DEFAULT_INBOUND_COALESCE_WINDOW_MS
+    set_inbound_coalesce(stored.get(INBOUND_COALESCE_ENABLED_KEY) == "true", coalesce_window)
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
@@ -594,6 +740,7 @@ async def load() -> bool:
                        raw_cutoff, morning_brief_time())
         raw_cutoff = None
     set_morning_brief_cutoff(raw_cutoff)
+    set_morning_brief_task_sections(stored.get(MORNING_BRIEF_TASK_SECTIONS_KEY) == "true")
     set_outbound_enabled(stored.get(OUTBOUND_ENABLED_KEY) == "true")
     limits = {}
     for key, default in OUTBOUND_DEFAULTS.items():
@@ -622,10 +769,16 @@ async def load() -> bool:
 
 
 async def settings_view() -> dict[str, Any]:
-    """The settings in effect. ``ledger_enabled`` is the stored row (``db.ledger.enabled``), not a copy in memory."""
+    """The settings in effect. ``ledger_enabled`` is the stored row, not a copy in memory.
+
+    ``research_order_is_default`` and ``ledger_enabled_is_default`` are true when that key has no row.
+    """
+    raw_ledger = (await db_settings.get_settings([db_ledger.ENABLED_KEY])).get(db_ledger.ENABLED_KEY)
     return {"stop_enabled": _stop_enabled, "completion_turns": _completion_turns.value,
             "completion_turns_is_default": not _completion_turns_explicit,
-            "research_order": _research_order, "ledger_enabled": await db_ledger.enabled()}
+            "research_order": _research_order, "research_order_is_default": not _research_order_explicit,
+            "ledger_enabled": db_ledger.DEFAULT_ENABLED if raw_ledger is None else raw_ledger == "true",
+            "ledger_enabled_is_default": raw_ledger is None}
 
 
 def checked(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -677,7 +830,8 @@ async def update(body: Mapping[str, Any]) -> dict[str, Any]:
     await db_settings.put_settings(stored)
     await load()
     view = await settings_view()
-    if values.get("ledger_enabled") is True:
+    if "ledger_enabled" in values and (
+            db_ledger.DEFAULT_ENABLED if values["ledger_enabled"] is None else values["ledger_enabled"]):
         from .channels.operator_ids import missing
 
         view["missing_operator_ids"] = [
@@ -744,7 +898,8 @@ def turn_context_view() -> dict[str, Any]:
     """Operator-only settings, kept out of the existing client chat view."""
     from .turn_context import server_zone
 
-    return {"turn_context_enabled": _turn_context_enabled, "timezone": _timezone,
+    return {"turn_context_enabled": _turn_context_enabled,
+            "turn_context_enabled_is_default": not _turn_context_explicit, "timezone": _timezone,
             "server_timezone": str(server_zone()), "reply_language": _reply_language}
 
 
@@ -789,11 +944,14 @@ async def update_turn_context(body: Mapping[str, Any]) -> dict[str, Any]:
         if field in values:
             stored[key] = values[field]
     missing_bots = None
-    if values.get("turn_context_enabled") is True:
-        from .channels.operator_ids import missing
+    if "turn_context_enabled" in values:
+        value = values["turn_context_enabled"]
+        enabled = DEFAULT_TURN_CONTEXT_ENABLED if value is None else value
+        if enabled:
+            from .channels.operator_ids import missing
 
-        # A failed lookup must not silently enable the switch.
-        missing_bots = await missing()
+            # A failed lookup must not silently enable the switch.
+            missing_bots = await missing()
     await db_settings.put_settings(stored)
     await load()
     view = turn_context_view()

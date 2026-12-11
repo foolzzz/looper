@@ -8,7 +8,7 @@ import pytest
 from looper.agents.triage_model import Category
 from looper.db import triage_events
 from tests.db_support import DSN, run_db
-from tests.subscription_support import add, source
+from tests.subscription_support import DM, add, source
 
 pytestmark = pytest.mark.skipif(not DSN, reason="requires disposable LOOPER_TEST_DATABASE_URL")
 NOW = datetime(2026, 11, 23, 9, 15, tzinfo=timezone.utc)
@@ -135,5 +135,64 @@ def test_window_order_limit_and_consumed_events(monkeypatch):
         assert next(row for row in all_events if row.id == ids[0]).flagged is True
         assert {old, consumed}.isdisjoint(row.id for row in all_events)
         assert await pool.fetchval("SELECT count(*) FROM morning_brief_triage") == 1  # reads consume nothing
+
+    run_db(check, monkeypatch)
+
+
+def test_operator_own_flag_requires_all_window_sources_from_operator_digest(monkeypatch):
+    async def check(pool):
+        await seed(pool)
+        await pool.execute("INSERT INTO schedule_runs (id, schedule_id, status, trigger, scheduled_for) "
+                           "VALUES ('mix', 's', 'completed', 'manual', $1)", NOW)
+        own_seq = await add(pool, "Own progress", sent_at=NOW, sender=DM)
+        own_with_ctx_seq = await add(pool, "Own progress with context", sent_at=NOW, sender=DM)
+        ctx_seq = await add(pool, "Other context outside window", sent_at=NOW, sender="ou_alice")
+        peer_seq = await add(pool, "Peer message", sent_at=NOW, sender="ou_alice")
+        bot_seq = await add(pool, "Bot notice", sent_at=NOW, sender=DM, sender_kind="app")
+        mix_own = await add(pool, "Operator part", sent_at=NOW, sender=DM)
+        mix_peer = await add(pool, "Peer part", sent_at=NOW, sender="ou_alice")
+        imp_own = await add(pool, "Own important fallback", sent_at=NOW, sender=DM)
+        window = [own_seq, own_with_ctx_seq, peer_seq, bot_seq, mix_own, mix_peer, imp_own]
+        await pool.execute("INSERT INTO subscription_runs (run_id, from_seq, to_seq, window_seqs) "
+                           "VALUES ('mix', 0, $1, $2)", window[-1], window)
+        own_id = await event(pool, "mix", [own_seq])
+        own_ctx_id = await event(pool, "mix", [own_with_ctx_seq, ctx_seq])
+        peer_id = await event(pool, "mix", [peer_seq])
+        bot_id = await event(pool, "mix", [bot_seq])
+        mix_id = await event(pool, "mix", [mix_own, mix_peer])
+        imp_id = await event(pool, "mix", [imp_own], category="important", state="fallback", reason="turn_timeout")
+        async with pool.acquire() as conn, conn.transaction(readonly=True):
+            events, _ = await triage_events.for_brief(conn, dates_start=NOW, limit=20)
+            has_other = await triage_events.has_non_operator_for_brief(conn, dates_start=NOW)
+        by_id = {row.id: row.operator_own for row in events}
+        assert by_id == {own_id: True, own_ctx_id: True, peer_id: False, bot_id: False, mix_id: False, imp_id: False}
+        assert has_other is True
+
+    run_db(check, monkeypatch)
+
+
+def test_has_non_operator_for_brief_checks_beyond_the_brief_limit(monkeypatch):
+    async def check(pool):
+        await seed(pool)
+        await pool.execute("INSERT INTO schedule_runs (id, schedule_id, status, trigger, scheduled_for) "
+                           "VALUES ('many', 's', 'completed', 'manual', $1)", NOW)
+        own_seqs = [await add(pool, f"Own {n}", sent_at=NOW + timedelta(minutes=n + 1), sender=DM) for n in range(11)]
+        await pool.execute("INSERT INTO subscription_runs (run_id, from_seq, to_seq, window_seqs) "
+                           "VALUES ('many', 0, $1, $2)", own_seqs[-1], own_seqs)
+        for n, seq in enumerate(own_seqs):
+            await event(pool, "many", [seq], sent=NOW + timedelta(minutes=n + 1))
+        async with pool.acquire() as conn:
+            shown, more = await triage_events.for_brief(conn, dates_start=NOW, limit=10)
+            assert len(shown) == 10 and more == 1 and all(row.operator_own for row in shown)
+            assert await triage_events.has_non_operator_for_brief(conn, dates_start=NOW) is False
+        # Add one older peer event beyond the newest 10 operator-own events.
+        older_peer = await add(pool, "Older peer", sent_at=NOW, sender="ou_alice")
+        await pool.execute("UPDATE subscription_runs SET window_seqs = window_seqs || $1::bigint WHERE run_id = 'many'",
+                           older_peer)
+        await event(pool, "many", [older_peer], sent=NOW)
+        async with pool.acquire() as conn:
+            shown, more = await triage_events.for_brief(conn, dates_start=NOW, limit=10)
+            assert len(shown) == 10 and more == 2 and all(row.operator_own for row in shown)
+            assert await triage_events.has_non_operator_for_brief(conn, dates_start=NOW) is True
 
     run_db(check, monkeypatch)

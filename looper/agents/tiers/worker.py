@@ -55,8 +55,9 @@ from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
 from ..supervisor import RECANCEL_SEC, cancel_tasks
+from .. import file_io
 from .. import fallback_policy
-from ..agent_settings import AgentSettings, AgentType, Launch, fallback_settings, load_agent_settings, load_task_limit
+from ..agent_settings import AgentSettings, AgentType, Launch, Layer, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
@@ -66,7 +67,8 @@ from ...db import memory_lesson_injection as db_lesson_injection
 from .. import memory_lesson_injection as lesson_injection
 from ..memory_model import format_id
 from .. import keeper, kept_dirs, output_gate
-from .. import worker_interruption
+from .. import research, worker_interruption
+from .. import worker_confinement
 from ..keeper.client import KeeperGone
 from ..keeper.protocol import ErrorCode, KeeperError
 from ..kept_run import (AdoptFailure, AdoptOutcome, AdoptResult, AttachError, DetachKind, DetachOutcome,
@@ -109,6 +111,7 @@ from ..system_prompt import (
 )
 
 if TYPE_CHECKING:
+    from ..process_confinement import ConfinementError
     from ..room import Seat
     from ..system_prompt import SystemPrompt
     from ..runtimes.runner.turn import TurnLimits
@@ -382,13 +385,17 @@ def _git_dir_warning(warnings: Sequence[ref_links.Finding]) -> str:
     return "Warning: Looper ran git anyway in the work directory: " + " ".join(said)
 
 
+def _has_git_marker(work_dir: str | Path) -> bool:
+    here = Path(work_dir).resolve()
+    return any(os.path.lexists(place / ".git") for place in (here, *here.parents))
+
+
 async def _git_dir_refusal(work_dir: str | Path, warnings: list[ref_links.Finding] | None = None) -> str | None:
     """The full walk at the start and end of a step: why ``work_dir``'s git directory is refused (``REF_REASONS``),
     else None; what the walk only warns about is added to ``warnings``. Any other outcome of the check is left to the
     git commands themselves. A directory with no ``.git`` at or above it starts no process."""
     try:
-        here = Path(work_dir).resolve()
-        if not any(os.path.lexists(place / ".git") for place in (here, *here.parents)):
+        if not await asyncio.to_thread(_has_git_marker, work_dir):
             return None
         inspection = await git_safe.check_repository_async(work_dir)
         if warnings is not None and inspection is not None:
@@ -625,15 +632,25 @@ def answers_only_reminders(result_event: dict[str, Any], reminders: Collection[s
     return bool(answered) and bool(reminders) and all(u in reminders for u in answered)
 
 
+def _file_stderr_tail(path: Path) -> str:
+    with path.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4_000))
+        return stream.read(4_000).decode("utf-8", errors="replace")
+
+
 class ProcessRun:
     """One runtime process, with its channel and process-tree cleanup owned together."""
 
     def __init__(self, runtime: RuntimeAdapter, command: list[str], *, launch: Launch,
                  cwd: str | Path, session_dir: Path | None, label: str, prompt_file: Path | None = None,
-                 max_turns: int = 0, runtime_root: Path | None = None, task_budget_usd: float | None = None) -> None:
+                 max_turns: int = 0, runtime_root: Path | None = None, task_budget_usd: float | None = None,
+                 project_id: str | None = None, confinement_host: worker_confinement.Host | None = None) -> None:
         self._runtime_root, self._task_budget_usd = runtime_root, task_budget_usd
+        self._project_id = project_id
+        self._confinement_host = confinement_host
         self._runtime, self._command, self._launch = runtime, command, launch
         self._cwd, self._session_dir, self._label = cwd, session_dir, label
+        self._agy_dir = Path(command[command.index("--gemini-dir") + 1]) if runtime.type == "agy" else None
         self._prompt_file, self._max_turns = prompt_file, max_turns
         self.process: asyncio.subprocess.Process | None = None
         self._channel: RunChannel | None = None
@@ -658,11 +675,21 @@ class ProcessRun:
         assert self._channel is not None
         return self._channel
 
+    async def _prepare_confinement(self, command: list[str], environment: dict[str, str]) -> worker_confinement.LaunchPlan:
+        confined = await worker_confinement.prepare(
+            command, host=self._confinement_host, runtime_root=self._runtime_root, project_id=self._project_id,
+            cwd=self._cwd, launch=self._launch, env=environment,
+            prompt_file=self._prompt_file, session_dir=self._session_dir)
+        if confined.record:
+            self.launch_record["process_confinement"] = confined.record
+        return confined
+
     async def launch(self) -> None:
         command = self._command
         if self._runtime.type == "acp":
             from ..acp_reviewer_settings import read, check_pairing
-            from ..runtimes.acp_policy import prepare_policy, PolicyError
+            from ..process_confinement import ConfinementError, ConfinementReason
+            from ..runtimes.acp_policy import prepare_policy, PolicyError, PolicyReason
 
             if self._launch.max_budget_usd is not None or self._task_budget_usd is not None:
                 detail = "acp_reviewer cannot enforce run or task budget caps; remove the cap or choose another runtime"
@@ -678,37 +705,55 @@ class ProcessRun:
                 vault_config, vault_problem = await vault.load_any()
                 if vault_problem:
                     raise ValueError(f"acp_reviewer cannot protect the knowledge vault: {vault_problem}")
-                inherited = self._launch.environment()
+                command = list(config.command)
+                confined = await self._prepare_confinement(command, self._launch.environment())
+                rules = worker_confinement.acp_rules(confined)
                 self._acp_policy = await prepare_policy(config.command, cwd=self._cwd,
                     inspect_roots=(*self._launch.read_dirs, *config.inspect_roots), config_dir=config.config_dir,
-                    runtime_root=self._runtime_root, vault=vault_config.path if vault_config else None)
+                    runtime_root=self._runtime_root, vault=vault_config.path if vault_config else None,
+                    **({"process_rules": rules} if rules else {}))
                 # Under obs-srv there is no vault directory to protect: say so in the record, not an empty set.
-                self.launch_record = {"acp_write_policy": {**self._acp_policy.record,
-                                                           **vault.local_protection_note(vault_config)}}
+                self.launch_record["acp_write_policy"] = {**self._acp_policy.record,
+                                                          **vault.local_protection_note(vault_config)}
                 command = self._acp_policy.wrap()
-                environment = self._acp_policy.environment(inherited)
+                environment = self._acp_policy.environment(confined.environment)
+            except ConfinementError:
+                raise
             except PolicyError as exc:
-                self.launch_record = {"acp_write_policy": {**exc.record, **vault.local_protection_note(vault_config)}}
+                self.launch_record["acp_write_policy"] = {**exc.record, **vault.local_protection_note(vault_config)}
+                if (exc.reason is PolicyReason.WRITE_POLICY_UNAVAILABLE
+                        and self.launch_record.get("process_confinement", {}).get("mode") == "enforced"):
+                    raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, str(exc)) from exc
                 raise
             except (ValueError, RuntimeUnsupported) as exc:
-                self.launch_record = {"acp_write_policy": {"reason": "settings_refused", "detail": str(exc)}}
+                self.launch_record["acp_write_policy"] = {"reason": "settings_refused", "detail": str(exc)}
                 raise RunStartError(str(exc)) from exc
             except Exception as exc:
                 detail = f"acp_reviewer settings unavailable: {type(exc).__name__}"
-                self.launch_record = {"acp_write_policy": {"reason": "settings_unavailable", "detail": detail}}
+                self.launch_record["acp_write_policy"] = {"reason": "settings_unavailable", "detail": detail}
                 raise RunStartError(detail) from exc
         try:
             if self._runtime.type != "acp":
-                environment = self._launch.environment()
-            self.process = await proc_tree.spawn(
-                *command, cwd=self._cwd, env=environment,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                confined = await self._prepare_confinement(command, self._launch.environment())
+                command = confined.argv
+                environment = confined.environment
+            # Give Agy a file descriptor, so even stderr written before ACP starts is kept without filling a pipe.
+            with contextlib.ExitStack() as stack:
+                stderr = (stack.enter_context(await file_io.run((self._agy_dir / "stderr.log").open, "xb"))
+                          if self._agy_dir is not None else asyncio.subprocess.PIPE)
+                self.process = await proc_tree.spawn(
+                    *command, cwd=self._cwd, env=environment,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr)
         except OSError as exc:
+            if self.launch_record.get("process_confinement", {}).get("mode") == "enforced":
+                from ..process_confinement import ConfinementError, ConfinementReason
+
+                raise ConfinementError(ConfinementReason.SANDBOX_UNAVAILABLE, str(exc)) from exc
             raise RunStartError(str(exc)) from exc
         try:
             self._channel = self._runtime.run_channel(self.process, launch=self._launch, cwd=self._cwd,
-                                                       session_dir=self._session_dir, prompt_file=self._prompt_file,
-                                                       max_turns=self._max_turns)
+                                                       session_dir=self._agy_dir or self._session_dir,
+                                                       prompt_file=self._prompt_file, max_turns=self._max_turns)
         except BaseException:
             await self.end()
             raise
@@ -735,6 +780,8 @@ class ProcessRun:
 
     async def error_output(self) -> str:
         assert self.process is not None
+        if self._agy_dir is not None:
+            return await file_io.run(_file_stderr_tail, self._agy_dir / "stderr.log")
         return await stderr_tail(self.process.stderr, STDERR_DRAIN_SEC)
 
     def dropped_input(self) -> list[str]:
@@ -818,6 +865,7 @@ class RunContext:
     lesson_delivered: bool = False
     # The places of the git directory this step has already warned about.
     git_warnings: tuple[ref_links.Finding, ...] = ()
+    hosted_confinement: dict[str, str] | None = None
 
 
 @git_safe.cached_operation
@@ -1195,11 +1243,13 @@ class WorkerPool:
     """
 
     def __init__(self, *, config: WorkerConfig, runtime_root: Path, drain: DrainState | None = None,
-                 keeper: KeeperSettings | None = None, on_stale: Callable[[str], None] | None = None) -> None:
+                 keeper: KeeperSettings | None = None, on_stale: Callable[[str], None] | None = None,
+                 confinement_host: worker_confinement.Host | None = None) -> None:
         self._keeper, self._on_stale = keeper, on_stale
         self._candidates: dict[str, kept_dirs.Candidate] = {}
         self._candidate_locks: dict[str, asyncio.Lock] = {}
         self._candidates_at_start = self._adopted_at_start = 0
+        self._finished_before_start = 0
         self._ending_candidates: set[str] = set()
         self._ended_at_start: Counter[kept_dirs.Reason] = Counter()
         self._failed_after_start: Counter[AdoptFailure] = Counter()
@@ -1210,6 +1260,7 @@ class WorkerPool:
             drain.add_source(self.drain_waiting)
         self._config = config
         self._runtime_root = runtime_root
+        self._confinement_host = confinement_host
         self._bus: MessageBus | None = None
         self._active: dict[str, WorkerProcess] = {}
         # worker id -> typed code of a cross-runtime fallback the operator's switch refused (see _fallback_profile)
@@ -1296,7 +1347,8 @@ class WorkerPool:
                 "candidates_at_start": self._candidates_at_start, "adopted_at_start": self._adopted_at_start,
                 "pending": len(self._candidates),
                 "ended_at_start": {reason.value: n for reason, n in self._ended_at_start.items()},
-                "failed_after_start": {reason.value: n for reason, n in self._failed_after_start.items()}}
+                "failed_after_start": {reason.value: n for reason, n in self._failed_after_start.items()},
+                **({"finished_before_start": self._finished_before_start} if self._finished_before_start else {})}
 
     def holds_keeper(self, run_id: str) -> bool:
         wp = self._active.get(run_id)
@@ -1377,7 +1429,7 @@ class WorkerPool:
                 source=self.agent_address, target=planner_address(candidate.hold.task_id),
                 message_type=MessageType.TASK_RESUME, payload={"ended_run_id": candidate.run_id}))
         try:
-            shutil.rmtree(candidate.run_dir)
+            await asyncio.to_thread(shutil.rmtree, candidate.run_dir)
         except OSError:
             # Keeper, record and grant are closed; leftover files must not hold the step forever.
             logger.warning("ended candidate run=%s left files for the next startup sweep", candidate.run_id,
@@ -1397,8 +1449,12 @@ class WorkerPool:
         ``guarded``: the control plane is giving up its lock without a planned stop (a lock it can no longer confirm,
         or a restart out of a long degraded state): records are written only under ``KeptRun.detach``'s guard, and
         launches still starting are not waited for (the exit's own deadline bounds the whole step)."""
+        def consume_exception(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()
+
         self._detaching_kept = True
-        starting = []
+        starting: list[tuple[str, asyncio.Task[bool]]] = []
         for wid, wp in list(self._active.items()):
             if not isinstance(wp.handle, KeptRun) or wid not in self._tasks:
                 continue
@@ -1406,25 +1462,29 @@ class WorkerPool:
             if launching is not None and launching[0] is wp.handle:
                 ready = launching[1]
                 if not ready.is_set():
-                    starting.append(asyncio.create_task(ready.wait()))
+                    starting.append((wid, asyncio.create_task(ready.wait())))
             elif wp.handle.state is KeptRunState.STARTING:
                 # No launch has begun: cancellation leaves the persisted step for re-dispatch.
                 self._tasks[wid].cancel()
         if guarded:
-            for waiting in starting:
+            for _, waiting in starting:
                 waiting.cancel()  # only the wait: the launch goes on, and the next start ends the run it made
+                waiting.add_done_callback(consume_exception)
         elif starting:
-            # Launch and channel.start have their own timeouts. Never cancel a launch that may
-            # already have spawned its child just because the detach transport budget expired.
-            await asyncio.gather(*starting)
+            # Bound the wait so a stuck launch never blocks hot-upgrade or shutdown indefinitely;
+            # cancel only the wait task (not the launch itself), leaving any unfinished launch to the caller.
+            _, pending = await asyncio.wait([waiting for _, waiting in starting], timeout=KEPT_DETACH_BUDGET_SEC)
+            if pending:
+                stuck = [wid for wid, waiting in starting if waiting in pending]
+                logger.warning("detach launch wait timed out after %.1fs; skipping unfinished launch(es): %s",
+                               KEPT_DETACH_BUDGET_SEC, ", ".join(stuck))
+                for waiting in pending:
+                    waiting.cancel()
+                    waiting.add_done_callback(consume_exception)
         deadline = asyncio.get_running_loop().time() + KEPT_DETACH_BUDGET_SEC
 
         def remaining():
             return max(0, deadline - asyncio.get_running_loop().time())
-
-        def consume_exception(task):
-            if not task.cancelled():
-                task.exception()
 
         # A completed run can still be announcing its offline seat after its recorder has closed.
         runs = [(wid, wp.handle, self._tasks[wid], self._recorders.get(wid)) for wid, wp in self._active.items()
@@ -1440,6 +1500,7 @@ class WorkerPool:
                 task.cancel()
                 task.add_done_callback(consume_exception)
         grouped: dict[DetachKind, list[str]] = {}
+        detach_errors: list[str] = []
         cleanup = []
         for (wid, handle, task, recorder), detaching_task in zip(runs, detaching):
             if detaching_task is None:
@@ -1454,6 +1515,7 @@ class WorkerPool:
                     outcome = detaching_task.result()
                 except BaseException as exc:
                     logger.warning("could not detach run=%s: %s", wid, exc)
+                    detach_errors.append(wid)
                     continue
             grouped.setdefault(outcome.kind, []).append(wid)
             if outcome.kind is DetachKind.DETACHED:
@@ -1473,6 +1535,21 @@ class WorkerPool:
             _, pending = await asyncio.wait(cleanup, timeout=min(timeout, remaining()))
             if pending:
                 logger.warning("detach cleanup still pending runs=%d", len(pending))
+        if not guarded and self._runtime_root is not None:
+            other = {
+                kind.value: run_ids
+                for kind, run_ids in grouped.items()
+                if kind not in (DetachKind.DETACHED, DetachKind.FINISHING)
+            }
+            if detach_errors:
+                other["error"] = detach_errors
+            kept_dirs.write_handoff(
+                self._runtime_root,
+                epoch=epoch,
+                detached=grouped.get(DetachKind.DETACHED, ()),
+                finishing=grouped.get(DetachKind.FINISHING, ()),
+                other=other,
+            )
         logger.info("detach outcomes=%s", {kind.value: runs for kind, runs in grouped.items()})
         return grouped
 
@@ -1522,7 +1599,8 @@ class WorkerPool:
                     agent, project_id, task_id, step_id=step_id,
                     profile_id=profile_id,
                     task_role=(task_role.key, task_role.version) if task_role is not None else None)
-                launch = Launch(settings, role=agent)
+                launch = Launch(settings, role=agent, use_id=agent.value,
+                                access=await research.access_for(task_id, agent))
                 if settings.profile_error or (launch.runtime.type, launch.profile.provider.id, launch.model,
                                               launch.profile.runtime.launcher.value) != (
                         manifest["runtime_type"], consume["provider_id"], consume["model"], consume["launcher"]):
@@ -1562,7 +1640,7 @@ class WorkerPool:
                                runtime_id=launch.profile.runtime.id, runtime_type=launch.profile.runtime.type)
             if seat is not None:
                 reminders = self._room_reminders(task_id, seat)
-                for line in (run_dir / keeper.STDIN).read_text().splitlines():
+                for line in (await file_io.read_text(run_dir / keeper.STDIN)).splitlines():
                     message = json.loads(line)
                     reminder_id = message.get("uuid")
                     if isinstance(reminder_id, str) and reminder_id.startswith(REMINDER_PREFIX):
@@ -1609,7 +1687,7 @@ class WorkerPool:
         try:
             if handle is not None:
                 await handle.end()
-            if run_dir.exists():
+            if await asyncio.to_thread(run_dir.exists):
                 record = await asyncio.to_thread(kept_dirs.KeeperRecord.read, run_dir / keeper.STATE)
                 if record is None:
                     record = await asyncio.to_thread(
@@ -1635,7 +1713,7 @@ class WorkerPool:
             if handle is not None:
                 await asyncio.to_thread(handle.release)
             else:
-                shutil.rmtree(run_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, run_dir, ignore_errors=True)
             return True
         except Exception:
             # Preserve the detach marker and identity until expiry confirms all cleanup succeeded.
@@ -2035,6 +2113,18 @@ class WorkerPool:
                     len(self._active))
         await self._run_worker(envelope)
 
+    def _clear_launching_kept(self, worker_id: str, handle: RunHandle | None = None) -> None:
+        """Release a KeptRun's launch barrier so detach_kept never waits on a failed or replaced attempt."""
+        launching = self._launching_kept.get(worker_id)
+        if launching is not None and (handle is None or launching[0] is handle):
+            self._launching_kept.pop(worker_id, None)
+            launching[1].set()
+        wp = self._active.get(worker_id)
+        if wp is not None and (handle is None or wp.handle is handle):
+            if isinstance(wp.handle, KeptRun):
+                wp.keepable = False
+                wp.handle = None
+
     def _cleanup_worker(self, worker_id: str) -> None:
         if ready := self._input_ready.pop(worker_id, None):
             ready.set()  # startup failed or was cancelled: waiting input returns undelivered
@@ -2057,7 +2147,7 @@ class WorkerPool:
     def drain_waiting(self) -> dict[str, Any]:
         # Keep the slot counted through result publication, not just subprocess completion.
         return {"runs": [{"worker_id": wp.worker_id, "task_id": wp.parent_task_id or wp.task_id,
-                          "role": wp.role.value, "since": wp.since.isoformat(),
+                          "step": wp.step, "role": wp.role.value, "since": wp.since.isoformat(),
                           "keepable": wp.keepable and self._ready_to_keep(wid, wp.handle),
                           "runtime_id": wp.runtime_id, "runtime_type": wp.runtime_type}
                          for wid, wp in self._active.items()
@@ -2313,7 +2403,7 @@ class WorkerPool:
             problem = "No work directory for this step; set the task's work directory"
         else:
             try:
-                Path(work_dir).mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(Path(work_dir).mkdir, parents=True, exist_ok=True)
             except OSError as exc:
                 problem = f"Cannot create work directory {reported_files.prompt_name(work_dir)}: {exc}"
         git_warnings: list[ref_links.Finding] = []
@@ -2332,16 +2422,16 @@ class WorkerPool:
         if payload.get("verification") is True and not is_verify:
             verification_source = work_dir
             pending = self._verification_pending(parent_task_id, work_dir)
-            for marker in sorted(pending.glob("*.json")):
-                original = json.loads(marker.read_text())
+            for marker in await asyncio.to_thread(lambda: sorted(pending.glob("*.json"))):
+                original = await file_io.read_json(marker)
                 restored = await asyncio.to_thread(_restore_verification, original["work_dir"],
                                                    Path(original["backup"]))
                 if not restored and await asyncio.to_thread(self._discard_verification_checkout,
                         original["work_dir"], Path(original["backup"])):
-                    marker.unlink(missing_ok=True)
+                    await file_io.unlink(marker, missing_ok=True)
                     continue  # Seed a fresh private checkout below, including after a restart.
                 if restored:
-                    marker.unlink()
+                    await file_io.unlink(marker, missing_ok=False)
                 error = "Verification changed the code: previous baseline restoration " + (
                     "completed; retry verification" if restored else "failed; repair required")
                 return {"status": "failed", "failure": "verification_changed_code", "error": error,
@@ -2358,7 +2448,7 @@ class WorkerPool:
                         backup = self._verification_backup(parent_task_id, worker_id, work_dir)
                         work_dir = await asyncio.to_thread(_verification_checkout, work_dir,
                             backup, (*execution.link_paths, *(execution.verification_paths or ())))
-                        copied = json.loads((backup / "runtime-paths.json").read_text())
+                        copied = await file_io.read_json(backup / "runtime-paths.json")
                         await self._activity(parent_task_id, worker_id, "phase",
                             "Verification runtime inputs copied read-only: " + (", ".join(copied) or "none"), category=db_activity.ActivityCategory.PROGRESS)
                     verification = await asyncio.to_thread(_verification_baseline, work_dir,
@@ -2367,7 +2457,8 @@ class WorkerPool:
                 verification = {"git": True, "error": "git_snapshot_unavailable"}
             if verification.get("error"):
                 backup = self._verification_backup(parent_task_id, payload.get("task_id"), work_dir)
-                changed = verification["error"] == "verification_baseline_changed" and (backup / "baseline.json").exists()
+                changed = (verification["error"] == "verification_baseline_changed"
+                           and await asyncio.to_thread((backup / "baseline.json").exists))
                 if changed:
                     verification["restored"] = await self._restore_verification_baseline(
                         parent_task_id, payload.get("task_id"), work_dir, verification_source)
@@ -2407,9 +2498,22 @@ class WorkerPool:
                                        task_role.items if task_role is not None else ())
         # The task's own choice of Agent Profile for this role wins over the layers, then its Planner's for this step,
         # then its Planner's for the rest of the task.
+        ladder_profile_id = (payload.get("ladder_profile_id") or None) if agent is AgentType.WORKER else None
         agent_settings = agent_settings or await load_agent_settings(
             agent, project_id, parent_task_id or None, step_id=payload.get("task_id") or None,
+            profile_id=ladder_profile_id,
+            profile_source=Layer.LADDER_STRONG if ladder_profile_id else None,
             task_role=(task_role.key, task_role.version) if task_role is not None and parent_task_id else None)
+        if parent_task_id and not fallbacks:
+            from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+            source = source_for(agent_settings)
+            if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+                try:
+                    await check_choice(agent.value, agent_settings.profile.id, source, task_id=parent_task_id)
+                except OutsideModelMode as exc:
+                    result = _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
+                    return {**result, "refused": exc.details["reason"]}
         room_for_plugins = ProjectExecution.from_row(project).room_on
 
         async def plugins_checked(settings: AgentSettings) -> AgentSettings:
@@ -2472,7 +2576,19 @@ class WorkerPool:
             return {**_severity_verdict(_verify_failed(problem)), "refused": "same_runtime"}
         profile_runtime = ADAPTERS.get(agent_settings.profile.runtime.type)
         hosted = profile_runtime is not None and profile_runtime.hosts_runs
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
+        # A research task's runs are lowered to local reading (``research.task_access``), or do not start.
+        research_access = await research.access_for(parent_task_id, agent)
+        try:
+            launch = Launch(agent_settings, library, knowledge,
+                            role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                            use_id="reviewer" if is_verify else "worker", access=research_access)
+        except RuntimeUnsupported as exc:
+            problem = f"cannot start the research task's {agent.value}: {exc}"[:500]
+            logger.error("worker %s: %s", worker_id, problem)
+            await self._activity(parent_task_id, worker_id, "error", problem, category=db_activity.ActivityCategory.PROGRESS)
+            result = _verify_failed(problem) if is_verify else {"status": "failed", "error": problem}
+            return await self._control_failure(result, failures.start_failure(exc),
+                                               provider_id=agent_settings.resolved_model.provider.id)
         runtime = launch.runtime
         acp_settings = None
         if runtime.type == "acp":
@@ -2495,13 +2611,25 @@ class WorkerPool:
         room_on = execution.room_on
         subagents_on = subagent_ops.worker_enabled(project, is_verify=is_verify)
         vault_config = await vault.for_project(project) if parent_task_id else None
+        from ..ops import optional_capabilities
+
+        browser_on = (
+            bool(parent_task_id)
+            and optional_capabilities.browser_v1_enabled()
+            and optional_capabilities.runtime_supports_browser_path_deny(runtime.type)
+            and await optional_capabilities.task_browser_allowed(parent_task_id)
+        )
         seat, room_text, vault_text = None, "", ""
-        if runtime.type != "acp" and self.room_ops is not None and parent_task_id and (room_on or vault_config is not None or subagents_on):
+        if runtime.type != "acp" and self.room_ops is not None and parent_task_id and (
+                room_on or vault_config is not None or subagents_on or browser_on):
             seat = run_seat(payload, is_verify=is_verify, run=worker_id)
             try:
                 mode = room_input(launch, is_verify=is_verify)
-                token = self.room_ops.issue(parent_task_id, seat, room=room_on, vault=vault_config, kept=kept, mode=mode,
-                                            **({"subagents": True} if subagents_on else {}))
+                token = self.room_ops.issue(
+                    parent_task_id, seat, room=room_on, vault=vault_config, kept=kept, mode=mode,
+                    **({"subagents": True} if subagents_on else {}),
+                    **({"browser": True, "vision": optional_capabilities.runtime_supports_vision(runtime.type)} if browser_on else {}),
+                )
                 if not hosted:
                     library = await self.room_ops.library_with_server(
                         library, self._runtime_root, token, worker_id, reconnect_seconds=120 if kept else None)
@@ -2513,14 +2641,19 @@ class WorkerPool:
                 if subagents_on:
                     room_text = "\n\n".join(part for part in (room_text, subagent_ops.WORKER_INSTRUCTIONS) if part)
             except Exception as exc:
-                unavailable = "the task's room" if room_on else "the knowledge vault" if vault_config else "subagents"
+                unavailable = ("the task's room" if room_on else "the knowledge vault" if vault_config
+                               else "subagents" if subagents_on else "managed browser")
                 logger.warning("worker %s: %s is unavailable", worker_id, unavailable, exc_info=True)
                 self.room_ops.revoke_run(worker_id)
                 seat, token = None, None
                 await self._activity(parent_task_id, worker_id, "error",
                                      f"Warning: {unavailable} is unavailable ({type(exc).__name__}: {exc}); this "
                                      "run goes without it"[:500], category=db_activity.ActivityCategory.PROGRESS)
-        launch = Launch(agent_settings, library, knowledge, role=AgentType.REVIEWER if is_verify else AgentType.WORKER)
+        launch = Launch(agent_settings, library, knowledge,
+                        role=AgentType.REVIEWER if is_verify else AgentType.WORKER,
+                        use_id="reviewer" if is_verify else "worker", access=research_access)
+        if browser_on and token is not None:
+            launch = replace(launch, read_deny_paths=optional_capabilities.browser_profile_deny_paths(self._runtime_root))
         if runtime.type == "acp":
             from ..runtimes.acp_policy import report_inspect_roots
 
@@ -2639,6 +2772,25 @@ class WorkerPool:
         session_dir = run_session_dir(self._runtime_root, runtime.type, parent_task_id, worker_id) \
             if seat is not None else None
         run_command = runtime.steer_command if launch.steers else runtime.run_command
+        hosted_confinement = None
+        if hosted:
+            from ..process_confinement import ConfinementError
+
+            try:
+                hosted_confinement = await worker_confinement.hosted_decision(self._confinement_host, project_id)
+            except ConfinementError as exc:
+                if lesson_delivery:
+                    await db_lesson_injection.abandon_injection(lesson_delivery["id"])
+                error, record = await self._confinement_refusal_activity(parent_task_id, worker_id, exc)
+                result = _verify_failed(error) if is_verify else _work_failed(error)
+                return await self._control_failure(
+                    {**result, "process_confinement": record}, failures.Failure(failures.FailureCause.PROFILE),
+                    provider_id=launch.profile.provider.id)
+            if hosted_confinement and hosted_confinement["mode"] == "exempt" and parent_task_id:
+                await self._activity(parent_task_id, worker_id, "phase",
+                                     f"Process confinement exempt: {hosted_confinement['detail']}"[:500],
+                                     metadata={"process_confinement": hosted_confinement},
+                                     category=db_activity.ActivityCategory.PROGRESS)
         try:
             if hosted:
                 handle = runtime.hosted_run(
@@ -2646,6 +2798,10 @@ class WorkerPool:
                     launch=launch, max_turns=max_turns, timeout_s=run_timeout, session_dir=session_dir,
                     tools=RoomTurnTools(self.room_ops, token) if token else None,
                     limits=self._run_limits(launch, project, parent_task_id))
+                if (wp := self._active.get(worker_id)) is not None:
+                    wp.keepable = False
+                    if isinstance(wp.handle, KeptRun):
+                        wp.handle = None
             else:
                 command = await asyncio.to_thread(run_command, launch.executable(self._config.claude_bin), cwd=work_dir,
                                       prompt_file=prompt_file, launch=launch, max_turns=max_turns,
@@ -2655,6 +2811,8 @@ class WorkerPool:
                                      label=f"worker {worker_id}",
                                      run_dir=self._runtime_root / keeper.RUNS_DIR / worker_id,
                                      runtime_root=self._runtime_root, epoch=self._keeper.epoch,
+                                     prompt_file=prompt_file, project_id=project_id,
+                                     confinement_host=self._confinement_host,
                                      on_stale=self._on_stale or (lambda reason: None),
                                      grant=self.room_ops.export_run(worker_id) if self.room_ops else None)
                     handle.manifest.update({
@@ -2683,9 +2841,14 @@ class WorkerPool:
                 else:
                     handle = ProcessRun(runtime, command, launch=launch, cwd=work_dir, session_dir=session_dir,
                                         prompt_file=prompt_file, max_turns=max_turns,
-                                        runtime_root=self._runtime_root,
+                                        runtime_root=self._runtime_root, project_id=project_id,
+                                        confinement_host=self._confinement_host,
                                         task_budget_usd=execution.task_budget_usd if parent_task_id else None,
                                         label=f"worker {worker_id}")
+                    if (wp := self._active.get(worker_id)) is not None:
+                        wp.keepable = False
+                        if isinstance(wp.handle, KeptRun):
+                            wp.handle = None
         except (RuntimeUnsupported, OSError) as exc:
             if lesson_delivery:
                 await db_lesson_injection.abandon_injection(lesson_delivery["id"])
@@ -2725,7 +2888,8 @@ class WorkerPool:
                           and not isinstance(consult, bool) else None,
                           attempt_id=attempt if type(attempt := payload.get("attempt_id")) is int else None,
                           lesson_block=lesson_block,
-                          lesson_injection_id=lesson_delivery["id"] if lesson_delivery else None)
+                          lesson_injection_id=lesson_delivery["id"] if lesson_delivery else None,
+                          hosted_confinement=hosted_confinement)
 
     async def _execute(self, envelope: MessageEnvelope, *, is_verify: bool = False,
                        started_at: datetime | None = None) -> dict[str, Any]:
@@ -2834,6 +2998,15 @@ class WorkerPool:
                     # The run keeps its failure, plus why it ended; the Planner records the refusal from the result.
                     result = {**_with_refusal_code(result, refused_code), "fallback_refused": refused_code}
                 break
+            self._clear_launching_kept(ctx.worker_id, ctx.handle)
+            if (wp := self._active.get(ctx.worker_id)) is not None:
+                wp.keepable = False
+                if wp.handle is ctx.handle:
+                    wp.handle = None
+                wp.process = None
+            self._inputs.pop(ctx.worker_id, None)
+            if (ready := self._input_ready.get(ctx.worker_id)) is not None:
+                ready.clear()
             if isinstance(ctx.handle, KeptRun):
                 await asyncio.to_thread(ctx.handle.release)
             if ctx.handle is not None:
@@ -2975,6 +3148,30 @@ class WorkerPool:
         code = self._fallback_refused.pop(worker_id, None)
         return f" [{code}]" if code else ""
 
+    async def _confinement_refused(self, ctx: RunContext, recorder: ClaudeRunRecorder,
+                                  exc: ConfinementError) -> dict[str, Any]:
+        ctx.fallback_reason = None
+        ctx.run_failure = None
+        error, record = await self._confinement_refusal_activity(ctx.parent_task_id, ctx.worker_id, exc)
+        await recorder.annotate({**getattr(ctx.handle, "launch_record", {}), "process_confinement": record})
+        await recorder.finish(output_text=None, result_event=None, error=error,
+                              outcome=RunOutcome.RUN_FAILED.value,
+                              failure=failures.Failure(failures.FailureCause.PROFILE))
+        result = _verify_failed(error) if ctx.is_verify else _work_failed(error)
+        return {**result, "process_confinement": record}
+
+    async def _confinement_refusal_activity(self, task_id: str, worker_id: str,
+                                           exc: ConfinementError) -> tuple[str, dict[str, str]]:
+        detail = safe_error(redact(str(exc))) or "The process could not be confined."
+        reason = exc.reason.value.lower()
+        record = {"mode": "enforced", "reason": reason, "detail": detail}
+        error = f"Process confinement refused [{reason}]: {detail} Check looper doctor."
+        if task_id:
+            await self._activity(task_id, worker_id, "error", error[:500],
+                                 metadata={"process_confinement": record},
+                                 category=db_activity.ActivityCategory.PROGRESS)
+        return error, record
+
     async def _execute_once(self, ctx: RunContext, fallbacks: list[dict[str, str]]) -> dict[str, Any]:
         worker_id, parent_task_id, work_dir, prompt = ctx.worker_id, ctx.parent_task_id, ctx.work_dir, ctx.prompt
         command, launch, runtime, hosted, handle = ctx.command, ctx.launch, ctx.runtime, ctx.hosted, ctx.handle
@@ -3034,12 +3231,18 @@ class WorkerPool:
                 if isinstance(handle, KeptRun):
                     handle.set_record(recorder.record_id)
                     self._launching_kept[worker_id] = (handle, asyncio.Event())
+                if ctx.hosted_confinement:
+                    await recorder.annotate({"process_confinement": ctx.hosted_confinement})
                 await handle.launch()
-                if runtime.type == "acp":
-                    await recorder.annotate(handle.launch_record)
-                elif hosted and (manifest := getattr(handle, "launch_record", None)):
-                    # A hosted run that planned its own launch (Agent Profile plugins) records what it ran.
+                if manifest := getattr(handle, "launch_record", None):
                     await recorder.annotate(manifest)
+                    confinement = manifest.get("process_confinement")
+                    if parent_task_id and confinement and confinement["mode"] == "exempt":
+                        reason = confinement.get("detail") or confinement["reason"]
+                        await self._activity(parent_task_id, worker_id, "phase",
+                                             f"Process confinement exempt: {reason}"[:500],
+                                             metadata={"process_confinement": confinement},
+                                             category=db_activity.ActivityCategory.PROGRESS)
                 logger.info("%s %s%s run started (pid=%s)", role, worker_id, task_step, handle.pid)
                 wp = self._active.get(worker_id)
                 if wp is not None:
@@ -3047,6 +3250,7 @@ class WorkerPool:
                     if isinstance(handle, ProcessRun):
                         wp.process = handle.process
             except RuntimeUnsupported as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.abandon_injection(ctx.lesson_injection_id)
                 ctx.fallback_reason = "start_error"
@@ -3057,8 +3261,15 @@ class WorkerPool:
                 result = _verify_failed(error) if is_verify else _work_failed(error)
                 return await self._verification_result(ctx, result) if ctx.verification is not None else result
             except RunStartError as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.abandon_injection(ctx.lesson_injection_id)
+                from ..process_confinement import ConfinementError
+
+                if isinstance(exc, ConfinementError):
+                    await handle.end()
+                    result = await self._confinement_refused(ctx, recorder, exc)
+                    return await self._verification_result(ctx, result) if ctx.verification is not None else result
                 ctx.fallback_reason = None if runtime.type == "acp" else "start_error"
                 if runtime.type == "acp":
                     await recorder.annotate(handle.launch_record)
@@ -3074,6 +3285,7 @@ class WorkerPool:
                     result["acp_write_policy"] = handle.launch_record.get("acp_write_policy")
                 return await self._verification_result(ctx, result) if ctx.verification is not None else result
             except BaseException as exc:
+                self._clear_launching_kept(worker_id, handle)
                 if ctx.lesson_injection_id is not None:
                     await db_lesson_injection.mark_uncertain(ctx.lesson_injection_id)
                 # Launch can fail after it has started a process. Stop it before
@@ -3549,7 +3761,9 @@ class WorkerPool:
                 retry_command = command + (runtime.resume_args(resume_session_id) if resume_session_id else [])
                 handle = ProcessRun(runtime, retry_command, launch=launch, cwd=work_dir,
                                     session_dir=handle._session_dir, prompt_file=handle._prompt_file,
-                                    max_turns=handle._max_turns, label=f"worker {worker_id}")
+                                    max_turns=handle._max_turns, label=f"worker {worker_id}",
+                                    runtime_root=handle._runtime_root, project_id=handle._project_id,
+                                    confinement_host=handle._confinement_host)
                 waited, ended, input_ended = False, False, False
                 await handle.launch()
                 channel = handle.channel
@@ -3564,6 +3778,10 @@ class WorkerPool:
             _end_input()
             # Never leave Claude, or anything it started, running unsupervised once the worker gives up.
             await _end_run()
+            from ..process_confinement import ConfinementError
+
+            if isinstance(exc, ConfinementError):
+                return await self._confinement_refused(ctx, recorder, exc)
             if isinstance(exc, TurnBlocked):
                 error = str(exc)
                 await recorder.finish(output_text=None, result_event=result_event, error=error,
@@ -3600,6 +3818,10 @@ class WorkerPool:
             if check_task is not None:
                 await asyncio.gather(check_task, return_exceptions=True)
             self._inputs.pop(worker_id, None)
+            launching = self._launching_kept.get(worker_id)
+            if launching is not None and launching[0] is handle:
+                self._launching_kept.pop(worker_id, None)
+                launching[1].set()
             if not waited or ctx.verification is not None or runtime.type == "acp":
                 # Successful CLIs can leave children behind. End the whole run
                 # before the write monitor drains, including their final writes.
@@ -3791,12 +4013,11 @@ class WorkerPool:
         backup = self._verification_backup(task_id, step_id, work_dir)
         marker = self._verification_pending(task_id, source) / f"{backup.name}.json"
         # Persist before attempting restoration, so a crash cannot make a new step trust this dirty tree.
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"work_dir": work_dir, "backup": str(backup)}))
+        await file_io.write_json_atomic(marker, {"work_dir": work_dir, "backup": str(backup)}, parents=True)
         restored = await asyncio.to_thread(_restore_verification, work_dir, backup)
         if restored or await asyncio.to_thread(self._discard_verification_checkout, work_dir, backup):
             # A failed private rollback still fails this run; the next verification reseeds from the source.
-            marker.unlink(missing_ok=True)
+            await file_io.unlink(marker, missing_ok=True)
         return restored
 
     @staticmethod

@@ -539,7 +539,8 @@ def test_start_quarantines_interrupted_runs_only_for_the_restored_task(tmp_path,
         bus = MessageBus(tmp_path / "bus")
         restored = planner.PlannerAgent(task_id="target", runtime_root=tmp_path)
         try:
-            await restored.start(bus)
+            await restored.start(bus, run_no=await pool.fetchval(
+                "SELECT run_no FROM tasks WHERE id = $1", "target"))
             assert restored._plan is not None
             assert [row["state"] for row in await pool.fetch("SELECT state FROM memory_injections "
                 "WHERE id=ANY($1) ORDER BY id", lost)] == ["uncertain", "uncertain"]
@@ -558,7 +559,8 @@ def test_start_quarantines_interrupted_runs_only_for_the_restored_task(tmp_path,
         for task_id in ("off-task", "fresh-task"):
             agent = planner.PlannerAgent(task_id=task_id, runtime_root=tmp_path)
             try:
-                await agent.start(bus)
+                await agent.start(bus, run_no=await pool.fetchval(
+                    "SELECT run_no FROM tasks WHERE id = $1", task_id))
                 assert recover.await_count == 1
                 assert not await pool.fetchval("SELECT count(*) FROM task_lesson_snapshot_sets WHERE task_id=$1", task_id)
                 assert not await pool.fetchval("SELECT count(*) FROM memory_injections WHERE task_id=$1", task_id)

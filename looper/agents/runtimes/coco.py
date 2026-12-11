@@ -6,18 +6,23 @@ import json
 import shlex
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ... import child_env
-from . import ApiProtocol, AuthKind, Capability, Launcher, Probe, ProviderBinding, ReadOnly, RuntimeUnsupported
+from . import (
+    ApiProtocol, AuthKind, Capability, Launcher, Probe, ProviderBinding, ReadOnly, ResidentTransport, RuntimeUnsupported,
+)
 from . import coco_login, ttadk
-from .codex import CodexHome, CodexRuntime, ResidentCodex
+from .codex import CodexHome, CodexRuntime, ResidentCodex, _sync_home, _toml_value
+from .per_turn import session_dir_name
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from . import ResidentSession
+    from .acp_resident import AcpResidentSpec
 
 COCO = CodexHome(env="TRAE_HOME", config="traecli.toml", state="cli", local="coco", layout_id="coco-home/v1",
                  login=coco_login, runtime="coco", top_config=("check_for_update_on_startup = false",),
@@ -40,7 +45,13 @@ class CocoRuntime(CodexRuntime):
     effort_levels = ()
     isolation_id = COCO.layout_id
     read_only = ReadOnly.SANDBOX
+    resident_transport = ResidentTransport.ACP
+    can_interrupt = True  # ACP's ``session/cancel`` (drops to False once fallen back to per-turn)
+    can_fork_consult = False
     provider_env_owned = frozenset({"TRAE_HOME", "TRAECLI_HOME"})
+    probe_env_vars = ("TRAE_BASE_URL", "OPENAI_BASE_URL")
+    default_probe_url = "https://api.trae.ai"
+    oauth_probe_url = "https://api.trae.ai"
 
     def auth_kinds_for(self, launcher: Launcher) -> frozenset[AuthKind]:
         return self.auth_kinds
@@ -136,7 +147,22 @@ class CocoRuntime(CodexRuntime):
         return ttadk.prefix(executable, "trae-cli") if launch.profile.runtime.launcher is Launcher.TTADK else [executable]
 
     def resident_session(self, label: str) -> ResidentSession:
-        return ResidentCodex(label=label, home=COCO, runtime_label=self.label)
+        fallback = ResidentCodex(label=label, home=COCO, runtime_label=self.label)
+        if self.resident_transport is ResidentTransport.ACP:
+            from .acp_resident import AcpResidentSession, FallbackAcpResidentSession
+
+            return FallbackAcpResidentSession(
+                label=label,
+                acp=AcpResidentSession(
+                    label=label,
+                    runtime_label=self.label,
+                    parse_resident=parse_coco_resident,
+                    propagate_unavailable=True,
+                ),
+                fallback=fallback,
+                fallback_command=_coco_fallback_command,
+            )
+        return fallback
 
     def consult_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                         session_id: str, session_dir: Path | None, fork_dir: Path, max_turns: int = 0) -> list[str]:
@@ -173,3 +199,93 @@ def _catalog_problem(model: str, models: dict[str, str] | None) -> str | None:
         return (f"coco has no model {model!r} on this machine; it has: "
                 f"{', '.join(sorted(set(models.values()))[:20])}")
     return None
+
+
+def _coco_fallback_command(command: list[str], session_id: str | None) -> list[str]:
+    if session_id and (len(command) < 2 or command[-2] != "resume"):
+        return [*command, "resume", session_id]
+    return command
+
+
+def parse_coco_resident(
+    command: list[str],
+    *,
+    label: str,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> AcpResidentSpec:
+    """Translate ``CocoRuntime.resident_command`` (plus optional ``resume <id>``) into an ``AcpResidentSpec``."""
+    from .acp_resident import AcpResidentSpec, AcpUnavailable
+
+    del cwd, env
+    if len(command) < 4 or command[0] != "env" or not command[1].startswith(f"{COCO.env}="):
+        raise ValueError(f"a resident {CocoRuntime.label} command starts with env {COCO.env}=<home> <codex> exec")
+    executable = command[2]
+    if command[3] != "exec":
+        if len(command) > 5 and command[3:5] == ["code", "-t"]:
+            raise AcpUnavailable("TTADK Coco wrapper uses per-turn transport")
+        raise AcpUnavailable(f"unsupported Coco resident subcommand: {command[3]}")
+
+    source = Path(command[1].partition("=")[2])
+    session_home = source.parent.parent / "sessions" / session_dir_name(label)
+    args = list(command[4:])
+    session_id: str | None = None
+    if len(args) >= 2 and args[-2] == "resume":
+        session_id = args[-1]
+        args = args[:-2]
+
+    model: str | None = None
+    yolo = False
+    read_only = False
+    directories: list[str] = []
+    acp_args: list[str] = []
+
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("--json", "--skip-git-repo-check"):
+            i += 1
+        elif flag == "--dangerously-bypass-approvals-and-sandbox":
+            yolo = True
+            i += 1
+        elif flag == "-c" and i + 1 < len(args):
+            value = args[i + 1]
+            if value == 'sandbox_mode="read-only"':
+                read_only = True
+            acp_args.extend(("-c", value))
+            i += 2
+        elif flag == "-m" and i + 1 < len(args):
+            model = args[i + 1]
+            acp_args.extend(("-c", f"model={_toml_value(model)}"))
+            i += 2
+        elif flag == "--add-dir" and i + 1 < len(args):
+            directories.append(args[i + 1])
+            i += 2
+        else:
+            raise AcpUnavailable(f"unsupported Coco resident flag: {flag}")
+
+    argv = [
+        "env",
+        f"{COCO.env}={session_home}",
+        executable,
+        "acp",
+        "serve",
+        *(["--yolo"] if yolo and not read_only else []),
+        *acp_args,
+    ]
+    return AcpResidentSpec(
+        argv=argv,
+        runtime_name="coco",
+        executable=executable,
+        session_id=session_id,
+        model=model,
+        set_model=False,
+        prompt_file=None,
+        mcp_servers=(),
+        directories=tuple(dict.fromkeys(directories)),
+        require_additional_dirs=False,
+        read_only=read_only,
+        auto_approve_all=False,
+        api_key_source="oauth",
+        prepare=lambda: _sync_home(source, session_home, home=COCO),
+    )

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from ...db import channel_configs as db_configs, ledger as store, tasks as db_tasks
@@ -235,7 +234,7 @@ TOOLS: tuple[Tool, ...] = (
             "detail": {"type": "string", "maxLength": 2000},
             "quote": {"type": "string", "maxLength": 1000},
             "due": {"type": "string"}, "project": {"type": "string"}, "owner": {"type": "string"},
-            "refs": {"type": "array"}, "supersedes": {"type": "string"}},
+            "refs": {"type": "array", "items": {"type": "string"}}, "supersedes": {"type": "string"}},
             "required": ["kind", "title"]},
         risk=Risk.WRITE, run=_add),
     Tool(

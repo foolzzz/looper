@@ -474,6 +474,47 @@ def test_first_successful_bot_owns_identity_and_failed_listener_is_stopped(
     run_with_channel_configs(test, monkeypatch)
 
 
+def _signal_when_check_logged(log_problems: Any, check_id: str, checks_logged: asyncio.Event) -> Any:
+    """Wrap ``self_check.log_problems`` so ``checks_logged`` fires only on a pass carrying ``check_id``."""
+    def logged(checks: Any) -> None:
+        items = list(checks)
+        log_problems(items)
+        if any(item.id == check_id for item in items):
+            checks_logged.set()
+
+    return logged
+
+
+def test_startup_check_wait_ignores_unrelated_log_problems_pass(caplog: pytest.LogCaptureFixture) -> None:
+    from looper.agents import self_check
+
+    checks_logged = asyncio.Event()
+    logged = _signal_when_check_logged(self_check.log_problems, "test", checks_logged)
+    unrelated = self_check.Check("dashboard_assets", "Test", self_check.WARN, "unavailable")
+    injected = self_check.Check("test", "Other", self_check.WARN, "injected detail")
+
+    async def exercise() -> None:
+        wait = asyncio.create_task(checks_logged.wait())
+        await asyncio.sleep(0)
+        assert not wait.done()
+
+        with caplog.at_level(logging.WARNING):
+            # An unrelated pass (even with matching label/detail text) is still logged,
+            # but must not release the wait for the injected check.
+            logged([unrelated])
+            await asyncio.sleep(0)
+            assert not wait.done()
+            assert "SELF-CHECK WARN Test: unavailable." in caplog.text
+
+            # Logging the pass carrying the injected check's id releases the wait.
+            logged([unrelated, injected])
+            async with asyncio.timeout(1):
+                await wait
+            assert "SELF-CHECK WARN Other: injected detail." in caplog.text
+
+    asyncio.run(exercise())
+
+
 @requires_db
 @pytest.mark.parametrize("channel_type", ["telegram", "lark"])
 @pytest.mark.parametrize("first_fails", [False, True])
@@ -606,13 +647,10 @@ def test_startup_bot_backlog_reaches_only_an_enabled_manager(
         check = serve.self_check.Check("test", "Test", serve.self_check.WARN, "unavailable")
         loop = asyncio.get_running_loop()
         checks_logged = asyncio.Event()
-        log_problems = serve.self_check.log_problems
-
-        def logged(checks: Any) -> None:
-            log_problems(checks)
-            checks_logged.set()
-
-        monkeypatch.setattr(serve.self_check, "log_problems", logged)
+        monkeypatch.setattr(
+            serve.self_check, "log_problems",
+            _signal_when_check_logged(serve.self_check.log_problems, check.id, checks_logged),
+        )
 
         def sync_check(*args: Any) -> Any:
             asyncio.run_coroutine_threadsafe(message_during_check(), loop).result(timeout=2)

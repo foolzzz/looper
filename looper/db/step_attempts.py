@@ -26,12 +26,29 @@ async def step_added_during_run(task_id: str, step_id: str | None, run_no: int, 
         task_id, step_id, run_no)
 
 
-async def open_attempt(task_id: str, step_id: str | None, step_key: str, run_no: int, trigger: str, *, pool: Database | None = None) -> int:
+async def open_attempt(task_id: str, step_id: str | None, step_key: str, run_no: int, trigger: str, *,
+                       ladder_level: str | None = None, pool: Database | None = None) -> int:
     return await (pool or get_pool()).fetchval(
-        "INSERT INTO step_attempts(task_id,step_id,step_key,task_run_no,attempt,trigger) "
-        "SELECT $1,$2,$3,$4,COALESCE(max(attempt),0)+1,$5 FROM step_attempts "
+        "INSERT INTO step_attempts(task_id,step_id,step_key,task_run_no,attempt,trigger,ladder_level) "
+        "SELECT $1,$2,$3,$4,COALESCE(max(attempt),0)+1,$5,$6 FROM step_attempts "
         "WHERE task_id=$1 AND task_run_no=$4 AND step_key=$3 RETURNING id",
-        task_id, step_id, step_key, run_no, trigger)
+        task_id, step_id, step_key, run_no, trigger, ladder_level)
+
+
+async def latest_ladder_level(task_id: str, step_id: str, *, pool: Database | None = None) -> str | None:
+    return await (pool or get_pool()).fetchval(
+        "SELECT ladder_level FROM step_attempts WHERE task_id=$1 AND step_id=$2 "
+        "AND ladder_level IS NOT NULL ORDER BY id DESC LIMIT 1",
+        task_id, step_id)
+
+
+async def last_attempt_cost(task_id: str, step_id: str, *, pool: Database | None = None) -> float:
+    value = await (pool or get_pool()).fetchval(
+        "SELECT COALESCE(SUM(r.cost_usd), 0) FROM llm_records r "
+        "WHERE r.attempt_id = (SELECT id FROM step_attempts WHERE task_id=$1 AND step_id=$2 "
+        "ORDER BY id DESC LIMIT 1)",
+        task_id, step_id)
+    return float(value or 0.0)
 
 
 async def latest_attempt(task_id: str, step_key: str, run_no: int | None = None, *, open_only: bool = False, pool: Database | None = None) -> asyncpg.Record | None:
@@ -110,7 +127,7 @@ async def decide_attempt(attempt_id: int, decision: str, record_id: int | None =
         "THEN run_outcome END, adjudicated=adjudicated OR $4, "
         "review_outcome=CASE WHEN $4 AND $2='accept' AND review_outcome='not_passed' "
         "THEN 'passed_by_adjudication' ELSE COALESCE(review_outcome,'none') END WHERE id=$1 AND decision IS NULL RETURNING id) "
-        "UPDATE llm_records SET attempt_id=$1 WHERE id=$3 AND EXISTS (SELECT 1 FROM settled)",
+        "UPDATE llm_records SET attempt_id=$1 WHERE id=$3 AND attempt_id IS NULL AND EXISTS (SELECT 1 FROM settled)",
         attempt_id, decision, record_id, adjudicated, failure_kind)
 
 

@@ -291,3 +291,34 @@ it("shows chat admission in the summary and warns that a rebind restores listed 
   await change(owner.id);
   expect([...host.querySelectorAll("p")].find((p) => p.textContent?.startsWith("Effective Manager:"))?.textContent).not.toContain("Everyone in this chat");
 });
+
+it("adds and removes additional capability pool Managers with access badges", async () => {
+  bindings = [{
+    ...binding("channel-telegram", "42", owner.id),
+    pool_managers: [{
+      manager_id: other.id,
+      manager_name: other.name,
+      manager_enabled: true,
+      manager_deleted: false,
+      access_scope: "operator_only",
+      priority: 100,
+      created_at: "2026-10-25T12:00:00+00:00",
+    }],
+  }];
+  await render();
+  expect(host.textContent).toContain("Additional Managers (capability pool)");
+  expect(host.textContent).toContain("Operator only");
+  await click(button("Remove"));
+  expect(writes("/put")[0].body).toEqual({
+    channel_id: "channel-telegram",
+    chat_id: "42",
+    manager_id: owner.id,
+    pool_managers: [],
+  });
+});
+
+it("explains the bound vs unbound default-Manager group member tool scope before binding", async () => {
+  await render("channel-lark");
+  expect(host.textContent).toContain("Binding a group to the default Manager gives non-operator members chat-only access");
+  expect(host.textContent).toContain("unbound default-Manager groups keep legacy any-audience tool access");
+});

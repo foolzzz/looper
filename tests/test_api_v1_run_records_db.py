@@ -244,3 +244,37 @@ def test_run_models_round_trip_as_separate_facts(tmp_path, monkeypatch):
                 assert row["model_requested"] == "requested-model"
                 assert row["model_reported"] == "reported-model"
     run_db(run, monkeypatch, timeout=30)
+
+
+def test_mode_selection_round_trips_across_run_read_endpoints(tmp_path, monkeypatch):
+    from looper.agents import model_modes
+    from looper.agents.agent_settings import AgentType, Launch, load_agent_settings
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.agents.projects import set_task_agents
+    from looper.db import projects
+
+    async def check(pool):
+        project = await projects.create_project(name="Outside mode", pool=pool)
+        await pool.execute("INSERT INTO tasks(id, project_id, requirement, status) VALUES('task-mode', $1, 'Test', 'running')",
+                           project["id"])
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        chosen = model_modes.CLAUDE["explorer"]
+        await set_task_agents("task-mode", {"profiles": {"worker": chosen}})
+        settings = await load_agent_settings(AgentType.WORKER, project["id"], "task-mode", static=True)
+        recorder = ClaudeRunRecorder(agent_id="worker-mode", task_id="task-mode", command=[], cwd=".",
+                                     input_text="sample", launch=Launch(settings, role=AgentType.WORKER, use_id="worker"))
+        await recorder.start()
+        async with _api(tmp_path, pool) as call:
+            (listed,) = (await call("list", {"outside_mode": True}))["records"]
+            detail = (await call("get", {"record_id": recorder.record_id}))["record"]
+            (task_run,) = (await call("for_task", {"task_id": "task-mode"}))["runs"]
+            for row in (listed, detail, task_run):
+                assert row["mode_selection"] == {
+                    "outside_mode": True, "mode_id": "claude", "use_id": "worker",
+                    "assigned_profile_id": model_modes.CLAUDE["worker"], "chosen_profile_id": chosen,
+                    "source": "operator", "runtime_differs": False, "provider_differs": False,
+                }
+        await recorder.end_left_open()
+
+    run_db(check, monkeypatch)

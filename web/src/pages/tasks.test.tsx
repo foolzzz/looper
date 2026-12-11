@@ -3,11 +3,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_STATUS_FILTERS, TasksPage } from "@/pages/tasks";
-import { fetchChatTargets, fetchTasks, fetchWorkflows, previewWorkflow, fetchProjectsList, type Workflow, type Project, type TaskInfo, type TasksPage as TaskPage } from "@/lib/api";
+import { deleteTask, fetchChatTargets, fetchTasks, fetchTaskDetail, fetchWorkflows, previewWorkflow, fetchProjectsList, startTask, stopTask, type Workflow, type Project, type TaskDetail, type TaskInfo, type TasksPage as TaskPage } from "@/lib/api";
+import { V1Error } from "@/lib/v1";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
-  fetchChatTargets: vi.fn(async () => []), fetchWorkflows: vi.fn(async () => []), previewWorkflow: vi.fn(), fetchTasks: vi.fn(), fetchProjectsList: vi.fn(), fetchManagers: vi.fn(async () => []),
+  fetchChatTargets: vi.fn(async () => []), fetchWorkflows: vi.fn(async () => []), previewWorkflow: vi.fn(), fetchTasks: vi.fn(), fetchTaskDetail: vi.fn(), fetchProjectsList: vi.fn(), fetchManagers: vi.fn(async () => []),
+  startTask: vi.fn(), stopTask: vi.fn(), deleteTask: vi.fn(),
 }));
 vi.mock("@/pages/task-detail", () => ({ TaskDetailRoute: () => <div>Task detail</div> }));
 vi.mock("@/components/agent-profiles", () => ({ AgentProfileSelect: ({ id, value, disabled }: { id: string; value: string; disabled?: boolean }) => <select id={id} value={value} disabled={disabled} onChange={() => {}}><option value={value}>{value}</option></select> }));
@@ -566,5 +568,183 @@ describe("task list polling and pagination", () => {
     await tick(3000);
     await finish(returned + 1, page([newest]));
     expect(rows()).toEqual(["newest"]);
+  });
+
+  it("locks row actions while pending and deletes an active task without a 500ms sleep, showing errors on failure", async () => {
+    await show();
+    const active = { ...first, task_id: "active-1", name: "Active task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    let finishStop!: () => void;
+    let rejectDelete!: (err: Error) => void;
+    const stopSpy = vi.mocked(stopTask).mockImplementationOnce(
+      () => new Promise((resolve) => { finishStop = () => resolve(undefined); }),
+    );
+    const deleteSpy = vi.mocked(deleteTask).mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectDelete = reject; }),
+    );
+
+    const deleteIconBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!;
+    await act(async () => { deleteIconBtn.click(); });
+    const confirmBtn = button("Confirm")!;
+    await act(async () => { confirmBtn.click(); });
+
+    // While stop is in flight, Confirm and Stop buttons are disabled and a second click is ignored.
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(button("Stop")!.disabled).toBe(true);
+    await act(async () => { confirmBtn.click(); });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // Resolving stop immediately invokes deleteTask without waiting for setTimeout(500).
+    await act(async () => { finishStop(); });
+    expect(deleteSpy).toHaveBeenCalledWith("active-1");
+
+    // Failing delete surfaces a visible alert instead of swallowing the error.
+    await act(async () => { rejectDelete(new Error("Delete refused by server")); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Delete refused by server");
+    expect(button("Confirm")!.disabled).toBe(false);
+  });
+
+  it("polls task status and retries delete when an active task is still stopping after stopTask", async () => {
+    await show();
+    const active = { ...first, task_id: "active-2", name: "Stopping task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask)
+      .mockRejectedValueOnce(new V1Error(400, "task_active", "task is still stopping"))
+      .mockResolvedValueOnce(undefined);
+    vi.mocked(fetchTaskDetail)
+      .mockResolvedValueOnce({ ...active, status: "running", group: "in_progress" } as unknown as TaskDetail)
+      .mockResolvedValueOnce({ ...active, status: "stopped", group: "attention" } as unknown as TaskDetail);
+
+    const deleteIconBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!;
+    await act(async () => { deleteIconBtn.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    expect(stopTask).toHaveBeenCalledWith("active-2");
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(fetchTaskDetail).toHaveBeenCalledTimes(1);
+
+    await tick(200);
+    expect(fetchTaskDetail).toHaveBeenCalledTimes(2);
+    expect(deleteTask).toHaveBeenCalledTimes(2);
+    expect(rows()).toEqual([]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("aborts active-task delete polling cleanly on unmount without calling load or a second delete", async () => {
+    await show();
+    const active = { ...first, task_id: "active-unmount", name: "Unmount task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    let rejectDetail!: (err: Error) => void;
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "task_active", "stop the task before deleting"));
+    vi.mocked(fetchTaskDetail).mockImplementationOnce((_taskId, signal) => {
+      capturedSignal = signal;
+      return new Promise((_resolve, reject) => { rejectDetail = reject; });
+    });
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+    expect(fetchTaskDetail).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    const loadsBeforeUnmount = requests.length;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      act(() => { root.unmount(); });
+      expect(capturedSignal?.aborted).toBe(true);
+      // Late abort rejection after unmount must not trigger state updates or load().
+      await act(async () => { rejectDetail(new DOMException("Aborted", "AbortError")); });
+      await tick(1000);
+      expect(deleteTask).toHaveBeenCalledTimes(1);
+      expect(requests.length).toBe(loadsBeforeUnmount);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      root = createRoot(container);
+    }
+  });
+
+  it("surfaces a timeout alert without retrying delete when an active task stays active", async () => {
+    await show();
+    const active = { ...first, task_id: "active-timeout", name: "Stuck task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "task_active", "stop the task before deleting"));
+    vi.mocked(fetchTaskDetail).mockResolvedValue({ ...active, status: "running", group: "in_progress" } as unknown as TaskDetail);
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    await tick(6000);
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Task is still stopping");
+    expect(button("Confirm")!.disabled).toBe(false);
+  });
+
+  it("does not retry delete when 400 error lacks typed task_active code", async () => {
+    await show();
+    const active = { ...first, task_id: "active-wrong-code", name: "Generic 400", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockResolvedValueOnce(undefined);
+    vi.mocked(deleteTask).mockRejectedValueOnce(new V1Error(400, "invalid", "stop the task before deleting"));
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(fetchTaskDetail).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("stop the task before deleting");
+  });
+
+  it("surfaces stopTask errors during active-task delete and never calls deleteTask", async () => {
+    await show();
+    const active = { ...first, task_id: "active-stop-fail", name: "Unstoppable task", status: "running", group: "in_progress" as const };
+    await finish(0, page([active]));
+
+    vi.mocked(stopTask).mockRejectedValueOnce(new Error("Stop rejected by server"));
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Delete task"]')!.click(); });
+    await act(async () => { button("Confirm")!.click(); });
+
+    expect(stopTask).toHaveBeenCalledWith("active-stop-fail");
+    expect(deleteTask).not.toHaveBeenCalled();
+    expect(fetchTaskDetail).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Stop rejected by server");
+    expect(button("Confirm")!.disabled).toBe(false);
+  });
+
+  it("guards Start and Stop against duplicate clicks while pending and surfaces stop errors", async () => {
+    await show("status=all");
+    const stoppedTask = { ...first, task_id: "stopped-1", name: "Stopped task", status: "stopped", group: "attention" as const };
+    const runningTask = { ...newest, task_id: "running-1", name: "Running task", status: "running", group: "in_progress" as const };
+    await finish(0, page([stoppedTask, runningTask]));
+
+    let finishStart!: () => void;
+    let rejectStop!: (err: Error) => void;
+    vi.mocked(startTask).mockImplementationOnce(() => new Promise((resolve) => { finishStart = () => resolve(undefined); }));
+    vi.mocked(stopTask).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectStop = reject; }));
+
+    const startBtn = button("Start")!;
+    await act(async () => { startBtn.click(); startBtn.click(); });
+    expect(startTask).toHaveBeenCalledTimes(1);
+    expect(startBtn.disabled).toBe(true);
+    await act(async () => { finishStart(); });
+    expect(startBtn.disabled).toBe(false);
+
+    const stopBtn = button("Stop")!;
+    await act(async () => { stopBtn.click(); stopBtn.click(); });
+    expect(stopTask).toHaveBeenCalledTimes(1);
+    expect(stopBtn.disabled).toBe(true);
+    await act(async () => { rejectStop(new Error("Stop failed")); });
+    expect(stopBtn.disabled).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Stop failed");
   });
 });

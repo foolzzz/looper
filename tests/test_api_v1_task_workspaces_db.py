@@ -114,7 +114,7 @@ def test_active_delete_rejects_before_any_cleanup(tmp_path, monkeypatch):
         before = await tasks.get_task("task-a")
         async with _workspaces(tmp_path) as (_, post):
             status, answer = await post("tasks/delete", {"task_id": "task-a"})
-            assert status == 400 and answer["error"]["code"] == "invalid"
+            assert status == 400 and answer["error"]["code"] == "task_active"
             assert "stop the task" in answer["error"]["message"]
         assert await tasks.get_task("task-a") == before
         assert checkout.exists() and session.exists() and Path(workspace.path).exists()

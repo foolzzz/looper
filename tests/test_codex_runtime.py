@@ -33,6 +33,7 @@ from looper.agents.run_usage import Usage, run_usage
 from looper.agents.runtimes import ApiProtocol, AuthKind, ReadOnly, RuntimeUnsupported, VendorType, adapter
 from looper.agents.runtimes.codex import KEY_ENV, CodexRuntime, ResidentCodex, config_toml
 from looper.agents.system_prompt import SystemPrompt
+from tests.launch_test_support import launch_use_id
 
 FIXTURES = Path(__file__).parent / "fixtures" / "codex_exec"
 CODEX: CodexRuntime = adapter("codex")  # type: ignore[assignment]
@@ -57,7 +58,7 @@ def _launch(*, executable: str = "codex", library: AgentLibrary | None = None,
                                    RuntimeSpec("rt-codex", "codex", "codex", executable, CODEX.capabilities),
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env), library or AgentLibrary(),
-                  knowledge or AgentKnowledge())
+                  knowledge or AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 # --- Events ---
@@ -190,9 +191,9 @@ def _prompt_file(root: Path, text: str = "LOOPER PROMPT: the contract comes last
 
 @pytest.mark.parametrize(("role", "consult", "approved"), [
     (AgentType.PLANNER, False, True),
-    (None, False, False),
+    (AgentType.TASK_MANAGER, False, False),
     (AgentType.WORKER, False, False),
-    (None, True, False),
+    (AgentType.TASK_MANAGER, True, False),
     (AgentType.WORKER, True, False),
 ])
 def test_only_a_planner_approves_every_mcp_server(
@@ -202,7 +203,7 @@ def test_only_a_planner_approves_every_mcp_server(
         ("looper", {"type": "stdio", "command": "looper-mcp"}),
         ("docs", {"type": "http", "url": "https://docs.example.test/mcp"}),
     ])))
-    launch = replace(_launch(library=library), role=role, access=Access.CONSULT if consult else None)
+    launch = replace(_launch(library=library), role=role, use_id=launch_use_id(role), access=Access.CONSULT if consult else None)
     servers = tomllib.loads(config_toml(launch))["mcp_servers"]
     assert set(servers) == {"looper", "docs"}
     for server in servers.values():
@@ -212,12 +213,12 @@ def test_only_a_planner_approves_every_mcp_server(
             assert "default_tools_approval_mode" not in server
 
 
-@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.WORKER, None])
+@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.WORKER, AgentType.TASK_MANAGER])
 def test_only_a_planner_keeps_the_read_only_sandbox_when_resumed(
     tmp_path: Path, role: AgentType | None,
 ) -> None:
     codex = fake_claude(tmp_path / "codex", _FAKE_CODEX)
-    launch = replace(_launch(executable=codex), role=role)
+    launch = replace(_launch(executable=codex), role=role, use_id=launch_use_id(role))
     command = CODEX.resident_command(codex, cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
 
     async def resumed() -> list[str]:
@@ -243,8 +244,8 @@ def test_only_a_planner_keeps_the_read_only_sandbox_when_resumed(
 
 def test_a_planner_records_its_sandbox() -> None:
     assert CODEX.read_only is ReadOnly.SANDBOX
-    assert replace(_launch(), role=AgentType.PLANNER).record()["read_only"] == "sandbox"
-    assert "read_only" not in replace(_launch(), role=AgentType.WORKER).record()
+    assert replace(_launch(), role=AgentType.PLANNER, use_id="planner").record()["read_only"] == "sandbox"
+    assert "read_only" not in replace(_launch(), role=AgentType.WORKER, use_id="worker").record()
 
 
 def test_a_run_gets_a_home_of_its_own_with_only_the_generated_config_and_agents_md(
@@ -749,7 +750,7 @@ def test_current_codex_binding_keeps_auth_prompt_and_isolation(
                          vendor=VendorType.CODEX_LOGIN if login else VendorType.CUSTOM,
                          api_key=None if login else KEY, name="exact-model[1m]")
     launch = _launch(provider=resolved, effort="high")
-    launch = replace(launch, role=AgentType.WORKER, settings=replace(launch.settings, system_prompt_mode=(
+    launch = replace(launch, role=AgentType.WORKER, use_id="worker", settings=replace(launch.settings, system_prompt_mode=(
         SystemPromptMode.REPLACE if replacing else SystemPromptMode.APPEND)))
     command = CODEX.run_command("codex", cwd=tmp_path, prompt_file=_prompt_file(tmp_path / "runtime"), launch=launch)
     home = Path(command[1].removeprefix("CODEX_HOME="))

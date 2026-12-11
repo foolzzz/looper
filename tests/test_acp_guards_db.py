@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -77,7 +78,11 @@ def test_off_prompts_tools_commands_and_signatures_match_main(tmp_path, monkeypa
     (tmp_path / "tests/__init__.py").touch()
     script = ("import ast, hashlib, inspect, json, textwrap\nfrom pathlib import Path\n"
               + inspect.getsource(off_snapshot) + '\nprint(off_snapshot()["commands"])\n')
-    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, text=True).strip()
+    # The runtime-root guard imports Looper during interpreter startup. Let it see the
+    # archive first so the historical helper and Launch come from the same checkout.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+        filter(None, (str(tmp_path), os.environ.get("PYTHONPATH"))))}
+    baseline = subprocess.check_output([sys.executable, "-c", script], cwd=tmp_path, env=env, text=True).strip()
     assert snapshot["commands"] == baseline
 
 
@@ -272,7 +277,7 @@ def test_launch_refusals_record_reason_and_never_spawn(monkeypatch, tmp_path, re
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "review-model")
-    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot)
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=snapshot, use_id="reviewer")
     current = replace(snapshot, enabled=False) if reason == "disabled" else replace(
         snapshot, model="different-model") if reason == "pairing" else snapshot
     monkeypatch.setattr(settings, "read", AsyncMock(return_value=current))
@@ -316,7 +321,7 @@ def test_launch_record_masks_argv_and_keeps_command_identity():
                                ADAPTERS["acp"].capabilities), provider, "review-model")
     config = AcpReviewerSettings(True, ("/example/bin/grok", "agent", "stdio", "--api-key", "synthetic-secret"),
                                  "review-model", "Review account")
-    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config).record()
+    record = Launch(AgentSettings(profile=profile), role=AgentType.REVIEWER, acp_reviewer=config, use_id="reviewer").record()
     assert record["acp_command"] == {"argv": ["grok", "agent", "stdio", "--api-key", "***"],
         "account": "Review account", "model": "review-model", "config_dir_is_scratch": True}
     assert "synthetic-secret" not in json.dumps(record)
@@ -352,7 +357,7 @@ def test_saved_task_template_refuses_acp_before_writing(monkeypatch):
 
 
 def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
-    from looper.agents.agent_settings import AgentSettings, Launch
+    from looper.agents.agent_settings import AgentSettings, AgentType, Launch
     from looper.agents.profile_registry import LegacyProviderSpec, RuntimeSpec
     from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind
     from tests.runtime_model_helpers import resolved_profile
@@ -361,7 +366,7 @@ def test_acp_prices_never_borrow_builtin_prices_for_a_matching_model_name():
                                   frozenset({ApiProtocol.OPENAI_RESPONSES}), "acp")
     profile = resolved_profile("profile-acp", "ACP review", RuntimeSpec("rt-acp", "ACP", "acp", "",
                                ADAPTERS["acp"].capabilities), provider, "gpt-6-sol")
-    price = Launch(AgentSettings(profile=profile)).price.model_price(profile.model)
+    price = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager").price.model_price(profile.model)
     assert price.input_usd_per_mtok is None and price.output_usd_per_mtok is None
 
 

@@ -1235,7 +1235,7 @@ def test_the_processors_fingerprint_has_its_endpoint_and_model_and_never_a_crede
 def test_an_endpoint_change_unconfirms_the_target(monkeypatch, tmp_path):
     settings = _settings()
 
-    async def facts(project_id, schedule_id):
+    async def facts(project_id, schedule_id, **_kwargs):
         return processor.profile_facts(settings, None)  # the Profile as it is in the registry now
     monkeypatch.setattr(processor, "run_facts", facts)
 

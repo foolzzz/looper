@@ -26,6 +26,7 @@ from .run_usage import CostStatus, Price, Usage, compaction, reported_totals, re
 from .system_prompt_mode import SystemPromptMode
 
 if TYPE_CHECKING:
+    from .mode_selection import ChoiceSource
     from ..db.llm_records import RecordStatus
     from .profile_registry import ProviderSpec
     from .agent_settings import Launch
@@ -170,7 +171,8 @@ def operator_settings_args(settings_dir: Path, content: Mapping[str, Any]) -> li
 def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = None,
                    settings_dir: Path | None = None, sealed: bool = False,
                    hooks: dict[str, Any] | None = None,
-                   sandbox: Mapping[str, Any] | None = None) -> list[str]:
+                   sandbox: Mapping[str, Any] | None = None,
+                   read_deny: Sequence[str] = ()) -> list[str]:
     """The flags that keep the operator's personal Claude Code configuration out of an agent run in ``cwd``.
 
     Every agent's command carries them, so the agents cannot diverge. A run
@@ -194,6 +196,8 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
     ``sandbox`` (the Manager's optional shell sandbox, ``task_manager_sandbox.ShellSandbox.settings``) goes in the
     settings too, which then are a private file, and no settings file loads: a project's hooks run outside the
     sandbox. ``disableAllHooks`` would also turn off the outbound review's hook, so it is not used for this.
+    ``read_deny`` adds Claude Code ``permissions.deny`` rules for sensitive runtime paths (such as the managed
+    browser profile directory) and disables project setting sources so the workspace cannot weaken them.
     """
     settings: dict[str, Any] = {"autoMemoryEnabled": False,
                                 "claudeMdExcludes": _outside_memory(Path(cwd), repository=not sealed),
@@ -204,13 +208,28 @@ def isolation_args(cwd: str | os.PathLike[str], *, env: dict[str, str] | None = 
         settings["hooks"] = hooks
     if sandbox is not None:
         settings.update(sandbox)
+    deny_rules: list[str] = []
+    for raw_path in read_deny:
+        clean = str(Path(raw_path).resolve()).rstrip("/")
+        if not clean:
+            continue
+        for tool_name in ("Read", "Edit", "Write", "Glob", "Grep"):
+            deny_rules.append(f"{tool_name}(/{clean})")
+            deny_rules.append(f"{tool_name}(/{clean}/**)")
+    if deny_rules:
+        existing_perms = dict(settings.get("permissions") or {}) if isinstance(settings.get("permissions"), Mapping) else {}
+        existing_deny = list(existing_perms.get("deny") or ())
+        existing_perms["deny"] = list(dict.fromkeys((*existing_deny, *deny_rules)))
+        settings["permissions"] = existing_perms
     content = json.dumps(settings, ensure_ascii=False, separators=(",", ":"))
     if env is not None or sandbox is not None:
         if settings_dir is None:
             raise ValueError("runtime settings with environment values require a private settings directory")
         content = str(_private_settings_file(settings_dir, content))
+    elif deny_rules and settings_dir is not None:
+        content = str(_private_settings_file(settings_dir, content))
     return [
-        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None else "project",
+        "--setting-sources", "" if sealed or hooks is not None or sandbox is not None or bool(deny_rules) else "project",
         "--strict-mcp-config",
         "--settings", content,
     ]
@@ -385,6 +404,7 @@ WRITE_TOOLS = ("Edit", "Write", "NotebookEdit")
 # A consult has only these built-in reading tools, with no shell.
 CONSULT_TOOLS = ("Read", "Glob", "Grep")
 READ_ONLY_ALLOWED = ("Skill", "WebFetch", "WebSearch")
+WEB_TOOLS = ("WebFetch", "WebSearch")
 # How much of a refused call's input its record keeps.
 DENIAL_INPUT_CHARS = 200
 
@@ -396,7 +416,8 @@ def mcp_rule(server: str) -> str:
     return "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", server)
 
 
-def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_dirs: tuple[str, ...] = ()) -> list[str]:
+def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_dirs: tuple[str, ...] = (),
+                   web: bool = True) -> list[str]:
     """The flags of a run that must not change files (a Planner's, ``Launch.read_only``), in place of
     ``permission_args``: Claude Code's default permission mode, pinned and with no one to answer its prompts
     (``READ_ONLY_MODE``), so that in ``--print`` mode it refuses every tool call it would ask about; without the
@@ -425,8 +446,11 @@ def read_only_args(library: AgentLibrary, *, cwd: str | os.PathLike[str], add_di
                           *(root for path in add_dirs for root in (Path(path).resolve(), Path(path).absolute()))))
     paths = [re.sub(r"([\\*?\[\]{}()])", r"\\\1", root.as_posix().rstrip("/")) for root in roots]
     reads = [f"{tool}(/{path}/**)" for path in paths for tool in CONSULT_TOOLS]
-    return [*READ_ONLY_MODE, "--disallowedTools", ",".join(("Bash", *WRITE_TOOLS, "EnterWorktree")),
-            "--allowedTools", ",".join((*reads, *READ_ONLY_ALLOWED, *servers))]
+    # A run without web (a research Planner's) has neither web tool, allowed or not.
+    allowed = READ_ONLY_ALLOWED if web else tuple(tool for tool in READ_ONLY_ALLOWED if tool not in WEB_TOOLS)
+    return [*READ_ONLY_MODE, "--disallowedTools",
+            ",".join(("Bash", *WRITE_TOOLS, "EnterWorktree", *(() if web else WEB_TOOLS))),
+            "--allowedTools", ",".join((*reads, *allowed, *servers))]
 
 
 # The tools that reach the operator's other Claude Code sessions on this machine: ListAgents lists them (with a
@@ -2045,7 +2069,9 @@ class ClaudeRunRecorder:
         keep_output: bool = True,
         schedule_id: str | None = None,
         spend: RunSpend | None = None,
+        choice_source: ChoiceSource | None = None,
     ) -> None:
+        self._choice_source = choice_source
         self._agent_id = agent_id
         # What kind of run it is (None: what its agent id says) and the run that started it (``llm_records``).
         self._run_kind = run_kind
@@ -2083,6 +2109,7 @@ class ClaudeRunRecorder:
         self._model: str | None = None
         self._model_display: str | None = None
         self._model_reported: str | None = None
+        self._models_reported: list[str] = []
         self._context_tokens: int | None = None  # the prompt of the run's latest main-loop request
         self._compactions: list[dict[str, Any]] = []
         self._request_observed = False
@@ -2193,33 +2220,36 @@ class ClaudeRunRecorder:
                 self._spend.cap = reservation.usd
         self._track(datetime.now(timezone.utc))
         try:
-            self._record_id = await llm_records.start_record(
-                agent_id=self._agent_id,
-                task_id=self._task_id,
-                session_id=self._session_id,
-                input_text=self._input_text,
-                run_kind=self._run_kind,
-                parent_record_id=self._parent_record_id,
-                metadata={
-                    "command": self._command,
-                    **admission.record_metadata(),
-                    # What Looper composed to append (project instructions it adds for a runtime are named below);
-                    # Claude Code's own prompt is not included.
-                    **(self._system_prompt.record() if self._system_prompt is not None else {}),
-                    # The model asked for and where it came from; the variables' names, not their values.
-                    **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
-                    # The project's own instruction files this run is given, and how.
-                    **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
-                    "cwd": self._cwd,
-                    # The task step a Worker or Reviewer ran, so its run stays tied to that step.
-                    **({"step_id": self._step_id} if self._step_id else {}),
-                    # The resident process that served this turn, for a long-lived agent.
-                    **({"pid": self._pid} if self._pid is not None else {}),
-                    # A turn Claude ran on its own, answering no user message (input_text says so too).
-                    **({"autonomous": True} if self._autonomous else {}),
-                    **(reservation.metadata() if reservation is not None else {}),
-                },
-            )
+            from .mode_selection import record_launch
+
+            with record_launch(self._launch, self._choice_source):
+                self._record_id = await llm_records.start_record(
+                    agent_id=self._agent_id,
+                    task_id=self._task_id,
+                    session_id=self._session_id,
+                    input_text=self._input_text,
+                    run_kind=self._run_kind,
+                    parent_record_id=self._parent_record_id,
+                    metadata={
+                        "command": self._command,
+                        **admission.record_metadata(),
+                        # What Looper composed to append (project instructions it adds for a runtime are named below);
+                        # Claude Code's own prompt is not included.
+                        **(self._system_prompt.record() if self._system_prompt is not None else {}),
+                        # The model asked for and where it came from; the variables' names, not their values.
+                        **(await asyncio.to_thread(self._launch.record) if self._launch is not None else {}),
+                        # The project's own instruction files this run is given, and how.
+                        **({"project_instructions": self._given_instructions()} if self._launch is not None else {}),
+                        "cwd": self._cwd,
+                        # The task step a Worker or Reviewer ran, so its run stays tied to that step.
+                        **({"step_id": self._step_id} if self._step_id else {}),
+                        # The resident process that served this turn, for a long-lived agent.
+                        **({"pid": self._pid} if self._pid is not None else {}),
+                        # A turn Claude ran on its own, answering no user message (input_text says so too).
+                        **({"autonomous": True} if self._autonomous else {}),
+                        **(reservation.metadata() if reservation is not None else {}),
+                    },
+                )
             admission.bind_record(self._record_id)
             from .llmrec import LlmrecRoute
             from .llmrec.control import bind
@@ -2260,7 +2290,12 @@ class ClaudeRunRecorder:
         rebuilds the run's usage but is not new: its tokens are not counted in the run's TPM again."""
         self._evidence.observe(event)
         self._request_observed = self._request_observed or self._runtime().is_model_event(event)
-        self._model_reported = self._runtime().reported_model(event) or self._model_reported
+        runtime = self._runtime()
+        reported_model = runtime.reported_model(event)
+        self._model_reported = reported_model or self._model_reported
+        if (reported_model and runtime.type == "claude-code" and event.get("parent_tool_use_id") is None
+                and reported_model not in self._models_reported):
+            self._models_reported.append(reported_model)
         if event.get("type") == "system" and event.get("subtype") == "status":
             if event.get("status") == "compacting":
                 self._compacting = True
@@ -2658,8 +2693,8 @@ class ClaudeRunRecorder:
 
         # A run that failed, or whose own report says its step failed, gets a failure class; one Looper stopped
         # does not.
-        basis = (self._failure_basis or (self._result, outcome, None)) \
-            if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
+        settlement = self._failure_basis or (self._result, outcome, None)
+        basis = settlement if status is RecordStatus.FAILED or outcome in failures.REPORT_OUTCOMES else None
         if not self._keep_output:
             output_text = None
         from .llmrec.control import release
@@ -2673,6 +2708,8 @@ class ClaudeRunRecorder:
 
                 cost = replace(cost, source=CostSource.PROVIDER_PRICE)
             usage = cost.usage
+            has_call_evidence = (self._request_observed or usage.cost_usd is not None
+                                 or any(usage.to_dict().values()))
             if self._spend is not None and self._spend.unknown_models:
                 from .runtimes import CostSource
 
@@ -2687,8 +2724,19 @@ class ClaudeRunRecorder:
                     metadata["unknown_price_models"] = sorted(self._spend.unknown_models)
             if self._model_reported:
                 metadata = {"model_reported": self._model_reported, **(metadata or {})}
+            if self._models_reported:
+                # Copy so a later reader cannot append to the recorder's own list.
+                metadata = {**(metadata or {}), "models_reported": list(self._models_reported)}
             if self._model_display:
                 metadata = {"model_display": self._model_display, **(metadata or {})}
+            launch_model = self._launch.model if self._launch is not None else None
+            if self._model and launch_model and self._model != launch_model:
+                from .runtimes.pricing import account_aliases, base_model
+
+                resolved = account_aliases(self._provider()).get(base_model(launch_model))
+                if resolved is None or base_model(self._model) != base_model(resolved):
+                    logger.info("%s: runtime init model %r differs from launch model %r for record %s",
+                                self._agent_id, self._model, launch_model, self._record_id)
             fields = {
                 "status": status.value,
                 "output_text": output_text,
@@ -2702,7 +2750,7 @@ class ClaudeRunRecorder:
                 "context_tokens": self._context_tokens,
                 "compactions": self._compactions,
                 "duration_ms": int((_clock() - self._started) * 1000),
-                "model": self._model,
+                "model": self._model or self._model_reported or (launch_model if has_call_evidence else None),
                 "error": error,
                 "outcome": outcome,
                 **({"metadata": metadata} if metadata else {}),
@@ -2743,13 +2791,19 @@ class ClaudeRunRecorder:
                 # Claude Code synthesizes zero cache counts even when upstream omitted them.
                 fields.update(cache_read_tokens=None, cache_creation_tokens=None)
 
-        try:
-            await llm_records.finish_record(self._record_id, **fields)
-        except Exception:
-            logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
-            await asyncio.sleep(_CLOSE_RETRY_SEC)
-            await llm_records.finish_record(self._record_id, **fields)
         from . import cost_guard
+
+        try:
+            try:
+                await llm_records.finish_record(self._record_id, **fields)
+            except Exception:
+                logger.warning("could not close llm record for %s; trying again", self._agent_id, exc_info=True)
+                await asyncio.sleep(_CLOSE_RETRY_SEC)
+                await llm_records.finish_record(self._record_id, **fields)
+        except (Exception, asyncio.CancelledError):
+            cost_guard.defer_finish(self._record_id, fields)
+            raise
+
         from .runtimes import AuthKind
         from .run_usage import Usage
 

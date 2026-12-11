@@ -8,7 +8,10 @@ from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..agents.mode_selection import ModeSelection
 
 import asyncpg
 
@@ -116,9 +119,11 @@ def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
     for key in ("created_at", "finished_at", "last_output_at"):
         if d.get(key) is not None:
             d[key] = d[key].isoformat()
-    for key in ("metadata", "compactions"):
+    for key in ("metadata", "compactions", "mode_selection"):
         if d.get(key) is not None:
             d[key] = json.loads(d[key])
+    if d.get("mode_selection") is None:
+        d.pop("mode_selection", None)
     if "metadata" in d:
         d["metadata"] = normalize_record_metadata(d["metadata"])
     return d
@@ -129,7 +134,7 @@ def _row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
 # have no run_kind (its migration rewrites no row), and readers take theirs from these too (``RUN_KIND``). An agent
 # id none of them matches has no kind.
 RUN_KINDS = ("manager", "planner", "worker", "reviewer", "processor", "consult", "advisor", "advice_check",
-             "outbound_check", "explorer", "leads_check", "memory_draft", "memory_retro")
+             "outbound_check", "explorer", "leads_check", "memory_draft", "memory_retro", "chat_router")
 _RUN_KIND_IDS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     # (kind, exact ids, id prefixes)
     ("manager", ("manager",), ("manager-",)),
@@ -139,6 +144,7 @@ _RUN_KIND_IDS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("processor", (), ("processor:",)),
     ("leads_check", (), ("leads_check:",)),
     ("consult", (), ("consult-",)),
+    ("chat_router", (), ("chat_router-",)),
 )
 
 
@@ -173,24 +179,33 @@ async def start_record(
     metadata: dict[str, Any] | None = None,
     run_kind: str | None = None,
     parent_record_id: int | None = None,
+    mode_selection: ModeSelection | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> int:
     """Open a ``running`` record for one Claude invocation; returns its id. Its kind is ``run_kind``, else what its
     agent id says (``run_kind_of``); ``parent_record_id`` is the run that started it."""
     if run_kind is not None and run_kind not in RUN_KINDS:
         raise ValueError(f"unknown run kind {run_kind!r}")
+    from ..agents.mode_selection import selection_for_record
+
     pool = pool or get_pool()
+    if mode_selection is None:
+        try:
+            mode_selection = await selection_for_record(pool)
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError, OSError):
+            logger.warning("could not read model mode attribution for %s", agent_id, exc_info=True)
     row = await pool.fetchrow(
         """
         INSERT INTO llm_records
-            (agent_id, task_id, session_id, input_summary, input_text, metadata, status, run_kind, parent_record_id)
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'running', $7, $8)
+            (agent_id, task_id, session_id, input_summary, input_text, metadata, status, run_kind, parent_record_id, mode_selection)
+        VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'running', $7, $8, $9::jsonb)
         RETURNING id
         """,
         agent_id, task_id, session_id,
         input_text[:500] if input_text else None, input_text,
         json.dumps(metadata) if metadata else None,
         run_kind or run_kind_of(agent_id), parent_record_id,
+        json.dumps(mode_selection) if mode_selection is not None else None,
     )
     return row["id"]
 
@@ -569,7 +584,7 @@ async def task_run_rows(task_id: str, *, pool: asyncpg.Pool | None = None) -> li
                COALESCE(model, metadata->'model_choice'->>'model', {profile}->>'model') AS model,
                metadata->'model_choice'->>'effort' AS effort,
                {profile}->>'name' AS profile_name, {profile}->>'source' AS profile_source,
-               metadata->'prompt_layers'->'task_role' AS task_role, {RUN_KIND} AS kind, parent_record_id
+               metadata->'prompt_layers'->'task_role' AS task_role, {RUN_KIND} AS kind, parent_record_id, mode_selection
         FROM llm_records WHERE task_id = $1 AND {TASK_RUN}
         ORDER BY created_at, id
         """,
@@ -582,7 +597,8 @@ async def task_run_rows(task_id: str, *, pool: asyncpg.Pool | None = None) -> li
          "model": r["model"], "effort": r["effort"],
          "profile": {"name": r["profile_name"], "source": r["profile_source"]},
          "task_role": json.loads(r["task_role"]) if r["task_role"] else None,
-         "kind": r["kind"], "parent_record_id": r["parent_record_id"]}
+         "kind": r["kind"], "parent_record_id": r["parent_record_id"],
+         **({"mode_selection": json.loads(r["mode_selection"])} if r["mode_selection"] else {})}
         for r in rows
     ]
 
@@ -613,6 +629,7 @@ async def list_records(
     role: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    outside_mode: bool | None = None,
     pool: asyncpg.Pool | None = None,
 ) -> list[dict[str, Any]]:
     """Record summaries newest first; full bodies and launch metadata are read with get_record."""
@@ -636,6 +653,8 @@ async def list_records(
         params.append(task_id)
         idx += 1
 
+    if outside_mode is not None:
+        conditions.append("mode_selection IS NOT NULL" if outside_mode else "mode_selection IS NULL")
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     params.extend([limit, offset])
 
@@ -647,7 +666,7 @@ async def list_records(
             COALESCE(char_length(output_text), 0) AS output_chars,
             input_tokens, output_tokens, duration_ms, model, error, metadata, created_at, status,
             cost_usd, finished_at, last_output_at, cache_read_tokens, cache_creation_tokens,
-            context_tokens, compactions, cost_source, failure_class, failure_cause
+            context_tokens, compactions, cost_source, failure_class, failure_cause, mode_selection
             FROM llm_records {where} ORDER BY created_at DESC LIMIT ${idx} OFFSET ${idx + 1}""",
         *params,
     )

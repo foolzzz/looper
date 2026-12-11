@@ -152,9 +152,10 @@ export function LlmrecSettingsSection() {
             </Badge>
             <span className="text-xs text-muted-foreground">Port: {settings.proxy.port ?? "—"}</span>
           </div>
-          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-5">
             {([ ["Requests", settings.proxy.requests], ["Recorded", settings.proxy.recorded],
-              ["Dropped", settings.proxy.dropped], ["Write errors", settings.proxy.write_errors] ] as const).map(([label, value]) =>
+              ["Skipped", settings.proxy.skipped], ["Dropped", settings.proxy.dropped],
+              ["Write errors", settings.proxy.write_errors] ] as const).map(([label, value]) =>
               <div key={label} className="space-y-1">
                 <dt className="text-xs text-muted-foreground">{label}</dt>
                 <dd className="font-mono text-sm tabular-nums">{value}</dd>

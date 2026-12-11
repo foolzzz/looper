@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +21,7 @@ from looper.agents.tiers import worker
 from test_agent_planner_worker import _step_envelope, _worker_row
 from test_cursor_agent import CURSOR, _launch, _prompt, cursor_tmpdirs  # noqa: F401
 from test_ttadk_cursor_agent import _cursor_script
+from tests.time_scale_support import time_scale
 
 RETRY_LINE = "Cursor's CLI gave up after reconnecting; retried once"
 SIGNATURE = "RetriableError: WritableIterable is closed\nError: command failed unexpectedly."
@@ -39,6 +42,8 @@ import json, os, sys, time
 from pathlib import Path
 if sys.argv[1:] == ['status', '--format', 'json']:
     print('{{"status":"authenticated","isAuthenticated":true}}'); sys.exit(0)
+if sys.argv[1:2] == ['acp']:
+    sys.exit(1)
 log = Path({str(calls)!r})
 text = sys.stdin.read()
 assert Path(os.environ['TMPDIR']).is_dir()
@@ -217,6 +222,83 @@ def test_worker_cursor_retry_requires_progress_in_failed_attempt(
     assert all(not Path(call["tmpdir"]).exists() for call in invocations)
 
 
+def test_worker_cursor_retry_stops_when_confinement_is_refused(tmp_path, monkeypatch, agent_db: Any):
+    from looper.agents.process_confinement import ConfinementError, ConfinementReason
+
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    scopes = []
+
+    async def prepare(command, *, env, runtime_root, project_id, **kwargs):
+        scopes.append((runtime_root, project_id))
+        if len(scopes) == 2:
+            raise ConfinementError(ConfinementReason.PREFLIGHT_FAILED, "Synthetic preflight rejected")
+        return SimpleNamespace(argv=["/usr/bin/env", *command], environment=env,
+                               record={"mode": "enforced", "reason": "ok"})
+
+    monkeypatch.setattr(worker.worker_confinement, "prepare", prepare)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root)
+        monkeypatch.setattr(pool, "_task_project",
+                            AsyncMock(return_value={"id": "project", "name": "Project", "work_dir": str(work)}))
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    result = asyncio.run(run())
+    assert scopes == [(root, "project"), (root, "project")]
+    assert len(calls.read_text().splitlines()) == 1
+    assert result["process_confinement"]["reason"] == "preflight_failed"
+    assert agent_db.finish_record.await_count == 1
+
+
+@pytest.mark.installed
+@pytest.mark.darwin_kernel
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt required")
+def test_worker_cursor_retry_passes_live_confinement_preflight(tmp_path, monkeypatch, agent_db):
+    from looper.agents import process_confinement, worker_confinement
+
+    probe = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=5)
+    if probe.returncode and "Operation not permitted" in probe.stderr:
+        pytest.skip("Seatbelt cannot be applied inside the current sandbox")
+    assert probe.returncode == 0, probe.stderr
+    launch, calls = _stand_in(tmp_path, monkeypatch, "once")
+    monkeypatch.setattr(worker, "load_agent_settings", AsyncMock(return_value=launch.settings))
+    _worker_row(monkeypatch, {"system_prompt": "ROLE", "timeout_seconds": 15, "max_turns": 0})
+    monkeypatch.setattr(worker_confinement.system_settings, "get_settings", AsyncMock(
+        return_value={process_confinement.MODE_KEY: "enforced"}))
+    monkeypatch.setattr(worker_confinement.vault, "sandbox_denials",
+                        AsyncMock(return_value=worker_confinement.vault.SandboxDenials()))
+    work = tmp_path / "work"
+    work.mkdir()
+    root = tmp_path / "runtime"
+    host = worker_confinement.Host(root / "ops" / "server.toml", "postgresql://localhost:5432/synthetic", 8000)
+    preflight = process_confinement.preflight
+    results = []
+
+    def check(**kwargs):
+        result = preflight(**kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(process_confinement, "preflight", check)
+
+    async def run():
+        pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=root, confinement_host=host)
+        async with asyncio.timeout(30):
+            return await pool._execute(_step_envelope(work, verify=False))
+
+    assert asyncio.run(run())["status"] == "completed"
+    assert results == [True, True]
+    first, retry = (json.loads(line) for line in calls.read_text().splitlines())
+    assert retry["argv"] == first["argv"] + ["--resume", "chat-retry"]
+
+
 @pytest.mark.parametrize(("mode", "wrapped", "attempts"), [
     ("once", False, 2), ("no-chat", False, 2), ("twice", False, 2),
     ("other", False, 1), ("result", False, 1), ("signal", False, 1),
@@ -240,7 +322,9 @@ def test_session_cursor_retry(mode, wrapped, attempts, tmp_path, monkeypatch, no
     monkeypatch.setattr(proc_tree, "spawn", capture_process)
 
     async def run():
-        session = CURSOR.resident_session("manager")
+        from looper.agents.runtimes.cursor_agent import ResidentCursor
+
+        session = ResidentCursor(label="manager")
         async def on_event(event):
             events.append(event)
         await session.start(command, cwd=str(tmp_path), signature="same", env=launch.environment())
@@ -292,7 +376,9 @@ def test_session_stop_and_timeout_do_not_retry(ending, tmp_path, monkeypatch):
                                      prompt_file=_prompt(tmp_path / "runtime"), launch=launch)
 
     async def run():
-        session = CURSOR.resident_session("planner-test")
+        from looper.agents.runtimes.cursor_agent import ResidentCursor
+
+        session = ResidentCursor(label="planner-test")
         cancel = TurnCancel()
         connected = asyncio.Event()
         async def on_event(event):
@@ -387,38 +473,45 @@ def test_worker_exit_waits_respect_run_timeout(blocked, tmp_path, monkeypatch, a
 
     async def run():
         entered = asyncio.Event()
+        entered_at: float | None = None
         wait = worker.ProcessRun.wait
 
         async def held_open(self):
+            nonlocal entered_at
             if blocked == "wait":
                 await wait(self)
+            entered_at = asyncio.get_running_loop().time()
             entered.set()
             await asyncio.Event().wait()
 
         if blocked == "stderr-eof":
             async def exited_with_open_stderr(self):
+                nonlocal entered_at
                 code = await wait(self)
                 if not entered.is_set():
                     # Retain the transient error even though the inherited pipe never reaches EOF.
                     self.process.stderr = asyncio.StreamReader()
                     self.process.stderr.feed_data(SIGNATURE.encode())
+                    entered_at = asyncio.get_running_loop().time()
                     entered.set()
                 return code
             monkeypatch.setattr(worker.ProcessRun, "wait", exited_with_open_stderr)
         else:
             monkeypatch.setattr(worker.ProcessRun, "wait" if blocked == "wait" else "error_output", held_open)
         pool = worker.WorkerPool(config=worker.WorkerConfig(), runtime_root=tmp_path / "runtime")
-        started = asyncio.get_running_loop().time()
+        scale = time_scale()
         if blocked == "stderr-eof":
-            result = await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 3)
+            result = await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 1.0 + 4.0 * scale)
             assert result["status"] == "completed"
         else:
             with pytest.raises(asyncio.TimeoutError, match="timeout_seconds"):
-                await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 3)
-        assert entered.is_set(), "the stalled exit operation must be reached"
-        assert asyncio.get_running_loop().time() - started < 2
+                await asyncio.wait_for(pool._execute(_step_envelope(work, verify=False)), 1.0 + 4.0 * scale)
+        assert entered.is_set() and entered_at is not None, "the stalled exit operation must be reached"
+        # Keep the 1s run timeout / stderr drain bound unscaled; scale only machine-speed scheduling/retry margin.
+        margin = (2.0 if blocked == "stderr-eof" else 1.0) * scale
+        assert asyncio.get_running_loop().time() - entered_at < 1.0 + margin
 
-    asyncio.run(asyncio.wait_for(run(), 5))
+    asyncio.run(asyncio.wait_for(run(), 1.0 + 6.0 * time_scale()))
     assert len(calls.read_text().splitlines()) == (2 if blocked == "stderr-eof" else 1)
     assert agent_db.start_record.await_count == agent_db.finish_record.await_count == 1
     finish = agent_db.finish_record.await_args.kwargs

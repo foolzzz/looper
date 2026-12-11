@@ -118,6 +118,7 @@ TOOL_LEVELS: Mapping[str, ActionLevel | LevelOf] = {
     "looper_gates": _gates,
     # A task's Planner's
     "looper_task_profiles": INSIDE, "looper_task_roles": INSIDE, "looper_task_profile_set": INSIDE,
+    "looper_task_advisor_init": INSIDE,
     "looper_task_role_set": INSIDE,
     "looper_task_concurrency": ORIGIN,  # a fixed notice goes to the chat the task came from
     # A step's run's room, inside its task
@@ -138,5 +139,11 @@ async def level_of(tool: Tool, arguments: Mapping[str, Any], turn: Turn) -> Acti
         return INSIDE
     declared = TOOL_LEVELS.get(tool.name)
     if declared is None:
+        from . import optional_capabilities
+
+        if optional_capabilities.is_browser_tool(tool.name):
+            return await optional_capabilities.browser_tool_level_async(tool.name, arguments)
+        if optional_capabilities.is_desktop_tool(tool.name):
+            return optional_capabilities.desktop_tool_level(tool.name, arguments)
         return ActionLevel.UNKNOWN
     return declared if isinstance(declared, ActionLevel) else await declared(arguments, turn)

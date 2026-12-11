@@ -23,6 +23,7 @@ REFUSE = [
     ("serve", None, []), ("doctor", None, []), ("config", "init-ops", []),
     ("auth", "set-password", []), ("auth", "clear-password", []), ("auth", "sign-out-everywhere", []), ("auth", "show-password", []),
     *(("service", sub, []) for sub in ("install", "probe", "restart", "upgrade", "status", "uninstall")),
+    *(("desktop-service", sub, []) for sub in ("serve", "status", "stop", "print-launchd-plist")),
     ("claude-code", "install", []), ("claude-code", "uninstall", []),
     ("ledger", "add", ["--kind", "pending", "--title", "A task"]),
     ("ledger", "close", ["L-1"]), ("ledger", "confirm", ["L-1"]),
@@ -73,6 +74,7 @@ def dispatches(monkeypatch, tmp_path):
         "auth-sign-out": "looper.agents.auth_commands.sign_out_everywhere",
         "auth-show": "looper.agents.auth_commands.show_password",
         "config": "looper.cli._init_ops", "service": "looper.cli._service",
+        "desktop-service": "looper.agents.browser.desktop.cli_commands.run",
         "profile": "looper.agents.profile_commands.show", "claude-code": "looper.agents.claude_code_entry.run",
         "mcp-server": "looper.agents.mcp_server.main",
         **{name: f"looper.agents.{module}_commands.run" for name, module in (

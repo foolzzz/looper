@@ -125,10 +125,13 @@ async def launch_problem(executable: str = "coco", *, wait: bool = True) -> str 
     return f"the coco login could not be checked ({status.detail}): {PROBLEM_FIX}"
 
 
-async def inspect_at_start(runtime_root: Path) -> str | None:
+def _inspect_start_homes(runtime_root: Path) -> list[LinkProblem]:
     coco_dir = Path(runtime_root).absolute() / ".local" / "coco"
-    problems = inspect_homes(coco_dir, login_file()) if coco_dir.is_dir() else []
-    return await record_problems(problems) if problems else None
+    return inspect_homes(coco_dir, login_file()) if coco_dir.is_dir() else []
+
+
+async def inspect_at_start(runtime_root: Path) -> str | None:
+    return await linked_login.inspect_and_record(lambda: _inspect_start_homes(runtime_root), record_problems)
 
 
 class LoginState(str, enum.Enum):

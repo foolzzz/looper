@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 
 export const SELECT = "flex h-9 pointer-coarse:h-11 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm text-foreground";
 export const LABEL = "text-xs font-medium text-muted-foreground";
-export const SMALL_LABEL = "text-[11px] text-muted-foreground";
 
 /** A titled list with an add form that opens above its rows. */
 export function RegistryList({

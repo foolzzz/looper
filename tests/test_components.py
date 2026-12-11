@@ -296,6 +296,51 @@ def test_seat_tool_schema_changes_are_detected_from_target_sources(component_tre
     assert decide(target, running, [], True).kind is UpgradeKind.FULL
 
 
+@pytest.mark.parametrize(("before", "after"), [
+    ('"files": {"type": "array", "description":',
+     '"files": {"type": "array", "items": {"type": "string"}, "description":'),
+    ('            "peek": {"type": "boolean", "description": "Read without marking them read."},\n', ""),
+], ids=["room-array-items-added", "seat-parameter-removed"])
+def test_seat_tool_declaration_changes_plan_full_upgrade(component_tree: Path, before: str, after: str):
+    relative = "looper/agents/ops/room.py"
+    source = component_tree / relative
+    current = source.read_text()
+    if after:
+        # Reconstruct the room array parameter's declaration before it gained an item type.
+        assert current.count(after) == 1
+        source.write_text(current.replace(after, before, 1))
+        _git(component_tree, "add", relative)
+        _git(component_tree, "commit", "-q", "-m", "room array without item types")
+
+    running = manifest_from_git(component_tree, "HEAD")
+    original = source.read_text()
+    assert original.count(before) == 1
+    source.write_text(original.replace(before, after, 1))
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a seat tool declaration")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.FULL
+    assert target.adoption != running.adoption
+    for role in ("worker", "reviewer"):
+        assert target.adoption["seat_tools"][role] != running.adoption["seat_tools"][role]
+
+
+def test_non_tool_control_plane_change_preserves_seat_fingerprints(component_tree: Path):
+    running = manifest_from_git(component_tree, "HEAD")
+    relative = "looper/agents/tiers/planner.py"
+    source = component_tree / relative
+    source.write_text(source.read_text() + "\n# Non-tool control-plane change.\n")
+    _git(component_tree, "add", relative)
+    _git(component_tree, "commit", "-q", "-m", "change a non-tool source file")
+    target = manifest_from_git(component_tree, "HEAD")
+
+    assert target.adoption["seat_tools"] == running.adoption["seat_tools"]
+    keepers = [Keeper(tuple(running.adoption["keeper_protocols"]))]
+    assert decide(target, running, keepers, keeper_mode=True).kind is UpgradeKind.CONTROL_PLANE
+
+
 @pytest.mark.parametrize("relative, expected", [
     ("docs/guide.md", UpgradeKind.NOOP),
     ("web/src/App.tsx", UpgradeKind.WEB_ONLY),
@@ -471,3 +516,174 @@ def test_cli_and_version_only_changes_do_not_restart(component_tree: Path, relat
     target.write_text((target.read_text() if target.exists() else "") + "\n# CLI or version metadata\n")
     after = manifest_from_directory(component_tree)
     assert decide(after, before, [], False).kind is UpgradeKind.NOOP
+
+
+@pytest.mark.parametrize("with_git", [True, False], ids=["git-checkout", "unpacked-directory"])
+def test_recorded_web_fingerprint_skips_web_source_reads_and_matches_full_manifest(
+    component_tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_git: bool,
+):
+    from looper import components as components_mod
+
+    source = component_tree / "web/src/App.tsx"
+    source.parent.mkdir(parents=True)
+    source.write_text("export default 'dashboard';\n")
+    index = component_tree / "web/index.html"
+    index.write_text("<html><body>src</body></html>\n")
+    dist = component_tree / "web/dist"
+    dist.mkdir()
+    built = dist / "index.html"
+    built.write_text("<html>dashboard</html>\n")
+    _git(component_tree, "add", "web/src/App.tsx", "web/index.html")
+    _git(component_tree, "commit", "-q", "-m", "web sources")
+
+    root = component_tree
+    if not with_git:
+        root = tmp_path / "unpacked"
+        shutil.copytree(component_tree, root, ignore=shutil.ignore_patterns(".git"))
+        dist = root / "web/dist"
+        built = dist / "index.html"
+
+    # Compute the full manifest before recording web/dist/.source-fingerprint.
+    full = manifest_from_directory(root)
+    recorded = record_web_source(root, dist)
+    assert recorded == full.components["web"]
+
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def tracking_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking_read_bytes)
+    fast = manifest_from_directory(root)
+    monkeypatch.undo()
+
+    # Exact field-for-field match with the full source scan (excluding timestamp).
+    assert fast.version == full.version
+    assert fast.components == full.components
+    assert fast.adoption == full.adoption
+    assert fast.verification == full.verification
+
+    # No web source files were read, while built assets under web/dist were still verified.
+    rel_reads = {p.relative_to(root).as_posix() for p in reads if p.is_relative_to(root)}
+    assert not any(p.startswith("web/") and not p.startswith("web/dist/") for p in rel_reads)
+    assert "web/dist/index.html" in rel_reads
+
+    # Modifying a built asset still changes verification["web"] without changing components["web"].
+    built.write_text("<html>rebuilt</html>\n")
+    rebuilt = manifest_from_directory(root)
+    assert rebuilt.components["web"] == recorded
+    assert rebuilt.verification["web"] != fast.verification["web"]
+
+    # An invalid recorded source fingerprint still fails with ValueError.
+    (dist / components_mod.WEB_SOURCE_RECORD).write_text("not-a-valid-sha256\n")
+    with pytest.raises(ValueError, match="invalid recorded component source fingerprint"):
+        manifest_from_directory(root)
+
+
+def test_manifest_hashes_overlapping_keeper_and_runner_files_once(
+    component_tree: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from looper import components as components_mod
+
+    runner = component_tree / "runners/example/index.ts"
+    runner.parent.mkdir(parents=True)
+    runner_bytes = b"export const uniqueRunnerPayload = 'dedup-check-runner';\n"
+    runner.write_bytes(runner_bytes)
+    keeper_file = component_tree / "looper/agents/keeper/dedup_check.py"
+    keeper_file.parent.mkdir(parents=True, exist_ok=True)
+    keeper_bytes = b"UNIQUE_KEEPER_PAYLOAD = 'dedup-check-keeper'\n"
+    keeper_file.write_bytes(keeper_bytes)
+    _git(component_tree, "add", "runners/example/index.ts", "looper/agents/keeper/dedup_check.py")
+
+    hashed_payloads: list[bytes] = []
+    real_sha = components_mod._sha
+
+    def counting_sha(data: bytes) -> str:
+        hashed_payloads.append(data)
+        return real_sha(data)
+
+    monkeypatch.setattr(components_mod, "_sha", counting_sha)
+    manifest_from_directory(component_tree)
+
+    assert hashed_payloads.count(runner_bytes) == 1
+    assert hashed_payloads.count(keeper_bytes) == 1
+
+
+@pytest.mark.parametrize("with_git", [True, False], ids=["git-checkout", "unpacked-directory"])
+def test_recorded_web_fingerprint_preserves_cross_component_files_under_web(
+    component_tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_git: bool,
+):
+    # Extend control_plane to include a shared file under web/ and an overlapping file under web/src/
+    # so we verify that web/dist/.source-fingerprint skips ONLY web-only sources and never drops
+    # cross-component inputs.
+    config_file = component_tree / "looper/components.toml"
+    config_text = config_file.read_text()
+    old_line = 'include = ["looper/**", "runners/**", "pyproject.toml", "uv.lock"]'
+    new_line = 'include = ["looper/**", "runners/**", "pyproject.toml", "uv.lock", "web/shared/**", "web/src/shared.ts"]'
+    assert old_line in config_text
+    config_file.write_text(config_text.replace(old_line, new_line, 1))
+
+    web_only = component_tree / "web/src/App.tsx"
+    web_only.parent.mkdir(parents=True, exist_ok=True)
+    web_only.write_text("export default 'web-only';\n")
+    shared_in_src = component_tree / "web/src/shared.ts"
+    shared_in_src.write_text("export const PROTO = 1;\n")
+    shared_outside_src = component_tree / "web/shared/schema.json"
+    shared_outside_src.parent.mkdir(parents=True, exist_ok=True)
+    shared_outside_src.write_text('{"v": 1}\n')
+    dist = component_tree / "web/dist"
+    dist.mkdir(exist_ok=True)
+    (dist / "index.html").write_text("<html>dashboard</html>\n")
+    _git(component_tree, "add", "looper/components.toml", "web/src/App.tsx",
+         "web/src/shared.ts", "web/shared/schema.json")
+    _git(component_tree, "commit", "-q", "-m", "cross-component web files")
+
+    root = component_tree
+    if not with_git:
+        root = tmp_path / "unpacked"
+        shutil.copytree(component_tree, root, ignore=shutil.ignore_patterns(".git"))
+        dist = root / "web/dist"
+        shared_outside_src = root / "web/shared/schema.json"
+        shared_in_src = root / "web/src/shared.ts"
+
+    full = manifest_from_directory(root)
+    recorded = record_web_source(root, dist)
+    assert recorded == full.components["web"]
+
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def tracking_read_bytes(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking_read_bytes)
+    fast = manifest_from_directory(root)
+    monkeypatch.undo()
+
+    # Identical to full directory scan and git tree manifest.
+    assert fast.components == full.components
+    assert fast.adoption == full.adoption
+    assert fast.verification == full.verification
+    if with_git:
+        assert fast.components == manifest_from_git(component_tree, "HEAD").components
+
+    rel_reads = {p.relative_to(root).as_posix() for p in reads if p.is_relative_to(root)}
+    # Web-only source file is still skipped, while cross-component files under web/ ARE read.
+    assert "web/src/App.tsx" not in rel_reads
+    assert "web/shared/schema.json" in rel_reads
+    assert "web/src/shared.ts" in rel_reads
+    assert "looper/components.toml" in rel_reads
+
+    # Changing a cross-component file under web/ changes control_plane without changing web.
+    shared_outside_src.write_text('{"v": 2}\n')
+    after_shared = manifest_from_directory(root)
+    assert after_shared.components["control_plane"] != fast.components["control_plane"]
+    assert after_shared.components["web"] == recorded
+
+    shared_in_src.write_text("export const PROTO = 2;\n")
+    after_overlap = manifest_from_directory(root)
+    assert after_overlap.components["control_plane"] != after_shared.components["control_plane"]
+    assert after_overlap.components["web"] == recorded

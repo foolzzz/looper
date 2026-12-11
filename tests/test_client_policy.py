@@ -41,7 +41,9 @@ NEVER_READS = {"config_export"}  # a read a client may not make either
 # Operator-only operations never reach the table over /api/v1 (refused before it); their entries stay as the second
 # line, and the Manager tool "config_export" is judged by it.
 OPERATOR_ONLY_ENTRIES = {"config.export", "config.import_preview", "config.import_upload", "config.import_apply",
-                         "config.import_cancel", "system.check"}
+                         "config.import_cancel", "system.check",
+                         "model_modes.create", "model_modes.update", "model_modes.delete",
+                         "model_modes.copy", "model_modes.switch", "model_modes.save_current"}
 
 
 def _of(kind):
@@ -97,6 +99,9 @@ def test_what_is_never_for_clients():
         "models.create": Never.MODEL_ROUTING, "models.update": Never.MODEL_ROUTING,
         "models.delete": Never.MODEL_ROUTING, "model_uses.set": Never.MODEL_ROUTING,
         "model_uses.clear": Never.MODEL_ROUTING, "allowed_profiles.replace": Never.MODEL_ROUTING,
+        "model_modes.create": Never.MODEL_ROUTING, "model_modes.update": Never.MODEL_ROUTING,
+        "model_modes.delete": Never.MODEL_ROUTING, "model_modes.copy": Never.MODEL_ROUTING,
+        "model_modes.switch": Never.MODEL_ROUTING, "model_modes.save_current": Never.MODEL_ROUTING,
         "settings.allowed_profiles": Never.MODEL_ROUTING, "settings.gateway": Never.GATEWAY,
         "concurrency": Never.CONCURRENCY, "workspaces.discard": Never.WORKSPACE_DISCARD,
         "looper_task_gate_reply": Never.OPERATOR_CONVERSATION, "looper_confirm": Never.OPERATOR_CONVERSATION}
@@ -106,7 +111,7 @@ def test_every_import_section_is_known_and_a_clients_import_is_never():
     sections = set(CONFIG_IMPORT_DOCUMENT["properties"])
     assert sections == client_policy.IMPORT_SECTIONS | client_policy.IMPORT_METADATA
     for section in client_policy.IMPORT_SECTIONS:
-        assert client_policy.import_refusal({"format": "looper-config/v4", section: []}) == never_message(
+        assert client_policy.import_refusal({"format": "looper-config/v5", section: []}) == never_message(
             Never.CONFIGURATION_IMPORT), section
     assert client_policy.import_refusal({"format": "looper-config/v4", "exported_at": "x"}) is None
 

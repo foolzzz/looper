@@ -282,6 +282,8 @@ async def undo(*, keys: list[str] | None = None, batch_id: str | None = None, no
     """Show the matching acknowledged items again: those of ``keys``, of ``batch_id``, or of the latest batch."""
     if latest and keys is None and batch_id is None:
         batch_id = await store.latest_batch()
+        if batch_id is None:
+            raise OpError(ErrorCode.NOT_FOUND, "no active acknowledgement matches")
     if (keys is None) == (batch_id is None) or (keys is not None and (
             not isinstance(keys, list) or not 1 <= len(keys) <= KEYS_MAX)):
         raise OpError(ErrorCode.INVALID, f"give either 1 to {KEYS_MAX} keys or a batch_id")

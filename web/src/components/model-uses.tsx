@@ -1,3 +1,4 @@
+import { ModelModes } from "@/components/model-modes";
 import { useCallback, useEffect, useId, useState } from "react";
 import {
   AlertCircle,
@@ -36,6 +37,7 @@ const GROUP_ORDER = [
   "conversation",
   "task_execution",
   "message_processing",
+  "platform_feature",
   "review_advice",
   "memory",
 ] as const;
@@ -43,8 +45,9 @@ const GROUP_ORDER = [
 const GROUP_LABELS: Record<string, { title: string; hint: string }> = {
   conversation: { title: "对话", hint: "与操作者交互的常驻管家会话及其派生回合" },
   task_execution: { title: "任务执行", hint: "任务规划、步骤执行、评审、咨询、探索与任务管家" },
-  message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（processor 共用同一角色配置）" },
-  review_advice: { title: "建议与审查", hint: "运行建议、建议核验与对外动作审查" },
+  message_processing: { title: "消息处理", hint: "消息订阅读取、线索提取、意图分类与回溯（各用途可独立配置，未单独固定时继承 processor 角色层）" },
+  platform_feature: { title: "平台功能", hint: "由用户按任务启用并在任务下配置模型的平台功能；此处设置仅作为全局缺省候选" },
+  review_advice: { title: "对外审查", hint: "在对外动作发出前进行审查" },
   memory: { title: "记忆", hint: "私密运行中的记忆起草与记忆复盘" },
 };
 
@@ -52,6 +55,11 @@ const USE_COPY: Record<string, { title: string; purpose: string }> = {
   manager: { title: "管家", purpose: "与操作者对话的常驻会话。" },
   "manager.background": { title: "管家后台巡检", purpose: "会话空闲时自动执行的管家回合。" },
   "manager.handoff": { title: "管家切换交接", purpose: "当前管家会话切换至另一 Profile 前写出的交接回合。" },
+  background_model: {
+    title: "运行时后台模型",
+    purpose: "运行时内部辅助请求（标题、摘要、轻量副任务）使用的模型，由当前生效 Profile 的模型目录项（CatalogModel.background_model）决定。",
+  },
+  chat_router: { title: "多管家路由", purpose: "在多管家群聊中不带工具为模糊消息选择目标管家。" },
   planner: { title: "规划者", purpose: "拆解任务计划并维持任务的常驻会话。" },
   worker: { title: "执行者", purpose: "执行任务的单个步骤。" },
   reviewer: { title: "评审者", purpose: "验收任务的单个步骤。" },
@@ -64,11 +72,17 @@ const USE_COPY: Record<string, { title: string; purpose: string }> = {
   "processor.intent_recognition": { title: "消息处理 · 意图识别", purpose: "不带工具对消息意图进行分类。" },
   "processor.leads_backfill": { title: "消息处理 · 线索回溯", purpose: "不带工具从历史消息中回溯线索。" },
   leads_check: { title: "线索核验", purpose: "不带工具复核线索提取的结果。" },
-  advisor: { title: "顾问", purpose: "不带工具为其他运行提供建议。" },
-  advice_check: { title: "建议核验", purpose: "不带工具核验另一运行拟采纳的建议。" },
+  advisor: {
+    title: "顾问",
+    purpose: "按任务配置的平台功能（新任务由规划者初始化，用户可在任务 Agents 区覆盖）。此处仅为规划者初始化时看到的全局缺省候选，并非单个任务的生效模型。",
+  },
+  advice_check: {
+    title: "建议核验",
+    purpose: "顾问的配套核验（不由规划者初始化；用户可在任务 Agents 区覆盖，未覆盖时使用此处全局缺省，再否则用内置 Sonnet）。",
+  },
   outbound_check: { title: "对外动作审查", purpose: "在对外动作发出前进行审查。" },
   memory_draft: { title: "记忆草稿", purpose: "在私密运行中不带工具起草记忆笔记。" },
-  memory_retro: { title: "记忆复盘", purpose: "在私密运行中复盘记忆，无内置默认 Profile。" },
+  memory_retro: { title: "记忆复盘", purpose: "在私密运行中不带工具复盘记忆。" },
 };
 
 const FOLLOWS_LABELS: Record<ModelUseFollows, string> = {
@@ -76,6 +90,7 @@ const FOLLOWS_LABELS: Record<ModelUseFollows, string> = {
   previous_session: "旧会话",
   seat: "执行者 / 评审者座位",
   planner: "规划者 (planner)",
+  active_profile_catalog: "生效 Profile 模型目录 (background_model)",
 };
 
 /** The use row a derived use shows, keyed by the row's data-model-use-id. */
@@ -84,6 +99,13 @@ const FOLLOWS_TARGET: Record<ModelUseFollows, string> = {
   previous_session: "manager",
   seat: "worker",
   planner: "planner",
+  active_profile_catalog: "manager",
+};
+
+const EDIT_REASON_LABELS: Record<string, string> = {
+  catalog_bound: "受目录绑定（catalog_bound）：由当前生效 Profile 的 CatalogModel.background_model 决定，不可在此单独切换，请在 Providers / Models 中配置。",
+  requires_previous_session_author: "必须由旧会话作者执行（requires_previous_session_author），不可单独切换。",
+  follows_other_use: "派生使用点（follows_other_use），不可单独切换。",
 };
 
 /** A derived use's badge is an in-page link: scrolling must not change the hash router's route. */
@@ -97,6 +119,7 @@ const REQUIREMENT_LABELS: Record<string, string> = {
   NO_TOOLS: "需无工具模式",
   RESIDENT_SESSION: "需常驻会话",
   READ_ONLY_ENFORCED: "需强制只读",
+  CLI_COMMAND: "需 CLI 启动命令",
   CLAUDE_CODE_SANDBOX: "仅限 Claude Code 沙箱",
   NOT_GATEWAY_TRANSLATED: "禁止网关翻译",
   PLATFORM_TOOLS: "需平台工具模式",
@@ -110,9 +133,12 @@ const SIDE_EFFECT_LABELS: Record<string, string> = {
 
 const INCOMPATIBILITY_LABELS: Record<string, string> = {
   runtime_lacks_no_tools: "运行时不支持无工具模式",
+  runtime_lacks_resume: "运行时不支持恢复会话",
   runtime_lacks_resident_session: "运行时不支持常驻会话",
   read_only_not_enforced: "运行时无法强制只读",
+  runtime_lacks_cli_command: "当前运行模式不提供带工具运行所需的 CLI 启动命令",
   not_claude_code: "仅支持 Claude Code 运行时",
+  sandbox_required_runtime_unsupported: "当前要求任务管家沙箱，该运行时无 OS 沙箱",
   gateway_translated: "不支持经本地网关翻译的 Profile",
   runtime_lacks_role_capabilities: "运行时缺少该角色所需能力",
   runtime_excludes_role: "运行时不支持该角色",
@@ -122,6 +148,8 @@ const INCOMPATIBILITY_LABELS: Record<string, string> = {
   api_key_missing: "Provider 未配置 API Key",
   price_blocks_cap: "模型缺少完整价格，无法执行费用上限",
   restricted_sessions_unsupported: "运行时不支持受限会话（仅平台工具）",
+  consult_fork_unsupported: "运行时不支持房间咨询会话分叉",
+  side_run_unsupported: "运行时不支持只读旁路回合",
 };
 
 const OVERRIDE_LAYERS: readonly {
@@ -191,6 +219,19 @@ function groupUses(uses: ModelUseItem[]): { id: string; uses: ModelUseItem[] }[]
 function SourceLayer({ use, unconfigured }: { use: ModelUseItem; unconfigured: boolean }) {
   if (unconfigured) {
     return <span className="text-warning">无内置默认（未配置）</span>;
+  }
+  if (use.override_profile_id) {
+    return <span className="text-foreground">按使用点固定 (use)</span>;
+  }
+  if (use.follows === "active_profile_catalog") {
+    return (
+      <a
+        href={settingsHref("providers")}
+        className="text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        模型目录项 (CatalogModel.background_model)
+      </a>
+    );
   }
   if (use.layer === "system") {
     return (
@@ -276,7 +317,7 @@ function ModelUseEditor({
 
   const disabled = locked || busy;
   const currentProfileId = use.profile?.profile_id ?? "";
-  const hasRoleChoice = use.layer === "role";
+  const hasExplicitChoice = use.setting_scope === "use" ? Boolean(use.override_profile_id) : use.layer === "role";
 
   function handleError(reason: unknown) {
     if (reason instanceof V1Error && reason.status === 403) {
@@ -337,7 +378,7 @@ function ModelUseEditor({
     <div data-model-use-editor={use.id} className="space-y-2 rounded-md border border-border/80 bg-background/50 px-3.5 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <label htmlFor={selectId} className="text-xs font-medium text-muted-foreground">
-          切换 Agent Profile
+          {use.group === "platform_feature" ? "全局缺省 Agent Profile" : "切换 Agent Profile"}
         </label>
         <select
           id={selectId}
@@ -369,7 +410,7 @@ function ModelUseEditor({
             </option>
           ))}
         </select>
-        {hasRoleChoice && (
+        {hasExplicitChoice && (
           <Button
             type="button"
             variant="outline"
@@ -386,10 +427,10 @@ function ModelUseEditor({
 
       {use.id.startsWith("processor.") && (
         <p
-          data-processor-shared-note={use.id}
-          className="text-[11px] text-muted-foreground"
+          data-processor-scope-note={use.id}
+          className="text-xs text-muted-foreground"
         >
-          四个 processor 使用点共用同一角色层：在此切换或重置会同时改变全部四行。
+          此 processor 使用点支持独立固定 Profile；重置后会回落继承 processor 角色层或共享默认。
         </p>
       )}
 
@@ -471,13 +512,30 @@ function ModelUseRow({
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">{use.id}</code>
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{use.id}</code>
             {use.follows && <FollowsLink use={use} />}
           </div>
           <p className="text-xs text-muted-foreground">
             {purpose}
-            {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（共用 processor 角色设置）</span>}
-            {use.follows && <span className="ml-1.5 text-muted-foreground/80">（派生使用点，不可单独配置）</span>}
+            {use.id.startsWith("processor.") && <span className="ml-1.5 text-muted-foreground/80">（可按用途独立配置，未固定时回落 processor 角色层）</span>}
+            {(use.setting_scope === "follow" || Boolean(use.edit_reason)) && (
+              <span className="ml-1.5 text-muted-foreground/80">
+                {use.edit_reason && EDIT_REASON_LABELS[use.edit_reason]
+                  ? `（${EDIT_REASON_LABELS[use.edit_reason]}）`
+                  : "（派生使用点，不可单独配置）"}
+              </span>
+            )}
+            {use.group === "platform_feature" && (
+              <span className="ml-1.5">
+                <a
+                  href="#tasks"
+                  data-platform-feature-tasks-link={use.id}
+                  className="text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  前往任务列表配置任务生效值（Agents 区）→
+                </a>
+              </span>
+            )}
           </p>
         </div>
 
@@ -653,9 +711,9 @@ function ModelUseRow({
 
       {/* Constraints & Side effects */}
       {(use.requires.length > 0 || use.side_effects.length > 0) && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {use.requires.map((req) => (
-            <Badge key={req} variant="outline" className="text-[11px] font-normal">
+            <Badge key={req} variant="outline" className="text-xs font-normal">
               {REQUIREMENT_LABELS[req] ?? req}
             </Badge>
           ))}
@@ -663,7 +721,7 @@ function ModelUseRow({
             <Badge
               key={effect}
               variant={effect === "INVALIDATES_SUBSCRIPTIONS" ? "warning" : "outline"}
-              className="text-[11px] font-normal"
+              className="text-xs font-normal"
             >
               {SIDE_EFFECT_LABELS[effect] ?? effect}
             </Badge>
@@ -756,7 +814,7 @@ function ModelUseRow({
         >
           {compatible.length > 0 && (
             <div className="space-y-1">
-              <p className="text-[11px] font-medium text-muted-foreground">兼容的 Profile（{compatible.length}）</p>
+              <p className="text-xs font-medium text-muted-foreground">兼容的 Profile（{compatible.length}）</p>
               <ul className="flex flex-wrap gap-1.5">
                 {compatible.map((item) => (
                   <li key={`${item.profile_id}-${item.name}`}>
@@ -772,7 +830,7 @@ function ModelUseRow({
 
           {incompatible.length > 0 && (
             <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-muted-foreground">不兼容的 Profile（{incompatible.length}，不可选择）</p>
+              <p className="text-xs font-medium text-muted-foreground">不兼容的 Profile（{incompatible.length}，不可选择）</p>
               <ul className="divide-y divide-border/60 rounded-md border border-border/70">
                 {incompatible.map((item) => (
                   <li
@@ -785,7 +843,7 @@ function ModelUseRow({
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {item.reasons.map((reason) => (
-                        <Badge key={reason} variant="outline" className="text-[11px] font-normal text-muted-foreground">
+                        <Badge key={reason} variant="outline" className="text-xs font-normal text-muted-foreground">
                           {INCOMPATIBILITY_LABELS[reason] ?? reason}
                         </Badge>
                       ))}
@@ -878,6 +936,7 @@ export function ModelUsesSection() {
 
   return (
     <div className="max-w-5xl space-y-5">
+      <ModelModes uses={items} revision={revision} locked={locked} onApplied={reload} />
       <div className="flex flex-col gap-3 rounded-lg border border-border bg-card px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-2">

@@ -208,8 +208,7 @@ def test_operator_edits_reach_the_next_turn_and_clear_without_restarting(monkeyp
         turns = [json.loads(line) for line in (tmp_path / "turns.jsonl").read_text().splitlines()]
         first, unchanged, renamed, cleared = turns
         assert first.index("Persona (") < first.index("Projects:") < first.index("Channel:")
-        assert "  Name: 管家\n  Tone: 简洁、直接\n  Notes: " in first
-        assert "unused-address" not in "".join(turns) and "Address the operator as" not in "".join(turns)
+        assert "  Name: 管家\n  Address the operator as: unused-address\n  Tone: 简洁、直接\n  Notes: " in first
         assert "Name: 小助" in renamed
         if stable:
             assert first.startswith("Looper state (rev ")
@@ -253,7 +252,7 @@ def test_a_routed_session_gets_only_its_allowed_persona_fields(monkeypatch, tmp_
             assert text.startswith("Persona (") and "  Name: 管家" in text
             assert ("private-tone" in text) is (kind is SessionKind.MAIN)
             assert ("private-notes" in text) is (kind is SessionKind.MAIN)
-            assert "unused-address" not in text
+            assert ("unused-address" in text) is (kind is SessionKind.MAIN)
             if kind is not SessionKind.MAIN:
                 assert "tone" not in text.splitlines()[0]
         finally:

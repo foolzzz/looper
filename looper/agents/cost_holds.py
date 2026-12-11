@@ -8,6 +8,7 @@ from enum import Enum
 
 from ..db import cost_holds as store, tasks as db_tasks
 from ..db.connection import get_pool
+from .completion_events import WEB_CHANNEL_ID
 from .message import AgentAddress, MessageEnvelope, MessageType, TASK_ROUTER_ADDRESS, planner_address
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ class HoldScope(str, Enum):
     SCHEDULE = "schedule"
 _platform = None
 _sender = None
+_poster = None
 _dashboard_url = ''
 
 
@@ -43,8 +45,8 @@ async def initialize(*, pool=None):
     """Note holds that still need a task wakeup.
 
     Unsent questions are not delivered here. ``serve`` calls this before any channel
-    adapter exists. The scheduler resumes unsent questions after the outbound gate opens,
-    and a later unanswered pass retries a send that still failed.
+    adapter exists, then sends those questions after every adapter is registered and the
+    outbound gate is open. A later unanswered pass retries a send that still failed.
     """
     from . import cost_guard
 
@@ -55,30 +57,36 @@ async def initialize(*, pool=None):
 
 async def resume_unanswered_questions(*, pool=None):
     """Send questions that were stored but never delivered. A timeout leaves ``asked_at`` null, so a restart retries."""
+    from .gate_service import task_dashboard_chat
+
     pool = pool or get_pool()
     rows = await pool.fetch(
         "SELECT h.*, s.name AS schedule_name FROM cost_holds h "
         "LEFT JOIN schedules s ON h.scope = 'schedule' AND s.id = h.scope_ref "
-        "WHERE h.state = 'pending' AND h.reason = 'unanswered' AND h.asked_at IS NULL ORDER BY h.id")
+        "WHERE h.state = 'pending' AND h.asked_at IS NULL AND (h.reason = 'unanswered' OR h.scope = 'task') "
+        "ORDER BY h.id")
     for row in rows:
         try:
-            await _unanswered_question(dict(row), pool=pool)
+            if row['reason'] == 'unanswered':
+                await _unanswered_question(dict(row), pool=pool)
+            elif await task_dashboard_chat(row['scope_ref'], pool=pool):
+                await _question(dict(row), pool=pool)
         except Exception:
             logger.exception('cannot resume unanswered question %s', row['id'])
 
 
-def configure(platform=None, *, sender=None, dashboard_url=''):
-    global _platform, _sender, _dashboard_url
-    _platform, _sender, _dashboard_url = platform, sender, dashboard_url
+def configure(platform=None, *, sender=None, poster=None, dashboard_url=''):
+    global _platform, _sender, _poster, _dashboard_url
+    _platform, _sender, _poster, _dashboard_url = platform, sender, poster, dashboard_url
 
 
-async def deliver_unsent_questions(platform=None, *, sender=None, dashboard_url='', pool=None):
+async def deliver_unsent_questions(platform=None, *, sender=None, poster=None, dashboard_url='', pool=None):
     """Install the sender, then send questions a restart left with ``asked_at`` null.
 
     A send that times out or finds the channel not running leaves ``asked_at`` null,
     so a later pass retries it.
     """
-    configure(platform, sender=sender, dashboard_url=dashboard_url)
+    configure(platform, sender=sender, poster=poster, dashboard_url=dashboard_url)
     await resume_unanswered_questions(pool=pool)
 
 
@@ -120,13 +128,18 @@ async def _schedule_name(row) -> str:
     return _plain(name or row['scope_ref'])
 
 
-async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proactive_dedupe=None) -> bool:
+async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proactive_dedupe=None, pool=None) -> bool:
     from . import chat_settings, proactive_delivery as delivery
-    from .gate_service import dashboard_target
+    from .gate_service import dashboard_target, main_dashboard_chat, task_dashboard_chat
     from .turn_metrics import ProactiveSource, proactive_send
 
-    target = await dashboard_target()
-    if target is None or _sender is None:
+    if _sender is None:
+        return False
+    dashboard_thread = await task_dashboard_chat(row['scope_ref'], pool=pool) if row['scope'] == 'task' else None
+    target = dashboard_thread or await dashboard_target()
+    if target is None and row['scope'] != 'task':
+        target = await main_dashboard_chat(pool=pool)
+    if target is None:
         return False
     if chat_settings.delivery_enabled():
         decision = await delivery.decide(delivery.Delivery(delivery.DeliveryKind.ADVISOR_ALERT, urgency,
@@ -138,10 +151,17 @@ async def _send_hold(row, text, *, urgency, dedupe_key, source_ref=None, proacti
             return False
     with proactive_send(ProactiveSource.ADVISOR_ALERT,
                         row['scope_ref'] if row['scope'] == 'task' else None, dedupe_key=proactive_dedupe):
-        sent, error = await _sender(target.channel_id, target.target.id, text, idempotency_key=dedupe_key,
-                                   group=target.target.group)
+        if target.channel_id == WEB_CHANNEL_ID:
+            receipt = await _poster(target.channel_id, target.target, text, idempotency_key=dedupe_key)
+            sent, error = receipt.success, receipt.error
+        else:
+            sent, error = await _sender(target.channel_id, target.target.id, text, idempotency_key=dedupe_key,
+                                       group=target.target.group)
     if not sent:
         logger.warning('cannot send spend hold %s: %s', dedupe_key, error)
+    elif dashboard_thread is not None:
+        await (pool or get_pool()).execute(
+            "UPDATE cost_holds SET asked_at = COALESCE(asked_at, now()) WHERE id = $1", row['id'])
     return bool(sent)
 
 
@@ -163,7 +183,7 @@ async def _question(row, *, pool=None):
             f"{expiry}控制台：{link}")
     logger.warning('spend hold %s waits for the operator', label)
     await _send_hold(row, text, urgency=delivery.Urgency.BLOCKING, dedupe_key=f"cost-hold:{row['id']}",
-                     source_ref=label)
+                     source_ref=label, pool=pool)
 
 
 async def _unanswered_question(row, *, pool=None):
@@ -196,7 +216,7 @@ async def _paused_notice(hold_id, name, pause_days):
                      urgency=delivery.Urgency.NORMAL, dedupe_key=key, source_ref=plain, proactive_dedupe=key)
 
 
-async def _continue_limit(conn, row, new_limit):
+async def _continue_limit(conn, row, new_limit, *, allow_auto_limit=False):
     """Validate and change the cap under the same transaction that decides the hold."""
     from . import cost_guard
 
@@ -214,7 +234,7 @@ async def _continue_limit(conn, row, new_limit):
         current = float(raw) if raw is not None else None
     else:
         raise ValueError('此类花费等待暂不能继续。')
-    spent = row['spent_usd']
+    spent = float(row['spent_usd'] or 0.0)
     guard = cost_guard.current()
     # Midnight changes a global hold's applicable spend. Refresh uses the scheduler's own day boundary.
     if guard.config.mode.value == 'enforce' and guard.day is not None:
@@ -223,11 +243,15 @@ async def _continue_limit(conn, row, new_limit):
                     row['scope'], row['scope_ref'], row['currency']):
                 spent = counter['spent_usd'] + counter['reserved_usd']
                 break
-    projected = spent + row['launch_estimate_usd']
+    projected = spent + float(row['launch_estimate_usd'] or 0.0)
     if new_limit is None:
         if current is not None and (current <= spent or current < projected):
-            raise ValueError(f"请回复「继续 C-{row['id']} <新上限美元>」，给出能覆盖 ${projected:g} 的上限金额。")
-        return
+            if not allow_auto_limit:
+                raise ValueError(f"请回复「继续 C-{row['id']} <新上限美元>」，给出能覆盖 ${projected:g} 的上限金额。")
+            step = max(float(row['limit_usd'] or 0.0), 5.0)
+            new_limit = round(max(float(current), spent, projected) + step, 2)
+        else:
+            return None
     if new_limit <= spent or new_limit < projected or (current is not None and new_limit <= current):
         raise ValueError(f'新的上限必须高于当前上限，并覆盖已花、预留和本次预估金额（${projected:g}）。')
     if row['scope'] == 'task':
@@ -235,9 +259,15 @@ async def _continue_limit(conn, row, new_limit):
     else:
         await conn.execute("INSERT INTO system_settings(key,value) VALUES ($1,$2) ON CONFLICT(key) "
                            "DO UPDATE SET value=EXCLUDED.value,updated_at=now()", key, repr(float(new_limit)))
+    return float(new_limit)
 
 
-async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None):
+class GroupHoldUnavailable(ValueError):
+    """The group is not authorized to decide or see the spend hold."""
+
+
+async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, pool=None, bound_chat=None,
+                 allow_auto_limit: bool = False):
     if decision not in ('continue', 'stop') or via not in ('dashboard', 'api', 'lark', 'telegram'):
         raise ValueError('无效的花费决定或来源。')
     if decision == 'stop' and new_limit_usd is not None:
@@ -246,8 +276,16 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
         from . import cost_guard
         await cost_guard.refresh_day()
     pool = pool or get_pool()
+    applied_limit = None
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow('SELECT * FROM cost_holds WHERE id=$1 FOR UPDATE', hold_id)
+        if bound_chat is not None:
+            from .cost_hold_routing import hold_chat_owner
+
+            if row is None or row['state'] != 'pending' or await hold_chat_owner(conn, row) != bound_chat:
+                raise GroupHoldUnavailable
+            if row['reason'] != 'unanswered' and decision == 'continue' and new_limit_usd is None:
+                raise ValueError('A group budget continuation requires a new limit.')
         if row is None:
             raise ValueError(f'没有 C-{hold_id} 这条花费等待。')
         if row['state'] != 'pending':
@@ -270,9 +308,14 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
                 "WHERE id=$1 RETURNING *", hold_id, 'continued' if decision == 'continue' else 'stopped', via))
         else:
             if decision == 'continue':
-                await _continue_limit(conn, row, new_limit_usd)
+                applied_limit = await _continue_limit(
+                    conn, row, new_limit_usd,
+                    allow_auto_limit=bool(allow_auto_limit) and bound_chat is None,
+                )
             row = dict(await conn.fetchrow("UPDATE cost_holds SET state=$2,decided_at=now(),decided_via=$3 "
                 "WHERE id=$1 RETURNING *", hold_id, 'continued' if decision == 'continue' else 'stopped', via))
+    if applied_limit is not None:
+        row['applied_limit_usd'] = applied_limit
     if decision == 'continue':
         from . import cost_guard
         if cost_guard.current().config.mode.value == 'enforce':

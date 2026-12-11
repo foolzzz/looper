@@ -24,6 +24,7 @@ from looper.agents.runtimes.omp import OmpRuntime, models_yml
 from looper.agents.runtimes.pi import PiRuntime, models_json
 from looper.agents.runtimes.pi_runner import PiRunnerRuntime
 from tests.runtime_model_helpers import resolved_profile
+from tests.launch_test_support import launch_use_id
 
 UPSTREAM = "https://model.example.invalid/v1"
 ROUTE = LlmrecRoute("abcdefghijklmnopqrstuv", "http://127.0.0.1:12345/r/abcdefghijklmnopqrstuv", UPSTREAM)
@@ -42,7 +43,7 @@ def launch_for(case, monkeypatch, *, role=AgentType.MANAGER, base_url=UPSTREAM, 
                                   catalog=(CatalogModel(model, context_window=128000),))
     profile = resolved_profile("test-agent", "Test agent", RuntimeSpec("test-runtime", runtime.label, runtime.type),
                                provider, model, "high")
-    return Launch(AgentSettings(profile=profile), role=role)
+    return Launch(AgentSettings(profile=profile), role=role, use_id=launch_use_id(role))
 
 
 def configuration(case, launch, tmp_path):
@@ -145,7 +146,7 @@ def test_not_covered_details(runtime_type, oauth, launcher, detail, include_oaut
                                   frozenset({api}), oauth_runtime_type=runtime_type if oauth else None)
     profile = resolved_profile("test-agent", "Test agent", RuntimeSpec("test-runtime", runtime_type, runtime_type,
                                launcher=launcher), provider, "test-model")
-    launch = Launch(AgentSettings(profile=profile))
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     owner = control.ProxyControl(tmp_path, "", enabled=True, include_oauth=include_oauth)
     monkeypatch.setattr(owner, "_health", AsyncMock(side_effect=AssertionError("not-covered must not need proxy")))
     attached = asyncio.run(owner.attach(launch, agent_id="test-agent", task_id=None))

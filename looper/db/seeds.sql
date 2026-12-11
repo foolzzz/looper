@@ -36,6 +36,32 @@ BEGIN
     END IF;
 END $$;
 
+-- Historical baseline fixtures can seed before the Agy vendor migration.
+DO $$
+DECLARE
+    provider_name TEXT := 'agy-login';
+    suffix INTEGER := 0;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'llm_providers'::regclass AND conname = 'llm_providers_vendor_type_check'
+          AND strpos(pg_get_constraintdef(oid), '''agy-login''') > 0
+    ) THEN
+        RETURN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM llm_providers WHERE id = 'prov-agy-login') THEN
+        WHILE EXISTS (SELECT 1 FROM llm_providers WHERE name = provider_name) LOOP
+            suffix := suffix + 1;
+            provider_name := 'agy-login (' || suffix || ')';
+        END LOOP;
+        INSERT INTO llm_providers (id, name, vendor_type, auth, oauth_runtime_type, builtin)
+        VALUES ('prov-agy-login', provider_name, 'agy-login', 'oauth', 'agy', true);
+    END IF;
+    INSERT INTO llm_provider_endpoints (provider_id, protocol, base_url)
+    VALUES ('prov-agy-login', 'openai-responses', '')
+    ON CONFLICT (provider_id, protocol) DO NOTHING;
+END $$;
+
 DO $$
 DECLARE
     provider_name TEXT := 'coco login';

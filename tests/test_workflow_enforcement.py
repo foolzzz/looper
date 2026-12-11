@@ -368,7 +368,7 @@ def test_retry_commits_the_seat_attempt_with_the_target(planner_claude, agent_db
 
         async def spy(plan, *steps, **kwargs):
             calls.append((steps, list(kwargs.get("entries") or [])))
-            await real(plan, *steps, **kwargs)
+            return await real(plan, *steps, **kwargs)
 
         h.planner._save = spy
         await h.start()
@@ -383,6 +383,51 @@ def test_retry_commits_the_seat_attempt_with_the_target(planner_claude, agent_db
 
     h = drive(claude, outcome, scenario)
     assert h.final().payload["status"] == "completed"
+
+
+def test_ladder_retry_commits_panel_seats_with_the_target(tmp_path, monkeypatch):
+    """An escalation-ladder retry commits the panel seats and the target's new attempt in one save."""
+    import asyncio
+    from looper.agents import attempts, ladder
+    from looper.agents.tiers.journal import JournalKind
+    from looper.agents.tiers.planner import PlannerAgent, TaskPlan
+
+    monkeypatch.setattr(attempts, "decide_attempt", AsyncMock())
+    planner = PlannerAgent(task_id="t1", runtime_root=tmp_path)
+    planner._attempt = AsyncMock(return_value=1)
+    planner._dispatch_step = AsyncMock()
+    planner._report_progress = AsyncMock()
+    saved_calls = []
+
+    async def fake_save(plan_obj, *steps, **kwargs):
+        saved_calls.append((steps, list(kwargs.get("entries") or [])))
+        return True
+
+    planner._save = fake_save
+    target = PlanStep("s1", 0, "work", key="s1", review=True, retries=0, status="deciding",
+                      result={"status": "completed"})
+    seats = [
+        PlanStep(f"seat-{i}", i + 1, "review", key=f"s1/{member}", reviews="s1", role=member,
+                 retries=0, status="verified", result={"passed": True, "findings": []})
+        for i, member in enumerate(MEMBERS)
+    ]
+    target.accept_when = {"all_of": [{"step": seat.step_id, "on": "passed"} for seat in seats]}
+    plan_obj = TaskPlan(plan_id="p1", goal_id="g1", requirement="work",
+                        work_dir=str(tmp_path), steps=[target, *seats])
+    context = DecisionContext("s1", ResultKind.WORK, True, True, 0, 3)
+
+    asyncio.run(planner._ladder_retry(
+        plan_obj, target, context,
+        ladder.LadderTransition(ladder.LadderLevel.EVIDENCE_RETRY, "first_failure"),
+        level=ladder.LadderLevel.EVIDENCE_RETRY,
+    ))
+
+    assert len(saved_calls) == 1
+    saved_steps, entries = saved_calls[0]
+    assert any(entry.kind is JournalKind.STEP_RETRY for entry in entries)
+    assert target in saved_steps
+    assert all(seat in saved_steps for seat in seats)
+    assert target.retries == 1 and all(seat.retries == 1 and seat.status == "pending" for seat in seats)
 
 
 def test_restart_repairs_seats_left_ahead_of_the_attempt(planner_claude, agent_db, monkeypatch):
@@ -567,10 +612,10 @@ def test_parallel_verification_after_resume_cannot_clear_the_repair(planner_clau
         journal.append({"id": 910003, "step_id": failed["id"], "kind": "verification_round", "learnings": [],
                         "delivered": True, "summary": json.dumps({
                             "role": VERIFY, "attempt": 3, "status": "completed"})})
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.statuses.clear()
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
             message_type=MessageType.TASK_RESUME, payload={"task_id": "t1"}, correlation_id="corr-1"))

@@ -143,3 +143,61 @@ def test_unknown_model_cost_survives_guard_restart_and_api_contract(monkeypatch)
         assert 'claude-haiku-5-5' in snapshot['problem']
         Draft202012Validator(_COUNTER).validate(row)
     run_db(body, monkeypatch, timeout=30)
+
+
+@pytest.mark.parametrize('recover_on', ['admission', 'scheduler'])
+def test_failed_terminal_write_reconciles_without_restart(monkeypatch, recover_on):
+    from unittest.mock import AsyncMock
+
+    from looper.agents import claude_cli
+    from looper.agents.agent_settings import AgentType
+    from tests.runtime_model_helpers import builtin_launch
+
+    async def body(pool):
+        guard = cg.Guard(Config(mode=Mode.ENFORCE, daily_equivalent_usd=.075), pool=pool)
+        monkeypatch.setattr(cg, '_guard', guard)
+        monkeypatch.setattr(guard, '_usage_hold', AsyncMock(return_value=(None, None)))
+        monkeypatch.setattr(cg.cost_alerts, 'flush', AsyncMock())
+        monkeypatch.setattr(claude_cli, '_CLOSE_RETRY_SEC', 0)
+        monkeypatch.setattr(cg, '_FINISH_RETRY_DELAY', 0, raising=False)
+        launch = builtin_launch(role=AgentType.PROCESSOR)
+        recorder = claude_cli.ClaudeRunRecorder(agent_id='processor:recover', task_id=None, command=['claude'],
+                                               cwd='/synthetic', input_text='test', launch=launch)
+        await recorder.start()
+
+        with pytest.raises(cg.Denied):
+            await cg.before_run(launch=launch, run_kind='processor')
+
+        record_id = recorder.record_id
+        recorder.detach()
+        await recorder.end_left_open()
+        recorder = await claude_cli.ClaudeRunRecorder.resume(
+            record_id, agent_id='processor:recover', task_id=None, command=['claude'],
+            cwd='/synthetic', step_id=None, launch=launch, max_budget_usd=None)
+        with pytest.raises(cg.Denied):
+            await cg.before_run(launch=launch, run_kind='processor')
+
+        with monkeypatch.context() as fault:
+            write = AsyncMock(side_effect=OSError('terminal write failed'))
+            fault.setattr(llm_records, 'finish_record', write)
+            await recorder.end_left_open()
+            assert write.await_count == 2
+            with pytest.raises(cg.Denied):
+                await cg.before_run(launch=launch, run_kind='processor')
+        assert (await llm_records.record_state(record_id, pool=pool))['status'] == 'running'
+
+        if recover_on == 'scheduler':
+            await cg.refresh_day()
+            assert (await llm_records.record_state(record_id, pool=pool))['status'] == 'interrupted'
+
+        next_run = await cg.before_run(launch=launch, run_kind='processor')
+        assert next_run is not None
+        await cg.abandon(next_run)
+        row = await llm_records.get_record(recorder.record_id, pool=pool)
+        assert row['status'] == 'interrupted'
+        counter = next(c for c in guard.snapshot()['counters'] if c['scope'] == 'global_day')
+        assert counter['reserved_usd'] == 0
+        assert counter['cost_status'] == 'known'
+        assert counter['costless_runs'] == 1
+
+    run_db(body, monkeypatch, timeout=30)

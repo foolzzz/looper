@@ -86,7 +86,7 @@ async def get_task_project(task_id: str, *, pool: asyncpg.Pool | None = None) ->
     row = await pool.fetchrow(
         "SELECT p.*, t.budget_usd AS task_own_budget_usd, t.schedule_id AS task_schedule_id, "
         "t.planner_session_label AS task_planner_session_label, t.template AS task_template, "
-        "t.workflow AS task_workflow, "
+        "t.workflow AS task_workflow, t.research AS task_research, "
         "s.user_gates AS task_schedule_user_gates "
         "FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN schedules s ON s.id = t.schedule_id "
         "WHERE t.id = $1", task_id,
@@ -100,6 +100,8 @@ async def get_task_project(task_id: str, *, pool: asyncpg.Pool | None = None) ->
         project["task_template"] = json.loads(project["task_template"])
     if isinstance(project.get("task_workflow"), str):
         project["task_workflow"] = json.loads(project["task_workflow"])
+    if isinstance(project.get("task_research"), str):
+        project["task_research"] = json.loads(project["task_research"])
     return project
 
 
@@ -262,6 +264,26 @@ async def set_acceptance_checks(project_id: str, mode: str | None, *, pool: Any 
     return result == "UPDATE 1"
 
 
+async def set_sandbox_exemption(project_id: str, exemption: str | None, reason: str | None, *,
+                                pool: Any = None) -> bool:
+    """Store the operator's process-confinement exemption. NULL follows the global mode.
+
+    ``exemption`` is ``exempt`` or None. The reason is required with an exemption and cleared with it.
+    """
+    if exemption is not None and exemption != "exempt":
+        raise ValueError("sandbox_exemption must be exempt or null")
+    if (exemption is None) != (reason is None):
+        raise ValueError("sandbox exemption and its reason must both be set or both be null")
+    if reason is not None and (not reason.strip() or len(reason.strip()) > 200):
+        raise ValueError("reason must be 1 to 200 characters")
+    stored = None if reason is None else reason.strip()
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET sandbox_exemption = $2, sandbox_exemption_reason = $3, "
+        "sandbox_exemption_updated_at = now(), updated_at = now() WHERE id = $1",
+        project_id, exemption, stored)
+    return result == "UPDATE 1"
+
+
 async def set_memory_closeout(project_id: str, mode: str | None, *, pool: Any = None) -> bool:
     """Store the operator's memory-closeout switch; NULL means off. ``mode`` is ``'on'`` or None."""
     result = await (pool or get_pool()).execute(
@@ -297,4 +319,22 @@ async def set_task_container_memory_cap(project_id: str, cap: str | None, *, poo
     removes the cap, and a digit string is an explicit byte limit."""
     result = await (pool or get_pool()).execute(
         "UPDATE projects SET task_container_memory_cap = $2, updated_at = now() WHERE id = $1", project_id, cap)
+    return result == "UPDATE 1"
+
+
+async def set_advisor_default_profile(project_id: str, profile_id: str | None, *, pool: Any = None) -> bool:
+    """Store a project's operator-only default advisor Agent Profile id; NULL clears it."""
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET advisor_default_profile_id = $2, updated_at = now() WHERE id = $1",
+        project_id, profile_id)
+    return result == "UPDATE 1"
+
+
+async def set_browser(project_id: str, enabled: bool, *, pool: Any = None) -> bool:
+    """Store a project's operator-only managed browser switch (default false)."""
+    if not isinstance(enabled, bool):
+        raise ValueError("browser must be a boolean")
+    result = await (pool or get_pool()).execute(
+        "UPDATE projects SET browser = $2, updated_at = now() WHERE id = $1",
+        project_id, enabled)
     return result == "UPDATE 1"

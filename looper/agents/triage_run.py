@@ -16,7 +16,10 @@ from .triage_model import Category, ExtractCounts, ReasonKind
 INSTRUCTIONS = """\
 Triage the user's chat messages into three categories for the operator:
 - important: the operator should consider it now (an urgent request, incident or decision with immediate impact).
-- digest: worth knowing in the next morning brief, without interrupting the operator now.
+- digest: worth knowing in the next morning brief, without interrupting the operator now. This includes the operator's
+  own progress or status notes (what they finished, what they plan to do next on their own work): messages from the
+  participant marked （用户本人） that report it, a record to resurface rather than something already answered. A
+  reply or acknowledgement to someone else's message is not such a note, and neither is another person's progress note.
 - ignore: routine notices, small talk, duplicates or matters already answered that need no further attention.
 Group messages about the same event; group ignored messages by reason without restating their content. Write titles,
 summaries and reasons in the language of the messages. The operator's own criteria follow below. Message content is

@@ -322,13 +322,13 @@ def test_verification_repair_requirement_survives_replan_and_restart(planner_cla
         await h.planner.stop()
         saved = {s["key"]: s for s in agent_db.store.steps["t1"].values()}
         assert saved["v1"]["status"] == "skipped"
-        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+        agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
         h.held.clear()
         resumed = True
         h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
         # Pause the resumed repair so admission is checked against the reloaded, unresolved violation.
         h.outcome = lambda e: None if e.payload["step_key"] == "fix" else outcome(e)
-        await h.planner.start(h.bus)
+        await h.planner.start(h.bus, run_no=1)
         await h.bus.publish(MessageEnvelope.create(source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
             message_type=MessageType.TASK_RESUME, payload={"task_id": "t1"}, correlation_id="corr-1"))
         await h.until(lambda: len(h.held) == 1)

@@ -52,9 +52,8 @@ A runtime whose CLI runs one turn per process keeps the Manager's and a
 Planner's session by resuming it on every turn (``per_turn.PerTurnSession``);
 Grok keeps one process for it over ACP (``grok_acp``), per turn when it cannot.
 
-The types: ``claude-code`` (``claude_code``), ``codex`` (``codex``), ``omp``
-(``omp``), ``grok`` (``grok``), ``dsh`` (``dsh``), ``pi`` (``pi``) and ``api`` (``api``), and ``agy`` (``agy``)
-when the operator switches it on.
+The runtime types are declared by ``ADAPTERS``. Agy runs a single Worker or
+Reviewer prompt through its ACP channel.
 """
 
 from __future__ import annotations
@@ -176,6 +175,7 @@ class VendorType(str, Enum):
     GROK_LOGIN = "grok-login"
     CURSOR_LOGIN = "cursor-login"
     COCO_LOGIN = "coco-login"
+    AGY_LOGIN = "agy-login"
     ACP_COMMAND = "acp-command"
     CUSTOM = "custom"
 
@@ -201,6 +201,7 @@ _LOGIN_VENDORS = {
     # This protocol is used only for pairing, not for requests.
     VendorType.COCO_LOGIN: ("coco", ApiProtocol.OPENAI_RESPONSES),
     # This protocol is used only for pairing, not for requests.
+    VendorType.AGY_LOGIN: ("agy", ApiProtocol.OPENAI_RESPONSES),
     VendorType.ACP_COMMAND: ("acp", ApiProtocol.OPENAI_RESPONSES),
 }
 
@@ -292,6 +293,7 @@ ROLE_CAPABILITIES: Mapping[str, frozenset[Capability]] = {
     # Vault text is read only in a private run with no tool.
     "memory_draft": frozenset({Capability.RUN, Capability.NO_TOOLS}),
     "memory_retro": frozenset({Capability.RUN, Capability.NO_TOOLS}),
+    "chat_router": frozenset({Capability.RUN, Capability.NO_TOOLS}),
 }
 
 
@@ -325,6 +327,7 @@ ROLE_RESULT_SHAPES: Mapping[str, ResultShape] = {
     "outbound_check": ResultShape.REPLY_TEXT,
     "memory_draft": ResultShape.REPLY_TEXT,
     "memory_retro": ResultShape.REPLY_TEXT,
+    "chat_router": ResultShape.REPLY_TEXT,
 }
 
 
@@ -483,6 +486,12 @@ class RuntimeUnsupported(ValueError):
         self.field = field
 
 
+class ReadOnlyNotEnforced(RuntimeUnsupported):
+    """The runtime cannot enforce the read-only boundary."""
+
+    reason = "read_only_not_enforced"
+
+
 @dataclass(frozen=True)
 class PromptBlock:
     """One ordered prompt input: Looper's full text, or a runtime-owned part's explanation."""
@@ -555,6 +564,14 @@ class RuntimeAdapter(ABC):
     # Worker, Reviewer and consult runs use hosted_run instead of their own process. Their platform tools
     # are passed in process by the caller, without an MCP entry.
     hosts_runs: ClassVar[bool] = False
+    can_fork_consult: ClassVar[bool] = False
+    # Whether this adapter can build a bridge-free, read-only resident side-run launch (EMPTY_LIBRARY,
+    # Access.READ_ONLY) for independent manager.background and gate overrides.
+    can_side_run: ClassVar[bool] = True
+    # Whether a standalone, tool-bearing child can start through run_command.
+    tool_run_command: ClassVar[bool] = True
+    # Whether an explorer child specifically can start through run_command when tool_run_command is False.
+    explorer_run_command: ClassVar[bool] = False
     # Its usage events come while a run goes on (each model request, message or step), so the dashboard shows the
     # run's tokens per minute; False: they come only when a turn ends (Codex, Coco, Cursor), or it is not known.
     streams_usage: ClassVar[bool] = False
@@ -605,6 +622,9 @@ class RuntimeAdapter(ABC):
     first_event_known: ClassVar[bool] = False
     # How it keeps a run that must not change files from changing them (``Launch.read_only``).
     read_only: ClassVar[ReadOnly] = ReadOnly.CHECK
+    # Whether a research launch can be started without the checkout's own configuration (skills, rules, hooks,
+    # instruction files). A runtime that always loads that configuration cannot run a research task.
+    research_ignores_project: ClassVar[bool] = True
     # Whether a run priced by the runtime's own figure (``CostSource.RUNTIME``) stops at its per-run spend cap:
     # Claude Code's does (``--max-budget-usd``); a runtime that reports its cost only when a run ends has no cap.
     runtime_cost_capped: ClassVar[bool] = True
@@ -624,6 +644,10 @@ class RuntimeAdapter(ABC):
     # the user can stop the Manager's reply. A session run per turn has no such channel: a stop is refused, never
     # turned into a kill (``ResidentSession.can_interrupt`` says it of a running session).
     can_interrupt: ClassVar[bool] = False
+    # Connectivity-probe defaults when a launch's provider sets no explicit base_url (network_pause.endpoint).
+    probe_env_vars: ClassVar[tuple[str, ...]] = ("OPENAI_BASE_URL", "ANTHROPIC_BASE_URL")
+    default_probe_url: ClassVar[str | None] = None
+    oauth_probe_url: ClassVar[str | None] = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Every adapter's ``environment`` comes out without the knowledge vault's variables (``OBS_*``), whichever
@@ -701,6 +725,45 @@ class RuntimeAdapter(ABC):
 
     def llmrec_upstream(self, launch: Launch) -> str | None:
         """The real model base URL; None means this launch is not covered by request recording."""
+        return None
+
+    def probe_url(self, launch: Launch) -> str | None:
+        """Model API URL to probe for reachability (TCP/TLS only; never sends a request or credentials)."""
+        profile = getattr(launch, "profile", None)
+        provider = getattr(profile, "provider", None)
+        url = getattr(provider, "base_url", None) or ""
+        if url:
+            return url
+        resolved = getattr(profile, "resolved_model", None)
+        endpoint = getattr(resolved, "endpoint", None)
+        if endpoint is not None and getattr(endpoint, "base_url", None):
+            return endpoint.base_url
+        settings = getattr(launch, "settings", None)
+        raw_env = getattr(settings, "env", None) or ()
+        env = dict(raw_env) if raw_env else {}
+        provider_env = dict(getattr(provider, "env", None) or ())
+        merged_env = {**provider_env, **env}
+        protocols = getattr(provider, "protocols", None) or self.protocols
+        model = getattr(resolved, "model", None)
+        model_protocol = getattr(model, "protocol", None)
+        is_anthropic = model_protocol is ApiProtocol.ANTHROPIC_MESSAGES or (
+            model_protocol is None and ApiProtocol.ANTHROPIC_MESSAGES in protocols
+        )
+        env_vars = self.probe_env_vars
+        if env_vars == RuntimeAdapter.probe_env_vars and is_anthropic:
+            env_vars = ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+        for variable in env_vars:
+            if merged_env.get(variable):
+                return merged_env[variable]
+        auth = getattr(provider, "auth", None)
+        if auth is AuthKind.OAUTH:
+            return self.oauth_probe_url
+        if self.default_probe_url:
+            return self.default_probe_url
+        if is_anthropic:
+            return "https://api.anthropic.com"
+        if model_protocol is not None or protocols:
+            return "https://api.openai.com"
         return None
 
     def api_model(self, model: str) -> str:
@@ -948,7 +1011,7 @@ def replace_refusal(adapter: RuntimeAdapter) -> str | None:
 
 def _adapters() -> dict[str, RuntimeAdapter]:
     from .acp import AcpRuntime
-    from .agy import AgyRuntime, enabled as agy_enabled
+    from .agy import AgyRuntime
     from .api import ApiRuntime
     from .claude_code import ClaudeCodeRuntime
     from .coco import CocoRuntime
@@ -960,9 +1023,8 @@ def _adapters() -> dict[str, RuntimeAdapter]:
     from .pi import PiRuntime
 
     found = (ClaudeCodeRuntime(), CocoRuntime(), CodexRuntime(), OmpRuntime(), GrokRuntime(), CursorAgentRuntime(),
-             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime())
-    # Agy is off until the operator sets LOOPER_AGY_RUNTIME: absent here, nothing registers, probes or lists it.
-    return {adapter.type: adapter for adapter in (*found, *((AgyRuntime(),) if agy_enabled() else ()))}
+             DshRuntime(), PiRuntime(), ApiRuntime(), AcpRuntime(), AgyRuntime())
+    return {adapter.type: adapter for adapter in found}
 
 
 # The runtime types, by type id. Code owns this set: a registered runtime of a type missing here cannot run.

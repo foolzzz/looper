@@ -136,8 +136,8 @@ def test_the_dashboard_chat_gets_the_managers_message_and_the_tasks_link_instead
             assert [e.message_type for e in _drain(chat.bus, "channel-web")] == []  # no code notice
             (row,) = await _events(pool)
             assert (row["state"], row["reason"], row["due_at"] is not None) == ("pending", None, True)
-            assert _drain(chat.bus, "manager") == [] and await _due(chat.bus, after=59) == []  # the window is open
-            (due,) = await _due(chat.bus)
+            assert _drain(chat.bus, "manager") == []
+            (due,) = await _due(chat.bus, after=0)  # single task wakes immediately without waiting for the batch window
             assert due.payload == {"manager_id": "manager", "channel_id": "channel-web", "chat": THREAD}
             await chat.manager._handle(due)
             (reply,) = _drain(chat.bus, "channel-web")
@@ -380,8 +380,11 @@ def test_the_completion_message_names_each_ended_task_and_the_contract() -> None
     assert message.endswith(completion_events.CONTRACT)
     links = completion_events.link_block(
         [{**row, "channel_id": "channel-telegram"} for row in rows], base="http://127.0.0.1:8767")
-    assert links.splitlines() == ["「calc」http://127.0.0.1:8767/#tasks/t1", "Branch looper/t1 of the repo",
-                                  "「docs」http://127.0.0.1:8767/#tasks/t2"]
+    assert links.splitlines() == ["Branch looper/t1 of the repo"]
+    public_links = completion_events.link_block(
+        [{**row, "channel_id": "channel-telegram"} for row in rows], base="https://looper.example.com")
+    assert public_links.splitlines() == ["「calc」https://looper.example.com/#tasks/t1", "Branch looper/t1 of the repo",
+                                         "「docs」https://looper.example.com/#tasks/t2"]
 
 
 def test_the_switch_changes_no_prompt_tool_or_command_of_a_users_turn(monkeypatch, tmp_path):

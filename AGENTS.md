@@ -12,7 +12,12 @@ start:
   how work is done (section 1), what is in progress and the open todos
   (section 5);
 - [docs/design.md](docs/design.md): the product design, and the UI rules for
-  `web/`.
+  `web/`;
+- [rfc/](rfc/README.md): binding engineering standards that development and
+  review must enforce. Before adding or changing any model call, read
+  [RFC 0001](rfc/0001-model-uses-are-configurable.md), check every item in its
+  checklist during review, and file an issue plus a Known Gaps entry in that
+  RFC whenever a violation is found.
 
 ## Work Toward The Requested Outcome
 
@@ -55,6 +60,7 @@ start:
 
 ## Tests And Validation
 
+- The operation-level registry lives in [tests/operation_levels.json](tests/operation_levels.json).
 - Follow the testing scheme in the plan's section 1; it says which tests a
   change needs and when they are written.
 - Run tests from the worktree root with `uv run --extra test python -m pytest`.

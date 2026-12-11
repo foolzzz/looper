@@ -513,9 +513,17 @@ class DecisionContext:
 
     def allowed(self) -> tuple[Decision, ...]:
         if self.evidence is not None and not self.evidence.passed:
-            allowed = [Decision.RETRY] if self.retries < self.max_retries else []
-            # A budget error means the step's whole checking budget is spent: another run would only repeat it.
-            if self.evidence.errored and self.evidence.rechecks_used < 2 and not self.evidence.budget_spent:
+            # A budget error means the step's attempt checking budget is spent: retrying or rechecking the same
+            # check suite would only exhaust the budget again; replan or fail instead.
+            can_retry = (
+                self.retries < self.max_retries
+                and not self.evidence.budget_spent
+                and not self.escalate
+                and not self.verification_repair_required
+            )
+            allowed = [Decision.RETRY] if can_retry else []
+            if (self.evidence.errored and self.evidence.rechecks_used < 2
+                    and not self.evidence.budget_spent and not self.escalate):
                 allowed.append(Decision.RECHECK)
             if self._fail_refused():
                 return (*allowed, Decision.REPLAN)
@@ -704,12 +712,22 @@ def parse_decision(text: str, context: DecisionContext, plan: PlanView, *, adjud
     final = FinalSummary(**_fields(data["final"], FINAL_FIELDS, "final", FINAL_FIELD_MAX_CHARS)) \
         if "final" in data else None
     cancelled = {change.id for change in gates if change.action is GateAction.CANCEL}
-    last = context.last_open or (context.open_gates is not None and context.open_gates <= cancelled
-                                 and not any(not wait.state.closed for wait in plan.waits.values()))
-    if waits and not (set(plan.started) - plan.done - {context.step}) \
-            and (decision is Decision.REPLAN or not plan.pending):
-        last = True
-    completes = last and (decision is Decision.ACCEPT or (decision is Decision.REPLAN and not steps))
+    gates_closed = (context.open_gates is not None and context.open_gates <= cancelled
+                    and not any(not wait.state.closed for wait in plan.waits.values()))
+    if decision is Decision.ACCEPT:
+        after = replace(plan, done=plan.done | {context.step})
+        last = context.last_open or gates_closed or (
+            bool(waits) and not (set(after.started) - after.done) and not after.pending
+        )
+        completes = last
+    elif decision is Decision.REPLAN:
+        base = replace(plan, done=plan.done | {context.step}) if context.acceptable else plan.dropping(context.step)
+        after = _after_replan(base, steps)
+        completes = not steps and (
+            context.last_open or gates_closed or (not (set(after.started) - after.done) and not after.pending)
+        )
+    else:
+        completes = False
     if completes and final is None:
         raise ProtocolError('this decision completes the task, so it must carry "final": '
                             + ", ".join(FINAL_FIELDS))
@@ -829,12 +847,17 @@ def parse_chat(text: str, plan: PlanView, *, skill_proposals: bool = False) -> C
     gates = _gate_changes(data, plan)
     waits = _wait_changes(data, plan)
     after = _after_waits(_after_gates(plan, gates), waits)
-    chat = _chat_action(data, after)
+    cancels = bool(waits) or any(change.action is GateAction.CANCEL for change in gates)
+    chat = _chat_action(data, after, allow_empty=cancels)
+    if chat.action is ChatAction.REPLAN:
+        post = _after_replan(after, chat.steps, stop=chat.stop)
+    elif chat.action is ChatAction.ADD_STEPS:
+        post = replace(after, pending={**after.pending, **{spec.id: spec.depends_on for spec in chat.steps}})
+    else:
+        post = after
     final = FinalSummary(**_fields(data["final"], FINAL_FIELDS, "final", FINAL_FIELD_MAX_CHARS)) \
         if "final" in data else None
-    cancels = bool(waits) or any(change.action is GateAction.CANCEL for change in gates)
-    adds = chat.action is ChatAction.ADD_STEPS or (chat.action is ChatAction.REPLAN and bool(chat.steps))
-    completes = cancels and not adds and not (set(after.started) - after.done) and not after.pending
+    completes = cancels and not (set(post.started) - post.done) and not post.pending
     if completes and final is None:
         raise ProtocolError("these cancels leave no step open, so the reply completes the task: add the steps the "
                             'answer decides, or carry "final": ' + ", ".join(FINAL_FIELDS))
@@ -879,7 +902,11 @@ def parse_gate(text: str, context: GateContext, plan: PlanView, *, skill_proposa
     final = FinalSummary(**_fields(data["final"], FINAL_FIELDS, "final", FINAL_FIELD_MAX_CHARS)) \
         if "final" in data else None
     adds = chat.action is ChatAction.ADD_STEPS or (chat.action is ChatAction.REPLAN and bool(chat.steps))
-    completes = verdict is GateVerdict.CLOSE and context.last_open and not adds
+    if verdict is GateVerdict.CLOSE and chat.action is ChatAction.REPLAN:
+        after = _after_replan(replace(plan, done=plan.done | {context.gate}), chat.steps, stop=chat.stop)
+        completes = not adds and (context.last_open or (not (set(after.started) - after.done) and not after.pending))
+    else:
+        completes = verdict is GateVerdict.CLOSE and context.last_open and not adds
     if completes and final is None:
         raise ProtocolError('closing this gate without adding steps completes the task, so the reply must carry '
                             '"final": ' + ", ".join(FINAL_FIELDS))
@@ -954,7 +981,15 @@ def _wait_completes(plan: PlanView, context: WaitContext, action: WaitAction, ch
     return not (set(started) - done) and not pending
 
 
-def _chat_action(data: Mapping[str, Any], plan: PlanView) -> ChatReply:
+def _after_replan(plan: PlanView, steps: tuple[StepSpec, ...], *, stop: tuple[str, ...] = ()) -> PlanView:
+    """``plan`` once a replan stops ``stop`` and replaces its pending steps with ``steps``."""
+    after = plan
+    for label in stop:
+        after = after.dropping(label)
+    return replace(after, pending={spec.id: spec.depends_on for spec in steps})
+
+
+def _chat_action(data: Mapping[str, Any], plan: PlanView, *, allow_empty: bool = False) -> ChatReply:
     """The reply and the action of a CHAT-shaped reply ``data``, checked against ``plan``."""
     reply = _required_text(data, "reply")
     raw = data.get("action")
@@ -993,7 +1028,7 @@ def _chat_action(data: Mapping[str, Any], plan: PlanView) -> ChatReply:
         for label in stop:
             after = after.dropping(label)
         steps = _check_new_steps(steps, after, replace_pending=True)
-        if not steps and not set(after.started) - after.done:
+        if not allow_empty and not steps and not set(after.started) - after.done:
             raise ProtocolError("after this replan no step would be left to run; list the steps that replace the "
                                 "ones not started (or stop fewer running steps)")
     return ChatReply(reply, action, step, text_out, steps, stop)

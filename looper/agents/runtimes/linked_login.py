@@ -19,12 +19,14 @@ unavailable to runs until the operator has checked it and cleared it
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import json
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Mapping
+import threading
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -168,3 +170,42 @@ async def clear_problem(key: str) -> None:
     from ...db import system_settings
 
     await system_settings.put_settings({key: None})
+
+
+async def inspect_and_record(
+    inspect: Callable[[], list[LinkProblem]],
+    record: Callable[[list[LinkProblem]], Awaitable[str]],
+) -> str | None:
+    """Run ``inspect`` off-loop and record any found problems before propagating cancellation.
+
+    ``inspect`` repairs forked login links on disk as it finds them, so losing the follow-up ``record`` call on
+    cancellation would erase the disk evidence without setting the login maintenance hold.
+    """
+    cancel_requested = threading.Event()
+
+    def run_inspect() -> list[LinkProblem]:
+        if cancel_requested.is_set():
+            return []
+        return inspect()
+
+    scan_task = asyncio.create_task(asyncio.to_thread(run_inspect))
+    cancelled = False
+    while True:
+        try:
+            problems = await asyncio.shield(scan_task)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+            cancel_requested.set()
+    recorded: str | None = None
+    if problems:
+        record_task = asyncio.create_task(record(problems))
+        while True:
+            try:
+                recorded = await asyncio.shield(record_task)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return recorded

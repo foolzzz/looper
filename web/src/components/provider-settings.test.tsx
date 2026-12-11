@@ -36,7 +36,7 @@ const registry = (): Registry => ({
   prices: { as_of: "", sources: [], models: {} },
   limits: { api_formats: [{ family: "anthropic", label: "Anthropic", protocols: [{ protocol: "anthropic-messages", label: "Anthropic Messages" }] }, { family: "openai", label: "OpenAI", protocols: [{ protocol: "openai-responses", label: "OpenAI Responses" }, { protocol: "openai-chat", label: "OpenAI Chat Completions" }] }],  name_max_chars: 100, models_max: 50, price_fields: [], model_fields: [],
     protocols: ["anthropic-messages", "openai-chat", "openai-responses"], auth_kinds: ["api_key", "oauth"],
-    effort_levels: [], role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [] },
+    effort_levels: [], role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [], chat_router: [] },
     secret_mask: "***", provider_env_owned: [] },
 });
 let data: Registry;
@@ -498,6 +498,24 @@ it.each([
   expect(container.textContent).toContain(signIn);
   expect(container.textContent).not.toContain("Check ");
   expect([...container.querySelectorAll("button")].some((button) => button.textContent?.includes("Use the login again"))).toBe(false);
+});
+
+it("shows that Agy login is checked during runs before any result is available", async () => {
+  data.providers = [account({ vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy",
+    api_key: null, endpoints: [endpoint("openai-responses", "")],
+    login: { state: "unknown", detail: "Checked during an Agy run" } })];
+  await render(false);
+  expect(container.textContent).toContain("Login: Checked during an Agy run");
+  expect(container.textContent).not.toContain("Login not usable");
+});
+
+it("shows Agy's reported login problem and terminal sign-in command", async () => {
+  data.providers = [account({ vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy",
+    api_key: null, endpoints: [endpoint("openai-responses", "")],
+    login: { state: "not_logged_in", detail: "sign-in needed" } })];
+  await render(false);
+  expect(container.textContent).toContain("sign-in needed");
+  expect(container.querySelector("code")?.textContent).toBe("agy");
 });
 
 it.each(["not_logged_in", "unavailable"] as const)("explains how to check and sign in to an unusable Coco login (%s)", async (state) => {

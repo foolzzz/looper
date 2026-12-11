@@ -126,3 +126,70 @@ def test_evidence_migration_is_additive_and_idempotent(monkeypatch):
         row = await evidence.create_run("task-evidence", "step-evidence", CHECK, 0, pool=pool)
         assert row["run"] == 1
     run_db(run, monkeypatch)
+
+
+def test_create_run_and_reset_task_for_restart_never_deadlock(monkeypatch):
+    """create_run locks tasks (FOR KEY SHARE) before task_steps (FOR UPDATE), matching reset_task_for_restart."""
+    async def run(pool):
+        await seed(pool)
+        step_locked = asyncio.Event()
+        proceed = asyncio.Event()
+
+        class _PausedConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            async def fetchval(self, sql, *args):
+                result = await self._inner.fetchval(sql, *args)
+                if "FROM task_steps WHERE id=$1 AND task_id=$2 FOR UPDATE" in sql:
+                    step_locked.set()
+                    await proceed.wait()
+                return result
+
+        class _PausedPool:
+            def acquire(self):
+                ctx = pool.acquire()
+
+                class _Acquire:
+                    async def __aenter__(self):
+                        return _PausedConn(await ctx.__aenter__())
+
+                    async def __aexit__(self, *exc):
+                        return await ctx.__aexit__(*exc)
+
+                return _Acquire()
+
+        # Interleaving 1: create_run holds its locks first while reset_task_for_restart runs on a second connection.
+        create_task = asyncio.create_task(
+            evidence.create_run("task-evidence", "step-evidence", CHECK, 0, pool=_PausedPool()))
+        await asyncio.wait_for(step_locked.wait(), 5)
+        reset_task = asyncio.create_task(
+            tasks.reset_task_for_restart("task-evidence", keep_steps=False, pool=pool))
+        await asyncio.sleep(0.05)
+        # reset_task_for_restart must block on tasks FOR UPDATE rather than taking tasks first and deadlocking on task_steps.
+        assert not reset_task.done()
+        proceed.set()
+        created, reset_ok = await asyncio.wait_for(asyncio.gather(create_task, reset_task), 10)
+        assert created["run"] == 1
+        assert reset_ok is True
+        assert await evidence.list_runs("task-evidence", pool=pool) == []
+
+        # Interleaving 2: reset_task_for_restart holds tasks FOR UPDATE first while create_run runs on a second connection.
+        await plans.save("task-evidence", plan={"plan_id": "p2", "status": "executing"}, steps=[{
+            "id": "step-evidence", "index": 0, "key": "s1", "instruction": "Measure",
+            "acceptance_criteria": ["works"], "checks": [CHECK]}], pool=pool)
+        async with pool.acquire() as conn1:
+            async with conn1.transaction():
+                await conn1.fetchrow("SELECT status FROM tasks WHERE id = $1 FOR UPDATE", "task-evidence")
+                late_create = asyncio.create_task(
+                    evidence.create_run("task-evidence", "step-evidence", CHECK, 0, pool=pool))
+                await asyncio.sleep(0.05)
+                assert not late_create.done()
+                assert await tasks.reset_task_for_restart("task-evidence", keep_steps=False, notify=False, pool=conn1) is True
+        with pytest.raises(ValueError, match="step does not belong to task"):
+            await asyncio.wait_for(late_create, 10)
+
+    run_db(run, monkeypatch, timeout=30)

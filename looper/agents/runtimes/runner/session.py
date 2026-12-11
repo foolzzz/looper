@@ -10,7 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
-from ... import claude_cli
+from ... import claude_cli, file_io
 from ...run_usage import Price, Usage
 from ...turn_request_cap import DEFAULT_REQUEST_CAP
 from .. import ApiProtocol, StopMethod
@@ -153,13 +153,6 @@ class RunnerSession:
         return entry.report if entry is not None else None
 
     @property
-    def last_turn_tools(self) -> list[str] | None:
-        """The built-in tool names the runner's last accepted prompt reported (None: none sent)."""
-        lease = self._lease
-        entry = lease.bridge.sessions.get(lease.session_id) if lease and lease.session_id else None
-        return entry.turn_tools if entry is not None else None
-
-    @property
     def started(self) -> bool:
         return (self._descriptor is not None and not self._closing and
                 (self._resume_lost or self._lease is not None and self._lease.valid
@@ -196,7 +189,7 @@ class RunnerSession:
         key = (env or {}).get(KEY_ENV)
         if not key:
             raise OSError("the provider's API key did not reach the runner session")
-        prompt = Path(descriptor.system_prompt_file).read_text(encoding="utf-8")
+        prompt = await file_io.read_text(descriptor.system_prompt_file, encoding="utf-8")
         self._closing = False
         self._signature, self._totals = signature, totals if totals is not None else Usage(cost_usd=0)
         self._models = {}

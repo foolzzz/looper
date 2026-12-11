@@ -292,7 +292,8 @@ async def _role(role: AgentType = AgentType.PROCESSOR) -> _Role:
                  bool(config.get("enabled", True)))
 
 
-def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> str | None:
+def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR, *,
+             use_id: str = "processor.profile_check") -> str | None:
     """Why ``settings`` cannot run the processor (or ``role``): the layers could not be read (a run never falls back
     to the built-in profile then), the profile cannot run the role, or its runtime's adapter has no tool-less mode."""
     from .runtimes import ADAPTERS, Capability, can_replace_for, served_roles, serves_role
@@ -308,15 +309,15 @@ def _problem(settings: AgentSettings, role: AgentType = AgentType.PROCESSOR) -> 
     if not serves_role(adapter, role.value):
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} runs only the {', '.join(sorted(served_roles(adapter)))}")
-    if not can_replace_for(adapter, _launch(settings, role)):
+    if not can_replace_for(adapter, _launch(settings, role, use_id)):
         return (f"Agent Profile {settings.profile.name!r} cannot run {_named(role)}: its runtime "
                 f"{settings.profile.runtime.type!r} cannot replace its system prompt")
     return None
 
 
-def _launch(settings: AgentSettings, role: AgentType) -> Launch:
+def _launch(settings: AgentSettings, role: AgentType, use_id: str) -> Launch:
     """The launch of a processor run (or ``role``'s): no tool at all."""
-    return Launch(settings, role=role, access=None if role is AgentType.PROCESSOR else Access.ADVISOR)
+    return Launch(settings, role=role, access=None if role is AgentType.PROCESSOR else Access.ADVISOR, use_id=use_id)
 
 
 def _check_role(role: AgentType) -> None:
@@ -325,27 +326,30 @@ def _check_role(role: AgentType) -> None:
 
 
 async def chosen_profile(project_id: str | None = None, schedule_id: str | None = None, *,
-                         wait: bool = False, role: AgentType = AgentType.PROCESSOR) -> dict[str, Any]:
+                         wait: bool = False, role: AgentType = AgentType.PROCESSOR,
+                         use_id: str | None = None) -> dict[str, Any]:
     """The Agent Profile a processor run (or ``role``'s) in ``project_id`` for ``schedule_id`` would use
     (``profile_id``, ``name``, ``model``, ``effort``, ``runtime``, ``provider``), the layer it comes from
     (``source``), the managed hooks its runtime has (``managed_hooks``: they see the messages; None for none) and why
     it cannot run (``problem``, None when it can); login checks are cached unless ``wait``. The leads check's comes
     from its role layer alone, whatever the project and schedule."""
     _check_role(role)
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait)
+    resolved_use = use_id if use_id is not None else ("processor.subscription" if role is AgentType.PROCESSOR else "leads_check")
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=wait, use_id=resolved_use)
     view = settings.view()["profile"]
     hooks = await _read_managed_hooks(settings)
-    problem = _problem(settings, role) or (
+    problem = _problem(settings, role, use_id=resolved_use) or (
         _managed_refusal(hooks) if hooks is not None and await _refuses_managed_hooks() else None)
     return {**view["value"], "source": view["source"], "managed_hooks": hooks.view() if hooks is not None else None,
             "problem": problem}
 
 
 async def run_facts(project_id: str | None, schedule_id: str | None, *,
-                    role: AgentType = AgentType.PROCESSOR) -> dict[str, Any]:
+                    role: AgentType = AgentType.PROCESSOR, use_id: str | None = None) -> dict[str, Any]:
     """``profile_facts`` of the settings a run (of the processor, or ``role``) would launch with now."""
     _check_role(role)
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False)
+    resolved_use = use_id if use_id is not None else ("processor.subscription" if role is AgentType.PROCESSOR else "leads_check")
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, wait=False, use_id=resolved_use)
     hooks = await _read_managed_hooks(settings)
     return profile_facts(settings, hooks.view() if hooks is not None else None)
 
@@ -395,13 +399,15 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
               budget_usd: float, timeout_s: float, runtime_root: Path, claude_bin: str = "claude",
               project_id: str | None = None, schedule_id: str | None = None,
               metadata: Mapping[str, Any] | None = None, contract: str | None = None,
-              role: AgentType = AgentType.PROCESSOR) -> ProcessorRun:
+              role: AgentType = AgentType.PROCESSOR, use_id: str | None = None) -> ProcessorRun:
     """Run one logical batch, with bounded runtime recovery only in failure-typing act mode.
 
     A retry consumes the same caller deadline and spend cap. Every real attempt still owns its recorder and
     private directory, and callers receive all attempts' cost, including failed attempts.
     """
-    arguments = dict(owner=owner, instructions=instructions, input_text=input_text, input_ref=input_ref,
+    if use_id is None:
+        use_id = "processor.subscription" if role is AgentType.PROCESSOR else "leads_check"
+    arguments = dict(use_id=use_id, owner=owner, instructions=instructions, input_text=input_text, input_ref=input_ref,
                      quiet_word=quiet_word, budget_usd=budget_usd, timeout_s=timeout_s, runtime_root=runtime_root,
                      claude_bin=claude_bin, project_id=project_id, schedule_id=schedule_id, metadata=metadata,
                      contract=contract, role=role)
@@ -412,7 +418,7 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
     started = time.monotonic()
-    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id)
+    settings = await load_agent_settings(role, project_id, schedule_id=schedule_id, use_id=use_id)
     config = await _role(role)
     deadline = started + timeout_s
     prepared = _RetryPrepared(settings, config, await _read_managed_hooks(settings), await untrusted.enabled(), deadline, _QuotaWait())
@@ -461,7 +467,7 @@ async def run(*, owner: str, instructions: str, input_text: str, input_ref: Mapp
                            detail="the logical processor call reached its deadline")
 
 
-async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref: Mapping[str, Any], quiet_word: str,
+async def _run_once(*, use_id: str, owner: str, instructions: str, input_text: str, input_ref: Mapping[str, Any], quiet_word: str,
               budget_usd: float, timeout_s: float, runtime_root: Path, claude_bin: str = "claude",
               project_id: str | None = None, schedule_id: str | None = None,
               metadata: Mapping[str, Any] | None = None, contract: str | None = None,
@@ -481,10 +487,18 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     _check(owner, instructions, quiet_word, budget_usd, timeout_s)
     _check_role(role)
     settings = (_prepared.settings if _prepared is not None else
-                await load_agent_settings(role, project_id, schedule_id=schedule_id))
-    if problem := _problem(settings, role):
+                await load_agent_settings(role, project_id, schedule_id=schedule_id, use_id=use_id))
+    if problem := _problem(settings, role, use_id=use_id):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem,
                             engine_failure=failures.Failure(failures.FailureCause.PROFILE) if _prepared else None)
+    from .mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
+
+    source = source_for(settings)
+    if source in (ChoiceSource.PLANNER, ChoiceSource.ROLE):
+        try:
+            await check_choice(use_id, settings.profile.id, source, role=role, task_id=None)
+        except OutsideModelMode as exc:
+            return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=str(exc))
     hooks = _prepared.hooks if _prepared is not None else await _read_managed_hooks(settings)
     if hooks is not None and await _refuses_managed_hooks():
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=_managed_refusal(hooks))
@@ -495,7 +509,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                             detail=f"{'the processor role' if role is AgentType.PROCESSOR else _named(role)} is "
                                    "turned off (Settings → Roles)")
     cap = min(budget_usd, settings.max_budget_usd or budget_usd)
-    launch = _launch(replace(settings, max_budget_usd=cap), role)
+    launch = _launch(replace(settings, max_budget_usd=cap), role, use_id)
     if problem := unrecorded_run_problem(
             launch, subject=_named(role), cap_clause=f"the run's cap of {cap:g} USD cannot hold"):
         return ProcessorRun(None, failure=ProcessorFailure.REFUSED, detail=problem)
@@ -506,7 +520,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
     run_id = uuid.uuid4().hex[:12]
     agent_id = f"{role.value}:{owner}"
     directory = runtime_root.absolute() / ".local" / "processor" / run_id
-    directory.mkdir(mode=0o700, parents=True)
+    await asyncio.to_thread(directory.mkdir, mode=0o700, parents=True)
     from . import admission
 
     async with AsyncExitStack() as stack:
@@ -588,7 +602,8 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                     recorder, command, cwd=str(directory),
                     prompt=user_turn(input_text, fence=_prepared.fence if _prepared is not None else await untrusted.enabled()),
                     launch=launch, timeout=deadline,
-                    what=f"the {role.value} run", label=f"{role.value} {agent_id} {run_id}", quiet=True)
+                    what=f"the {role.value} run", label=f"{role.value} {agent_id} {run_id}", quiet=True,
+                    prompt_file=prompt_file)
             except single_run.StartFailed as exc:
                 await recorder.annotate({"processor_failure": ProcessorFailure.FAILED.value})
                 return ProcessorRun(None, recorder.record_id, cost_usd=0 if _prepared else None,
@@ -596,7 +611,7 @@ async def _run_once(*, owner: str, instructions: str, input_text: str, input_ref
                                     detail=f"its runtime does not start: {exc}",
                                     engine_failure=recorder.failure_signal() if _prepared else None)
         finally:
-            shutil.rmtree(directory, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
     result, record_id = finished.result, recorder.record_id
     recorded: float | None = None
     try:

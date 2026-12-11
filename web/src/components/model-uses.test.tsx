@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelUsesSection } from "@/components/model-uses";
 import { MODEL_USE_REGISTRY } from "@/components/model-uses.registry.generated";
 import { SettingsPage } from "@/pages/settings";
@@ -13,7 +13,7 @@ import {
   type ModelUsesListResult,
   type ModelUseWriteResult,
 } from "@/lib/api-model-uses";
-import { V1Error } from "@/lib/v1";
+import { callV1, V1Error } from "@/lib/v1";
 import { SETTINGS_PAGES, isSettingsPage, settingsHref } from "@/lib/settings-pages";
 
 vi.mock("@/lib/api-model-uses", async (original) => ({
@@ -22,6 +22,17 @@ vi.mock("@/lib/api-model-uses", async (original) => ({
   setModelUse: vi.fn(),
   clearModelUse: vi.fn(),
 }));
+
+vi.mock("@/lib/v1", async (original) => ({
+  ...await original<typeof import("@/lib/v1")>(),
+  callV1: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.mocked(callV1).mockImplementation(async (path) => path === "/api/v1/runs/list" ? { records: [] } : {
+    modes: [], assignments: {}, matching_keys: [], current_key: null, operator: true,
+  });
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -71,6 +82,7 @@ function sampleList(): ModelUsesListResult {
         group: "conversation",
         requires: ["RESIDENT_SESSION"],
         follows: "manager",
+        setting_scope: "use",
         layer: "system",
       }),
       makeUse({
@@ -79,6 +91,8 @@ function sampleList(): ModelUsesListResult {
         group: "conversation",
         requires: ["RESIDENT_SESSION"],
         follows: "previous_session",
+        setting_scope: "follow",
+        edit_reason: "requires_previous_session_author",
         layer: "system",
       }),
       makeUse({
@@ -128,6 +142,7 @@ function sampleList(): ModelUsesListResult {
         group: "task_execution",
         requires: ["READ_ONLY_ENFORCED"],
         follows: "seat",
+        setting_scope: "use",
         profile: null,
         layer: null,
         problem: null,
@@ -138,6 +153,7 @@ function sampleList(): ModelUsesListResult {
         group: "task_execution",
         requires: ["RESIDENT_SESSION"],
         follows: "planner",
+        setting_scope: "use",
         layer: "role",
       }),
       makeUse({
@@ -172,6 +188,20 @@ function sampleList(): ModelUsesListResult {
         ],
       }),
       makeUse({
+        id: "advisor",
+        role: "advisor",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
+        id: "advice_check",
+        role: "advice_check",
+        group: "platform_feature",
+        requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
+        layer: "builtin",
+      }),
+      makeUse({
         id: "outbound_check",
         role: "outbound_check",
         group: "review_advice",
@@ -184,9 +214,9 @@ function sampleList(): ModelUsesListResult {
         role: "memory_retro",
         group: "memory",
         requires: ["NO_TOOLS", "NOT_GATEWAY_TRANSLATED"],
-        no_default: true,
+        no_default: false,
         layer: "builtin",
-        problem: "memory_retro requires an explicit profile in Settings → Roles",
+        problem: null,
       }),
     ],
   };
@@ -209,6 +239,12 @@ function registryList(operator = true): ModelUsesListResult {
       role: entry.role,
       group: entry.group,
       follows: entry.follows,
+      setting_scope: entry.setting_scope,
+      edit_reason: entry.id === "manager.handoff"
+        ? "requires_previous_session_author"
+        : entry.id === "background_model"
+          ? "catalog_bound"
+          : null,
     })),
   };
 }
@@ -250,8 +286,8 @@ describe("Settings → 模型使用", () => {
 
     // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
     const switchable = sampleList().uses.filter((item) => item.follows === null);
-    expect(switchable).toHaveLength(6);
-    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(6);
+    expect(switchable).toHaveLength(8);
+    expect(container.querySelectorAll("[data-profile-select]")).toHaveLength(8);
     for (const item of switchable) {
       const row = container.querySelector(`[data-model-use-id="${item.id}"]`)!;
       expect(row.querySelector("[data-profile-select]")).not.toBeNull();
@@ -274,9 +310,9 @@ describe("Settings → 模型使用", () => {
 
     const switchable = MODEL_USE_REGISTRY.filter((entry) => entry.follows === null);
     const derived = MODEL_USE_REGISTRY.filter((entry) => entry.follows !== null);
-    expect(MODEL_USE_REGISTRY).toHaveLength(20);
-    expect(switchable).toHaveLength(16);
-    expect(derived).toHaveLength(4);
+    expect(MODEL_USE_REGISTRY).toHaveLength(22);
+    expect(switchable).toHaveLength(17);
+    expect(derived).toHaveLength(5);
 
     // Every registry row is rendered exactly once.
     expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
@@ -315,7 +351,7 @@ describe("Settings → 模型使用", () => {
     expect(container.querySelectorAll("[data-model-use-id]")).toHaveLength(MODEL_USE_REGISTRY.length);
   });
 
-  it("marks the four processor rows as sharing one role layer", async () => {
+  it("marks the four processor rows as independently configurable with role fallback", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue(registryList());
     const container = await renderComponent(<ModelUsesSection />);
 
@@ -324,12 +360,38 @@ describe("Settings → 模型使用", () => {
       .map((entry) => entry.id);
     expect(processorIds).toHaveLength(4);
     for (const id of processorIds) {
-      const note = container.querySelector(`[data-processor-shared-note="${id}"]`);
-      expect(note?.textContent).toContain("同时改变全部四行");
+      const note = container.querySelector(`[data-processor-scope-note="${id}"]`);
+      expect(note?.textContent).toContain("支持独立固定");
     }
-    expect(container.querySelectorAll("[data-processor-shared-note]")).toHaveLength(4);
+    expect(container.querySelectorAll("[data-processor-scope-note]")).toHaveLength(4);
     // Non-processor editors carry no such note.
-    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-shared-note]')).toBeNull();
+    expect(container.querySelector('[data-model-use-id="worker"] [data-processor-scope-note]')).toBeNull();
+  });
+
+  it("renders background_model as a catalog-bound read-only row pointing to Providers", async () => {
+    const bg = makeUse({
+      id: "background_model",
+      role: "manager",
+      group: "conversation",
+      follows: "active_profile_catalog",
+      setting_scope: "follow",
+      edit_reason: "catalog_bound",
+      profile: {
+        profile_id: "prof-main",
+        name: "dsh/deepseek-flash",
+        runtime: "dsh",
+        model: "deepseek-flash",
+        effort: null,
+      },
+      layer: "role",
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([bg]));
+    const container = await renderComponent(<ModelUsesSection />);
+    const row = container.querySelector('[data-model-use-id="background_model"]')!;
+    expect(row.querySelector("[data-profile-select]")).toBeNull();
+    expect(row.textContent).toContain("deepseek-flash");
+    expect(row.textContent).toContain("catalog_bound");
+    expect(row.querySelector(`a[href="${settingsHref("providers")}"]`)).not.toBeNull();
   });
 
   it("links each follows badge to its target row without changing the hash route", async () => {
@@ -375,9 +437,16 @@ describe("Settings → 模型使用", () => {
       expect.stringContaining("对话"),
       expect.stringContaining("任务执行"),
       expect.stringContaining("消息处理"),
-      expect.stringContaining("建议与审查"),
+      expect.stringContaining("平台功能"),
+      expect.stringContaining("对外审查"),
       expect.stringContaining("记忆"),
     ]);
+    const platformGroup = container.querySelector('section[data-model-use-group="platform_feature"]')!;
+    expect(platformGroup.textContent).toContain("advisor");
+    expect(platformGroup.textContent).toContain("advice_check");
+    expect(platformGroup.textContent).toContain("全局缺省 Agent Profile");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advisor"]')?.getAttribute("href")).toBe("#tasks");
+    expect(platformGroup.querySelector('a[data-platform-feature-tasks-link="advice_check"]')?.getAttribute("href")).toBe("#tasks");
     const conversation = container.querySelector('section[data-model-use-group="conversation"]')!;
     expect(conversation.textContent).toContain("manager");
     expect(conversation.textContent).toContain("manager.background");
@@ -386,23 +455,26 @@ describe("Settings → 模型使用", () => {
     expect(memory.textContent).toContain("memory_retro");
   });
 
-  it("renders follows rows clearly as derived read-only uses, including differing seats", async () => {
+  it("renders follows rows clearly, showing non-configurable note only for follow-scoped exceptions", async () => {
     vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
     const container = await renderComponent(<ModelUsesSection />);
 
     const bg = container.querySelector('[data-model-use-id="manager.background"]')!;
     expect(bg.textContent).toContain("跟随 管家");
-    expect(bg.textContent).toContain("派生使用点");
+    expect(bg.textContent).not.toContain("不可单独配置");
 
     const handoff = container.querySelector('[data-model-use-id="manager.handoff"]')!;
     expect(handoff.textContent).toContain("跟随 旧会话");
+    expect(handoff.textContent).toContain("requires_previous_session_author");
 
     const consult = container.querySelector('[data-model-use-id="consult"]')!;
     expect(consult.textContent).toContain("跟随 执行者 / 评审者座位");
     expect(consult.textContent).toContain("两者当前配置不同");
+    expect(consult.textContent).not.toContain("不可单独配置");
 
     const gate = container.querySelector('[data-model-use-id="gate"]')!;
     expect(gate.textContent).toContain("跟随 规划者");
+    expect(gate.textContent).not.toContain("不可单独配置");
   });
 
   it("shows DSH engine_options.dsh_plugins names/versions, unreadable marker, and reasoning off effort", async () => {
@@ -493,7 +565,7 @@ describe("Settings → 模型使用", () => {
     const container = await renderComponent(<ModelUsesSection />);
 
     // Top summary does not hide failures
-    expect(container.textContent).toContain("2 处当前不可运行或未配置");
+    expect(container.textContent).toContain("1 处当前不可运行或未配置");
 
     const proc = container.querySelector('[data-model-use-id="processor.subscription"]')!;
     expect(proc.textContent).toContain("不可运行");
@@ -532,6 +604,7 @@ describe("Settings → 模型使用", () => {
               compatible: false,
               reasons: [
                 "not_claude_code",
+                "sandbox_required_runtime_unsupported",
                 "read_only_not_enforced",
                 "runtime_lacks_resident_session",
                 "runtime_excludes_role",
@@ -539,6 +612,8 @@ describe("Settings → 模型使用", () => {
                 "runtime_unknown",
                 "binding_invalid",
                 "restricted_sessions_unsupported",
+                "consult_fork_unsupported",
+                "side_run_unsupported",
               ],
             },
           ],
@@ -625,16 +700,25 @@ describe("Settings → 模型使用", () => {
   });
 
   it("renders a prominent unconfigured warning for no_default uses when unconfigured, and clears it when configured", async () => {
-    vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([
+      makeUse({
+        id: "synthetic.no_default",
+        role: "memory_retro",
+        group: "memory",
+        no_default: true,
+        layer: "builtin",
+        problem: "synthetic.no_default requires an explicit profile",
+      }),
+    ]));
     const container = await renderComponent(<ModelUsesSection />);
 
-    const retro = container.querySelector('[data-model-use-id="memory_retro"]')!;
-    const warning = retro.querySelector('[data-unconfigured-warning="true"]')!;
+    const row = container.querySelector('[data-model-use-id="synthetic.no_default"]')!;
+    const warning = row.querySelector('[data-unconfigured-warning="true"]')!;
     expect(warning).not.toBeNull();
     expect(warning.textContent).toContain("未配置，不会运行");
-    expect(warning.textContent).toContain("memory_retro requires an explicit profile");
+    expect(warning.textContent).toContain("synthetic.no_default requires an explicit profile");
 
-    // Now test configured memory_retro on role layer with no problem
+    // Now test configured synthetic no_default use on role layer with no problem
     act(() => root!.unmount());
     root = null;
     host?.remove();
@@ -644,7 +728,7 @@ describe("Settings → 模型使用", () => {
       operator: true,
       uses: [
         makeUse({
-          id: "memory_retro",
+          id: "synthetic.no_default",
           role: "memory_retro",
           group: "memory",
           no_default: true,
@@ -654,9 +738,33 @@ describe("Settings → 模型使用", () => {
       ],
     });
     const configured = await renderComponent(<ModelUsesSection />);
-    const configuredRow = configured.querySelector('[data-model-use-id="memory_retro"]')!;
+    const configuredRow = configured.querySelector('[data-model-use-id="synthetic.no_default"]')!;
     expect(configuredRow.querySelector('[data-unconfigured-warning="true"]')).toBeNull();
     expect(configuredRow.textContent).toContain("静态检查通过");
+  });
+
+  it("shows reset on use-scoped processor rows only when override_profile_id is pinned", async () => {
+    const inheritedProcessor = writeableUse({
+      id: "processor.subscription",
+      role: "processor",
+      group: "message_processing",
+      setting_scope: "use",
+      layer: "role",
+      override_profile_id: null,
+    });
+    const pinnedProcessor = writeableUse({
+      id: "processor.extraction",
+      role: "processor",
+      group: "message_processing",
+      setting_scope: "use",
+      layer: null,
+      override_profile_id: "prof-other",
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([inheritedProcessor, pinnedProcessor]));
+    const container = await renderComponent(<ModelUsesSection />);
+
+    expect(container.querySelector('[data-reset="processor.subscription"]')).toBeNull();
+    expect(container.querySelector('[data-reset="processor.extraction"]')).not.toBeNull();
   });
 
   it("shows error state and retries fetchModelUses when clicking retry", async () => {
@@ -736,6 +844,25 @@ describe("Settings → 模型使用", () => {
     expect(bad.textContent).toContain("不支持经本地网关翻译的 Profile");
     const good = [...select.options].find((option) => option.value === "prof-other")!;
     expect(good.disabled).toBe(false);
+  });
+
+  it("shows why a DSH runner profile cannot be selected for Explorer", async () => {
+    const explorer = writeableUse({
+      id: "explorer",
+      role: "explorer",
+      group: "task_execution",
+      compatible_profiles: [
+        { profile_id: "cli", name: "CLI profile", compatible: true, reasons: [] },
+        { profile_id: "runner", name: "DSH runner profile", compatible: false,
+          reasons: ["runtime_lacks_cli_command"] },
+      ],
+    });
+    vi.mocked(fetchModelUses).mockResolvedValue(operatorList([explorer]));
+    const container = await renderComponent(<ModelUsesSection />);
+    const select = container.querySelector<HTMLSelectElement>('[data-profile-select="explorer"]')!;
+    const runner = [...select.options].find((option) => option.value === "runner")!;
+    expect(runner.disabled).toBe(true);
+    expect(runner.textContent).toContain("CLI 启动命令");
   });
 
   it("shows the acknowledgement step for an invalidating write and re-sends with the flag", async () => {

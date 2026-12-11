@@ -17,7 +17,6 @@ import mimetypes
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 import urllib.parse
@@ -123,6 +122,7 @@ class _FirstByteWriter:
 # wheel serves the copy staged into the package (looper/web/dashboard).
 _CHECKOUT_DASHBOARD = Path(__file__).resolve().parents[2] / "web" / "dist"
 _PACKAGED_DASHBOARD = Path(__file__).resolve().parents[1] / "web" / "dashboard"
+_DASHBOARD_BUILD_FIX = "Run `npm run build --prefix web` from the source checkout, then restart Looper"
 
 
 def default_static_dir() -> Path:
@@ -145,7 +145,6 @@ def _serialize(obj: Any) -> Any:
 
 
 HTTP_200 = "200 OK"
-HTTP_201 = "201 Created"
 HTTP_303 = "303 See Other"
 HTTP_400 = "400 Bad Request"
 HTTP_401 = "401 Unauthorized"
@@ -320,6 +319,14 @@ class AgentHTTPServer:
         self._supervisor = supervisor
         self._broadcaster = broadcaster or Broadcaster()
         self._static_dir = static_dir or default_static_dir()
+        self._dashboard_assets_check: self_check.Check | None = None
+        if (static_dir is None and self._static_dir == _PACKAGED_DASHBOARD
+                and not (self._static_dir / "index.html").is_file()):
+            self._dashboard_assets_check = self_check.Check(
+                "dashboard_assets", "Dashboard assets", self_check.WARN,
+                "No dashboard index.html found in web/dist or looper/web/dashboard",
+                _DASHBOARD_BUILD_FIX,
+            )
         # Dashboard file bytes keyed by the resolved (path, st_mtime_ns, st_size). The stat and any
         # blocking open() run in a worker thread; only files at or below the per-file cap are stored.
         self._static_cache: dict[tuple[Path, int, int], bytes] = {}
@@ -436,6 +443,8 @@ class AgentHTTPServer:
         self._server = await asyncio.start_server(
             self._handle_connection, self._host, self._port
         )
+        if self._dashboard_assets_check is not None:
+            self_check.log_problems([self._dashboard_assets_check])
         catchup: attention.CatchupChecks | None = getattr(self._channels, "catchup_checks", None)
         attention.use_status_checks(self._checks_now, catchup=catchup)
         if self._port == 0:
@@ -996,6 +1005,92 @@ class AgentHTTPServer:
     async def _answer_v1(self, method: str, path: str, operation: api_v1.Operation | None,
                          headers: Mapping[str, str], body: bytes,
                          principal: api_v1.Principal) -> tuple[str, dict[str, Any]]:
+        if operation is None and method == "POST" and path == "/api/v1/system/capability_settings":
+            if principal.kind != "operator":
+                return api_v1.error(ErrorCode.FORBIDDEN, "operator identity is required")
+            data = self._v1_body(body)
+            if data is None or data.get("capability") != "browser":
+                return api_v1.error(ErrorCode.INVALID, "capability must be 'browser'")
+            from .action_levels import ActionLevel
+            from .ops import optional_capabilities
+
+            action = data.get("action") or "get"
+            if action == "get":
+                return api_v1.OK, {"status": "ok", "result": optional_capabilities.browser_settings_view()}
+            if action == "update":
+                changes = data.get("changes")
+                if not isinstance(changes, dict) or not changes:
+                    return api_v1.error(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                if changes.get("user_chrome") is True:
+                    return api_v1.error(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                if self._client_ops is None:
+                    return api_v1.error(ErrorCode.UNAVAILABLE, "the API is not ready")
+
+                schema = {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["changes"],
+                    "properties": {
+                        "changes": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "enabled": {"type": ["boolean", "null"]},
+                                "user_chrome": {"type": ["boolean", "null"]},
+                                "desktop": {"type": ["boolean", "null"]},
+                                "retention_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 3650},
+                            },
+                        },
+                    },
+                }
+
+                async def _cap_impact(call: Call) -> str:
+                    raw_changes = call.arguments["changes"]
+                    if not raw_changes:
+                        raise OpError(ErrorCode.INVALID, "changes must be a non-empty JSON object")
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    parts = ", ".join(f"{k}={v!r}" for k, v in sorted(raw_changes.items()))
+                    return f"Update managed browser capability settings ({parts})?"
+
+                async def _cap_run(call: Call) -> dict[str, Any]:
+                    raw_changes = call.arguments["changes"]
+                    if raw_changes.get("user_chrome") is True:
+                        raise OpError(ErrorCode.INVALID, "user_chrome (Mode B) is not implemented yet")
+                    try:
+                        updated = await optional_capabilities.browser_settings_update(raw_changes)
+                    except ValueError as exc:
+                        raise OpError(ErrorCode.INVALID, str(exc)) from None
+                    logger.info(
+                        "operator %s updated browser capability settings: %s",
+                        principal.key,
+                        sorted(raw_changes.keys()),
+                    )
+                    return updated
+
+                async def _cap_level(arguments: Mapping[str, Any]) -> ActionLevel:
+                    _ = arguments
+                    return ActionLevel.INSIDE
+
+                tool = Tool(
+                    name="system.capability_settings_update",
+                    description="Update managed browser capability settings.",
+                    schema=schema,
+                    risk=Risk.HIGH,
+                    run=_cap_run,
+                    escalate=_cap_impact,
+                )
+                answer = await self._call_v1(
+                    principal,
+                    headers.get("x-looper-session") or DEFAULT_SESSION,
+                    tool.name,
+                    {"changes": changes},
+                    tool=tool,
+                    level_of=_cap_level,
+                    validator=api_v1.validate_arguments,
+                )
+                return api_v1.answer_status(answer), answer
+            return api_v1.error(ErrorCode.INVALID, "action must be 'get' or 'update'")
         if operation is None:
             other = api_v1.allowed_method(path)
             if other is not None:
@@ -1026,7 +1121,16 @@ class AgentHTTPServer:
             if "action" in data and operation.action:
                 return api_v1.error(ErrorCode.INVALID, "action is part of the path")
             arguments = {**data, "action": operation.action} if operation.action else data
-            answer = await self._call_v1(principal, session, operation.tool, arguments)
+            call_kwargs: dict[str, Any] = {}
+            if operation.operation_id == "task_control.stop":
+                from .ops import check_arguments
+                stop_schema = {
+                    **operation.request,
+                    "properties": {**operation.request["properties"], "action": {"const": "stop"}},
+                    "required": [*(operation.request.get("required") or ()), "action"],
+                }
+                call_kwargs["validator"] = lambda _schema, raw, _s=stop_schema: check_arguments(_s, raw)
+            answer = await self._call_v1(principal, session, operation.tool, arguments, **call_kwargs)
         elif operation.operation_id == "confirm":
             confirmation_id = data.get("confirmation_id")
             if not isinstance(confirmation_id, str) or not confirmation_id:
@@ -1046,7 +1150,8 @@ class AgentHTTPServer:
             "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
-            "dsh_plugins.switch_update")
+            "dsh_plugins.switch_update", "system.capability_settings_update",
+            "browser.settings_update", "browser.profile_update", "browser.project_update")
         return await self._client_ops.call(principal, session, name, data,
                                           require_confirmation=requires_consent, **kwargs)
 
@@ -1717,6 +1822,9 @@ class AgentHTTPServer:
         checks = [now.get(check.get("id"), check) if check.get("id") in now else
                   self._check_results.get(check.get("id"), check) if check.get("id") in self_check.CLAUDE_CHECK_IDS
                   else check for check in self._self_checks]
+        dashboard_assets_check: self_check.Check | None = getattr(self, "_dashboard_assets_check", None)
+        if dashboard_assets_check is not None:
+            checks.append(dashboard_assets_check.to_dict())
         if (registry := getattr(self, "_channels", None)) is not None:
             checks.extend(await attention.settle_catchup_checks(registry.start_checks()))
         if (failed_sign_ins := self._login_limiter.recent_failures()) > operator_auth.ATTEMPT_ALERT_FAILURES:
@@ -2112,17 +2220,6 @@ class AgentHTTPServer:
             raise projects.RequestError(
                 HTTP_409, f"the task's worktree was kept, so nothing is lost: {exc}") from None
 
-    # --- Task detail handlers ---
-
-    @staticmethod
-    async def _task_workspace(task: dict[str, Any]) -> dict[str, Any]:
-        return await projects.task_workspace_view(task)
-
-    @staticmethod
-    async def _task_workspaces(task_id: str, steps: list[dict[str, Any]], *,
-                               in_worktree: bool = False) -> dict[str, Any] | None:
-        return await projects.step_workspaces_view(task_id, steps, in_worktree=in_worktree)
-
     # --- Agent settings (the defaults every agent inherits) ---
 
     async def _apply_import(self, imports: config_imports.ConfigImports, import_id: str, *,
@@ -2354,29 +2451,22 @@ class AgentHTTPServer:
         self, path: str, writer: asyncio.StreamWriter, *, headers: Mapping[str, str] | None = None,
         query: Mapping[str, str] | None = None, local: bool = False,
     ) -> None:
-        page = path in ("/", "/index.html")
-        file_path = self._static_dir / ("index.html" if path == "/" else path.lstrip("/"))
-
-        try:
-            # is_file() reports an embedded NUL as missing and raises only for an
-            # overlong name, so resolve before the dashboard-page fallback.
-            resolved = file_path.resolve()
-            static_resolved = self._static_dir.resolve()
-            if not file_path.is_file():
-                index_path = self._static_dir / "index.html"
-                if index_path.is_file():
-                    file_path = index_path
-                    resolved = index_path.resolve()
-                    page = True
-                else:
-                    writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                    await writer.drain()
-                    return
-            if not resolved.is_relative_to(static_resolved):
-                writer.write(_json_response(HTTP_404, {"error": "not found"}))
-                await writer.drain()
+        status, file_path, resolved, page = await asyncio.to_thread(_resolve_static_file, self._static_dir, path)
+        if status == "missing":
+            if (check := self._dashboard_assets_check) is not None:
+                await self._sign_in_response(
+                    writer, HTTP_503,
+                    '<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    "<title>Looper dashboard unavailable</title>"
+                    "<h1>Looper dashboard unavailable</h1>"
+                    f"<p>{html.escape(check.detail)}.</p><p>{html.escape(check.fix)}.</p></html>",
+                )
                 return
-        except (OSError, ValueError):
+            writer.write(_json_response(HTTP_404, {"error": "not found"}))
+            await writer.drain()
+            return
+        if status != "ok" or file_path is None or resolved is None:
             writer.write(_json_response(HTTP_404, {"error": "not found"}))
             await writer.drain()
             return
@@ -2430,3 +2520,26 @@ class AgentHTTPServer:
                 for stale_key in list(self._static_cache)[:-_STATIC_CACHE_MAX_ENTRIES]:
                     del self._static_cache[stale_key]
         return data
+
+
+def _resolve_static_file(static_dir: Path, path: str) -> tuple[str, Path | None, Path | None, bool]:
+    page = path in ("/", "/index.html")
+    file_path = static_dir / ("index.html" if path == "/" else path.lstrip("/"))
+    try:
+        # is_file() reports an embedded NUL as missing and raises only for an
+        # overlong name, so resolve before the dashboard-page fallback.
+        resolved = file_path.resolve()
+        static_resolved = static_dir.resolve()
+        if not file_path.is_file():
+            index_path = static_dir / "index.html"
+            if index_path.is_file():
+                file_path = index_path
+                resolved = index_path.resolve()
+                page = True
+            else:
+                return ("missing", None, None, False)
+        if not resolved.is_relative_to(static_resolved):
+            return ("outside", None, None, False)
+    except (OSError, ValueError):
+        return ("error", None, None, False)
+    return ("ok", file_path, resolved, page)

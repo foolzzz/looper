@@ -568,7 +568,7 @@ def configuration_smoke(helper, installed, root, url):
     return helper._run([str(python), "-I", "-c", '''
 import sys
 from pathlib import Path
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.library import AgentLibrary
 from looper.agents.profile_registry import (Endpoint, ModelSpec, ProviderSpec, RegistryError,
     ResolvedAgentProfile, ResolvedModel, RuntimeSpec)
@@ -585,7 +585,7 @@ for protocol, key, expected in [(ApiProtocol.OPENAI_RESPONSES, None, 'no API key
     resolved = ResolvedModel(model, provider, Endpoint(provider.id, protocol, url + '/v1'))
     profile = ResolvedAgentProfile('pi-test', 'pi-test', RuntimeSpec('rt-pi', 'pi', 'pi', executable),
                                    model.id, resolved_model=resolved)
-    launch = Launch(AgentSettings(profile=profile), AgentLibrary())
+    launch = Launch(AgentSettings(profile=profile), AgentLibrary(), role=AgentType.TASK_MANAGER, use_id="task_manager")
     try:
         PiRuntime().run_command(executable, cwd=Path(root), prompt_file=prompt, launch=launch)
     except (RuntimeUnsupported, RegistryError) as error:

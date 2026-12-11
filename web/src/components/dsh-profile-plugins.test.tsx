@@ -129,7 +129,7 @@ function makeRegistry(profiles: AgentProfile[] = [DSH_PROFILE]): Registry {
       api_formats: [{ family: "anthropic", label: "Anthropic", protocols: [{ protocol: "anthropic-messages", label: "Anthropic Messages" }] }],
       model_fields: [], name_max_chars: 100, models_max: 10, price_fields: [],
       protocols: ["anthropic-messages"], auth_kinds: ["api_key"], effort_levels: ["high"],
-      role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [] },
+      role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [], chat_router: [] },
       secret_mask: "", provider_env_owned: [],
     },
   };
