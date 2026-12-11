@@ -229,7 +229,8 @@ async def fallback_context(agent, plan, step, context):
 async def _invalidate_review(agent, plan, step):
     """A changed source invalidates every seat and the frozen snapshot of its old round."""
     if step.accept_when is not None:
-        await agent._reset_reviews(plan, step)
+        # The source changed; the same work attempt is reviewed again, so the seats stay on its attempt number.
+        await agent._reset_reviews(plan, step, keep_attempt=True)
     result = step.result or {}
     if "worker_head" in result:
         result = {**result, "head": result["worker_head"]}

@@ -705,7 +705,10 @@ def test_user_restart_discards_old_passes_when_work_runs_again(planner_claude, a
         await h.bus.publish(MessageEnvelope.create(source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address,
             message_type=MessageType.TASK_REQUEST, payload={"restart": RestartMode.CONTINUE, "ended": "failed"}))
         await h.until(lambda: len(h.reviews) == 6)
-        assert all(s.retries == 1 for s in saved.steps if s.reviews)
+        # A restart re-runs the same attempt without spending a retry: the seats stay bound to the target's
+        # attempt number, their old verdicts discarded.
+        target = next(s for s in saved.steps if s.accept_when is not None)
+        assert all(s.retries == target.retries for s in saved.steps if s.reviews)
         assert all(s.result is None for s in saved.steps if s.reviews)
         for _ in MEMBERS:
             await h.release(REVIEW_PASS)

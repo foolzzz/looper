@@ -131,8 +131,11 @@ class StepOutcome:
                 return cls()
             result = getattr(step, 'result', None) or {}
             passed = result.get('passed') is True or result.get('status') == 'passed_by_adjudication'
+            if result.get('ran') is False:
+                passed = False
             return cls(State.SATISFIED, State.SATISFIED,
                        State.SATISFIED if passed else State.UNSATISFIABLE,
+                       'review did not run' if result.get('ran') is False else
                        'review passed' if passed else 'review did not pass')
         gate, wait = getattr(step, 'gate', None), getattr(step, 'wait', None)
         if gate is not None:
