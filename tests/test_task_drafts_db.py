@@ -396,7 +396,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Lead research is operator-only and off until it is switched on. It has no Manager tool.
         "intents.research", "intents.research_settings_get", "intents.research_settings_put",
         # Per-session inbound message coalescing is operator-only and default off. It has no Manager tool.
-        "inbound_coalesce.get", "inbound_coalesce.update"}
+        "inbound_coalesce.get", "inbound_coalesce.update",
+        # Operator-confirmed API client requests: operator-only list/confirm/decline and read-only client status; no Manager tool.
+        "client_requests.list", "client_requests.confirm", "client_requests.decline", "client_requests.status"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
