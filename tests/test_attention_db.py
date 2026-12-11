@@ -286,7 +286,7 @@ def test_confirmations_come_from_each_managers_memory_and_are_unknown_without_th
         fleet = SimpleNamespace(agents=lambda: agents, ops=found.get)
         items = section(await attention.collect(managers=fleet), "confirmations")["items"]
         assert [(item["ref"], item["context"], item["href"]) for item in items] == [
-            ("c-old", "Ops", None), ("c-new", "Manager", "#chat?conversation=web-session-1")]
+            ("c-old", "Ops", None), ("c-new", "Manager", "#work/manager")]
         assert section(await attention.collect(), "confirmations")["state"] == "unknown"
 
     run_db(check, monkeypatch, timeout=20)

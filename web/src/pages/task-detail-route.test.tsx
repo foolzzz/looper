@@ -78,7 +78,7 @@ describe("TaskDetailRoute", () => {
     await show("task-a");
     const entry = [...container.querySelectorAll<HTMLElement>('[role="link"], a')].find(el => el.textContent?.includes("Talk to this task"));
     expect(entry).toBeDefined();
-    if (canSend) expect(entry!.getAttribute("href")).toBe("#chat?target=planner-task-a");
+    if (canSend) expect(entry!.getAttribute("href")).toBe("#work/task/task-a");
     else {
       expect(entry!.getAttribute("aria-disabled")).toBe("true");
       expectChatReason("Only tasks with a running Planner can be chatted with");
@@ -99,7 +99,7 @@ describe("TaskDetailRoute", () => {
     }));
     await show("task-a");
     expectChatReason(reason);
-    expect(container.querySelector('a[href^="#chat?target="]')).toBeNull();
+    expect(container.querySelector('a[href^="#work/task/"]')).toBeNull();
   });
 
   it.each([undefined, null, {}])("shows a read failure for invalid chat targets %j", async targets => {
@@ -111,7 +111,7 @@ describe("TaskDetailRoute", () => {
     await show("task-a");
     expect(container.querySelector("h1")?.textContent).toBe("task-a");
     expectChatReason("Chat availability could not be checked");
-    expect(container.querySelector('a[href^="#chat?target="]')).toBeNull();
+    expect(container.querySelector('a[href^="#work/task/"]')).toBeNull();
   });
 
   it.each(["stopped", "failed", "cancelled"])("resumes Sessions after stale %s reads, even if the new run ends immediately", async (initialStatus) => {

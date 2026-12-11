@@ -6,7 +6,7 @@ import { RuntimesSection } from "@/components/runtime-cards";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { TaskAgentsSection } from "@/components/task-agents";
 import { profileLabel, useRegistry } from "@/lib/use-registry";
-import { AgentProfileForm, AgentProfilesSection, AgentProfileSelect } from "@/components/agent-profiles";
+import { AgentProfileForm, AgentProfilesSection, AgentProfileSelect, usedByPlaces } from "@/components/agent-profiles";
 import { fetchPromptPreview, REGISTRY_CHANGED_EVENT, type AgentProfile, type Registry, type Model, type Provider, type TaskAgents, type Runtime, type RuntimeType } from "@/lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -1222,5 +1222,12 @@ describe("DSH effort validation and runtime switch UX", () => {
     await choose("Effort", "max");
     expect(container.querySelector('[id$="-effort-error"]')).toBeNull();
     expect(select("Effort").getAttribute("aria-invalid")).toBe("false");
+  });
+});
+
+describe("usedByPlaces", () => {
+  it("links the Manager's current session to #work/manager", () => {
+    const places = usedByPlaces({ layers: [], task_count: 0, schedule_count: 0, allowed_in: [], manager_session: true });
+    expect(places).toContainEqual({ text: "the Manager's current session", href: "#work/manager" });
   });
 });

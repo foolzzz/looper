@@ -102,6 +102,9 @@ describe("Ledger page", () => {
     await render("item=L-0002");
     const drawer = host.querySelector('[role="dialog"]')!;
     expect(drawer.querySelector('a[href="#tasks/t1?gate=s1"]')?.textContent).toBe("去处理");
+    vi.mocked(ledgerGet).mockResolvedValue({ item: item({ source: { kind: "confirmation", ref: "c1", state: "open", href: "#work/manager" } }), events: [] });
+    await render("item=L-0003");
+    expect(host.querySelector('[role="dialog"] a[href="#work/manager"]')?.textContent).toBe("去处理");
     for (const action of ["完成", "撤销", "确认"]) expect([...drawer.querySelectorAll("button")].map((b) => b.textContent)).not.toContain(action);
     await press("编辑到期、负责人");
     expect(drawer.querySelector('[aria-label="标题"]')).toBeNull();

@@ -37,7 +37,6 @@ vi.mock("@/lib/session", async (original) => ({
   ...await original<typeof import("@/lib/session")>(),
   useSessionEnded: () => false,
 }));
-vi.mock("@/pages/chat", () => ({ ChatPage: () => null }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

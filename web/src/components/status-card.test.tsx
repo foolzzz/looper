@@ -61,7 +61,7 @@ describe("StatusCard", () => {
     const t = text();
     for (const part of ["Idle", "2 queued", "3 gates", "Send the report", "4 running", "1 running", "As of"]) expect(t).toContain(part);
     expect(t).not.toContain("logins");
-    expect(container.querySelector('a[href="#todo"]')!.textContent).toBe("3 gates");
+    expect(container.querySelector('a[href="#work/manager"]')!.textContent).toBe("3 gates");
     expect(container.querySelector('a[href="#tasks"]')).not.toBeNull();
     expect(container.querySelector('a[href="#schedules"]')).not.toBeNull();
   });
@@ -129,7 +129,7 @@ describe("StatusCard", () => {
     fetchMock.mockResolvedValue(okBody(snapshot([ok("waiting", { kinds: [
       { kind: "reminders", state: "ok", count: 1, earliest: null, error: null }] })])));
     await show();
-    const anchor = container.querySelector('a[href="#todo"]')!;
+    const anchor = container.querySelector('a[href="#work/manager"]')!;
     expect(anchor.textContent).toBe("1 reminders not confirmed delivered");
     expect(text()).toContain("reminders not confirmed delivered");
     // The raw-key fallback would leave the bare word; every occurrence must carry the label.

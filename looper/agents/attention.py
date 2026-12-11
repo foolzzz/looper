@@ -43,7 +43,6 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from ..db import attention as store, attention_acks as db_acks, ledger as db_ledger, schedules as db_schedules, tasks as db_tasks
@@ -167,11 +166,8 @@ async def _confirmations(managers: Any) -> Read:
 
 
 def _chat_href(manager_id: str, conversation: str | None) -> str:
-    """The dashboard chat with ``manager_id`` open on the web conversation that asked (the Chat page's query: the
-    default Manager and no conversation are left out)."""
-    query = urlencode({key: value for key, value in (("target", manager_id if manager_id != "manager" else None),
-                                                     ("conversation", conversation)) if value})
-    return f"#chat?{query}" if query else "#chat"
+    """The dashboard Work workbench's Manager view."""
+    return "#work/manager"
 
 
 _SCHEDULE_ALERTS = (("failures", "failures_alert_at"), ("stale", "stale_alert_at"),
@@ -305,7 +301,7 @@ def _reminder_item(row: Mapping[str, Any]) -> dict[str, Any]:
     state = row["status"]
     label = {"uncertain": "可能未送达", "failed": "发送失败", "missed": "已错过"}[state]
     local = row["due_at"].astimezone(ZoneInfo(row["timezone"]))
-    return _item(f"reminder:{row['id']}", row["text"], since=row["settled_at"], href="#chat", ref=f"#{row['id']}",
+    return _item(f"reminder:{row['id']}", row["text"], since=row["settled_at"], href="#work/manager", ref=f"#{row['id']}",
                  context=f"原定 {local:%Y-%m-%d %H:%M} {row['timezone']}；{state}：{label}",
                  due_at=row["due_at"], timezone=row["timezone"], state=state)
 

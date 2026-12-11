@@ -162,7 +162,7 @@ const OVERRIDE_LAYERS: readonly {
   { key: "task", label: "任务覆盖", href: "#tasks", linkText: "前往任务页" },
   { key: "schedule", label: "定时任务覆盖", href: "#schedules", linkText: "前往定时任务页" },
   { key: "manager", label: "场景管家覆盖", href: settingsHref("managers"), linkText: "前往 Managers 设置" },
-  { key: "conversation", label: "对话会话覆盖", href: "#chat", linkText: "前往对话页" },
+  { key: "conversation", label: "对话会话覆盖", href: "#work/manager", linkText: "前往工作台" },
 ];
 
 /** Roles that have an existing row on Settings → Roles. */

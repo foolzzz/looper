@@ -174,7 +174,7 @@ async def _question(row, *, pool=None):
     label = f"C-{row['id']}"
     scope = '任务' if row['scope'] == 'task' else '今天的全局花费'
     currency = '等价花费' if row['currency'] == 'equivalent_usd' else '真钱'
-    link = _dashboard_url.rstrip('/') + '/#todo'
+    link = _dashboard_url.rstrip('/') + '/#work/manager'
     opening = ("对外审查今天的预算用完了，要提高上限吗？被拦下的动作不会自动重发。"
                if row['reason'] == 'review_budget' else f"{scope}的{currency}到了上限，")
     expiry = '24 小时未答复将停下。' if row['task_ids'] else '24 小时未回答，上限不变。'
@@ -192,7 +192,7 @@ async def _unanswered_question(row, *, pool=None):
     rule = cost_guard_settings.cached().unanswered
     name = await _schedule_name(row)
     label = f"C-{row['id']}"
-    link = _dashboard_url.rstrip('/') + '/#todo'
+    link = _dashboard_url.rstrip('/') + '/#work/manager'
     text = (f"{label}：『{name}』{rule.window_days} 天推了 {row['pushes']} 条，你都没回。"
             f"还要继续推吗？回复「继续 {label}」（{rule.snooze_days} 天内不再问）或「停 {label}」（暂停这个定时任务）。"
             f"{rule.pause_after_days} 天内不回答、也没回过它的推送，会自动暂停。控制台：{link}")

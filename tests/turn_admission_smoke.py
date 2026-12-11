@@ -154,7 +154,7 @@ def main():
                         context = browser.new_context(viewport={"width":1280,"height":900})
                         page = context.new_page()
                         sign_in_playwright(page, api.base_url, api.token)
-                        page.goto(api.base_url + "/#chat")
+                        page.goto(api.base_url + "/#work/manager")
                         ready(page)
                         page.locator("textarea").wait_for()
                         thread = page.evaluate("localStorage.getItem('looper-chat-session-id')")
@@ -212,7 +212,7 @@ def main():
                             "ON CONFLICT(provider_id,window_name) DO UPDATE SET status='warning',utilization=.95,observed_at=now(),"
                             "resets_at=now()+interval '1 hour'",PROVIDER,execute=True)
                         inbox("wake")
-                        page.goto(api.base_url + "/#chat")
+                        page.goto(api.base_url + "/#work/manager")
                         ready(page)
                         page.locator("textarea").wait_for()
                         thread = page.evaluate("localStorage.getItem('looper-chat-session-id')")

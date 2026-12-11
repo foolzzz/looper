@@ -101,7 +101,7 @@ describe("task list polling and pagination", () => {
     await act(async () => root.render(<TasksPage onNavigate={navigate} />));
     await finish(0, page([{ ...task("live", 25), status: "running" }, { ...task("wait", 24), status: "waiting_user" }]));
     const links = [...container.querySelectorAll<HTMLAnchorElement>('a')].filter(a => a.textContent?.includes("Talk to this task"));
-    expect(links.map(a => a.getAttribute("href"))).toEqual(["#chat?target=planner-live", "#chat?target=planner-wait"]);
+    expect(links.map(a => a.getAttribute("href"))).toEqual(["#work/task/live", "#work/task/wait"]);
     await act(async () => links[0].dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
     expect(navigate).not.toHaveBeenCalled();
   });
@@ -126,20 +126,20 @@ describe("task list polling and pagination", () => {
     await show();
     await finish(0, page([task("idle", 25)]));
     expectChatReason("Checking chat availability");
-    expect(container.querySelector('a[href^="#chat?target="]')).toBeNull();
+    expect(container.querySelector('a[href^="#work/task/"]')).toBeNull();
   });
 
   it("revokes the entry on a failed availability refresh and recovers on the next read", async () => {
     vi.mocked(fetchChatTargets).mockResolvedValue([{ kind: "planner", id: "planner-live", task_id: "live", can_send: true }]);
     await show();
     await finish(0, page([task("live", 25)]));
-    expect(container.querySelector('a[href="#chat?target=planner-live"]')).not.toBeNull();
+    expect(container.querySelector('a[href="#work/task/live"]')).not.toBeNull();
     vi.mocked(fetchChatTargets).mockRejectedValueOnce(new Error("unavailable"));
     await tick(10_000);
     expectChatReason("Chat availability could not be checked");
-    expect(container.querySelector('a[href="#chat?target=planner-live"]')).toBeNull();
+    expect(container.querySelector('a[href="#work/task/live"]')).toBeNull();
     await tick(10_000);
-    expect(container.querySelector('a[href="#chat?target=planner-live"]')).not.toBeNull();
+    expect(container.querySelector('a[href="#work/task/live"]')).not.toBeNull();
   });
 
   it("does not read the hidden list and refreshes once when visible", async () => {

@@ -682,7 +682,7 @@ describe("Settings → 模型使用", () => {
     expect(managerToggle.getAttribute("aria-expanded")).toBe("true");
     const managerPanel = manager.querySelector('[data-panel="overrides"]')!;
     expect(managerPanel.querySelector('a[href="#settings/managers"]')?.textContent).toContain("2");
-    expect(managerPanel.querySelector('a[href="#chat"]')?.textContent).toContain("1");
+    expect(managerPanel.querySelector('a[href="#work/manager"]')?.textContent).toContain("1");
 
     // planner has project: 2, task: 3, schedule: 1 => total 6
     const planner = container.querySelector('[data-model-use-id="planner"]')!;

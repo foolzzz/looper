@@ -253,7 +253,7 @@ def test_hold_question_uses_blocking_delivery_and_one_channel_notification(monke
             assert sender.await_args.args[:2] == ("channel-lark", "synthetic-operator")
             question = sender.await_args.args[2]
         assert f"继续 C-{first['id']}" in question and f"停 C-{first['id']}" in question
-        assert 'https://dashboard.example.test/#todo' in question
+        assert 'https://dashboard.example.test/#work/manager' in question
         row=await pool.fetchrow('SELECT urgency,decision,reason FROM proactive_deliveries WHERE dedupe_key=$1',
                                 f"cost-hold:{first['id']}")
         assert dict(row)=={'urgency':'blocking','decision':'send','reason':'urgent'}

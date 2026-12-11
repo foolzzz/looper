@@ -192,7 +192,7 @@ def test_fifteen_unanswered_direct_pushes_ask_once(monkeypatch):
         assert sent_messages[0]["text"] == (
             f"{label}：『Morning brief』3 天推了 15 条，你都没回。"
             f"还要继续推吗？回复「继续 {label}」（30 天内不再问）或「停 {label}」（暂停这个定时任务）。"
-            "3 天内不回答、也没回过它的推送，会自动暂停。控制台：https://console.example/#todo")
+            "3 天内不回答、也没回过它的推送，会自动暂停。控制台：https://console.example/#work/manager")
         assert sent_messages[0]["idempotency_key"] == f"cost-hold:{holds[0]['id']}"
         # Keep the recent batch inside the later check's last 30 minutes, or it becomes eligible.
         await pool.execute(
