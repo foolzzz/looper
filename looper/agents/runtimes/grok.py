@@ -30,10 +30,12 @@ Verified against Grok 1.0.62 (the Grok runtime RFC, sections 2 and 12):
   agent's shell commands and the stdio MCP servers get ``HOME`` and the others
   back. Grok unpacks its bundled skills (13 MB) and its user guide into every
   new home, so each home links them to one shared copy (``SHARED_DIRS``).
-- **The project's own content** is read, as Grok reads it in a trusted folder
-  (``--trust``): its instruction files from the repository's root down to the
-  work directory, every name Grok knows in each (``INSTRUCTION_NAMES``), and its
-  ``.grok`` directory (rules, skills, MCP servers, hooks).
+- **The project's own content** is read for an ordinary run, as Grok reads it
+  in a trusted folder (``--trust``): its instruction files from the repository's
+  root down to the work directory, every name Grok knows in each
+  (``INSTRUCTION_NAMES``), and its ``.grok`` directory (rules, skills, MCP
+  servers, hooks). A research run omits ``--trust``, and its resident session
+  does too.
 - **The system prompt** is the home's ``rules/looper.md``, a rule Grok reads
   at every start: a short block of runtime notes (``runtime_notes``), then
   Looper's prompt, which stays runtime-neutral. ``--rules`` takes text only,
@@ -149,12 +151,16 @@ class GrokRuntime(RuntimeAdapter):
     runtime_cost_capped = False
     # A read-only run gets reading tools only (``READ_ONLY_TOOLS``).
     read_only = ReadOnly.TOOLS
+    can_fork_consult = True
     # The Manager's and a Planner's session is one process over ACP (``grok_acp``); steering Workers and
     # Reviewers use ``grok_steer``, while other runs stay headless.
     resident_transport = ResidentTransport.ACP
     can_interrupt = True  # ACP's ``session/cancel`` (not once the session has fallen back to per turn)
     room_push = RoomPush.STEER
     room_receipt_fallback = False  # Acceptance alone never proves the model saw an interjection.
+    probe_env_vars = ("XAI_BASE_URL", "OPENAI_BASE_URL")
+    default_probe_url = "https://api.x.ai"
+    oauth_probe_url = "https://api.x.ai"
 
     def reported_model(self, event: Mapping[str, Any]) -> str | None:
         if (event.get("type") != "assistant" or event.get("parent_tool_use_id")
@@ -218,12 +224,16 @@ class GrokRuntime(RuntimeAdapter):
 
     def launch_args(self, launch: Launch) -> list[str]:
         """The headless flags of every run: the prompt from stdin, Claude Code's stream-json, every tool without
-        asking (a read-only run: the reading tools only), the project's own content trusted, no update; the model and the effort."""
+        asking (a read-only run: the reading tools only), no update; the model and the effort. Ordinary runs trust
+        the checkout (``--trust`` reads its ``.grok``). A research run does not."""
+        from ..agent_settings import Access
+
         binding = self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        trust = () if launch.access_level is Access.RESEARCH else ("--trust",)
         return [
             "--prompt-file", PROMPT_FILE, "--output-format", "streaming-messages-json",
-            "--always-approve", "--trust", "--no-auto-update",
-            *(["--disable-web-search"] if launch.explore or not launch.profile.web_search else []),
+            "--always-approve", *trust, "--no-auto-update",
+            *(["--disable-web-search"] if launch.no_web or not launch.profile.web_search else []),
             *(["--tools", READ_ONLY_TOOLS] if launch.read_only else []),
             *binding.args,
         ]
@@ -404,7 +414,7 @@ class GrokRuntime(RuntimeAdapter):
 
     def web_tools(self, launch: Launch) -> bool:
         """Grok searches the web unless the profile turns it off (``--disable-web-search``)."""
-        return not launch.explore and bool(launch.profile.web_search)
+        return not launch.no_web and bool(launch.profile.web_search)
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
         """The skills Grok loads natively and what it does not get, when there are any (RFC P9)."""

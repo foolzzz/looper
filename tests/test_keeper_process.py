@@ -397,6 +397,26 @@ print('child finished', flush=True)
     assert _live(list(tree.values())) == set(tree.values())
 
 
+def test_a_detached_descendant_holding_only_stdin_does_not_stop_the_exit_being_recorded(
+        launch: Callable[..., Run]) -> None:
+    """The child's stdout and stderr reach EOF, but a descendant outside its group keeps the stdin pipe open: the
+    keeper's final ``wait`` returns as soon as the child is reaped (as asyncio's does) and EXITED is written."""
+    run = launch("""\
+import json, subprocess, sys
+grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+with open('tree.json', 'w') as output:
+    json.dump({'grandchild': grandchild.pid}, output)
+print('child finished', flush=True)
+""")
+    tree = run.tree()
+    assert run.process is not None
+    assert run.process.wait(timeout=2 * proc_tree.REAP_SEC + 2) == 0
+    state = run.state()
+    assert state["state"] == "exited" and state["end_reason"] == "exited" and state["exit_code"] == 0
+    assert _live(list(tree.values())) == set(tree.values())
+
+
 def test_a_descendants_output_during_sigterm_is_logged(launch: Callable[..., Run]) -> None:
     descendant = """\
 import os, signal, time
@@ -550,3 +570,27 @@ def test_attaching_cancels_the_orphan_timer_and_detaching_restarts_it(tmp_path: 
                                       ["--dir", "unused", "--runtime-root", "unused", "--cwd", "unused", "--"]])
 def test_incomplete_keeper_arguments_return_a_usage_error(arguments: list[str]) -> None:
     assert main(arguments) == 2
+
+
+def test_a_setsid_grandchild_observed_while_running_is_cleaned_up_on_child_exit(
+    launch: Callable[..., Run],
+) -> None:
+    run = launch("""\
+import json, subprocess, sys, time
+grandchild = subprocess.Popen(
+    [sys.executable, '-c', 'import time; time.sleep(60)'],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+with open('tree.json', 'w') as output:
+    json.dump({'grandchild': grandchild.pid}, output)
+# Stay alive past one TurnTree ticker cycle so the keeper observes the detached descendant.
+time.sleep(1.0)
+print('child finished', flush=True)
+""")
+    tree = run.tree()
+    assert _live(list(tree.values())) == set(tree.values())
+    state = run.wait()
+    assert state["state"] == "exited" and state["end_reason"] == "exited" and state["exit_code"] == 0
+    assert (run.directory / keeper.STDOUT).read_bytes() == b"child finished\n"
+    assert not _live(list(tree.values()))

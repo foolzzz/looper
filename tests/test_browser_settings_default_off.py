@@ -474,7 +474,9 @@ def test_browser_settings_are_not_chat_settings(
             "completion_turns": "dm_only",
             "completion_turns_is_default": True,
             "research_order": False,
+            "research_order_is_default": True,
             "ledger_enabled": False,
+            "ledger_enabled_is_default": True,
         }
         for body in ({"enabled": True}, {"browser_enabled": True}, {"retention_days": 7}):
             with pytest.raises(ValueError, match="unknown setting"):
@@ -554,15 +556,27 @@ def test_no_browser_tool_or_operation_exists_while_the_capability_is_off(
 
 
 @pytest.mark.parametrize("off", ["no row", "false"])
-def test_manager_tool_list_matches_with_the_switch_off_and_on(off: str) -> None:
-    """The switch has no consumer, so turning it on does not add or change a manager tool."""
+def test_manager_tool_list_is_switch_gated_by_browser_enabled(off: str) -> None:
+    """Static tool catalogs stay unchanged; switch-gated browser tools appear only when browser.enabled is on."""
+    from looper.agents.ops import optional_capabilities
+
     _apply_switches(None if off == "no row" else "false")
     assert browser_settings.enabled() is False
     off_surface = _tool_surface()
+    _assert_no_browser_tool(off_surface)
+    assert optional_capabilities.manager_browser_tools() == ()
+    assert optional_capabilities.task_browser_tools_for("worker") == ()
+
     _apply_switches("true")
     assert browser_settings.enabled() is True
+    # Static catalogs stay identical so default-off and non-operator callers never see browser tools.
     assert _tool_surface() == off_surface
-    _assert_no_browser_tool(off_surface)
+    on_names = {tool.name for tool in optional_capabilities.manager_browser_tools()}
+    assert {"browser_open", "browser_snapshot", "browser_click", "browser_fill", "browser_status"} <= on_names
+    assert "browser_confirm" not in on_names
+    assert len(on_names) == 12
+    planner_names = {tool.name for tool in optional_capabilities.task_browser_tools_for("planner")}
+    assert "browser_snapshot" in planner_names and "browser_click" not in planner_names
 
 
 def _openapi_document() -> dict[str, Any]:
@@ -601,12 +615,27 @@ def _browser_operations_or_schemas(document: Mapping[str, Any]) -> list[str]:
 
 
 @pytest.mark.parametrize("off", ["no row", "false"])
-def test_openapi_document_matches_with_the_switch_off_and_on(off: str) -> None:
-    """The switch has no consumer, so turning it on does not add a browser operation or schema."""
+def test_openapi_document_is_switch_gated_by_browser_enabled(off: str) -> None:
+    """Off omits every browser path, operationId, and schema; on exposes /api/v1/browser/*."""
+    from looper.agents import api_v1
+
     _apply_switches(None if off == "no row" else "false")
     assert browser_settings.enabled() is False
     off_document = _openapi_document()
+    assert _browser_operations_or_schemas(off_document) == []
+    assert api_v1.find("POST", "/api/v1/browser/settings_get") is None
+
     _apply_switches("true")
     assert browser_settings.enabled() is True
+    on_document = _openapi_document()
+    on_browser = _browser_operations_or_schemas(on_document)
+    assert "/browser/settings_get" in on_browser
+    assert "/browser/profile_update" in on_browser
+    assert "browser.settings_get" in on_browser
+    assert "browser.login_complete" in on_browser
+    assert api_v1.find("POST", "/api/v1/browser/settings_get") is not None
+
+    # Turning the switch back off restores the byte-identical off document.
+    _apply_switches(None if off == "no row" else "false")
     assert _openapi_document() == off_document
-    assert _browser_operations_or_schemas(off_document) == []
+    assert api_v1.find("POST", "/api/v1/browser/settings_get") is None

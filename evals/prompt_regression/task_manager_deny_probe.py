@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from looper.agents import task_manager_safety, task_manager_sandbox, task_manager_tmpdir
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.profile_registry import builtin_resolved_profile
 from looper.agents.runtimes import CLAUDE_CODE
 from looper.agents.task_manager_sandbox import DenyClass
@@ -333,7 +333,7 @@ def run_probe(claude_bin: str, *, root: Path, drive: Callable[..., CliRun] = dri
         file.write_text("probe\n")
     subprocess.run(["git", "init", "-q"], cwd=task, check=True, capture_output=True, timeout=30)
 
-    launch = Launch(AgentSettings(profile=builtin_resolved_profile()))
+    launch = Launch(AgentSettings(profile=builtin_resolved_profile()), role=AgentType.TASK_MANAGER, use_id="task_manager")
     classes = task_manager_sandbox.read_deny_classes(launch.runtime.environment(launch), runtime)
     live = tuple(classes)  # the list a live session is launched with (``read_deny_paths``)
     added = tuple(os.path.realpath(controls[name]) for name in ("denied_directory", "denied_file"))

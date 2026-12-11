@@ -24,6 +24,7 @@ import pytest
 from looper import cli
 from looper.agents import auth_commands, operator_auth
 from looper.agents.http_server import AgentHTTPServer
+from tests.time_scale_support import time_scale
 
 TOKEN = "operator_" + "a" * 32
 AGENT = "agent_" + "b" * 32
@@ -72,7 +73,7 @@ async def _exchange(port: int, request: str) -> tuple[int, dict[str, str], str]:
     try:
         writer.write(request.encode())
         await writer.drain()
-        raw = (await asyncio.wait_for(reader.read(), timeout=2)).decode()
+        raw = (await asyncio.wait_for(reader.read(), timeout=2 * time_scale())).decode()
     finally:
         writer.close()
         await writer.wait_closed()
@@ -170,7 +171,7 @@ import urllib.request
 request = urllib.request.Request(sys.argv[1], data=b'{}', method='POST',
                                  headers={'Content-Type': 'application/json'})
 try:
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=float(sys.argv[2])) as response:
         print(response.status)
 except urllib.error.HTTPError as error:
     print(error.code)
@@ -180,8 +181,9 @@ except urllib.error.HTTPError as error:
         async with _server(tmp_path) as port:
             result = await asyncio.to_thread(
                 subprocess.run,
-                [sys.executable, "-c", script, f"http://127.0.0.1:{port}/api/v1/tasks/role_update"],
-                env=dict(os.environ), capture_output=True, text=True, timeout=10,
+                [sys.executable, "-c", script, f"http://127.0.0.1:{port}/api/v1/tasks/role_update",
+                 str(5 * time_scale())],
+                env=dict(os.environ), capture_output=True, text=True, timeout=10 * time_scale(),
             )
             assert result.returncode == 0, result.stderr
             assert result.stdout.strip() == "401"
@@ -331,7 +333,7 @@ def test_only_a_direct_local_request_uses_a_sign_in_link(tmp_path: Path, kind: s
             # Neither can such a request ask for one.
             status, _, body = await _send(server, "POST /api/sign_in_link",
                                           {"Authorization": f"Bearer {TOKEN}", **headers}, peer=peer)
-            assert status == 403 and "code=" not in body
+            assert status == 401 and "code=" not in body  # not from this machine: not even the token is taken
             # The refusal did not use the link up.
             assert "set-cookie" in (await _send(server, f"GET {path}"))[1]
 
@@ -494,8 +496,11 @@ class MemoryWriter:
 
     peer = "127.0.0.1"
 
+    # The address the connection arrived on: this machine's, whoever the peer is.
+    sock = "127.0.0.1"
+
     def get_extra_info(self, name: str) -> tuple[str, int]:
-        return (self.peer, 12345)
+        return (self.sock if name == "sockname" else self.peer, 12345)
 
     def close(self) -> None:
         pass
@@ -752,10 +757,10 @@ def test_a_fifo_in_the_token_files_place_is_refused_without_blocking(tmp_path: P
 
     thread = threading.Thread(target=ensure, daemon=True)
     thread.start()
-    thread.join(timeout=5)
+    thread.join(timeout=5 * time_scale())
     if thread.is_alive():  # a blocking open waits for a writer: give it one so the thread ends
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-        thread.join(timeout=5)
+        thread.join(timeout=5 * time_scale())
         pytest.fail("opening the token file blocked on a FIFO")
     assert isinstance(outcome[0], operator_auth.OperatorTokenError)
     assert "not a regular file" in str(outcome[0])
@@ -854,10 +859,10 @@ def test_unsafe_password_file_is_refused(tmp_path: Path, kind: str, monkeypatch:
 
     thread = threading.Thread(target=load, daemon=True)
     thread.start()
-    thread.join(2)
+    thread.join(2 * time_scale())
     if thread.is_alive():
         os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
-        thread.join(2)
+        thread.join(2 * time_scale())
         pytest.fail("password reader blocked on FIFO")
     assert isinstance(outcomes[0], operator_auth.OperatorTokenError)
     assert str(path) in str(outcomes[0])
@@ -953,15 +958,13 @@ def test_limiter_doubles_caps_resets_and_slides() -> None:
     limiter.success("peer")
     limiter.failure("peer")
     assert limiter.retry_after("peer") == 0
+    # Sources do not lock each other: there is no global lock, however many fail.
     limiter = operator_auth.LoginLimiter(clock=lambda: now[0])
-    for i in range(30):
+    for i in range(40):
         limiter.failure(str(i))
         now[0] += 1
-    assert limiter.retry_after("fresh") == 0
-    limiter.failure("30")
-    assert limiter.retry_after("fresh") == 570
-    now[0] += 570
-    assert limiter.retry_after("fresh") == 0
+    assert limiter.retry_after("fresh") == 0 and limiter.retry_after("0") == 0
+    assert limiter.recent_failures() == 40
 
 
 def _policies(headers: dict[str, str]) -> None:
@@ -993,7 +996,7 @@ def test_login_page(tmp_path: Path, transport: str, path: str, password_set: boo
             assert "<title>Looper</title>" in body and "<script" not in body
             if password_set:
                 assert '<form method="post" action="/login">' in body
-                assert 'name="username" value="admin"' in body
+                assert 'name="username" autocomplete="username" required' in body and 'value="admin"' not in body
                 assert 'type="password" autocomplete="current-password"' in body
             else:
                 assert "<form" not in body and "No password is set." in body
@@ -1194,9 +1197,9 @@ def test_login_limiter_prevents_scrypt_and_resets(tmp_path: Path, transport: str
                 assert status == 429 and headers["retry-after"] == "60"
                 assert "wait" in body and len(calls) == 5
                 _policies(headers)
-            # The lock is per TCP peer: a forwarding header names no other client.
-            assert (await _password_login(server, **{"X-Forwarded-For": "10.0.0.9"}))[0] == 429
-            assert len(server._login_limiter._failures) == 5
+            # A forwarding header from a loopback peer (a proxy on this machine) names the client: its own count.
+            assert (await _password_login(server, **{"X-Forwarded-For": "10.0.0.9"}))[0] == 303
+            assert server._login_limiter.recent_failures() == 5
             now[0] += 60
             assert (await _password_login(server))[0] == 303
             for _ in range(4):
@@ -1268,23 +1271,15 @@ def test_login_page_escapes_error(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_global_limiter_refuses_fresh_client_before_scrypt(tmp_path: Path, transport: str,
-                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+def test_many_failed_clients_do_not_lock_a_fresh_one(tmp_path: Path, transport: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
-
-    def unexpected(*args: object, **kwargs: object) -> bytes:
-        pytest.fail("a globally locked client must not derive a password hash")
-
-    monkeypatch.setattr(operator_auth.hashlib, "scrypt", unexpected)
 
     async def run() -> None:
         async with _login_server(tmp_path, transport) as server:
             server._login_limiter = operator_auth.LoginLimiter(clock=lambda: 1.0)
             for i in range(31):
                 server._login_limiter.failure(f"10.0.0.{i}")
-            status, headers, body = await _password_login(server)
-            assert status == 429 and headers["retry-after"] == "600" and "wait" in body
-            assert len(server._login_limiter._failures) == 31
+            assert (await _password_login(server))[0] == 303
     asyncio.run(run())
 
 
@@ -1453,7 +1448,7 @@ def test_sessions_survive_a_restart(tmp_path: Path, transport: str) -> None:
 
 
 @pytest.mark.parametrize("change", ["sign-out", "expiry", "api-set", "api-clear", "api-everywhere", "cli-set",
-                                    "cli-clear", "cli-everywhere", "token"])
+                                    "cli-clear", "cli-everywhere", "session-key", "token"])
 def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport: str, change: str) -> None:
     operator_auth.set_password(tmp_path, USER, PASSWORD)
 
@@ -1486,15 +1481,18 @@ def test_an_ended_session_stays_ended_after_a_restart(tmp_path: Path, transport:
                 assert auth_commands.clear_password(tmp_path) == 0
             elif change == "cli-everywhere":
                 assert cli.main(["auth", "sign-out-everywhere", "--runtime-root", str(tmp_path)]) == 0
+            elif change == "session-key":
+                (tmp_path / operator_auth.SESSION_KEY_FILE).unlink()  # a running server keeps the key it read
             else:
                 token = "rotated_" + "c" * 32
-            if change != "token":
+            if change not in ("token", "session-key"):
                 # The running server sees it at once.
                 assert await _statuses(server, sessions) == [401, 401]
         async with _login_server(tmp_path, transport, token) as server:
             if change == "expiry":
                 server._sessions = operator_auth.Sessions(tmp_path, token=TOKEN, clock=lambda: now[0])
-            assert await _statuses(server, sessions) == [401, 401]
+            # A new operator token does not end browser sessions: they have their own key.
+            assert await _statuses(server, sessions) == ([404, 404] if change == "token" else [401, 401])
 
     asyncio.run(run())
 
@@ -1518,7 +1516,7 @@ def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
     path = tmp_path / operator_auth.SESSIONS_FILE
     text = path.read_text()
     for secret in (link, password, TOKEN, "h" * 32, (b"h" * 32).hex(),
-                   hashlib.sha256(TOKEN.encode()).hexdigest()):
+                   hashlib.sha256(TOKEN.encode()).hexdigest(), operator_auth.ensure_session_key(tmp_path).hex()):
         assert secret not in text
     stored = json.loads(text)
     assert stored["version"] == 1
@@ -1527,7 +1525,7 @@ def test_the_session_store_holds_digests_only(tmp_path: Path) -> None:
     assert all(item["created"] == 1000 and item["expires"] == 1000 + operator_auth.SESSION_TTL_SECONDS
                and re.fullmatch(r"[0-9a-f]{64}", item["digest"]) for item in stored["sessions"])
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [operator_auth.SESSIONS_FILE, operator_auth.SESSION_KEY_FILE]
 
 
 def _break_store(path: Path, damage: str) -> None:
@@ -1693,7 +1691,7 @@ def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transpo
         def wrapper(*args: object, **kwargs: object) -> object:
             started.set()
             threads.append(threading.get_ident())
-            release.wait(10)
+            release.wait(10 * time_scale())
             return original(*args, **kwargs)
         return wrapper
 
@@ -1717,11 +1715,11 @@ def test_signing_in_and_out_does_not_hold_the_event_loop(tmp_path: Path, transpo
                 while not started.is_set():
                     await asyncio.sleep(0.01)
                 # The write is parked in a worker thread; the loop answers another request meanwhile.
-                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5)
+                status, _, _ = await asyncio.wait_for(_send(server, "GET /login"), timeout=5 * time_scale())
                 assert status == 200 and not task.done()
             finally:
                 release.set()
-            status, _, _ = await asyncio.wait_for(task, timeout=10)
+            status, _, _ = await asyncio.wait_for(task, timeout=10 * time_scale())
             assert status in (200, 303)
             assert threads and threads[0] != threading.get_ident()
     asyncio.run(run())

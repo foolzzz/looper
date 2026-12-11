@@ -293,7 +293,7 @@ async def _lose_running_system(pool: Any, monkeypatch: pytest.MonkeyPatch, root:
             child_pid = int((root / "child.pid").read_text())
             assert child_pid in proc_tree._snapshot()
             assert agent.pid in proc_tree._recorded
-            real_create = asyncio.create_subprocess_exec
+            real_create = proc_tree._start_process
 
             async def create(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
                 process = await real_create(*args, **kwargs)
@@ -303,7 +303,7 @@ async def _lose_running_system(pool: Any, monkeypatch: pytest.MonkeyPatch, root:
                     await release.wait()  # Alive when the lease is lost, not yet returned to spawn.
                 return process
 
-            monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+            monkeypatch.setattr(proc_tree, "_start_process", create)
             spawning = asyncio.create_task(proc_tree.spawn("/bin/sleep", "60"))
             await asyncio.wait_for(created.wait(), 5)
             assert inflight[0].pid in proc_tree._snapshot()

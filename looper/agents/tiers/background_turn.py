@@ -14,12 +14,14 @@ from typing import TYPE_CHECKING, Any
 from ...db import connection as db_connection, llm_records as db_llm_records, manager_events as db_manager_events
 from .. import chat_settings, completion_events, lanes, lanes_settings, turn_metrics, session_visibility
 from .. import delivery_guard_manager as delivery_guard
+from ..agent_settings import AgentType
 from ..channels.base import PostOutcome
 from ..message import AgentAddress, MessageEnvelope, MessageType, channel_address, parse_channel_id
+from ..model_use_override import OverrideUnavailable, load_override_settings
 from ..ops import Turn, TurnOrigin
 from ..supervisor import cancel_and_wait
 from ..turn_metrics import TurnDelivery, TurnTimes
-from . import manager_budget
+from . import background_side_run, manager_budget
 from .turn_token import TurnPhase, TurnStopped, TurnToken
 
 if TYPE_CHECKING:
@@ -121,17 +123,30 @@ def register(self: ManagerAgent, origin_kind: TurnOrigin, context: MessageEnvelo
 
 async def turn(self: ManagerAgent, *, origin_kind: TurnOrigin, message: Message, metadata: dict[str, Any],
                target: MessageEnvelope, state: dict[str, Any]) -> str:
-    from .manager import Ask, Prepared, _CompletionNotTaken
+    from .manager import Ask, Prepared, _CompletionNotTaken, acquire_session_turn_lock
 
     context = target
     token = state.get("token") or register(self, origin_kind, context, state)
     turn = state["turn"]
+    try:
+        override = await load_override_settings("manager.background", AgentType.MANAGER, manager_id=self.agent_id)
+    except OverrideUnavailable as exc:
+        state["override_error"] = exc.reason
+        logger.warning("%s: manager.background override unavailable (%s): %s", self._log, exc.reason, exc)
+        if self._running_token is token:
+            self._running_token = None
+        token.settle(token.outcome)
+        raise
+    if override is not None:
+        return await background_side_run.run_turn(
+            self, override_settings=override, origin_kind=origin_kind, message=message,
+            metadata=metadata, target=target, state=state,
+        )
     prepared: Prepared | None = None
     try:
         token.advance(TurnPhase.PREPARING)
         text = await token.step("background_input", message(token, context)) if callable(message) else message
-        await token.step("turn_lock", self._turn_lock.acquire())
-        self._lock_owner = token
+        await token.step("turn_lock", acquire_session_turn_lock(self._session_now(), token))
         self._running_token = token
         # Native input still owns its tools while this background turn waits.
         await token.keep("resident_settlement", self._settle_native_inputs(token), 60)
@@ -190,7 +205,7 @@ async def end_late(self: ManagerAgent, run: asyncio.Task[str], label: object, st
         if not run.cancelled() and run.exception() is not None:
             logger.info("%s: the completion turn %s ended after its deadline (%s)", self._log, label,
                         type(run.exception()).__name__)
-        if cancelled:
+        if cancelled and not state.get("side_run"):
             try:
                 await asyncio.wait_for(self._claude.stop(kill=True), completion_events.END_SECONDS)
             except Exception:
@@ -203,12 +218,14 @@ async def end_late(self: ManagerAgent, run: asyncio.Task[str], label: object, st
         token.abandoned = True
     self._late_turns.add(run)
     run.add_done_callback(self._late_turns.discard)
+    if self._running_token is token:
+        self._running_token = None
+    if state.get("side_run"):
+        return
     if self._lock_owner is token:
         turn_metrics.note_lock_end(self._session_now(), token, origin)
         self._lock_owner = None
         self._turn_lock.release()
-    if self._running_token is token:
-        self._running_token = None
     self._publish_binding(None)
     late, self._claude = self._claude, self._claude_runtime.resident_session(self._resident_label())
     self._process = None
@@ -273,9 +290,20 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
                 reason = "turn_failed"
             elif not text:
                 reason = "empty_reply"
+        if reason is None and state.get("side_run"):
+            if (commit_err := background_side_run.validate_commit(self, state, mark_committed=True)) is not None:
+                if commit_err in ("turn_stopped", "stale_generation", "session_changed"):
+                    delivery, reason = TurnDelivery.STOPPED, "turn_stopped"
+                elif commit_err == "target_changed":
+                    reason = "target_changed"
+                elif commit_err in ("manager_off", "scope_restricted"):
+                    reason = "manager_off"
+                else:
+                    reason = "turn_failed"
         if reason is None:
+            body = await _with_long_result_facts(self, rows, text)
             body = "\n\n".join(part for part in (
-                text, completion_events.link_block(rows, base=self._config.dashboard_url)) if part)
+                body, completion_events.link_block(rows, base=self._config.dashboard_url)) if part)
             try:
                 outcome, error = await completion_events.send_reply(self._bus, self.agent_address, rows, body,
                                                                     metadata=state.get("chat_record"))
@@ -296,6 +324,9 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
                     # The record only is tried again; one never written stays ``sending`` until the service
                     # settles it ``uncertain``: the reply is not sent again.
                     await completion_events.record_reply(rows, outcome, error, record_id=state.get("record_id"))
+                    if state.get("side_run"):
+                        background_side_run.record_committed_summary(
+                            self, state, origin=TurnOrigin.COMPLETION, reply=text, delivered=True)
         if reason is not None:
             await self._fall_back_completion(batch, reason, state, rejected=rejected)
     cost = None
@@ -322,6 +353,66 @@ async def _tell_completion(self, rows: list[dict[str, Any]], batch: uuid.UUID, *
                                db_manager_events.FAILING_BATCHES)
         except Exception:
             pass
+
+
+def _completion_fact_link(row: dict[str, Any], base: str) -> str | None:
+    """The address a completion reply's fact line may name: site-relative on the web, absolute only in a chat."""
+    from ..task_notice import Notice, NotifyChannel, chat_fact_link, web_fact_link
+
+    raw = row.get("fallback")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            raw = None
+    item = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else {}
+    via = item.get("via")
+    task_id = row.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    if via == "web_thread":
+        return web_fact_link(base, task_id)
+    if via == "notice":
+        notice = Notice.from_payload(item.get("notice"))
+        if notice is None:
+            return None
+        return chat_fact_link(base, task_id, notice.channel, group=notice.target.group)
+    if via == "schedule":
+        parsed = parse_channel_id(row.get("channel_id"))
+        if parsed is None:
+            return None
+        try:
+            channel = NotifyChannel(parsed.channel_type)
+        except ValueError:
+            return None
+        return chat_fact_link(base, task_id, channel, group=row.get("target_kind") == "group")
+    return None
+
+
+async def _with_long_result_facts(agent: Any, rows: list[dict[str, Any]], text: str) -> str:
+    """The completion turn's outgoing text, with one fact line per task whose stored result was not sent.
+
+    No planner lead is inserted. The rest of ``text`` is the manager's reply, not a planner note. The reads share
+    ``LONG_RESULT_TURN_SECONDS``. When that bound expires, fact lines already inserted stay and every task the loop
+    did not finish is left as it would be with no stored result. The expiry is not an error.
+    """
+    from ..task_notice import LONG_RESULT_TURN_SECONDS, annotate_long_result
+
+    base = agent._config.dashboard_url
+    try:
+        async with asyncio.timeout(LONG_RESULT_TURN_SECONDS):
+            # Walk the batch from the end so prepending each fact line preserves old->new order;
+            # when the overall bound expires, the earliest tasks are the ones that lose their fact line.
+            for row in reversed(rows):
+                task_id = row.get("task_id")
+                if not isinstance(task_id, str) or not task_id:
+                    continue
+                payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+                text = await annotate_long_result(text, task_id, link=_completion_fact_link(row, base),
+                                                  expected_run_no=payload.get("run_no"), lead=None)
+    except TimeoutError:
+        return text
+    return text
 
 
 def completion_context(row: dict[str, Any], manager: AgentAddress, batch: uuid.UUID) -> MessageEnvelope:

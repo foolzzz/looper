@@ -143,6 +143,7 @@ describe("task conversation", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     if (root) act(() => root.unmount());
     container?.remove();
     vi.restoreAllMocks();
@@ -225,7 +226,7 @@ describe("task conversation", () => {
       { kind: "turn_summary", files: ["src/b.ts"], commit: null, mode: "direct", uncommitted: ["src/b.ts"] },
       { kind: "turn_summary", files: ["src/c.ts"], commit: null, mode: "direct", unverified: ["src/c.ts"] },
       { kind: "refused", reason: "orchestrated", status: "running" },
-      ...["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink"].map((reason) => ({ kind: "refused", reason })),
+      ...["work_mode_off", "runtime_unsupported", "sandbox_required_runtime_unsupported", "budget", "outbound_review_unavailable", "workspace", "shutting_down", "review_hook_disabled", "cli_unverified", "manager_answers_off", "mcp_unresolved", "sandbox_unavailable", "readback_unavailable", "launch_setting_mismatch", "mcp_set_mismatch", "mcp_launcher_unsafe", "network_policy_invalid", "workspace_not_repo_root", "workspace_is_home", "workspace_contains_trusted_config", "workspace_in_system_dir", "workspace_overlaps_session", "workspace_unavailable", "worktree_unsupported", "head_moved", "head_detached", "private_tmpdir_unusable", "ref_symlink", "mcp_unsupported_on_runtime", "runner_setup_mismatch", "outside_model_mode"].map((reason) => ({ kind: "refused", reason })),
       { kind: "queued", reason: "cap", position: 1, active: 6, type: "queued" },
       { kind: "sandbox_denial", tool_use_id: "tu-a", category: "network", case: "not_allowed", target: "blocked.example:443", client: null, command_name: "curl" },
       { kind: "sandbox_denial", tool_use_id: "tu-b", category: "network", case: "unsupported_client", target: "api.example:443", client: "go_tls", command_name: "gh" },
@@ -777,6 +778,263 @@ describe("task conversation", () => {
     expect(container.querySelectorAll('[data-feed-key="tool:tu1"]')).toHaveLength(1);
     expect(container.querySelector('[data-feed-key="tool:user-1:tool:tu1"]')).toBeNull();
     expect(container.querySelector('[data-feed-key="tool:tu1"]')?.textContent).toContain("完成");
+  });
+
+  it("keeps replying and polls history when reply stream disconnects while turn_state is running", async () => {
+    vi.useFakeTimers();
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Send a message, then stage a follow-up while the reply is streaming.
+    type("hello");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+    expect(sentId).toBeTruthy();
+
+    type("queued while running");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(input().value).toBe("");
+
+    // Server reports turn_state="running" on initial disconnect check, then completes with the saved reply.
+    api.fetchChatHistory
+      .mockResolvedValueOnce(idle([row(sentId, "user", "hello", "2026-11-25T00:00:00Z")], { turn_state: "running" }))
+      .mockResolvedValueOnce(idle([
+        row(sentId, "user", "hello", "2026-11-25T00:00:00Z"),
+        row(`${sentId}:reply`, "assistant", "recovered from db", "2026-11-25T00:00:02Z"),
+      ], { turn_state: "idle" }));
+
+    act(() => { replyDone?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Must remain replying, without STREAM_LOST notice or restoring draft prematurely.
+    expect(stopButton()).not.toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+    expect(input().value).toBe("");
+
+    // After 2.5s poll completes with persisted reply, replying ends, reply text is merged, and staged draft is released.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).toContain("recovered from db");
+    expect(container.textContent).not.toContain("回复流已断开");
+    expect(input().value).toBe("queued while running");
+    vi.useRealTimers();
+  });
+
+  it("cancels recovery polling on stopped event without reverting replying to true or showing STREAM_LOST", async () => {
+    vi.useFakeTimers();
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    type("stop me during recovery");
+    key("Enter");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    // Reply stream drops while server reports turn_state="running", entering 2.5s recovery polling.
+    api.fetchChatHistory.mockResolvedValueOnce(
+      idle([row(sentId, "user", "stop me during recovery", "2026-11-25T00:00:00Z")], { turn_state: "running" }),
+    );
+    act(() => { replyDone?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(stopButton()).not.toBeNull();
+
+    // Thread stream delivers a stopped event while recovery timer is armed.
+    api.fetchChatHistory.mockClear();
+    act(() => { threadEmit({ kind: "task.event", payload: { kind: "stopped", method: "control" } }); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+
+    // Advancing past the 2.5s recovery poll interval must NOT poll again or flip replying back on.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(api.fetchChatHistory).not.toHaveBeenCalled();
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+    vi.useRealTimers();
+  });
+
+  it("stops recovery cleanly without STREAM_LOST when polled history already records a stopped event for the turn", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    await say("abort cleanly");
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    api.fetchChatHistory.mockResolvedValueOnce(idle([
+      row(sentId, "user", "abort cleanly", "2026-11-25T00:00:00Z"),
+      row("ev-stop", "event", JSON.stringify({ kind: "stopped", method: "control" }), "2026-11-25T00:00:01Z"),
+    ], { turn_state: "idle" }));
+
+    act(() => { replyDone?.(); });
+    await flush();
+
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).not.toContain("回复流已断开");
+  });
+
+  it("restores staged draft on all three stop-recovery paths so follow-up text is never silently concatenated", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+
+    // Path 1: streamChatThread delivers task.event:stopped while a follow-up is staged.
+    await say("turn 1");
+    type("staged 1");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    act(() => { threadEmit({ kind: "task.event", payload: { kind: "stopped", method: "control" } }); });
+    await flush();
+    expect(input().value).toBe("staged 1");
+    expect(stopButton()).toBeNull();
+
+    // Path 2: reply stream delivers task.event:stopped and closes via onDone without answer.final.
+    type("turn 2");
+    key("Enter");
+    await flush();
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("turn 2");
+    type("staged 2");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    act(() => {
+      replyEmit({ kind: "task.event", payload: { kind: "stopped", method: "cancel" } });
+      replyDone?.();
+    });
+    await flush();
+    expect(input().value).toBe("staged 2");
+    expect(stopButton()).toBeNull();
+
+    // Path 3: pollRecovery discovers a stopped event in server history after stream drops.
+    type("turn 3");
+    key("Enter");
+    await flush();
+    const sentId3 = api.sendChat.mock.calls.at(-1)?.[2] as string;
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("turn 3");
+    type("staged 3");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+    api.fetchChatHistory.mockResolvedValueOnce(idle([
+      row(sentId3, "user", "turn 3", "2026-11-25T00:00:00Z"),
+      row("ev-stop-3", "event", JSON.stringify({ kind: "stopped", method: "control" }), "2026-11-25T00:00:01Z"),
+    ], { turn_state: "idle" }));
+    act(() => { replyDone?.(); });
+    await flush();
+    expect(input().value).toBe("staged 3");
+    expect(stopButton()).toBeNull();
+
+    // Clearing the restored draft and sending a fresh message must NOT prepend old staged text.
+    type("brand new turn");
+    key("Enter");
+    await flush();
+    expect(api.sendChat.mock.calls.at(-1)?.[0]).toBe("brand new turn");
+  });
+
+  it("shows STREAM_LOST and restores staged draft when reply stream disconnects and server is idle with no reply", async () => {
+    let replyDone: (() => void) | undefined;
+    api.streamChatReply.mockImplementation((_id: string, onEvent: Handler, onDone?: () => void) => {
+      replyEmit = onEvent;
+      replyDone = onDone;
+      return () => {};
+    });
+
+    await show(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />);
+    await say("hello");
+    const sentId = api.sendChat.mock.calls[0]?.[2] as string;
+
+    // Stage a follow-up message while replying.
+    type("follow up");
+    key("Enter");
+    await flush();
+    expect(input().value).toBe("");
+
+    api.fetchChatHistory.mockResolvedValueOnce(idle([row(sentId, "user", "hello", "2026-11-25T00:00:00Z")], { turn_state: "idle" }));
+    act(() => { replyDone?.(); });
+    await flush();
+
+    expect(stopButton()).toBeNull();
+    expect(container.textContent).toContain("回复流已断开，服务端可能仍在运行");
+    expect(input().value).toBe("follow up");
+  });
+
+  it("reconnects streamChatThread with exponential backoff, syncs missed history, and cleans up on unmount", async () => {
+    vi.useFakeTimers();
+    const threadDoneCallbacks: ((() => void) | undefined)[] = [];
+    const threadStops: ReturnType<typeof vi.fn>[] = [];
+    api.streamChatThread.mockImplementation((_session: string, onEvent: Handler, onDone?: () => void) => {
+      threadEmit = onEvent;
+      threadDoneCallbacks.push(onDone);
+      const stop = vi.fn();
+      threadStops.push(stop);
+      return stop;
+    });
+
+    await act(async () => { root.render(<TaskWorkConversation taskId="t1" task={taskOf("t1")} />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(1);
+    const initialHistoryCalls = api.fetchChatHistory.mock.calls.length;
+
+    // First disconnect -> retries after 1s and syncs history on reconnect.
+    api.fetchChatHistory.mockResolvedValue(idle([
+      row("missed-1", "assistant", "missed while offline", "2026-11-25T00:00:01Z"),
+    ]));
+    act(() => { threadDoneCallbacks[0]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(2);
+    expect(api.fetchChatHistory.mock.calls.length).toBeGreaterThan(initialHistoryCalls);
+    expect(container.textContent).toContain("missed while offline");
+
+    // Second disconnect without receiving events -> backs off to 2s.
+    act(() => { threadDoneCallbacks[1]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(3);
+
+    // Third disconnect -> backs off to 4s.
+    act(() => { threadDoneCallbacks[2]?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(4);
+
+    // Unmounting while a reconnect timer is pending cancels it cleanly and stops the stream.
+    act(() => { threadDoneCallbacks[3]?.(); });
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(api.streamChatThread).toHaveBeenCalledTimes(4);
+    expect(threadStops[3]).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
   });
 });
 

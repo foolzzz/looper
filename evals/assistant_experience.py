@@ -1073,7 +1073,9 @@ class Session:
             from evals.prompt_regression.dialogs import _turn_on
             _turn_on(database_url, 'manager.stable_context')
         started = time.monotonic()
-        runner.select_agent(api, agent=None, model=self.args.model)
+        spec = getattr(self.args, 'spec', None)
+        agent = runner.register_agent(api, spec)['name'] if spec else getattr(self.args, 'agent', None)
+        runner.select_agent(api, agent=agent, model=None if agent else self.args.model)
         if self.args.manager_model:
             from evals.prompt_regression.dialogs import _manager_profile
             _manager_profile(api, self.args.manager_model, self.args.manager_effort)
@@ -1562,9 +1564,13 @@ def table(run: dict[str, Any], base: dict[str, Any] | None) -> str:
     return '\n'.join(lines)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', default='sonnet')
+    parser.add_argument('--model', default='sonnet',
+                        help='Claude Code model for every role (ignored with --agent or --register-agent)')
+    parser.add_argument('--agent', help='every role runs this registered agent, by name, instead')
+    parser.add_argument('--register-agent', type=Path, metavar='SPEC.json',
+                        help='register an agent from SPEC.json (runtime, provider, model, agent) and run every role on it')
     parser.add_argument('--manager-model')
     parser.add_argument('--manager-effort')
     parser.add_argument('--reps', type=int, default=1)
@@ -1594,10 +1600,18 @@ def main() -> int:
                         help="turn manager.stable_context on in this run's database before the first message")
     parser.add_argument('--lanes', action='store_true',
                         help='enable Manager lanes only in this disposable run')
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.agent and args.register_agent:
+        parser.error('--agent and --register-agent cannot be combined')
+    args.spec = json.loads(args.register_agent.read_text(encoding='utf-8')) if args.register_agent else None
     if args.ack_max_ms <= 0 or args.first_reply_max_ms <= 0:
         parser.error('latency thresholds must be positive milliseconds')
-    if not args.fake and not args.claude:
+    if not args.fake and not args.claude and not args.agent and not args.register_agent:
         parser.error('real mode requires --claude pointing to a real Claude Code binary')
     if not args.pg_url or args.reps < 1 or args.jobs < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('a disposable --pg-url, positive --reps, --jobs and --timeout are required')
@@ -1693,7 +1707,9 @@ def main() -> int:
                 'skipped': sum(1 for r in members if r.get('skipped')),
                 'inconclusive': sum(1 for r in members if r.get('outcome') == 'inconclusive')}
     run = {'schema': SCHEMA, 'commit': runner._git()['commit'], 'date': datetime.now().astimezone().isoformat(),
-           'mode': 'fake' if args.fake else 'real', 'model': args.model, 'manager_model': args.manager_model,
+           'mode': 'fake' if args.fake else 'real', 'model': args.model,
+           'agent': args.agent or (args.spec.get('agent', {}).get('name') if args.spec else None),
+           'manager_model': args.manager_model,
            'manager_effort': args.manager_effort, 'reps': args.reps, 'session_routing': args.session_routing,
            'turn_context': args.turn_context, 'stable_context': args.stable_context, 'lanes': args.lanes,
            'cases': grouped, 'categories': categories_out,

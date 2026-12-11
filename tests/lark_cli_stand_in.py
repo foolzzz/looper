@@ -106,6 +106,41 @@ def deliver(target, message_id, chat):
                 "message": "API call failed: server time out error"}}}}), file=sys.stderr)
             sys.exit(4)
         answer({{"ok": True, "identity": "bot", "data": {{"message_id": message_id, "chat_id": chat}}}})
+if "--msg-type" in args and args[args.index("--msg-type") + 1] == "interactive" and args[:2] == ["im", "+messages-send"]:
+    # An interactive card: its content must be card JSON.
+    rest = dict(zip(args[4::2], args[5::2]))
+    target = rest.get("--chat-id") or rest.get("--user-id")
+    try:
+        assert json.loads(rest["--content"])["schema"] == "2.0"
+    except Exception:
+        refuse("--content: not a card")
+    with open({log!r}) as sent:
+        count = sum(1 for line in sent if "interactive" in line)
+    deliver(target, "om_c%04d" % count, rest.get("--chat-id") or "oc_dm")
+if "--msg-type" in args and args[args.index("--msg-type") + 1] == "interactive" and args[:2] == ["im", "+messages-reply"]:
+    rest = dict(zip(args[4::2], args[5::2]))
+    try:
+        assert json.loads(rest["--content"])["schema"] == "2.0"
+    except Exception:
+        refuse("--content: not a card")
+    deliver(rest["--message-id"], "om_cr%04d" % len(open({log!r}).readlines()), "oc_group")
+if args[:5] == ["im", "messages", "patch", "--as", "bot"] and args[5:6] == ["--params"] and args[7:8] == ["--data"]:
+    message_id = json.loads(args[6])["message_id"]
+    if message_id.endswith("gone"):
+        refuse("the message was recalled", api_code=230011)
+    json.loads(json.loads(args[8])["content"])
+    answer({{"ok": True, "identity": "bot", "data": {{}}}})
+if args[:3] == ["api", "GET", "/open-apis/im/v1/chats/oc_dm"] and args[3:] == ["--as", "bot"]:
+    answer({{"code": 0, "data": {{"chat_mode": "p2p"}}}})
+if args == ["event", "consume", "card.action.trigger", "--as", "bot"]:
+    # The card-press stream: the world's card events once (stdin EOF stops it first, as for messages).
+    import select
+    ready, _, _ = select.select([0], [], [], 0.2)
+    if ready and os.read(0, 1) == b"":
+        sys.exit(0)
+    for event in world.get("card_events", []):
+        print(event if isinstance(event, str) else json.dumps(event), flush=True)
+    sys.exit(0)
 if args[:4] == ["im", "+messages-send", "--as", "bot"]:
     rest = args[4:]
     if len(rest) != 4 or rest[0] not in ("--chat-id", "--user-id") or rest[2] not in ("--text", "--markdown"):
@@ -133,6 +168,12 @@ if args[:5] == ["im", "+messages-edit", "--as", "bot", "--message-id"] and len(a
     if args[5].endswith("gone"):
         refuse("the message was recalled or the bot did not send it")
     answer({{"ok": True, "identity": "bot", "data": {{"message_id": args[5]}}}})
+if args[:2] == ["api", "DELETE"] and args[2].startswith("/open-apis/im/v1/messages/") and args[3:] == ["--as", "bot"]:
+    from urllib.parse import unquote
+    message_id = unquote(args[2].rsplit("/", 1)[1])
+    if message_id.endswith("gone"):
+        refuse("the message was recalled or the bot did not send it", api_code=230011)
+    answer({{"ok": True, "identity": "bot", "data": {{}}}})
 if args[:4] == ["im", "+messages-resources-download", "--as", "bot"]:
     rest = dict(zip(args[4::2], args[5::2]))
     key, output = rest["--file-key"], rest["--output"]
@@ -254,6 +295,7 @@ WORLD: dict[str, Any] = {
         {"open_id": OPEN_ID, "localized_name": "Ada Lovelace", "email": "ada@example.test", "department": "R&D"},
         {"open_id": OTHER, "localized_name": "Alan Turing", "email": "alan@example.test", "department": "Ops"},
     ],
+    "card_events": [],
     "events": [
         {"type": "im.message.receive_v1", "chat_id": "oc_dm", "chat_type": "p2p", "message_id": "om_9",
          "message_type": "text", "sender_id": OPEN_ID, "sender_type": "user", "content": "status please"},

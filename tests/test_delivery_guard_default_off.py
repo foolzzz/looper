@@ -50,9 +50,9 @@ def test_disabled_guard_keeps_prompt_wire_input_and_command_bytes(monkeypatch, a
                for name, value in captured.items()}
     # Measured against the pre-wiring Manager on main, with the same synthetic fixture.
     assert digests == {
-        "prompt": "ba7610d5ac6b4b2de4051caa85deaf7d3151aaeb3acad2701cf3d4143dc0c868",
+        "prompt": "4129a281c7287eb91981296806a2dcc75f2ce92764fde7685c5f96f2edbaf54e",
         "wire": "8145e064476d655926851bdca3fc9fa871af6f177b9265b0e6ffd460299d3b48",
-        "command": "7edb2cf2ddfca62297eed3bb2831b8800c19478ef4c63ead868a3c480b1e8206",
+        "command": "f7393f13e7c80433aefc0343716a2cfad6b7723374b8a95336f36d56f2c82578",
     }
     assert answer["text"] == "Manager 出错，没能完成这次回复：Claude Code 没有返回内容"
     assert agent_db.start_record.await_count == agent_db.finish_record.await_count == 1

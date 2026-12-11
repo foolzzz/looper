@@ -685,3 +685,154 @@ def test_ready_command_keeps_output_out_of_the_resolution(monkeypatch: pytest.Mo
         assert OUTPUT_MARKER not in moved.await_args.kwargs["resolution"]
 
     asyncio.run(test())
+
+
+def _wait_row(tmp_path: Path, now: datetime, *, step_id: str, task_id: str):
+    from looper.agents.waits import WaitSpec
+
+    spec = WaitSpec("deployment ready", 3600, check=CommandCheck("true"), every_seconds=600)
+    return spec, {"step_id": step_id, "task_id": task_id, "step_key": "w1", "topic": spec.topic,
+                  "spec": spec.row(), "next_check_at": now, "due_at": now, "work_dir": str(tmp_path),
+                  "last_result": None}
+
+
+def test_host_gate_off_runs_a_wait_check_without_a_task_lookup(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    """Default off is byte-identical to a server without the gate: a wait check runs even when no database pool is
+    initialised, because the lane lookup (and the host slot) are skipped entirely."""
+    from looper.agents import host_admission
+    from looper.agents.host_admission import Mode
+
+    async def forbidden_get_task(task_id: str):
+        raise AssertionError("the gate is off: the wait check must not look up the task or touch a database pool")
+
+    async def test() -> None:
+        host_admission.reset_for_tests(Mode.OFF)
+        monkeypatch.setattr(wait_service.db_tasks, "get_task", forbidden_get_task)
+        monkeypatch.setattr(wait_service, "_commands_allowed", AsyncMock(return_value=True))
+        now = datetime.now(timezone.utc)
+        spec, row = _wait_row(tmp_path, now, step_id="step-off", task_id="task-off")
+        service = wait_service.WaitService(bus=None, has_planner=lambda _: False)
+        result, _output, error, _extra = await service._run_under_host_gate(
+            "task-off", "step-off", spec.check, row)
+        assert result is CheckResult.READY and error == ""
+
+    asyncio.run(test())
+
+
+def test_host_gate_observe_looks_up_the_lane_but_never_delays(monkeypatch: pytest.MonkeyPatch,
+                                                               tmp_path: Path) -> None:
+    """Positive control: only an enabled gate consults the task for its lane; observe mode still runs at once even
+    when every host signal says overloaded."""
+    from looper.agents import host_admission
+    from looper.agents.host_admission import Mode, Signals
+
+    async def test() -> None:
+        looked_up: list[str] = []
+
+        async def get_task(task_id: str):
+            looked_up.append(task_id)
+            return {"task_id": task_id, "schedule_id": None}
+
+        async def overloaded_reader():
+            return Signals(load_per_cpu=99.0, available_memory_ratio=0.01, fenced=False)
+
+        host_admission.reset_for_tests(Mode.OBSERVE, signal_reader=overloaded_reader)
+        try:
+            monkeypatch.setattr(wait_service.db_tasks, "get_task", get_task)
+            monkeypatch.setattr(wait_service, "_commands_allowed", AsyncMock(return_value=True))
+            now = datetime.now(timezone.utc)
+            spec, row = _wait_row(tmp_path, now, step_id="step-obs", task_id="task-obs")
+            service = wait_service.WaitService(bus=None, has_planner=lambda _: False)
+            result, _output, error, _extra = await service._run_under_host_gate(
+                "task-obs", "step-obs", spec.check, row)
+            assert looked_up == ["task-obs"]
+            assert result is CheckResult.READY and error == ""
+        finally:
+            host_admission.reset_for_tests(Mode.OFF)
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize(("ready_when", "payload", "expected_ready"), [
+    (ReadyWhen.CHECKS_FINISHED, _pr(statusCheckRollup=[{"__typename": "CheckRun", "status": "COMPLETED"}]), True),
+    (ReadyWhen.HEAD_CHANGED, _pr(state="MERGED"), True),
+    (ReadyWhen.HEAD_CHANGED, _pr(state="CLOSED"), True),
+    (ReadyWhen.HEAD_CHANGED, _pr(state="OPEN"), False),
+    (ReadyWhen.NEW_COMMENTS, _pr(state="OPEN", comments=[{"body": "existing"}]), False),
+])
+def test_first_github_poll_only_suppresses_delta_checks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ready_when: ReadyWhen, payload: dict[str, Any], expected_ready: bool,
+) -> None:
+    """State checks (checks_finished, merged/closed PRs) become ready on poll 1; delta checks record a baseline."""
+    from looper.agents.waits import WaitSpec
+
+    script, _ = _write_gh(tmp_path, json.dumps(payload).encode())
+    now = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
+    spec = WaitSpec("PR ready", 120, check=GithubPrCheck(REPO, NUMBER, ready_when), every_seconds=300)
+    row = {"step_id": "step-w1", "task_id": "task-a", "step_key": "w1", "topic": spec.topic,
+           "spec": spec.row(), "opened_at": now, "next_check_at": now, "due_at": now,
+           "deadline_at": now + timedelta(seconds=120), "work_dir": str(tmp_path),
+           "baseline": None, "last_result": None}
+
+    async def test() -> None:
+        recorded = AsyncMock(return_value=True)
+        moved = AsyncMock(return_value={"state": "ready"})
+        monkeypatch.setattr(wait_service.db_waits, "record_check", recorded)
+        monkeypatch.setattr(wait_service.db_waits, "move", moved)
+        service = wait_service.WaitService(bus=None, has_planner=lambda _: False, gh=str(script))
+        assert await service._run_wait(row, lambda: now) == int(expected_ready)
+        kwargs = recorded.await_args.kwargs
+        assert kwargs["baseline"] == {"head": "1a2b3c4", "comments": len(payload["comments"])}
+        if expected_ready:
+            assert kwargs["result"] == "ready"
+            assert moved.await_args.kwargs["to"] == "ready"
+        else:
+            assert kwargs["result"] == "not_ready"
+            assert kwargs["output"] == f"baseline: head 1a2b3c4, {len(payload['comments'])} comments"
+            moved.assert_not_awaited()
+
+    asyncio.run(test())
+
+
+def test_check_before_due_at_anchors_next_check_at_to_due_at(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Running a check before due_at must not push next_check_at past due_at into a false timeout."""
+    from looper.agents.waits import WaitLimits, WaitSpec, next_check_time
+
+    opened = datetime(2026, 10, 19, 12, 0, tzinfo=timezone.utc)
+    due_at = opened + timedelta(seconds=120)
+    deadline_at = opened + timedelta(seconds=180)
+    spec = WaitSpec("short command wait", 180, not_before_seconds=120, check=CommandCheck("true"), every_seconds=300)
+
+    # Pure scheduling helper: clamped to due_at before due_at, normal interval once at/after due_at.
+    assert next_check_time(spec, WaitLimits(), now=opened, due_at=due_at) == due_at
+    assert next_check_time(spec, WaitLimits(), now=due_at, due_at=due_at) == due_at + timedelta(seconds=300)
+    far_due = opened + timedelta(seconds=600)
+    assert next_check_time(spec, WaitLimits(), now=opened, due_at=far_due) == opened + timedelta(seconds=300)
+
+    row = {"step_id": "step-w1", "task_id": "task-a", "step_key": "w1", "topic": spec.topic,
+           "spec": spec.row(), "opened_at": opened, "next_check_at": opened, "due_at": due_at,
+           "deadline_at": deadline_at, "work_dir": str(tmp_path), "baseline": None, "last_result": None}
+
+    async def test() -> None:
+        recorded = AsyncMock(return_value=True)
+        moved = AsyncMock(return_value={"state": "ready"})
+        monkeypatch.setattr(wait_service, "_commands_allowed", AsyncMock(return_value=True))
+        monkeypatch.setattr(wait_service.db_waits, "record_check", recorded)
+        monkeypatch.setattr(wait_service.db_waits, "move", moved)
+        service = wait_service.WaitService(bus=None, has_planner=lambda _: False)
+
+        # Poll 1 at opened: check succeeds, still before due_at, next_check_at anchored to due_at.
+        assert await service._run_wait(row, lambda: opened) == 0
+        assert recorded.await_args.kwargs["next_check_at"] == due_at
+        moved.assert_not_awaited()
+
+        # Poll 2 at due_at: moves to ready before deadline_at (no false timeout).
+        row["next_check_at"] = recorded.await_args.kwargs["next_check_at"]
+        assert await service._run_wait(row, lambda: due_at) == 1
+        assert moved.await_args.kwargs["to"] == "ready"
+
+    asyncio.run(test())

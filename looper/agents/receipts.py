@@ -257,11 +257,49 @@ def _from_value(key: str, value: Any) -> tuple[str | None, str | None]:
     return (None, text) if key.endswith("_id") or key == "gate" else (text, None)
 
 
-def _text(value: Any) -> str | None:
-    """A name or id as one short plain line: whitespace and control characters merged, ``_NAME_CHARS`` at most."""
+def _one_line(value: Any, limit: int = _NAME_CHARS) -> str | None:
+    """A plain single line: whitespace and control characters merged, ``limit`` chars at most."""
     if not isinstance(value, (str, int)) or isinstance(value, bool):
         return None
     line = re.sub(r"\s+", " ", "".join(ch for ch in str(value) if ch.isprintable() or ch.isspace())).strip()
     if not line:
         return None
-    return line if len(line) <= _NAME_CHARS else line[:_NAME_CHARS - 1] + "…"
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def _text(value: Any) -> str | None:
+    """A name or id as one short plain line: whitespace and control characters merged, ``_NAME_CHARS`` at most."""
+    return _one_line(value, _NAME_CHARS)
+
+
+def group_confirmation_header(tool: str, arguments: Mapping[str, Any]) -> str:
+    """Stored action and target summary for a group confirmation prompt or receipt (never message text)."""
+    kind = kind_of(tool, arguments)
+    parts: list[str] = []
+    if kind is not None:
+        name, id_ = _subject(kind, arguments, None)
+        shown = name or id_
+        target = f"「{shown}」" if shown else ""
+        parts.append(f"操作：{kind.verb}{kind.noun}{target}")
+    else:
+        parts.append(f"操作：{tool}")
+    task_id = _text(arguments.get("task_id"))
+    if task_id and not any(task_id in part for part in parts):
+        parts.append(f"任务：{task_id}")
+    gate = _text(arguments.get("gate"))
+    if gate and not any(gate in part for part in parts):
+        parts.append(f"决策点：{gate}")
+    return "｜".join(parts)
+
+
+def group_confirmation_receipt(tool: str, arguments: Mapping[str, Any], impact: str,
+                               receipt: Receipt | None = None) -> str:
+    """Post-confirmation receipt line in a group: restates the stored confirmation state."""
+    header = group_confirmation_header(tool, arguments)
+    restated = _one_line(impact, 160)
+    body = f"{header}｜{restated}" if restated else header
+    if receipt is not None:
+        line = f"{render(receipt)}（已确认：{body}）"
+    else:
+        line = f"✅ 已执行确认操作（{body}）"
+    return line if len(line) <= LINE_CHARS else line[:LINE_CHARS - 1] + "…"

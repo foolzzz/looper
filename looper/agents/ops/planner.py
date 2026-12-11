@@ -134,6 +134,20 @@ steps.
 Give "reason" with every change: the task page shows it.
 """
 
+# How the Planner uses its advisor initialization tool: after ``TOOLS_GUIDE``, only while the project's advisor is on
+# and this task's advisor profile state is ``pending``.
+ADVISOR_INIT_GUIDE = """\
+This task's project has the advisor enabled and needs an advisor profile initialized before planning finishes:
+- looper_task_advisor_init: call with {} first to read the compatible advisor profiles (with per-million-token
+  prices; null means unknown, not free), per-consult and task budgets, the judge profile (deducted first from the
+  same consult budget; at least $0.10 must remain), and the suggested default. Then call it with "profile_id" from
+  that list (or null if none fits / none_compatible) and a required "reason". If the requirement or user names a
+  compatible profile on the list, choose it; otherwise pick one whose price fits the per-consult budget after the
+  judge round. Never invent an id; a user choice cannot be overwritten.
+Saving the plan without choosing a profile turns the advisor off for this task, and advise is refused
+until you or the user pick one. The suggested default is not used unless you choose it.
+"""
+
 # How the Planner uses its role tools: after ``TOOLS_GUIDE``, in a project that lets its Planners define roles.
 ROLES_GUIDE = """\
 This project also lets you define roles for your steps. Define each role with
@@ -191,6 +205,9 @@ class _Grant:
     in_turn: bool = False
     read_only: bool = False  # a memory closeout turn: list and run read tools only
     vault: VaultUsage = field(default_factory=VaultUsage)
+    last_advisor_rejected: tuple[str, tuple[str, ...]] | None = None
+    browser_allowed: bool = False
+    vision: bool = False
 
 
 @dataclass(frozen=True)
@@ -209,12 +226,19 @@ class PlannerOps:
         self._platform = platform
         self._url = url.rstrip("/")
         self._dashboard_url = dashboard_url
-        self._tools = {tool.name: tool for tool in ((*TOOLS, *ROLE_TOOLS) if tools is None else tools)}
+        self._tools = {tool.name: tool for tool in ((*TOOLS, *ROLE_TOOLS, *ADVISOR_INIT_TOOLS) if tools is None else tools)}
         self._grants: dict[str, _Grant] = {}  # a token's hash -> what it is good for
         # The tasks' agent rooms (``room.RoomService``); without them the Planner has no room tools.
         self.room: Any = None
         # The explorer tools (``ops.subagents.PlannerSubagents``); without them the Planner has none.
         self.subagents: Any = None
+
+    def last_advisor_rejected(self, task_id: str) -> tuple[str, tuple[str, ...]] | None:
+        """Last rejected ``(wanted_profile, reasons)`` from ``looper_task_advisor_init`` for ``task_id``, or None."""
+        for grant in self._grants.values():
+            if grant.task_id == task_id:
+                return grant.last_advisor_rejected
+        return None
 
     # --- Tokens ---
 
@@ -248,7 +272,16 @@ class PlannerOps:
 
     def revoke_task(self, task_id: str) -> None:
         """Every token of ``task_id``'s Planner stops working: its task is about to end."""
+        from . import optional_capabilities
+
         self._drop(task_id)
+        optional_capabilities.schedule_close_browser_session(f"planner:{task_id}")
+
+    def set_browser_access(self, token: str, *, allowed: bool, vision: bool = False) -> None:
+        """Record whether the Planner runtime holding ``token`` may use browser tools and vision."""
+        if (grant := self._grants.get(_digest(token))) is not None:
+            grant.browser_allowed = allowed
+            grant.vision = vision
 
     async def _task_open(self, task_id: str) -> bool:
         """Whether ``task_id`` has not ended, read now. An ended (or deleted) task's tokens stop working here,
@@ -297,8 +330,8 @@ class PlannerOps:
         return None
 
     @staticmethod
-    def _shown(grant: _Grant | None, tools: Sequence[Tool]) -> list[dict[str, Any]]:
-        if grant is not None and grant.read_only:
+    def _shown(grant: _Grant | None, tools: Sequence[Tool], *, researching: bool = False) -> list[dict[str, Any]]:
+        if researching or (grant is not None and grant.read_only):
             tools = [tool for tool in tools if tool.risk is Risk.READ]
         return [tool.listing() for tool in tools]
 
@@ -306,19 +339,32 @@ class PlannerOps:
 
     async def listing(self, header: str | None = None) -> list[dict[str, Any]]:
         """The tools of the Planner whose token ``header`` carries: the role tools only where its project lets it
-        define roles."""
+        define roles, and ``looper_task_advisor_init`` only while the project's advisor is on and the task's advisor
+        profile state is ``pending``."""
         grant = self._grant(header)
+        researching = grant is not None and await _research_task(grant.task_id)
         roles_on = grant is not None and await _roles_on(grant.task_id)
+        advisor_init_on = grant is not None and await _advisor_init_on(grant.task_id)
         tools = self._shown(grant, [tool for tool in self._tools.values()
-                                    if roles_on or tool.name not in _ROLE_TOOL_NAMES])
+                                    if (roles_on or tool.name not in _ROLE_TOOL_NAMES)
+                                    and (advisor_init_on or tool.name not in _ADVISOR_INIT_TOOL_NAMES)],
+                            researching=researching)
         if grant is not None and self.room is not None and await self.room.enabled(grant.task_id):
-            tools += self._shown(grant, room_tools_for(MemberKind.PLANNER))
+            tools += self._shown(grant, room_tools_for(MemberKind.PLANNER), researching=researching)
         if grant is not None:
             config, _ = await vault.for_task(grant.task_id)
             if config is not None:
-                tools += self._shown(grant, vault_ops.tools_for(config))
+                tools += self._shown(grant, vault_ops.tools_for(config), researching=researching)
             if self.subagents is not None and await _subagents_on(grant.task_id):
-                tools += self._shown(grant, subagent_ops.TOOLS)
+                tools += self._shown(grant, subagent_ops.TOOLS, researching=researching)
+            from . import optional_capabilities
+
+            if (
+                grant.browser_allowed
+                and optional_capabilities.browser_v1_enabled()
+                and await optional_capabilities.task_browser_allowed(grant.task_id)
+            ):
+                tools += [tool.listing() for tool in optional_capabilities.task_browser_tools_for("planner")]
         return tools
 
     async def retry_safety(self, header: str | None) -> dict[str, str] | None:
@@ -338,6 +384,10 @@ class PlannerOps:
         task_id = grant.task_id
         if not await self._task_open(task_id):  # every tool, the room's, the vault's and the explorers' included
             return _error(ErrorCode.FORBIDDEN, f"task {task_id} has ended: its Planner's tools no longer work")
+        if await _research_task(task_id) and (risk := self._risk(name)) is not None and risk is not Risk.READ:
+            from .. import research
+
+            return _error(ErrorCode.FORBIDDEN, research.WRITE_REFUSAL)
         if grant.read_only and (risk := self._risk(name)) is not None and risk is not Risk.READ:
             return _error(ErrorCode.FORBIDDEN, "this turn proposes memories for the operator to confirm; it does "
                                                "not write")
@@ -347,6 +397,33 @@ class PlannerOps:
             return await self._vault_call(grant, name, raw)
         if name in subagent_ops.TOOL_NAMES and self.subagents is not None:
             return await self._subagent_call(grant, name, raw, call_id)
+        from . import optional_capabilities
+
+        if optional_capabilities.is_browser_tool(name):
+            if not grant.browser_allowed:
+                return _error(
+                    ErrorCode.FORBIDDEN,
+                    "This Planner runtime does not support browser path-deny isolation.",
+                )
+            try:
+                runtime_root = getattr(self._platform, "runtime_root", None)
+                result = await optional_capabilities.run_task_browser_tool(
+                    task_id=task_id,
+                    owner_key=f"planner:{task_id}",
+                    role="planner",
+                    name=name,
+                    raw_arguments=raw,
+                    read_only=True,
+                    supports_vision=grant.vision,
+                    runtime_root=runtime_root,
+                )
+            except OpError as exc:
+                return _error(exc.code, str(exc))
+            except Exception as exc:
+                logger.exception("task %s: the Planner's call of %s failed", task_id, name)
+                return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); try "
+                                                     "again later")
+            return {"status": "ok", "result": json.loads(json.dumps(result, ensure_ascii=False, default=str))}
         tool = self._tools.get(name)
         if tool is None:
             manager = name in {t.name for t in MANAGER_TOOLS}
@@ -366,10 +443,25 @@ class PlannerOps:
                 raise OpError(ErrorCode.NEEDS_USER_TURN, "Looper changes things only in a turn it sent you, not in a "
                                                          "turn you run on your own; do it in your next turn")
             result = await tool.run(PlannerCall(task_id, arguments, self._platform, self._dashboard_url))
+            if tool.name == "looper_task_advisor_init" and "profile_id" in arguments:
+                grant.last_advisor_rejected = None
         except OpError as exc:
+            from ..mode_selection import OutsideModelMode
+
+            if (tool.name == "looper_task_advisor_init" and isinstance(raw, Mapping)
+                    and raw.get("profile_id") is not None and exc.details):
+                rejected_reasons = exc.details.get("reasons")
+                if not rejected_reasons and isinstance(exc, OutsideModelMode) and exc.details.get("reason"):
+                    rejected_reasons = [str(exc.details["reason"])]
+                if rejected_reasons:
+                    grant.last_advisor_rejected = (str(raw.get("profile_id")), tuple(rejected_reasons))
             if tool.risk is not Risk.READ:
                 await _activity(task_id, f"Planner's {name} refused ({exc.code.value}): {exc}")
-            return _error(exc.code, str(exc))
+            answer = _error(exc.code, str(exc), None if isinstance(exc, OutsideModelMode) else exc.details)
+            if isinstance(exc, OutsideModelMode):
+                answer["error"].update(reason=exc.details["reason"],
+                                       allowed_profile_ids=exc.details["allowed_profile_ids"])
+            return answer
         except Exception as exc:
             logger.exception("task %s: the Planner's call of %s failed", task_id, name)
             return _error(ErrorCode.UNAVAILABLE, f"Looper could not do it now ({type(exc).__name__}: {exc}); try "
@@ -443,10 +535,14 @@ class PlannerOps:
         """How the Planner uses its tools, for its system prompt."""
         return TOOLS_GUIDE
 
-    def guide_for(self, *, roles: bool, room: bool = False, vault: str = "", subagents: bool = False) -> str:
-        """How the Planner uses its tools, with the role tools where its project lets it define roles, and the room's
-        where its project has the agent room on, followed by its knowledge vault guide."""
+    def guide_for(self, *, roles: bool, room: bool = False, vault: str = "", subagents: bool = False,
+                  advisor_init: bool = False) -> str:
+        """How the Planner uses its tools, with the role tools where its project lets it define roles, advisor
+        initialization while the task is awaiting it, the room's where its project has the agent room on, followed
+        by its knowledge vault guide."""
         guide = f"{TOOLS_GUIDE}\n{ROLES_GUIDE}" if roles else TOOLS_GUIDE
+        if advisor_init:
+            guide = f"{guide}\n{ADVISOR_INIT_GUIDE}"
         if room and self.room is not None:
             guide = f"{guide}\n{PLANNER_ROOM_GUIDE}"
         if subagents and self.subagents is not None:
@@ -458,8 +554,11 @@ class PlannerOps:
         return await library_with_server(library, runtime_root, server_config(self._url, token), who="a Planner")
 
 
-def _error(code: ErrorCode, message: str) -> dict[str, Any]:
-    return {"status": "error", "error": {"code": code.value, "message": message}}
+def _error(code: ErrorCode, message: str, details: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"code": code.value, "message": message}
+    if details:
+        payload["details"] = dict(details)
+    return {"status": "error", "error": payload}
 
 
 async def _activity(task_id: str, summary: str) -> None:
@@ -473,7 +572,14 @@ async def _activity(task_id: str, summary: str) -> None:
 async def _execution(task: Mapping[str, Any]) -> ProjectExecution:
     """The execution settings of ``task``'s project, read now."""
     project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
-    return ProjectExecution.from_row(project)
+    return ProjectExecution.for_task(project, task)
+
+
+async def _research_task(task_id: str) -> bool:
+    """Whether ``task_id`` is a research task, read now. Its platform tools then only read."""
+    from .. import research
+
+    return research.is_research(await db_tasks.get_task(task_id))
 
 
 async def _roles_on(task_id: str) -> bool:
@@ -486,6 +592,54 @@ async def _subagents_on(task_id: str) -> bool:
     """Whether task ``task_id``'s project has platform sub-agents on, read now."""
     task = await db_tasks.get_task(task_id)
     return task is not None and (await _execution(task)).subagents_on
+
+
+async def _advisor_init_on(task_id: str) -> bool:
+    """Whether ``looper_task_advisor_init`` is listed for ``task_id``: project advisor on AND state is ``pending``."""
+    from ..advisor_profile import AdvisorProfileState
+
+    task = await db_tasks.get_task(task_id)
+    if task is None or task.get("advisor_profile_state") != AdvisorProfileState.PENDING.value:
+        return False
+    return (await _execution(task)).advisor_on
+
+
+async def _advisor_init(call: PlannerCall) -> dict[str, Any]:
+    """Read compatible advisor profiles or initialize the task's advisor profile (``looper_task_advisor_init``)."""
+    from ..advisor_profile import (
+        AdvisorProfileCaller, AdvisorProfileState, planner_advisor_init_read, set_task_advisor_profile,
+    )
+
+    task = await _task(call.task_id)
+    project = await db_projects.get_project(task["project_id"]) if task.get("project_id") else None
+    if not ProjectExecution.from_row(project).advisor_on:
+        raise OpError(ErrorCode.FORBIDDEN, "this task's project has the advisor turned off")
+    if "profile_id" not in call.arguments:
+        state = task.get("advisor_profile_state")
+        if state == AdvisorProfileState.USER.value:
+            from ...db import profile_registry as db_profiles
+
+            row = await db_profiles.get_profile(task["advisor_profile_id"]) if task.get("advisor_profile_id") else None
+            chosen = row["name"] if row else (task.get("advisor_profile_id") or "a user profile")
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"the user chose {chosen} for this task's advisor; their choice stands over yours",
+                          details={"reason": "user_pinned"})
+        if state != AdvisorProfileState.PENDING.value:
+            raise OpError(ErrorCode.FORBIDDEN,
+                          f"this task's advisor profile is already {state or 'legacy'} and does not await initialization",
+                          details={"reason": "not_pending"})
+        return await planner_advisor_init_read(task, project)
+    result = await set_task_advisor_profile(
+        call.task_id,
+        caller=AdvisorProfileCaller.PLANNER,
+        profile_id=call.arguments.get("profile_id"),
+        reason=call.arguments.get("reason") or "",
+    )
+    if result["state"] == AdvisorProfileState.PLANNER.value:
+        await _activity(call.task_id, f"Planner initialized advisor profile: {result['name']}. Reason: {result['reason']}")
+    else:
+        await _activity(call.task_id, f"Planner declined advisor for this task. Reason: {result['reason']}")
+    return result
 
 
 async def _task(task_id: str) -> dict[str, Any]:
@@ -590,6 +744,9 @@ async def _profile_set(call: PlannerCall) -> dict[str, Any]:
         if profile is None:
             raise OpError(ErrorCode.FORBIDDEN, f"{wanted!r} is {NOT_ALLOWED[restricted]}; "
                                                f"you may choose: {', '.join(p['name'] for p in allowed) or 'none'}")
+        from ..mode_selection import ChoiceSource, check_choice
+
+        await check_choice(role.value, profile["id"], ChoiceSource.PLANNER, task_id=call.task_id)
         try:
             await check_selection(profile["id"], [role.value])
             if role is AgentType.WORKER:
@@ -847,6 +1004,10 @@ async def _role_set(call: PlannerCall) -> dict[str, Any]:
             dropped = (f" The template's profile {template['profile_name']} is not on the project's list any more: the "
                        "role runs what the built-in role would.")
     profile_id = profile["id"] if profile is not None else None
+    if profile_id is not None:
+        from ..mode_selection import ChoiceSource, check_choice
+
+        await check_choice(kind.agent.value, profile_id, ChoiceSource.ROLE, task_id=call.task_id)
     if "items" in arguments:
         try:
             items = await check_items(project_id, arguments["items"])
@@ -1001,3 +1162,26 @@ ROLE_TOOLS: tuple[Tool, ...] = (
     ),
 )
 _ROLE_TOOL_NAMES = frozenset(tool.name for tool in ROLE_TOOLS)
+
+# Listed and run only while the task's project has ``advisor`` on AND the task's advisor profile is ``pending``.
+ADVISOR_INIT_TOOLS: tuple[Tool, ...] = (
+    Tool(
+        name="looper_task_advisor_init",
+        description="Initialize this task's advisor Agent Profile from the compatible profiles allowed by the project. "
+                    "Call with {} first to inspect compatible profiles, per-million-token prices (null means unknown, "
+                    "not free), consult budgets, the judge profile (deducted first; at least $0.10 must remain), and "
+                    "the suggested default. Then call with profile_id (from the returned list, or null to decline) and "
+                    "required reason. Saving the plan without choosing a profile turns the advisor off for this task; "
+                    "the suggested default is not used unless you choose it. Cannot overwrite a user-chosen advisor "
+                    "profile or change Planner/Worker/Reviewer.",
+        schema={"type": "object", "additionalProperties": False, "properties": {
+            "profile_id": {"type": ["string", "null"], "minLength": 1,
+                           "description": "A compatible profile's id or name from this tool's list, or null to "
+                                          "decline the advisor for this task. Omit to read the compatible list first."},
+            "reason": _REASON,
+            "task_id": _TASK_ID,
+        }},
+        risk=Risk.WRITE, run=_advisor_init,
+    ),
+)
+_ADVISOR_INIT_TOOL_NAMES = frozenset(tool.name for tool in ADVISOR_INIT_TOOLS)

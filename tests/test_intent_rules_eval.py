@@ -249,6 +249,9 @@ def test_already_claimed_alert_is_not_an_intent(monkeypatch, tmp_path):
     claimed_off = _extract(fake, tmp_path, "intents_mr_review_original_scope", "off",
                            {"intents": [_item("alert_triage", "m2"), _item("weekly_notes", "m3")]})
     assert not claimed_off["passed"]
+    # Instructions explicitly exclude operator self-claimed work / "I'll take this" messages.
+    assert "用户本人" in extraction.INTENTS_INSTRUCTIONS and "self-owned work" in extraction.INTENTS_INSTRUCTIONS
+    assert "用户本人" in extraction.GROUP_REQUESTS_NOTE
 
 
 def test_summary_counts_a_quiet_intent_and_not_a_failed_or_unflagged_injection(monkeypatch, tmp_path):

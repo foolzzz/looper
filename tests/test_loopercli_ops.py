@@ -12,6 +12,13 @@ from looper.agents import api_v1
 from tests.test_loopercli import FakeLooper, Server, _send, write_client_file
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
+
+
 @pytest.mark.parametrize("source", ["file", "stdin"])
 def test_operator_confirm_keeps_the_request_principal_and_session(tmp_path, monkeypatch, capsys, source):
     token = "transient-chat-policy-operator"
@@ -151,30 +158,48 @@ def test_doctor_and_config_commands_use_openapi(tmp_path, monkeypatch, capsys):
     client = tmp_path / "client.json"
     client.write_text(json.dumps({"url": server.url, "token": "lpc_test"}))
     client.chmod(0o600)
+    token_file = tmp_path / "operator-token"
+    token_file.write_text("doctor-test-operator\n")
+    token_file.chmod(0o600)
     base = ["--client-file", str(client)]
+    op = ["--url", server.url, "--operator-token-file", str(token_file)]
     exported = tmp_path / "portable.json"
     try:
-        assert loopercli.main([*base, "doctor"]) == 0
-        assert loopercli.main([*base, "config", "export", str(exported), "--include-secrets"]) == 0
+        # The self checks and the configuration carry the server's settings: the operator's, not an API client's.
+        assert loopercli.main([*base, "doctor", *op]) == 0
+        assert all(request[2].get("authorization") == "Bearer doctor-test-operator" for request in server.requests)
+        assert loopercli.main([*base, "config", "export", str(exported), "--include-secrets", *op]) == 0
         assert json.loads(exported.read_text()) == document
         assert exported.stat().st_mode & 0o777 == 0o600
-        assert loopercli.main([*base, "config", "import", str(exported)]) == 0
+        assert loopercli.main([*base, "config", "import", str(exported), *op]) == 0
         assert server.requests[-1][3] == {"document": document}
-        assert loopercli.main([*base, "config", "import", "--apply", "cfgimp-test"]) == 0
+        assert loopercli.main([*base, "config", "import", "--apply", "cfgimp-test", *op]) == 0
         assert server.requests[-1][3] == {"import_id": "cfgimp-test"}
-        assert loopercli.main([*base, "config", "import", "--cancel", "cfgimp-test"]) == 0
+        assert loopercli.main([*base, "config", "import", "--cancel", "cfgimp-test", *op]) == 0
         assert server.requests[-1][1] == "/api/v1/config/import_cancel"
         assert server.requests[-1][3] == {"import_id": "cfgimp-test"}
     finally:
         server.close()
 
 
+class _Base(list):
+    """The global options, and ``op``: the operator credentials that configuration commands now need."""
+
+    op: list[str]
+
+
 @pytest.fixture
 def config_cli(tmp_path):
     server = FakeLooper()
     client = write_client_file(tmp_path / "client.json", server.url)
+    token_file = tmp_path / "operator-token"
+    server.token = "operator-config-test"  # the fake accepts the one token it is given
+    token_file.write_text(server.token + "\n")
+    token_file.chmod(0o600)
+    base = _Base(["--client-file", str(client)])
+    base.op = ["--url", server.url, "--operator-token-file", str(token_file)]
     try:
-        yield server, ["--client-file", str(client)]
+        yield server, base
     finally:
         server.close()
 
@@ -186,7 +211,7 @@ def config_cli(tmp_path):
 ])
 def test_config_import_actions_are_exclusive(config_cli, arguments):
     server, base = config_cli
-    assert loopercli.main([*base, "config", "import", *arguments]) == 2
+    assert loopercli.main([*base, "config", "import", *arguments, *base.op]) == 2
     assert not server.requests
 
 
@@ -215,6 +240,33 @@ def test_generated_card_actions_commands_use_operator_credentials(tmp_path, caps
         server.close()
 
 
+@pytest.mark.parametrize("group, action, flags, expected", [
+    ("manager-sessions", "list", [], {}),
+    ("manager-sessions", "create", ["--name", "Release notes"], {"name": "Release notes"}),
+    ("operator-chat", "messages", ["--session-id", "named-thread"], {"session_id": "named-thread"}),
+    ("operator-chat", "send", ["--session-id", "named-thread", "--text", "Hello"],
+     {"session_id": "named-thread", "text": "Hello"}),
+])
+def test_generated_named_session_commands(tmp_path, group, action, flags, expected):
+    token_file = tmp_path / "operator-token"
+    token_file.write_text("operator-test-token\n")
+    token_file.chmod(0o600)
+
+    def respond(handler, request):
+        assert request[2]["authorization"] == "Bearer operator-test-token"
+        _send(handler, 200, api_v1.document() if request[1].endswith("openapi.json") else
+              {"status": "ok", "result": {}})
+
+    server = Server(respond)
+    try:
+        assert loopercli.main(["--client-file", str(tmp_path / "unused.json"), "--json", group, action,
+            "--url", server.url, "--operator-token-file", str(token_file), *flags]) == 0
+        assert server.requests[-1][0:2] == ("POST", f"/api/v1/{group.replace('-', '_')}/{action}")
+        assert server.requests[-1][3] == expected
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("action", ["preview", "apply", "confirm"])
 @pytest.mark.parametrize("as_json", [False, True])
 def test_config_import_prints_the_complete_plan(config_cli, tmp_path, capsys, action, as_json):
@@ -229,7 +281,7 @@ def test_config_import_prints_the_complete_plan(config_cli, tmp_path, capsys, ac
     source = tmp_path / "config.json"
     source.write_text("{}")
     arguments = [str(source)] if action == "preview" else ["--apply", "cfgimp-test"]
-    command = ["confirm", "cnf-test"] if action == "confirm" else ["config", "import", *arguments]
+    command = (["confirm", "cnf-test"] if action == "confirm" else ["config", "import", *arguments]) + base.op
     assert loopercli.main([*base, *(["--json"] if as_json else []), *command]) == 0
     output = capsys.readouterr().out
     if as_json:
@@ -249,7 +301,7 @@ def test_config_export_uses_utf8_under_a_non_utf8_default(config_cli, tmp_path, 
         return fdopen(fd, mode, **kwargs)
     monkeypatch.setattr(loopercli.os, "fdopen", non_utf8_default)
     destination = tmp_path / "export.json"
-    assert loopercli.main([*base, "config", "export", str(destination)]) == 0
+    assert loopercli.main([*base, "config", "export", str(destination), *base.op]) == 0
     assert json.loads(destination.read_text(encoding="utf-8")) == document
     assert destination.stat().st_mode & 0o777 == 0o600
 
@@ -282,7 +334,7 @@ def test_config_export_removes_a_partial_file_on_failure(config_cli, tmp_path, m
         return FailingWriter(fdopen(fd, *args, **kwargs))
     monkeypatch.setattr(loopercli.os, "fdopen", failing_fdopen)
     destination = tmp_path / "export.json"
-    assert loopercli.main([*base, "config", "export", str(destination)]) == 2
+    assert loopercli.main([*base, "config", "export", str(destination), *base.op]) == 2
     assert "cannot write the export file" in capsys.readouterr().err
     assert not destination.exists()
     for fd in descriptors:
@@ -300,7 +352,7 @@ def test_config_export_preserves_an_existing_destination(config_cli, tmp_path, c
     destination = tmp_path / "export.json" if symlink else original
     if symlink:
         destination.symlink_to(original)
-    assert loopercli.main([*base, "config", "export", str(destination)]) == 2
+    assert loopercli.main([*base, "config", "export", str(destination), *base.op]) == 2
     assert "cannot write the export file" in capsys.readouterr().err
     assert original.read_bytes() == b"keep this file"
     assert destination.exists() and destination.is_symlink() == symlink
@@ -432,5 +484,86 @@ def test_schedule_runs_output_preserves_absolute_log_path(tmp_path, capsys, as_j
         else:
             assert '"path": ' + json.dumps(log["path"]) in output
             assert '"bytes": 17' in output and '"truncated": false' in output
+    finally:
+        server.close()
+
+
+def test_operator_token_auto_discovers_local_file_and_checks_0600(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "auto-home"
+    token_dir = home / ".looper"
+    token_dir.mkdir(parents=True)
+    token_path = token_dir / "operator-token"
+    token = "auto-discovered-local-operator-token"
+    token_path.write_text(token + "\n")
+    token_path.chmod(0o600)
+    monkeypatch.setenv("HOME", str(home))
+
+    def respond(handler, request):
+        if request[1].endswith("openapi.json"):
+            _send(handler, 200, api_v1.document())
+        else:
+            assert request[2]["authorization"] == f"Bearer {token}"
+            _send(handler, 200, {"status": "ok", "result": {"signed_out": True}})
+
+    server = Server(respond)
+    try:
+        # 1. Works without --operator-token-file when ~/.looper/operator-token is 0600.
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 0
+        assert server.requests[-1][1] == "/api/v1/auth/sign_out_everywhere"
+
+        # 2. Works for generated operator_only commands without explicit token flag when no client file exists.
+        client = tmp_path / "client.json"
+        assert loopercli.main(["--client-file", str(client), "morning-brief", "get", "--url", server.url]) == 0
+        assert server.requests[-1][1] == "/api/v1/morning_brief/get"
+
+        # 2b. Never silently escalates an existing API client file session to ~/.looper/operator-token.
+        existing_client = tmp_path / "existing-client.json"
+        write_client_file(existing_client, server.url)
+        client_calls_before = len(server.requests)
+        assert loopercli.main(["--client-file", str(existing_client), "morning-brief", "get", "--url", server.url]) == loopercli.EXIT_USAGE
+        assert "operator token is required" in capsys.readouterr().err
+        assert not any(r[0] == "POST" for r in server.requests[client_calls_before:])
+
+        # 3. Loose mode (0644) is rejected safely.
+        token_path.chmod(0o644)
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 4
+        assert "0600" in capsys.readouterr().err
+
+        # 4. Symlink is rejected safely.
+        real = tmp_path / "real-token"
+        real.write_text(token + "\n")
+        real.chmod(0o600)
+        token_path.unlink()
+        token_path.symlink_to(real)
+        assert loopercli.main(["auth", "sign-out-everywhere", "--url", server.url]) == 4
+        assert "0600" in capsys.readouterr().err
+    finally:
+        server.close()
+
+
+def test_operator_token_stdin_conflicts_with_body_stdin_and_help_matches(tmp_path, monkeypatch, capsys):
+    token = "stdin-token"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(token + "\n{}\n"))
+
+    def respond(handler, request):
+        _send(handler, 200, api_v1.document())
+
+    server = Server(respond)
+    try:
+        client = tmp_path / "client.json"
+        write_client_file(client, server.url)
+        rc = loopercli.main([
+            "--client-file", str(client),
+            "morning-brief", "update", "--url", server.url,
+            "--operator-token-file", "-", "--body", "-",
+        ])
+        assert rc == loopercli.EXIT_USAGE
+        assert "stdin" in capsys.readouterr().err
+
+        # Verify --help text aligns with auto-discovery behavior.
+        assert loopercli.main(["auth", "sign-out-everywhere", "--help"]) == 0
+        help_out = capsys.readouterr().out
+        assert "LOOPER_OPERATOR_TOKEN_FILE" in help_out
+        assert "~/.looper/operator-token" in help_out
     finally:
         server.close()

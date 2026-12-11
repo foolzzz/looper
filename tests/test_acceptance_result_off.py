@@ -31,6 +31,7 @@ CHANNELS = {
 async def published(tmp_path, monkeypatch, ending, saved_checks=False):
     """Run the real Planner ending, isolating persistence and model closeout only."""
     agent = planner.PlannerAgent(task_id="task-fixture", runtime_root=tmp_path)
+    agent._run_no = 1
     agent._bus = SimpleNamespace(publish=AsyncMock())
     agent._save = AsyncMock()
     agent._activity = AsyncMock()
@@ -38,6 +39,7 @@ async def published(tmp_path, monkeypatch, ending, saved_checks=False):
     agent._vault_closeout = AsyncMock()
     agent._process_record = AsyncMock(return_value=None)
     monkeypatch.setattr(planner, "update_task_phase", AsyncMock())
+    monkeypatch.setattr(planner, "settle_completion", AsyncMock(return_value=True))
     monkeypatch.setattr(step_check_runs, "list_runs", AsyncMock(return_value=[]))
     steps = [planner.PlanStep(
         f"step-{number}", number, f"Create report part {number}.", key=f"s{number}",
@@ -91,6 +93,8 @@ def test_off_planner_summary_is_frozen(tmp_path, monkeypatch, ending, saved_chec
 @pytest.mark.parametrize("ending", ["completed", "failed"])
 def test_off_planner_payload_keys_are_frozen(tmp_path, monkeypatch, ending, saved_checks):
     payload = asyncio.run(published(tmp_path, monkeypatch, ending, saved_checks))
+    if ending == "completed":
+        assert payload.pop("run_no") == 1
     assert sorted(payload) == frozen()["planner"][ending]["keys"]
     assert "acceptance" not in payload
 

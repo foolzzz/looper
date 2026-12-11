@@ -1,29 +1,32 @@
 """Every DSH role uses the SDK runner pool unless the ops file sets cli."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 import functools
 import hashlib
 import json
 import logging
 from pathlib import Path
-import re
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
 
 from ... import child_env
 from ..agent_settings import AgentType
+from ..turn_request_cap import DEFAULT_REQUEST_CAP, MAX_TURNS_LIMIT
 from ..chat_scopes import LaunchMode
 from ..library import ItemKind
 from ..profile_registry import RegistryError
-from . import ADAPTERS, ApiProtocol, PromptBlock, RoomPush, RuntimeUnsupported, instructions, runtime_prompt_text
+from . import (ADAPTERS, ApiProtocol, PromptBlock, ResultShape, RoomPush, RuntimeUnsupported, instructions,
+               runtime_prompt_text)
 from . import dsh
 from .api.adapter import KEY_ENV
 from .channel import Fork
 from .dsh import DshRuntime
 from .runner import dsh_command
 from .runner.channel import RunnerChannel
+from .runner.node_probe import NodeProbe, NodeProbeStatus, probe_node
 from .runner.session import Descriptor, RunnerSession
 from .runner.supervisor import RunnerSupervisor
 
@@ -33,11 +36,11 @@ if TYPE_CHECKING:
     from .runner.turn import TurnLimits
 
 logger = logging.getLogger(__name__)
-_RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER)
+_RESIDENT_ROLES = (AgentType.MANAGER, AgentType.PLANNER, AgentType.TASK_MANAGER)
 _ROLES = (*_RESIDENT_ROLES, AgentType.WORKER, AgentType.REVIEWER)
 READ_ONLY_TOOLS = ("read", "glob", "grep")
 RUN_TOOLS = (*READ_ONLY_TOOLS, "write", "edit", "bash")
-RUN_MAX_REQUESTS = 1000
+RUN_MAX_REQUESTS = DEFAULT_REQUEST_CAP
 
 
 @functools.cache
@@ -57,9 +60,12 @@ _DSH_VERSION = "0.2.2-rc.5"
 
 
 def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None = None) -> str:
-    # A routed session reads no file of the machine: no project instruction file reaches its prompt.
+    # A routed session reads no file of the machine: no project instruction file reaches its prompt. The task Manager's
+    # own brief carries the work directory's instruction files fenced as untrusted content, so the unfenced copy that
+    # would sit beside it is left out (its role is the flag).
     project = (instructions.injected_section(launch.runtime.instruction_files(cwd), launch.runtime.label, cwd)
-               if cwd is not None and not launch.platform_tools_only else "")
+               if cwd is not None and not launch.platform_tools_only and launch.role is not AgentType.TASK_MANAGER
+               else "")
     notes = dsh.runtime_notes()
     if not launch.consult:
         notes += "\n- Looper's platform tools are named looper_* (for example looper_tasks)."
@@ -69,16 +75,25 @@ def _prompt_text(looper_prompt: str, launch: Launch, *, cwd: str | Path | None =
 class DshRunnerRuntime(DshRuntime):
     room_push = RoomPush.RUNNER
     hosts_runs = platform_tools_in_process = can_interrupt = True
+    tool_run_command = False
+    explorer_run_command = True
     isolation_id = "dsh-runner/v1"
+    caps_turn_requests = True
+    reports_request_context = True
     # A routed Manager session (``Access.PLATFORM_TOOLS``) runs with no built-in tool: see ``_descriptor``.
     launch_modes = frozenset({LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL})
+    # Only the runner path serves a task's own Manager session (resident, in-process task tools, roots checked at
+    # startup); the CLI path (``DshRuntime``) neither declares the result shape nor the launch.
+    result_shapes = DshRuntime.result_shapes | {ResultShape.TASK_MANAGER_TURNS}
+    task_manager_launch = True
+    can_side_run = True
 
     def __init__(self, supervisor: RunnerSupervisor | None, *, dsh: Path | None,
                  unavailable: str | None = None):
         self.supervisor, self.dsh, self.unavailable = supervisor, dsh, unavailable
 
     def environment(self, launch: Launch) -> dict[str, str]:
-        # A tool-less launch is the CLI path's, whichever role it is for: the runner pool hosts tool-bearing runs.
+        # A tool-less launch keeps the CLI command. The key omission lives in that command's environment.
         if launch.no_tools or launch.role not in _ROLES:
             return super().environment(launch)
         try:
@@ -125,6 +140,11 @@ class DshRunnerRuntime(DshRuntime):
             if launch.role is not AgentType.MANAGER:
                 raise RuntimeUnsupported("DSH restricts only a Manager session to platform tools")
             builtin, add_dirs = (), ()
+        elif launch.role is AgentType.TASK_MANAGER:
+            # The task Manager's file tools reach its task directory (the session's working directory) and nothing
+            # else: no knowledge, read or link directory is added, whatever the launch carries.
+            builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
+            add_dirs = ()
         else:
             builtin = READ_ONLY_TOOLS if launch.read_only else RUN_TOOLS
             add_dirs = (*launch.knowledge.add_dirs, *launch.read_dirs)
@@ -141,15 +161,16 @@ class DshRunnerRuntime(DshRuntime):
         if self.unavailable:
             raise RuntimeUnsupported(self.unavailable)
         if launch.no_tools or launch.role not in _RESIDENT_ROLES:
-            raise RuntimeUnsupported("the DSH runner supports Manager and Planner resident sessions only")
+            raise RuntimeUnsupported("the DSH runner supports Manager, Planner and task Manager resident sessions only")
         self._check_executable(executable)
         self.environment(launch)
-        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd)).to_argv()
+        return self._descriptor(launch, self._runner_prompt(prompt_file, launch, cwd),
+                                max_requests=MAX_TURNS_LIMIT).to_argv()
 
     def run_command(self, executable: str, **kwargs) -> list[str]:
         launch = kwargs.get("launch")
-        if launch is not None and launch.no_tools:
-            return super().run_command(executable, **kwargs)  # never hosted: the CLI path's tool-less launch
+        if launch is not None and (launch.no_tools or (launch.role is AgentType.EXPLORER and launch.read_only)):
+            return super().run_command(executable, **kwargs)
         raise RuntimeUnsupported(_NO_CLI)
 
     def steer_command(self, executable: str, **kwargs) -> list[str]:
@@ -195,9 +216,11 @@ class DshRunnerRuntime(DshRuntime):
         return ["--session", session_id]
 
     def given_instructions(self, cwd: str | Path, command: Sequence[str]) -> list[dict[str, Any]]:
-        # A session with no built-in tool is given no project instruction file (``_prompt_text``).
+        # A session with no built-in tool is given no project instruction file (``_prompt_text``), nor is a task
+        # Manager's, whose brief carries them fenced.
         try:
-            if Descriptor.parse(list(command)).builtin == ():
+            parsed = Descriptor.parse(list(command))
+            if parsed.builtin == () or parsed.role == AgentType.TASK_MANAGER.value:
                 return []
         except ValueError:
             pass
@@ -209,7 +232,7 @@ class DshRunnerRuntime(DshRuntime):
         return "; ".join(errors)[:500] if errors else None
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
-        if launch.no_tools:
+        if launch.no_tools or (launch.role is AgentType.EXPLORER and launch.read_only):
             return super().launch_record(launch)
         record = {"model": launch.model, "isolation": self.isolation_id, "system_prompt_mode": "append",
                   "web_search": False, "runtime_limits": {"max_requests": "checked before every model request"}}
@@ -260,28 +283,32 @@ def _package_version(executable: str, package: str) -> str | None:
     return ""
 
 
-def enable(runtime_root: Path) -> RunnerSupervisor | None:
+def enable(runtime_root: Path, *, node_probe: NodeProbe | None = None) -> RunnerSupervisor | None:
     """Install the adapter at startup, retaining failures without a CLI fallback."""
-    node, dsh = shutil.which("node"), shutil.which("dsh")
-    if not node or not dsh:
+    dsh_bin = shutil.which("dsh")
+    node = shutil.which("node") if node_probe is None else node_probe.path
+    if not node or not dsh_bin:
         unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
     else:
-        try:
-            result = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=2, check=True)
-            version = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
-            if version is None or tuple(map(int, version.groups())) < (22, 19, 0):
-                unavailable = _opt_out(f"node 22.19+ is required (found {result.stdout.strip() or 'unknown'})")
-            elif (23, 0, 0) <= tuple(map(int, version.groups())) < (23, 6, 0):
-                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
-            else:
+        probe = probe_node(which=lambda _: node, run=subprocess.run) if node_probe is None else node_probe
+        match probe.status:
+            case NodeProbeStatus.OK:
                 unavailable = None
-        except subprocess.TimeoutExpired:
-            unavailable = _opt_out(
-                "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
-        except (OSError, subprocess.SubprocessError) as exc:
-            unavailable = _opt_out(str(exc))
+            case NodeProbeStatus.MISSING:
+                unavailable = _opt_out("node 22.19+ and dsh are not both on PATH")
+            case NodeProbeStatus.TIMED_OUT:
+                unavailable = _opt_out(
+                    "node 22.19+ and dsh could not be checked: node --version did not finish within 2 seconds")
+            case NodeProbeStatus.ERROR:
+                unavailable = _opt_out(probe.error or "node --version failed")
+            case NodeProbeStatus.TOO_OLD:
+                unavailable = _opt_out(f"node 22.19+ is required (found {probe.raw_version or 'unknown'})")
+            case NodeProbeStatus.UNSUPPORTED_23:
+                unavailable = _opt_out("Node 23.0–23.5 cannot run the runner (use 22.19+ or 23.6+)")
+            case _:
+                assert_never(probe.status)
         if unavailable is None:
-            found = _package_version(dsh, _DSH_PACKAGE)
+            found = _package_version(dsh_bin, _DSH_PACKAGE)
             if found is not None and found != _DSH_VERSION:
                 unavailable = _opt_out(
                     f"node 22.19+ and {_DSH_PACKAGE} {_DSH_VERSION} are required "
@@ -289,9 +316,9 @@ def enable(runtime_root: Path) -> RunnerSupervisor | None:
     if not unavailable:
         try:
             state = dsh_command.state_root(runtime_root)
-            supervisor = RunnerSupervisor(runtime_root, {"dsh": dsh_command.command(node, dsh, state)},
+            supervisor = RunnerSupervisor(runtime_root, {"dsh": dsh_command.command(node, dsh_bin, state)},
                                           session_cap=SESSION_CAP, startup_error=_opt_out, connect=dsh_command.connect)
-            resolved = Path(dsh).resolve()
+            resolved = Path(dsh_bin).resolve()
         except (RuntimeUnsupported, OSError, ValueError) as exc:
             unavailable = _opt_out(f"could not initialize ({exc}); node 22.19+ and dsh are required")
     if unavailable:
@@ -300,3 +327,17 @@ def enable(runtime_root: Path) -> RunnerSupervisor | None:
     ADAPTERS["dsh"] = DshRunnerRuntime(supervisor, dsh=resolved)
     logger.info("DSH runner pool enabled for every DSH role (%s sessions per member)", SESSION_CAP)
     return supervisor
+
+
+_DEFAULT_ENABLE = enable
+
+
+async def enable_async(
+    runtime_root: Path,
+    *,
+    node_probe: NodeProbe | None = None,
+) -> RunnerSupervisor | None:
+    """Run ``enable`` off the event loop, reusing a pre-probed Node check when supplied."""
+    if enable is not _DEFAULT_ENABLE:
+        return enable(runtime_root)
+    return await asyncio.to_thread(enable, runtime_root, node_probe=node_probe)

@@ -241,6 +241,23 @@ def test_intents_are_pending_or_merged_by_their_target_s_state_and_age(monkeypat
     run_db(test, monkeypatch)
 
 
+def test_an_intent_made_for_a_lead_is_never_a_merge_target(monkeypatch):
+    async def test(pool):
+        await stream(pool)
+        now = datetime.now(UTC)
+        e = await _events(pool, "please fix it", "again")
+        ordinary = await leads_support.intent(pool, [e[0]], created_at=now - timedelta(hours=1))
+        for_lead = await leads_support.intent(pool, [e[0]], via="lead", created_at=now - timedelta(hours=1))
+        refs = {"m1": e[1], "I1": ordinary, "I2": for_lead}
+        item = {"type": "bug_triage", "title": "Fix it", "summary": "asked again", "confidence": "high"}
+        await _store(pool, "intents", {"intents": [{**item, "sources": ["m1"], "same_as": "I1"}]}, refs, now=now)
+        await _store(pool, "intents", {"intents": [{**item, "sources": ["m1"], "same_as": "I2"}]}, refs, now=now)
+        rows = await pool.fetch("SELECT state, merged_into FROM intents WHERE id > $1 ORDER BY id", for_lead)
+        assert [(r["state"], r["merged_into"]) for r in rows] == [("merged", ordinary), ("pending", None)]
+
+    run_db(test, monkeypatch)
+
+
 # --- Runs ---
 
 LEADS_REPLY = json.dumps({"leads": [
@@ -682,10 +699,13 @@ def test_a_run_whose_kind_is_turned_off_is_skipped_without_a_processor_and_keeps
         run = await fire(env, sid)
         assert (run["status"], run["error"]) == ("skipped_gate", extraction.TURNED_OFF[kind])
         assert fake.calls == [] and await cursor(env, sid) == before
-        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")  # absent is off too
-        assert (await fire(env, sid))["status"] == "skipped_gate" and fake.calls == []
-        await switch(env, kind, True)
+        await env.pool.execute("DELETE FROM system_settings WHERE key = $1", f"{kind}.enabled")  # absent is on
         assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 1
+        await add(env.pool, "and this too", chat_id="oc_dm", kind="p2p", sent_at=minutes_ago(env, 3))
+        await switch(env, kind, False)  # an explicit off still skips, with the same reason
+        assert (await fire(env, sid))["status"] == "skipped_gate" and len(fake.calls) == 1
+        await switch(env, kind, True)
+        assert (await fire(env, sid))["status"] == "completed" and len(fake.calls) == 2
         assert await cursor(env, sid) == await committed(env.pool)
 
     scenario(check, monkeypatch, tmp_path, reply="NONE")

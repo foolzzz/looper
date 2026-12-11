@@ -10,11 +10,14 @@ import asyncio
 import json
 import logging
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, TypeVar
+from typing import Any, AsyncIterator, Callable, Sequence, TypeVar
 
-from .message import BOT_CHANNEL_TYPES, MessageEnvelope, MessageType
+from . import file_io
+from .message import BOT_CHANNEL_TYPES, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,32 @@ _TRANSIENT = frozenset({MessageType.STATUS_UPDATE.value})
 # Metadata key on a stored message: the id of the turn whose running Claude process already took the message
 # as input. A restart does not replay such a message; it would be answered and its tools run a second time.
 CONSUMED_INTO = "consumed_into_turn"
+
+
+class _WriteRate:
+    """Journal writes per minute, for the live log: one INFO line per minute that saw any write."""
+
+    WINDOW = 60.0
+
+    def __init__(self) -> None:
+        self._mu = threading.Lock()
+        self._counts = {"append": 0, "delivered": 0}
+        self._since = time.monotonic()
+
+    def record(self, kind: str) -> None:
+        with self._mu:
+            self._counts[kind] += 1
+            now = time.monotonic()
+            if now - self._since < self.WINDOW:
+                return
+            counts, window = dict(self._counts), now - self._since
+            self._counts = {"append": 0, "delivered": 0}
+            self._since = now
+        logger.info("message journal writes in the last %.0fs: %d appended, %d marked delivered", window,
+                    counts["append"], counts["delivered"])
+
+
+WRITES = _WriteRate()
 
 
 def _journaled(envelope: MessageEnvelope) -> bool:
@@ -50,10 +79,43 @@ class MessageJournal:
         self._dir.mkdir(parents=True, exist_ok=True)
         self._journal_path = self._dir / "journal.jsonl"
         self._delivered: set[str] = set()
+        self._delivered_fd: int | None = None
         self._load_delivered()
 
     def _delivered_path(self) -> Path:
         return self._dir / "delivered.txt"
+
+    def close_delivered(self) -> None:
+        """Close the kept append descriptor for ``delivered.txt`` (called before unlink or on shutdown)."""
+        fd = self._delivered_fd
+        self._delivered_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close_delivered()
+
+    def _append_delivered(self, data: bytes) -> None:
+        """Append ``data`` to ``delivered.txt`` via a kept ``O_APPEND`` descriptor so each batch avoids a per-call
+        ``open``/``close`` syscall while remaining immediately readable to a fresh process on ``SIGKILL``."""
+        fd = self._delivered_fd
+        if fd is None:
+            fd = self._delivered_fd = os.open(
+                self._delivered_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        view = memoryview(data)
+        written = 0
+        try:
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to delivered.txt")
+                written += n
+        except OSError:
+            self.close_delivered()
+            raise
 
     def _load_delivered(self) -> None:
         path = self._delivered_path()
@@ -66,12 +128,44 @@ class MessageJournal:
             f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
+        WRITES.record("append")
 
     def mark_delivered(self, message_id: str) -> None:
+        """Blocking: durable first, visible second. Code on the event loop uses ``mark_delivered_async``."""
+        self._append_delivered((message_id + "\n").encode("utf-8"))
         self._delivered.add(message_id)
-        with open(self._delivered_path(), "a", encoding="utf-8") as f:
-            f.write(message_id + "\n")
-            f.flush()
+        WRITES.record("delivered")
+
+    async def mark_delivered_async(self, message_id: str) -> None:
+        """``mark_delivered`` on the file-IO pool. Every journal mutation that must not interleave with it
+        (this, ``compact``, the startup rewrite) runs through ``run_exclusive``, one at a time per journal, so a
+        mark is never lost to a compaction. The id joins the in-memory set inside the same exclusive run, after
+        the line is on disk. A failed write leaves the id out of the set and the entry in the journal, so the message
+        replays after a restart; a crash after the write is already marked and does not replay."""
+        await self.run_exclusive(self.mark_delivered, message_id)
+
+    def mark_delivered_many(self, message_ids: Sequence[str]) -> None:
+        """``mark_delivered`` for several ids with one write."""
+        if not message_ids:
+            return
+        self._append_delivered("".join(message_id + "\n" for message_id in message_ids).encode("utf-8"))
+        self._delivered.update(message_ids)
+        WRITES.record("delivered")
+
+    async def mark_delivered_many_async(self, message_ids: Sequence[str]) -> None:
+        if not message_ids:
+            return  # nothing to write: no hop to the pool, so the caller does not yield the event loop
+        await self.run_exclusive(self.mark_delivered_many, tuple(message_ids))
+
+    async def run_exclusive(self, operation: Callable[..., _T], *args: Any) -> _T:
+        """Run a blocking journal operation on the file-IO pool, in call order with every other exclusive one."""
+        return await file_io.run_ordered(self._delivered_path(), operation, *args)
+
+    async def wait_for_writes(self) -> None:
+        """Barrier: return once every exclusive journal operation queued before it (a delivered mark, a compaction)
+        has run. The per-path lock is FIFO, so the no-op takes its turn behind them; a following ``undelivered``
+        read cannot observe a mark whose write is still queued."""
+        await self.run_exclusive(lambda: None)
 
     def _entries(self) -> list[tuple[int, dict[str, Any]]]:
         if not self._journal_path.exists():
@@ -178,6 +272,24 @@ class MessageJournal:
         envelope.metadata["notice_claims"] = claims
         return True
 
+    def checkpoint_answer(self, envelope: MessageEnvelope, state: dict) -> None:
+        entries = self._entries()
+        for _, raw in entries:
+            if raw["message_id"] == envelope.message_id:
+                previous = raw["metadata"].get("answer_delivery", {})
+                # A new card starts its text parts at zero. Within the same body or card,
+                # a snapshot taken before a receipt cannot replace the accepted progress.
+                position = (state.get("card_index", -1), state.get("next_part", 0))
+                stored = (previous.get("card_index", -1), previous.get("next_part", 0))
+                if position < stored:
+                    state = previous
+                    break
+                raw["metadata"]["answer_delivery"] = state
+                self._replace(self._journal_path, "".join(json.dumps(item, ensure_ascii=False) + "\n"
+                                                         for _, item in entries))
+                break
+        envelope.metadata["answer_delivery"] = state
+
     def mark_consumed(self, message_id: str, turn_id: str) -> bool:
         """Record that ``message_id`` was consumed natively into turn ``turn_id``; False when it is not stored."""
         entries = self._entries()
@@ -199,7 +311,67 @@ class MessageJournal:
                 if raw["message_id"] not in self._delivered]
         self._replace(self._journal_path, "".join(kept))
         self._delivered.clear()
+        self.close_delivered()
         self._delivered_path().unlink(missing_ok=True)
+
+    def save_reply_parts(self, parts: dict[str, set[str]], stages: dict[str, dict[str, str]]) -> None:
+        """Keep receipts and interrupted send stages on the remaining envelopes."""
+        entries = self._entries()
+        changed = False
+        for _, raw in entries:
+            sent = parts.get(raw["message_id"], set())
+            updates = stages.get(raw["message_id"], {})
+            if sent or updates:
+                metadata = raw["metadata"]
+                completed = sent.union(metadata.get("delivered_reply_parts", ()))
+                if completed:
+                    metadata["delivered_reply_parts"] = sorted(completed)
+                progress = {**metadata.get("reply_part_stages", {}), **updates}
+                for part in sent:
+                    progress.pop(part, None)
+                if progress:
+                    metadata["reply_part_stages"] = progress
+                else:
+                    metadata.pop("reply_part_stages", None)
+                changed = True
+        if changed:
+            self._replace(self._journal_path, "".join(
+                json.dumps(raw, ensure_ascii=False) + "\n" for _, raw in entries))
+
+
+class Settlement:
+    """Awaitable handle for a bus-owned write-through settlement batch.
+
+    Registered synchronously so caller cancellation from the first await onward does not drop the
+    journal write. Awaiting it returns ``True`` once ``delivered.txt`` is flushed (or for an empty
+    batch), and ``False`` if writing the marker failed.
+    """
+
+    def __init__(self, message_ids: tuple[str, ...], task: asyncio.Task[bool] | None) -> None:
+        self.message_ids = message_ids
+        self._task = task
+
+    @property
+    def done(self) -> bool:
+        return True if self._task is None else self._task.done()
+
+    @property
+    def ok(self) -> bool:
+        if self._task is None:
+            return True
+        if not self._task.done() or self._task.cancelled() or self._task.exception() is not None:
+            return False
+        return bool(self._task.result())
+
+    async def wait(self) -> bool:
+        if self._task is None:
+            return True
+        if self._task.done():
+            return self.ok
+        return await asyncio.shield(self._task)
+
+    def __await__(self):
+        return self.wait().__await__()
 
 
 class MessageBus:
@@ -208,6 +380,7 @@ class MessageBus:
     def __init__(self, runtime_root: Path) -> None:
         self.runtime_root = runtime_root
         self._queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+        self._pending_task_starts: dict[str, str] = {}
         self._topic_subscribers: dict[str, list[Callable[[MessageEnvelope], Any]]] = {}
         self._topic_consumers: dict[str, list[Callable[[MessageEnvelope], bool]]] = {}
         self._journal = MessageJournal(runtime_root / ".local" / "agent-bus")
@@ -216,20 +389,110 @@ class MessageBus:
         self._journal_executor: ThreadPoolExecutor | None = None
         self._journal_lock = asyncio.Lock()
         self._queued_before_start: set[str] = set()
+        self._settling: set[asyncio.Task[bool]] = set()
+        self._failed_settlements: set[str] = set()
+        self._answer_checkpoints: set[asyncio.Task[None]] = set()
+        # A channel send has returned and the outbound loop has not settled yet. A stop during that gap moves the
+        # ids into ``_sent_during_shutdown``, so shutdown retries them if the queued write fails.
+        self._send_returned: set[str] = set()
+        self._sent_during_shutdown: set[str] = set()
+        self._reply_parts: dict[str, set[str]] = {}
+        self._reply_part_stages: dict[str, dict[str, str]] = {}
+        self._save_reply_parts = False
 
     @property
     def journal(self) -> MessageJournal:
         return self._journal
 
-    def settle(self, message_id: str) -> None:
-        """Mark a message delivered although it is still queued (the user stopped it): a restart does not replay it."""
-        self._journal.mark_delivered(message_id)
+    async def settle(self, message_id: str) -> None:
+        """Mark a message delivered although it is still queued (the user stopped it): a restart does not replay it.
+        Returns once the mark is on disk."""
+        await self._journal.mark_delivered_async(message_id)
 
-    def settle_handled(self, envelope: MessageEnvelope) -> None:
+    async def settle_many(self, message_ids: Sequence[str]) -> None:
+        """``settle`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async(message_ids)
+
+    def _clear_settled_state(self, message_ids: Sequence[str]) -> None:
+        for message_id in message_ids:
+            self._send_returned.discard(message_id)
+            self._sent_during_shutdown.discard(message_id)
+            self._failed_settlements.discard(message_id)
+            self._reply_parts.pop(message_id, None)
+            self._reply_part_stages.pop(message_id, None)
+
+    def settle_soon(self, message_ids: Sequence[str]) -> Settlement:
+        """Synchronously register a write-through settlement batch and return an awaitable ``Settlement``.
+
+        Does not yield before registering, so callers that must act synchronously (channel return, stop
+        handling, signal handlers) cannot lose the write to cancellation on their first await. The ids join
+        the journal's delivered set only after ``delivered.txt`` is flushed; failed writes keep per-id
+        progress intact and are retried by ``shutdown``.
+        """
+        ids = tuple(dict.fromkeys(message_ids))
+        if not ids:
+            return Settlement((), None)
+
+        async def mark() -> bool:
+            try:
+                await self._journal.mark_delivered_many_async(ids)
+            except Exception:
+                self._failed_settlements.update(ids)
+                logger.warning("could not mark %d messages delivered; a restart may replay them", len(ids),
+                               exc_info=True)
+                return False
+            self._clear_settled_state(ids)
+            return True
+
+        task = asyncio.get_running_loop().create_task(mark())
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
+        return Settlement(ids, task)
+
+    def note_send_returned(self, message_id: str) -> None:
+        """The channel's send has returned. A stop before ``settle_sent`` still counts this id as delivered."""
+        self._send_returned.add(message_id)
+
+    def note_reply_part(self, message_id: str, part: str) -> None:
+        self._reply_parts.setdefault(message_id, set()).add(part)
+
+    def note_reply_part_stage(self, message_id: str, part: str, stage: str) -> None:
+        self._reply_part_stages.setdefault(message_id, {})[part] = stage
+
+    def mark_send_returned(self) -> None:
+        """Settle every send that has returned and not yet been settled. No await: a signal handler can call it.
+
+        The ids stay in ``_sent_during_shutdown`` until the write-through batch flushes (``_clear_settled_state``
+        clears them on success); if that write fails, ``shutdown`` retries them before compacting.
+        """
+        self._save_reply_parts = True
+        if not self._send_returned:
+            return
+        ids = tuple(self._send_returned)
+        self._send_returned.clear()
+        self._sent_during_shutdown.update(ids)
+        self.settle_soon(ids)
+
+    async def settle_handled_many(self, envelopes: Sequence[MessageEnvelope]) -> None:
+        """``settle_handled`` for several messages in one journal write."""
+        await self._journal.mark_delivered_many_async([e.message_id for e in envelopes if _journaled(e)])
+
+    async def settle_handled(self, envelope: MessageEnvelope) -> None:
         """A message from a ``settle=False`` subscription has been handled: marked delivered as ``subscribe`` would
         have marked it (a transient one never is)."""
         if _journaled(envelope):
-            self._journal.mark_delivered(envelope.message_id)
+            await self._journal.mark_delivered_async(envelope.message_id)
+
+    async def _drain_settling(self) -> None:
+        while pending := tuple(task for task in self._settling if not task.done()):
+            await asyncio.gather(*(asyncio.shield(task) for task in pending), return_exceptions=True)
+        self._settling.difference_update(task for task in tuple(self._settling) if task.done())
+
+    async def wait_for_delivered(self) -> None:
+        """Barrier for a reader of ``undelivered``: return once every delivered mark queued so far has run, including
+        ``settle_soon`` write-through batches and ``settle_handled`` writes."""
+        await self._drain_settling()
+        await self._journal.wait_for_writes()
 
     async def _journal_io(self, operation: Callable[..., _T], *args: Any) -> _T:
         if self._journal_executor is None:
@@ -248,19 +511,22 @@ class MessageBus:
         Messages for per-task agents are dropped instead: replaying them would
         re-run work for tasks that were stopped when the server restarted.
         """
-        self._journal.transition()
+        if self._started:
+            return
+        journal = self._journal
+        await journal.run_exclusive(journal.transition)
         replay: list[MessageEnvelope] = []
         dropped = 0
-        for envelope in self._journal.undelivered():
+        for envelope in await journal.run_exclusive(journal.undelivered):
             # Channels can receive during startup checks, before journal replay.
             # Keep their queued messages durable without delivering them a second time.
             if envelope.message_id in self._queued_before_start:
                 continue
             if envelope.target.agent_type in _PER_TASK_AGENT_TYPES:
-                self._journal.mark_delivered(envelope.message_id)
+                await journal.mark_delivered_async(envelope.message_id)
                 dropped += 1
             elif envelope.metadata.get(CONSUMED_INTO):
-                self._journal.mark_delivered(envelope.message_id)
+                await journal.mark_delivered_async(envelope.message_id)
                 logger.info("not replaying message %s: already consumed into turn %s", envelope.message_id,
                             envelope.metadata[CONSUMED_INTO])
             else:
@@ -271,7 +537,7 @@ class MessageBus:
             logger.info("replaying %d undelivered messages from journal", len(replay))
             for envelope in replay:
                 await self._deliver(envelope, journaled=True)
-        self._journal.compact()
+        await journal.run_exclusive(journal.compact)
         self._started = True
         self._queued_before_start.clear()
 
@@ -279,6 +545,24 @@ class MessageBus:
         """Durably claim a notice before sending it, serialized with journal append and compaction."""
         async with self._journal_lock:
             return await self._journal_io(self._journal.claim_notice, envelope, notice)
+
+    async def checkpoint_answer(self, envelope: MessageEnvelope, state: dict) -> None:
+        # Save progress without moving the answer in the journal.
+        async with self._journal_lock:
+            await self._journal_io(self._journal.checkpoint_answer, envelope, state)
+
+    def checkpoint_answer_receipt(self, envelope: MessageEnvelope, state: dict) -> asyncio.Task[None]:
+        """Queue an accepted part independently of the sending task's cancellation."""
+        task = asyncio.create_task(self.checkpoint_answer(envelope, state))
+        self._answer_checkpoints.add(task)
+
+        def finished(checkpoint: asyncio.Task[None]) -> None:
+            self._answer_checkpoints.discard(checkpoint)
+            if not checkpoint.cancelled() and (error := checkpoint.exception()) is not None:
+                logger.warning("could not checkpoint accepted answer %s", envelope.message_id, exc_info=error)
+
+        task.add_done_callback(finished)
+        return task
 
     async def mark_consumed(self, envelope: MessageEnvelope, turn_id: str) -> None:
         """Durably record that a running turn took this message as input, serialized with append and compaction."""
@@ -300,10 +584,10 @@ class MessageBus:
 
     async def _deliver(self, envelope: MessageEnvelope, *, journaled: bool = False) -> None:
         msg_type = envelope.message_type.value if isinstance(envelope.message_type, MessageType) else envelope.message_type
-        if self._hand_to_consumer(envelope, msg_type):
-            if journaled:
-                self._journal.mark_delivered(envelope.message_id)
-        else:
+        consumed = self._hand_to_consumer(envelope, msg_type)
+        if not consumed:
+            if envelope.target == TASK_ROUTER_ADDRESS and msg_type == MessageType.TASK_START.value:
+                self._pending_task_starts[envelope.message_id] = envelope.payload.get("task_id", "")
             await self.get_queue(envelope.target.agent_id).put(envelope)
             if journaled and not self._started:
                 self._queued_before_start.add(envelope.message_id)
@@ -320,6 +604,17 @@ class MessageBus:
                 callback(envelope)
             except Exception:
                 logger.exception("topic subscriber error for %s", msg_type)
+
+        # Last, so the reply future and observers never wait on (or are skipped by a cancellation during) the write.
+        if consumed and journaled:
+            await self._journal.mark_delivered_async(envelope.message_id)
+
+    def has_pending_task_start(self, task_id: str) -> bool:
+        """Whether the router still has a queued or in-flight start for the task."""
+        return task_id in self._pending_task_starts.values()
+
+    def finish_task_start(self, message_id: str) -> None:
+        self._pending_task_starts.pop(message_id, None)
 
     def _hand_to_consumer(self, envelope: MessageEnvelope, msg_type: str) -> bool:
         for callback in self._topic_consumers.get(msg_type, []):
@@ -344,7 +639,17 @@ class MessageBus:
             envelope = await q.get()
             yield envelope
             if settle and _journaled(envelope):
-                self._journal.mark_delivered(envelope.message_id)
+                await self._journal.mark_delivered_async(envelope.message_id)
+
+    def reply(self, envelope: MessageEnvelope) -> bool:
+        """Resolve a pending ``request()`` future directly without journaling or enqueueing into any agent inbox."""
+        if not envelope.reply_to:
+            return False
+        future = self._reply_futures.pop(envelope.reply_to, None)
+        if future is None or future.done():
+            return False
+        future.set_result(envelope)
+        return True
 
     async def request(
         self,
@@ -398,10 +703,11 @@ class MessageBus:
         while not q.empty():
             try:
                 envelope = q.get_nowait()
-                result.append(envelope)
-                self._journal.mark_delivered(envelope.message_id)
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
+        await self._journal.mark_delivered_many_async([envelope.message_id for envelope in result])
         return result
 
     def take_queue(self, agent_id: str) -> list[MessageEnvelope]:
@@ -411,9 +717,11 @@ class MessageBus:
         result: list[MessageEnvelope] = []
         while q is not None and not q.empty():
             try:
-                result.append(q.get_nowait())
+                envelope = q.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self.finish_task_start(envelope.message_id)
+            result.append(envelope)
         return result
 
     def queue_ids(self) -> list[str]:
@@ -426,15 +734,46 @@ class MessageBus:
 
     async def shutdown(self) -> None:
         """Graceful shutdown: compact journal."""
+        # Receipt tasks need the journal lock, even when their sender has already been cancelled.
+        if self._answer_checkpoints:
+            await asyncio.gather(*(asyncio.shield(task) for task in self._answer_checkpoints), return_exceptions=True)
         async with self._journal_lock:
             try:
                 # A barrier is required even before start: channels can publish
                 # during startup, and cancelled publishers may still be writing.
                 await self._journal_io(lambda: None)
-                if self._started:
-                    self._journal.compact()
+                await self._drain_settling()
+                # Retry any settlement batch or returned-send sweep whose earlier mark failed; batches that
+                # already flushed were cleared from both sets and are not rewritten.
+                pending = tuple(dict.fromkeys((*self._failed_settlements, *self._sent_during_shutdown)))
+                if pending:
+                    try:
+                        await self._journal.mark_delivered_many_async(pending)
+                    except Exception:
+                        logger.warning("could not mark %d pending messages delivered during shutdown", len(pending),
+                                       exc_info=True)
+                    else:
+                        self._clear_settled_state(pending)
+                if self._started or self._save_reply_parts:
+                    await self._journal.run_exclusive(self._journal.compact)
+                if self._save_reply_parts and (self._reply_parts or self._reply_part_stages):
+                    await self._journal.run_exclusive(
+                        self._journal.save_reply_parts, self._reply_parts, self._reply_part_stages)
+                await self._journal.wait_for_writes()
                 self._started = False
+                self._sent_during_shutdown.clear()
+                self._failed_settlements.clear()
+                self._pending_task_starts.clear()
+                self._save_reply_parts = False
+                self._reply_parts.clear()
+                self._reply_part_stages.clear()
+                await self._journal.run_exclusive(self._journal.close_delivered)
             finally:
                 if self._journal_executor is not None:
-                    self._journal_executor.shutdown(wait=False)
+                    executor = self._journal_executor
                     self._journal_executor = None
+                    try:
+                        await asyncio.to_thread(executor.shutdown, wait=True)
+                    except asyncio.CancelledError:
+                        executor.shutdown(wait=False)
+                        raise

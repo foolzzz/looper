@@ -16,6 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from tests.fake_claude import fake_claude
 
 BASELINE = "1f2ac843e01adac83448c09a329df01a4dbb8566"
@@ -192,3 +194,12 @@ def assert_golden(name: str, payload: Any, root: Path, *, baseline: str = BASELI
                         indent=2, sort_keys=True) + "\n"
     assert actual == expected, "\n".join(difflib.unified_diff(expected.splitlines(), actual.splitlines(),
                                                            fromfile="main", tofile="caller"))
+
+
+def pin_failure_typing_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These goldens freeze main's pre-default behaviour, rows included: with no setting row the built-in mode is
+    pinned back to off, so records and launches stay byte-identical to the baseline. The new built-in default and
+    an explicit off are covered in test_failures.py and test_failure_typing_db.py."""
+    from looper.agents import failures
+
+    monkeypatch.setattr(failures, "BUILTIN_MODE", failures.FailureTyping.OFF)

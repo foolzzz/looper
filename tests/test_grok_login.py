@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentType, AgentSettings, Launch
 from looper.agents.profile_registry import (
     Endpoint, ModelSpec, ProviderSpec, ResolvedAgentProfile, ResolvedModel, RuntimeSpec,
 )
@@ -61,7 +61,7 @@ def _run(tmp_path: Path, prompt: str = "PROMPT") -> tuple[Launch, list[str]]:
     profile = ResolvedAgentProfile("agent-grok-login", "grok/login",
         RuntimeSpec("rt-grok", "grok", "grok", "", GROK.capabilities), model.id,
         resolved_model=ResolvedModel(model, LOGIN, Endpoint(LOGIN.id, model.protocol, "")))
-    launch = Launch(AgentSettings(profile=profile))
+    launch = Launch(AgentSettings(profile=profile), role=AgentType.TASK_MANAGER, use_id="task_manager")
     command = GROK.run_command("grok", cwd=tmp_path, prompt_file=SystemPrompt(prompt).write_file(tmp_path / "rt"),
                                launch=launch)
     return launch, command

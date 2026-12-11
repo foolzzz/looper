@@ -113,7 +113,8 @@ function providerLoginText(login: ProviderLogin | null): string {
 function LoginHint({ provider, typeLabel, claude }: { provider: Provider; typeLabel: string; claude?: SelfCheck | null }) {
   const own = provider.login;
   const text = own ? providerLoginText(own) : loginText(claude);
-  const failing = own ? !loginUsable(own.state) : claude?.status === "fail";
+  const unknownAgyLogin = provider.oauth_runtime_type === "agy" && own?.state === "unknown";
+  const failing = own ? !unknownAgyLogin && !loginUsable(own.state) : claude?.status === "fail";
   const help = LOGIN_HELP[provider.oauth_runtime_type ?? ""] ?? { signIn: "" };
   let fix: React.ReactNode = null;
   if (!own && failing) {
@@ -203,7 +204,9 @@ export function AgentProfileForm({
   });
   const action = useAction();
   const [runtimeNote, setRuntimeNote] = useState("");
+  const [effortNote, setEffortNote] = useState("");
   const [modelError, setModelError] = useState("");
+  const [effortError, setEffortError] = useState("");
   const [pluginsError, setPluginsError] = useState("");
   const [selectedPlugins, setSelectedPlugins] = useState<string[]>(
     () => profile?.engine_options?.dsh_plugins.map((item) => item.name) ?? [],
@@ -215,6 +218,10 @@ export function AgentProfileForm({
   const [saved, setSaved] = useState<AgentProfile | null>(null);
   const set = (change: Partial<typeof draft>) => {
     setRuntimeNote("");
+    if ("effort" in change) {
+      setEffortNote("");
+      setEffortError("");
+    }
     setDraft((d) => ({ ...d, ...change }));
   };
   const runtime = registry.runtimes.find((r) => r.runtime_id === draft.runtime_id);
@@ -272,9 +279,18 @@ export function AgentProfileForm({
       : profile && profile.runtime_type === nextType ? profile.agent_teams : defaultTeams(registry, next);
     const webSearch = nextType === type?.type ? draft.web_search
       : profile && profile.runtime_type === nextType ? profile.web_search : true;
+    const effortSupported = !draft.effort || nextEfforts.includes(draft.effort);
     set({ runtime_id: next.runtime_id,
-          effort: nextEfforts.includes(draft.effort) ? draft.effort : "",
+          effort: effortSupported ? draft.effort : "",
           agent_teams: agentTeams, web_search: webSearch });
+    if (!effortSupported) {
+      const maxHint = nextEfforts.includes("max") ? " (max is the highest tier)" : "";
+      setEffortNote(
+        nextEfforts.length > 0
+          ? `Effort "${draft.effort}" is not supported by ${runtimeTitle(next)} and was reset to Runtime default. Supported levels: ${nextEfforts.join(", ")}${maxHint}.`
+          : `${runtimeTitle(next)} does not support effort levels; effort "${draft.effort}" was reset to Runtime default.`,
+      );
+    }
   };
   const selectModel = (nextModel: Model | undefined) => {
     setModelError("");
@@ -310,6 +326,8 @@ export function AgentProfileForm({
       return;
     }
     setModelError("");
+    setEffortNote("");
+    setEffortError("");
     setPluginsError("");
     const body: ProfileFields = {
       name: draft.name.trim(),
@@ -370,6 +388,7 @@ export function AgentProfileForm({
         answer = await (profile ? updateAgentProfile(profile.profile_id, body) : createAgentProfile(body));
       } catch (error) {
         if (error instanceof V1Error && error.field === "model") setModelError(error.message);
+        else if (error instanceof V1Error && error.field === "effort") setEffortError(error.message);
         else if (isEngineOptionsRefusal(error)) setPluginsError(error.message);
         else throw error;
       }
@@ -440,7 +459,7 @@ export function AgentProfileForm({
               </option>;
             })}
             {undetected.map((t) => {
-              const hint = t.in_process ? t.probe_error || "not available" : "not on the server's PATH";
+              const hint = t.in_process ? t.probe_error || "not available" : t.type === "agy" ? "not installed" : "not on the server's PATH";
               return (
                 <option key={t.type} value={t.runtime_id} disabled title={hint}>
                   {RUNTIME_TYPES[t.type]?.title ?? t.label} ({hint})
@@ -457,12 +476,21 @@ export function AgentProfileForm({
         </div>
         <div className="space-y-1">
           <label htmlFor={`${id}-effort`} className={LABEL}>Effort</label>
-          <select id={`${id}-effort`} value={draft.effort} onChange={(e) => set({ effort: e.target.value })} className={SELECT}>
+          <select
+            id={`${id}-effort`}
+            value={draft.effort}
+            onChange={(e) => set({ effort: e.target.value })}
+            className={SELECT}
+            aria-invalid={!!effortError}
+            aria-describedby={effortError ? `${id}-effort-error` : effortNote ? `${id}-effort-note` : undefined}
+          >
             <option value="">Runtime default</option>
             {effortLevels.map((level) => (
               <option key={level} value={level}>{level}</option>
             ))}
           </select>
+          {effortNote && <p id={`${id}-effort-note`} role="status" className="text-[11px] text-muted-foreground">{effortNote}</p>}
+          {effortError && <p id={`${id}-effort-error`} role="alert" className="text-xs text-destructive">{effortError}</p>}
         </div>
         <div className="space-y-1 sm:col-span-2">
           <label htmlFor={`${id}-fallback`} className={LABEL}>Fallback to</label>

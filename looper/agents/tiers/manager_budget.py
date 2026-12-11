@@ -70,6 +70,26 @@ async def prepare(session: ManagerSession, token: TurnToken, launch: Launch) -> 
     return {"spend": spend} if spend is not None else {}
 
 
+async def prepare_side_run(token: TurnToken, launch: Launch) -> tuple[BudgetTurn | None, dict[str, Any]]:
+    """Per-turn spend cap for an independent background side run without mutating main session state."""
+    try:
+        usd = await policy.turn_budget_usd()
+    except Exception:
+        logger.warning("cannot read the Manager session budget; leaving background side run unchanged", exc_info=True)
+        return None, {}
+    if usd is None:
+        return None, {}
+    price = launch.price or pricer(launch.settings.resolved_model, catalog=launch.settings.pricing_catalog)
+    cap = min(usd, launch.max_budget_usd) if launch.max_budget_usd is not None else usd
+    spend = RunSpend(price, launch.model, cap, runtime_billed=launch.cost_source is CostSource.RUNTIME)
+    return BudgetTurn(token, usd, spend), {"spend": spend}
+
+
+def side_run_over_cap_reply(budget: BudgetTurn) -> str:
+    """The fixed reply when a completion side run hits the Manager per-turn budget cap."""
+    return _stop_reply(budget)
+
+
 def holds_lock(session: ManagerSession, token: TurnToken) -> bool:
     return session.budget is not None and session.budget.token is token and not token.abandoned
 

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -25,20 +26,60 @@ from ..log_redaction import redact
 from ..supervisor import cancel_tasks
 from .base import ChannelAdapter, NotifyAnswer, PostOutcome, PostReceipt, notice_answer
 from .proactive import store_body
-from .chat_routing import RouteDecision, RoutingSnapshot, load_snapshot
+from .chat_routing import (
+    ManagerRouteInfo,
+    RouteDecision,
+    RoutingSnapshot,
+    load_manager_route_infos,
+    load_snapshot,
+)
+from .lark_inbox import CatchupDropReason, CatchupState, UnhandledReason
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
 from .startup import ChannelStartState, transient
+from .startup_gate import OutboundStartupGate
 
 logger = logging.getLogger(__name__)
+
+
+_CATCHUP_WARN_REASON_LABELS: dict[str, str] = {
+    UnhandledReason.TOO_OLD.value: "Lark catch-up skipped (too_old)",
+    CatchupDropReason.STALE.value: "Lark catch-up skipped (stale)",
+    CatchupDropReason.BOUNDARY_EXPIRED.value: "Lark catch-up skipped (boundary_expired)",
+}
+
+
+def _catchup_window_grade(state: str, reason: str | None) -> tuple[str, str, str]:
+    """Return ``(status, label, fix)`` for one catch-up window, graded by its typed reason."""
+    if state != CatchupState.DROPPED.value:
+        return "warn", "Lark catch-up pending retry", "Looper will retry this window automatically."
+    if reason in _CATCHUP_WARN_REASON_LABELS:
+        return "warn", _CATCHUP_WARN_REASON_LABELS[reason], "Check the chat and forward any messages you still need to Looper."
+    if reason == CatchupDropReason.TOO_LARGE.value:
+        return "fail", "Lark catch-up message too large (too_large)", "Ask the sender to send the message in smaller parts."
+    label = f"Lark catch-up dropped ({reason})" if reason else "Lark catch-up dropped"
+    return "fail", label, "Check the chat and forward any missed messages to Looper."
+
+
+def _catchup_record_grade(reason: str, detail: str) -> tuple[str, str, str]:
+    """Return ``(status, label, fix)`` for one unhandled catch-up record, graded by its typed reason."""
+    if reason in _CATCHUP_WARN_REASON_LABELS:
+        return "warn", _CATCHUP_WARN_REASON_LABELS[reason], "Forward any messages you still need to Looper."
+    label = f"Lark catch-up dropped ({detail})" if detail and detail != reason else "Lark catch-up dropped"
+    return "fail", label, "Forward any you still need to Looper, then acknowledge this item in Needs you."
 
 
 class ChannelRegistry:
     """Manages channel adapter lifecycle."""
 
-    def __init__(self, bus: MessageBus) -> None:
+    def __init__(self, bus: MessageBus, *, runtime_root: Path | None = None, claude_bin: str = "claude") -> None:
         self._bus = bus
+        self._runtime_root = runtime_root or getattr(bus, "runtime_root", None)
+        self._claude_bin = claude_bin
+        self.outbound_gate: OutboundStartupGate | None = None
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
+        self._manager_info_cache: dict[str, ManagerRouteInfo] | None = None
+        self._manager_info_gen = 0
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         self._starts: dict[str, ChannelStartState] = {}
         self._retries: dict[str, asyncio.Task[None]] = {}
@@ -70,25 +111,44 @@ class ChannelRegistry:
                  "detail": f"{state['state']}: {state['last_error'] or ''}; next attempt: {state['next_attempt_at']}",
                  "fix": "Check Settings → Channels and the channel's credentials or transport."}
                 for channel_id, state in self._starts.items() if state["state"] != "running"] + self.down_checks \
-            + self.catchup_checks()
+            + self.catchup_checks() + (self.outbound_gate.checks() if self.outbound_gate else [])
 
     def catchup_checks(self) -> list[dict[str, str]]:
         checks = []
         for channel in self.list_channels():
             for window in channel.get("catchup", {}).get("windows", []):
+                if window.get("record_id"):
+                    continue  # reported through its record below
                 state, chat, start = window["state"], window["chat_id"], window["start"]
+                reason = window["reason"]
+                status, label, fix = _catchup_window_grade(state, reason)
                 times = [datetime.fromtimestamp(window[key], timezone.utc).isoformat() for key in ("start", "end")]
+                unknown_chat = (reason in (CatchupDropReason.TOO_LARGE.value, CatchupDropReason.FETCH_FAILED.value)
+                                or str(window.get("note") or "").startswith("message_id="))
                 checks.append({
-                    "id": f"lark_catchup:{channel['channel_id']}:{chat}:{window.get('thread_id', '')}:{start}:{state}:{window['reason']}",
-                    "label": f"Lark catch-up {'dropped' if state == 'dropped' else 'pending retry'}",
-                    "status": "fail" if state == "dropped" else "warn",
-                    "detail": f"{chat or ('Unknown chat' if window['reason'] == 'too_large' else 'Chat discovery')}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
-                              f"attempts={window['attempts']}; {window['reason'] or ''}"
+                    "id": f"lark_catchup:{channel['channel_id']}:{chat}:{window.get('thread_id', '')}:{start}:{state}:{reason}",
+                    "label": label,
+                    "status": status,
+                    "detail": f"{chat or ('Unknown chat' if unknown_chat else 'Chat discovery')}{'/' + window['thread_id'] if window.get('thread_id') else ''}: {times[0]} – {times[1]}; {state}; "
+                              f"attempts={window['attempts']}; {reason or ''}"
                               + (f"; {window['note']}" if window.get("note") else ""),
-                    "fix": "Ask the sender to send the message in smaller parts."
-                           if window["reason"] == "too_large"
-                           else "Check the chat and forward any missed messages to Looper." if state == "dropped"
-                           else "Looper will retry this window automatically.",
+                    "fix": fix,
+                })
+            for record in channel.get("catchup", {}).get("unhandled", []):
+                times = [datetime.fromtimestamp(record[key], timezone.utc).isoformat() for key in ("oldest", "newest")]
+                count = record["message_count"]
+                reason = record["reason"]
+                record_detail = str(record.get("detail") or "")
+                status, label, fix = _catchup_record_grade(reason, record_detail)
+                reason_text = f"{reason} ({record_detail})" if record_detail and record_detail != reason else reason
+                checks.append({
+                    "id": f"lark_catchup:{channel['channel_id']}:record:{record['record_id']}",
+                    "label": label,
+                    "status": status,
+                    "detail": f"{record['chat_name'] or record['chat_id'] or 'Unknown chat'}: "
+                              f"{'an unknown number of' if count is None else count} messages not handled, "
+                              f"{times[0]} – {times[1]}; {reason_text}",
+                    "fix": fix,
                 })
         return checks
 
@@ -144,9 +204,56 @@ class ChannelRegistry:
     def mutation_lock(self, channel_id: str) -> asyncio.Lock:
         return self._mutation_locks.setdefault(channel_id, asyncio.Lock())
 
+    def configure_routing(self, *, runtime_root: Path | None = None, claude_bin: str = "claude") -> None:
+        """Configure L4 router execution context after construction."""
+        if runtime_root is not None:
+            self._runtime_root = runtime_root
+        self._claude_bin = claude_bin
+
     def bindings_changed(self, channel_id: str, snapshot: RoutingSnapshot) -> None:
         """Total, synchronous publication: no I/O, callbacks or adapter dependency."""
         self._routing[channel_id] = snapshot
+
+    def invalidate_manager_info(self) -> None:
+        """Clear cached Manager routing metadata after any committed Manager definition change."""
+        self._manager_info_gen += 1
+        self._manager_info_cache = None
+
+    async def load_manager_infos(self, manager_ids: Sequence[str]) -> Mapping[str, ManagerRouteInfo]:
+        if not manager_ids:
+            return {}
+        gen = self._manager_info_gen
+        cache = self._manager_info_cache
+        missing = [mid for mid in manager_ids if cache is None or mid not in cache]
+        loaded: dict[str, ManagerRouteInfo] = {}
+        if missing:
+            loaded = dict(await load_manager_route_infos(missing))
+            if gen == self._manager_info_gen:
+                if self._manager_info_cache is None:
+                    self._manager_info_cache = dict(loaded)
+                else:
+                    self._manager_info_cache.update(loaded)
+        source = self._manager_info_cache if gen == self._manager_info_gen and self._manager_info_cache is not None else {
+            **(cache or {}),
+            **loaded,
+        }
+        return {mid: source[mid] for mid in manager_ids if mid in source}
+
+    async def route_with_llm(self, candidates: Sequence[Any], message_text: str) -> str | None:
+        from .. import chat_router_role, model_call
+
+        root = self._runtime_root or getattr(self._bus, "runtime_root", None)
+        if root is None:
+            return None
+        outcome = await chat_router_role.run(
+            candidates,
+            message_text,
+            runtime_root=root,
+            claude_bin=self._claude_bin,
+        )
+        if isinstance(outcome, model_call.CallOk):
+            return outcome.value
+        return None
 
     def resolve_chat(self, channel_id: str, chat_id: str) -> RouteDecision:
         return self._routing[channel_id].resolve(chat_id)
@@ -161,8 +268,11 @@ class ChannelRegistry:
                     raise
                 self.bindings_changed(adapter.channel_id, snapshot)
                 adapter._resolve_chat = self.resolve_chat
+                adapter._manager_info_loader = self.load_manager_infos
+                adapter._router_runner = self.route_with_llm
         self._channels[adapter.channel_id] = adapter
         adapter.delivery_observer = lambda success: self.record_delivery(adapter.channel_id, success)
+        adapter.outbound_gate = self.outbound_gate
         await adapter.start(self._bus)
         logger.info("channel %s (%s) registered", adapter.channel_id, adapter.channel_type)
 
@@ -178,6 +288,13 @@ class ChannelRegistry:
             task.cancel()
         for adapter in self._channels.values():
             adapter.prepare_stop()
+
+    def cancel_outbound(self) -> None:
+        """Cancel in-flight outbound loops. The caller marks sends that have already returned first."""
+        for adapter in self._channels.values():
+            task = getattr(adapter, "_outbound_task", None)
+            if task is not None and not task.done():
+                task.cancel()
 
     async def stop_all(self) -> None:
         self._stopping = True
@@ -281,6 +398,7 @@ class ChannelRegistry:
                                               external_id=None, outcome=PostOutcome.REJECTED.value,
                                               dedupe_key=record_key)
             return PostReceipt(False, error=self._not_running(channel_id), outcome=PostOutcome.REJECTED)
+        original = text
         if target.group:
             text = for_group(text)
         await store_body(proactive, text, channel_id=channel_id, chat=target.id,
@@ -299,7 +417,7 @@ class ChannelRegistry:
             turn_metrics.record_proactive(proactive, channel_id=channel_id, chat=target.id, group=target.group,
                                           external_id=receipt.external_ids[0] if receipt.external_ids else None,
                                           outcome=receipt.result.value, dedupe_key=record_key)
-        return receipt
+        return replace(receipt, replaced=True) if text != original else receipt
 
     async def post_card(self, channel_id: str, target: NotifyTarget, card: Any, *,
                         reply_to: str | None = None, idempotency_key: str | None = None,

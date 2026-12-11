@@ -233,6 +233,26 @@ agent 和服务以同一个系统用户运行，本 PR 不改这一点。这里�
 - **D5 不给 Claude Code 加读令牌文件的拒绝规则**：Bash 的 `cat` 照样读得到，规则还会把路径写进每个 agent 的命令行
   （运行记录和 `ps` 都看得到）。
 
+### 7.1 默认安全：首装凭证与启动判定（D6）
+
+- 绑定地址分两类：只有 127/8、`::1`、`localhost` 算回环，其余（`0.0.0.0`、`::`、空串、局域网或公网地址、任何主机名）一律按暴露处理。`looper/agents/exposure.py::decide` 是纯函数：
+  - 回环且没有可用密码：启动，同一个 runtime root 只提示一次（标记文件 `auth-notice-v1`，只写服务日志，不进自检、`service status` 和 dashboard）；
+  - 暴露且没有可用密码：拒绝启动，在监听、连数据库之前退出；
+  - 暴露、有密码、`public_url` 不是 https：启动，每次启动都告警；其余：正常启动。
+- 全新 runtime root（没有 `operator-token`）第一次启动，在同一把 root 锁里生成随机用户名（`looper-` 加 8 位十六进制）和 24 个字符的随机密码；token 已存在就永不生成，已有安装不被强制，并发启动只生成一次。哈希写入 `operator-password`，明文写入 0600 的 `sign-in-credentials`，改密码（CLI 或 API 的 set/clear）时删除它。`looper auth show-password` 读它，`looper auth set-password --generate` 给已有安装补一对。日志和 `looper serve` 的输出里没有用户名、密码，只有一句指向这个文件的话。
+- `looper service install` 在 TTY 上显示一次凭证，并在没有 client 文件时调用 `loopercli login --local`：它用 operator token 走回环向本机服务申请一个 `lpc_` 客户端 token，验证后以 0600 写入 client 文件，operator token 不写进去。
+- `looper service install/restart/upgrade` 在停服务之前做同一个判定；upgrade 还让目标版本自带的 `exposure` 先判一遍（目标版本带这个模块时）。
+- 登录页不再预填用户名。
+- **v2.15.56/57 兼容钩子（不要当死代码删）**：这两个版本的 `looper service upgrade` 在停服务之前，用目标版本的 `ops_config.read_file` 检查 ops 文件，遇到 `OpsConfigError` 就中止。`read_file` 通过调用方栈帧识别这段旧脚本（顶层是 `__main__`，有 `done`、`sources`，`ops_file` 等于被读的路径，且没有 `runtime_root`），只对“暴露绑定、有 token、没有密码”拒绝，提示用旧版有的 `looper auth set-password`。其他调用方（serve、auth、service status/stop）不受影响，所以拒绝不会挡住修复。ops 文件不在 `<root>/ops/server.toml` 时 runtime root 未知，不检查（靠发布说明）；`--skip-ops-check` 可绕过。升级来源不再有 v2.15.56/57 时可以删除。
+
+### 7.2 凭证作用域与暴露面（D7）
+
+- **会话密钥**：浏览器 session 的摘要用 runtime root 里单独的 `session-key`（32 字节随机，0600，生成方式同 token）做 HMAC 密钥，不再用 operator token。换 token 不登出浏览器，Bearer 泄露也伪造不出 session 摘要；删掉 `session-key` 重启，所有浏览器重新登录一次。
+- **`direct_local`**：operator Bearer、agent token（`/api/agent/v1`）、`lmr_` 和 `lpc_` 只在“来自本机自己的直连请求”时被接受：对端是回环，或等于它连上的监听地址（绑定到具体 IP 时 `_local_url` 就是这个地址）；Host 是回环名、该地址或绑定的主机名；没有 `Forwarded`、`X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto`、`X-Real-IP`、`Via` 中的任何一个。经同机反向代理的请求带转发头，算远程。浏览器 session 不受此限。没有“允许远程 operator Bearer”的开关。
+- **`lpc_` 收窄**：`config.export`、`config.import_preview`、`config.import_upload`、`config.import_apply`、`config.import_cancel`、`system.check`，以及 Manager 工具生成的 `config_export`（让服务器写一份不含秘密的导出文件）按类型设为 `operator_only`（流式上传在读第一个字节之前就拒绝）；`tests/test_client_secret_scope.py` 另有目录守卫：client 能调的操作，结果 schema 里不能出现 `api_key`、`secret`、`token`、`password` 等字段名，已知的脱敏例外写在测试里。`loopercli config ...`、`loopercli doctor` 改为需要 `--operator-token-file`。
+- **Host 白名单**（`request_guard.refusal`）：绑定到非回环地址时，接受任何 IP 字面量、`localhost`、`public_url` 的主机、绑定的主机名，以及只能写在 ops 文件里的 `[server] allowed_hosts`；其余 403，提示加入 `allowed_hosts`。回环绑定额外接受 `public_url` 主机和 `allowed_hosts`。
+- **持久化的分来源登录限速**：`<root>/login-limits`（0600，同一把 root 锁，最多 1024 个来源，闲置 24 小时丢弃）。来源键不由客户端选择：直连对端 IP（IPv6 按 /64 合并）；转发头只对回环对端有意义，其他对端带的转发头不信。回环对端带转发头（同机反代）时，默认所有这类请求共用 `fwd:unknown` 一个计数；只有 ops 文件里 `[server] trusted_proxy = true`（反代自己追加 `X-Forwarded-For`）时，才按最右一项分别计数，键带 `fwd:` 前缀。转发得到的来源永远不落进直连回环的计数，所以远程客户端写 `X-Forwarded-For: 127.0.0.1` 也锁不住本机 owner 的直连登录。单个来源：失败 5 次锁 60 秒，之后翻倍，最多 900 秒。超过 1024 个来源时先丢未锁定、失败次数少、更久没动的，被锁的来源不会因别的来源轮换而被清零。没有全局锁：10 分钟内总失败超过 30 次只记一条 WARNING，并在自检里出现 `sign-in attempts`。重启不清零。owner 被锁住时：在本机用 `looper dashboard` 的链接登录（不受限速），或删除 `login-limits` 文件后重启。
+
 ## 8. 待办
 
 - agent 的环境里去掉 `LOOPER_DATABASE_URL`，或给 agent 一个不能写数据库的环境（第 5 节）。

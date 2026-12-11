@@ -12,7 +12,12 @@ start:
   how work is done (section 1), what is in progress and the open todos
   (section 5);
 - [docs/design.md](docs/design.md): the product design, and the UI rules for
-  `web/`.
+  `web/`;
+- [rfc/](rfc/README.md): binding engineering standards that development and
+  review must enforce. Before adding or changing any model call, read
+  [RFC 0001](rfc/0001-model-uses-are-configurable.md), check every item in its
+  checklist during review, and file an issue plus a Known Gaps entry in that
+  RFC whenever a violation is found.
 
 ## Work Toward The Requested Outcome
 
@@ -41,6 +46,8 @@ start:
 - Stage explicit paths only, never `git add .`, and do not commit a generated
   `uv.lock`. Split commits by what a reviewer checks: behavior, docs,
   validation or cleanup.
+- Add a changelog fragment under `changes/` instead of editing
+  `CHANGELOG.md`; see `changes/README.md`.
 - Changes reach `main` only through a pull request. The description has
   Goal, Changes and Validation sections. It lists behavior changes
   explicitly, and contains no private context.
@@ -53,11 +60,17 @@ start:
 
 ## Tests And Validation
 
+- The operation-level registry lives in [tests/operation_levels.json](tests/operation_levels.json).
 - Follow the testing scheme in the plan's section 1; it says which tests a
   change needs and when they are written.
 - Run tests from the worktree root with `uv run --extra test python -m pytest`.
   The PostgreSQL tests run only when `LOOPER_TEST_DATABASE_URL` points at a
   disposable database.
+- `LOOPER_TEST_TIME_SCALE` (float, default 1, never below 1; helper
+  `time_scale()` in `tests/time_scale_support.py`, also read by the web test that needs
+  it) stretches only test bounds that measure the machine's speed (client read
+  timeouts, whole-test deadlines). A bound that is the behavior under test
+  never uses it. Slow runners set 1.5 to 2.
 - When a change affects runtime behavior, also validate it on the real path;
   plan section 1 says which of these a change needs:
   - run `looper serve` from the worktree against a fresh database, on a port

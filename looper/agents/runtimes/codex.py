@@ -153,8 +153,12 @@ class CodexRuntime(RuntimeAdapter):
     isolation_id = HOME_LAYOUT_ID
     # A read-only run (a Planner's, a consult) has Codex's read-only sandbox, where a write fails (``launch_args``).
     read_only = ReadOnly.SANDBOX
+    can_fork_consult = True
     # Set by the binding and the run's home: a provider's own variables cannot set them.
     provider_env_owned: ClassVar[frozenset[str]] = frozenset({KEY_ENV, CODEX.env})
+    probe_env_vars = ("OPENAI_BASE_URL",)
+    default_probe_url = DEFAULT_BASE_URL
+    oauth_probe_url = "https://chatgpt.com"
 
     def is_model_event(self, event: Mapping[str, Any]) -> bool:
         if event.get("type") == "system" and event.get("subtype") == "codex_usage":
@@ -259,6 +263,7 @@ class CodexRuntime(RuntimeAdapter):
         return [
             "--json", "--skip-git-repo-check", *permissions,
             *binding.args,
+            *(["-c", 'web_search="disabled"'] if launch.no_web and not launch.explore else []),
             *(["-c", 'web_search="disabled"', "-c", "agents.enabled=false",
                "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"] if launch.explore else []),
             *(arg for directory in dict.fromkeys(mounts) for arg in ("--add-dir", directory)),
@@ -604,8 +609,9 @@ def _instruction_lines() -> list[str]:
 def _with_mcp(lines: list[str], launch: Launch) -> str:
     from ..agent_settings import AgentType
 
-    if launch.explore:
+    if launch.no_web:
         lines.insert(0, 'web_search = "disabled"')
+    if launch.explore:
         features = lines.index("[features]")
         lines[features + 1:features + 1] = ["multi_agent = false", "multi_agent_v2 = false"]
         lines += ["", "[agents]", "enabled = false"]

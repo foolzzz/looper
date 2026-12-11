@@ -216,7 +216,7 @@ def test_exported_manager_graph_roundtrips_byte_for_byte(monkeypatch: pytest.Mon
             await ensure_schema(target)
             await _codex_runtime(target)
             document = json.loads(first)
-            assert document["format"] == transfer.V4_FORMAT
+            assert document["format"] == transfer.FORMAT
             await _run(target, document)
             assert await exported(target) == first
 
@@ -333,7 +333,7 @@ def test_manager_installs_preview_apply_and_fresh_schema_roundtrip(owner, monkey
         applied = await _run(pool, document)
         assert applied.view() == {**preview.view(), "applied": True}
         exported = await _export(pool, include_projects=False)
-        assert exported["format"] == transfer.V4_FORMAT
+        assert exported["format"] == transfer.FORMAT
         assert next(m for m in exported["managers"] if m["id"] == owner)["installs"] == sorted(
             installs, key=lambda install: (install["item"]["kind"], install["item"]["name"]))
         assert await pool.fetchval("SELECT count(*) FROM library_installs") == 0
@@ -409,7 +409,7 @@ def test_manager_install_write_failure_rolls_back_catalog_and_manager(monkeypatc
     run_db(test, monkeypatch, timeout=20)
 
 
-def test_default_owned_added_bot_selects_v4_with_default_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_owned_added_bot_exports_with_default_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(pool: Any) -> None:
         assert (await _export(pool))["format"] == transfer.FORMAT
         await pool.execute("UPDATE managers SET name = 'Coordinator', description = 'Example coordinator' "
@@ -417,7 +417,7 @@ def test_default_owned_added_bot_selects_v4_with_default_metadata(monkeypatch: p
         await pool.execute("INSERT INTO channel_configs (channel_id, channel_type, manager_id, display_name) "
                            "VALUES ('channel-telegram-2', 'telegram', 'manager', 'Example bot')")
         document = await _export(pool)
-        assert document["format"] == transfer.V4_FORMAT
+        assert document["format"] == transfer.FORMAT
         assert document["managers"] == [{"id": "manager", "name": "Coordinator", "description": "Example coordinator",
                                          "idle_timeout_seconds": 0}]
         assert next(channel for channel in document["channels"] if channel["channel_id"] == "channel-telegram-2")["manager_id"] == "manager"

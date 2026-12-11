@@ -45,6 +45,7 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("serve", None): CommandScope.REFUSE,
     ("doctor", None): CommandScope.REFUSE,
     ("auth", "set-password"): CommandScope.REFUSE,
+    ("auth", "show-password"): CommandScope.REFUSE,
     ("auth", "clear-password"): CommandScope.REFUSE,
     ("auth", "sign-out-everywhere"): CommandScope.REFUSE,
     ("dashboard", None): CommandScope.REFUSE,
@@ -76,6 +77,10 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("msgflow", "leads-backfill"): CommandScope.REFUSE,
     ("msgflow", "why"): CommandScope.REFUSE,
     ("decisions", "replay"): CommandScope.REFUSE,
+    ("desktop-service", "serve"): CommandScope.REFUSE,
+    ("desktop-service", "status"): CommandScope.REFUSE,
+    ("desktop-service", "stop"): CommandScope.REFUSE,
+    ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
 }
 
 
@@ -152,12 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     set_password = auth_commands.add_parser("set-password", allow_abbrev=False,
                                            help="Set the browser sign-in password (prompted without echo).")
-    set_password.add_argument("--user", default="admin", help="User name (default admin).")
+    set_password.add_argument("--user", default=None, help="User name (default admin; with --generate, random).")
+    set_password.add_argument("--generate", action="store_true",
+                              help="Make a random password (and user name) and show it once, instead of prompting.")
+    show_password = auth_commands.add_parser(
+        "show-password", allow_abbrev=False,
+        help="Show the generated sign-in again, until the password is changed.")
     clear_password = auth_commands.add_parser("clear-password", allow_abbrev=False,
                                              help="Remove the browser sign-in password.")
     sign_out = auth_commands.add_parser("sign-out-everywhere", allow_abbrev=False,
                                         help="Sign every browser out.")
-    for command in (set_password, clear_password, sign_out):
+    for command in (set_password, show_password, clear_password, sign_out):
         command.add_argument("--runtime-root", help="Override the default ~/.looper state directory.")
     dashboard = commands.add_parser(
         "dashboard", allow_abbrev=False, help="Open the dashboard in this machine's browser, signed in.",
@@ -196,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_location_flags(init_ops)
     _add_service_parser(commands)
+    _add_desktop_service_parser(commands)
     _add_msgflow_parser(commands)
     _add_ledger_parser(commands)
     _add_leads_parser(commands)
@@ -463,6 +474,46 @@ def _add_location_flags(command: argparse.ArgumentParser) -> None:
     command.add_argument("--config", help="The ops file (default <runtime root>/ops/server.toml).")
 
 
+def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
+    desktop = commands.add_parser(
+        "desktop-service",
+        allow_abbrev=False,
+        help="Run or inspect the standalone Mode C machine-wide desktop service (com.looper.desktop).",
+        description=(
+            "Operate the standalone resident desktop service for Mode C computer-use, independent of "
+            "`looper serve` (designed to run as an Aqua LaunchAgent)."
+        ),
+    )
+    sub = desktop.add_subparsers(dest="desktop_service_command", required=True)
+    serve_cmd = sub.add_parser("serve", allow_abbrev=False, help="Run the resident desktop RPC listener.")
+    serve_cmd.add_argument("--socket", help="AF_UNIX socket path (default ~/.looper/desktop-service/desktop.sock).")
+    serve_cmd.add_argument("--state-dir", help="State and lease directory (default ~/.looper/desktop-service).")
+    serve_cmd.add_argument("--audit-dir", help="Audit and redacted screenshot directory (default <state-dir>/audit).")
+    serve_cmd.add_argument("--idle-timeout", type=float, default=1800.0,
+                           help="Idle session timeout in seconds (default 1800).")
+    serve_cmd.add_argument("--fake-driver", action="store_true",
+                           help="Use the in-memory simulated desktop driver instead of the native macOS driver.")
+
+    status_cmd = sub.add_parser("status", allow_abbrev=False, help="Query the desktop service health and lease.")
+    status_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    status_cmd.add_argument("--json", action="store_true", help="Print status as JSON.")
+
+    stop_cmd = sub.add_parser("stop", allow_abbrev=False, help="Emergency-stop active desktop session and revoke lease.")
+    stop_cmd.add_argument("--socket", help="AF_UNIX socket path.")
+    stop_cmd.add_argument("--state-dir", help="State and lease directory.")
+    stop_cmd.add_argument("--json", action="store_true", help="Print result as JSON.")
+
+    plist_cmd = sub.add_parser(
+        "print-launchd-plist",
+        allow_abbrev=False,
+        help="Print the macOS Aqua LaunchAgent plist XML for com.looper.desktop.",
+    )
+    plist_cmd.add_argument("--label", default="com.looper.desktop", help="LaunchAgent label (default com.looper.desktop).")
+    plist_cmd.add_argument("--socket", help="AF_UNIX socket path written into the plist.")
+    plist_cmd.add_argument("--state-dir", help="State directory written into the plist.")
+    plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
+
+
 def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     service = commands.add_parser(
         "service",
@@ -508,6 +559,9 @@ def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     upgrade = service_commands.add_parser(
         "upgrade", allow_abbrev=False, help="Plan, drain, install and restart the changed components.")
     upgrade.add_argument("--dry-run", action="store_true", help="Print the upgrade plan only.")
+    upgrade.add_argument("--full-sync", action="store_true",
+                         help="Run the dependency sync while the service is stopped even when the target's "
+                              "lock and environment match (default off).")
     upgrade.add_argument("--backup-before-stop", action="store_true",
                          help="Take a verified migration backup before draining (default off). Writes after its "
                               "snapshot are absent; reuse expires after 15 minutes. Registry upgrades still back up at startup.")
@@ -523,6 +577,9 @@ def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     upgrade.add_argument("--preflight-wait", type=float, default=0.0,
                          help="With --no-force on a control-plane upgrade, wait for non-keepable runs "
                               "before draining, polling every 15 seconds (default 0, disabled).")
+    upgrade.add_argument("--drain-runs", action="store_true",
+                         help="Wait for all active runs (including keepable runs) to reach a step boundary "
+                              "before stopping (default off).")
     restart.add_argument("--drain", action="store_true", help="Drain active runs before restarting.")
     for command in (upgrade, restart):
         command.add_argument("--drain-timeout", type=float, default=1200.0,
@@ -559,7 +616,19 @@ def main(argv: list[str] | None = None) -> int:
         if warning:
             print(f"warning: {warning}", file=sys.stderr)
         if args.auth_command == "set-password":
-            return auth_commands.set_password(root, args.user)
+            if args.generate:
+                if os.environ.get(child_env.AGENT_RUN_ENV):
+                    print("error: looper auth set-password --generate is the operator's own; run it in your own "
+                          "terminal", file=sys.stderr)
+                    return 4
+                return auth_commands.generate_password(root, args.user)
+            return auth_commands.set_password(root, args.user or "admin")
+        if args.auth_command == "show-password":
+            if os.environ.get(child_env.AGENT_RUN_ENV):
+                print("error: looper auth show-password is the operator's own; run it in your own terminal",
+                      file=sys.stderr)
+                return 4
+            return auth_commands.show_password(root)
         return (auth_commands.clear_password(root) if args.auth_command == "clear-password"
                 else auth_commands.sign_out_everywhere(root))
     if args.command == "dashboard":
@@ -582,6 +651,10 @@ def main(argv: list[str] | None = None) -> int:
         return _init_ops(args)
     if args.command == "service":
         return _service(args)
+    if args.command == "desktop-service":
+        from .agents.browser.desktop import cli_commands as desktop_service_commands
+
+        return desktop_service_commands.run(args)
     if args.command == "msgflow":
         from .agents import msgflow_commands
 
@@ -664,6 +737,10 @@ def _init_ops(args: argparse.Namespace) -> int:
 
 
 def _service(args: argparse.Namespace) -> int:
+    if os.environ.get("LOOPER_CONTAINER") == "1":
+        print("error: looper service requires a host service manager. Use docker compose up, stop, restart or logs. "
+              "See https://github.com/foolzzz/looper/blob/main/docs/deploy/docker.md", file=sys.stderr)
+        return 1
     if args.service_command == "probe":
         from .agents import probe
 
@@ -690,7 +767,8 @@ def _service(args: argparse.Namespace) -> int:
                                   timeout=args.timeout, drain_timeout=args.drain_timeout,
                                   turns_timeout=args.turns_timeout, no_force=args.no_force,
                                   preflight_wait=args.preflight_wait, backup_before_stop=args.backup_before_stop,
-                                  skip_ops_check=args.skip_ops_check))
+                                  skip_ops_check=args.skip_ops_check, full_sync=args.full_sync,
+                                  drain_runs=args.drain_runs))
         elif args.service_command == "restart":
             print(service.restart(host, label=args.label, timeout=args.timeout, drain=args.drain,
                                   drain_timeout=args.drain_timeout, no_force=args.no_force))

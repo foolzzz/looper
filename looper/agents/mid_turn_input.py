@@ -230,14 +230,18 @@ class MidTurnInputs:
     def parent(self, message_id: str) -> str:
         return self._parents.get(message_id, message_id)
 
-    def stop(self, token: TurnToken) -> None:
-        """Withdraw every addition too: a restart must not resurrect a stopped request."""
-        for message_id, parent in self._parents.items():
-            if parent == token.message_id:
-                if (addition := self.agent._turns.find(message_id)) is not None:
-                    addition.request_stop(token.stop.via if token.stop else "chat")
-                if self.agent._bus is not None:
-                    self.agent._bus.settle(message_id)
+    def additions(self, token: TurnToken) -> list[str]:
+        """The ids of the messages merged into ``token``'s turn."""
+        return [message_id for message_id, parent in self._parents.items() if parent == token.message_id]
+
+    def stop(self, token: TurnToken) -> list[str]:
+        """Withdraw every addition too: a restart must not resurrect a stopped request. Never awaits (a stop takes
+        effect before anything else runs); the caller settles the returned ids."""
+        withdrawn = self.additions(token)
+        for message_id in withdrawn:
+            if (addition := self.agent._turns.find(message_id)) is not None:
+                addition.request_stop(token.stop.via if token.stop else "chat")
+        return withdrawn
 
     async def _operator(self, envelope: MessageEnvelope) -> bool:
         from .tiers.manager import _message_client, _message_origin
@@ -341,7 +345,9 @@ class MidTurnInputs:
                 or parse_profile_command(text) is not None or gate_commands.is_command(text)
                 or attention.is_command(text)
                 or envelope.payload.get("attachments") or envelope.payload.get("quote_ref")
-                or gate_routing.references(envelope) is not None or intent_routing.is_reply(text)):
+                or gate_routing.references(envelope) is not None
+                or gate_routing.parse_short_id(text) is not None
+                or intent_routing.is_reply(text)):
             return False
         if await intent_routing.is_bound_revoke(text):
             return False
@@ -482,9 +488,15 @@ class MidTurnInputs:
             same = self._chat(original) == self._chat(item.envelope)
             # A stopped addition always gets the stopped reply; a web stream always needs its terminal event.
             if not same or self._chat(item.envelope)[0] == "web" or outcome is ReplyOutcome.STOPPED:
-                await self.agent._send_reply(item.envelope,
-                    MERGED_REPLY if same and outcome is ReplyOutcome.ANSWERED else relayed_text,
-                    error=error, outcome=outcome)
+                merged_notice = same and outcome is ReplyOutcome.ANSWERED
+                await self.agent._send_reply(
+                    item.envelope,
+                    MERGED_REPLY if merged_notice else relayed_text,
+                    error=error,
+                    outcome=outcome,
+                    persist=not merged_notice,
+                    ephemeral=merged_notice,
+                )
             item.delivered = True
             if item.token.times is not None and text and error is None:
                 item.token.times.first_reply_at = datetime.now(timezone.utc)
@@ -502,9 +514,13 @@ class MidTurnInputs:
         except Exception:
             logger.warning("could not record merged inputs for %s", token.message_id, exc_info=True)
         finally:
+            handled = []
             for item in running.inputs:
                 self._parents.pop(item.envelope.message_id, None)
                 item.token.settle(token.outcome)
                 self.agent._persisted.discard(item.envelope.message_id)
-                if item.delivered and self.agent._bus is not None:
-                    self.agent._bus.settle_handled(item.envelope)
+                if item.delivered:
+                    handled.append(item.envelope)
+            # Marks last and in one write: a cancellation during it cannot skip the cleanup above.
+            if handled and self.agent._bus is not None:
+                await self.agent._bus.settle_handled_many(handled)

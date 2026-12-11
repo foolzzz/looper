@@ -15,11 +15,22 @@ from tests.db_support import DSN, run_db
 FIXTURE = Path(__file__).parent / "fixtures/message_collection_off_bridge.json"
 
 
-# The recorded items stay the fixed revision's (the provenance test below reproduces them from it). The one tool whose
-# schema gained the optional ``start`` property since then is listed here with its current digest.
-CREATE_START_DIGESTS = {
-    "tool/client/looper_task_create": "278646a1aa9d3040333d93ab096462aa0fd4c7dd51585a8f4b9cbc9620e1b9fe",
-    "tool/manager/looper_task_create": "4bd0595f380fccb800d9502db18f359ad4294a9e22c29c19966e59abf051e9a3",
+# Keep the historical fixture reproducible and record intentional schema and Manager prompt changes separately.
+# The export tool description now names v5.
+UPDATED_TOOL_DIGESTS = {
+    "contract/manager": "5b87c6307dcfe853d7801846ca359aa43259a0943d921a9c9b95d503f3f134d7",
+    "process/manager": "458faa4d3550318215f5bd7814e758193f5fdb1b490b377cb6c7336c441e7a50",
+    "prompt/manager": "ab098e2f8f82837ef70d6a14486cc43c85f548386e95ce0f6a6ffe1ddc02ee9c",
+    "tool/client/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
+    "tool/manager/looper_config_export": "fb519fa45b42a60cb1c091e5b2c02aaa651ce52cc1b36e9e019fc7e7ff283d1f",
+    "tool/client/looper_task_create": "1fc3e8916e1216ec553a596010858ce8cd1d24bff80664bff401dc2678724b77",
+    "tool/manager/looper_task_create": "30acc6f991e15bd193aeba8ab63b136b284729ee190297f074453627357ffcb7",
+    "tool/client/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/manager/looper_catalog": "db9a8913558417435e5e3d0e9b9c0d425578573f14e3c7f602b1acc9c4c5e1af",
+    "tool/manager/looper_confirm": "f973292e40966f9332e2e7e98abeafccf98d9b71c3ae70ba6373f7bbe7b7e38f",
+    "tool/client/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
+    "tool/manager/looper_settings": "ea6336e3bb23fc96e553a753aa781641a6db853f648657cfa0b4460b19cbc369",
+    "tool/room/looper_room_post": "316c732ca47b3f1f2981058f942078c20e8b26c618e259d0546fdfa2c9f03546",
 }
 
 
@@ -30,9 +41,9 @@ def test_existing_surface_matches_fixed_revision_per_item(mode):
     assert expected["baseline_revision"] == BASELINE
     actual = snapshot()
     assert actual.keys() == expected["items"].keys()
-    assert CREATE_START_DIGESTS.keys() <= actual.keys()
+    assert UPDATED_TOOL_DIGESTS.keys() <= actual.keys()
     for name, digest in actual.items():
-        assert digest == CREATE_START_DIGESTS.get(name, expected["items"][name]), (mode, name)
+        assert digest == UPDATED_TOOL_DIGESTS.get(name, expected["items"][name]), (mode, name)
 
 
 def test_off_bridge_fixture_provenance_is_pinned():

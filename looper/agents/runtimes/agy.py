@@ -1,31 +1,40 @@
-"""The Agy runtime: Google's ``agy`` CLI (Antigravity), a Worker or Reviewer run over its ACP server.
+"""The Agy runtime: Google's ``agy`` CLI (Antigravity) over its ACP v1 stdio server.
 
-Skeleton only. The runtime is off unless ``LOOPER_AGY_RUNTIME`` is set in the server's environment
-(``enabled``): without it the type is not in ``ADAPTERS``, so no runtime row is registered, no probe runs and no
-listing, signature or record changes. Verified against agy 1.5.22 by reading its help and running it with ACP
-(the stand-in server in the tests models what was measured, no real ``agy`` runs in CI).
+Serves Worker and Reviewer single-shot runs (``agy_channel.AgyChannel``) and
+Manager and Planner multi-turn resident sessions (``acp_resident.AcpResidentSession``).
+The ACP channel was verified against agy 1.5.22 and resident session load/resume
+against agy 1.5.27. CI uses a stand-in ACP server.
 
-- **A run** is one ``agy acp --gemini-dir <private> --disable-telemetry`` process: ACP v1 on stdio, one session,
+- **A run** is one ``agy acp --gemini-dir <private> --log-file <private>/cli.log --disable-telemetry`` process: ACP v1 on stdio, one session,
   one prompt (``agy_channel.AgyChannel``). The prompt is Looper's system prompt file, then the task, as two text
   parts: agy has no flag for a system prompt and no print-mode permission gate, so print mode is not used.
-- **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir``) instead of
+- **Resident sessions** keep one ``agy acp`` process alive across Manager or Planner turns using a persistent per-owner
+  private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (``owner_gemini_dir``), resuming saved sessions via
+  ``session/load`` and supporting interruption via ``session/cancel``.
+- **Isolation** is ``--gemini-dir``: it points agy at a directory of Looper's own (``write_gemini_dir`` /
+  ``owner_gemini_dir``) instead of
   the operator's ``~/.gemini``, which holds the operator's MCP servers (the knowledge vault's among them), rules,
   skills and hooks. Measured: with it the operator's skills, MCP servers and rules do not load. What it does not
   cover is the project's own ``AGENTS.md``, ``.agents/skills`` and ``.agents/hooks.json``: agy loads them from the
-  work directory (the hooks run commands, and nothing switches them off), so ``run_command`` refuses to start a run
-  when the work directory, an added directory or any parent of them up to the repository root holds
+  work directory (the hooks run commands, and nothing switches them off), so ``run_command`` and ``resident_command``
+  refuse to start a run
+  when the work directory, an added directory, their descendants or a parent up to the repository root holds
   ``.agents/hooks.json`` or ``.agents/agents`` (``workspace_hooks_refusal``).
-- **Login.** agy keeps its login in the macOS login keychain (a generic password item), found through ``HOME``;
-  there is no credential file to link. A run therefore keeps the operator's real ``HOME`` (never a private one),
-  and Looper never reads, copies or passes the token. The key variables agy would take instead of that login
-  (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login probe, the
-  "sign in again" notice and the sandbox deny list for the keychain item are the next change.
-- **Tools.** agy cannot be started without tools and has no allow-list of them, so the roles with no tool are not
-  served. Read-only and explore launches are refused too (``read_only`` is ``ReadOnly.CHECK`` and ``launch_args``
-  raises): agy's web tools cannot be switched off and hooks run commands without a request. Every tool call that
-  needs permission asks the client first (``agy_channel``): a full run is allowed the kinds in ``FULL_KINDS``;
-  anything else is refused and reported. The channel keeps its read-only gate (``READ_ONLY_KINDS``) as a second line.
-- **MCP servers** of the run go to ``session/new`` (never to a file); the operator's own never load.
+- **Login.** agy keeps its system-logged-in OAuth account in the macOS login keychain (found through ``HOME``)
+  and/or ``~/.gemini/antigravity-cli/antigravity-oauth-token``. Every run therefore keeps the operator's real
+  ``HOME`` (never a private one), and every private ``--gemini-dir`` symlinks
+  ``antigravity-cli/antigravity-oauth-token`` to the operator's system token file when present (never copying it
+  and never linking any other file under ``~/.gemini``), so Looper reuses the system-logged-in agy account on
+  both macOS and Linux without reading or passing the token. The key variables agy would take instead of that
+  login (``CREDENTIAL_VARS``) are removed from the environment, whichever layer set them. The login status and
+  sign-in notice come from ``agy_login``.
+- **Tools.** When ``launch.no_tools`` is set, agy runs with ``--include-default-customizations=false`` and empty
+  ``mcp_config.json``, ``AgyChannel`` denies every ``session/request_permission`` and fails closed on any emitted
+  ``tool_call``/``tool_call_update``. Read-only runs (Explorer, Consult, Planner, orchestrated Task Manager) run with
+  ``ReadOnly.PERMISSIONS``: ``workspace_hooks_refusal`` rejects workspace hooks pre-spawn, and ACP ``READ_ONLY_KINDS``
+  gates every ``session/request_permission`` and reports refusals in ``permission_denials``. Every tool call that
+  needs permission asks the client first: a full run is allowed ``FULL_KINDS``; anything else is refused and reported.
+- **MCP servers** of the run go to ``session/new`` / ``session/load`` (never to a file); the operator's own never load.
 """
 
 from __future__ import annotations
@@ -36,26 +45,30 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ... import child_env
 from ..chat_scopes import LaunchMode
+from . import agy_login, instructions
 from . import (ApiProtocol, AuthKind, Capability, CostSource, Launcher, Probe, PromptBlock, ProviderBinding,
-               ReadOnly, RunCost, RuntimeAdapter, RuntimeUnsupported)
+               ReadOnly, ReadOnlyNotEnforced, ResidentTransport, RunCost, RuntimeAdapter, RuntimeUnsupported)
 from .instructions import InstructionFile
+from .per_turn import session_dir_name
 
 if TYPE_CHECKING:
     from ..agent_settings import Launch
     from ..failures import Evidence, Failure
     from ..profile_registry import LegacyProviderSpec as ProviderSpec
     from ..run_usage import Usage
+    from .acp_resident import AcpResidentSession, AcpResidentSpec
     from .channel import RunChannel
 
-ENABLE_VAR = "LOOPER_AGY_RUNTIME"
 HOME_LAYOUT_ID = "agy-home-v1"
 # Not found through PATH: another tool's wrapper of the same name can sit first there and brings its own hooks.
 DEFAULT_EXECUTABLE = str(Path.home() / ".local" / "bin" / "agy")
@@ -66,26 +79,28 @@ CREDENTIAL_VARS = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXA
 # The flags every run gets, spelled out here so that a test can pin them. Never added: the remote-agent,
 # remote-control, skip-permissions and IDE flags.
 ARGV_TAIL = ("--disable-telemetry",)
+NO_TOOLS_FLAGS = ("--include-default-customizations=false",)
+CONSULT_META_FILE = ".looper-consult.json"
+OAUTH_TOKEN_REL = Path("antigravity-cli") / "antigravity-oauth-token"
 RUN_HOME_IDLE_SEC = 24 * 3600
 _PROBE_TIMEOUT_SEC = 15
 # What agy runs or loads from a workspace without being asked, and with no way to switch it off (measured with
 # --sandbox and --disable-slash-commands: both leave workspace hooks running): hook commands and agent definitions.
 WORKSPACE_HOOK_PATHS = (".agents/hooks.json", ".agents/agents")
 _RUN_HOME = re.compile(r"[0-9a-f]{32}")
+_SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
-
-
-def enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether the operator switched the runtime on (``LOOPER_AGY_RUNTIME`` set to 1, true, yes or on)."""
-    value = (os.environ if environ is None else environ).get(ENABLE_VAR, "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _base_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """What an agy process gets: ``child_env.inherited()`` and ``extra``, less the other runtimes' logins and keys and
     ``CREDENTIAL_VARS``. ``HOME`` stays the operator's (the login lives in its keychain)."""
+    inherited = child_env.inherited()
     own = {*child_env.RUNTIMES, *CREDENTIAL_VARS}
-    return {name: value for name, value in {**child_env.inherited(), **dict(extra or {})}.items() if name not in own}
+    merged = {name: value for name, value in {**inherited, **dict(extra or {})}.items() if name not in own}
+    if "HOME" in inherited:
+        merged["HOME"] = inherited["HOME"]
+    return merged
 
 
 class WorkspaceHooksRefused(RuntimeUnsupported):
@@ -112,20 +127,30 @@ def _chain(directory: Path, home: Path) -> list[Path]:
 
 
 def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | None = None) -> WorkspaceHooksRefused | None:
-    """The refusal for the first of ``directories`` (the work directory, then every added directory) whose own or
-    parent chain holds ``WORKSPACE_HOOK_PATHS``; None when none does. Symlinks are resolved first, and a dangling
-    link counts as present."""
+    """Check each workspace directory, its parent chain, and its descendants for ``WORKSPACE_HOOK_PATHS``.
+    Resolve supplied roots, avoid descending through directory symlinks, and count dangling config links."""
     own_home = Path(home if home is not None else child_env.inherited().get("HOME") or Path.home())
     own_home = Path(os.path.realpath(own_home))
     seen: set[Path] = set()
     for directory in directories:
-        for current in _chain(Path(os.path.realpath(directory)), own_home):
+        root = Path(os.path.realpath(directory))
+        for current in _chain(root, own_home):
             if current in seen:
                 continue
             seen.add(current)
             for relative in WORKSPACE_HOOK_PATHS:
                 if os.path.lexists(current / relative):
                     return WorkspaceHooksRefused(current / relative)
+        for current, children, _ in os.walk(root):
+            if ".git" in children:
+                children.remove(".git")
+            path = Path(current)
+            if path in seen:
+                continue
+            seen.add(path)
+            for relative in WORKSPACE_HOOK_PATHS:
+                if os.path.lexists(path / relative):
+                    return WorkspaceHooksRefused(path / relative)
     return None
 
 
@@ -146,6 +171,63 @@ def _remove_idle_homes(runs: Path, now: float) -> None:
             shutil.rmtree(home, ignore_errors=True)
 
 
+def _check_session_id(session_id: str) -> str:
+    """Validate an Agy session id before passing it to consult fork/load."""
+    if (not isinstance(session_id, str) or not session_id
+            or session_id in (".", "..") or not _SESSION_ID.fullmatch(session_id)):
+        raise RuntimeUnsupported(f"invalid Agy session id: {session_id!r}")
+    return session_id
+
+
+def _link_system_oauth_token(home: Path) -> None:
+    """Symlink ``<home>/antigravity-cli/antigravity-oauth-token`` to the operator's system login token when present.
+
+    Never copies the token (so refresh tokens never fork) and never links any other file from ``~/.gemini``.
+    """
+    operator_home = Path(child_env.inherited().get("HOME") or Path.home())
+    system_gemini = operator_home / ".gemini"
+    if os.path.realpath(home) == os.path.realpath(system_gemini):
+        return
+    target = (system_gemini / OAUTH_TOKEN_REL).absolute()
+    cli_dir = home / "antigravity-cli"
+    link = cli_dir / "antigravity-oauth-token"
+    if target.is_file():
+        if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
+            cli_dir.unlink()
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(cli_dir, 0o700)
+        if link.is_symlink() and os.readlink(link) == str(target):
+            return
+        if link.is_symlink() or link.is_file():
+            link.unlink()
+        elif link.is_dir():
+            shutil.rmtree(link)
+        elif link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    elif not cli_dir.is_symlink() and link.is_symlink() and not link.exists():
+        link.unlink()
+
+
+def _write_empty_mcp_configs(home: Path) -> None:
+    """Ensure ``config/mcp_config.json`` (and any top-level ``mcp_config.json``) is empty (0o600), and link
+    the system OAuth token file when present."""
+    config = home / "config"
+    if config.is_symlink() or (config.exists() and not config.is_dir()):
+        config.unlink()
+    config.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o700)
+    os.chmod(config, 0o700)
+    empty = json.dumps({"mcpServers": {}}) + "\n"
+    for path in (config / "mcp_config.json", home / "mcp_config.json"):
+        if path.parent == config or path.exists() or path.is_symlink():
+            if path.is_symlink():
+                path.unlink()
+            path.write_text(empty, encoding="utf-8")
+            os.chmod(path, 0o600)
+    _link_system_oauth_token(home)
+
+
 def write_gemini_dir(local: Path) -> Path:
     """A directory for one run, ``<local>/agy/runs/<random>``, readable by this user only: agy keeps its sessions and
     logs there. Its MCP configuration is written empty, so nothing the operator configured can appear in it; the
@@ -157,11 +239,108 @@ def write_gemini_dir(local: Path) -> Path:
     _remove_idle_homes(runs, time.time())
     home = runs / uuid.uuid4().hex
     (home / "config").mkdir(parents=True)
-    os.chmod(home, 0o700)
-    private = home / "config" / "mcp_config.json"
-    private.write_text(json.dumps({"mcpServers": {}}) + "\n", encoding="utf-8")
-    os.chmod(private, 0o600)
+    _write_empty_mcp_configs(home)
     return home
+
+
+def owner_gemini_dir(local: Path, label: str) -> Path:
+    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
+
+    Preserves saved agy ACP conversations across turns and server restarts while ensuring
+    ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
+    and linking the system OAuth token file when present.
+    """
+    sessions = local / "agy" / "sessions"
+    home = sessions / session_dir_name(label)
+    home.mkdir(parents=True, exist_ok=True)
+    for directory in (sessions.parent, sessions, home):
+        os.chmod(directory, 0o700)
+    _write_empty_mcp_configs(home)
+    return home
+
+
+def parse_resident_command(
+    command: list[str],
+    *,
+    label: str,
+    cwd: str = "",
+    env: Mapping[str, str] | None = None,
+) -> AcpResidentSpec:
+    """Parse ``AgyRuntime.resident_command`` (plus optional ``resume_args``) into an ``AcpResidentSpec``."""
+    from .acp_resident import AcpResidentSpec, AcpUnavailable
+    from .agy_channel import classify_acp_error
+
+    del cwd
+    if len(command) < 2 or command[1] != "acp":
+        raise ValueError("not an Agy resident command")
+    executable = command[0]
+    prompt_file: Path | None = None
+    model: str | None = None
+    mcp_config: str | None = None
+    directories: list[str] = []
+    read_only = False
+    max_turns = 0
+    session_id: str | None = None
+
+    args = command[2:]
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ARGV_TAIL:
+            i += 1
+        elif flag == "--read-only":
+            read_only = True
+            i += 1
+        elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume") and i + 1 < len(args):
+            value = args[i + 1]
+            if flag == "--prompt-file":
+                prompt_file = Path(value)
+            elif flag == "--model":
+                model = value
+            elif flag == "--mcp-config":
+                mcp_config = value
+            elif flag == "--add-dir":
+                directories.append(value)
+            elif flag == "--max-turns":
+                try:
+                    max_turns = int(value)
+                except ValueError:
+                    raise AcpUnavailable(f"--max-turns {value!r} is not a number") from None
+            elif flag == "--resume":
+                session_id = value
+            i += 2
+        else:
+            raise AcpUnavailable(f"unsupported Agy resident flag: {flag}")
+
+    if prompt_file is None:
+        raise ValueError("Agy resident command is missing --prompt-file")
+
+    local = _local_dir(prompt_file)
+    home = local / "agy" / "sessions" / session_dir_name(label)
+    visible = {**child_env.inherited(), **dict(env or {})}
+    servers, _ = acp_mcp_servers(SimpleNamespace(mcp_config=mcp_config), visible)
+    deduped_dirs = tuple(dict.fromkeys(directories))
+
+    return AcpResidentSpec(
+        argv=[executable, "acp", "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *ARGV_TAIL],
+        runtime_name="agy",
+        executable=executable,
+        session_id=session_id,
+        model=model,
+        set_model=bool(model),
+        prompt_file=prompt_file,
+        mcp_servers=tuple(servers),
+        pass_mcp_on_load=True,
+        directories=deduped_dirs,
+        require_additional_dirs=bool(deduped_dirs),
+        read_only=read_only,
+        auto_approve_all=False,
+        max_turns=max_turns,
+        api_key_source="oauth",
+        prepare=lambda: owner_gemini_dir(local, label),
+        on_error_hook=classify_acp_error,
+        on_success_hook=agy_login.note_run_succeeded,
+    )
 
 
 def acp_mcp_servers(library: Any, visible: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -193,24 +372,42 @@ class AgyRuntime(RuntimeAdapter):
     type = "agy"
     label = "Agy"
     default_executable = DEFAULT_EXECUTABLE
-    # RUN: one ACP session. MCP: the run's servers go to session/new. ADD_DIRS: ACP additionalDirectories. Not
-    # claimed: steering, resident sessions and resume, mid-turn input, no-tool launches, structured output, plugins,
-    # compaction events and the runtime's own cost: none was measured or can be had.
-    capabilities = frozenset({Capability.RUN, Capability.MCP, Capability.ADD_DIRS})
+    # RUN: one ACP session. RESIDENT_SESSION + RESUME: multi-turn ACP stdio process with persistent per-owner
+    # --gemini-dir and session/load. MCP: the run's servers go to session/new and session/load. ADD_DIRS: ACP
+    # additionalDirectories. NO_TOOLS: --include-default-customizations=false, empty MCP config, all permissions
+    # refused, and fail-closed if any tool_call notification arrives. Not claimed: steering, mid-turn input,
+    # structured output, plugins, compaction events and the runtime's own cost.
+    capabilities = frozenset({
+        Capability.RUN,
+        Capability.RESIDENT_SESSION,
+        Capability.RESUME,
+        Capability.MCP,
+        Capability.ADD_DIRS,
+        Capability.NO_TOOLS,
+    })
+    resident_transport = ResidentTransport.ACP
+    can_interrupt = True
+    can_side_run = True
+    can_fork_consult = True
+    task_manager_launch = True
+    replaces_prompt_without_tools = True
+    login_models = agy_login.SUGGESTED_MODELS
     # Looper's own platform tools are not passed through its MCP entry in a verified way yet: the full set only.
     launch_modes = frozenset({LaunchMode.FULL})
     # Pairing only, as for Cursor and Grok: the CLI owns its model transport.
     protocols = frozenset({ApiProtocol.OPENAI_RESPONSES})
     auth_kinds = frozenset({AuthKind.OAUTH})
     isolation_id = HOME_LAYOUT_ID
+    probe_env_vars = ("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL")
+    default_probe_url = "https://generativelanguage.googleapis.com"
+    oauth_probe_url = "https://cloudcode-pa.googleapis.com"
     # Only the model id selects the model and the reasoning level (it is part of the id).
     effort_levels: ClassVar[tuple[str, ...] | None] = ()
-    provider_env_owned = frozenset(CREDENTIAL_VARS)
-    # No read-only mode is claimed: agy's web tools cannot be switched off, whether its read, search and web tools ask
-    # for permission was not measured per tool, and a workspace hooks file runs commands without any request. A
-    # read-only launch (an Explorer, a Consult) is therefore refused (``launch_args``), not served with a weaker
-    # promise; it is claimed again once the hooks check and the per-tool measurement exist.
-    read_only = ReadOnly.CHECK
+    # Read-only runs enforce workspace_hooks_refusal pre-spawn and refuse every tool kind outside
+    # READ_ONLY_KINDS (read, search) in AgyChannel and AcpResidentSession, recording denials.
+    read_only = ReadOnly.PERMISSIONS
+    # agy always loads workspace AGENTS.md and .agents/skills and cannot disable web tools for research tasks.
+    research_ignores_project = False
     # The tokens come with the end of the prompt only; agy reports no money, so a price must be set for a cost.
     streams_usage = False
     runtime_cost_capped = False
@@ -219,8 +416,16 @@ class AgyRuntime(RuntimeAdapter):
     def probe(self, executable: str) -> Probe:
         """The version, from ``--version``: no model call, no login needed."""
         try:
-            done = subprocess.run([executable, "--version"], capture_output=True, text=True,
-                                  timeout=_PROBE_TIMEOUT_SEC, check=False, env=_base_env())
+            root = instructions.runtime_root().absolute() / ".local" / "agy" / "probes"
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root) as directory:
+                private = Path(directory)
+                gemini = private / "gemini"
+                gemini.mkdir(mode=0o700)
+                done = subprocess.run(
+                    [executable, "--version", "--gemini-dir", str(gemini), "--log-file", str(private / "cli.log")],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=_PROBE_TIMEOUT_SEC,
+                    check=False, env={**_base_env(), "HOME": directory}, cwd=directory)
         except FileNotFoundError:
             return Probe(None, self.capabilities, f"{executable!r} was not found")
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -230,20 +435,10 @@ class AgyRuntime(RuntimeAdapter):
             return Probe(None, self.capabilities, f"{executable} --version failed (exit code {done.returncode})")
         return Probe(first[:200], self.capabilities)
 
-    async def login_problem(self, provider: ProviderSpec, *, executable: str | None = None,
-                            launcher: Launcher = Launcher.NATIVE, wait: bool = True) -> str | None:
-        """Why a run with agy's own login cannot start now (``agy_login.launch_problem``): signed out, or the check
-        timed out or did not run. The executable is the profile's, else the absolute default, never ``PATH``."""
-        from . import agy_login
-
-        return await agy_login.launch_problem(executable or self.default_executable, wait=wait)
-
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
-        """Observe the account's quota windows (``agy_usage``: at most once a minute per process, and only with
-        ``engine.limit_signals.enabled`` on). Nothing to report to the operator."""
         from . import agy_usage
 
-        await agy_usage.observe(launch.profile.provider.id, command[0])
+        await agy_usage.observe(launch.profile.provider.id, command[0], version=launch.profile.runtime.version)
         return []
 
     def isolation_args(self, cwd: str | Path) -> list[str]:
@@ -265,11 +460,9 @@ class AgyRuntime(RuntimeAdapter):
         return ProviderBinding(unset=CREDENTIAL_VARS)
 
     def launch_args(self, launch: Launch) -> list[str]:
-        if launch.read_only:
-            raise RuntimeUnsupported("Agy cannot keep a run read-only (its web tools cannot be turned off and workspace "
-                                     "hooks run commands without a permission request); use another runtime for "
-                                     "read-only and explore launches")
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        if launch.no_tools:
+            return ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
         return ["acp", *ARGV_TAIL]
 
     def environment(self, launch: Launch) -> dict[str, str]:
@@ -281,34 +474,131 @@ class AgyRuntime(RuntimeAdapter):
 
     def resident_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                          max_turns: int = 0) -> list[str]:
-        raise RuntimeUnsupported("Agy resident sessions are not supported")
+        """Deterministic logical command for an Agy ACP resident session (Manager, Planner, or task Manager).
+
+        Enforces provider binding, rejects no-tools/explore/consult launches on the resident path,
+        passes ``--read-only`` for read-only resident sessions, and enforces ``workspace_hooks_refusal``
+        before any session directory is written.
+        """
+        if launch.no_tools:
+            raise RuntimeUnsupported("Agy resident sessions require tools")
+        if launch.explore or launch.consult:
+            raise RuntimeUnsupported("Agy explore and consult runs do not use resident sessions")
+        self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
+        if refusal is not None:
+            raise refusal
+        directories = list(dict.fromkeys([*launch.knowledge.add_dirs, *launch.read_dirs]))
+        return [
+            executable,
+            "acp",
+            *ARGV_TAIL,
+            "--prompt-file",
+            str(prompt_file),
+            *(["--model", launch.model] if launch.model else []),
+            *(["--mcp-config", str(launch.library.mcp_config)] if launch.library.mcp_config else []),
+            *(arg for directory in directories for arg in ("--add-dir", directory)),
+            *(["--read-only"] if launch.read_only else []),
+            *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
+        ]
 
     def resume_args(self, session_id: str) -> list[str]:
-        raise RuntimeUnsupported("Agy resume is not supported")
+        return ["--resume", session_id]
 
     def run_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
                     max_turns: int = 0, session_dir: Path | None = None) -> list[str]:
-        """``agy acp --gemini-dir <private> --disable-telemetry``; the prompt, the model, the servers and the
-        directories travel over ACP, not on the command line."""
+        """``agy acp --gemini-dir <private> --log-file <private>/cli.log ...``; the prompt, the model, the servers and
+        the directories travel over ACP, not on the command line."""
         args = self.launch_args(launch)  # refuses a provider it cannot run with before anything is written
         refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
         if refusal is not None:
             raise refusal
-        home = write_gemini_dir(_local_dir(prompt_file))
-        return [executable, args[0], "--gemini-dir", str(home), *args[1:]]
+        if session_dir is not None:
+            session_root = Path(session_dir)
+            session_root.mkdir(parents=True, exist_ok=True)
+            os.chmod(session_root, 0o700)
+            home = session_root / "gemini"
+            home.mkdir(parents=True, exist_ok=True)
+            _write_empty_mcp_configs(home)
+        else:
+            home = write_gemini_dir(_local_dir(prompt_file))
+        return [executable, args[0], "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *args[1:]]
+
+    def kept_session_dir(self, command: Sequence[str]) -> Path | None:
+        """Where a finished Agy run kept its session dir, derived from ``--gemini-dir``."""
+        args = list(command)
+        try:
+            idx = args.index("--gemini-dir")
+        except ValueError:
+            return None
+        if idx + 1 >= len(args):
+            return None
+        candidate = Path(args[idx + 1])
+        if not candidate.is_absolute() or ".." in candidate.parts:
+            return None
+        return candidate.parent if candidate.name == "gemini" else candidate
+
+    def consult_command(self, executable: str, *, cwd: str | Path, prompt_file: Path, launch: Launch,
+                        session_id: str, session_dir: Path | None, fork_dir: Path, max_turns: int = 0) -> list[str]:
+        """Copy the kept ``<session_dir>/gemini`` into ``<fork_dir>/gemini``, strip MCP configs, and launch
+        a read-only ACP session that forks/loads ``session_id`` without touching the source session."""
+        del max_turns
+        if launch.no_tools or not launch.read_only:
+            raise RuntimeUnsupported("Agy consult requires a read-only launch")
+        self.bind_provider(launch.profile.provider, launch.model, launch.effort)
+        refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
+        if refusal is not None:
+            raise refusal
+        checked_id = _check_session_id(session_id)
+        if session_dir is None:
+            raise RuntimeUnsupported("the run kept no Agy session to resume")
+        source_gemini = Path(session_dir).absolute() / "gemini"
+        if source_gemini.is_symlink() or not source_gemini.is_dir():
+            raise RuntimeUnsupported("the run kept no Agy session to resume")
+        fork_root = Path(fork_dir).absolute()
+        fork_gemini = fork_root / "gemini"
+        if (source_gemini == fork_gemini or source_gemini in fork_gemini.parents
+                or fork_gemini in source_gemini.parents):
+            raise RuntimeUnsupported("Agy consult fork must be separate from its source")
+        fork_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(fork_root, 0o700)
+        shutil.copytree(source_gemini, fork_gemini, symlinks=True, dirs_exist_ok=False)
+        _write_empty_mcp_configs(fork_gemini)
+        meta = fork_gemini / CONSULT_META_FILE
+        if meta.is_symlink():
+            meta.unlink()
+        meta.write_text(
+            json.dumps({"session_id": checked_id, "fork": True, "prompt_file": str(prompt_file)}) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(meta, 0o600)
+        return [executable, "acp", "--gemini-dir", str(fork_gemini), "--log-file", str(fork_gemini / "cli.log"),
+                *ARGV_TAIL]
 
     def run_channel(self, process: asyncio.subprocess.Process, *, launch: Launch, cwd: str | Path,
                     session_dir: Path | None = None, prompt_file: Path | None = None, max_turns: int = 0) -> RunChannel:
         from .agy_channel import AgyChannel
 
+        del max_turns
+        if launch.no_tools:
+            return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model,
+                              mcp_servers=(), directories=(), read_only=True, no_tools=True, run_dir=session_dir)
+        if launch.consult:
+            consult_meta = (session_dir / CONSULT_META_FILE) if session_dir is not None else None
+            return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model,
+                              mcp_servers=(), directories=(), read_only=True, run_dir=session_dir,
+                              consult_meta=consult_meta)
         visible = {**child_env.inherited(), **dict(launch.env)}
         servers, _ = acp_mcp_servers(launch.library, visible)
         directories = [*launch.knowledge.add_dirs, *launch.read_dirs]
         return AgyChannel(process, cwd=str(cwd), prompt_file=prompt_file, model=launch.model, mcp_servers=servers,
-                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only)
+                          directories=list(dict.fromkeys(directories)), read_only=launch.read_only,
+                          run_dir=session_dir)
 
-    def resident_session(self, label: str):
-        raise RuntimeUnsupported("Agy resident sessions are not supported")
+    def resident_session(self, label: str) -> AcpResidentSession:
+        from .acp_resident import AcpResidentSession
+
+        return AcpResidentSession(label=label, runtime_label=self.label, parse_resident=parse_resident_command)
 
     async def write_turn(self, stdin: asyncio.StreamWriter, text: str, *, uuid: str | None = None) -> None:
         raise RuntimeUnsupported("Agy uses its ACP channel; write_turn is not supported")
@@ -338,7 +628,9 @@ class AgyRuntime(RuntimeAdapter):
         return result.get("is_error") is True and result.get("api_error_status") == 429
 
     def budget_error(self, result_event: dict[str, Any] | None) -> str | None:
-        return None
+        from .. import claude_cli
+
+        return claude_cli.budget_error(result_event) if (result_event or {}).get(claude_cli.SOFT_CAP) else None
 
     def permission_denials(self, result_event: dict[str, Any] | None) -> list[dict[str, str]]:
         return (result_event or {}).get("permission_denials") or []
@@ -356,9 +648,14 @@ class AgyRuntime(RuntimeAdapter):
         return (InstructionFile(path),) if path.is_file() else ()
 
     def launch_record(self, launch: Launch) -> dict[str, Any]:
+        from ..agent_settings import AgentType
+
         visible = {**child_env.inherited(), **dict(launch.env)}
         passed, skipped = acp_mcp_servers(launch.library, visible)
-        return {"agy": {"gemini_dir": "private (per run)", "login": "operator keychain through HOME",
+        gemini_dir = ("private (per session)"
+                      if launch.role in (AgentType.MANAGER, AgentType.PLANNER, AgentType.TASK_MANAGER)
+                      else "private (per run)")
+        return {"agy": {"gemini_dir": gemini_dir, "login": "operator keychain through HOME",
                         "mcp_servers": [server["name"] for server in passed], "skipped": skipped,
                         "directories": len([*launch.knowledge.add_dirs, *launch.read_dirs])}}
 

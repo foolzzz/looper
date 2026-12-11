@@ -149,10 +149,20 @@ while (line := stdin.readline()) is not None:
             def posts():
                 return [json.loads(line) for line in lark_log.read_text().splitlines()] if lark_log.exists() else []
 
-            _wait(lambda: any("+messages-reply" in call and WITHHELD_MEMORY_REPLY in call for call in posts()), posts)
+            delivery_ops = ("+messages-reply", "+messages-edit", "+messages-send", "patch")
+            _wait(
+                lambda: any(
+                    any(op in call for op in ("+messages-reply", "+messages-edit"))
+                    and WITHHELD_MEMORY_REPLY in call
+                    for call in posts()
+                ),
+                posts,
+            )
+            recorded = posts()
+            assert any("+messages-reply" in call and "om_memory_group" in call for call in recorded)
             listings = [json.loads(line) for line in (runtime / "tools.jsonl").read_text().splitlines()]
             direct = next(item for item in listings if GROUP_ASK not in item["input"])
             group = next(item for item in listings if GROUP_ASK in item["input"])
             assert "looper_memory_propose" in direct["tools"]
             assert "looper_memory_propose" not in group["tools"]
-            assert not any("+messages-reply" in call and STATEMENT in call for call in posts())
+            assert not any(any(op in call for op in delivery_ops) and STATEMENT in call for call in recorded)

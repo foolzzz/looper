@@ -20,7 +20,7 @@ from looper.agents.run_usage import Usage
 from looper.agents.serve import seed_channel_configs
 from looper.agents.tiers.manager import DEFAULT_SYSTEM_PROMPT, ManagerAgent, ManagerConfig
 from looper.db import managers
-from tests.db_support import DSN, run_db
+from tests.db_support import DSN, recognition_ready, run_db
 from tests.manager_surface_support import BASELINE, assert_main_surfaces, normalized, sections
 from tests.memory_propose_support import setup
 
@@ -124,9 +124,10 @@ async def _observe(root, monkeypatch, *, case="default", definition=None):
         await bus.shutdown()
 
 
-def _assert_unavailable(view, root, *, scoped=False):
+def _assert_unavailable(view, root, *, scoped=False, group=False):
     if not scoped:
-        assert_main_surfaces(view["tools"], view["system"], root)
+        assert_main_surfaces(view["tools"], view["system"], root,
+                             omitted_tools=frozenset({"looper_config_export"}) if group else frozenset())
     assert memory_propose.TOOL_NAME not in [tool["name"] for tool in view["tools"]]
     assert "## Memory proposals" not in view["system"]
     assert len(view["signature"]) == (7 if scoped else 6)
@@ -151,7 +152,7 @@ def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tm
                 "allowed_open_ids": ["ou_synthetic_operator", "ou_synthetic_other"]}))
         root = tmp_path / "runtime"
         baseline = await _observe(root, monkeypatch, case=case, definition=definition)
-        _assert_unavailable(baseline, root, scoped=case == "scenario")
+        _assert_unavailable(baseline, root, scoped=case == "scenario", group=case == "group")
         if case != "unset":
             await setup(pool, tmp_path)
             raw = json.loads(await pool.fetchval("SELECT value FROM system_settings WHERE key='memory_write'"))
@@ -163,7 +164,7 @@ def test_off_keeps_the_frozen_tools_prompt_command_and_signature(monkeypatch, tm
                 raw["targets"] = {}
             await pool.execute("UPDATE system_settings SET value=$1 WHERE key='memory_write'", json.dumps(raw))
         current = await _observe(root, monkeypatch, case=case, definition=definition)
-        _assert_unavailable(current, root, scoped=case == "scenario")
+        _assert_unavailable(current, root, scoped=case == "scenario", group=case == "group")
         # Compare complete surfaces, including native command and the unchanged listing-hash decision.
         assert normalized(current, root) == normalized(baseline, root)
 
@@ -197,6 +198,7 @@ def test_recognition_and_memory_keep_independent_tools_contracts_and_restart_sig
         await pool.execute("INSERT INTO system_settings (key,value) VALUES "
                            "('intents.enabled','true'),('intents.on_request.enabled',$1)",
                            "true" if recognition else "false")
+        await recognition_ready(pool)  # recognition needs a confirmed intents subscription
         view = await _observe(tmp_path, monkeypatch)
         assert_main_surfaces(view["tools"], view["system"], tmp_path)
         expected = [*([intents_recognize.TOOL_NAME] if recognition else []),

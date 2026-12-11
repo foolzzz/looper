@@ -16,7 +16,8 @@ import uuid
 import weakref
 
 from looper import child_env
-from looper.agents import git_safe
+from looper.agents import git_safe, host_admission
+from looper.agents.lanes import Lane
 from looper.db import activity, projects, step_check_runs as runs, tasks
 from .acceptance_checks import ArtifactCheck, Check
 from . import acceptance_artifacts as artifacts, proc_tree
@@ -26,7 +27,8 @@ from .verification_writes import VerificationWrites
 
 logger = logging.getLogger(__name__)
 MAX_CONCURRENT_CHECKS = 2
-STEP_BUDGET_SECONDS = 900
+# Per-attempt checking budget: matches acceptance_checks.MAX_TIMEOUT_SECONDS so a valid single check is not cut short.
+STEP_BUDGET_SECONDS = 1800
 OUTPUT_TAIL_CHARS = 4000
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 _loops: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -138,6 +140,12 @@ def _git(directory: Path, *args: str) -> bytes:
     return git_safe.run(directory, *args, capture_output=True, check=True, timeout=10).stdout
 
 
+async def _host_lane(task_id: str) -> Lane:
+    """Scheduled-task checks queue as background work; every other task's checks keep user-task priority."""
+    task = await tasks.get_task(task_id)
+    return Lane.BACKGROUND if (task or {}).get("schedule_id") else Lane.USER_TASK
+
+
 def _protected(work_dir: Path, paths: tuple[str, ...], base_commit: str | None) -> list[str]:
     if not paths:
         return []
@@ -189,7 +197,7 @@ async def _thread(function, *args):
 
 async def _one(*, task_id: str, step_id: str, check: Check, attempt: int, work_dir: Path,
                runtime_root: Path, remaining: float, mode: AcceptanceChecksMode,
-               base_commit: str | None, runtime_paths: Sequence[str]) -> dict[str, Any]:
+               base_commit: str | None, runtime_paths: Sequence[str], lane: Lane) -> dict[str, Any]:
     started = time.monotonic()
     backup = runtime_root / ".local" / "acceptance" / uuid.uuid4().hex
     monitor = None
@@ -223,8 +231,19 @@ async def _one(*, task_id: str, step_id: str, check: Check, attempt: int, work_d
                 outcome = _error(runs.ErrorKind.SANDBOX_UNAVAILABLE)
             elif not outcome:
                 left = remaining - (time.monotonic() - started)
-                outcome = (_error(runs.ErrorKind.BUDGET) if left <= 0 else
-                           await _execute(check, directory, env, prefix, min(check.timeout_seconds, left)))
+                if left <= 0:
+                    outcome = _error(runs.ErrorKind.BUDGET)
+                else:
+                    # Gate the heavy check process itself; observe mode counts a would-hold and runs at once.
+                    # A background check whose bounded wait expires is recorded as a start failure, not an evidence gap.
+                    try:
+                        async with host_admission.slot(
+                                f"acceptance:{task_id}:{step_id}:{check.id}", lane,
+                                context={"task_id": task_id, "step_id": step_id}):
+                            outcome = await _execute(check, directory, env, prefix,
+                                                     min(check.timeout_seconds, left))
+                    except host_admission.HostAdmissionExpired:
+                        outcome = _error(runs.ErrorKind.COULD_NOT_START)
                 if left < check.timeout_seconds and outcome.get("error_kind") is runs.ErrorKind.TIMEOUT:
                     outcome["error_kind"] = runs.ErrorKind.BUDGET
             written = []
@@ -310,13 +329,15 @@ async def run_step_checks(*, task_id: str, step_id: str, checks: Sequence[Check]
     """
     if mode is AcceptanceChecksMode.OFF or not checks:
         return []
+    lane = await _host_lane(task_id)
     semaphore, locks = _coordination()
     key = (task_id, step_id)
     lock = locks.setdefault(key, asyncio.Lock())
     async with lock:
         all_runs = await runs.list_runs(task_id, step_id)
         history = [r for r in all_runs if r["attempt"] == attempt]
-        spent = sum((r["duration_ms"] or 0) / 1000 for r in all_runs)
+        # Budget is scoped to the current attempt so a retry gets a fresh budget while rechecks share the attempt's.
+        spent = sum((r["duration_ms"] or 0) / 1000 for r in history)
         latest = {r["check_id"]: r for r in history}
         for check in checks:
             previous = latest.get(check.id)
@@ -333,7 +354,7 @@ async def run_step_checks(*, task_id: str, step_id: str, checks: Sequence[Check]
                     break  # Disabling the project prevents every subsequent launch, including queued ones.
                 row = await _one(task_id=task_id, step_id=step_id, check=check, attempt=attempt,
                     work_dir=work_dir, runtime_root=runtime_root, remaining=max(0, STEP_BUDGET_SECONDS - spent),
-                    mode=current, base_commit=base_commit, runtime_paths=runtime_paths)
+                    mode=current, base_commit=base_commit, runtime_paths=runtime_paths, lane=lane)
                 history.append(row)
                 spent += (row["duration_ms"] or 0) / 1000
         return history

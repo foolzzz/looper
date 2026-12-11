@@ -82,10 +82,38 @@ const activityRow = (event: ActivityEvent): WorkFeedRow => ({
   source: "activity", id: event.seq, key: `activity:${event.seq}`, time: timestamp(event.created_at), activity: event,
 });
 
-/** Other activity, tool calls and task events stay behind the toggle. Errors stay visible. */
+/** Task events that must never be hidden behind the collapsed details toggle. */
+const CRITICAL_TASK_EVENT_KINDS = new Set([
+  "refused",
+  "sandbox_denial",
+  "queued",
+  "error",
+  "ref_report",
+  "model_switch_rejected",
+  "unreadable",
+  "gate",
+  "approval",
+]);
+const DESTRUCTIVE_TASK_EVENT_KINDS = new Set([
+  "refused",
+  "sandbox_denial",
+  "error",
+  "model_switch_rejected",
+  "unreadable",
+]);
+
+const isCriticalTaskEvent = (kind: string) =>
+  CRITICAL_TASK_EVENT_KINDS.has(kind) || /(?:^|[._-])(?:gate|approval)(?:$|[._-])/.test(kind);
+
+const isCriticalActivity = (kind: string) =>
+  kind === "error" || CRITICAL_TASK_EVENT_KINDS.has(kind) || /(?:^|[._-])(?:gate|approval)(?:$|[._-])/.test(kind);
+
+/** Routine activity, successful tool calls and non-critical task events stay behind the toggle.
+ * Critical failures, blocks, denials, queues, ref reports, errors and gate/approval events stay visible. */
 const isDetailRow = (row: WorkFeedRow) => {
-  if (row.source === "tool" || row.source === "task-event") return true;
-  if (row.source !== "activity" || row.activity.kind === "phase" || row.activity.kind === "error") return false;
+  if (row.source === "tool") return !row.isError;
+  if (row.source === "task-event") return !isCriticalTaskEvent(row.kind);
+  if (row.source !== "activity" || row.activity.kind === "phase" || isCriticalActivity(row.activity.kind)) return false;
   return !isStepMilestone(row.activity.summary);
 };
 
@@ -343,8 +371,11 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         const row = entry.row;
         if (row.source === "tool") return <Fragment key={row.key}>
           {dividerBefore === row.key && <WorkSinceAway />}
-          <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} className="shrink-0 rounded-lg border border-border text-xs">
-          <summary className="min-h-11 cursor-pointer break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">
+          <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
+            className={cn("shrink-0 rounded-lg border text-xs",
+              row.isError ? "border-destructive/50 bg-destructive/5" : "border-border")}>
+          <summary className={cn("min-h-11 cursor-pointer break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring",
+            row.isError && "font-medium text-destructive")}>
             工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}
           </summary>
           <div className="space-y-2 border-t border-border p-3">
@@ -352,17 +383,39 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
             {row.result !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.result)}</pre>}
           </div>
         </details></Fragment>;
+        const criticalTaskEvent = row.source === "task-event" && isCriticalTaskEvent(row.kind);
+        const destructiveTaskEvent = row.source === "task-event" && DESTRUCTIVE_TASK_EVENT_KINDS.has(row.kind);
         return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">
           {dividerBefore === row.key && <WorkSinceAway />}
           {row.source === "message" ? <WorkMessageRow message={row.message} />
-            : row.source === "task-event" ? <details className="rounded border border-border text-xs text-muted-foreground">
+            : row.source === "task-event" ? criticalTaskEvent ? (
+              <div
+                role={destructiveTaskEvent ? "alert" : "status"}
+                data-critical-event={row.kind}
+                className={cn(
+                  "rounded border px-3 py-2 text-xs",
+                  destructiveTaskEvent
+                    ? "border-destructive/50 bg-destructive/5 text-foreground"
+                    : "border-warning/50 bg-warning/5 text-foreground",
+                )}
+              >
+                <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
+                {row.code?.map((command) => (
+                  <code key={command} className="mt-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
+                ))}
+              </div>
+            ) : <details className="rounded border border-border text-xs text-muted-foreground">
                 <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
                 <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
                 {row.code?.map((command) => (
                   <code key={command} className="mx-3 mb-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
                 ))}
               </details>
-              : row.source === "activity" ? <details className="rounded border border-border text-xs text-muted-foreground">
+              : row.source === "activity" ? <details open={row.activity.kind === "error" || undefined}
+                  className={cn("rounded border text-xs",
+                    row.activity.kind === "error"
+                      ? "border-destructive/50 bg-destructive/5 text-destructive"
+                      : "border-border text-muted-foreground")}>
                   <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
                     {row.activity.summary || "活动事件"} · {formatWhen(row.activity.created_at)}
                   </summary>

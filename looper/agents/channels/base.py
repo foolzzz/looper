@@ -6,15 +6,189 @@ to bridge between channel-native events and the internal MessageEnvelope format.
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeVar
 
-from ..bus import MessageBus
+from ..bus import MessageBus, Settlement, _journaled
 from ..message import MessageEnvelope, MessageType
 from ..task_notice import NotifyTarget
+from .startup_gate import OutboundStartupGate
+
+_T = TypeVar("_T")
+# The reply part whose transport call is in progress on this task. Unset for every other send.
+_transport_accepted: ContextVar[tuple[Callable[[], None], Callable[[str | None], None] | None] | None] = (
+    ContextVar("looper_transport_accepted", default=None)
+)
+
+
+def current_transport_receipt() -> Callable[[], None] | None:
+    receipt = _transport_accepted.get()
+    return receipt[0] if receipt is not None else None
+
+
+def note_transport_accepted(external_id: str | None = None) -> None:
+    """Record the armed reply part once the transport has accepted it.
+
+    Call it synchronously after that acceptance and before any later await. A stop during the later await then
+    keeps the part, so a restart does not send it again. A send with nothing armed records nothing.
+    """
+    if receipt := _transport_accepted.get():
+        record, record_external_id = receipt
+        if record_external_id is not None:
+            record_external_id(external_id)
+        record()
+
+
+@contextmanager
+def transport_receipt(record: Callable[[], None], *, record_external_id: Callable[[str | None], None] | None = None):
+    """Arm ``record`` for the send inside this block. The transport calls ``note_transport_accepted``."""
+    token = _transport_accepted.set((record, record_external_id))
+    try:
+        yield
+    finally:
+        _transport_accepted.reset(token)
+
+
+def _retrieve_task_error(task: asyncio.Task[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def await_accepted(send: Awaitable[_T], note: Callable[[], None]) -> _T:
+    """Await ``send`` and keep its reply part when this task is cancelled after ``send`` finished.
+
+    Cancelling a task discards a result that is already ready at the await it is suspended on. The inner task
+    still holds that result, so the part is recorded before the cancellation propagates. A send that has not
+    finished is cancelled and is not recorded.
+    """
+    task = asyncio.ensure_future(send)
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_retrieve_task_error)
+        if task.done() and not task.cancelled() and task.exception() is None:
+            note()
+        raise
+    note()
+    return result
+
+
+def settle_sent(bus: MessageBus, envelope: MessageEnvelope) -> Settlement | None:
+    """Register an envelope the channel finished sending for write-through settlement, without yielding.
+
+    Call it right after ``deliver`` returned, before any await, then await the returned ``Settlement`` before
+    post-processing or taking the next envelope. ``MessageBus.settle_soon`` starts a bus-owned write-through
+    task synchronously so a stop landing at the first await cannot drop the write; the id joins the journal's
+    delivered set only after ``delivered.txt`` is flushed, and ``MessageBus.shutdown`` waits for and retries
+    any failed batch. An envelope whose send did not finish never reaches this call and stays undelivered for
+    replay. A transient envelope (a status) was never journaled and returns ``None``.
+    """
+    if _journaled(envelope):
+        return bus.settle_soon([envelope.message_id])
+    return None
+
+
+class ReplyPartStage(StrEnum):
+    IN_FLIGHT = "in_flight"
+    FALLBACK = "fallback"
+    REJECTED = "rejected"
+    UNCERTAIN = "uncertain"
+
+
+class ReplyProgress:
+    """Track accepted parts and interrupted sends until the channel settles the envelope."""
+
+    def __init__(self, bus: MessageBus | None, envelope: MessageEnvelope) -> None:
+        self._message_id = envelope.message_id
+        self._resumed = frozenset(envelope.metadata.get("delivered_reply_parts", ()))
+        self._stages = dict(envelope.metadata.get("reply_part_stages", {}))
+        self._record = getattr(bus, "note_reply_part", None)
+        self._record_stage = getattr(bus, "note_reply_part_stage", None)
+
+    def resumed(self, part: str) -> bool:
+        return part in self._resumed
+
+    def stage(self, part: str) -> ReplyPartStage | None:
+        stage = self._stages.get(part)
+        return ReplyPartStage(stage) if stage is not None else None
+
+    def card_stage(self, part: str) -> ReplyPartStage | None:
+        if (stage := self.stage(part)) is not None:
+            return stage
+        # Upgrade journals that only stored the accepted text chunks of a rejected card.
+        if any(key.startswith(f"{part}:") for key in self._resumed):
+            return ReplyPartStage.FALLBACK
+        return None
+
+    def set_stage(self, part: str, stage: ReplyPartStage) -> None:
+        self._stages[part] = stage
+        if self._record_stage is not None:
+            self._record_stage(self._message_id, part, stage)
+
+    def begin_part(self, part: str) -> bool:
+        if self.stage(part) in (ReplyPartStage.IN_FLIGHT, ReplyPartStage.UNCERTAIN):
+            self.set_stage(part, ReplyPartStage.UNCERTAIN)
+            return False
+        self.set_stage(part, ReplyPartStage.IN_FLIGHT)
+        return True
+
+    def finish_part(self, part: str, outcome: PostOutcome) -> None:
+        if outcome is PostOutcome.SENT:
+            self.sent(part)
+        else:
+            self.set_stage(part, ReplyPartStage.REJECTED if outcome is PostOutcome.REJECTED
+                           else ReplyPartStage.UNCERTAIN)
+
+    @property
+    def tracking(self) -> bool:
+        return self._record is not None or bool(self._resumed)
+
+    def sent(self, part: str) -> None:
+        self._stages.pop(part, None)
+        if self._record is not None:
+            self._record(self._message_id, part)
+
+    @contextmanager
+    def accepting(self, part: str):
+        """Arm ``part`` so the transport records it at acceptance, before a later await."""
+        def record() -> None:
+            self.sent(part)
+
+        with transport_receipt(record):
+            yield
+
+
+# The no-journal reply being sent on this task, and the part name the send should keep. Unset for every other send.
+_direct_reply: ContextVar[tuple[ReplyProgress, str] | None] = ContextVar("looper_direct_reply", default=None)
+
+
+@contextmanager
+def direct_reply(progress: ReplyProgress | None, part: str = "text"):
+    """Show the in-progress send which no-journal reply part it is working on.
+
+    The send reads this itself. The call keeps the arguments it already had, so a replacement of that send still
+    sees the same call. A send with no tracker records nothing from here.
+    """
+    if progress is None:
+        yield
+        return
+    token = _direct_reply.set((progress, part))
+    try:
+        yield
+    finally:
+        _direct_reply.reset(token)
+
+
+def current_direct_reply() -> tuple[ReplyProgress, str] | None:
+    return _direct_reply.get()
 
 
 class DeliveryFailure(StrEnum):
@@ -34,6 +208,12 @@ class DeliveryReceipt:
     error: str | None = None
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
+    pending: bool = False
+
+    @classmethod
+    def uncertain(cls, channel: str, *, error: str | None = None, external_id: str | None = None) -> DeliveryReceipt:
+        return cls(channel, False, external_id=external_id, outcome=PostOutcome.UNKNOWN,
+                   error=error or "delivery interrupted before receipt")
 
     @property
     def result(self) -> PostOutcome:
@@ -48,6 +228,7 @@ class PostOutcome(StrEnum):
     SENT = "sent"
     REJECTED = "rejected"
     UNKNOWN = "unknown"
+    SUPERSEDED = "superseded"
 
 
 class NotifyAnswer:
@@ -116,6 +297,9 @@ class PostReceipt:
     parent_gone: bool = False
     # Set by an adapter that can tell a refusal from a lost answer; a failure that says nothing is ``UNKNOWN``.
     outcome: PostOutcome | None = None
+    pending: bool = False
+    replaced: bool = False  # The group guard sent replacement text in place of the original.
+    plain_text: bool = False
 
     @property
     def result(self) -> PostOutcome:
@@ -131,6 +315,7 @@ class ChannelAdapter(ABC):
     """
 
     delivery_observer: Callable[[bool], None] | None = None
+    outbound_gate: OutboundStartupGate | None = None
 
     def record_delivery(self, success: bool) -> None:
         if self.delivery_observer is not None:

@@ -383,3 +383,30 @@ def test_planning_anew_restores_the_roles_of_the_tasks_template(monkeypatch: pyt
         assert await _versions(pool, "task-d") == []
 
     run_db(test, monkeypatch)
+
+
+@pytest.mark.parametrize(("tool", "arguments", "source"), [
+    ("looper_task_profile_set", {"role": "worker"}, "planner"),
+    ("looper_task_role_set", TESTER, "role"),
+])
+def test_strict_mode_refuses_planner_profile_writes(monkeypatch, tool, arguments, source):
+    from looper.agents import model_modes
+
+    async def check(pool):
+        project = await _project(pool)
+        await _task(pool, "task-a", "running", project)
+        await _roles_on(pool, project)
+        planner = _Planner(_ops(), "task-a")
+        await model_modes.switch_mode("claude", acknowledge=True)
+        await model_modes.update_mode("claude", strict=True)
+        answer = await planner(tool, {**arguments, "profile_id": model_modes.CLAUDE["explorer"]})
+        assert _error(answer) == "forbidden"
+        assert answer["error"]["reason"] == "outside_model_mode"
+        assert answer["error"]["allowed_profile_ids"] == [model_modes.CLAUDE["worker"]]
+        assert model_modes.CLAUDE["worker"] in answer["error"]["message"]
+        assert await pool.fetchval("SELECT count(*) FROM llm_records") == 0
+        assert await pool.fetchval("SELECT count(*) FROM task_planner_profiles") == 0
+        assert await pool.fetchval("SELECT count(*) FROM task_roles") == 0
+        assert await pool.fetchval("SELECT selection->>'source' FROM model_mode_refusals WHERE task_id='task-a'") == source
+
+    run_db(check, monkeypatch)

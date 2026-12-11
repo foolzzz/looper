@@ -19,9 +19,10 @@ from typing import Any
 
 import pytest
 
-from looper.agents.agent_settings import AgentSettings, Launch
+from looper.agents.agent_settings import AgentSettings, AgentType, Launch
 from looper.agents.claude_cli import ClaudeRunRecorder
 from looper.agents.profile_registry import LegacyProviderSpec as ProviderSpec, RuntimeSpec
+from tests.launch_test_support import launch_use_id
 from tests.runtime_model_helpers import resolved_profile
 from looper.agents.runtimes import ADAPTERS, ApiProtocol, AuthKind, adapter
 from looper.agents.runtimes.instructions import INJECTED_MAX_BYTES, record
@@ -30,13 +31,14 @@ from looper.agents.system_prompt import SystemPrompt
 LOOPER_PROMPT = "LOOPER PROMPT: the contract comes last."
 
 
-def _launch(runtime: str, provider: ProviderSpec | None = None) -> Launch:
+def _launch(runtime: str, provider: ProviderSpec | None = None, *, role: AgentType | None = None) -> Launch:
     provider = provider or ProviderSpec("prov-cpa", "cpa", AuthKind.API_KEY, frozenset({ApiProtocol.OPENAI_RESPONSES}),
                                         base_url="http://127.0.0.1:8317/v1", api_key="sk-test-0123456789")
     profile = resolved_profile(f"agent-{runtime}", f"{runtime}/gpt-5.5",
                            RuntimeSpec(f"rt-{runtime}", runtime, runtime, runtime, adapter(runtime).capabilities),
                            provider, "gpt-5.5", "low")
-    return Launch(AgentSettings(profile=profile))
+    resolved_role = role or AgentType.WORKER
+    return Launch(AgentSettings(profile=profile), role=resolved_role, use_id=launch_use_id(resolved_role))
 
 
 def _repository(tmp_path: Path, **files: str) -> Path:
@@ -97,6 +99,7 @@ def test_each_runtime_is_given_one_file_of_the_repository_read_by_itself(
         expected_records[runtime] = [_injected(name, files[name]) for name in ("AGENTS.md", "CLAUDE.md") if name in files][:1]
     expected_records["api"] = []  # The in-process Manager does not load project instruction files.
     expected_records["acp"] = []  # The pilot does not claim native instruction discovery.
+    expected_records["agy"] = _native("AGENTS.md") if "AGENTS.md" in files else []
     assert _given(repo) == expected_records
 
 
@@ -115,6 +118,7 @@ def test_below_the_root_claude_code_reads_the_projects_claude_md_and_the_others_
                                     "cursor-agent": _native("../CLAUDE.md", "AGENTS.md"),
                                     "api": [],
                                     "acp": [],
+                                    "agy": _native("AGENTS.md"),
                                     # DSH injects the same per-directory selection, from the repository root down.
                                     "dsh": [_injected("../CLAUDE.md", "root\n"), _injected("AGENTS.md", "pkg\n")],
                                     "pi": [_injected("../CLAUDE.md", "root\n"), _injected("AGENTS.md", "pkg\n")]}

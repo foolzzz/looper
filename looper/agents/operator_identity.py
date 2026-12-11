@@ -39,6 +39,35 @@ def is_operator_sender(sender: str | None, operator_id: str | None) -> bool:
             and sender == operator_id)
 
 
+def is_verified_group_operator(*, sender: str | None, operator_id: str | None, principal_kind: object) -> bool:
+    """Whether this sender is the operator as a person: both ids are set and equal, and ``principal_kind`` is
+    ``PrincipalKind.PERSON`` (the string ``"person"`` is the same).
+
+    Group action checks use this so the operator's own message in a group can act. It does not authorise private
+    context in a group: no persona, memory, attention, or turn context only the operator should see. A bot or app
+    principal is not the operator, even when the ids match. A missing or unknown kind is not a person.
+    """
+    from .chat_scopes import PrincipalKind
+
+    if isinstance(principal_kind, PrincipalKind):
+        kind = principal_kind
+    elif isinstance(principal_kind, str):
+        try:
+            kind = PrincipalKind(principal_kind)
+        except ValueError:
+            kind = None
+    else:
+        kind = None
+    return kind is PrincipalKind.PERSON and is_operator_sender(sender, operator_id)
+
+
+def may_act_in_bound_group(*, bound: bool, sender: str | None, operator_id: str | None,
+                           principal_kind: object) -> bool:
+    """Whether trusted ingress established both an explicit binding and the operator's person identity."""
+    return bound and is_verified_group_operator(
+        sender=sender, operator_id=operator_id, principal_kind=principal_kind)
+
+
 class GroupSender(StrEnum):
     OPERATOR = "operator"
     OTHER = "other"

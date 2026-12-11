@@ -38,6 +38,8 @@ import os
 import signal
 import subprocess
 import sys
+
+from . import dsh_key_handoff
 import threading
 import time
 import uuid
@@ -48,6 +50,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .. import child_env
+from . import thread_spawn
 
 logger = logging.getLogger(__name__)
 
@@ -605,54 +608,83 @@ def _drop_record(path: Path, started: str | None) -> None:
         pass
 
 
-async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
-    """Start an agent process in a session of its own, so its children share its process group, and record it
-    until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``."""
+def _refuse_if_fenced() -> None:
+    """Refuse a new agent while the control plane has lost its lock or is unsure of it. Reads two flags only, so the
+    spawn thread runs it too, right before the fork: a fence set while a start is on its way there stops it."""
     if _spawns_fenced:
         raise RuntimeError("the control plane lost its lock; no new agents")
     if _lease_uncertain:
         raise RuntimeError("the control plane lock is uncertain; no new agents")
-    loop = asyncio.get_running_loop()
-    spawning = loop.create_future()
-    _spawning.add(spawning)  # No await between the fence check and registering this spawn.
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *argv, env=child_env.inherited() if env is None else env, start_new_session=True, **kwargs)
-        _owned.add(process)
-        path, started, writing = None, None, None
-        try:
-            if _records is not None and _server is not None:
-                if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
-                    logger.warning("cannot read the start time of agent pid %s; it is not recorded for the next sweep",
-                                   process.pid)
-                else:
-                    try:
-                        # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
-                        # arrives mid-write still finds out below whether the file landed.
-                        writing = asyncio.ensure_future(asyncio.to_thread(
-                            _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
-                        path = await asyncio.shield(writing)
-                    except OSError as exc:
-                        logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
-                    else:
-                        _recorded[process.pid] = (path, started)
-        except asyncio.CancelledError:
-            # The caller has not received the handle yet and cannot clean it up.
-            await end(process, label="cancelled agent spawn")
-            if writing is not None:  # the record of a process that was just ended must not outlive it
-                landed, = await asyncio.gather(writing, return_exceptions=True)
-                if isinstance(landed, Path):
-                    await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
-            raise
-        finally:
-            forget = loop.create_task(_forget(process, path, started))
-            _forgetting.add(forget)
-            forget.add_done_callback(_forgetting.discard)
-        return process  # A fence set during creation must not prevent recording this process.
-    finally:
-        _spawning.discard(spawning)
-        spawning.set_result(None)
 
+
+async def _start_process(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+    """The one place an agent process is created: fork/exec runs on a worker thread, not on the loop thread.
+    Tests that stand in for the launch replace this."""
+    return await thread_spawn.start(*argv, before_fork=_refuse_if_fenced, **kwargs)
+
+
+async def spawn(*argv: str, env: Mapping[str, str] | None = None, **kwargs: Any) -> asyncio.subprocess.Process:
+    """Start an agent process in a session of its own, so its children share its process group, and record it
+    until it is reaped (once ``sweep`` has run). Without ``env``, start with ``child_env.inherited()``.
+
+    A provider-key handoff in ``env`` is dropped if this launch ends before it is taken. A launch that
+    already took the key makes that drop a no-op, and a later expiry of the same token does nothing.
+    """
+    try:
+        _refuse_if_fenced()
+        loop = asyncio.get_running_loop()
+        spawning = loop.create_future()
+        _spawning.add(spawning)  # No await between the fence check and registering this spawn.
+        read_fd: int | None = None
+        try:
+            child = child_env.inherited() if env is None else dict(env)
+            child, read_fd = dsh_key_handoff.take(child)
+            forwarded = dict(kwargs)
+            if read_fd is not None:
+                forwarded["pass_fds"] = tuple(forwarded.get("pass_fds") or ()) + (read_fd,)
+            process = await _start_process(*argv, env=child, start_new_session=True, **forwarded)
+            if read_fd is not None:
+                os.close(read_fd)
+                read_fd = None
+            _owned.add(process)
+            path, started, writing = None, None, None
+            try:
+                if _records is not None and _server is not None:
+                    if (started := await asyncio.to_thread(_start_time, process.pid)) is None:
+                        logger.warning("cannot read the start time of agent pid %s; it is not recorded for the next sweep",
+                                       process.pid)
+                    else:
+                        try:
+                            # Off the loop, but spawn returns only once the record exists. Shielded, so a cancel that
+                            # arrives mid-write still finds out below whether the file landed.
+                            writing = asyncio.ensure_future(asyncio.to_thread(
+                                _write_record, _records, process.pid, started, _server, run_dir=_owner_run_dir))
+                            path = await asyncio.shield(writing)
+                        except OSError as exc:
+                            logger.warning("cannot record agent pid %s for the next sweep: %s", process.pid, exc)
+                        else:
+                            _recorded[process.pid] = (path, started)
+            except asyncio.CancelledError:
+                # The caller has not received the handle yet and cannot clean it up.
+                await end(process, label="cancelled agent spawn")
+                if writing is not None:  # the record of a process that was just ended must not outlive it
+                    landed, = await asyncio.gather(writing, return_exceptions=True)
+                    if isinstance(landed, Path):
+                        await asyncio.shield(asyncio.to_thread(_drop_record, landed, started))
+                raise
+            finally:
+                forget = loop.create_task(_forget(process, path, started))
+                _forgetting.add(forget)
+                forget.add_done_callback(_forgetting.discard)
+            return process  # A fence set during creation must not prevent recording this process.
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+            _spawning.discard(spawning)
+            spawning.set_result(None)
+
+    finally:
+        dsh_key_handoff.discard(env)
 
 async def _forget(process: asyncio.subprocess.Process, path: Path | None, started: str | None) -> None:
     await process.wait()
@@ -697,6 +729,22 @@ def _parse_record(path: Path) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+def _prepare_sweep_dir(directory: Path) -> list[Path]:
+    """Create the records directory, remove stale temp files, and list record files."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for leftover in directory.glob(".*.tmp"):
+        try:
+            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
+                leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return sorted(directory.glob("*.json"))
+
+
+def _unlink_missing_ok(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
 async def sweep(runtime_root: Path) -> None:
     """End what agents of a previous server on ``runtime_root`` left running, then record this server's agents.
 
@@ -712,8 +760,8 @@ async def sweep(runtime_root: Path) -> None:
     global _records, _server, _owner_run_dir
     _owner_run_dir = None
     directory = runtime_root / RECORDS_DIR
-    directory.mkdir(parents=True, exist_ok=True)
-    own_start = _start_time(os.getpid())
+    paths = await asyncio.to_thread(_prepare_sweep_dir, directory)
+    own_start = await asyncio.to_thread(_start_time, os.getpid())
     _records, _server = (directory, (os.getpid(), own_start)) if own_start else (None, None)
     if own_start is None:
         logger.warning("cannot read this server's start time; its agents are not recorded for the next sweep")
@@ -721,18 +769,12 @@ async def sweep(runtime_root: Path) -> None:
     orphans: list[int] = []
     ends: dict[Path, list[tuple[_Orphan, str]]] = {}
     keep: set[Path] = set()
-    for leftover in directory.glob(".*.tmp"):
+    for path in paths:
         try:
-            if time.time() - leftover.stat().st_mtime > _STALE_TMP_SEC:
-                leftover.unlink(missing_ok=True)
-        except OSError:
-            pass
-    for path in sorted(directory.glob("*.json")):
-        try:
-            record = _parse_record(path)
+            record = await asyncio.to_thread(_parse_record, path)
             if record is None:  # unreadable: a writer may be replacing it, so look once more before judging
                 await asyncio.sleep(_REREAD_DELAY_SEC)
-                record = _parse_record(path)
+                record = await asyncio.to_thread(_parse_record, path)
             if record is None:
                 raise ValueError("unreadable")
             pid, started = int(record["pid"]), str(record["started"])
@@ -741,15 +783,15 @@ async def sweep(runtime_root: Path) -> None:
             continue  # removed meanwhile
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("removing the unreadable agent record %s", path.name)
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
             continue
         if server != _server:
             if server not in servers:
-                servers[server] = _start_time(server[0]) == server[1]
+                servers[server] = await asyncio.to_thread(_start_time, server[0]) == server[1]
             if servers[server]:
                 continue  # its server runs: the agent is that server's to end
         agents: list[tuple[_Orphan, str]] = []
-        if _start_time(pid) == started:
+        if await asyncio.to_thread(_start_time, pid) == started:
             orphans.append(pid)
             agents.append((_Orphan(pid, started), f"orphaned agent {pid}"))
         try:
@@ -767,7 +809,7 @@ async def sweep(runtime_root: Path) -> None:
         if agents:
             ends[path] = agents
         elif path not in keep:
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
     if orphans:
         logger.warning("ending %d agent(s) a previous server left running: pid %s", len(orphans),
                        ", ".join(map(str, orphans)))
@@ -775,7 +817,7 @@ async def sweep(runtime_root: Path) -> None:
     async def end_record(path: Path, agents: list[tuple[_Orphan, str]]) -> None:
         await asyncio.gather(*(_end(agent, label=label, known={}) for agent, label in agents))
         if path not in keep:
-            path.unlink(missing_ok=True)
+            await asyncio.to_thread(_unlink_missing_ok, path)
 
     await asyncio.gather(*(end_record(path, agents) for path, agents in ends.items()))
 

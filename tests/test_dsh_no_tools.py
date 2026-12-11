@@ -30,6 +30,7 @@ from tests.dsh_installed_stand_in import enabled_ids
 from looper.agents.profile_registry import RuntimeSpec
 from tests.runtime_model_helpers import resolved_profile
 from tests.test_dsh_runtime import PROVIDER, _node, _run_launch
+from tests.launch_test_support import launch_use_id
 
 LOOPER_TEXT = 'Looper literal {{unknown}} / {{ secrets }} 中文 ${value}'
 ROLES = [pytest.param(role, None if role is AgentType.PROCESSOR else Access.ADVISOR, id=role.value)
@@ -61,7 +62,7 @@ def _tool_less(tmp_path: Path, role: AgentType, access: Access | None, *, bridge
                budget: float | None = None) -> Launch:
     base = _run_launch(tmp_path, budget=budget)
     library = replace(base.library, role=role.value) if bridge else EMPTY_LIBRARY
-    launch = Launch(base.settings, library, role=role, access=access)
+    launch = Launch(base.settings, library, role=role, access=access, use_id=launch_use_id(role))
     assert launch.no_tools
     return launch
 
@@ -109,7 +110,7 @@ def test_g1_patch_disables_every_tool_surface_for_every_tool_less_role(tmp_path,
 
 def test_g1_a_launch_that_only_lacks_an_mcp_bridge_still_gets_the_full_configuration(tmp_path):
     """The processor has no access level; removing only the bridge requirement must not yield tools."""
-    launch = Launch(_run_launch(tmp_path).settings, EMPTY_LIBRARY, role=AgentType.PROCESSOR)
+    launch = Launch(_run_launch(tmp_path).settings, EMPTY_LIBRARY, role=AgentType.PROCESSOR, use_id="processor.subscription")
     command = _command(tmp_path, launch)
     assert {*dsh.NO_TOOLS_DISABLED, *dsh.NO_TOOLS_EPHEMERAL} <= _disabled(_rows(command))
 
@@ -198,11 +199,12 @@ export function apply(ctx, config) { ctx.started++; return 'delegated'; }
     home = dsh.write_home(tmp_path / "local", dsh._bootstrap_files(executable, LOOPER_TEXT, launch))
     done = _node(tmp_path, '''
 import assert from 'node:assert/strict';
+globalThis[Symbol.for('looper.dsh.providerKey')] = 'DUMMY-DSH-KEY-bootstrap';
 const plugin = await import(process.argv[2]);
 assert.deepEqual(plugin.inject, ['agents', 'systemPrompt', 'tools']);
 const guards = [], handlers = {}, sections = [];
 const visible = new Map();
-const ctx = {started: 0, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
+const ctx = {started: 0, reflect: {provide() {}}, tools: {guard: fn => guards.push(fn), view: () => ({visible})}, on: (event, fn) => { handlers[event] = fn; },
              systemPrompt: {section: section => sections.push(section)}};
 assert.equal(plugin.apply(ctx, {}), 'delegated');
 assert.equal(ctx.started, 1);
@@ -237,6 +239,7 @@ def test_g3_g6_the_bootstrap_refuses_mcp_servers_in_a_tool_less_run(tmp_path):
     module = Path(dsh.__file__).with_name("dsh_bootstrap.mjs").resolve().as_uri()
     done = _node(tmp_path, f'''
 import assert from 'node:assert/strict';
+globalThis[Symbol.for('looper.dsh.providerKey')] = 'DUMMY-DSH-KEY-bootstrap';
 const {{ createBootstrap }} = await import({json.dumps(module)});
 await assert.rejects(createBootstrap({options}), /tool-less/);
 ''')
@@ -304,7 +307,18 @@ def test_runner_delegates_a_tool_less_launch_to_the_cli_path(tmp_path, role, acc
     assert command[0] == "env" and command[-2:] == ["--json", "-"]
     assert {*dsh.NO_TOOLS_DISABLED} <= _disabled(_rows(command))
     cli = dsh.DshRuntime()
-    assert _runner().environment(launch) == cli.environment(launch)
+    cli_env = cli.environment(launch)
+    runner_env = _runner().environment(launch)
+    # Both tool-less paths omit the key. The child reads an inherited descriptor, not a file and not the environment.
+    key = launch.profile.provider.api_key
+    assert dsh.KEY_ENV not in runner_env and dsh.KEY_ENV not in cli_env
+    assert runner_env == cli_env
+    assert key not in json.dumps(cli_env)
+    assert cli_env["NODE_OPTIONS"].startswith("--require ") and cli_env["NODE_OPTIONS"].endswith("dsh_key_fd.cjs")
+    assert not any(part.startswith("LOOPER_DSH_KEY_FILE=") for part in command)
+    assert key not in "\n".join(command)
+    home = Path(next(part.split("=", 1)[1] for part in command if part.startswith("DSH_HOME=")))
+    assert not (home / "provider-key").exists()
     assert _runner().prompt_blocks(launch, LOOPER_TEXT, cwd=tmp_path) == cli.prompt_blocks(
         launch, LOOPER_TEXT, cwd=tmp_path)
     assert _runner().launch_record(launch) == cli.launch_record(launch)
@@ -314,14 +328,14 @@ def test_runner_delegation_is_only_for_a_tool_less_launch(tmp_path):
     worker = _run_launch(tmp_path)
     with pytest.raises(RuntimeUnsupported, match="runner hosts"):
         _command(tmp_path, worker, runtime=_runner())
-    tool_less_worker = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.ADVISOR)
+    tool_less_worker = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.ADVISOR, use_id="worker")
     assert tool_less_worker.no_tools
     # A role the runner would host with tools never takes the hosted path when the launch is tool-less.
     with pytest.raises(RuntimeUnsupported):
         _runner().hosted_run(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
                              launch=tool_less_worker, max_turns=1, timeout_s=1, session_dir=None, tools=None,
                              limits=None)
-    planner = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.PLANNER, access=Access.ADVISOR)
+    planner = Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.PLANNER, access=Access.ADVISOR, use_id="planner")
     with pytest.raises(RuntimeUnsupported):
         _runner().resident_command(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
                                    launch=planner)
@@ -380,7 +394,7 @@ def test_g6_a_provider_variable_that_selects_the_program_is_refused(tmp_path):
     profile = resolved_profile("dsh-test", "DSH test", RuntimeSpec("dsh-test", "DSH", "dsh", "",
                                base.runtime.capabilities), provider, "deepseek-flash", "high")
     launch = Launch(replace(base.settings, profile=profile), EMPTY_LIBRARY, role=AgentType.ADVISOR,
-                    access=Access.ADVISOR)
+                    access=Access.ADVISOR, use_id="advisor")
     assert dict(launch.profile.provider.env) == {"PATH": str(tmp_path)}
     with pytest.raises(RuntimeUnsupported, match="PATH"):
         _command(tmp_path, launch)
@@ -412,7 +426,7 @@ def test_g6_the_packages_the_configuration_relies_on_must_be_the_pinned_version(
 @pytest.mark.parametrize("role", [role for role in NO_HARNESS_ROLES if role is not AgentType.PROCESSOR])
 def test_g6_a_tool_less_role_never_gets_a_tool_bearing_launch(tmp_path, role):
     base = _run_launch(tmp_path)
-    launch = Launch(base.settings, base.library, role=role, access=Access.FULL)
+    launch = Launch(base.settings, base.library, role=role, access=Access.FULL, use_id=launch_use_id(role))
     assert not launch.no_tools
     with pytest.raises(RuntimeUnsupported, match=role.value):
         dsh.DshRuntime().run_command(_installation(tmp_path), cwd=tmp_path, prompt_file=_prompt(tmp_path),
@@ -526,7 +540,7 @@ def test_g1_a_disabled_value_other_than_true_counts_as_enabled():
 
 GOLDEN = {
     "worker": {
-        "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
+        "patch": "d7dc65538989fa909ccc10b5829f81a5f60d914eea791b1e934abae40d75ead5",
         "bootstrap": "9ea7a7c32ffe3b20af97bc5952350d3aa5ac63ba03ca9ef1d6737b3596bdf9d7",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "d06a348e70e7c6bc257635c8223a5d689361f6bdd3a93ff0ff64342c71fb32af",
@@ -536,7 +550,7 @@ GOLDEN = {
         "runner_blocks": "9515a54f8b279ff5cabb6220479ec651e69a4b738eaaec4ca2b07351dee18793",
     },
     "worker_without_bridge": {
-        "patch": "013b70a2eab350c70bb1cd0428d7d1b830fe510fa7fa4c04544015902f1d99bf",
+        "patch": "d7dc65538989fa909ccc10b5829f81a5f60d914eea791b1e934abae40d75ead5",
         "bootstrap": "6b3cd272e9ed8dd68ddc691f1eb76f5370a8dabdfa835bf865988b1a7d620c39",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
@@ -546,7 +560,7 @@ GOLDEN = {
         "runner_blocks": "9515a54f8b279ff5cabb6220479ec651e69a4b738eaaec4ca2b07351dee18793",
     },
     "consult": {
-        "patch": "421685770eb211cf1d2b229fc43fc36d114f53d8871d177a93c1f508ad97de44",
+        "patch": "83c40f4714d6d050278f3a199a21e4b1481b7fa3b456dc5e9aa8024c40869375",
         "bootstrap": "1fcc89ebefe9cc2b0b924c269e0bc6fb93712033513da9e90b7cca74298bfcc7",
         "argv": "ff833491225e9243d86c0850958380e461a51b72dec40e415a82ee013e1acad0",
         "env": "90fd8803f6b7e633129b71a577a2d2ed4b057e1408939732308612828f11dc97",
@@ -572,8 +586,8 @@ def golden_actual(tmp_path: Path, name: str) -> dict[str, str]:
     worker = _run_launch(base)
     launch = {
         "worker": worker,
-        "worker_without_bridge": Launch(worker.settings, AgentLibrary(role="worker"), role=AgentType.WORKER),
-        "consult": Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.CONSULT),
+        "worker_without_bridge": Launch(worker.settings, AgentLibrary(role="worker"), role=AgentType.WORKER, use_id="worker"),
+        "consult": Launch(worker.settings, EMPTY_LIBRARY, role=AgentType.WORKER, access=Access.CONSULT, use_id="consult"),
     }[name]
 
     def normal(text: str) -> str:
@@ -609,3 +623,32 @@ def golden_actual(tmp_path: Path, name: str) -> dict[str, str]:
 @pytest.mark.parametrize("name", ["worker", "worker_without_bridge", "consult"])
 def test_existing_launches_are_byte_identical_to_the_previous_release(tmp_path, name):
     assert golden_actual(tmp_path, name) == GOLDEN[name]
+
+
+def test_dsh_session_max_tokens_leaves_positive_compaction_budget(tmp_path):
+    from looper.agents.failures import Evidence, FailureCause
+
+    assert dsh.session_max_output_tokens(131_072) == 32_768
+    assert dsh.session_max_output_tokens(655_360) == 163_840
+    assert dsh.session_max_output_tokens(1_000_000) == dsh.DSH_MAX_OUTPUT_TOKENS
+    assert dsh.session_max_output_tokens(1_048_576) == dsh.DSH_MAX_OUTPUT_TOKENS
+    assert dsh.session_max_output_tokens(65_536) == 16_384
+    assert dsh.session_max_output_tokens(None) == 32_000
+    worker = _run_launch(tmp_path)
+    patch = dsh._launch_patch(worker, tmp_path)
+    model_entry = next(row for row in patch if row["id"] == "llm-deepseek")["config"]["models"][0]
+    assert model_entry["maxTokens"] == dsh.session_max_output_tokens(worker.settings.resolved_model.model.context_window)
+
+    runtime = dsh.DshRuntime()
+    typed = runtime.failure_signal(
+        {"is_error": True, "runner": {"error_kind": "CONTEXT_OVERFLOW"}, "errors": ["too big"]}, Evidence())
+    assert typed is not None and typed.cause is FailureCause.CONTEXT
+    text = runtime.failure_signal(
+        {"is_error": True, "errors": ["request (661331 tokens) exceeds the available context size (655360 tokens)"]},
+        Evidence())
+    assert text is not None and text.cause is FailureCause.CONTEXT
+    # Model output text in "result" must never trigger a context overflow classification.
+    prose_only = runtime.failure_signal(
+        {"is_error": True, "result": "prompt is too long and maximum context length", "errors": ["network error"]},
+        Evidence())
+    assert prose_only is None

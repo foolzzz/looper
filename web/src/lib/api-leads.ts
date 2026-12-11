@@ -238,6 +238,8 @@ export interface IntentRecognition {
 
 export interface IntentRecognitions {
   enabled: boolean;
+  daily_cap_usd?: number;
+  spent_24h_usd?: number;
   recognitions: IntentRecognition[];
 }
 
@@ -318,14 +320,6 @@ export function intentsList(args: {
   state?: string[]; type?: string; project_id?: string; chat?: string; limit?: number; before_id?: string;
 } = {}): Promise<{ intents: Intent[]; more: boolean }> {
   return call("/api/v1/intents/list", args);
-}
-
-export function intentsGet(args: { intent_id: string }): Promise<{
-  intent: Intent;
-  posts: { kind: string; state: string; created_at: string; edited_at: string | null }[];
-  merged: { id: string; summary: string; created_at: string }[];
-}> {
-  return call("/api/v1/intents/get", args);
 }
 
 export function intentsUpdate(args: { intent_id: string; project_id?: string | null; workflow_key?: string | null }): Promise<{ intent: Intent }> {
@@ -442,6 +436,6 @@ export function intentRecognitionsList(args: { source_id?: string; limit?: numbe
   return call("/api/v1/intent_recognitions/list", args);
 }
 
-export function intentRecognitionsSettingsPut(args: { enabled: boolean }): Promise<IntentRecognitions> {
+export function intentRecognitionsSettingsPut(args: { enabled?: boolean; daily_cap_usd?: number }): Promise<IntentRecognitions> {
   return call("/api/v1/intent_recognitions/settings_put", args);
 }

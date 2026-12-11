@@ -37,6 +37,7 @@ from looper.agents.runtimes.omp import (
     KEY_ENV, MCP_PLUGIN, OVERLAY, RESTORED_VARS, SHELL_PREFIX_VAR, OmpRuntime, ResidentOmp, edited_paths, write_prompt,
 )
 from looper.agents.system_prompt import SystemPrompt
+from tests.launch_test_support import launch_use_id
 
 FIXTURES = Path(__file__).parent / "fixtures" / "omp_json"
 OMP: OmpRuntime = adapter("omp")  # type: ignore[assignment]
@@ -65,7 +66,7 @@ def _launch(*, executable: str = "omp", library: AgentLibrary | None = None,
                                    resolved.model.id, effort or None, resolved_model=resolved)
     return Launch(AgentSettings(profile=profile, env=env, max_budget_usd=budget),
                   library or AgentLibrary(),
-                  knowledge or AgentKnowledge())
+                  knowledge or AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def test_a_suffix_free_deepseek_model_gets_its_million_token_catalog_window() -> None:
@@ -525,7 +526,7 @@ def test_a_resident_session_runs_each_turn_in_a_new_process_that_resumes_it(tmp_
         async def on_event(event: dict[str, Any]) -> None:
             seen.append(event)
 
-        session = OMP.resident_session("planner-task-1")
+        session = ResidentOmp(label="planner-task-1")
         first = _resident_command(root, omp, "prompt A")
         await session.start(first, cwd=str(tmp_path), signature="a", env=_launch().environment())
         one = await session.run_turn("hello", on_event)
@@ -563,7 +564,7 @@ def test_a_new_session_removes_the_owners_earlier_ones(tmp_path: Path) -> None:
     sessions = root / ".local" / "omp" / "sessions" / "manager"
 
     async def _run() -> None:
-        session = OMP.resident_session("manager")
+        session = ResidentOmp(label="manager")
         await session.start(_resident_command(root, omp, "p"), cwd=str(tmp_path), signature="s",
                             env=_launch().environment())
         await session.run_turn("one", lambda event: asyncio.sleep(0))
@@ -582,7 +583,7 @@ def test_a_session_omp_no_longer_has_starts_no_session(tmp_path: Path) -> None:
     omp = fake_claude(tmp_path / "omp", _FAKE_OMP)
 
     async def _run() -> Any:
-        session = OMP.resident_session("manager")
+        session = ResidentOmp(label="manager")
         command = _resident_command(root, omp, "prompt") + OMP.resume_args("gone")
         await session.start(command, cwd=str(tmp_path), signature="s", env=_launch().environment())
 
@@ -612,6 +613,8 @@ API_ERROR = ("The supported API model names are deepseek-flash, deepseek-v4-pro,
 _FAILED_OMP = r'''
 import json, os, sys
 from pathlib import Path
+if sys.argv[1:2] == ['acp']:
+    sys.exit(1)
 sys.stdin.read()
 def emit(event):
     print(json.dumps(event), flush=True)
@@ -804,7 +807,7 @@ def test_a_resident_turn_is_priced_and_stops_at_the_soft_cap_between_requests(tm
     request_cost = (60 * 5.00 + 40 * 0.50 + 5 * 30.00) / 1_000_000
 
     async def _run() -> tuple[Any, Usage, list[str]]:
-        session = OMP.resident_session("planner-task-2")
+        session = ResidentOmp(label="planner-task-2")
         await session.start(_resident_command(root, omp, "prompt"), cwd=str(tmp_path), signature="s",
                             env={**_launch().environment(), "FAKE_OMP_PAUSE": "30", "FAKE_OMP_SECOND": str(second)},
                             price=pricer(provider))
@@ -900,9 +903,9 @@ def test_a_run_that_keeps_its_session_names_its_directory_instead_of_no_session(
     assert kept[-2:] == ["--session-dir", str(keep)] and keep.is_dir() and kept[:-2] == plain[:-1]
 
 
-@pytest.mark.parametrize("role", [AgentType.PLANNER, None, AgentType.WORKER])
+@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.TASK_MANAGER, AgentType.WORKER])
 def test_only_a_planner_launch_limits_its_tools(tmp_path: Path, role: AgentType | None) -> None:
-    launch = replace(_launch(), role=role)
+    launch = replace(_launch(), role=role, use_id=launch_use_id(role))
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
     assert OMP.read_only is ReadOnly.TOOLS
     if role is AgentType.PLANNER:
@@ -923,7 +926,7 @@ def test_a_planners_read_only_mode_uses_its_probed_capabilities(
         capabilities |= {Capability.READ_TOOLS}
     runtime = replace(launch.profile.runtime, capabilities=capabilities)
     profile = replace(launch.profile, runtime=runtime)
-    launch = replace(launch, settings=replace(launch.settings, profile=profile), role=AgentType.PLANNER)
+    launch = replace(launch, settings=replace(launch.settings, profile=profile), role=AgentType.PLANNER, use_id="planner")
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
 
     assert launch.read_only_mode is mode
@@ -935,7 +938,7 @@ def test_a_planners_read_only_mode_uses_its_probed_capabilities(
 
 
 def test_a_planner_keeps_its_mcp_plugin(tmp_path: Path) -> None:
-    launch = replace(_launch(library=_library(tmp_path)), role=AgentType.PLANNER)
+    launch = replace(_launch(library=_library(tmp_path)), role=AgentType.PLANNER, use_id="planner")
     command = OMP.resident_command("omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)
     home = Path(command[1].removeprefix("HOME="))
     plugin = home / "plugins" / MCP_PLUGIN
@@ -1045,7 +1048,7 @@ def test_resolved_omp_launch_preserves_prompt_and_transport_modes(
     from looper.agents.runtimes import SystemPromptMode
 
     launch = _launch(resolved=_resolved_model(protocol=ApiProtocol.OPENAI_CHAT, name="exact[1m]"))
-    launch = replace(launch, role=AgentType.WORKER, settings=replace(launch.settings, system_prompt_mode=(
+    launch = replace(launch, role=AgentType.WORKER, use_id="worker", settings=replace(launch.settings, system_prompt_mode=(
         SystemPromptMode.REPLACE if replacing else SystemPromptMode.APPEND)))
     command = (OMP.steer_command if steer else OMP.run_command)(
         "omp", cwd=tmp_path, prompt_file=_prompt_file(tmp_path), launch=launch)

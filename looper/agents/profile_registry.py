@@ -50,7 +50,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import MISSING, dataclass, field, fields, replace
 from types import MappingProxyType
 from typing import Any
@@ -213,10 +214,14 @@ BUILTIN_ROLE_PROFILES: Mapping[str, LegacyAgentProfile] = MappingProxyType({
                                       BUILTIN_PROVIDER, "claude-haiku-5-5"),
     "memory_draft": LegacyAgentProfile("agent-claude-code-sonnet-5-5", "claude-code/sonnet-5-5", BUILTIN_RUNTIME,
                                        BUILTIN_PROVIDER, "claude-sonnet-5-5"),
+    "memory_retro": LegacyAgentProfile("agent-claude-code-sonnet-5-5", "claude-code/sonnet-5-5", BUILTIN_RUNTIME,
+                                       BUILTIN_PROVIDER, "claude-sonnet-5-5"),
     "explorer": LegacyAgentProfile("agent-claude-code-sonnet-5-5", "claude-code/sonnet-5-5", BUILTIN_RUNTIME,
                                    BUILTIN_PROVIDER, "claude-sonnet-5-5"),
     "outbound_check": LegacyAgentProfile("agent-claude-code-sonnet-5-5", "claude-code/sonnet-5-5", BUILTIN_RUNTIME,
                                          BUILTIN_PROVIDER, "claude-sonnet-5-5"),
+    "chat_router": LegacyAgentProfile("agent-claude-code-haiku-5-5", "claude-code/haiku-5-5", BUILTIN_RUNTIME,
+                                      BUILTIN_PROVIDER, "claude-haiku-5-5"),
 })
 
 
@@ -720,14 +725,17 @@ def _effort(raw: Any, runtime: RuntimeSpec | None = None) -> str | None:
               tuple(level for adapter in runtimes.ADAPTERS.values() for level in adapter.effort_levels or ()))
     if adapter is not None and levels is not None and raw not in (None, "") and raw not in levels:
         if not levels:
-            raise RegistryError(f"{adapter.label} takes no effort level; leave effort empty")
-        raise RegistryError(f"{adapter.label} effort must be one of {', '.join(levels)}, or empty for the runtime's own")
+            raise RegistryError(f"{adapter.label} takes no effort level; leave effort empty", field="effort")
+        raise RegistryError(
+            f"{adapter.label} effort must be one of {', '.join(levels)}, or empty for the runtime's own",
+            field="effort",
+        )
     if levels is not None and isinstance(raw, str) and raw in levels:
         return raw
     try:
         return effort_level(raw) or None
     except SettingsError as exc:
-        raise RegistryError(str(exc)) from None
+        raise RegistryError(str(exc), field="effort") from None
 
 
 def _api_key(raw: Any) -> str:
@@ -927,6 +935,26 @@ async def check_plugin_room(profile_id: str | None, room_on: bool, *, pool: Any 
         raise _plugin_refusal(exc) from None
 
 
+@asynccontextmanager
+async def selection_lock() -> AsyncIterator[Any]:
+    """Hold the registry lock that profile edits and configuration imports take, until the block ends.
+
+    A write that selects a profile for the task Manager decides on the profile's runtime and then stores the choice;
+    an edit decides on the roles that select the profile and then moves its runtime. Run in one block under this lock,
+    either the edit commits first (the selection sees the new runtime) or the selection commits first (the edit sees
+    the role), so both decisions are made on the other's committed state.
+
+    The block yields the connection that holds the lock, in its transaction: every read and write inside it runs on
+    that connection (``pool=conn``) and commits when the block ends. A block that borrowed a second pool connection
+    while holding the lock could never get one once enough requests waiting for the lock hold the rest of the pool.
+    """
+    from ..db.connection import transaction
+
+    async with transaction() as conn:
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('looper.profile_fallbacks'))")
+        yield conn
+
+
 async def _selected_roles(profile_id: str, conn: Any = None, *, role_definitions: bool = False) -> list[str]:
     """Every role ``profile_id`` is selected for, by a layer or a task; with ``role_definitions``, also by a task
     role or a project role template (asked for a profile that loads plugins, so an ordinary profile's checks stay
@@ -1040,11 +1068,6 @@ def runtime_view(row: Mapping[str, Any], *, server_claude: str = "claude") -> di
     }
 
 
-def catalog_entries(models: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Stored catalog entries with every field (one stored before a field existed lacks it: null, unknown)."""
-    return [{**dict.fromkeys(MODEL_FIELDS), **m} for m in models]
-
-
 def provider_view(row: Mapping[str, Any], logins: Mapping[str, Mapping[str, str]] | None = None) -> dict[str, Any]:
     """A provider; an OAuth one with the models its runtime suggests for the login (``suggested_models``) and the
     login's state when it is known (``login``, from ``logins`` by runtime type: ``{"state", "detail"}``)."""
@@ -1131,14 +1154,14 @@ LINKED_LOGINS = frozenset({"codex", "grok", "coco"})
 
 def _login_modules() -> dict[str, Any]:
     """The runtimes whose own login the provider views report, by type (each module's ``login_view``)."""
-    from .runtimes import coco_login, codex_login, cursor_login, grok_login
+    from .runtimes import agy_login, coco_login, codex_login, cursor_login, grok_login
 
-    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login, "coco": coco_login}
+    return {"codex": codex_login, "grok": grok_login, "cursor-agent": cursor_login,
+            "coco": coco_login, "agy": agy_login}
 
 
 async def _logins(providers: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str | bool]]:
-    """The state of each runtime login a listed OAuth provider stands for, by runtime type (Codex's, Grok's, Cursor's and coco's:
-    their module's ``login_view``; Claude Code's comes from the startup self-check)."""
+    """Read the login state for each listed OAuth provider from its runtime's ``login_view``."""
     types = {row["oauth_runtime_type"] for row in providers if row["auth"] == AuthKind.OAUTH.value}
     return {kind: await module.login_view() for kind, module in _login_modules().items() if kind in types}
 
@@ -1284,6 +1307,7 @@ def usage_text(used_by: Mapping[str, Any]) -> str:
     parts += [f"Manager {name}" for name in used_by.get("managers") or ()]
     parts += [f"template {label.replace(' of ', ' of Manager ', 1)}" for label in used_by.get("manager_templates") or ()]
     parts += [f"workflow {name!r}" for name in used_by.get("workflows") or ()]
+    parts += [f"model use {use_id!r}" for use_id in used_by.get("model_uses") or ()]
     return ", ".join(parts)
 
 
@@ -1391,7 +1415,8 @@ async def _probe(runtime_type: str, executable: str, server_claude: str,
 
 
 async def _detected_runtime(adapter: runtimes.RuntimeAdapter,
-                            launcher: Launcher = Launcher.NATIVE) -> dict[str, Any] | None:
+                            launcher: Launcher = Launcher.NATIVE, *,
+                            defer_warm: list[tuple[str, Launcher]] | None = None) -> dict[str, Any] | None:
     """Probe an available, unregistered pair without writing, so startup can gather then write in order."""
     import shutil
 
@@ -1403,8 +1428,11 @@ async def _detected_runtime(adapter: runtimes.RuntimeAdapter,
     if current := await db.get_runtime(builtin_runtime_id(adapter, launcher)):
         # Startup skips saved probes, but the process-local model catalog is cold after a restart.
         if adapter.type == "coco":
-            await _warm_coco_models(_probe_executable(adapter.type, current["executable"],
-                                                     adapter.default_executable, launcher), launcher)
+            target = _probe_executable(adapter.type, current["executable"], adapter.default_executable, launcher)
+            if defer_warm is not None:
+                defer_warm.append((target, launcher))
+            else:
+                await _warm_coco_models(target, launcher)
         return None
     probe = await _probe(adapter.type, "", adapter.default_executable, launcher)
     if adapter.in_process and probe["probe_error"]:
@@ -1423,7 +1451,31 @@ async def _detect(adapter: runtimes.RuntimeAdapter, launcher: Launcher = Launche
     return row is not None and await db.insert_builtin_runtime(builtin_runtime_id(adapter, launcher), row)
 
 
-async def register_found_runtimes() -> list[str]:
+async def warm_deferred_runtimes(targets: Sequence[tuple[str, Launcher]]) -> None:
+    """Warm process-local runtime caches (such as coco's model catalog) off the startup critical path."""
+    from .runtimes.coco import native_executable
+
+    seen: set[str] = set()
+    unique: list[tuple[str, Launcher]] = []
+    for executable, launcher in targets:
+        resolved = native_executable(executable, launcher)
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append((executable, launcher))
+
+    async def _warm_one(executable: str, launcher: Launcher) -> None:
+        try:
+            await _warm_coco_models(executable, launcher)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "could not warm model catalog for coco (%s, %s)",
+                executable, launcher.value, exc_info=True,
+            )
+
+    await asyncio.gather(*(_warm_one(executable, launcher) for executable, launcher in unique))
+
+
+async def register_found_runtimes(*, defer_warm: list[tuple[str, Launcher]] | None = None) -> list[str]:
     """Register a built-in runtime for each runtime type other than Claude Code whose default executable is on
     PATH; existing rows retain their operator fields. Cursor's and Claude Code's built-in capabilities are refreshed
     from their adapters, DSH's when its row was probed at the supported version (Claude Code's built-in runtime comes with the schema, and an installation from before one of
@@ -1443,7 +1495,11 @@ async def register_found_runtimes() -> list[str]:
     pairs = [(adapter, launcher) for adapter in runtimes.ADAPTERS.values()
              for launcher in sorted(adapter.launchers, key=lambda item: item.value)
              if adapter.type != "acp" and not (adapter is runtimes.CLAUDE_CODE and launcher is Launcher.NATIVE)]
-    rows = await asyncio.gather(*(_detected_runtime(adapter, launcher) for adapter, launcher in pairs))
+    rows = await asyncio.gather(*(
+        _detected_runtime(adapter, launcher) if defer_warm is None
+        else _detected_runtime(adapter, launcher, defer_warm=defer_warm)
+        for adapter, launcher in pairs
+    ))
     found = []
     for (adapter, launcher), row in zip(pairs, rows):
         if row is not None and await db.insert_builtin_runtime(builtin_runtime_id(adapter, launcher), row):
@@ -1492,7 +1548,8 @@ async def probe_runtime(runtime_id: str, *, server_claude: str = "claude") -> di
                 if probe["probe_error"]:
                     raise RegistryNotFound(probe["probe_error"])
             elif shutil.which(executable) is None:
-                raise RegistryNotFound(f"{adapter.label} ({executable}) is not on the server's PATH")
+                missing = "is not installed" if adapter.type == "agy" else "is not on the server's PATH"
+                raise RegistryNotFound(f"{adapter.label} ({executable}) {missing}")
             raise RegistryConflict(f"a runtime named {name!r} exists already, so the built-in "
                                    f"{adapter.label} runtime cannot be added")
         return await _runtime_answer(runtime_id, server_claude)

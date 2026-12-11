@@ -700,14 +700,27 @@ def test_start_retry_with_a_snapshot_from_before_project_deletion_starts_nothing
     run_db(run, monkeypatch, timeout=20)
 
 
+def _refused(status, answer):
+    from looper.agents.ops import client_policy
+
+    assert (status, answer["error"]["code"], answer["error"]["message"]) == (403, "forbidden", client_policy.MESSAGE), answer
+    assert "confirmation_id" not in answer
+
+
 def test_empty_project_keeps_its_exact_confirmation_and_result(monkeypatch, tmp_path):
     async def run(pool):
         project = await db_projects.create_project(name="Example", pool=pool)
-        async with _api(tmp_path, pool) as call:
-            status, asked = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
-            assert status == 202 and asked["impact"] == EMPTY_IMPACT, asked
-            status, done = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200 and done["result"] == {"deleted": project["id"]}, done
+        async with _api(tmp_path, pool) as call:  # a project's deletion waits for the operator: refused for a client
+            status, answer = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
+            _refused(status, answer)
+            assert await db_projects.get_project(project["id"], pool=pool)
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("Delete", ("looper_projects", {"action": "delete", "project": "Example"}))
+        assert asked["status"] == "needs_confirmation", asked
+        assert chat.turns[0].blocks == ["需要你确认：\n" + EMPTY_IMPACT + "\n回复「确认」就执行；回复别的就不执行。"]
+        assert await db_projects.get_project(project["id"], pool=pool)
+        (done,) = await chat.say("confirm", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["status"] == "ok" and done["result"] == {"deleted": "Example"}, done
         assert await db_projects.get_project(project["id"], pool=pool) is None
 
     run_db(run, monkeypatch, timeout=30)
@@ -790,7 +803,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
 
         monkeypatch.setattr(tasks, "delete_task", checked_delete)
         await router.start(bus)
-        await planner.start(bus)
+        running = await tasks.get_task("task-running", pool=pool)
+        await planner.start(bus, run_no=running["run_no"])
         router._tasks["task-running"] = Task(task_id="task-running", requirement="Build", goal_id="", work_dir="",
                                               project_id=project["id"], status="running")
         router._planners["task-running"] = planner
@@ -800,7 +814,8 @@ def test_running_task_is_stopped_through_router_and_deleted_only_after_its_agent
                 await bus.publish(MessageEnvelope.create(
                     source=planner_address("task-running"), target=TASK_ROUTER_ADDRESS,
                     message_type=MessageType.GOAL_STATUS,
-                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended."}))
+                    payload={"task_id": "task-running", "status": end_kind, "summary": "The Planner ended.",
+                             **({"run_no": running["run_no"]} if end_kind == "completed" else {})}))
                 await asyncio.wait_for(stopping.wait(), 5)
             deleting = asyncio.create_task(_delete(project, tmp_path, bus, task_router=router))
             await asyncio.wait_for(stopping.wait(), 5)
@@ -882,7 +897,7 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         await _task(pool, project, "task-stopping", "stopping")
         await _task(pool, project, "task-done")
         await _schedule(pool, project)
-        bus = Bus()  # A fake runtime that receives the stop and does not stop.
+        bus = MessageBus(runtime_root=tmp_path)  # A bus with no router consuming the stop.
         planners = {"task-running"} if planner_pending else set()
         router = SimpleNamespace(has_planner=planners.__contains__, forget_task=planners.discard)
         with pytest.raises(projects.RequestError) as raised:
@@ -892,7 +907,11 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         assert "2 task(s) of project 'Example' are still stopping" in message
         assert "task-running" in message and "task-stopping" in message
         assert message.endswith("delete the project again to finish")
-        assert bus.of("task_stop") == ([] if planner_pending else ["task-running"])
+        queue = bus.get_queue(TASK_ROUTER_ADDRESS.agent_id)
+        if not planner_pending:
+            envelope = queue.get_nowait()
+            assert envelope.message_type is MessageType.TASK_STOP and envelope.payload["task_id"] == "task-running"
+        assert queue.empty()
         assert await pool.fetchval("SELECT count(*) FROM schedules") == 0
         assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 0
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 3
@@ -901,6 +920,7 @@ def test_stop_timeout_removes_schedules_but_keeps_all_tasks_and_retry_finishes(m
         planners.clear()
         assert await _delete(project, tmp_path, bus, task_router=router) == {"deleted": project["id"]}
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+        await bus.shutdown()
 
     run_db(run, monkeypatch, timeout=15)
 
@@ -959,7 +979,7 @@ def test_unknown_and_template_refusals_happen_before_any_stop_or_delete(monkeypa
         assert await pool.fetchval("SELECT count(*) FROM schedule_runs") == 1
         async with _api(tmp_path, pool) as call:
             status, answer = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
-            assert status == 409 and answer["status"] == "error", answer
+            _refused(status, answer)  # the policy answers before the project is looked at
         chat = _Chat(tmp_path)
         (answer,) = await chat.say("Delete", ("looper_projects", {"action": "delete", "project": "Example"}))
         assert answer["status"] == "error" and chat.turns[0].blocks == [], answer
@@ -1092,12 +1112,14 @@ def test_v1_and_manager_confirmations_include_only_nonzero_counts(monkeypatch, t
             await _schedule(pool, project)
         async with _api(tmp_path, pool) as call:
             status, answer = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
-            assert status == 202, answer
-            v1 = answer["impact"]
+            _refused(status, answer)
         chat = _Chat(tmp_path)
         (answer,) = await chat.say("Delete", ("looper_projects", {"action": "delete", "project": "Example"}))
         assert answer["status"] == "needs_confirmation", answer
-        assert chat.turns[0].blocks == ["需要你确认：\n" + v1 + "\n回复「确认」就执行；回复别的就不执行。"]
+        prefix, suffix = "需要你确认：\n", "\n回复「确认」就执行；回复别的就不执行。"
+        (block,) = chat.turns[0].blocks
+        assert block.startswith(prefix) and block.endswith(suffix), block
+        v1 = block[len(prefix):-len(suffix)]
         if not states and not has_schedule:
             assert v1 == EMPTY_IMPACT
         else:
@@ -1167,12 +1189,16 @@ def test_deleting_scope_project_shrinks_scope_bumps_revision_and_notifies(monkey
         changed = AsyncMock()
         monkeypatch.setattr(managers_api, "_listener", changed)
         async with _api(tmp_path, pool) as call:
-            status, asked = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
-            assert status == 202, asked
-            assert '它在管家「Review」的项目范围里' in asked["impact"]
-            assert '范围变空的管家看不到也建不了任务' in asked["impact"]
-            status, done = await call("confirm", {"confirmation_id": asked["confirmation_id"]}, client=True)
-            assert status == 200, done
+            status, answer = await call("project_admin.delete", {"project_id": project["id"]}, client=True)
+            _refused(status, answer)
+            assert (await managers.get_manager(made["id"], pool=pool))["revision"] == made["revision"]
+        chat = _Chat(tmp_path)
+        (asked,) = await chat.say("Delete", ("looper_projects", {"action": "delete", "project": "Example"}))
+        assert asked["status"] == "needs_confirmation", asked
+        (shown,) = chat.turns[0].blocks
+        assert '它在管家「Review」的项目范围里' in shown and '范围变空的管家看不到也建不了任务' in shown, shown
+        (done,) = await chat.say("confirm", ("looper_confirm", {"confirmation_id": asked["confirmation_id"]}))
+        assert done["status"] == "ok", done
         row = await managers.get_manager(made["id"], pool=pool)
         assert row["task_scope"] == "projects" and row["scope_project_ids"] == retained
         assert row["revision"] == made["revision"] + 1

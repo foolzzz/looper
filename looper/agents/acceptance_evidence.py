@@ -5,10 +5,18 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from looper.db.step_check_runs import CheckState
+from looper.db.step_check_runs import CheckState, ErrorKind
 from .acceptance_checks import Check
 from .acceptance_gate import same_version
 from .untrusted import Source, fence
+
+# Check errors that the Worker can fix on retry (excluding infrastructure/host errors like sandbox_unavailable).
+_REPAIRABLE_ERRORS = frozenset({
+    ErrorKind.TIMEOUT.value,
+    ErrorKind.CHANGED_CODE.value,
+    ErrorKind.OUTPUT_LIMIT.value,
+    ErrorKind.ARTIFACT_INVALID.value,
+})
 
 
 def _rows(current: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
@@ -71,13 +79,24 @@ def render_evidence(criteria: Sequence[str], checks: Sequence[Check], current: S
 
 
 def failed_feedback(criteria: Sequence[str], checks: Sequence[Check], current: Sequence[Mapping[str, Any]]) -> str:
-    """The failed required checks appended after the Planner's own retry feedback."""
+    """The failed or repairably errored required checks appended after the Planner's own retry feedback."""
     rows = _rows(current)
     lines = []
     for check in checks:
         row = rows.get(check.id)
-        if not check.required or row is None or row["state"] != "failed":
+        if not check.required or row is None:
+            continue
+        state = row["state"]
+        error_kind = row.get("error_kind")
+        if state == CheckState.FAILED.value:
+            status = f"FAILED (exit {row.get('exit_code')})"
+        elif state == CheckState.ERROR.value and error_kind in _REPAIRABLE_ERRORS:
+            details = [str(error_kind)]
+            if row.get("protected_changed"):
+                details.append("protected_changed: " + ", ".join(row["protected_changed"]))
+            status = f"ERROR ({', '.join(details)})"
+        else:
             continue
         lines += [f"criterion {check.criterion}: {json.dumps(criteria[check.criterion - 1], ensure_ascii=False)} — "
-                  f"{check.id} FAILED (exit {row.get('exit_code')})", f"Command: {check.command}", *_output(check, row)]
+                  f"{check.id} {status}", f"Command: {check.command}", *_output(check, row)]
     return "\n".join(["Failed required acceptance checks:", *lines]) if lines else ""

@@ -45,7 +45,11 @@ A usage-window hold, when cost guard enforcement is on, leaves this firing due
 (``last_fired_at`` and ``next_fire_at`` unchanged, no skipped fire, a
 subscription cursor unmoved). While it lasts, another pass records and logs the
 hold only when ``until`` changes. When the hold lifts, the latest occurrence
-fires on time (``scheduled``, not catch-up).
+fires on time (``scheduled``, not catch-up). With account admission on, its
+hold does the same: a frozen account, or an account whose background lane is
+paused (a window at its threshold), leaves an agent or subscription firing due
+and noted, so no task waits for a slot and no run timeout counts the wait.
+
 A schedule with a ``gate_command`` records the run ``gating`` and runs the
 gate outside the transaction (``schedule_gate``): a failure or timeout is
 ``gate_failed`` (a failure); nothing printed is ``skipped_gate``, unless the
@@ -67,7 +71,7 @@ import logging
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -474,13 +478,16 @@ class Scheduler:
         self._message_backup_not_before: datetime | None = None
         self._message_backup_running = False
         self._adopted: set[str] = set()
+        # Agent runs whose task waited on a paused background lane: (held since, or None; time held before).
+        self._usage_paused: dict[str, tuple[datetime | None, timedelta]] = {}
         # Gates and messages under way; stopping cancels them.
         self._background: set[asyncio.Task[Any]] = set()
         # The one notice-retry task. The loop does not wait for it.
         self._notice_retries: asyncio.Task[Any] | None = None
         self._drain = drain
+        self.before_first_tick: Callable[[], Awaitable[None]] | None = None
         self._starting = 0
-        self._gates = 0
+        self._gates: set[asyncio.Task[Any]] = set()  # the drain's gates: a task leaves when it ends, however it ends
 
         async def no_apps() -> frozenset[str]:
             return frozenset()
@@ -494,7 +501,7 @@ class Scheduler:
         self.manager_busy: Callable[[str], bool] = lambda manager_id: False
 
     def drain_waiting(self) -> dict[str, int]:
-        return {"gates": self._gates, "starting": self._starting}
+        return {"gates": len(self._gates), "starting": self._starting}
 
     def observe_user(self, envelope: MessageEnvelope) -> None:
         self._subscriptions.observe_user(envelope)
@@ -544,9 +551,13 @@ class Scheduler:
                         schedule["id"], launched.run_id, launched.task_id)
             launched.task_id = None
 
-    async def start(self) -> None:
+    async def prepare(self) -> None:
+        """Prepare the standalone command runner before HTTP requests can trigger manual command runs."""
         if self._commands is not None:
             await asyncio.to_thread(self._commands.prepare)
+
+    async def start(self) -> None:
+        await self.prepare()
         # A gate cannot outlive the server that ran it. A notice claimed as sending cannot be told from one the
         # channel already accepted, so it is uncertain and is not sent again.
         async with db_connection.transaction() as conn:
@@ -633,14 +644,17 @@ class Scheduler:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         if gate:
-            # Count before the task first executes: a drain can start in that scheduling gap.
-            self._gates += 1
-            task.add_done_callback(lambda _: self._gate_done())
-
-    def _gate_done(self) -> None:
-        self._gates -= 1
+            # Counted before the task first executes (a drain can start in that scheduling gap) and removed by its
+            # done-callback, which runs for a return, an exception and a cancellation, even before the first step.
+            self._gates.add(task)
+            task.add_done_callback(self._gates.discard)
 
     async def _loop(self) -> None:
+        if self.before_first_tick is not None:
+            try:
+                await self.before_first_tick()
+            except Exception:
+                logger.exception("scheduler startup recovery failed; continuing with scheduled checks")
         while True:
             try:
                 await self.tick()
@@ -668,6 +682,9 @@ class Scheduler:
         for schedule_id in await db_schedules.schedules_with_queued_runs(kinds=kinds):
             await self._start_queued(schedule_id)
         await self._fire_due(now, kinds=kinds)
+        from . import admission
+
+        await admission.recheck_pauses()
         await self._notifier.check_stale(now)
         await self._notifier.check_deadlines(now)
         if self._runtime_root is not None and (self._housekeeping_at is None or now >= self._housekeeping_at):
@@ -744,7 +761,7 @@ class Scheduler:
 
         found = await schedule_enforced_hold(schedule)
         if not found or found[0] is None:
-            return None
+            return await self._admission_block(schedule, now)
         hold, provider_id = found
         noted = usage_windows.schedule_hold(schedule["id"], now=now)
         new_window = noted is None or noted["until"] != hold.until.isoformat()
@@ -765,6 +782,29 @@ class Scheduler:
                     admission.reset_known, admission.window)))
                 logger.info("schedule %s waits for a usage window until %s (%s)", schedule["id"],
                             admission.until.isoformat(), admission.reason)
+        return _UsageWindowHeld(hold.until, hold.reason.value)
+
+    async def _admission_block(self, schedule: Mapping[str, Any], now: datetime) -> _UsageWindowHeld | None:
+        """Account admission's hold on this firing (a frozen account, or a paused background lane), or None.
+
+        Only with account admission on. Like a usage-window hold the row stays due and the schedule is noted
+        (``usage_hold``), so no task or Planner waits for a slot and no run timeout counts the wait; when the hold
+        lifts the latest occurrence fires as scheduled. Admission sends the pause alerts itself."""
+        from . import admission, usage_windows
+        from .cost_guard import schedule_provider
+
+        if not admission.enabled():
+            return None
+        provider_id = await schedule_provider(schedule)
+        hold = await admission.schedule_hold(provider_id, schedule["id"]) if provider_id else None
+        if hold is None:
+            return None
+        noted = usage_windows.schedule_hold(schedule["id"], now=now)
+        if noted is None or noted["until"] != hold.until.isoformat():
+            usage_windows.note_schedule(schedule["id"], until=hold.until, reason=hold.reason.value,
+                                        reset_known=hold.reset_known, window=hold.window)
+            logger.info("schedule %s waits for account %s until %s (%s)", schedule["id"], provider_id,
+                        hold.until.isoformat(), hold.reason.value)
         return _UsageWindowHeld(hold.until, hold.reason.value)
 
     async def _publish_hold_notices(self, notices: list[FiringNotice]) -> None:
@@ -926,7 +966,9 @@ class Scheduler:
         if launched.command is not None:
             await self._start_runner(schedule, launched.command)
         if launched.subscription:
-            self._spawn(self._run_subscription(launched.run_id), gate=True)
+            # Not a drain gate: it may wait for a model slot that no drain or paused lane grants. A restart settles it
+            # (``SubscriptionRuns.settle``) without moving the cursor.
+            self._spawn(self._run_subscription(launched.run_id))
         if launched.gate is not None:
             self._spawn(self._gate(schedule["id"], launched.run_id, launched.gate, launched.fingerprint,
                                    launched.gate_enabled), gate=True)
@@ -1203,6 +1245,7 @@ class Scheduler:
     async def _start_runner(self, schedule: Mapping[str, Any], spec: CommandSpec) -> None:
         assert self._commands is not None
         try:
+            await self.prepare()
             pid, started = await asyncio.to_thread(self._commands.spawn, spec)
         except (OSError, RuntimeError) as exc:
             async with db_connection.transaction() as conn:
@@ -1284,6 +1327,9 @@ class Scheduler:
             snapshot = effective.template.snapshot(effective.values, effective.roles)
             snapshot["inputs"] = [{**asdict(item), "value": effective.values.get(item.key, "")}
                                   for item in effective.template.inputs]
+        from .advisor_profile import initial_task_advisor_fields
+
+        advisor_fields = await initial_task_advisor_fields(project_id=schedule["project_id"], pool=conn)
         await db_tasks.create_task(
             task_id=task_id, requirement=requirement, project_id=schedule["project_id"],
             work_dir=effective.work_dir, status=db_tasks.READY, schedule_id=schedule["id"],
@@ -1291,9 +1337,15 @@ class Scheduler:
             workspace_dir=effective.work_dir, workspace_mode=effective.workspace_mode,
             manager_id=schedule["manager_id"],
             template=snapshot,
+            initiator="schedule",
+            **advisor_fields,
         )
         if effective.profiles:
-            await db_layers.set_profile_overrides(conn, task_id, effective.profiles)
+            agent_choices = await conn.fetch(
+                "SELECT role FROM schedule_profile_overrides WHERE schedule_id=$1 AND profile_chosen_by='role'",
+                schedule["id"])
+            await db_layers.set_profile_overrides(conn, task_id, effective.profiles,
+                                                 chosen_by_role={row["role"] for row in agent_choices})
         if schedule["task_limits"]:
             await db_layers.set_task_limits(conn, task_id, schedule["task_limits"])
         for role in effective.roles:
@@ -1535,6 +1587,8 @@ class Scheduler:
         if self._commands is not None:
             self._commands.reap()
         rows = await db_schedules.running_runs()
+        for run_id in set(self._usage_paused) - {run["id"] for run in rows}:
+            del self._usage_paused[run_id]
         commands = [run for run in rows if run["kind"] == "command"]
         observations = (await asyncio.to_thread(self._commands.inspect, commands, now)
                         if self._commands is not None else
@@ -1605,6 +1659,25 @@ class Scheduler:
         self._spawn(self._notifier.run_ended(run_id))
         await self._start_queued(run["schedule_id"])
 
+    def _usage_paused_for(self, run: Mapping[str, Any], now: datetime) -> timedelta:
+        """How long the run's timeout clock has stood still: while a turn of its task waits on a paused background
+        lane whose reset is known (``admission.task_hold``), the clock does not advance. Kept in memory; a restart
+        starts the count again. A frozen account keeps its own bounds (failure handling's quota deadline)."""
+        from . import admission, usage_windows
+
+        hold = admission.task_hold(run["task_id"])
+        paused = hold is not None and hold.reason == usage_windows.HoldReason.HIGH_UTILIZATION.value and hold.reset_known
+        since, before = self._usage_paused.get(run["id"], (None, timedelta(0)))
+        if paused and since is None:
+            since = now
+            logger.info("schedule %s: run %s waits on a paused background lane; its timeout clock stands still",
+                        run["schedule_id"], run["id"])
+        elif not paused and since is not None:
+            since, before = None, before + (now - since)
+        if since is not None or before:
+            self._usage_paused[run["id"]] = (since, before)
+        return before + (now - since if since is not None else timedelta(0))
+
     async def _settle(self, run: dict[str, Any], now: datetime) -> None:
         task_status = run["task_status"]
         if run["task_id"] is None or task_status is None:
@@ -1625,7 +1698,7 @@ class Scheduler:
         timeout = run["run_timeout_seconds"]
         # Only a start actually deferred by a drain excludes the wait before TASK_START.
         timeout_from = run["started_at"] if run["deferred_by_drain"] else run["fired_at"]
-        if timeout and timeout_from and now - timeout_from >= timedelta(seconds=timeout):
+        if timeout and timeout_from and now - timeout_from - self._usage_paused_for(run, now) >= timedelta(seconds=timeout):
             cost = (await db_llm_records.task_costs([run["task_id"]]))[run["task_id"]]["cost_usd"]
             async with db_connection.transaction() as conn:
                 finished = await db_schedules.finish_run(

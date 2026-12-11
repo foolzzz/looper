@@ -15,17 +15,20 @@ from tests.db_support import DSN, run_db
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
 
-def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None):
+def envelope(text, *, channel="lark", sender=stream.DM, group=False, quote=None, client=None, sender_kind=None, bound=False):
     chat = "oc_syntheticgroup" if group else "oc_syntheticdm" if channel == "lark" else sender
     context = {"chat_id": chat, "sender_id": sender,
                "chat_type": "group" if group else "p2p", "message_id": "om_command"}
+    if sender_kind:
+        context["sender_kind"] = sender_kind
     if quote:
         context["reply_to_message_id" if channel == "telegram" else "reply_to"] = quote
     if client:
         context["client"] = {"id": client, "name": "Test client"}
     return MessageEnvelope.create(source=AgentAddress("channel", f"channel-{channel}", channel),
         target=manager_address("manager"), message_type=MessageType.USER_MESSAGE,
-        payload={"text": text, "channel_context": context})
+        payload={"text": text, "channel_context": context},
+        metadata={"explicit_chat_binding": True} if bound else {})
 
 
 async def route(*args, **kwargs):
@@ -83,6 +86,28 @@ def test_only_the_operator_may_handle_intents(monkeypatch, group, sender, channe
     run_db(check, monkeypatch)
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_a_person_operator_may_reject_an_intent_only_in_a_bound_group(monkeypatch, bound):
+    async def check(pool):
+        iid = await seed(pool)
+        await pool.execute("INSERT INTO intent_posts (intent_id,kind,channel_id,chat,text,state,external_id) "
+                           "VALUES ($1,'push','channel-lark','oc_syntheticgroup','Synthetic push','sent','om_grp')",
+                           iid)
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="person", bound=bound), platform=object())
+        assert result.reply == ("已驳回意图。" if bound else intent_routing._FORBIDDEN)
+        assert await pool.fetchval("SELECT state FROM intents") == ("rejected" if bound else "pending")
+    run_db(check, monkeypatch)
+
+
+def test_a_bot_with_the_operators_id_cannot_reject_in_a_group(monkeypatch):
+    async def check(pool):
+        await seed(pool)
+        result = await route(envelope("驳回 I-1", group=True, sender_kind="bot", bound=True), platform=object())
+        assert result.reply == "意图只能由你本人在私聊或意图页处理。"
+        assert await pool.fetchval("SELECT state FROM intents") == "pending"
+    run_db(check, monkeypatch)
+
+
 @pytest.mark.parametrize("progress", [False, True])
 def test_quote_resolves_push_or_progress_and_rejects_with_reason(monkeypatch, progress):
     async def check(pool):
@@ -117,8 +142,10 @@ def test_dashboard_operator_and_default_off(monkeypatch):
         await seed(pool)
         result = await route(envelope("驳回 I-1", channel="web"), platform=object())
         assert result.reply == "I-0001 已驳回。"
-        await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+        await pool.execute("UPDATE system_settings SET value='false' WHERE key='intents.enabled'")
         assert await route(envelope("建 I-1"), platform=object()) is None
+        await pool.execute("DELETE FROM system_settings WHERE key='intents.enabled'")
+        assert await route(envelope("建 I-1"), platform=object()) is not None
     run_db(check, monkeypatch)
 
 
@@ -138,8 +165,7 @@ def test_manager_keeps_disabled_commands_for_the_model_and_handles_enabled_repli
         manager._persist_user = AsyncMock()
         routed = AsyncMock(return_value=intent_routing.RouteResult("I-0001 已驳回。"))
         monkeypatch.setattr(intent_routing, "route", routed)
-        if enabled:
-            monkeypatch.setattr(leads_model, "intents_enabled", AsyncMock(return_value=True))
+        monkeypatch.setattr(leads_model, "intents_enabled", AsyncMock(return_value=enabled))
         await manager._handle(_web("驳回 I-1"))
         if enabled:
             routed.assert_awaited_once()

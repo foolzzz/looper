@@ -387,8 +387,8 @@ class Resolved:
             raise ScopeInvariantViolation("legacy scope requires legacy_allowed")
 
 
-def resolve(*, sender: str | None, sender_kind: PrincipalKind | None, operator_id: str | None,
-            config: ScopeConfig) -> Resolved:
+def resolve_scope(*, sender: str | None, sender_kind: PrincipalKind | None, operator_id: str | None,
+                  config: ScopeConfig) -> Resolved:
     kind = sender_kind if sender_kind is not None else PrincipalKind.BOT
     if kind is PrincipalKind.PERSON and is_operator_sender(sender, operator_id):
         return Resolved(FULL, ScopeAudience.OPERATOR, kind, config.legacy_allowed)

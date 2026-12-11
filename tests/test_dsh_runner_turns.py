@@ -9,7 +9,7 @@ import time
 import pytest
 
 from dsh_installed_stand_in import MessagesServer, Reply, tool
-from dsh_runner_support import OFFER, guard_env, raw_lease, raw_runner, require_dsh, session_params
+from dsh_runner_support import OFFER, bare, guard_env, raw_lease, raw_runner, require_dsh, session_params
 from looper.agents.runtimes.runner import dsh_command
 from test_dsh_runner import harness
 
@@ -55,9 +55,12 @@ class Client:
         await self.call("initialize", OFFER)
 
     async def prompt(self, sid, trace="trace", text="Disposable prompt"):
-        assert await self.call("session/prompt", {
-            "session_id": sid, "trace_id": trace, "text": text, "tools": []}) == {
-                "session_id": sid, "trace_id": trace, "accepted": True}
+        accepted = await self.call("session/prompt", {
+            "session_id": sid, "trace_id": trace, "text": text, "tools": []})
+        # The acknowledgement also names the tools the guard admits for the turn.
+        tools = accepted.pop("tools")
+        assert tools == sorted(tools) and {"glob", "grep", "read"} <= set(tools)
+        assert accepted == {"session_id": sid, "trace_id": trace, "accepted": True}
 
     def updates(self, sid, trace="trace", kind=None):
         return [frame["params"] for frame in self.frames if frame.get("method") == "session/update"
@@ -335,7 +338,7 @@ def test_runner_kill_mid_turn_then_resume(tmp_path):
             async with raw_runner(tmp_path, installed, env=env, state_root=state) as (_, send, receive):
                 client = Client(send, receive)
                 await client.start()
-                assert await client.call("session/load", {**params, "session_id": sid}) == {"session_id": sid, "resumed": True}
+                assert bare(await client.call("session/load", {**params, "session_id": sid})) == {"session_id": sid, "resumed": True}
                 await client.prompt(sid, "three", "Continue turn three")
                 assert (await client.settled(sid, "three"))["outcome"] == "completed"
                 assert len(server.requests) == 3
@@ -360,7 +363,7 @@ def test_resume_with_same_provider_uses_the_new_model_and_effort(tmp_path, chang
                 await client.call("session/close", {"session_id": sid})
                 changed = {**params, "provider": {**params["provider"], **({"model": model} if model else {}),
                                                   **({"effort": effort} if effort else {})}}
-                assert await client.call("session/load", {**changed, "session_id": sid}) == {
+                assert bare(await client.call("session/load", {**changed, "session_id": sid})) == {
                     "session_id": sid, "resumed": True}
                 await client.prompt(sid, "two", "second")
                 assert (await client.settled(sid, "two"))["outcome"] == "completed"

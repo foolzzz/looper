@@ -223,11 +223,12 @@ def _per_turn_parts(tmp_path: Path, runtime: str) -> tuple[Any, list[str], dict[
         command, session = _resident_command(tmp_path / "runtime", executable, "prompt"), \
             CODEX.resident_session("manager")
     elif runtime == "omp":
-        from test_omp_runtime import OMP, _launch, _resident_command
+        from looper.agents.runtimes.omp import ResidentOmp
+        from test_omp_runtime import _launch, _resident_command
 
         launch = _launch(executable=executable)
         command, session = _resident_command(tmp_path / "runtime", executable, "prompt"), \
-            OMP.resident_session("manager")
+            ResidentOmp(label="manager")
     elif runtime == "pi":
         from test_pi_runtime import PI, _launch, _provider
 

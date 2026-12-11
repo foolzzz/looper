@@ -1,4 +1,8 @@
-"""Draft lifecycle, API boundaries and default-off compatibility on PostgreSQL."""
+"""Draft lifecycle, API boundaries and the explicit-off freeze on PostgreSQL.
+
+Work mode now defaults on when no setting row exists; the tests here pin the off behavior an installation keeps
+when it stores an explicit ``false``.
+"""
 
 import json
 from datetime import datetime
@@ -23,6 +27,7 @@ GOLDEN = Path(__file__).parent / "fixtures" / "work_mode_off.json"
 
 @pytest.fixture(autouse=True)
 def defaults(monkeypatch):
+    # Simulates an operator who explicitly turned work mode off; the read boundary is settings.enabled().
     monkeypatch.setattr(settings, "_enabled", False)
     monkeypatch.setattr(service, "_root", "")
 
@@ -38,6 +43,7 @@ async def draft(pool, tmp_path, **data):
 
 
 def test_create_draft_refused_when_off(monkeypatch, tmp_path):
+    """An explicit off (the fixture pins it) keeps the old 409 conflict and writes nothing."""
     op = api_v1.find("POST", "/api/v1/tasks/create_draft")
     assert op.operator_only and op.risk == "write" and op.level is ActionLevel.INSIDE
     async def check(pool):
@@ -47,6 +53,21 @@ def test_create_draft_refused_when_off(monkeypatch, tmp_path):
         assert status == 409 and body["error"]["code"] == "conflict"
         assert body["error"]["message"] == "work mode is off (tasks.conversations.enabled)"
         assert await pool.fetchval("SELECT count(*) FROM tasks") == 0
+    run_db(check, monkeypatch)
+
+
+def test_create_draft_allowed_with_no_setting_row(monkeypatch, tmp_path):
+    """With no stored row, load() applies the built-in default (on) and draft creation works."""
+    async def check(pool):
+        assert await pool.fetchval("SELECT count(*) FROM system_settings WHERE key=$1", settings.KEY) == 0
+        await settings.load()
+        assert settings.enabled() is True
+        owner = await project(pool, tmp_path)
+        async with v1_api(tmp_path, pool) as call:
+            status, body = await call("tasks.create_draft", {"project_id": owner["id"]})
+        assert status == 200, body
+        assert body["result"]["status"] == "draft"
+        assert await pool.fetchval("SELECT count(*) FROM tasks") == 1
     run_db(check, monkeypatch)
 
 
@@ -211,8 +232,9 @@ def test_draft_console_http_lifecycle(monkeypatch, tmp_path):
                     assert response.status_code == 200, response.text
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id},
                         headers={"Authorization": f"Bearer {client_token}"})
-                    assert response.status_code == 409, response.text
-                    assert response.json()["error"]["code"] == "conflict"
+                    # a client starts only a task it created: this draft is the operator's, so the policy refuses it
+                    assert response.status_code == 403, response.text
+                    assert response.json()["error"]["code"] == "forbidden"
                     assert (await tasks.get_task(task_id))["status"] == "draft"
                     response = await client.post("/api/v1/ops/task_control/start", json={"task_id": task_id})
                     assert response.status_code == 200, response.text
@@ -336,13 +358,20 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "attention.manager_ack_get", "attention.manager_ack_update",  # operator-only switch of the Manager's tools
         "model_uses.list",  # read-only registry of where a model is called
         "model_uses.set", "model_uses.clear",  # write the global profile of one use (the role layer's own write)
+        # Model mode operations have no Manager tools.
+        "model_modes.list", "model_modes.get", "model_modes.create", "model_modes.update",
+        "model_modes.delete", "model_modes.copy", "model_modes.switch", "model_modes.save_current",
         "mid_turn_steer.get", "mid_turn_steer.update",  # operator-only, no Manager tool
         "task_manager_direct_sandbox.get", "task_manager_direct_sandbox.update",  # operator-only, no Manager tool
+        "tasks.body_resend",  # operator-only re-send of missing body parts, no Manager tool
         "tasks.create_draft", "task_conversations.get", "task_conversations.update", "tasks.done",
         "tasks.task_manager_profile_get", "tasks.task_manager_profile_set",
         "tasks.task_manager_branch_set", "tasks.task_manager_ref_report_resolve",  # operator-only, no Manager tool
         "projects.task_manager_sandbox_get", "projects.task_manager_sandbox_update",  # operator-only, no Manager tool
         "network_pause.get", "network_pause.update",
+        "cross_runtime_fallback.get", "cross_runtime_fallback.update",  # operator-only, no Manager tool
+        "task_container_guard.get", "task_container_guard.update",  # operator-only, no Manager tool
+        "task_container_memory_cap.get", "task_container_memory_cap.update",  # operator-only, no Manager tool
         "manager_shell_sandbox.get", "manager_shell_sandbox.update",  # operator-only, no Manager tool
         # worker.interrupted_hint.enabled (default off; these only read and store it)
         "worker_interrupted_hint.get", "worker_interrupted_hint.update",
@@ -354,7 +383,20 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Local DSH plugin registration: operator-only, no Manager tool.
         "dsh_plugins.list", "dsh_plugins.register", "dsh_plugins.select", "dsh_plugins.unregister",
         # The experimental switch for plugins on an Agent Profile: operator-only, no Manager tool.
-        "dsh_plugins.switch_get", "dsh_plugins.switch_update"}
+        "dsh_plugins.switch_get", "dsh_plugins.switch_update",
+        # The escalation ladder's project settings: operator-only, no Manager tool.
+        "ladder_settings.get", "ladder_settings.update",
+        # Host-level heavy-work admission: operator-only, no Manager tool.
+        "host_admission.get", "host_admission.update", "host_admission.release",
+        # Task-level advisor/advice_check profile and operator-only project default.
+        "tasks.advisor_profile", "advisor_project_default.get", "advisor_project_default.update",
+        # Process confinement is stored only. These operations do not confine a launch and have no Manager tool.
+        "process_confinement.get", "process_confinement.update",
+        "project_sandbox.get", "project_sandbox.update",
+        # Lead research is operator-only and off until it is switched on. It has no Manager tool.
+        "intents.research", "intents.research_settings_get", "intents.research_settings_put",
+        # Per-session inbound message coalescing is operator-only and default off. It has no Manager tool.
+        "inbound_coalesce.get", "inbound_coalesce.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
@@ -374,5 +416,6 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
                 return value
             return replacements.get(str(value), str(value))
         assert _canonical(normalize(result)) == _canonical(frozen["create_result"])
+        assert row.pop("delivery") is None
         assert _canonical(normalize(row)) == _canonical(frozen["create_row"])
     run_db(check, monkeypatch)

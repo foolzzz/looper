@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -87,12 +86,13 @@ def _home(command: list[str], name: str) -> Path:
 
 
 def _omp(tmp_path: Path) -> tuple[Any, list[str], dict[str, str], Path]:
-    from test_omp_runtime import OMP, _launch, _resident_command
+    from looper.agents.runtimes.omp import ResidentOmp
+    from test_omp_runtime import _launch, _resident_command
 
     root = tmp_path / "runtime"
     command = _resident_command(root, fake_claude(tmp_path / "omp", _OMP), "prompt")
     env = _launch().environment()
-    return OMP.resident_session("manager"), command, env, _home(command, "HOME")
+    return ResidentOmp(label="manager"), command, env, _home(command, "HOME")
 
 
 def _codex(tmp_path: Path) -> tuple[Any, list[str], dict[str, str], Path]:
@@ -502,4 +502,82 @@ def test_a_per_turn_session_cannot_interrupt_so_the_manager_refuses_its_stop(tmp
     session, *_ = (_omp if runtime == "omp" else _codex)(tmp_path)
     assert session.can_interrupt is False
     offered = {kind for kind, runtime_adapter in ADAPTERS.items() if type_view(runtime_adapter)["can_interrupt"]}
-    assert offered == {"claude-code", "grok", "api"}
+    assert offered == {"claude-code", "grok", "api", "agy", "omp", "cursor-agent", "coco"}
+
+
+def test_grandchild_holding_stdout_and_stderr_preserves_result_and_is_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from looper.agents.runtimes import per_turn
+    from test_codex_runtime import CODEX, _launch, _resident_command
+
+    body = _PRELUDE % "CODEX_HOME" + '''
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+open(os.path.join(HOME, 'pids'), 'w').write('%d %d' % (os.getpid(), child.pid))
+emit({'type': 'thread.started', 'thread_id': 'thread-1'})
+emit({'type': 'turn.started'})
+emit({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'turn answer'}})
+emit({'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}})
+'''
+    monkeypatch.setattr(per_turn, "STDOUT_DRAIN_SEC", 0.3)
+    monkeypatch.setattr(per_turn, "STDERR_DRAIN_SEC", 0.3)
+    command = _resident_command(tmp_path / "runtime", fake_claude(tmp_path / "codex", body), "prompt")
+    session, env = CODEX.resident_session("manager"), _launch().environment()
+    home = _home(command, "CODEX_HOME").parent.parent / "sessions" / "manager"
+    home.mkdir(parents=True, exist_ok=True)
+
+    async def run() -> Any:
+        await session.start(command, cwd=str(tmp_path), signature="s", env=env)
+        return await session.run_turn("hello", _noop)
+
+    started = time.monotonic()
+    turn = asyncio.run(asyncio.wait_for(run(), 15))
+    elapsed = time.monotonic() - started
+    _, grandchild = _pids(home)
+    assert elapsed < 8
+    assert turn.stopped is None and turn.prompt_sent
+    assert turn.result_event is not None
+    assert turn.result_event["subtype"] == "success"
+    assert turn.result_event["result"] == "turn answer"
+    assert not session.stale("s")
+    assert not _alive(grandchild)
+
+
+def test_grandchild_holding_stdout_when_process_exits_without_result_finishes_promptly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from looper.agents.runtimes import per_turn
+    from test_codex_runtime import CODEX, _launch, _resident_command
+
+    body = _PRELUDE % "CODEX_HOME" + '''
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+open(os.path.join(HOME, 'pids'), 'w').write('%d %d' % (os.getpid(), child.pid))
+sys.stderr.write('fatal\\n')
+sys.stderr.flush()
+sys.exit(2)
+'''
+    monkeypatch.setattr(per_turn, "STDOUT_DRAIN_SEC", 0.3)
+    monkeypatch.setattr(per_turn, "STDERR_DRAIN_SEC", 0.3)
+    command = _resident_command(tmp_path / "runtime", fake_claude(tmp_path / "codex", body), "prompt")
+    session, env = CODEX.resident_session("manager"), _launch().environment()
+    home = _home(command, "CODEX_HOME").parent.parent / "sessions" / "manager"
+    home.mkdir(parents=True, exist_ok=True)
+
+    async def run() -> Any:
+        await session.start(command, cwd=str(tmp_path), signature="s", env=env)
+        return await session.run_turn("hello", _noop)
+
+    started = time.monotonic()
+    turn = asyncio.run(asyncio.wait_for(run(), 15))
+    elapsed = time.monotonic() - started
+    _, grandchild = _pids(home)
+    assert elapsed < 8
+    assert turn.stopped is None
+    assert turn.result_event is None
+    assert turn.exit_code == 2
+    assert session.stale("s")
+    assert not _alive(grandchild)

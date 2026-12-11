@@ -34,7 +34,10 @@ def test_failed_quota_probe_retains_message_until_recovery_or_stop(monkeypatch, 
             await c.transition(PROVIDER, admission.QuotaFailure(datetime.now(timezone.utc) + timedelta(hours=1), None))
             settled = []
             original = chat.bus.settle_handled
-            monkeypatch.setattr(chat.bus, "settle_handled", lambda e: (settled.append(e.message_id), original(e)))
+            async def settle(e):
+                settled.append(e.message_id)
+                await original(e)
+            monkeypatch.setattr(chat.bus, "settle_handled", settle)
             await chat.bus.start()
             await chat.manager.start(chat.bus)
             user = _message("Answer after the reset.")
@@ -102,6 +105,9 @@ def test_quota_probe_with_streamed_output_is_not_replayed(monkeypatch, tmp_path)
                 await until(lambda: any(e.message_type is MessageType.AGENT_REPLY for e in queue._queue),
                             "partial probe keeps normal failure behavior")
                 await until(lambda: not chat.manager.busy, "failed turn ended")
+                await until(lambda: user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()],
+                            "failed turn settled")
+                await chat.bus.wait_for_delivered()
                 assert len(chat.model.requests) == 1
                 assert not c.waiters and not c.running
                 assert c._state(PROVIDER).state is admission.AdmissionState.FROZEN
@@ -152,12 +158,17 @@ def test_quota_probe_with_a_tool_call_is_not_replayed(monkeypatch, tmp_path):
                             "tool probe failed in place or was incorrectly replayed")
                 assert any(e.message_type is MessageType.AGENT_REPLY for e in queue._queue)
                 await until(lambda: not chat.manager.busy, "failed turn ended")
+                await until(lambda: user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()],
+                            "failed turn settled")
+                await chat.bus.wait_for_delivered()
                 assert calls == ["looper_overview"]
                 assert len(chat.model.requests) == 4
                 assert not c.waiters and not c.running
                 assert c._state(PROVIDER).state is admission.AdmissionState.FROZEN
                 assert await pool.fetchval("SELECT failure_class FROM llm_records") == "quota"
-                assert user.message_id not in [e.message_id for e in chat.bus.journal.undelivered()]
+                # The Manager settles the journal after its turn, even after it reports idle.
+                await until(lambda: all(e.message_id != user.message_id for e in chat.bus.journal.undelivered()),
+                            "failed probe message is settled")
             finally:
                 await chat.manager.stop()
                 await c.stop()

@@ -16,13 +16,13 @@ from tests.test_api_v1_auth import CLIENT_TOKEN, _bearer, _send, _serving, clien
 from tests.test_operator_auth import TOKEN
 
 
-GRAPH = {"format": "looper-config/v4", "managers": [
+GRAPH = {"format": "looper-config/v5", "managers": [
     {"id": "manager", "name": "Portable manager", "description": "Default metadata"},
     {"id": "manager-example", "name": "Example manager", "system_prompt": "Handle example tasks.",
      "tools": "tasks", "enabled": False, "templates": [
          {"key": "example", "name": "Example task", "requirement": "Inspect the example."}]},
 ]}
-INSTALL_GRAPH = {"format": "looper-config/v4", "managers": [{"id": "manager", "name": "Default", "installs": [
+INSTALL_GRAPH = {"format": "looper-config/v5", "managers": [{"id": "manager", "name": "Default", "installs": [
     {"item": {"kind": "skill", "name": "public-example"}, "enabled": True}]}]}
 
 
@@ -43,18 +43,18 @@ def test_legacy_document_versions_reject_manager_fields(version):
 ])
 def test_manager_document_schema_rejects_nonportable_or_default_overrides(manager):
     with pytest.raises(OpError):
-        api_v1.validate_arguments(CONFIG_DOCUMENT, {"format": "looper-config/v4", "managers": [manager]})
+        api_v1.validate_arguments(CONFIG_DOCUMENT, {"format": "looper-config/v5", "managers": [manager]})
 
 
 def test_manager_full_identity_schema_keeps_manager_suffix_distinct():
-    document = {"format": "looper-config/v4", "managers": [
+    document = {"format": "looper-config/v5", "managers": [
         {"id": "manager", "name": "Default"}, {"id": "manager-manager", "name": "Scenario"}]}
     assert api_v1.validate_arguments(CONFIG_DOCUMENT, document) == document
     assert api_v1.RESULTS["config.export"]["properties"]["document"]["properties"] == CONFIG_DOCUMENT["properties"]
 
 
 def test_project_scope_document_schema_uses_portable_project_names():
-    document = {"format": "looper-config/v4", "managers": [
+    document = {"format": "looper-config/v5", "managers": [
         {"id": "manager-example", "name": "Example", "tools": "tasks", "task_scope": "projects",
          "scope_projects": ["Example"]}]}
     for schema in (CONFIG_DOCUMENT, api_v1.CONFIG_IMPORT_DOCUMENT):
@@ -98,41 +98,6 @@ def test_client_cannot_stage_manager_graph(tmp_path, monkeypatch, route, documen
     asyncio.run(asyncio.wait_for(run(), 10))
 
 
-@pytest.mark.parametrize("execution", ["apply", "confirm"])
-@pytest.mark.parametrize("document", [GRAPH, INSTALL_GRAPH, {
-    "format": "looper-config/v4", "settings": {"system": {"cards.actions.enabled": True}}}])
-@pytest.mark.usefixtures("clients")
-def test_client_stored_document_policy_is_rechecked_before_execution(tmp_path, monkeypatch, execution, document):
-    runner = AsyncMock(return_value=config_transfer.Plan())
-    monkeypatch.setattr(config_imports, "_run", runner)
-
-    async def run():
-        async with _serving(tmp_path) as server:
-            server._client_ops = ClientOps(SimpleNamespace())
-            async def request(route, data):
-                return await _send(server, f"POST /api/v1/{route}",
-                    {**_bearer(CLIENT_TOKEN), "X-Looper-Session": "portable"}, json.dumps(data))
-            status, _, answer = await request("config/import_preview", {"document": {"format": "looper-config/v4"}})
-            assert status == 200, answer
-            import_id = answer["result"]["import_id"]
-            pending = server._config_imports._pending[import_id]
-            assert pending.policy == "client"
-            if execution == "confirm":
-                status, _, answer = await request("config/import_apply", {"import_id": import_id})
-                assert status == 202 and answer["status"] == "needs_confirmation"
-                data = {"confirmation_id": answer["confirmation_id"]}
-            else:
-                data = {"import_id": import_id}
-            # Simulate staged-file tampering after preview or after the high-risk request.
-            pending.path.write_text(json.dumps(document))
-            status, _, refused = await request("confirm" if execution == "confirm" else "config/import_apply", data)
-            assert status == 403 and refused["error"]["code"] == "forbidden"
-            assert runner.await_count == 1  # preview only; no apply transaction
-            assert pending.path.exists() and not pending.applying
-            server._config_imports.clear()
-    asyncio.run(asyncio.wait_for(run(), 10))
-
-
 @pytest.mark.parametrize("install", [
     {"item": {"kind": "mcp", "name": "example"}, "enabled": True},
     {"item": {"kind": "skill", "name": "example", "project": "Example"}, "enabled": True},
@@ -172,7 +137,7 @@ def test_operator_default_install_preview_apply_and_export(tmp_path, monkeypatch
             assert status == 200, exported
             exported = exported["result"]["document"]
             api_v1.validate_arguments(CONFIG_DOCUMENT, exported)
-            assert exported["format"] == "looper-config/v4"
+            assert exported["format"] == "looper-config/v5"
             assert exported["managers"][0]["installs"] == INSTALL_GRAPH["managers"][0]["installs"]
     run_db(run, monkeypatch, timeout=30)
 

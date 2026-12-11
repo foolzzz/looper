@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -29,6 +30,26 @@ LARK_USER = NotifyTarget(TargetKind.USER, OPEN_ID)
 LARK_GROUP = NotifyTarget(TargetKind.CHAT, "oc_group", mention=OPEN_ID)
 TELEGRAM_GROUP = NotifyTarget(TargetKind.CHAT, "-1001234567")
 CARD = "⏸ 需要你决定 · calc\n1. 用哪个库？（选项：A / B）\n直接回复这条消息作答。"
+
+
+@pytest.mark.parametrize("target", [LARK_USER, TELEGRAM_GROUP], ids=["lark-user", "telegram-group"])
+def test_web_post_refuses_foreign_targets_without_writing(monkeypatch, target):
+    save = AsyncMock()
+    monkeypatch.setattr("looper.db.chat.save_message", save)
+    web = WebChannelAdapter()
+    registry = ChannelRegistry(bus=SimpleNamespace())
+    registry._channels[web.channel_id] = web
+    receipt = asyncio.run(registry.post(web.channel_id, target, CARD))
+    save.assert_not_awaited()
+    assert receipt == PostReceipt(False, error="the web channel cannot post messages", outcome=PostOutcome.REJECTED)
+
+
+def test_web_notify_refuses_an_untyped_target_without_writing(monkeypatch):
+    save = AsyncMock()
+    monkeypatch.setattr("looper.db.chat.save_message", save)
+    receipt = asyncio.run(WebChannelAdapter().notify(TELEGRAM_GROUP.id, CARD))
+    save.assert_not_awaited()
+    assert receipt == DeliveryReceipt(channel="web", success=False, error="the web channel cannot send notifications")
 
 
 # --- Lark ---

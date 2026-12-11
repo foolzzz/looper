@@ -8,6 +8,7 @@ from .. import agent_settings, api_v1, env_guard
 from ..acp_guards import refuse_client_selection
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ, _NULL_OBJ
 from ..model_uses import Incompatibility
+from ..turn_request_cap import MAX_TURNS_LIMIT
 from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
 from ..ops import ErrorCode, OpError
 from ..ops.config import answered
@@ -15,7 +16,8 @@ from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_valu
 
 _SETTING_WARNING = _object({
     "reason": {"type": "string", "enum": [Incompatibility.RESTRICTED_SESSIONS_UNSUPPORTED.value,
-                                          NO_SANDBOX_NOTICE_REASON]},
+                                          NO_SANDBOX_NOTICE_REASON,
+                                          agent_settings.DEFAULT_CANNOT_RUN_USES_REASON]},
     "message": _STR, "fixes": _array(_STR),
 }, closed=True)
 
@@ -86,14 +88,17 @@ PROJECT_AGENT_SETTINGS = _object({
     **PROVIDER_NOTICES,
 }, ["project_id", "limits", "project", "roles"], closed=True)
 ROLE_CONFIG_PATCH = _object({
-    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR, "max_turns": _INT,
+    "display_name": _STR, "enabled": _BOOL, "system_prompt": _STR,
+    "max_turns": {"type": "integer", "minimum": 0, "maximum": MAX_TURNS_LIMIT},
     "timeout_seconds": _INT, "extra_args": _NULL_OBJ, "metadata": _NULL_OBJ,
 }, [], closed=True)
 ROLE_CONFIG_PATCH["description"] = (
+    "max_turns is a whole number from 0 to 100000: the Claude Code CLI's turn limit (0: none) and, on the DSH, Pi "
+    "and API runtimes, the model requests one turn or one-shot run may make (0: the default, 10000). "
     "Only role config fields are writable. role/default_prompt/created_at/updated_at are read-only; "
     "runtime/llm_profile_id were removed. For harness_prompt/model/max_concurrency use "
     "agent_settings.update_role (POST /api/v1/agent_settings/update_role); select model via profile_id.")
-ROLE_CONFIG = _object({"role": ROLE, **ROLE_CONFIG_PATCH["properties"], "default_prompt": _STR,
+ROLE_CONFIG = _object({"role": ROLE, **{**ROLE_CONFIG_PATCH["properties"], "max_turns": _INT}, "default_prompt": _STR,
                        "created_at": _STR, "updated_at": _STR}, closed=True)
 
 RESULTS = {"settings.set": _object({
@@ -160,15 +165,22 @@ async def layer_impact(place, values):
     return "\n".join(lines)
 
 
-def _require_outbound_operator(operation, arguments, principal):
+_OPERATOR_ONLY_ROLES = {
+    agent_settings.AgentType.OUTBOUND_CHECK.value: "Outbound check settings require operator identity",
+    agent_settings.AgentType.CHAT_ROUTER.value: "Chat router settings require operator identity",
+}
+
+
+def _require_operator_role(operation, arguments, principal):
     if (operation.operation_id in ("roles.update", "roles.reset_prompt", "agent_settings.update_role")
-            and arguments.get("role") == agent_settings.AgentType.OUTBOUND_CHECK.value
             and principal.kind != "operator"):
-        raise OpError(ErrorCode.FORBIDDEN, "Outbound check settings require operator identity")
+        reason = _OPERATOR_ONLY_ROLES.get(arguments.get("role"))
+        if reason is not None:
+            raise OpError(ErrorCode.FORBIDDEN, reason)
 
 
 async def impact(server, operation, arguments, principal, headers):
-    _require_outbound_operator(operation, arguments, principal)
+    _require_operator_role(operation, arguments, principal)
     if not operation.operation_id.startswith("agent_settings.update_"):
         return None
     await refuse_client_selection(principal, operation.operation_id, profile_id=arguments["values"].get("profile_id"))
@@ -180,7 +192,7 @@ async def impact(server, operation, arguments, principal, headers):
 
 
 async def run(server, operation, arguments, principal, headers):
-    _require_outbound_operator(operation, arguments, principal)
+    _require_operator_role(operation, arguments, principal)
     name = operation.operation_id
     if name == "roles.list":
         return {"configs": [row for row in await role_configs.list_configs() if row["role"] in ROLE["enum"]]}
@@ -211,7 +223,7 @@ async def run(server, operation, arguments, principal, headers):
         return await answered(agent_settings.settings_view())
     if name == "agent_settings.update_system":
         return await answered(agent_settings.update_system(data))
-    result = await answered(agent_settings.update_role(arguments["role"], data))
+    result = await answered(agent_settings.update_role(arguments["role"], data, operator=principal.kind == "operator"))
     if "max_concurrency" in values:
         await server._recheck_concurrency()
     return result

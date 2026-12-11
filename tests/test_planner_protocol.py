@@ -306,6 +306,46 @@ class TestProgressAndFinal:
         # Not the last open step: an accept completes nothing, and its final summary is not kept.
         assert parse_decision(decide("accept"), _context(), VIEW).final is None
 
+    def test_replan_dropping_remaining_pending_steps_completes_and_preserves_final(self) -> None:
+        from looper.agents.tiers.planner_protocol import GateContext, parse_gate
+        from looper.agents.user_gates import AgendaItem, AgendaStatus, GatePolicy, GateState, GateView
+
+        # s0 is done, s1 just finished, s2 is still pending -> last_open is False before replan.
+        view = PlanView(started={"s0": (), "s1": ("s0",)}, pending={"s2": ("s1",)}, done=frozenset({"s0"}))
+        ctx = _context()  # last_open=False
+        # Dropping s2 via replan (steps=[]) completes the post-replan plan, so final is required and kept.
+        assert 'must carry "final"' in _error(parse_decision, decide("replan", steps=[]), ctx, view)
+        completed = parse_decision(decide("replan", steps=[], final=FINAL), ctx, view)
+        assert completed.final == FinalSummary(**FINAL) and completed.steps == ()
+
+        # Negative case: another started step (s3) is still open, so empty replan does not complete the task.
+        still_open = PlanView(started={"s0": (), "s1": ("s0",), "s3": ()}, pending={"s2": ("s1",)},
+                              done=frozenset({"s0"}))
+        assert parse_decision(decide("replan", steps=[], final=FINAL), ctx, still_open).final is None
+
+        # Negative case: replan adding a replacement step does not complete the task.
+        assert parse_decision(decide("replan", steps=[step("s3", "s1")], final=FINAL), ctx, view).final is None
+
+        # Gate close + empty replan dropping pending steps also completes on the post-change plan.
+        agenda = (AgendaItem("q1", "Which?", status=AgendaStatus.RESOLVED, answer="A"),)
+        gate_view = PlanView(started={"g1": ()}, pending={"s2": ("g1",)},
+                             gates={"g1": GateView(GateState.DISCUSSING, agenda)}, gate_policy=GatePolicy.ALLOWED)
+        gate_ctx = GateContext("g1", agenda, last_open=False)
+        gate_body = {"reply": "Done.", "gate": "close",
+                     "agenda": [{"id": "q1", "question": "Which?", "status": "resolved", "answer": "A"}],
+                     "summary": {"decisions": ["A"], "assumptions": [], "open": []},
+                     "action": "replan", "steps": []}
+        assert 'must carry "final"' in _error(parse_gate, reply(gate_body), gate_ctx, gate_view)
+        gate_done = parse_gate(reply({**gate_body, "final": FINAL}), gate_ctx, gate_view)
+        assert gate_done.final == FinalSummary(**FINAL)
+
+        # Chat gate-cancel + empty replan dropping pending steps also completes and keeps final.
+        chat_body = {"reply": "All done.", "action": "replan", "steps": [],
+                     "gates": [{"id": "g1", "action": "cancel", "resolution": "already handled"}]}
+        assert 'carry "final"' in _error(parse_chat, reply(chat_body), gate_view)
+        chat_done = parse_chat(reply({**chat_body, "final": FINAL}), gate_view)
+        assert chat_done.final == FinalSummary(**FINAL)
+
 
 def test_final_summary_uses_the_users_language() -> None:
     from looper.agents.tiers.planner_protocol import reply_contract

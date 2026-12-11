@@ -12,6 +12,13 @@ from looper import loopercli
 from tests.test_loopercli import Server, _send
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("LOOPER_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("LOOPER_RUNTIME_ROOT", raising=False)
+
+
 @pytest.fixture
 def export_cli(tmp_path):
     token = tmp_path / "operator-token"

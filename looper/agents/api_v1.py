@@ -18,7 +18,7 @@ from typing import Any, Literal
 import looper
 from .action_levels import ActionLevel
 
-from .ops import ErrorCode, ErrorDetails, OpError, Tool
+from .ops import ErrorCode, ErrorDetails, OpError, Tool, optional_capabilities
 
 API_VERSION = 1
 
@@ -38,6 +38,8 @@ STATUS: dict[ErrorCode, str] = {
     ErrorCode.BLOCKED: "403 Forbidden",
     ErrorCode.NOT_FOUND: "404 Not Found",
     ErrorCode.CONFLICT: "409 Conflict",
+    ErrorCode.TASK_ACTIVE: "400 Bad Request",
+    ErrorCode.TASK_RUN_CHANGED: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",
     ErrorCode.TASK_MANAGER_OFF: "409 Conflict",
     ErrorCode.MID_TURN_INPUT_OFF: "409 Conflict",
@@ -161,7 +163,7 @@ _PLAN = _object({
     "applied": _BOOL, "counts": {"type": "object", "additionalProperties":
         _object(dict.fromkeys(("added", "changed", "unchanged", "skipped"), _INT), closed=True)},
     "changes": _array(_object({"section": _STR, "key": _STR, "action": {"type": "string", "enum": ["added", "changed", "skipped"]},
-                               "fields": _array(_STR), "reason": _STR, "code": _STR},
+                               "fields": _array(_STR), "reason": _STR, "code": _STR, "reasons": _array(_STR)},
                               ["section", "key", "action"])),
     "need_secret": _array(_object({"section": _STR, "key": _STR, "names": _array(_STR),
                                    "target": _object({"kind": {"type": "string", "enum": ["provider", "mcp", "channel"]}, "id": _STR})},
@@ -226,13 +228,21 @@ _CONFIG_PROPERTIES = {
         "model": _object({"provider": _STR, "name": _STR, "protocol": {"const": "openai-chat", "type": "string"}}, closed=True)},
         closed=True))}, [], closed=True),
 }
-CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v4"},
+_CONFIG_MODES = _object({
+    "active": _NULL_STR,
+    "custom": _array(_object({
+        "name": _STR, "assignments": {"type": "object", "additionalProperties": _NULL_STR},
+    }, ["name", "assignments"], closed=True)),
+}, closed=True)
+CONFIG_DOCUMENT = _object({**_CONFIG_PROPERTIES, "format": {**_STR, "const": "looper-config/v5"},
+                           "modes": _CONFIG_MODES,
                            "managers": _array(MANAGER_CONFIG), "channels": _array(BOT_CONFIG)},
                           ["format"], closed=True)
 # Imports may overlay an existing template; exports still require its complete identity.
 _IMPORT_MANAGERS = _array(_manager_config({**TEMPLATE_CONFIG, "required": ["key"]}))
 CONFIG_IMPORT_DOCUMENT = {
-    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS},
+    **CONFIG_DOCUMENT, "properties": {**CONFIG_DOCUMENT["properties"], "managers": _IMPORT_MANAGERS,
+                                     "format": {**_STR, "enum": ["looper-config/v4", "looper-config/v5"]}},
 }
 
 RESULTS: dict[str, dict[str, Any]] = {
@@ -292,6 +302,11 @@ RESULTS: dict[str, dict[str, Any]] = {
 }
 
 
+# Tools whose v1 operation only the operator may call: a client token can not make the server write an export of the
+# configuration (the file carries the personas' private fields), with or without secrets.
+OPERATOR_ONLY_TOOLS = frozenset({"looper_config_export"})
+
+
 def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
     """One operation per action of a tool that has an ``action``, otherwise one per tool."""
     results = dict(RESULTS)
@@ -311,7 +326,8 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 operation_id=base, method="POST", path=f"{PREFIX}/ops/{base}", summary=_summary(description),
                 description=description, request=copy.deepcopy(dict(tool.schema)),
                 result=results[base], tool=tool.name, risk=tool.risk.value,
-                confirms=tool.risk.value != "read" or tool.escalate is not None))
+                confirms=tool.risk.value != "read" or tool.escalate is not None,
+                operator_only=tool.name in OPERATOR_ONLY_TOOLS))
             continue
         for action in actions:
             request = copy.deepcopy(dict(tool.schema))
@@ -323,11 +339,18 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                 request.pop("required", None)
             risk = "read" if action in tool.read_actions else tool.risk.value
             operation_id = f"{base}.{action}"
+            if operation_id == "task_control.stop":
+                request["properties"]["expected_run_no"] = {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional active run number to stop; refuses with 409 task_run_changed if a newer run is active.",
+                }
             operations.append(Operation(
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
                 result=results[operation_id], tool=tool.name, action=action, risk=risk,
-                confirms=risk != "read" or tool.escalate is not None))
+                confirms=risk != "read" or tool.escalate is not None,
+                operator_only=tool.name in OPERATOR_ONLY_TOOLS))
     return operations
 
 
@@ -371,16 +394,17 @@ ONLINE_OPERATIONS: tuple[Operation, ...] = (
           "End every browser session and unused sign-in link. Operator identity only.",
           _object({}, closed=True), hand=False, operator_only=True),
     _hand("system.check", "POST", "/system/check", "Run the doctor's self checks, including pg_dump.",
-          _object({}, closed=True), hand=False),
+          _object({}, closed=True), hand=False, operator_only=True),
     _hand("config.export", "POST", "/config/export", "Export the configuration as a portable document.",
-          _object({"include_projects": _BOOL, "include_secrets": _BOOL}, [], closed=True), hand=False),
+          _object({"include_projects": _BOOL, "include_secrets": _BOOL}, [], closed=True), hand=False,
+          operator_only=True),
     _hand("config.import_preview", "POST", "/config/import_preview",
           "Stage a configuration document and preview its import without writing configuration.",
-          _object({"document": _OBJ}, closed=True), hand=False),
+          _object({"document": _OBJ}, closed=True), hand=False, operator_only=True),
     Operation("config.import_apply", "POST", f"{PREFIX}/config/import_apply", "Apply a staged configuration import.",
-              "Apply a staged configuration import. Client tokens require confirmation in the same session; operators execute once.",
+              "Apply a staged configuration import. Operator identity only; the call is confirmed in the same session.",
               _object({"import_id": {"type": "string", "minLength": 1}}, closed=True),
-              RESULTS["config.import_apply"], risk="high", confirms=True),
+              RESULTS["config.import_apply"], risk="high", confirms=True, operator_only=True),
 )
 
 
@@ -390,7 +414,7 @@ def operations(tools: Sequence[Tool] | None = None) -> list[Operation]:
 
         tools = CLIENT_TOOLS
     registered = [*tool_operations(tools), *HAND_OPERATIONS, WHOAMI, *ONLINE_OPERATIONS]
-    registered.extend(op for domain in domains() for op in domain.OPERATIONS)
+    registered.extend(op for domain in _active_domains() for op in _domain_operations(domain))
     description = "The calling client confirms its own pending request in this session; not an operator approval."
     registered.append(Operation("confirm", "POST", f"{PREFIX}/confirm", description, description,
         _object({"confirmation_id": {"type": "string", "minLength": 1}}, closed=True),
@@ -422,6 +446,20 @@ def domains() -> tuple[Any, ...]:
     from .v1_domains import _DOMAINS
 
     return _DOMAINS
+
+
+def _active_domains() -> tuple[Any, ...]:
+    """Domains currently active for the OpenAPI document and request routing."""
+    return tuple(domain for domain in domains()
+                 if getattr(domain, "ENABLED_BY", None) is None or domain.ENABLED_BY())
+
+
+def _domain_operations(domain: Any) -> Sequence[Operation]:
+    """Return currently active operations for ``domain`` (supports per-switch sub-gating)."""
+    active = getattr(domain, "active_operations", None)
+    if callable(active):
+        return active()
+    return domain.OPERATIONS
 
 
 def preload_domains() -> None:
@@ -561,8 +599,15 @@ def document(tools: Sequence[Tool] | None = None) -> dict[str, Any]:
 
 
 @functools.cache
-def _default_document() -> dict[str, Any]:
+def _default_document_for(state: tuple[Any, ...]) -> dict[str, Any]:
     return _document(operations())
+
+
+def _default_document() -> dict[str, Any]:
+    return _default_document_for(optional_capabilities.v1_state_key())
+
+
+_default_document.cache_clear = _default_document_for.cache_clear  # type: ignore[attr-defined]
 
 
 def _document(ops: Sequence[Operation]) -> dict[str, Any]:
@@ -582,14 +627,15 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
         "components": {
             "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
             "schemas": {
-                **{name: schema for domain in domains() for name, schema in getattr(domain, "SCHEMAS", {}).items()},
+                **{name: schema for domain in _active_domains() for name, schema in getattr(domain, "SCHEMAS", {}).items()},
                 "ErrorCode": {"type": "string", "enum": [code.value for code in ErrorCode]},
                 "OpError": _object({"status": {"const": "error"}, "error": _object({
                     "code": {"$ref": "#/components/schemas/ErrorCode"}, "message": _STR, "field": _STR,
                     "details": _object({"manager_id": _STR, "state": _STR, "phase": _NULL_STR,
-                                        "method": _NULL_STR, "current_version": _INT, "requested_runtime": _STR,
-                                        "supported": _STR, "reason": _STR, "reasons": _array(_STR),
-                                        "affected_uses": _array(_STR)}, [], closed=True)}, ["code", "message"])}),
+                                        "method": _NULL_STR, "current_version": _INT, "current_run_no": _INT,
+                                        "requested_runtime": _STR, "supported": _STR, "reason": _STR,
+                                        "reasons": _array(_STR), "affected_uses": _array(_STR)},
+                                       [], closed=True)}, ["code", "message"])}),
                 "OpOk": _object({"status": {"const": "ok"}, "result": _OBJ, "notes": _array(_STR)},
                                 ["status", "result"]),
                 "OpNeedsConfirmation": _object({
@@ -601,8 +647,15 @@ def _document(ops: Sequence[Operation]) -> dict[str, Any]:
 
 
 @functools.cache
-def _index() -> dict[tuple[str, str], Operation]:
+def _index_for(state: tuple[Any, ...]) -> dict[tuple[str, str], Operation]:
     return {(op.method, op.path): op for op in operations()}
+
+
+def _index() -> dict[tuple[str, str], Operation]:
+    return _index_for(optional_capabilities.v1_state_key())
+
+
+_index.cache_clear = _index_for.cache_clear  # type: ignore[attr-defined]
 
 
 def find(method: str, path: str) -> Operation | None:

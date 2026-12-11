@@ -33,7 +33,7 @@ def _launch(*, login: bool = True) -> Launch:
                             "" if login else "https://api.example.test/v1"))
     profile = ResolvedAgentProfile("profile", "Example", RuntimeSpec(
         "runtime", "Codex", "codex", "codex", CodexRuntime.capabilities), model.id, "low", resolved_model=resolved)
-    return Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge())
+    return Launch(AgentSettings(profile=profile), AgentLibrary(), AgentKnowledge(), role=AgentType.TASK_MANAGER, use_id="task_manager")
 
 
 def _prompt(root: Path) -> Path:
@@ -191,7 +191,7 @@ def test_instruction_cleanup_reads_the_subclass_config_name(fake_runtime: CodexR
     from looper.agents.runtimes.codex import RUN_HOME_IDLE_SEC, _remove_idle_instructions
 
     launch = _launch()
-    launch = replace(launch, role=AgentType.WORKER,
+    launch = replace(launch, role=AgentType.WORKER, use_id="worker",
                      settings=replace(launch.settings, system_prompt_mode=SystemPromptMode.REPLACE))
     command = fake_runtime.run_command("fake", cwd=tmp_path, prompt_file=_prompt(tmp_path), launch=launch)
     home = Path(command[1].partition("=")[2])

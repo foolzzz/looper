@@ -23,6 +23,7 @@ import pytest
 from agent_fixtures import profile_json
 from library_fixtures import ALPHA_SKILL, DEMO_PLUGIN, plugin_dirs
 
+from looper.agents import proc_tree
 from looper.agents.agent_settings import DEFAULT_HARNESS_PROMPT
 from looper.agents.bus import MessageBus
 from looper.agents.claude_cli import ISOLATION_ID, isolation_args
@@ -33,12 +34,14 @@ from looper.agents.message import (
     TASK_ROUTER_ADDRESS,
     MessageEnvelope,
     MessageType,
+    RestartMode,
     channel_address,
     planner_address,
 )
 from looper.agents.tiers.planner import PlannerAgent
 from looper.agents.tiers.planner_protocol import DEFAULT_STEP_RETRIES, reply_contract
 from looper.agents.tiers.task import TaskRouter
+from tests.launch_test_support import launch_use_id
 
 WEB = channel_address("web")
 # The reply contract of a task whose project never set user_gates: gates on, by default.
@@ -73,6 +76,10 @@ def test_every_shipped_runtime_keeps_a_planner_read_only(runtime: str, read_only
 
 @pytest.mark.parametrize("read_only", [False, True])
 def test_exchange_binds_in_process_tools_and_runner_caps(agent_db, monkeypatch, tmp_path, read_only):
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only)
+
+
+def _exchange_binds_caps(agent_db, monkeypatch, tmp_path, read_only, expected_cap=10_000):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from looper.agents.agent_settings import AgentSettings, Launch
@@ -94,7 +101,7 @@ def test_exchange_binds_in_process_tools_and_runner_caps(agent_db, monkeypatch, 
             AgentSettings(max_budget_usd=2), AgentSettings(max_budget_usd=1)]))
         monkeypatch.setattr(agent, "_read_execution", AsyncMock(return_value=ProjectExecution(task_budget_usd=8)))
         monkeypatch.setattr(module.db_llm_records, "task_costs", AsyncMock(return_value={"cap-task": {"cost_usd": 3}}))
-        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER)
+        launch = Launch(AgentSettings(), role=module.AgentType.PLANNER, use_id=launch_use_id(module.AgentType.PLANNER))
         process = module._Process([], None, module.SystemPrompt("Inspect"), launch)
         assert await agent._exchange("Inspect", process, 2) == "Inspected"
         assert isinstance(agent._claude.set_turn_tools.call_args.args[0], PlannerTurnTools)
@@ -102,12 +109,26 @@ def test_exchange_binds_in_process_tools_and_runner_caps(agent_db, monkeypatch, 
         assert budget["provider_id"] == launch.profile.provider.id and budget["price"] is launch.price
         assert await budget["limits"]() == {"run_cap": 2, "task_cap": 8, "task_spent": 3}
         assert await budget["limits"]() == {"run_cap": 1, "task_cap": 8, "task_spent": 3}
+        # The Planner's own max_turns (not another role's, and not a hard-coded 30); none set: the default.
+        assert budget["max_requests"] == expected_cap
         if read_only:
             agent._ops.begin_turn.assert_called_once_with(agent._token, read_only=True)
         else:
             agent._ops.begin_turn.assert_called_once_with(agent._token)
         agent._ops.end_turn.assert_called_once_with(agent._token)
     asyncio.run(run())
+
+
+def test_planner_turn_reads_its_roles_max_turns_at_the_start_of_the_turn(agent_db, monkeypatch, tmp_path):
+    rows = {"planner": {"max_turns": 77}, "manager": {"max_turns": 5}}
+
+    async def get_config(role):
+        return rows[role]
+
+    monkeypatch.setattr("looper.db.role_configs.get_config", get_config)
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, False, expected_cap=77)
+    rows["planner"] = {"max_turns": 0}  # not set again: the default, from the next turn
+    _exchange_binds_caps(agent_db, monkeypatch, tmp_path, False, expected_cap=10_000)
 
 
 @pytest.mark.parametrize(("runtime", "pid", "expected"), [
@@ -273,7 +294,7 @@ class Harness:
         return True
 
     async def start(self, requirement: str = "build the calc package") -> None:
-        await self.planner.start(self.bus)
+        await self.planner.start(self.bus, run_no=1)
         await self.bus.publish(MessageEnvelope.create(
             source=TASK_ROUTER_ADDRESS,
             target=self.planner.agent_address,
@@ -476,7 +497,8 @@ class TestPlanning:
         assert [row["instruction"] for row in created["steps"]] == ["do s1", "do s2", "do s3"]
         assert [s["status"] for s in agent_db.store.steps["t1"].values()] == ["verified"] * 3
         phases = [call.args[1] for call in agent_db.update_task_phase.await_args_list]
-        assert phases == ["planning", "executing", "completed"]
+        assert phases == ["planning", "executing"]
+        agent_db.settle_completion.assert_awaited_once()
 
         first, *decisions = [turn["text"] for turn in claude.turns()]
         assert first.startswith("[PLAN]")
@@ -557,6 +579,89 @@ class TestPlanning:
         assert agent_db.update_task_phase.await_args_list[-1].args == ("t1", "failed")
         assert any(line.startswith("Task failed: Planning failed") for line in activity(agent_db))
         assert len(claude.turns()) == 2
+
+    def test_first_plan_save_exhausted(self, planner_claude: Any, agent_db: Any) -> None:
+        attempts: list[list[str]] = []
+
+        async def save(task_id: str, **fields: Any) -> None:
+            if fields["plan"] and fields["plan"]["status"] == "executing":
+                attempts.append([row["id"] for row in fields["steps"]])
+                raise OSError("database unavailable")
+            await agent_db.store.save(task_id, **fields)
+
+        agent_db.save_plan.side_effect = save
+        asyncio.run(agent_db.store.add_supplement("t1", "Include a CLI.", via="chat"))
+        h = drive(planner_claude(plan(step("s1")), decide("accept")), always(WORK_OK))
+
+        assert h.dispatched == []
+        assert not any(e.message_type == MessageType.TASK_ACCEPTED for e in h.statuses)
+        assert h.statuses == [h.final()]
+        assert [call.args[1] for call in agent_db.update_task_phase.await_args_list] == ["planning", "failed"]
+        assert "could not save the plan" in h.final().payload["summary"]
+        assert not asyncio.run(agent_db.store.pending("t1")).empty
+        assert len(attempts) == 3 and attempts[0] == attempts[1] == attempts[2]
+        assert not agent_db.store.steps.get("t1")
+
+    def test_first_plan_save_recovers_on_retry(self, planner_claude: Any, agent_db: Any) -> None:
+        saved_steps: list[list[str]] = []
+        accepted_with_plan: list[bool] = []
+
+        async def save(task_id: str, **fields: Any) -> None:
+            if fields["plan"] and fields["plan"]["status"] == "executing" and any(
+                row["status"] == "pending" for row in fields["steps"]
+            ):
+                saved_steps.append([row["id"] for row in fields["steps"]])
+                if len(saved_steps) == 1:
+                    raise OSError("database temporarily unavailable")
+            await agent_db.store.save(task_id, **fields)
+
+        def accepted(_: MessageEnvelope) -> None:
+            accepted_with_plan.append(
+                agent_db.store.plans["t1"]["status"] == "executing" and bool(agent_db.store.steps.get("t1"))
+            )
+
+        async def scenario(h: Harness) -> None:
+            h.bus.subscribe_topic(MessageType.TASK_ACCEPTED, accepted)
+            await h.start()
+            await h.finished()
+
+        agent_db.save_plan.side_effect = save
+        h = drive(planner_claude(plan(step("s1")), decide("accept")), always(WORK_OK), scenario)
+
+        assert accepted_with_plan == [True]
+        assert h.final().payload["status"] == "completed"
+        assert len(h.dispatched) == 1
+        assert sum(e.message_type == MessageType.TASK_ACCEPTED for e in h.statuses) == 1
+        assert len(saved_steps) == 2 and saved_steps[0] == saved_steps[1]
+
+    def test_retry_after_first_plan_was_never_saved(self, planner_claude: Any, agent_db: Any) -> None:
+        async def unavailable(task_id: str, **fields: Any) -> None:
+            raise OSError("database unavailable")
+
+        claude = planner_claude(plan(step("initial")), plan(step("retried")), decide("accept"))
+        agent_db.save_plan.side_effect = unavailable
+
+        async def scenario(h: Harness) -> None:
+            await h.start()
+            await h.until(lambda: h.final() or h.dispatched)
+            assert h.final() and h.final().payload["status"] == "failed"
+            await h.planner.stop()
+            assert "t1" not in agent_db.store.plans
+            agent_db.save_plan.side_effect = agent_db.store.save
+            h.statuses.clear()
+            h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
+            await h.planner.start(h.bus, run_no=1)
+            await h.bus.publish(MessageEnvelope.create(
+                source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_REQUEST,
+                payload={"restart": RestartMode.CONTINUE, "requirement": "build the calc package",
+                         "work_dir": str(h.work_dir), "project_id": "proj-1"},
+                correlation_id="corr-1",
+            ))
+            assert (await h.finished()).payload["status"] == "completed"
+
+        h = drive(claude, always(WORK_OK), scenario)
+        assert [e.payload["instruction"] for e in h.dispatched] == ["do retried"]
+        assert [turn["text"].split()[0] for turn in claude.turns()] == ["[PLAN]", "[PLAN]", "[DECISION]"]
 
     def test_turn_over_the_time_limit_fails_planning(
         self, planner_claude: Any, monkeypatch: pytest.MonkeyPatch,
@@ -788,9 +893,10 @@ class TestReadOnly:
         assert h.final() is not None and h.final().payload["status"] == "completed"
         notes = [c.kwargs.get("metadata") for c in agent_db.finish_record.await_args_list]
         assert [n["model_reported"] for n in notes] == ["fake", "fake"]
-        assert notes[1:] == [{"model_reported": "fake"}]
+        assert [n["models_reported"] for n in notes] == [["fake"], ["fake"]]
+        assert notes[1:] == [{"model_reported": "fake", "models_reported": ["fake"]}]
         # The plan turn's record keeps both calls; on Claude Code no turn needs a directory check.
-        (kept,) = [{k: v for k, v in n.items() if k != "model_reported"}
+        (kept,) = [{k: v for k, v in n.items() if k not in ("model_reported", "models_reported")}
                    for n in notes if "permission_denials" in n]
         assert list(kept) == ["permission_denials"]
         assert [(d["tool"], d["id"]) for d in kept["permission_denials"]] == [("Bash", "t1"), ("Bash", "t2")]
@@ -1044,10 +1150,10 @@ class TestResidentClaude:
             await h.start()
             await h.until(lambda: h.held)  # planned (0.25); the Worker keeps running
             # The server stops; the database keeps the plan, the session and its running total.
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             await h.planner.stop()
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             assert await h.say("are you there?") == "still here"
 
         h = drive(claude, hold_first(), scenario)
@@ -1350,9 +1456,9 @@ class TestResume:
             assert saved["d"]["result"]["summary"] == "did it"  # the cut-off decision's input
 
             resumed = True
-            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir)}
+            agent_db.store.tasks["t1"] = {"requirement": "build the calc package", "work_dir": str(h.work_dir), "run_no": 1}
             h.planner = PlannerAgent(task_id="t1", runtime_root=h.work_dir.parent, claude_bin=claude.bin)
-            await h.planner.start(h.bus)
+            await h.planner.start(h.bus, run_no=1)
             await h.bus.publish(MessageEnvelope.create(
                 source=TASK_ROUTER_ADDRESS, target=h.planner.agent_address, message_type=MessageType.TASK_RESUME,
                 payload={"task_id": "t1"}, correlation_id="corr-1",
@@ -1612,13 +1718,13 @@ class TestHarnessAndLaunch:
         self, planner_claude: Any, agent_db: Any, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         launched: list[dict[str, Any]] = []
-        real_exec = asyncio.create_subprocess_exec
+        real_exec = proc_tree._start_process
 
         async def _exec(*args: Any, **kwargs: Any) -> Any:
             launched.append(kwargs)
             return await real_exec(*args, **kwargs)
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", _exec)
+        monkeypatch.setattr(proc_tree, "_start_process", _exec)
         _settings(agent_db, env=json.dumps([{"key": "LOOPER_TEST_FLAVOUR", "value": "mint"}]))
         claude = planner_claude(plan(step("s1")), decide("accept"))
         change = lambda: _settings(agent_db, env=json.dumps([{"key": "LOOPER_TEST_FLAVOUR", "value": "lime"}]))

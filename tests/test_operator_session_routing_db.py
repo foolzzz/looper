@@ -14,17 +14,18 @@ from typing import Any
 
 import pytest
 
-from looper.agents import chat_settings, operator_identity, session_routing
+from looper.agents import chat_settings, completion_events, lanes_settings, operator_identity, session_routing
 from looper.agents.completion_service import CompletionService
 from looper.agents.message import MANAGER_ADDRESS, TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType
 from looper.agents.session_routing import SessionKey, SessionKind
-from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY, CompletionFallback,
-                                                 SessionRouter)
+from looper.agents.tiers.manager_routing import (ARCHIVED_ORIGIN_NOTE, OPERATOR_ARCHIVED_REPLY,
+                                                 REGISTRY_READ_ATTEMPTS, CompletionFallback, SessionRouter)
 from looper.db import manager_sessions, operator_sessions, projects, tasks
 from tests.db_support import DSN, until
 from tests.lark_cli_stand_in import OPEN_ID, OTHER
 from tests.test_manager_client_sessions_db import _client, _client_resident, _run, _sent, _thread
 from tests.test_manager_session_routing_db import LARK, WEB, _Resident, _Rig, _web
+from tests.test_task_agents_db import _profiles
 
 pytestmark = pytest.mark.skipif(not DSN, reason="LOOPER_TEST_DATABASE_URL is not set")
 
@@ -87,6 +88,58 @@ def test_a_registered_active_thread_runs_in_its_operator_session(mode: pytest.Mo
     _run(test, mode, tmp_path)
 
 
+def test_named_reset_stores_the_profile_and_launches_the_next_turn_with_it(
+        mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _profiles(pool)
+        await _register(pool, THREAD_A)
+        resident = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await rig.reply(await _sent(rig, pool, _on("before reset", THREAD_A)))
+
+        reset = _on("/new", THREAD_A)
+        reset.payload["new_session_profile_id"] = "agent-sonnet"
+        await rig.reply(await _sent(rig, pool, reset))
+        assert (await operator_sessions.get("manager", THREAD_A))["selected_profile_id"] == "agent-sonnet"
+        saved = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert saved["session_id"] is None and saved["clean_start"]
+
+        await rig.reply(await _sent(rig, pool, _on("after reset", THREAD_A)))
+        launched = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        assert launched["profile_id"] == "agent-sonnet"
+        assert len(resident.starts) == 2
+        command = resident.starts[-1]
+        assert "--resume" not in command and command[command.index("--model") + 1] == "sonnet"
+
+    _run(test, mode, tmp_path)
+
+
+@pytest.mark.parametrize("profile_id", ["no-such-profile", "agent-one-off"])
+def test_named_reset_refuses_the_same_profiles_as_main_without_resetting(
+        mode: pytest.MonkeyPatch, tmp_path: Path, profile_id: str) -> None:
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _profiles(pool)
+        await _register(pool, THREAD_A)
+        await operator_sessions.select_profile("manager", THREAD_A, "agent-sonnet")
+
+        async def reset_result(message: MessageEnvelope) -> dict[str, Any]:
+            message.payload["new_session_profile_id"] = profile_id
+            await rig.reply(await _sent(rig, pool, message))
+            return rig.replies[message.message_id][-1].payload
+
+        main = await reset_result(_web("/new"))
+        _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await rig.reply(await _sent(rig, pool, _on("before reset", THREAD_A)))
+        registry_before = await operator_sessions.get("manager", THREAD_A)
+        session_before = await manager_sessions.get("manager", _operator_text(THREAD_A))
+        named = await reset_result(_on("/new", THREAD_A))
+        assert main["error"] and named["error"] == main["error"]
+        assert named["outcome"] == main["outcome"] == "failed"
+        assert await operator_sessions.get("manager", THREAD_A) == registry_before
+        assert await manager_sessions.get("manager", _operator_text(THREAD_A)) == session_before
+
+    _run(test, mode, tmp_path)
+
+
 def test_an_unregistered_op_thread_goes_to_main_and_makes_no_session(mode: pytest.MonkeyPatch,
                                                                     tmp_path: Path) -> None:
     async def test(rig: _Rig, pool: Any) -> None:
@@ -110,6 +163,76 @@ def test_a_thread_archived_between_send_and_dispatch_is_answered_by_the_router_a
                            THREAD_A)
         assert await rig.reply(await _sent(rig, pool, _on("again", THREAD_A))) == "sess-op-a 回复 1"
         assert rig.main.turns == []
+
+    _run(test, mode, tmp_path)
+
+
+def test_items_queued_before_the_archive_do_not_start_the_process(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The row is read again when the worker takes an item: a message queued while the session was active is
+    answered with the archived reply, a completion is told in main, and no process starts."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    original = SessionRouter._archived_while_queued
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        async def archive_first(self: SessionRouter, item: Any) -> bool:
+            # The archive lands after the item was queued and before the worker takes it.
+            await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() "
+                               "WHERE thread_id = $1 AND state = 'active'", THREAD_A)
+            return await original(self, item)
+
+        mode.setattr(SessionRouter, "_archived_while_queued", archive_first)
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        assert await rig.reply(await _sent(rig, pool, _on("queued, then archived", THREAD_A))) == OPERATOR_ARCHIVED_REPLY
+        assert a.turns == [] and not a.started and rig.main.turns == []
+        # A completion queued for the active session, archived before its turn.
+        await pool.execute("UPDATE operator_sessions SET state = 'active', archived_at = NULL WHERE thread_id = $1",
+                           THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert a.turns == [] and not a.started
+        assert len(rig.main.turns) == 1 and rig.main.turns[0].count(ARCHIVED_ORIGIN_NOTE) == 1
+
+    _run(test, mode, tmp_path)
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["row_active", "row_archived"])
+def test_a_deadline_expiring_during_the_registry_read_falls_back_once_and_starts_no_turn(
+        mode: pytest.MonkeyPatch, tmp_path: Path, archived: bool) -> None:
+    """The worker awaits the registry row before it starts a completion. If the queue deadline expires the batch
+    during that await, the batch falls back once and neither a turn nor a second redispatch follows."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+    mode.setattr(lanes_settings, "enabled", lambda: True)
+    original = SessionRouter._archived_while_queued
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        router: SessionRouter = rig.manager._router
+        fallbacks: list[str] = []
+        fall_back = rig.manager._fall_back_completion
+
+        async def count(batch: Any, reason: str, state: Any, **kwargs: Any) -> Any:
+            fallbacks.append(reason)
+            return await fall_back(batch, reason, state, **kwargs)
+
+        async def expire_during_read(self: SessionRouter, item: Any) -> bool:
+            if archived:
+                await pool.execute("UPDATE operator_sessions SET state = 'archived', archived_at = now() "
+                                   "WHERE thread_id = $1", THREAD_A)
+            self._expire_completion(self.session(session_routing.operator_key(THREAD_A)), item)
+            return await original(self, item)
+
+        mode.setattr(rig.manager, "_fall_back_completion", count)
+        mode.setattr(SessionRouter, "_archived_while_queued", expire_during_read)
+        await _register(pool, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        await _task(pool, tmp_path, THREAD_A)
+        await _complete(rig, THREAD_A)
+        await until(lambda: len(fallbacks) >= 1, timeout=30)
+        await asyncio.sleep(0.5)  # a second fall-back or a turn would have shown up by now
+        assert fallbacks == ["queue_deadline"]
+        assert a.turns == [] and not a.started and rig.main.turns == []
+        assert router.queued_count(router.session(session_routing.operator_key(THREAD_A))) == 0
 
     _run(test, mode, tmp_path)
 
@@ -282,6 +405,63 @@ def test_a_completion_of_an_archived_thread_is_told_in_main_with_the_one_line_no
     _run(test, mode, tmp_path)
 
 
+def _failing_registry(mode: pytest.MonkeyPatch, failures: int) -> list[str]:
+    """Make the next ``failures`` registry reads raise; the list holds every read's thread."""
+    reads: list[str] = []
+    read = operator_sessions.get
+
+    async def flaky(manager_id: str, thread_id: str, **kwargs: Any) -> Any:
+        reads.append(thread_id)
+        if len(reads) <= failures:
+            raise ConnectionError("synthetic registry outage")
+        return await read(manager_id, thread_id, **kwargs)
+
+    mode.setattr(operator_sessions, "get", flaky)
+    mode.setattr(completion_events, "RETRY_SECONDS", 0.0)
+    return reads
+
+
+def test_a_completion_survives_a_short_registry_outage(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reads = _failing_registry(mode, REGISTRY_READ_ATTEMPTS - 1)
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A
+        assert len(a.turns) == 1 and rig.main.turns == []
+        assert len(reads) > REGISTRY_READ_ATTEMPTS - 1
+
+    _run(test, mode, tmp_path)
+
+
+def test_a_completion_gives_up_on_an_unreadable_registry_without_telling_main(mode: pytest.MonkeyPatch,
+                                                                             tmp_path: Path) -> None:
+    """The reads are bounded: after ``REGISTRY_READ_ATTEMPTS`` the claimed events fall back to their notices (no
+    session turn, nothing in main) and the task's activity says why."""
+    mode.setattr(chat_settings, "_completion_turns", chat_settings.CompletionTurns.DM_ONLY)
+
+    async def test(rig: _Rig, pool: Any) -> None:
+        await _register(pool, THREAD_A)
+        await _task(pool, tmp_path, THREAD_A)
+        a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
+        reads = _failing_registry(mode, 50)  # an unbounded loop would outlast the outage and tell the session
+        reply = await _complete(rig, THREAD_A)
+        assert reply.payload["chat_session_id"] == THREAD_A  # the recorded notice reaches the thread
+        assert a.turns == [] and rig.main.turns == []
+        assert len(reads) == REGISTRY_READ_ATTEMPTS
+        states = await pool.fetch("SELECT state, reason FROM manager_events WHERE task_id = 'op-task'")
+        assert [(r["state"], r["reason"]) for r in states] == [("fallback", "turn_failed")]
+        activity = await pool.fetchval(
+            "SELECT count(*) FROM activity WHERE task_id = 'op-task' AND metadata->>'reason' = "
+            "'operator_session_registry_unavailable'")
+        assert activity == 1
+
+    _run(test, mode, tmp_path)
+
+
 # --- Default off ---
 
 def test_with_no_registry_rows_routing_and_completions_are_what_they_were(mode: pytest.MonkeyPatch,
@@ -340,16 +520,17 @@ async def _seed_web(pool: Any, session: str, text: str) -> None:
 
 def test_a_new_operator_session_s_first_turn_carries_none_of_the_other_chats(mode: pytest.MonkeyPatch,
                                                                             tmp_path: Path) -> None:
-    """Main's and another thread's conversation never enter a new operator session's brief; main's own new session,
-    the control, still starts with them."""
+    """Named histories stay out of other sessions' briefs; main still starts with legacy dashboard history."""
     async def test(rig: _Rig, pool: Any) -> None:
         await _register(pool, THREAD_A)
+        await _register(pool, THREAD_B, name="Other session")
         await _seed_web(pool, "session-web-1", f"the codename is {MAIN_SECRET}")
         await _seed_web(pool, THREAD_B, f"the other codename is {OTHER_THREAD_SECRET}")
         a = _operator_resident(rig, THREAD_A, _Resident("sess-op-a"))
-        # Control: main's first turn carries the recent chats, so the isolation below is not an empty read.
+        # Main retains its previous history without drawing from named sessions.
         await rig.reply(await _sent(rig, pool, _web("hello main")))
-        assert MAIN_SECRET in rig.main.turns[0] and OTHER_THREAD_SECRET in rig.main.turns[0]
+        assert MAIN_SECRET in rig.main.turns[0]
+        assert OTHER_THREAD_SECRET not in rig.main.turns[0]
         await rig.reply(await _sent(rig, pool, _on(f"hello {OPERATOR_MARKER}", THREAD_A)))
         assert len(a.turns) == 1 and OPERATOR_MARKER in a.turns[0]
         assert MAIN_SECRET not in a.turns[0] and OTHER_THREAD_SECRET not in a.turns[0]
@@ -393,7 +574,7 @@ def test_an_unreadable_registry_never_sends_the_message_to_main(mode: pytest.Mon
 
 def test_a_triage_handoff_never_picks_an_operator_session_thread(mode: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Main's triage reply goes to the newest dashboard chat that is not an operator session's thread."""
-    from looper.agents import triage_handoff
+    from looper.db import chat
 
     async def test(rig: _Rig, pool: Any) -> None:
         await _register(pool, THREAD_A)
@@ -401,6 +582,6 @@ def test_a_triage_handoff_never_picks_an_operator_session_thread(mode: pytest.Mo
         await _seed_web(pool, THREAD_A, "newer operator session chat")
         await pool.execute("UPDATE chat_messages SET created_at = created_at + interval '1 day' "
                            "WHERE session_id = $1", THREAD_A)
-        assert await triage_handoff._web_session(pool) == "session-web-1"
+        assert await chat.latest_main_web_thread(pool) == "session-web-1"
 
     _run(test, mode, tmp_path)

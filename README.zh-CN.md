@@ -121,7 +121,7 @@ looper dashboard
 
 首次启动时会自动建表。打开控制台，建一个项目和任务，或在 Chat 里找 Manager。飞书和 Telegram 不需要命令行参数，在 Settings 页面开启即可（见[渠道](#渠道)）。
 
-换到新机器需要正在运行的服务。`loopercli config export looper-config.json` 写出 `looper-config/v4`（密钥留作占位符，`--include-projects` 连同项目）。`loopercli --json config import looper-config.json` 先预览，`loopercli config import --apply <import_id>` 才写入。两者都要操作者令牌（`--operator-token-file`，默认从标准输入读）。Settings 页的「Move to another machine」也能导出和导入。`looper config` 只写运维文件（`init-ops`）。不是 `looper-config/v4` 的文件在写入前被拒绝。旧文件要在 v2.13.165 上导入，升级那次安装和数据库，再用本版本导出 v4。v2.13.165 仍可能导出 v3，在那里再导出不会得到 v4。一次性的 v2.13.165 安装可以做这次导入。
+换到新机器需要正在运行的服务。`loopercli config export looper-config.json` 写出 `looper-config/v5`（密钥留作占位符，`--include-projects` 连同项目）。`loopercli --json config import looper-config.json` 先预览，`loopercli config import --apply <import_id>` 才写入。两者都要操作者令牌（`--operator-token-file`，默认从标准输入读）。Settings 页的「Move to another machine」也能导出和导入。`looper config` 只写运维文件（`init-ops`）。导入接受 `looper-config/v4` 和 `looper-config/v5`。旧文件要在 v2.13.165 上导入，升级那次安装和数据库，再用本版本导出 v5。v2.13.165 仍可能导出 v3，在那里再导出不会得到 v4。一次性的 v2.13.165 安装可以做这次导入。
 
 ### 4. 作为服务常驻
 
@@ -178,12 +178,17 @@ verify_command = ["docker", "exec", "-i", "looper-postgres", "pg_restore", "--li
 ```toml
 [backup]
 messages = "daily"
+messages_keep = 30
 ```
 
-`looper serve` 然后最多每天一次，把 `looper-<库名>-<UTC 时间>.messages.dump` 写到同一个 `backups/` 目录，保留最近 7 份。
+`looper serve` 然后最多每天一次，把 `looper-<库名>-<UTC 时间>.messages.dump` 写到同一个 `backups/` 目录，
+保留最近 `messages_keep` 份（1 到 60 的整数，默认 7）。每一份都是 `source_events` 的 `pg_dump`，
+磁盘占用随消息历史增长：最多为 `messages_keep` 乘以单日 dump 的大小。要清理时，调小 `messages_keep`
+等下一次每日任务轮换掉多余的副本，或直接从 `backups/` 删除旧的 `*.messages.dump` 文件。
 文件名以 `.messages.dump` 结尾，schema 变更备份（`looper-<库名>-<UTC 时间>.dump`）对不上这个名字，所以轮换一个库不会删掉另一个库的文件。
 轮换只删除这些消息备份。schema 变更备份、其他库的文件和其他名字都留着。不写 `messages`，或写成 `"off"`，serve 不做这份备份，
 也不删除已有的。失败后一天内不再试；下次启动时，只有最新一份已经超过一天才会再试。把消息备份恢复进一个已经有这些会话行的库。
+备份目录仅 owner 可访问；已存在但带 group/other 权限的目录会在写入前收紧为 0700。
 
 没有可用的 `pg_dump` 或备份失败时，serve 在改动任何东西之前退出。桥接升级拒绝 `looper serve --skip-backup`。不是这次升级的 schema 变化仍可能警告后带着 `--skip-backup` 继续；这里不要用它。升级后的 schema 不能再用旧二进制打开。回退时停掉新服务，保持已升级的数据库不变，把校验过的 schema 变更备份恢复到另一个数据库（有 `source_events` 的结构，没有它的行）：
 
@@ -209,7 +214,7 @@ v2.13.165 含有全部历史迁移，并保持为固定桥。比它更早的安�
 
 只通过升级器的数据库不能证明文件系统、服务、提示词或浏览器这些步骤已经做完。已有的用户文件和历史行都保留。升级器是校验过的备份之后的一次转换，不会重放一条历史迁移链。
 
-旧配置文件在 v2.13.165 上导入，升级那次安装和数据库，再由本版本导出 `looper-config/v4`。一次性的 v2.13.165 安装可以做导入。v2.13.165 仍可能导出 v3，在那里再导出不会得到 v4。本版本拒绝任何其他格式，也在写入前拒绝层上已退役的 `model` 或 `effort`，以及提供方已退役的 `protocols`、`base_url` 或 `models`。任务对照接受 `looper-prompt-eval/v2` 和 `looper-prompt-eval/v3`（新运行写出 v3），对话对照只接受 `looper-manager-dialogs/v2`。
+旧配置文件在 v2.13.165 上导入，升级那次安装和数据库，再由本版本导出 `looper-config/v5`。一次性的 v2.13.165 安装可以做导入。v2.13.165 仍可能导出 v3，在那里再导出不会得到 v4。本版本导入 v4 和 v5，并在写入前拒绝层上已退役的 `model` 或 `effort`，以及提供方已退役的 `protocols`、`base_url` 或 `models`。任务对照接受 `looper-prompt-eval/v2` 和 `looper-prompt-eval/v3`（新运行写出 v3），对话对照只接受 `looper-manager-dialogs/v2`。
 
 空库运行一次当前 schema，并记下 `post_bridge_baseline`。当前库不重放那份 DDL。每次启动都应用 `seeds.sql`，它不改变已保存的选择。回退是把那份 schema 变更备份恢复到另一个数据库（不含 `source_events` 的行），再让受保护的旧版本指向那个库。
 

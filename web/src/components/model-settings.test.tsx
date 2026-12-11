@@ -46,7 +46,7 @@ beforeEach(() => {
     prices: { as_of: "", sources: [], models: {} },
     limits: { api_formats: [{ family: "anthropic", label: "Anthropic", protocols: [{ protocol: "anthropic-messages", label: "Anthropic Messages" }] }, { family: "openai", label: "OpenAI", protocols: [{ protocol: "openai-responses", label: "OpenAI Responses" }, { protocol: "openai-chat", label: "OpenAI Chat Completions" }] }],  name_max_chars: 100, models_max: 50, price_fields: PRICE_FIELDS, model_fields: [],
       protocols: ["openai-chat", "anthropic-messages", "openai-responses"], auth_kinds: ["api_key", "oauth"],
-      effort_levels: ["low", "high"], role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [] },
+      effort_levels: ["low", "high"], role_capabilities: { manager: [], planner: [], worker: [], reviewer: [], processor: [], advisor: [], advice_check: [], leads_check: [], outbound_check: [], memory_retro: [], chat_router: [] },
       secret_mask: "***", provider_env_owned: [] },
   };
   vi.stubGlobal("confirm", vi.fn(() => true));
@@ -103,6 +103,21 @@ async function add(protocol = "openai-chat", name = "exact[1m]") {
 }
 async function submit() { await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))); }
 const edit = (protocol = "openai-chat") => click(`Edit model exact[1m] (${protocol})`);
+
+it("adds an operator-entered model to the empty Agy login catalog", async () => {
+  data.providers = [provider({
+    vendor_type: "agy-login", auth: "oauth", oauth_runtime_type: "agy", builtin: true, api_key: null,
+    endpoints: [{ protocol: "openai-responses", base_url: "", use_runtime_default: false }], endpoint_count: 1,
+  })];
+  await open();
+  await add("openai-responses", "operator-selected-model");
+  await submit();
+  expect(writes[0]).toEqual({
+    url: "/api/v1/models/add_many", method: "POST",
+    body: { provider_id: "provider-1", models: [{ name: "operator-selected-model", protocol: "openai-responses" }] },
+  });
+  expect(container.textContent).toContain("operator-selected-model");
+});
 
 it("places models only inside the expanded provider and scopes them to that account", async () => {
   data.models = [model(), model({ model_id: "model-other", provider_id: "other", name: "Other account model" })];
