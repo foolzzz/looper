@@ -100,7 +100,7 @@ def test_self_check_is_absent_when_disabled_and_warns_for_high_or_unknown_usage(
         checks = {row.id: row for row in await self_check.provider_limit_checks(pool=pool)}
         for quiet in ("prov-grok-login", "prov-cursor-login", "prov-coco-login"):
             assert "provider_limits:" + quiet not in checks
-        for provider in ("prov-claude-subscription", "prov-codex-login"):
+        for provider in ("prov-claude-subscription", "prov-codex-login", "prov-agy-login"):
             assert checks["provider_limits:" + provider].status == self_check.OK
             assert checks["provider_limits:" + provider].detail == "No runs yet; quota is read from the first run"
         await provider_limits.upsert(PROVIDER, "seven_day", dict(status="allowed", utilization=.9,

@@ -19,9 +19,9 @@ from ..db import provider_limits as db_limits, profile_registry, system_settings
 
 logger = logging.getLogger(__name__)
 KEY = "engine.limit_signals.enabled"
-# Claude Code subscription and Codex login runtimes emit quota events. Other
+# Claude Code subscription, Codex login and Agy login runtimes emit quota signals. Other
 # account types do not, so a missing window is not a failed observation.
-SIGNAL_VENDORS = frozenset({"claude-subscription", "codex-login"})
+SIGNAL_VENDORS = frozenset({"claude-subscription", "codex-login", "agy-login"})
 CODEX_EVENT = "provider_limit_signal"
 _STATUS = {"allowed": "allowed", "allowed_warning": "warning", "rejected": "rejected"}
 _NAME = re.compile(r"[a-z0-9_]{1,40}\Z")

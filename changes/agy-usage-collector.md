@@ -1,0 +1,3 @@
+### Added
+
+- **Model-free Agy quota window collection (`agy 1.5.29`)**: `agy_usage` now collects real quota windows via `agy usage --json` for verified CLI version `1.5.29`, parses the `command.data.groups[].buckets[]` shape (`5h` and `weekly` buckets with optional `reset_time`) with fail-closed model-free assertions (`status == "SUCCESS"`, `num_turns == 0`, zero token usage), debounces collection per provider (`MIN_OBSERVE_INTERVAL_SEC = 60.0`), schedules observations non-blocking from `AgyRuntime.after_run` across both single-shot runs and resident turns, and registers `agy-login` in `limit_signals.SIGNAL_VENDORS` for quota self-checks.
