@@ -3607,7 +3607,14 @@ Manager tools.
   Manager sandbox also protects the workspace's auto-loaded `.agents` directory.
   **Permissions:** every permission request is answered by the
   run's access (`ReadOnly.PERMISSIONS`): a `no_tools` run denies every
-  permission request and fails closed on any `tool_call` update; a read-only
+  permission request and fails closed on any `tool_call` update; a
+  `platform_tools_only` Manager resident session (`LaunchMode.PLATFORM_TOOLS`)
+  passes `--include-default-customizations=false`, drops `additionalDirectories`,
+  writes a strict `antigravity-cli/settings.json` (`0o600`) denying built-in
+  file, command, and URL tools while prompting for MCP calls, enforces a strict
+  ACP allowlist permitting only the session's MCP servers (and lazy MCP schema
+  files under `<gemini-dir>/antigravity-cli/mcp/<server>/`), and fails closed if
+  any unapproved tool call completes; a read-only
   run (Planner, Explorer, Consult, orchestrated task Manager, or side runs)
   allows only `read` and `search`; a full run allows `read`, `search`, `edit`,
   `delete`, `move`, `execute`, `fetch` (agy's web tools cannot be turned off,

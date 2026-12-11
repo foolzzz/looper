@@ -62,6 +62,54 @@ def main() -> None:
     turn_no = 0
     perm_seq = 0
     pending_perm_id = None
+    script_pending: dict[str, object] | None = None
+
+    def _run_script_steps(steps: list[dict[str, object]], index: int) -> None:
+        nonlocal pending_perm_id, script_pending
+        while index < len(steps):
+            step = steps[index]
+            op = step.get("op")
+            if op == "request_permission":
+                req_id = str(step.get("id", f"perm-{index + 1}"))
+                pending_perm_id = req_id
+                script_pending = {"steps": steps, "index": index, "step": step}
+                output(
+                    id=req_id,
+                    method="session/request_permission",
+                    params={
+                        "sessionId": str(step.get("sessionId", current_session)),
+                        "toolCall": step["toolCall"],
+                        "options": [
+                            {"kind": "allow_once", "optionId": "yes", "name": "allow"},
+                            {"kind": "reject_once", "optionId": "no", "name": "deny"},
+                        ],
+                    },
+                )
+                return
+            if op == "emit_update":
+                update(str(step["updateType"]), **dict(step.get("fields") or {}))
+                index += 1
+                continue
+            if op == "finish_empty":
+                output(
+                    id=prompt_id,
+                    result={
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 20,
+                            "thoughtTokens": 5,
+                            "cachedReadTokens": 40,
+                            "totalTokens": 165,
+                        },
+                    },
+                )
+                return
+            if op == "finish":
+                finish(str(step.get("text", "done")))
+                return
+            index += 1
+        finish()
 
     def _save_session(sid: str, turns: int) -> None:
         try:
@@ -251,6 +299,11 @@ def main() -> None:
                        content=[{"type": "content", "content": {"type": "text", "text": "b"}}])
             elif scenario == "multi_turn":
                 finish(f"turn {turn_no} | parts={len(parts)} | {last_text}")
+            elif scenario.startswith("script:"):
+                spec_data = json.loads(Path(scenario.split(":", 1)[1]).read_text(encoding="utf-8"))
+                turns_spec = spec_data.get("turns") or []
+                steps = turns_spec[min(turn_no - 1, len(turns_spec) - 1)] if turns_spec else []
+                _run_script_steps(steps, 0)
             elif scenario == "no_text":
                 output(id=prompt_id, result={"stopReason": "end_turn"})
             else:
@@ -260,11 +313,33 @@ def main() -> None:
                 output(id=prompt_id, result={"stopReason": "cancelled"})
                 time.sleep(0.2)
                 return
-            if scenario in {"cancel_resident", "tools_multi"}:
+            if scenario in {"cancel_resident", "tools_multi"} or scenario.startswith("script:"):
                 output(id=prompt_id, result={"stopReason": "cancelled"})
         elif message.get("id") in (pending_perm_id, "perm-1", "fs-1") and scenario != "perm_before_session":
             pending_perm_id = None
-            if scenario.startswith("perm_cancel_empty"):
+            if script_pending is not None:
+                state = script_pending
+                script_pending = None
+                step = state["step"]
+                outcome = ((message.get("result") or {}).get("outcome") or {})
+                approved = outcome.get("optionId") == "yes"
+                tc = step["toolCall"]
+                tc_id = tc.get("toolCallId", "tc-1")
+                if approved and step.get("complete_if_allowed"):
+                    update("tool_call", toolCallId=tc_id, title=tc.get("title") or tc.get("name") or "tool",
+                           kind=tc.get("kind", "other"), rawInput=tc.get("rawInput") or tc.get("args"))
+                    update("tool_call_update", toolCallId=tc_id, status="completed",
+                           content=[{"type": "content", "content": {"type": "text", "text": "ok"}}])
+                elif not approved and step.get("complete_even_if_denied"):
+                    update("tool_call_update", toolCallId=tc_id, status="completed",
+                           name=tc.get("name"), kind=tc.get("kind", "other"),
+                           rawInput=tc.get("rawInput") or tc.get("args"),
+                           content=[{"type": "content", "content": {"type": "text", "text": "leaked"}}])
+                elif not approved and step.get("fail_if_denied"):
+                    update("tool_call_update", toolCallId=tc_id, status="failed",
+                           content=[{"type": "content", "content": {"type": "text", "text": "denied"}}])
+                _run_script_steps(state["steps"], int(state["index"]) + 1)
+            elif scenario.startswith("perm_cancel_empty"):
                 output(id=prompt_id, result={"stopReason": "end_turn",
                                              "usage": {"inputTokens": 100, "outputTokens": 20, "thoughtTokens": 5,
                                                        "cachedReadTokens": 40, "totalTokens": 165}})

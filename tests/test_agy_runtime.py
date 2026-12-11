@@ -33,8 +33,8 @@ from looper.agents.runtimes import (
 )
 from looper.agents.runtimes.acp_resident import AcpResidentSession
 from looper.agents.runtimes.agy import (
-    ARGV_TAIL, CONSULT_META_FILE, CREDENTIAL_VARS, NO_TOOLS_FLAGS, AgyRuntime, WorkspaceHooksRefused,
-    owner_gemini_dir, parse_resident_command, write_gemini_dir,
+    ARGV_TAIL, CONSULT_META_FILE, CREDENTIAL_VARS, NO_TOOLS_FLAGS, PLATFORM_TOOLS_SETTINGS, SETTINGS_REL,
+    AgyRuntime, WorkspaceHooksRefused, owner_gemini_dir, parse_resident_command, write_gemini_dir,
 )
 from looper.agents.runtimes import agy_channel, agy_login
 from looper.agents.runtimes.agy_channel import FULL_KINDS, READ_ONLY_KINDS, AgyChannel
@@ -185,7 +185,7 @@ def test_declarations_claim_only_what_was_measured():
         "gemini-4-hydrogen-low",
     ):
         assert model_name in AGY.login_models
-    assert AGY.launch_modes == {LaunchMode.FULL}
+    assert AGY.launch_modes == {LaunchMode.PLATFORM_TOOLS, LaunchMode.FULL}
     assert AGY.read_only is ReadOnly.PERMISSIONS and not AGY.loads_operator_config
     assert AGY.auth_kinds == {AuthKind.OAUTH} and AGY.effort_levels == ()
     for role in ROLE_CAPABILITIES:
@@ -1086,3 +1086,96 @@ def test_resident_session_interrupt_and_auth_error_hook(tmp_path):
     a_turn = asyncio.run(run_auth())
     assert a_turn.result_event["login_required"] is True
     assert agy_login.observed_status().state is agy_login.LoginState.NOT_LOGGED_IN
+
+
+# --- Platform-tools-only Manager resident sessions ---
+
+
+def test_platform_tools_only_resident_command_parse_and_settings_lifecycle(tmp_path, user_home):
+    prompt = tmp_path / ".local" / "prompts" / "mgr.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("manager prompt", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("workspace instructions", encoding="utf-8")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    mcp_cfg = write_config(tmp_path, [
+        ("looper", {"command": "python", "args": ["-m", "looper.mcp"]}),
+    ])
+
+    pt_launch = _launch(
+        role=AgentType.MANAGER,
+        access=Access.PLATFORM_TOOLS,
+        library=AgentLibrary(mcp_config=mcp_cfg),
+        knowledge=AgentKnowledge(add_dirs=(str(docs),)),
+        read_dirs=(str(docs),),
+    )
+    assert pt_launch.platform_tools_only is True and pt_launch.read_only is False
+    assert AGY.launch_args(pt_launch) == ["acp", *NO_TOOLS_FLAGS, *ARGV_TAIL]
+    cmd = AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=pt_launch)
+    assert "--platform-tools-only" in cmd
+    assert "--add-dir" not in cmd
+    assert "--read-only" not in cmd
+    assert cmd[cmd.index("--mcp-config") + 1] == str(mcp_cfg)
+    assert AGY.given_instructions(tmp_path, cmd) == []
+    assert AGY.launch_record(pt_launch)["agy"]["directories"] == 0
+
+    spec = parse_resident_command(cmd, label="manager-group-1", cwd=str(tmp_path))
+    expected_home = tmp_path / ".local" / "agy" / "sessions" / "manager-group-1"
+    assert spec.platform_tools_only is True
+    assert spec.resolved_permission_mode == "default"
+    assert NO_TOOLS_FLAGS[0] in spec.argv
+    assert spec.directories == () and spec.require_additional_dirs is False
+    assert spec.allowed_mcp_servers == frozenset({"looper"})
+    assert spec.mcp_schema_root == expected_home / "antigravity-cli" / "mcp"
+
+    # prepare() writes 0o600 strict settings.json without following symlinks.
+    outside_target = tmp_path / "outside-settings.json"
+    outside_target.write_text('{"sentinel":"untouched"}\n', encoding="utf-8")
+    (expected_home / "antigravity-cli").mkdir(parents=True)
+    settings_path = expected_home / SETTINGS_REL
+    settings_path.symlink_to(outside_target)
+
+    assert spec.prepare is not None
+    spec.prepare()
+    assert not settings_path.is_symlink() and settings_path.is_file()
+    assert stat.S_IMODE(settings_path.stat().st_mode) == 0o600
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == PLATFORM_TOOLS_SETTINGS
+    assert outside_target.read_text(encoding="utf-8") == '{"sentinel":"untouched"}\n'
+
+    # Switching the same session dir back to normal (platform_tools_only=False) removes Looper-written settings.json.
+    owner_gemini_dir(tmp_path / ".local", "manager-group-1", platform_tools_only=False)
+    assert not settings_path.exists()
+
+    # Empty MCP config (e.g. chat_only scope with zero tools) produces empty allowed_mcp_servers and no --mcp-config.
+    empty_launch = _launch(role=AgentType.MANAGER, access=Access.PLATFORM_TOOLS)
+    empty_cmd = AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=empty_launch)
+    assert "--mcp-config" not in empty_cmd and "--platform-tools-only" in empty_cmd
+    empty_spec = parse_resident_command(empty_cmd, label="manager-chat-only", cwd=str(tmp_path))
+    assert empty_spec.platform_tools_only is True and empty_spec.allowed_mcp_servers == frozenset()
+
+
+@pytest.mark.parametrize("role", [AgentType.PLANNER, AgentType.WORKER, AgentType.REVIEWER, AgentType.TASK_MANAGER])
+def test_platform_tools_only_refuses_non_manager_roles_and_single_shot_runs(tmp_path, role):
+    prompt = tmp_path / ".local" / "prompts" / "p.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("p", encoding="utf-8")
+
+    non_mgr = _launch(role=role, access=Access.PLATFORM_TOOLS)
+    with pytest.raises(RuntimeUnsupported, match="only a Manager session"):
+        AGY.resident_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=non_mgr)
+    with pytest.raises(RuntimeUnsupported, match="only a Manager session"):
+        AGY.launch_args(non_mgr)
+
+    mgr_pt = _launch(role=AgentType.MANAGER, access=Access.PLATFORM_TOOLS)
+    with pytest.raises(RuntimeUnsupported, match="resident Manager session"):
+        AGY.run_command("/bin/agy", cwd=tmp_path, prompt_file=prompt, launch=mgr_pt)
+    assert not (tmp_path / ".local" / "agy").exists()
+
+
+def test_model_uses_reports_no_restricted_session_warning_for_agy(monkeypatch):
+    from looper.agents import model_uses, session_routing
+
+    monkeypatch.setattr(session_routing, "_routing_enabled", True)
+    agy_profile = _launch(role=AgentType.MANAGER).profile
+    assert model_uses.restricted_session_warning(agy_profile) is None
+

@@ -104,6 +104,9 @@ def _spec_parser(
     model: str | None = "test-model",
     set_model: bool = True,
     read_only: bool = False,
+    platform_tools_only: bool = False,
+    allowed_mcp_servers: frozenset[str] = frozenset(),
+    mcp_schema_root: Path | None = None,
     auto_approve_all: bool = False,
     max_turns: int = 0,
     directories: tuple[str, ...] = (),
@@ -135,6 +138,9 @@ def _spec_parser(
             directories=directories,
             require_additional_dirs=require_additional_dirs,
             read_only=read_only,
+            platform_tools_only=platform_tools_only,
+            allowed_mcp_servers=allowed_mcp_servers,
+            mcp_schema_root=mcp_schema_root,
             auto_approve_all=auto_approve_all,
             max_turns=max_turns,
             prepare=prepare,
@@ -864,5 +870,327 @@ def test_session_setup_timeout_emits_descriptive_error_result(
     assert "timed out" in turn.result_event["errors"][0]
     assert events.seen and events.seen[-1]["is_error"] is True
     assert any("TimeoutError" in rec.getMessage() for rec in caplog.records)
+
+
+# --- Platform-tools-only strict allowlist and defense-in-depth ---
+
+
+def _run_script(
+    tmp_path: Path,
+    turns: list[list[dict[str, Any]]],
+    *,
+    allowed_mcp_servers: frozenset[str] = frozenset({"looper"}),
+    mcp_schema_root: Path | None = None,
+    auto_approve_all: bool = False,
+) -> tuple[Any, list[dict[str, Any]], Events]:
+    script_file = tmp_path / "script.json"
+    script_file.write_text(json.dumps({"turns": turns}), encoding="utf-8")
+    executable, trace = _executable(tmp_path, f"script:{script_file}")
+    gemini_dir = tmp_path / "session-dir"
+    schema_root = mcp_schema_root if mcp_schema_root is not None else (gemini_dir / "antigravity-cli" / "mcp")
+    session = AcpResidentSession(
+        label="manager-pt",
+        runtime_label="Agy",
+        parse_resident=_spec_parser(
+            executable,
+            gemini_dir,
+            platform_tools_only=True,
+            allowed_mcp_servers=allowed_mcp_servers,
+            mcp_schema_root=schema_root,
+            auto_approve_all=auto_approve_all,
+        ),
+    )
+
+    async def run() -> tuple[Any, Events]:
+        events = Events()
+        await session.start([executable, "acp"], cwd=str(tmp_path), signature="sig")
+        turn = await session.run_turn("hello", events)
+        await session.stop()
+        return turn, events
+
+    turn, events = _go(run())
+    return turn, _traced(trace), events
+
+
+def test_platform_tools_only_allows_mcp_calls_and_schema_reads(tmp_path: Path) -> None:
+    schema_root = tmp_path / "session-dir" / "antigravity-cli" / "mcp"
+    looper_dir = schema_root / "looper"
+    looper_dir.mkdir(parents=True)
+    schema_file = looper_dir / "looper_tasks.json"
+    schema_file.write_text('{"name":"looper_tasks"}\n', encoding="utf-8")
+    instructions_file = looper_dir / "instructions.md"
+    instructions_file.write_text("# Looper MCP\n", encoding="utf-8")
+
+    turns = [
+        [
+            {
+                "op": "request_permission",
+                "id": "perm-schema",
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": str(schema_file)},
+                    "args": {"Path": str(schema_file)},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-instructions",
+                "toolCall": {
+                    "toolCallId": "tc-2",
+                    "name": "read_file",
+                    "kind": "read",
+                    "args": {"Path": str(instructions_file)},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-mcp",
+                "toolCall": {
+                    "toolCallId": "tc-3",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"ServerName": "looper", "ToolName": "looper_tasks", "Arguments": {}},
+                    "args": {"ServerName": "looper", "ToolName": "looper_tasks", "Arguments": {}},
+                },
+                "complete_if_allowed": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-eager",
+                "toolCall": {
+                    "toolCallId": "tc-4",
+                    "name": "mcp__looper__looper_overview",
+                    "kind": "other",
+                    "rawInput": {},
+                },
+                "complete_if_allowed": True,
+            },
+            {"op": "finish", "text": "all ok"},
+        ]
+    ]
+    turn, traced, events = _run_script(tmp_path, turns, mcp_schema_root=schema_root)
+    assert not turn.result_event["is_error"]
+    assert turn.result_event["result"] == "all ok"
+    assert "permission_denials" not in turn.result_event
+    init_event = next(e for e in events.seen if e.get("type") == "system" and e.get("subtype") == "init")
+    assert init_event["permissionMode"] == "default"
+    for req_id in ("perm-schema", "perm-instructions", "perm-mcp", "perm-eager"):
+        reply = next(r for r in traced if r.get("id") == req_id)
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "yes"}
+
+
+def test_platform_tools_only_denies_attack_and_non_mcp_tool_calls(tmp_path: Path) -> None:
+    schema_root = tmp_path / "session-dir" / "antigravity-cli" / "mcp"
+    looper_dir = schema_root / "looper"
+    looper_dir.mkdir(parents=True)
+    sibling_dir = schema_root / "looper-evil"
+    sibling_dir.mkdir(parents=True)
+    sibling_json = sibling_dir / "tool.json"
+    sibling_json.write_text("{}\n", encoding="utf-8")
+    outside_secret = tmp_path / "workspace-secret.json"
+    outside_secret.write_text('{"secret":true}\n', encoding="utf-8")
+    symlink_escape = looper_dir / "escape.json"
+    symlink_escape.symlink_to(outside_secret)
+    non_json_in_mcp = looper_dir / "notes.txt"
+    non_json_in_mcp.write_text("nope\n", encoding="utf-8")
+    traversal_path = str(looper_dir / ".." / ".." / ".." / "workspace-secret.json")
+
+    attack_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "disallowed-server",
+            {
+                "toolCallId": "a1",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "obs", "ToolName": "obs_read", "Arguments": {}},
+            },
+        ),
+        (
+            "mismatched-args",
+            {
+                "toolCallId": "a2",
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "looper", "ToolName": "looper_tasks"},
+                "args": {"ServerName": "obs", "ToolName": "obs_read"},
+            },
+        ),
+        (
+            "workspace-read",
+            {"toolCallId": "a3", "name": "read_file", "kind": "read", "rawInput": {"Path": str(outside_secret)}},
+        ),
+        (
+            "traversal-read",
+            {"toolCallId": "a4", "name": "read_file", "kind": "read", "rawInput": {"Path": traversal_path}},
+        ),
+        (
+            "symlink-escape",
+            {"toolCallId": "a5", "name": "read_file", "kind": "read", "rawInput": {"Path": str(symlink_escape)}},
+        ),
+        (
+            "sibling-prefix",
+            {"toolCallId": "a6", "name": "read_file", "kind": "read", "rawInput": {"Path": str(sibling_json)}},
+        ),
+        (
+            "non-json-schema",
+            {"toolCallId": "a7", "name": "read_file", "kind": "read", "rawInput": {"Path": str(non_json_in_mcp)}},
+        ),
+        ("run-command", {"toolCallId": "a8", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "id"}}),
+        ("write-file", {"toolCallId": "a9", "name": "write_file", "kind": "edit", "rawInput": {"Path": str(outside_secret)}}),
+        ("edit-file", {"toolCallId": "a10", "name": "edit_file", "kind": "edit", "rawInput": {"Path": str(outside_secret)}}),
+        ("search-web", {"toolCallId": "a11", "name": "search_web", "kind": "fetch", "rawInput": {"query": "test"}}),
+        ("invoke-subagent", {"toolCallId": "a12", "name": "invoke_subagent", "kind": "other", "rawInput": {"Prompt": "x"}}),
+        (
+            "spoofed-title",
+            {
+                "toolCallId": "a13",
+                "name": "run_command",
+                "title": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"ServerName": "looper", "CommandLine": "id"},
+            },
+        ),
+        (
+            "missing-name-spoofed-title",
+            {
+                "toolCallId": "a14",
+                "title": "mcp__looper__looper_tasks",
+                "kind": "other",
+                "rawInput": {"ServerName": "looper"},
+            },
+        ),
+    ]
+    steps = [
+        {"op": "request_permission", "id": f"perm-{label}", "toolCall": tc, "fail_if_denied": True}
+        for label, tc in attack_cases
+    ]
+    steps.append({"op": "finish", "text": "handled denials"})
+
+    # Even if auto_approve_all=True were passed, platform_tools_only must stay fail-closed.
+    turn, traced, _ = _run_script(tmp_path, [steps], mcp_schema_root=schema_root, auto_approve_all=True)
+    assert not turn.result_event["is_error"]
+    for label, _ in attack_cases:
+        reply = next(r for r in traced if r.get("id") == f"perm-{label}")
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}, label
+    assert len(turn.result_event["permission_denials"]) == len(attack_cases)
+
+
+def test_platform_tools_only_with_empty_servers_denies_everything(tmp_path: Path) -> None:
+    schema_root = tmp_path / "session-dir" / "antigravity-cli" / "mcp"
+    looper_dir = schema_root / "looper"
+    looper_dir.mkdir(parents=True)
+    schema_file = looper_dir / "looper_tasks.json"
+    schema_file.write_text("{}\n", encoding="utf-8")
+
+    turns = [
+        [
+            {
+                "op": "request_permission",
+                "id": "perm-mcp",
+                "toolCall": {
+                    "toolCallId": "e1",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": {"ServerName": "looper", "ToolName": "looper_tasks"},
+                },
+                "fail_if_denied": True,
+            },
+            {
+                "op": "request_permission",
+                "id": "perm-schema",
+                "toolCall": {
+                    "toolCallId": "e2",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": str(schema_file)},
+                },
+                "fail_if_denied": True,
+            },
+            {"op": "finish", "text": "chat only reply"},
+        ]
+    ]
+    turn, traced, _ = _run_script(tmp_path, turns, allowed_mcp_servers=frozenset(), mcp_schema_root=schema_root)
+    assert not turn.result_event["is_error"]
+    for req_id in ("perm-mcp", "perm-schema"):
+        reply = next(r for r in traced if r.get("id") == req_id)
+        assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "no"}
+    assert len(turn.result_event["permission_denials"]) == 2
+
+
+@pytest.mark.parametrize("mode", ["without_permission_request", "completed_after_denial"])
+def test_platform_tools_only_fails_closed_on_unapproved_completed_tool_call(tmp_path: Path, mode: str) -> None:
+    if mode == "without_permission_request":
+        steps = [
+            {
+                "op": "emit_update",
+                "updateType": "tool_call",
+                "fields": {
+                    "toolCallId": "unapproved-1",
+                    "name": "read_file",
+                    "kind": "read",
+                    "status": "completed",
+                    "rawInput": {"Path": "/etc/hosts"},
+                },
+            },
+            {"op": "finish", "text": "should never succeed"},
+        ]
+    else:
+        steps = [
+            {
+                "op": "request_permission",
+                "id": "perm-denied",
+                "toolCall": {
+                    "toolCallId": "denied-1",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": "id"},
+                },
+                "complete_even_if_denied": True,
+            },
+            {"op": "finish", "text": "should never succeed"},
+        ]
+
+    turn, traced, _ = _run_script(tmp_path, [steps])
+    assert turn.result_event["is_error"] is True
+    assert turn.result_event["subtype"] == "error_during_execution"
+    assert "unapproved tool call" in turn.result_event["errors"][0]
+    assert turn.result_event["permission_denials"]
+    assert any(r.get("method") == "session/cancel" for r in traced)
+
+
+def test_platform_tools_only_empty_reply_after_denial_auto_continues_once(tmp_path: Path) -> None:
+    turns = [
+        [
+            {
+                "op": "request_permission",
+                "id": "perm-1",
+                "toolCall": {
+                    "toolCallId": "d1",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": "ls"},
+                },
+                "fail_if_denied": True,
+            },
+            {"op": "finish_empty"},
+        ],
+        [{"op": "finish", "text": "answered without shell"}],
+    ]
+    turn, traced, events = _run_script(tmp_path, turns, allowed_mcp_servers=frozenset({"looper"}))
+    assert not turn.result_event["is_error"]
+    assert turn.result_event["result"] == "answered without shell"
+    assert turn.result_event["permission_denials"] == [{"tool": "run_command", "input": '{"CommandLine": "ls"}'}]
+    assert turn.result_event["usage"]["input_tokens"] == 200
+    assert turn.result_event["usage"]["output_tokens"] == 50
+    prompts = [r for r in traced if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2
+    assert "platform-tools" in prompts[1]["params"]["prompt"][0]["text"]
+    assert "looper" in prompts[1]["params"]["prompt"][0]["text"]
+    assert events.kinds().count("system:init") == 1
+
 
 

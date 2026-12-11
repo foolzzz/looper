@@ -245,7 +245,7 @@ def test_session_scope(name):
 
 @pytest.mark.parametrize("runtime", runtimes.ADAPTERS.values(), ids=lambda runtime: runtime.type)
 def test_runtime_launch_modes(runtime):
-    assert runtime.launch_modes == (SUPPORTED if runtime.type in {"claude-code", "api"} else frozenset({FULL}))
+    assert runtime.launch_modes == (SUPPORTED if runtime.type in {"claude-code", "api", "agy"} else frozenset({FULL}))
     assert not hasattr(runtime, "supports_platform_tools_only")
     if PLATFORM not in runtime.launch_modes:
         profile = builtin_resolved_profile()
