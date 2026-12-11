@@ -504,9 +504,9 @@ class ManagerOps:
         listed only in such a turn, never with no turn running."""
         turn = (turn or self._turn) if session_key is None else (
             self._session_turns.get(session_key) or Turn(channel=None, chat=None))
-        if await self._group_chat_only(turn):
-            return []
         key = session_key if session_key is not None else self._session_of(turn)
+        if session_visibility.scoped_for(self._scope.manager_id, key) is None and await self._group_chat_only(turn):
+            return []
         policy = session_visibility.for_session(self.route_of(key), manager_id=self._scope.manager_id)
         if policy is not None and policy is not session_visibility.CLIENT_ALLOWLIST:
             # Filter before reading any global schemas (templates, workflows, settings).
@@ -653,7 +653,8 @@ class ManagerOps:
         active = bound if enforced else self._turn
         if active is None:
             active = self._session_turns.get(key)
-        if active is not None and await self._group_chat_only(active):
+        if (active is not None and session_visibility.scoped_for(self._scope.manager_id, key) is None
+                and await self._group_chat_only(active)):
             if name == CONFIRM_TOOL:
                 self._lapse(self._pending.pop(active.chat_key, None))
             tool = (self._scope.tools.get(name) or _MANAGER_TOOL_NAMES.get(name) or _LEDGER_TOOLS.get(name)

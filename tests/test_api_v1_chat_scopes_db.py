@@ -47,7 +47,7 @@ def test_capability_sets_list_and_get(tmp_path, monkeypatch):
             status, answer = await call("capability_sets.list")
             assert status == 200, answer
             sets = {row["id"]: row for row in answer["result"]["sets"]}
-            assert set(sets) == {"chat_only", "full", "legacy"}
+            assert set(sets) == {"chat_only", "full", "legacy", "task_reader", "task_entry"}
             for scope, row in sets.items():
                 assert row["builtin"] is True and row["current_version"] == 1 and row["name"]
                 status, found = await call("capability_sets.get", {"id": scope})

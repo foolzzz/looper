@@ -208,6 +208,32 @@ def test_instruct_from_a_member_is_not_marked_as_the_operator(monkeypatch, tmp_p
     run_db(body, monkeypatch)
 
 
+def test_bound_group_scoped_grant_not_blocked_by_group_chat_only(monkeypatch, tmp_path):
+    async def body(pool):
+        ops, key = await _rig(monkeypatch, pool, tmp_path, "task_entry")
+        await pool.execute("INSERT INTO channel_configs(channel_id,channel_type) VALUES ('channel-lark','lark') "
+                           "ON CONFLICT DO NOTHING")
+        await pool.execute(
+            "INSERT INTO manager_chat_bindings(channel_id,chat_id,manager_id,default_scope,legacy_allowed) "
+            "VALUES ('channel-lark',$1,'manager','task_entry',false)", CHAT)
+        # In the scoped session, a member's granted task tools are listed and callable even though the group is bound.
+        turn = Turn(channel="lark", channel_id="channel-lark", chat=CHAT, group=True, message_id="m-scoped",
+                    sender=MEMBER, origin=TurnOrigin.USER)
+        ops.begin_turn(turn, binding="b-scoped", session_key=key)
+        assert {t["name"] for t in await ops.current_listing(session_key=key)} == {
+            "looper_chat_tasks", "looper_chat_task_create", "looper_chat_task_control", "looper_chat_task_instruct"}
+        created = await ops.call("looper_chat_task_create", CREATE, binding="b-scoped", session_key=key)
+        assert created["status"] == "ok", created
+        # An unscoped main session in the same non-legacy bound group remains blocked by _group_chat_only.
+        main_turn = Turn(channel="lark", channel_id="channel-lark", chat=CHAT, group=True, message_id="m-main",
+                         sender=MEMBER, origin=TurnOrigin.USER)
+        ops.begin_turn(main_turn, binding="b-main")
+        assert await ops.current_listing() == []
+        refused = await ops.call("looper_tasks", {"action": "list"}, binding="b-main")
+        assert refused["status"] == "error" and refused["error"]["code"] == "forbidden", refused
+    run_db(body, monkeypatch)
+
+
 def test_migration_adds_sets_and_backfills_the_chat_without_touching_bindings():
     import asyncio
 
