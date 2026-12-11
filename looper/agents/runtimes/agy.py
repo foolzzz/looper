@@ -438,7 +438,13 @@ class AgyRuntime(RuntimeAdapter):
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
         from . import agy_usage
 
-        await agy_usage.observe(launch.profile.provider.id, command[0], version=launch.profile.runtime.version)
+        executable = command[0] if command else launch.profile.runtime.executable
+        if executable:
+            agy_usage.schedule_observe(
+                launch.profile.provider.id,
+                executable,
+                version=launch.profile.runtime.version,
+            )
         return []
 
     def isolation_args(self, cwd: str | Path) -> list[str]:

@@ -182,7 +182,7 @@ _QUIET_VENDORS = (
 
 
 def test_signal_vendors_are_only_the_runtimes_that_emit_quota_events():
-    assert limit_signals.SIGNAL_VENDORS == frozenset({"claude-subscription", "codex-login"})
+    assert limit_signals.SIGNAL_VENDORS == frozenset({"claude-subscription", "codex-login", "agy-login"})
     assert not limit_signals.SIGNAL_VENDORS & set(_QUIET_VENDORS)
 
 
@@ -223,14 +223,17 @@ def test_quiet_self_check_omits_accounts_that_cannot_emit_a_signal(monkeypatch):
     accounts.extend((
         {"id": "acct-claude", "name": "Claude", "vendor_type": "claude-subscription"},
         {"id": "acct-codex", "name": "Codex", "vendor_type": "codex-login"},
+        {"id": "acct-agy", "name": "Agy", "vendor_type": "agy-login"},
     ))
     ran = ["acct-" + vendor for vendor in _QUIET_VENDORS] + ["acct-claude"]
     checks = {row.id: row for row in _quota_checks(monkeypatch, accounts, ran)}
-    assert set(checks) == {"provider_limits:acct-claude", "provider_limits:acct-codex"}
+    assert set(checks) == {"provider_limits:acct-claude", "provider_limits:acct-codex", "provider_limits:acct-agy"}
     assert checks["provider_limits:acct-claude"].status == "warn"
     assert checks["provider_limits:acct-claude"].detail == "No quota signal observed"
     assert checks["provider_limits:acct-codex"].status == "ok"
     assert checks["provider_limits:acct-codex"].detail == "No runs yet; quota is read from the first run"
+    assert checks["provider_limits:acct-agy"].status == "ok"
+    assert checks["provider_limits:acct-agy"].detail == "No runs yet; quota is read from the first run"
 
 
 def test_no_run_quota_check_is_not_logged(caplog):

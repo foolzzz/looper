@@ -26,10 +26,73 @@ from tests.test_agy_runtime import AGY, _launch, _provider, registered, run  # n
 
 NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
 RESET = (NOW + timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+WEEKLY_RESET = (NOW + timedelta(days=4)).isoformat().replace("+00:00", "Z")
 USAGE = {"groups": [
     {"name": "Gemini", "five_hour": {"remaining_percent": 91, "resets_at": RESET},
      "weekly": {"remaining_percent": 60, "resets_at": (NOW + timedelta(days=4)).isoformat()}},
     {"name": "Claude + GPT", "five_hour": {"remaining_percent": 5}, "weekly": {"remaining_percent": 0}}]}
+USAGE_V1_5_29 = {
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "num_turns": 0,
+    "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": 0,
+    },
+    "command": {
+        "name": "usage",
+        "data": {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        {
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.6685428023338318,
+                            "reset_time": WEEKLY_RESET,
+                        },
+                        {
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.7190505266189575,
+                            "reset_time": RESET,
+                        },
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "id": "3p-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 1,
+                        },
+                        {
+                            "id": "3p-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 1,
+                        },
+                    ],
+                },
+            ],
+        },
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def _reset_agy_usage():
+    agy_usage.reset_state()
+    yield
+    agy_usage.reset_state()
 
 
 def _binary(tmp_path: Path, body: str, name: str = "agy") -> tuple[str, Path]:
@@ -271,7 +334,7 @@ def collected(monkeypatch):
     return stored
 
 
-@pytest.mark.parametrize("version", [None, "unparseable", "1.5.25", "9.0.0"])
+@pytest.mark.parametrize("version", [None, "unparseable", "1.5.25", "1.5.29-rc1", "9.0.0"])
 def test_after_run_does_not_collect_quota_for_unverified_version(tmp_path, collected, monkeypatch, version):
     def usage_called(*_):
         pytest.fail("unverified Agy version attempted to collect quota")
@@ -280,6 +343,304 @@ def test_after_run_does_not_collect_quota_for_unverified_version(tmp_path, colle
     executable, calls = _binary(tmp_path, "exit 1")
     assert asyncio.run(AGY.after_run(_launch(version=version), [executable, "acp"])) == []
     assert _calls(calls) == [] and collected == []
+
+
+def test_v1_5_29_command_shape_parses_both_groups_and_omitted_resets():
+    windows = _windows(json.dumps(USAGE_V1_5_29))
+    assert sorted(windows) == [
+        "agy_claude_and_gpt_models_5h",
+        "agy_claude_and_gpt_models_weekly",
+        "agy_gemini_models_5h",
+        "agy_gemini_models_weekly",
+    ]
+    for name in windows:
+        assert limit_signals._NAME.fullmatch(name), name
+    g_weekly = windows["agy_gemini_models_weekly"]
+    assert g_weekly["utilization"] == pytest.approx(1.0 - 0.6685428023338318)
+    assert g_weekly["status"] == "allowed"
+    assert g_weekly["window_minutes"] == 7 * 24 * 60
+    assert g_weekly["source"] == "agy_usage"
+    assert g_weekly["observed_at"] == NOW
+    assert g_weekly["resets_at"] == NOW + timedelta(days=4)
+
+    g_5h = windows["agy_gemini_models_5h"]
+    assert g_5h["utilization"] == pytest.approx(1.0 - 0.7190505266189575)
+    assert g_5h["status"] == "allowed"
+    assert g_5h["window_minutes"] == 300
+    assert g_5h["resets_at"] == NOW + timedelta(hours=3)
+
+    c_5h = windows["agy_claude_and_gpt_models_5h"]
+    assert c_5h["utilization"] == 0.0 and c_5h["status"] == "allowed"
+    assert "resets_at" not in c_5h
+    assert "resets_at" not in windows["agy_claude_and_gpt_models_weekly"]
+
+
+@pytest.mark.parametrize("remaining,expected_status", [
+    (1.0, "allowed"),
+    (0.11, "allowed"),
+    (0.10, "warning"),
+    (0.05, "warning"),
+    (0.0, "rejected"),
+])
+def test_v1_5_29_status_thresholds(remaining, expected_status):
+    payload = {
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "usage": {"total_tokens": 0},
+        "command": {
+            "name": "usage",
+            "data": {"groups": [{"name": "Gemini", "buckets": [{"window": "5h", "remaining_fraction": remaining}]}]},
+        },
+    }
+    windows = _windows(json.dumps(payload))
+    assert windows["agy_gemini_5h"]["status"] == expected_status
+    assert windows["agy_gemini_5h"]["utilization"] == pytest.approx(1.0 - remaining)
+
+
+@pytest.mark.parametrize("mutation", [
+    {"status": "ERROR"},
+    {"status": None},
+    {"num_turns": 1},
+    {"num_turns": True},
+    {"num_turns": "0"},
+    {"usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1}},
+    {"usage": {"total_tokens": 1}},
+    {"usage": {"thinking_tokens": 2}},
+    {"usage": {"cache_read_tokens": 1}},
+    {"usage": {"total_tokens": True}},
+    {"usage": "unexpected"},
+])
+def test_v1_5_29_rejects_non_model_free_or_failed_payloads_fail_closed(mutation, caplog):
+    payload = {**USAGE_V1_5_29, **mutation}
+    with caplog.at_level(logging.WARNING, logger=agy_usage.logger.name):
+        assert agy_usage.parse(json.dumps(payload), now=NOW) == []
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
+def test_v1_5_29_bad_bucket_does_not_erase_valid_sibling():
+    payload = {
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "usage": {"total_tokens": 0},
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 1.5},
+                            {"window": "monthly", "remaining_fraction": 0.5},
+                            {"window": "weekly", "remaining_fraction": True},
+                            {"window": "weekly", "remaining_fraction": 0.25, "reset_time": "invalid"},
+                        ],
+                    },
+                    {"name": "Bad Group", "buckets": "not-a-list"},
+                ],
+            },
+        },
+    }
+    windows = _windows(json.dumps(payload))
+    assert list(windows) == ["agy_gemini_models_weekly"]
+    assert windows["agy_gemini_models_weekly"]["utilization"] == pytest.approx(0.75)
+    assert "resets_at" not in windows["agy_gemini_models_weekly"]
+
+
+def test_v1_5_29_collector_runs_usage_json_with_isolated_env_and_clean_cwd(tmp_path, monkeypatch):
+    env_dump = tmp_path / "env.txt"
+    cwd_dump = tmp_path / "cwd.txt"
+    payload_file = tmp_path / "usage.json"
+    payload_file.write_text(json.dumps(USAGE_V1_5_29))
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-should-be-stripped")
+    executable, calls = _binary(
+        tmp_path,
+        f'pwd > "{cwd_dump}"\nprintf "%s" "${{GEMINI_API_KEY:-UNSET}}" > "{env_dump}"\ncat "{payload_file}"',
+    )
+    output = agy_usage.run_usage(executable, "agy 1.5.29")
+    assert output is not None
+    assert _calls(calls) == ["usage --json"]
+    assert env_dump.read_text() == "UNSET"
+    assert Path(cwd_dump.read_text().strip()) != Path.cwd()
+    assert len(agy_usage.parse(output, now=NOW)) == 4
+    # Relative executable path is refused without spawning.
+    assert agy_usage.run_usage("agy", "1.5.29") is None
+    assert len(_calls(calls)) == 1
+
+
+def test_observe_debounces_and_honors_force_and_disabled_switch(tmp_path, collected, monkeypatch):
+    payload_file = tmp_path / "usage.json"
+    payload_file.write_text(json.dumps(USAGE_V1_5_29))
+    executable, calls = _binary(tmp_path, f'cat "{payload_file}"')
+    now_t = [1000.0]
+    monkeypatch.setattr(agy_usage, "_clock", lambda: now_t[0])
+
+    async def check():
+        # Disabled switch skips subprocess and does not consume debounce interval.
+        enabled_flag = [False]
+
+        async def is_enabled(**_):
+            return enabled_flag[0]
+
+        monkeypatch.setattr(limit_signals, "enabled", is_enabled)
+        assert await agy_usage.observe("prov-agy-login", executable, version="1.5.29") == []
+        assert _calls(calls) == []
+
+        # Turning it on collects immediately on the first call.
+        enabled_flag[0] = True
+        first = await agy_usage.observe("prov-agy-login", executable, version="1.5.29")
+        assert len(first) == 4 and len(_calls(calls)) == 1
+
+        # Second call within MIN_OBSERVE_INTERVAL_SEC is debounced.
+        now_t[0] += agy_usage.MIN_OBSERVE_INTERVAL_SEC - 1.0
+        assert await agy_usage.observe("prov-agy-login", executable, version="1.5.29") == []
+        assert len(_calls(calls)) == 1
+
+        # force=True bypasses debounce.
+        forced = await agy_usage.observe("prov-agy-login", executable, version="1.5.29", force=True)
+        assert len(forced) == 4 and len(_calls(calls)) == 2
+
+        # After MIN_OBSERVE_INTERVAL_SEC elapses, normal observe collects again.
+        now_t[0] += agy_usage.MIN_OBSERVE_INTERVAL_SEC + 0.1
+        later = await agy_usage.observe("prov-agy-login", executable, version="1.5.29")
+        assert len(later) == 4 and len(_calls(calls)) == 3
+
+    asyncio.run(check())
+
+
+def test_after_run_and_resident_recorder_schedule_non_blocking_observation(tmp_path, collected, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from looper.agents.claude_cli import ClaudeRunRecorder
+    from looper.db import llm_records
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    run_calls: list[tuple[str, str | None]] = []
+
+    def slow_usage(executable: str, version: str | None) -> str:
+        run_calls.append((executable, version))
+        # Signal from worker thread and block briefly until released.
+        loop.call_soon_threadsafe(started.set)
+        fut = asyncio.run_coroutine_threadsafe(release.wait(), loop)
+        fut.result(timeout=5)
+        return json.dumps(USAGE_V1_5_29)
+
+    monkeypatch.setattr(agy_usage, "run_usage", slow_usage)
+    monkeypatch.setattr(llm_records, "finish_record", AsyncMock())
+    executable = str(tmp_path / "agy")
+
+    async def check():
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        launch = _launch(role=AgentType.MANAGER, version="1.5.29")
+        recorder = ClaudeRunRecorder(
+            agent_id="manager",
+            task_id=None,
+            command=[executable, "acp", "--disable-telemetry"],
+            cwd=str(tmp_path),
+            input_text="hi",
+            launch=launch,
+        )
+        # Resident turn finish returns immediately without waiting for slow_usage.
+        await asyncio.wait_for(
+            recorder.finish(output_text="ok", result_event={"subtype": "success", "is_error": False}),
+            timeout=1.0,
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        # Concurrent after_run for the same provider deduplicates while in-flight.
+        assert await AGY.after_run(launch, [executable, "acp"]) == []
+        release.set()
+        await asyncio.wait_for(agy_usage.drain(), timeout=2.0)
+
+    loop: asyncio.AbstractEventLoop
+    asyncio.run(check())
+    assert run_calls == [(executable, "1.5.29")]
+    assert len(collected) == 4
+    assert {name for _, name, _ in collected} == {
+        "agy_gemini_models_weekly",
+        "agy_gemini_models_5h",
+        "agy_claude_and_gpt_models_weekly",
+        "agy_claude_and_gpt_models_5h",
+    }
+
+
+def test_observe_persists_agy_windows_to_postgres_and_feeds_usage_holds(tmp_path, monkeypatch):
+    from looper.agents import usage_windows
+    from looper.db import provider_limits
+    from tests.db_support import DSN, run_db
+
+    if not DSN:
+        pytest.skip("requires disposable LOOPER_TEST_DATABASE_URL")
+
+    now = datetime.now(timezone.utc)
+    future_reset = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    live_payload = {
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0},
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.65, "reset_time": future_reset},
+                            {"window": "5h", "remaining_fraction": 0.03, "reset_time": future_reset},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 1},
+                            {"window": "5h", "remaining_fraction": 1},
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+    payload_file = tmp_path / "usage.json"
+    payload_file.write_text(json.dumps(live_payload))
+    executable, calls = _binary(tmp_path, f'cat "{payload_file}"')
+
+    async def check(pool):
+        # Off by default: no subprocess, no rows.
+        assert await agy_usage.observe("prov-agy-login", executable, version="1.5.29") == []
+        assert _calls(calls) == []
+        assert await provider_limits.windows("prov-agy-login", pool=pool) == []
+
+        # Enable limit signals -> observe stores all 4 windows with source='agy_usage'.
+        await pool.execute("INSERT INTO system_settings(key, value) VALUES ('engine.limit_signals.enabled', 'true')")
+        written = await agy_usage.observe("prov-agy-login", executable, version="1.5.29")
+        assert sorted(written) == [
+            "agy_claude_and_gpt_models_5h",
+            "agy_claude_and_gpt_models_weekly",
+            "agy_gemini_models_5h",
+            "agy_gemini_models_weekly",
+        ]
+        rows = {row["window_name"]: row for row in await provider_limits.windows("prov-agy-login", pool=pool)}
+        assert set(rows) == set(written)
+        assert rows["agy_gemini_models_5h"]["source"] == "agy_usage"
+        assert rows["agy_gemini_models_5h"]["status"] == "warning"
+        assert rows["agy_gemini_models_5h"]["utilization"] == pytest.approx(0.97)
+        assert rows["agy_claude_and_gpt_models_5h"]["resets_at"] is None
+
+        # Readback via limit_signals.limits returns the stored windows for prov-agy-login.
+        summary = await limit_signals.limits("prov-agy-login")
+        assert summary["enabled"] is True
+        assert len(summary["providers"]) == 1
+        assert {w["window_name"] for w in summary["providers"][0]["windows"]} == set(written)
+
+        # High utilization (97% >= 95%) produces a background usage_windows hold.
+        usage_windows.clear_cache()
+        hold = await usage_windows.hold_for("prov-agy-login", background=True, now=now, pool=pool)
+        assert hold is not None
+        assert hold.reason is usage_windows.HoldReason.HIGH_UTILIZATION
+        assert hold.window == "agy_gemini_models_5h"
+        assert hold.reset_known is True
+
+    run_db(check, monkeypatch)
 
 
 # --- The workspace hooks refusal ---
