@@ -60,7 +60,8 @@ async def run(server, operation, arguments, principal, headers):
         if not await conn.fetchval("SELECT EXISTS(SELECT 1 FROM manager_sessions "
                                    "WHERE manager_id='manager' AND session_key=$1)", session):
             raise OpError(ErrorCode.NOT_FOUND, "no such Manager session")
-        task = await conn.fetchrow("UPDATE tasks SET origin_session=$2,updated_at=now() "
+        task = await conn.fetchrow("UPDATE tasks SET origin_session=$2,"
+                                  "origin_chat=regexp_replace($2,'~[0-9a-f]{16}$',''),updated_at=now() "
                                   "WHERE id=$1 AND manager_id='manager' AND origin_session IS NULL "
                                   "RETURNING id", arguments["task_id"], session)
         if task is None:

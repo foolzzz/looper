@@ -243,6 +243,8 @@ async def create_task(
     template: Mapping[str, Any] | None = None,
     workflow: Mapping[str, Any] | None = None,
     origin_session: str | None = None,
+    origin_chat: str | None = None,
+    origin_sender: str | None = None,
     origin_thread: str | None = None,
     origin_reply_route: Mapping[str, Any] | None = None,
     client_id: str | None = None,
@@ -283,6 +285,8 @@ async def create_task(
     extra_params: list[Any] = []
     for col, val in (
         ("origin_session", origin_session),
+        ("origin_chat", origin_chat),
+        ("origin_sender", origin_sender),
         ("advisor_profile_state", advisor_profile_state),
         ("advisor_profile_id", advisor_profile_id),
         ("advisor_profile_code", advisor_profile_code),

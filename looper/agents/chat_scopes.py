@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from .operator_identity import is_operator_sender
 
 FULL, LEGACY, CHAT_ONLY = "full", "legacy", "chat_only"
+TASK_READER, TASK_ENTRY = "task_reader", "task_entry"
 SHELL_SETS = frozenset({FULL, LEGACY})
 
 
@@ -174,8 +175,15 @@ def capability_of(tool: str, arguments: Mapping[str, Any]) -> str:
     """A refusal's capability label; unknown or future tools never inherit a grant."""
     from .ops.levels import TOOL_LEVELS
 
-    if tool in {"looper_overview", "looper_tasks", "looper_gates", "looper_projects"}:
+    if tool in {"looper_overview", "looper_tasks", "looper_gates", "looper_projects", "looper_chat_tasks"}:
         return "tasks.read"
+    if tool == "looper_chat_task_create":
+        return "tasks.create"
+    if tool == "looper_chat_task_instruct":
+        return "tasks.instruct"
+    if tool == "looper_chat_task_control":
+        action = arguments.get("action")
+        return f"tasks.{action}" if action in ("start", "stop", "restart") else "full"
     if tool == "looper_task_create":
         return "tasks.create"
     if tool in {"looper_task_instruct", "looper_task_gate_reply", "looper_task_update"}:
@@ -249,8 +257,14 @@ def to_json(items: tuple[Item, ...]) -> list[dict]:
 
 _FULL_ITEMS = (Chat(), Schedules(frozenset(ScheduleAction)), Shell(),
                Tasks("manager", frozenset(TaskAction), TaskVisibility.PROJECT, False))
+def _chat_tasks(actions: frozenset[TaskAction]) -> tuple[Item, ...]:
+    return (Chat(), Tasks("manager", actions, TaskVisibility.CHAT, False))
+
+
 BUILTIN_VERSIONS: Mapping[str, tuple[int, tuple[Item, ...]]] = MappingProxyType({
     CHAT_ONLY: (1, (Chat(),)), FULL: (1, _FULL_ITEMS), LEGACY: (1, _FULL_ITEMS),
+    TASK_READER: (1, _chat_tasks(frozenset({TaskAction.READ}))),
+    TASK_ENTRY: (1, _chat_tasks(frozenset(TaskAction))),
 })
 
 
@@ -308,12 +322,30 @@ def launch_mode(eff: Effective, supported: frozenset[LaunchMode]) -> tuple[Launc
     return LaunchMode.PLATFORM_TOOLS, eff
 
 
+# The chat task tool each granted action lists; an action that no tool serves lists nothing.
+_ACTION_TOOLS = {TaskAction.READ: "looper_chat_tasks", TaskAction.CREATE: "looper_chat_task_create",
+                 TaskAction.INSTRUCT: "looper_chat_task_instruct", TaskAction.START: "looper_chat_task_control",
+                 TaskAction.STOP: "looper_chat_task_control", TaskAction.RESTART: "looper_chat_task_control"}
+
+
+def tasks_item(eff: Effective) -> Tasks | None:
+    return next((item for item in eff.items if isinstance(item, Tasks)), None)
+
+
 def looper_tools(eff: Effective) -> frozenset[str] | None:
+    """The tools a set lists, derived from its granted capabilities; None: every tool (shell sets)."""
     if any(isinstance(item, Shell) for item in eff.items):
         return None
-    if any(isinstance(item, (Tasks, Schedules)) for item in eff.items):
-        raise ScopeUnavailable("", "task and schedule items without shell arrive with task_entry (step 2)")
-    return frozenset()
+    if any(isinstance(item, Schedules) for item in eff.items):
+        raise ScopeUnavailable("", "schedule items without shell are not granted yet")
+    tasks = tasks_item(eff)
+    return frozenset() if tasks is None else frozenset(_ACTION_TOOLS[action] for action in tasks.actions)
+
+
+def granted(tasks: Tasks | None, capability: str) -> bool:
+    """Whether ``capability`` (a ``capability_of`` label) is among the granted task actions."""
+    kind, _, action = capability.partition(".")
+    return tasks is not None and kind == "tasks" and action in {a.value for a in tasks.actions}
 
 
 def fingerprint(*, scope_id: str, version: int, eff: Effective, audience: ScopeAudience,
