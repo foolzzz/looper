@@ -3,7 +3,7 @@
 from .. import overview, projects
 from ..run_usage import CostStatus
 from ..api_v1 import Operation, STATUS, _array, _object, _STR, _NULL_STR, _INT, _BOOL
-from ..ops import ErrorCode, OpError
+from ..ops import OPERATOR, ErrorCode, OpError
 from ..system_prompt import TASK_REQUIREMENT_LIMIT
 from ...db import task_changes
 
@@ -83,7 +83,8 @@ OPERATIONS = (
               _object({"task_id": {"type": "string", "minLength": 1},
                        "requirement": {"type": "string", "minLength": 1, "maxLength": TASK_REQUIREMENT_LIMIT},
                        "expected_version": _INT}, ["task_id", "requirement"], closed=True),
-              _object({"task_id": _STR, "version": _INT, "requirement": _STR}), risk="write", confirms=True),
+              _object({"task_id": _STR, "version": _INT, "requirement": _STR}), risk="write", confirms=True,
+              client_confirm=OPERATOR()),
 )
 
 

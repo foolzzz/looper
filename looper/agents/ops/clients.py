@@ -447,10 +447,21 @@ class ClientOps:
     @staticmethod
     def _readmit(admission: Admission, arguments: dict[str, Any]) -> dict[str, Any]:
         """The stored arguments as the current rules take them; the error that stops a request they no longer admit."""
+        from . import client_policy
+
         tool = admission.tool
         if admission.operator_only:
             raise OpError(ErrorCode.FORBIDDEN, f"{tool.name} is now for the operator only; the request is not applied")
         checked = admission.validator(tool.schema, arguments)  # raises INVALID when the rules got stricter
+        policy_op = client_policy.tool_operation(tool, checked) if tool.name.startswith("looper_") else tool.name
+        policy_rule = client_policy.POLICY.get(policy_op)
+        if policy_rule is not None:
+            if policy_rule.what is not None:
+                raise OpError(ErrorCode.FORBIDDEN, client_policy.never_message(policy_rule.what))
+            if (what := client_policy.never_field(policy_op, checked)) is not None:
+                raise OpError(ErrorCode.FORBIDDEN, client_policy.never_message(what))
+            if not client_policy.requestable(policy_op):
+                raise OpError(ErrorCode.CONFLICT, f"{tool.name} is no longer confirmed this way; the request is not applied")
         rule = admission.client_confirm or TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
         if not rule.applies(checked):
             raise OpError(ErrorCode.CONFLICT, f"{tool.name} is no longer confirmed this way; the request is not applied")

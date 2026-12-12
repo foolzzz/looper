@@ -2,6 +2,7 @@
 
 from .. import managers_api
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
+from ..ops import OPERATOR, SELF
 from ..ops.config import answered
 from ..ops.service import _plain
 
@@ -52,9 +53,9 @@ _PATCH = {**_object(_MANAGER_FIELDS, [], closed=True),
 _TEMPLATE_REQUEST = {**_TEMPLATE_FIELDS, "inputs": _array(_object(_INPUT_FIELDS, ["key", "label"], closed=True))}
 
 
-def _op(name, summary, request, result, *, risk="high"):
+def _op(name, summary, request, result, *, risk="high", client_confirm=SELF):
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), summary, summary,
-                     request, result, risk=risk, confirms=risk == "high")
+                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm)
 
 
 OPERATIONS = (
@@ -62,14 +63,15 @@ OPERATIONS = (
         _object({}, closed=True), MANAGERS, risk="read"),
     _op("managers.create", "Create a scenario Manager definition.",
         _object({"key": _STR, **_MANAGER_FIELDS}, ["key", "name", "system_prompt"], closed=True),
-        _object({"manager": MANAGER_VIEW})),
+        _object({"manager": MANAGER_VIEW}), client_confirm=OPERATOR()),
     _op("managers.update", "Change the given fields of a Manager definition.",
-        _object({"manager_id": _ID, "fields": _PATCH}, closed=True), _object({"manager": MANAGER_VIEW})),
+        _object({"manager_id": _ID, "fields": _PATCH}, closed=True), _object({"manager": MANAGER_VIEW}),
+        client_confirm=OPERATOR()),
     _op("managers.delete", "Retire a scenario Manager without tasks or bots.",
         _object({"manager_id": _ID}, closed=True), MANAGERS),
     _op("manager_templates.put", "Create or replace a Manager's task template.",
         _object({"manager_id": _ID, "key": _STR, **_TEMPLATE_REQUEST},
-                ["manager_id", "key", "name"], closed=True), MANAGERS),
+                ["manager_id", "key", "name"], closed=True), MANAGERS, client_confirm=OPERATOR()),
     _op("manager_templates.delete", "Delete a Manager's task template.",
         _object({"manager_id": _ID, "key": _STR}, closed=True), MANAGERS),
 )

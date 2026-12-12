@@ -4,6 +4,7 @@ from .. import env_guard, profile_registry, prompt_preview, task_manager_runtime
 from ..acp_guards import refuse_client_selection
 from ..fallback_policy import CROSS_RUNTIME, save_notices
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _BOOL, _OBJ
+from ..ops import OPERATOR, SELF
 from ..ops.config import answered, profile_deletion_impact
 from .global_settings import ROLE
 from .task_direct import SETTING_WARNING
@@ -61,18 +62,19 @@ RESULTS = {
 }
 
 
-def _op(action, request, result, risk="write"):
+def _op(action, request, result, risk="write", *, client_confirm=SELF):
     name = f"profiles.{action}"
     description = {"create": "Create an Agent Profile.", "update": "Patch an Agent Profile.",
                    "delete": "Delete an unused Agent Profile.",
                    "prompt_preview": "Preview an Agent Profile's prompt without starting a runtime or writing files."}[action]
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), description, description,
-                     request, result, risk=risk, confirms=risk == "high")
+                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm)
 
 
 OPERATIONS = (
     _op("create", _object(_FIELDS, ["name", "runtime_id", "model_id"], closed=True), PROFILE_RESULT),
-    _op("update", _object({"profile_id": _STR, "fields": PROFILE_PATCH}, closed=True), PROFILE_RESULT),
+    _op("update", _object({"profile_id": _STR, "fields": PROFILE_PATCH}, closed=True), PROFILE_RESULT,
+        client_confirm=OPERATOR("custom_prompt")),
     _op("delete", _object({"profile_id": _STR}, closed=True), _object({"deleted": _STR}, closed=True), "high"),
     _op("prompt_preview", _object({"profile_id": _STR, "role": ROLE, "project_id": _STR},
                                   ["profile_id", "role"], closed=True), PROMPT_PREVIEW, "read"),

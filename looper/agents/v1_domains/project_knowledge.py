@@ -2,7 +2,7 @@
 
 from .. import knowledge
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
-from ..ops import ErrorCode, OpError
+from ..ops import OPERATOR, SELF, ErrorCode, OpError
 from ..ops.service import _plain
 
 
@@ -32,27 +32,29 @@ _DRAFT_ID = {**_PROJECT, "draft_id": _STR}
 _CHANGE = {**KNOWLEDGE_VIEW["properties"], "document": DOCUMENT}
 
 
-def _op(action, request, result, risk):
+def _op(action, request, result, risk, *, client_confirm=SELF):
     name = f"project_knowledge.{action}"
     description = f"{action.replace('_', ' ').capitalize()} project knowledge."
     if risk == "high":
         description += " Removes only the selected item; client tokens require session confirmation."
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), description, description,
-                     request, result, risk=risk, confirms=risk == "high")
+                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm)
 
 
 OPERATIONS = (
     _op("list", _object(_PROJECT, closed=True), KNOWLEDGE_VIEW, "read"),
-    _op("add", _object({**_PROJECT, "document": NEW_DOCUMENT}, closed=True), _object(_CHANGE), "write"),
+    _op("add", _object({**_PROJECT, "document": NEW_DOCUMENT}, closed=True), _object(_CHANGE), "write",
+        client_confirm=OPERATOR()),
     _op("get", _object(_DOCUMENT_ID, closed=True), _object({
         "document": DOCUMENT, "content": _NULL_STR, "content_error": _STR}, ["document", "content"]), "read"),
-    _op("update", _object({**_DOCUMENT_ID, "fields": DOCUMENT_UPDATE}, closed=True), _object(_CHANGE), "write"),
+    _op("update", _object({**_DOCUMENT_ID, "fields": DOCUMENT_UPDATE}, closed=True), _object(_CHANGE), "write",
+        client_confirm=OPERATOR()),
     _op("delete", _object(_DOCUMENT_ID, closed=True), _object({
         **KNOWLEDGE_VIEW["properties"], "deleted": _STR}), "high"),
     _op("drafts", _object(_PROJECT, closed=True), DRAFTS_VIEW, "read"),
     _op("confirm_draft", _object({**_DRAFT_ID, "fields": _object(dict.fromkeys(
         ("title", "summary", "content"), _STR), [], closed=True)}, list(_DRAFT_ID), closed=True),
-        _object({**_CHANGE, "confirmed": _STR}), "write"),
+        _object({**_CHANGE, "confirmed": _STR}), "write", client_confirm=OPERATOR()),
     _op("discard_draft", _object(_DRAFT_ID, closed=True), _object({
         **DRAFTS_VIEW["properties"], "discarded": _STR}), "high"),
 )

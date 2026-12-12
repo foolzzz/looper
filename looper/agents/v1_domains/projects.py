@@ -3,7 +3,7 @@
 from ...db import projects as db_projects
 from .. import projects as core
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _summary
-from ..ops import Call, ErrorCode, OpError, Turn
+from ..ops import OPERATOR, SELF, Call, ErrorCode, OpError, Turn
 from ..ops.config import _deleting_project, answered, directory_change_impact, project_named
 from ..project_execution import (ADVISOR_BUDGETS, ADVISOR_COUNTS, ADVISOR_FIELDS, FIELDS, ROOM_LIMITS,
                                  SUBAGENT_BUDGETS, SUBAGENT_COUNTS, SUBAGENT_FIELDS)
@@ -80,7 +80,7 @@ RESULTS = {
 }
 
 
-def _op(action, request, result, risk):
+def _op(action, request, result, risk, *, client_confirm=SELF):
     description = f"{action.capitalize()} projects." if action == "list" else f"{action.capitalize()} a project."
     if action == "delete":
         description = ("Delete a project with its tasks and schedules, stopping its running tasks first "
@@ -93,13 +93,16 @@ def _op(action, request, result, risk):
     if action == "preview_move_dir":
         description = "Preview a project's directory move and its confirmation impact without moving files."
     return Operation(f"project_admin.{action}", "POST", f"/api/v1/project_admin/{action}",
-                     _summary(description), description, request, result, risk=risk, confirms=risk == "high" or action == "update")
+                     _summary(description), description, request, result, risk=risk,
+                     confirms=risk == "high" or action == "update", client_confirm=client_confirm)
 
 
 OPERATIONS = (
     _op("list", _object({}, closed=True), _object({"projects": _array(PROJECT), "projects_root": _STR}), "read"),
-    _op("create", _object(PATCH_FIELDS, ["name"], closed=True), PROJECT_RESULT, "write"),
-    _op("update", _object({"project_id": _STR, "fields": PATCH}, closed=True), PROJECT_RESULT, "write"),
+    _op("create", _object(PATCH_FIELDS, ["name"], closed=True), PROJECT_RESULT, "write",
+        client_confirm=OPERATOR("background")),
+    _op("update", _object({"project_id": _STR, "fields": PATCH}, closed=True), PROJECT_RESULT, "write",
+        client_confirm=OPERATOR("background")),
     _op("delete", _object({"project_id": _STR}, closed=True), DELETED, "high"),
     _op("preview_delete", _object({"project_id": _STR}, closed=True), _object({"impact": _STR}), "read"),
     _op("preview_move_dir", _object(MOVE_REQUEST, ["project"], closed=True), MOVE_PREVIEW, "read"),
@@ -114,7 +117,7 @@ async def _move_project(arguments):
     return project if project is not None else await project_named(arguments["project"])
 
 
-async def impact(server, operation, arguments, principal, headers):
+async def impact(server, operation, arguments, principal, headers, confirmation=None):
     if operation.operation_id == "project_admin.move_dir":
         project = await _move_project(arguments)
         move = await core.preview_project_move(project, arguments)
@@ -129,7 +132,10 @@ async def impact(server, operation, arguments, principal, headers):
         change = await answered(core.directory_change(project, arguments["fields"]["work_dir"]))
         # Bind even an empty preview; execution rechecks it after taking the project lock.
         if change.old != change.new:
-            arguments["_directory_version"] = change.version
+            if confirmation is not None:
+                confirmation["directory_version"] = change.version
+            else:
+                arguments["_directory_version"] = change.version
         if not change.schedules:
             return None
         return directory_change_impact(project, change, arguments["fields"])
@@ -152,7 +158,7 @@ def _input_fields(fields):
     return fields
 
 
-async def run(server, operation, arguments, principal, headers):
+async def run(server, operation, arguments, principal, headers, confirmation=None):
     action = operation.operation_id.rsplit(".", 1)[1]
     if action == "list":
         return await core.list_projects(include_knowledge_dir=True)
@@ -185,8 +191,9 @@ async def run(server, operation, arguments, principal, headers):
     changes.update(normalized.get("execution", {}))
     before = core.project_view(await answered(core._existing_project(project_id)), include_knowledge_dir=True)
     # A confirmed directory update must reach the version check even if another writer set the same target.
-    if arguments.get("_directory_version") is None and (
+    directory_version = (confirmation or {}).get("directory_version", arguments.get("_directory_version"))
+    if directory_version is None and (
             not changes or all(before.get(key) == value for key, value in changes.items())):
         raise OpError(ErrorCode.INVALID, "give at least one changed project field")
     return {"project": await answered(core.update_project(
-        project_id, fields, expected_directory_version=arguments.get("_directory_version"), include_knowledge_dir=True))}
+        project_id, fields, expected_directory_version=directory_version, include_knowledge_dir=True))}

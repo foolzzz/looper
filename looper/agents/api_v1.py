@@ -350,12 +350,15 @@ def tool_operations(tools: Sequence[Tool]) -> list[Operation]:
                     "minimum": 1,
                     "description": "Optional active run number to stop; refuses with 409 task_run_changed if a newer run is active.",
                 }
+            tool_rule = TOOL_CLIENT_CONFIRM.get(tool.name, SELF)
+            action_rule = (tool_rule if risk != "read" and (not tool_rule.actions or action in tool_rule.actions)
+                           else SELF)
             operations.append(Operation(
                 operation_id=operation_id, method="POST", path=f"{PREFIX}/ops/{base}/{action}",
                 summary=_summary(description), description=description, request=request,
                 result=results[operation_id], tool=tool.name, action=action, risk=risk,
                 confirms=risk != "read" or tool.escalate is not None,
-                client_confirm=TOOL_CLIENT_CONFIRM.get(tool.name, SELF),
+                client_confirm=action_rule,
                 operator_only=tool.name in OPERATOR_ONLY_TOOLS))
     return operations
 
