@@ -434,7 +434,7 @@ QUOTE_READ_SEC = 80.0
 NEW_SESSION_COMMAND = "/new"
 PREPARATION_STEPS: tuple[str, ...] = (
     "classify_speaker",  # reads the bot's operator and allowlist; before ``begin_turn``, which reads the speaker
-    "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
+    "cross_manager_handoff", "persist_user_message", "attention_enabled", "route_to_gate", "route_ledger", "route_memory", "route_intent", "read_quote", "resident_settlement", "status_thinking", "tools_probe", "turn_lock", "load_db_config",
     "load_session_state", "group_activity", "agent_settings", "templates", "library", "library_server",
     "restricted_profile", "outbound_review", "llmrec_attach",
     "shell_sandbox", "build_user_message", "session_budget",
