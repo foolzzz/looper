@@ -1168,8 +1168,8 @@ def test_disabled_provider_refuses_manager_turn_and_can_be_enabled_again(dashboa
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         affected.screenshot(path=str(screenshots / f"profiles-{width}.png"))
 
-        page.goto(f"{server.api.base_url}/#chat", wait_until="domcontentloaded")
-        message = page.get_by_role("textbox", name="Message", exact=True)
+        page.goto(f"{server.api.base_url}/#work/manager", wait_until="domcontentloaded")
+        message = page.get_by_role("textbox", name="消息", exact=True)
         message.fill("Check the disabled provider")
         message.press("Enter")
         refusal = f"provider '{ACCOUNT}' is disabled; enable it in Settings → LLM Providers"

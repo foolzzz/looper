@@ -9,14 +9,12 @@ import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
 import { LedgerProvider } from "@/lib/use-ledger";
 import { DashboardPage } from "@/pages/dashboard";
-import { ChatPage } from "@/pages/chat";
 import { TasksPage } from "@/pages/tasks";
 import { GatesPage } from "@/pages/gates";
 import { SchedulesPage } from "@/pages/schedules";
 import { MessageStreamPage } from "@/pages/message-stream";
 import { IntentsPage } from "@/pages/intents";
 import { MemoryPage } from "@/pages/memory";
-import { NeedsYouPage } from "@/pages/needs-you";
 import { LedgerPage } from "@/pages/ledger";
 import { SettingsPage } from "@/pages/settings";
 import { AgentHistoryPage, historyHref, isHistoryRole } from "@/pages/agent-history";
@@ -24,7 +22,7 @@ import { ProjectPage } from "@/pages/project";
 import { WorkPage } from "@/pages/work";
 import { DEFAULT_SETTINGS_PAGE, isSettingsPage, type SettingsPageId } from "@/lib/settings-pages";
 
-const PAGES = new Set<Page>(["dashboard", "todo", "chat", "work", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
+const PAGES = new Set<Page>(["dashboard", "work", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
 
 interface Route {
   page: Page;
@@ -34,13 +32,24 @@ interface Route {
   query: string;
 }
 
-/** Old settings aliases, and the removed Runs page, land on a page that still exists. */
+/** Old settings aliases, and the removed Runs, Chat and Needs you pages, land on a page that still exists. */
 function retiredHash(shown: string): string {
   const settingsPage = /^settings(?:\/([^/?]*))?(?:[/?]|$)/.exec(shown);
   if (settingsPage && !isSettingsPage(settingsPage[1] ?? "")) return `settings/${DEFAULT_SETTINGS_PAGE}`;
   if (shown === "runs" || shown.startsWith("runs/") || shown.startsWith("runs?")) {
     const role = decodeURIComponent(/^runs\/([^/?]*)/.exec(shown)?.[1] ?? "");
     return historyHref("", null, isHistoryRole(role) ? role : null).slice(1);
+  }
+  if (shown === "chat" || shown.startsWith("chat/") || shown.startsWith("chat?")) {
+    const q = shown.indexOf("?");
+    const target = q >= 0 ? new URLSearchParams(shown.slice(q + 1)).get("target") : null;
+    if (target?.startsWith("planner-") && target.length > "planner-".length) {
+      return `work/task/${encodeURIComponent(target.slice("planner-".length))}`;
+    }
+    return "work/manager";
+  }
+  if (shown === "todo" || shown.startsWith("todo/") || shown.startsWith("todo?")) {
+    return "work/manager";
   }
   return shown;
 }
@@ -59,13 +68,6 @@ function readHash(): Route {
 
 function App() {
   const [route, setRoute] = useState<Route>(readHash);
-  // Null until the sidebar has read the switch. Off must not bounce a direct link during that read.
-  const [workEnabled, setWorkEnabled] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (route.page !== "work" || workEnabled !== false) return;
-    window.history.replaceState(null, "", "#dashboard");
-    setRoute(readHash());
-  }, [route.page, workEnabled]);
 
   useEffect(() => {
     const onHash = () => setRoute(readHash());
@@ -144,7 +146,6 @@ function App() {
         open={navOpen}
         onClose={() => setNavOpen(false)}
         hidden={hideChrome || undefined}
-        onWorkEnabled={setWorkEnabled}
       />
       {navOpen && !hideChrome && (
         <div aria-hidden="true" onClick={() => setNavOpen(false)} className="fixed inset-0 z-30 bg-black/50 lg:hidden" />
@@ -167,17 +168,10 @@ function App() {
         <DrainBanner />
         <DegradedBanner />
         <main className="min-h-0 flex-1 overflow-hidden">
-          <div className={route.page === "chat" ? "h-full" : "hidden"}>
-            <ChatPage
-              active={route.page === "chat"}
-              query={route.page === "chat" ? route.query : undefined}
-              onQuery={(q, replace, from) => navigateSub("chat", "", q, replace, from)}
-            />
-          </div>
           {route.page === "dashboard" && (
             <div className="h-full overflow-y-auto p-6"><DashboardPage /></div>
           )}
-          {route.page === "work" && workEnabled === true && (
+          {route.page === "work" && (
             <div className="h-full">
               <WorkPage
                 sub={route.sub}
@@ -215,9 +209,6 @@ function App() {
           )}
           {route.page === "messages" && (
             <div className="h-full overflow-y-auto p-6"><MessageStreamPage query={route.query} /></div>
-          )}
-          {route.page === "todo" && (
-            <div className="h-full overflow-y-auto p-6"><NeedsYouPage /></div>
           )}
           {route.page === "ledger" && (
             <div className="h-full overflow-y-auto">

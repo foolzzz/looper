@@ -1,0 +1,3 @@
+### Changed
+
+- **Always-on Work workbench and retired `#chat` / `#todo` pages**: `Work 工作台` (`#work`) is now always listed in the dashboard sidebar right after `Dashboard` and renders directly without waiting for `tasks.conversations.enabled` (which continues to control whether started task panes use `task-chat:<task_id>` vs. the Planner thread). The standalone `#chat` and `#todo` pages have been removed; legacy `#chat` and `#todo` links redirect to `#work/manager` (and `#chat?target=planner-<task_id>` redirects to `#work/task/<task_id>`), while `#settings/chat`, `attention.*` APIs, `/todo`, and `loopercli attention` remain unchanged.

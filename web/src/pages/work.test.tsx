@@ -13,7 +13,6 @@ import { useLedger } from "@/lib/use-ledger";
 import { useProjects } from "@/lib/use-projects";
 import { WorkPage } from "@/pages/work";
 import type { WorkTask } from "@/lib/work";
-import frozenNav from "./work-nav-off.html?raw";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
@@ -37,14 +36,12 @@ vi.mock("@/lib/session", async (original) => ({
   ...await original<typeof import("@/lib/session")>(),
   useSessionEnded: () => false,
 }));
-vi.mock("@/pages/chat", () => ({ ChatPage: () => null }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
 vi.mock("@/pages/gates", () => ({ GatesPage: () => null }));
 vi.mock("@/pages/schedules", () => ({ SchedulesPage: () => null }));
 vi.mock("@/pages/message-stream", () => ({ MessageStreamPage: () => null }));
 vi.mock("@/pages/intents", () => ({ IntentsPage: () => null }));
 vi.mock("@/pages/memory", () => ({ MemoryPage: () => null }));
-vi.mock("@/pages/needs-you", () => ({ NeedsYouPage: () => null }));
 vi.mock("@/pages/ledger", () => ({ LedgerPage: () => null }));
 vi.mock("@/pages/settings", () => ({ SettingsPage: () => null }));
 vi.mock("@/pages/project", () => ({ ProjectPage: () => null }));
@@ -54,8 +51,6 @@ vi.mock("@/pages/agent-history", () => ({
   isHistoryRole: () => false,
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-const FROZEN_NAV = frozenNav.trim();
 
 interface Answer { status: number; body: unknown }
 type Handler = (url: string, method: string, body: Record<string, unknown>) => Answer | Promise<Answer>;
@@ -145,9 +140,14 @@ afterEach(() => {
 });
 
 describe("Work page shell", () => {
-  it.each(["off", "missing", "offline"])("never mounts the task panel when the Work switch is %s", async mode => {
-    const matchMedia = window.matchMedia.bind(window);
-    vi.spyOn(window, "matchMedia").mockImplementation(query => Object.assign(matchMedia(query), { matches: true }));
+  it.each(["off", "missing", "offline"])("still mounts Work and falls back to the Planner thread when task_conversations is %s", async mode => {
+    vi.stubGlobal("matchMedia", vi.fn(() => ({
+      matches: true,
+      media: "",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
     handler = (url, method, body) => {
       if (url.includes("task_conversations/get")) {
         if (mode === "offline") throw new Error("Offline");
@@ -157,16 +157,15 @@ describe("Work page shell", () => {
     };
     window.history.replaceState(null, "", "#work/task/t-b1");
     await render(<App />);
-    expect(host.textContent).toContain("Dashboard view");
-    expect(calls.some(call => call.url.includes("tasks/changes"))).toBe(false);
-    expect(host.querySelector('[aria-label="改动文件"]')).toBeNull();
-    expect(host.querySelector('[aria-labelledby="work-controls-title"]')).toBeNull();
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
-    expect(calls.some(call => call.url.includes("task_manager_profile"))).toBe(false);
-    expect(calls.some(call => call.url.includes("ops/task_control") || call.url.endsWith("tasks/done"))).toBe(false);
+    expect(window.location.hash).toBe("#work/task/t-b1");
+    expect(host.textContent).not.toContain("Dashboard view");
+    expect(host.querySelector('[aria-label="当前任务"] h1')?.textContent).toBe("Beta new");
+    const threads = calls.filter(call => call.url.includes("operator_chat/messages")).map(call => call.body.session_id);
+    expect(threads.length).toBeGreaterThan(0);
+    expect(new Set(threads)).toEqual(new Set(["planner-t-b1"]));
   });
 
-  it("nav hidden when off", async () => {
+  it("always shows Work in sidebar even when task_conversations is off, missing or offline", async () => {
     const show = async () => {
       await render(
         <WaitingGatesProvider>
@@ -176,8 +175,10 @@ describe("Work page shell", () => {
       );
       const nav = host.querySelector("nav");
       expect(nav).not.toBeNull();
-      expect(nav!.innerHTML).toBe(FROZEN_NAV);
-      expect(nav!.textContent).not.toContain("Work");
+      const labels = [...nav!.querySelectorAll("button")].map(b => b.textContent ?? "");
+      expect(labels.slice(0, 3)).toEqual(["Dashboard", "Work 工作台", "Tasks"]);
+      expect(labels).not.toContain("Chat");
+      expect(labels.some(label => label.includes("Needs you"))).toBe(false);
     };
     await show();
     act(() => root.unmount());
@@ -193,25 +194,23 @@ describe("Work page shell", () => {
     await show();
   });
 
-  it("route redirects when off", async () => {
+  it("mounts Work immediately while task_conversations/get is still pending", async () => {
     let release: ((answer: Answer) => void) | null = null;
-    handler = (url, method) => {
+    handler = (url, method, body) => {
       if (url.includes("task_conversations/get")) {
         return new Promise<Answer>((resolve) => { release = resolve; });
       }
-      return workHandler(url, method, {});
+      return workHandler(url, method, body);
     };
-    window.history.replaceState(null, "", "#work/task/x");
+    window.history.replaceState(null, "", "#work/task/t-b1");
     await render(<App />);
-    expect(window.location.hash).toBe("#work/task/x");
-    expect(host.textContent).not.toContain("新建任务");
+    expect(window.location.hash).toBe("#work/task/t-b1");
+    expect(host.textContent).toContain("新建任务");
+    expect(host.querySelector("nav")!.textContent).toContain("Work 工作台");
     await act(async () => { release?.({ status: 200, body: { status: "ok", result: { enabled: false } } }); });
     await settle();
-    expect(window.location.hash).toBe("#dashboard");
-    expect(host.textContent).toContain("Dashboard view");
-    expect(host.querySelector("nav")!.textContent).not.toContain("Work");
-    expect(host.querySelector('[aria-labelledby="work-cost-title"]')).toBeNull();
-    expect(calls.filter(call => /\/tasks\//.test(call.url))).toEqual([]);
+    expect(window.location.hash).toBe("#work/task/t-b1");
+    expect(host.textContent).not.toContain("Dashboard view");
   });
 
   // The task thread needs work mode and the task Manager's own switch; every other pair keeps the Planner.
@@ -219,25 +218,17 @@ describe("Work page shell", () => {
     { enabled: true, manager_answers: true, thread: "task-chat:t-b1" },
     { enabled: true, manager_answers: false, thread: "planner-t-b1" },
     { enabled: true, manager_answers: undefined, thread: "planner-t-b1" },
+    { enabled: false, manager_answers: true, thread: "planner-t-b1" },
   ])("opens $thread when work mode is $enabled and the task Manager answers $manager_answers", async ({ enabled, manager_answers, thread }) => {
     handler = (url, method, body) => url.includes("task_conversations/get")
       ? { status: 200, body: { status: "ok", result: { enabled, ...(manager_answers === undefined ? {} : { manager_answers }) } } }
       : workHandler(url, method, body);
     window.history.replaceState(null, "", "#work/task/t-b1");
     await render(<App />);
+    expect(window.location.hash).toBe("#work/task/t-b1");
     const threads = calls.filter(call => call.url.includes("operator_chat/messages")).map(call => call.body.session_id);
     expect(threads.length).toBeGreaterThan(0);
     expect(new Set(threads)).toEqual(new Set([thread]));
-  });
-
-  it("keeps the task thread closed when the task Manager's switch is on but work mode is off", async () => {
-    handler = (url, method, body) => url.includes("task_conversations/get")
-      ? { status: 200, body: { status: "ok", result: { enabled: false, manager_answers: true } } }
-      : workHandler(url, method, body);
-    window.history.replaceState(null, "", "#work/task/t-b1");
-    await render(<App />);
-    expect(window.location.hash).toBe("#dashboard");
-    expect(calls.some(call => call.url.includes("operator_chat/messages") || call.url.includes("operator_chat/send"))).toBe(false);
   });
 
   it("selection", async () => {

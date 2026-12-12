@@ -460,7 +460,7 @@ function LedgerDrawer({ itemId, onClose, onChanged }: { itemId: string; onClose:
         {item.detail && <p className="whitespace-pre-wrap text-sm">
           {item.detail}
         </p>}
-        {item.source && (item.source.href?.startsWith("#tasks/") || item.source.href?.startsWith("#chat?") ? <a className={LINK} href={item.source.href}>去处理</a> : <p className="text-sm text-muted-foreground">请回原提问会话处理；来源未提供跳转。</p>)}
+        {item.source && (item.source.href?.startsWith("#tasks/") || item.source.href === "#work" || item.source.href?.startsWith("#work/") || item.source.href?.startsWith("#chat?") ? <a className={LINK} href={item.source.href}>去处理</a> : <p className="text-sm text-muted-foreground">请回原提问会话处理；来源未提供跳转。</p>)}
         {item.refs.length > 0 && <ul className="space-y-2 text-sm">
           {item.refs.map((ref, n) => <li key={n}>
             <LinkIcon className="mr-1 inline h-3 w-3" aria-hidden="true" />

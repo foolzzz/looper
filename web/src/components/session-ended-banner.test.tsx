@@ -81,6 +81,9 @@ describe("session ended screen and sign out", () => {
       if (url === "/login") return new Response("{}", { status: 401 });
       if (url === "/api/v1/system/overview") return Response.json({ status: "ok", result: OVERVIEW });
       if (url === "/api/v1/manager_session/get") return Response.json({ status: "ok", result: MANAGER_SESSION });
+      if (url === "/api/v1/operator_chat/messages") return Response.json({ status: "ok", result: { messages: [] } });
+      if (url === "/api/v1/operator_chat/turn") return Response.json({ status: "ok", result: { turn: null } });
+      if (url === "/api/v1/tasks/work_list") return Response.json({ status: "ok", result: { items: [], schedules: [], next_cursor: null } });
       return Response.json({});
     }));
     container = document.createElement("div");
@@ -149,7 +152,7 @@ describe("session ended screen and sign out", () => {
 
   it("aborts the chat reply stream when the session ends and dispatches nothing after", async () => {
     vi.useFakeTimers();
-    window.location.hash = "#chat";
+    window.location.hash = "#work/manager";
     installSessionGuard();
     await act(async () => root.render(<App />));
     await act(async () => vi.advanceTimersByTimeAsync(1000));

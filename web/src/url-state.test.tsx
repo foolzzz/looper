@@ -102,18 +102,13 @@ describe("the dashboard keeps its place in the URL", () => {
   const selectedTab = () => container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
   const hash = () => window.location.hash;
 
-  it("pauses app-wide project, gate and chat timers in a hidden tab", async () => {
+  it("pauses app-wide project, gate and task list timers in a hidden tab", async () => {
     vi.useFakeTimers();
     await open("#tasks");
     const fetcher = vi.mocked(fetch);
     const auditedTasks = ["project_admin/list", "ops/gates/list", "tasks/page"];
-    const auditedChat = ["operator_chat/targets", "operator_chat/sessions"];
     for (const path of auditedTasks) {
       expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
-    }
-    // Inactive ChatPage on #tasks pauses chat conversation polling and session reads.
-    for (const path of ["operator_chat/sessions", "manager_session/get"]) {
-      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(false);
     }
     fetcher.mockClear();
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
@@ -125,26 +120,6 @@ describe("the dashboard keeps its place in the URL", () => {
       window.dispatchEvent(new Event("focus"));
     });
     for (const path of auditedTasks) {
-      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
-    }
-    expect(fetcher.mock.calls.some(([url]) => String(url).endsWith("manager_session/get"))).toBe(false);
-
-    // Switching to #chat activates chat polling, which also pauses in a hidden tab and resumes on visible.
-    fetcher.mockClear();
-    await goto("#chat");
-    for (const path of auditedChat) {
-      expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
-    }
-    fetcher.mockClear();
-    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-    await act(async () => vi.advanceTimersByTimeAsync(30_000));
-    expect(fetcher.mock.calls.filter(([url]) => auditedChat.some((path) => String(url).endsWith(path)))).toHaveLength(0);
-    await act(async () => {
-      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("focus"));
-    });
-    for (const path of auditedChat) {
       expect(fetcher.mock.calls.some(([url]) => String(url).endsWith(path)), path).toBe(true);
     }
   });
@@ -321,141 +296,14 @@ describe("the dashboard keeps its place in the URL", () => {
     });
   });
 
-  describe("the chat", () => {
-    const heading = () => container.textContent ?? "";
-
-    it("keeps a newer navigation when a pending Manager thread read pins the address", async () => {
-      let release!: () => void;
-      const pending = new Promise<void>((resolve) => { release = resolve; });
-      let held = false;
-      vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const payload = init?.body ? JSON.parse(String(init.body)) : {};
-        const body = answer(String(input), payload);
-        if (String(input) === "/api/v1/operator_chat/messages" && payload.manager === "manager-other" && !held) {
-          held = true;
-          await pending;
-        }
-        return body === undefined ? new Response("{}", { status: 404 }) : Response.json(body);
-      });
-      await open("#chat?target=manager-other");
-      expect(held).toBe(true);
-      expect(hash()).toBe("#chat?target=manager-other");
-
-      await act(async () => {
-        release();
-        for (let i = 0; i < 5; i++) await Promise.resolve();
-        // Follow a link before React runs the pin effect scheduled by the thread read.
-        window.location.hash = "#chat?conversation=web-1";
-      });
-      // Like the browser, deliver hashchange after the pending effect has had a chance to run.
-      await act(async () => { window.dispatchEvent(new HashChangeEvent("hashchange")); });
-      await settle();
-      expect(hash()).toBe("#chat?conversation=web-1");
-      expect(heading()).toContain("The original conversation");
-    });
-
-    it("names the stored thread in a bare chat address before starting another", async () => {
-      localStorage.setItem("looper-chat-session-id", "web-1");
-      window.location.hash = "#chat";
-      const entries = window.history.length;
-      await open("#chat");
-      const previous = hash();
-      expect(previous).toBe("#chat?conversation=web-1");
-      expect(window.history.length).toBe(entries);
-      expect(heading()).toContain("The original conversation");
-      const newChat = container.querySelector('button[title^="New conversation"]') as HTMLButtonElement;
-      await act(async () => newChat.click());
-      const next = hash();
-      expect(next).not.toBe(previous);
-      expect(heading()).not.toContain("The original conversation");
-      await act(async () => window.history.back());
-      await settle();
-      expect(localStorage.getItem("looper-chat-session-id")).toBe("web-1");
-      expect(hash()).toBe(previous);
-      expect(heading()).toContain("The original conversation");
-      await act(async () => window.history.forward());
-      await settle();
-      expect(localStorage.getItem("looper-chat-session-id")).toBe(new URLSearchParams(next.split("?")[1]).get("conversation"));
-      expect(heading()).not.toContain("The original conversation");
-    });
-
-    it("returns to the initial unsaved local thread with Back", async () => {
-      localStorage.setItem("looper-chat-session-id", "local-empty");
-      await open("#chat");
-      await act(async () => (container.querySelector('button[title^="New conversation"]') as HTMLButtonElement).click());
-      await settle();
-      await act(async () => window.history.back());
-      await settle();
-      expect(localStorage.getItem("looper-chat-session-id")).toBe("local-empty");
-      expect(container.querySelector("textarea")).not.toBeNull();
-      expect(container.querySelector('[role="alert"]')).toBeNull();
-    });
-
-    it("opens an agent from the hash, and the Manager when the hash drops it", async () => {
+  describe("retired chat and todo routes", () => {
+    it("rewrites #chat and #todo links onto #work without mounting retired pages", async () => {
       await open("#chat?target=planner-task-a");
-      expect(heading()).toContain("Planner · Task task-a");
-      await goto("#chat");
-      expect(heading()).not.toContain("Planner · Task task-a");
-    });
-
-    it("falls back to the Manager for an unknown agent", async () => {
-      await open("#chat?target=planner-nope");
-      expect(heading()).not.toContain("Planner · ");
-    });
-
-    it("opens a read-only channel conversation from the hash, and falls back when it is unknown", async () => {
-      await open("#chat?conversation=lark-1");
-      expect(container.querySelector("[data-viewing]")?.getAttribute("data-viewing")).toBe("lark-1");
-      await goto("#chat?conversation=missing");
-      expect(container.querySelector("[data-viewing]")).toBeNull();
-    });
-  });
-
-  describe("the chat conversations", () => {
-    it.each(["unknown-web-id", "deleted-web-id", "planner-hidden", "lark:deleted"])(
-      "retains the stored composer owner when %s has no row", async (id) => {
-        localStorage.setItem("looper-chat-session-id", "web-1");
-        if (id === "deleted-web-id") {
-          await open("#chat?conversation=web-1");
-          await act(async () => (container.querySelector('button[title="deleted-web-id"]') as HTMLButtonElement).click());
-          await settle();
-        } else await open(`#chat?conversation=${id}`);
-        expect(localStorage.getItem("looper-chat-session-id")).toBe("web-1");
-        expect(container.querySelector('[role="alert"]')?.textContent).toContain("not found");
-        expect(container.querySelector("textarea")).toBeNull();
-        expect(chatReads.some((r) => r.session_id === id)).toBe(false);
-        await goto("#chat?conversation=web-1");
-        expect(container.querySelector("textarea")).not.toBeNull();
-        expect(container.textContent).toContain("The original conversation");
-      },
-    );
-
-    it("opens a conversation older than the list by its id", async () => {
-      await open("#chat?conversation=lark-old");
-      expect(container.querySelector("[data-viewing]")?.getAttribute("data-viewing")).toBe("lark-old");
-    });
-
-    it("keeps a conversation open while the list no longer holds it", async () => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        await open("#chat?conversation=lark-old");
-        await act(async () => vi.advanceTimersByTimeAsync(20000));
-        await settle();
-        expect(container.querySelector("[data-viewing]")?.getAttribute("data-viewing")).toBe("lark-old");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("opens the web thread the address names, and writes the one chosen", async () => {
-      localStorage.setItem("looper-chat-session-id", "session-other");
-      await open("#chat?conversation=web-1");
-      expect(localStorage.getItem("looper-chat-session-id")).toBe("web-1");
-      expect(chatReads).toContainEqual({ path: "/api/v1/operator_chat/messages", session_id: "web-1" });
-      await act(async () => (container.querySelector('button[title^="New conversation"]') as HTMLButtonElement).click());
-      await settle();
-      expect(new URLSearchParams(window.location.hash.split("?")[1]).get("conversation")).toBe(localStorage.getItem("looper-chat-session-id"));
-      expect(localStorage.getItem("looper-chat-session-id")).not.toBe("web-1");
+      expect(hash()).toBe("#work/task/task-a");
+      await goto("#chat?conversation=web-1");
+      expect(hash()).toBe("#work/manager");
+      await goto("#todo");
+      expect(hash()).toBe("#work/manager");
     });
   });
 

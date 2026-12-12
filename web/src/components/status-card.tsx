@@ -94,7 +94,7 @@ function Rows({ sections }: { sections: StatusSection[] }) {
                     ? <span className="text-destructive">{WAITING[k.kind] ?? k.kind}: {k.error || "cannot read"}</span>
                     : k.state === "unknown"
                       ? <span className="text-muted-foreground">{WAITING[k.kind] ?? k.kind}: Not available here</span>
-                      : <a href="#todo" className={cn("text-warning", linkClass)}>{k.count} {WAITING[k.kind] ?? k.kind}</a>}
+                      : <a href="#work/manager" className={cn("text-warning", linkClass)}>{k.count} {WAITING[k.kind] ?? k.kind}</a>}
                 </li>
               ))}
             </ul>

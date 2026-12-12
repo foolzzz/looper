@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   LayoutDashboard,
-  MessageSquare,
   ListTodo,
   BookOpen,
   MessageCircleQuestion,
@@ -11,7 +10,6 @@ import {
   Radio,
   Layers,
   ListChecks,
-  BellRing,
   BrainCircuit,
   ChevronDown,
   Sliders,
@@ -28,22 +26,19 @@ import { SignOut } from "@/components/sign-out";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
-import { attentionSettingsGet, fetchAttention, isAttentionOff } from "@/lib/api-attention";
 import { intentsSettingsGet } from "@/lib/api-leads";
 import { useProjects } from "@/lib/use-projects";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { useLedger } from "@/lib/use-ledger";
-import { startPolling } from "@/lib/polling";
-import { isMissingOperation, taskConversationsGet } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 /** "history" is one agent's session, or every run of one role; "projects" is one project, from the
  * sidebar's project list; "settings" is one of the Settings pages, from the group at the bottom. */
-export type Page = "dashboard" | "todo" | "chat" | "work" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
+export type Page = "dashboard" | "work" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
 
 const NAV_ITEMS: { page: Page; label: string; icon: React.ElementType }[] = [
   { page: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { page: "chat", label: "Chat", icon: MessageSquare },
+  { page: "work", label: "Work 工作台", icon: Layers },
   { page: "tasks", label: "Tasks", icon: ListTodo },
   { page: "gates", label: "User Gates", icon: MessageCircleQuestion },
   { page: "schedules", label: "Schedules", icon: CalendarClock },
@@ -65,8 +60,6 @@ interface SidebarProps {
   onClose: () => void;
   /** Hidden while another surface (e.g. Work conversation full screen) owns the whole viewport. */
   hidden?: boolean;
-  /** `null` until the conversations switch has been read. Off, or a failed read, is false. */
-  onWorkEnabled?: (enabled: boolean | null) => void;
 }
 
 export const SIDEBAR_ID = "app-sidebar";
@@ -90,7 +83,6 @@ export function Sidebar({
   open,
   onClose,
   hidden = false,
-  onWorkEnabled,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(storedCollapsed);
   const toggleCollapsed = () => {
@@ -116,44 +108,8 @@ export function Sidebar({
     );
     return () => { live = false; };
   }, []);
-  const [todoOn, setTodoOn] = useState(false);
-  const [todoCount, setTodoCount] = useState<number | null>(null);
-  useEffect(() => startPolling(async (signal) => {
-    try {
-      // Check the switch before collecting a summary: off must not provoke a 409.
-      const settings = await attentionSettingsGet();
-      if (signal.aborted) return;
-      setTodoOn(settings.enabled === true);
-      if (!settings.enabled) { setTodoCount(null); return; }
-      const summary = await fetchAttention(signal);
-      if (signal.aborted) return;
-      // total counts only readable sections; an incomplete total is not an exact count.
-      setTodoCount(summary.sections.every((section) => section.state === "ok") ? summary.total : null);
-    } catch (err) {
-      if (signal.aborted) return;
-      setTodoCount(null);
-      if (isAttentionOff(err)) setTodoOn(false);
-    }
-  }, 30_000), []);
-  const [workOn, setWorkOn] = useState<boolean | null>(null);
-  useEffect(() => startPolling(async (signal) => {
-    try {
-      const settings = await taskConversationsGet(signal);
-      if (signal.aborted) return;
-      setWorkOn(settings.enabled === true);
-    } catch (err) {
-      if (signal.aborted) return;
-      setWorkOn(false);
-      if (isMissingOperation(err)) return true;
-    }
-  }, 30_000), []);
-  useEffect(() => { onWorkEnabled?.(workOn); }, [workOn, onWorkEnabled]);
   const navItems = [
-    ...NAV_ITEMS.slice(0, 1),
-    ...(todoOn ? [{ page: "todo" as const, label: "Needs you", icon: BellRing }] : []),
-    ...NAV_ITEMS.slice(1, 2),
-    ...(workOn === true ? [{ page: "work" as const, label: "Work 工作台", icon: Layers }] : []),
-    ...NAV_ITEMS.slice(2, 3),
+    ...NAV_ITEMS.slice(0, 3),
     ...(ledger.enabled ? [{ page: "ledger" as const, label: "Ledger 账本", icon: BookOpen }] : []),
     ...NAV_ITEMS.slice(3),
     ...(intentsOn ? [{ page: "intents" as const, label: "Intents 意图", icon: ListChecks }] : []),
@@ -226,13 +182,11 @@ export function Sidebar({
 
       <nav className="shrink-0 px-2 py-3 space-y-0.5">
         {navItems.map(({ page, label, icon: Icon }) => {
-          const badgeNote = page === "todo"
-            ? (todoCount === null ? "待处理数量未知" : todoCount > 0 ? `${todoCount} 项待你处理` : "")
-            : page === "ledger"
-              ? (ledger.count === null ? "待处理数量未知" : ledger.count > 0 ? `${ledger.count} 项待你处理` : "")
-              : page === "gates" && waitingGates !== null && waitingGates > 0
-                ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
-                : "";
+          const badgeNote = page === "ledger"
+            ? (ledger.count === null ? "待处理数量未知" : ledger.count > 0 ? `${ledger.count} 项待你处理` : "")
+            : page === "gates" && waitingGates !== null && waitingGates > 0
+              ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
+              : "";
           return (
             <button
               key={page}
@@ -254,14 +208,6 @@ export function Sidebar({
               <span className={cn("min-w-0 text-left", collapsed && "lg:hidden")}>{label}
                 {page === "ledger" && ledger.stale && <span className="block text-xs">暂无法刷新</span>}
               </span>
-              {page === "todo" && todoCount === null && (
-                <span className={cn("ml-auto", cornerUnknown)} aria-label="待处理数量未知">?</span>
-              )}
-              {page === "todo" && todoCount !== null && todoCount > 0 && (
-                <Badge variant="warning" aria-label={`${todoCount} 项待你处理`} className={cn("ml-auto tabular-nums", cornerBadge)}>
-                  {todoCount > 99 ? "99+" : todoCount}
-                </Badge>
-              )}
               {page === "ledger" && ledger.count === null && (
                 <span className={cn("ml-auto", cornerUnknown)} aria-label="待处理数量未知">?</span>
               )}
