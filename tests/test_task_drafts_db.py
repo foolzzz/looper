@@ -402,7 +402,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Global message routing Phase 1 & 2: operator-only chat admissions, routing rules and read-only simulation; no Manager tool.
         "channel_chat_admissions.list", "channel_chat_admissions.put", "channel_chat_admissions.delete",
         "routing.simulate",
-        "routing_rules.list", "routing_rules.create", "routing_rules.update", "routing_rules.delete"}
+        "routing_rules.list", "routing_rules.create", "routing_rules.update", "routing_rules.delete",
+        # Mobile Backend Foundation (Phase M1): operator-only device pairing/management and APNs push config; no Manager tool.
+        "mobile_devices.pair_create", "mobile_devices.list", "mobile_devices.update", "mobile_devices.revoke",
+        "mobile_push.status", "mobile_push.configure", "mobile_push.test"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

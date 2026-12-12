@@ -1,48 +1,204 @@
-"""In-process per-task SSE broadcaster.
+"""In-process SSE broadcaster with monotonic event IDs and bounded replay buffer.
 
-Modeled after ARTEX's broadcast.go: each task gets a set of subscriber
-queues. Publishing is non-blocking — if a subscriber's buffer is full the
-event is dropped and the client catches up from the DB on reconnect.
+Modeled after ARTEX's broadcast.go: each task gets a set of subscriber queues.
+Publishing is non-blocking — if a subscriber's buffer is full the event is
+dropped and the client catches up via ``Last-Event-ID`` replay or a resync
+snapshot.
+
+Each published event receives a process-unique ``<server_epoch>:<seq>`` event ID
+and is kept in a bounded ring buffer (default ``maxlen=500``) so mobile clients
+reconnecting after background suspension can replay missed events in order or
+receive an explicit ``resync_required`` signal.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
+from collections import deque
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 _BUFFER_SIZE = 256
+DEFAULT_RING_SIZE = 500
 
 
 class Broadcaster:
-    """Fan-out activity events to SSE subscribers, keyed by task_id."""
+    """Fan-out activity events to SSE subscribers, with bounded replay and device stream tracking."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, ring_size: int = DEFAULT_RING_SIZE, epoch: str | None = None) -> None:
+        self._ring_size = max(1, int(ring_size))
+        self._epoch = epoch or secrets.token_hex(6)
+        self._seq = 0
+        # Legacy per-task queues carrying raw event dicts (or None on task close).
         self._subs: dict[str, set[asyncio.Queue[dict[str, Any] | None]]] = {}
+        # Event-ID-aware subscribers: task_id (or "*" for all tasks) -> queues of (event_id, task_id, event) | None.
+        self._id_subs: dict[str, set[asyncio.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
+        # Device-owned queues so revoking a mobile device closes all of its live SSE streams immediately.
+        self._device_queues: dict[str, set[asyncio.Queue[Any]]] = {}
+        # Bounded ring buffers for Last-Event-ID replay.
+        self._ring: deque[tuple[str, int, str, dict[str, Any]]] = deque(maxlen=self._ring_size)
+        self._evicted_seq = 0
+        self._task_rings: dict[str, deque[tuple[str, int, dict[str, Any]]]] = {}
+        self._task_evicted_seq: dict[str, int] = {}
 
-    def subscribe(self, task_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+    @property
+    def server_epoch(self) -> str:
+        return self._epoch
+
+    @property
+    def seq(self) -> int:
+        return self._seq
+
+    @property
+    def current_event_id(self) -> str:
+        return f"{self._epoch}:{self._seq}"
+
+    @staticmethod
+    def parse_event_id(event_id: str | None) -> tuple[str, int] | None:
+        """Parse ``<epoch>:<seq>``; returns ``None`` if not in epoch:seq format."""
+        if not isinstance(event_id, str):
+            return None
+        raw = event_id.strip()
+        if ":" not in raw:
+            return None
+        epoch, _, seq_str = raw.partition(":")
+        if not epoch or not seq_str.isdigit():
+            return None
+        return epoch, int(seq_str)
+
+    def _register_device_queue(self, device_id: str | None, q: asyncio.Queue[Any]) -> None:
+        if device_id:
+            self._device_queues.setdefault(device_id, set()).add(q)
+
+    def _unregister_device_queue(self, device_id: str | None, q: asyncio.Queue[Any]) -> None:
+        if device_id:
+            qs = self._device_queues.get(device_id)
+            if qs:
+                qs.discard(q)
+                if not qs:
+                    del self._device_queues[device_id]
+
+    def subscribe(self, task_id: str, *, device_id: str | None = None) -> asyncio.Queue[dict[str, Any] | None]:
         q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=_BUFFER_SIZE)
         self._subs.setdefault(task_id, set()).add(q)
+        self._register_device_queue(device_id, q)
         return q
 
-    def unsubscribe(self, task_id: str, q: asyncio.Queue[dict[str, Any] | None]) -> None:
+    def unsubscribe(
+        self,
+        task_id: str,
+        q: asyncio.Queue[dict[str, Any] | None],
+        *,
+        device_id: str | None = None,
+    ) -> None:
         subs = self._subs.get(task_id)
         if subs:
             subs.discard(q)
             if not subs:
                 del self._subs[task_id]
+        self._unregister_device_queue(device_id, q)
 
-    def publish(self, task_id: str, event: dict[str, Any]) -> None:
+    def subscribe_events(
+        self,
+        task_id: str = "*",
+        *,
+        device_id: str | None = None,
+    ) -> asyncio.Queue[tuple[str, str, dict[str, Any]] | None]:
+        """Subscribe to ``(event_id, task_id, event)`` tuples (``"*"`` receives all tasks)."""
+        q: asyncio.Queue[tuple[str, str, dict[str, Any]] | None] = asyncio.Queue(maxsize=_BUFFER_SIZE)
+        self._id_subs.setdefault(task_id, set()).add(q)
+        self._register_device_queue(device_id, q)
+        return q
+
+    def unsubscribe_events(
+        self,
+        q: asyncio.Queue[tuple[str, str, dict[str, Any]] | None],
+        *,
+        task_id: str = "*",
+        device_id: str | None = None,
+    ) -> None:
+        subs = self._id_subs.get(task_id)
+        if subs:
+            subs.discard(q)
+            if not subs:
+                del self._id_subs[task_id]
+        self._unregister_device_queue(device_id, q)
+
+    def publish(self, task_id: str, event: dict[str, Any]) -> str:
+        """Record the event in the ring buffer with a monotonic ``<epoch>:<seq>`` ID and fan out."""
+        self._seq += 1
+        seq = self._seq
+        event_id = f"{self._epoch}:{seq}"
+        snapshot = dict(event)
+
+        if len(self._ring) == self._ring_size:
+            self._evicted_seq = max(self._evicted_seq, self._ring[0][1])
+        self._ring.append((event_id, seq, task_id, snapshot))
+
+        task_ring = self._task_rings.get(task_id)
+        if task_ring is None:
+            task_ring = deque(maxlen=self._ring_size)
+            self._task_rings[task_id] = task_ring
+        if len(task_ring) == self._ring_size:
+            self._task_evicted_seq[task_id] = max(self._task_evicted_seq.get(task_id, 0), task_ring[0][1])
+        task_ring.append((event_id, seq, snapshot))
+
         subs = self._subs.get(task_id)
-        if not subs:
-            return
-        for q in list(subs):
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
-                logger.debug("dropping event for slow subscriber on task %s", task_id)
+        if subs:
+            for q in list(subs):
+                try:
+                    q.put_nowait(event)
+                except asyncio.QueueFull:
+                    logger.debug("dropping event for slow subscriber on task %s", task_id)
+
+        envelope = (event_id, task_id, snapshot)
+        for key in (task_id, "*"):
+            id_subs = self._id_subs.get(key)
+            if not id_subs:
+                continue
+            for q in list(id_subs):
+                try:
+                    q.put_nowait(envelope)
+                except asyncio.QueueFull:
+                    logger.debug("dropping event %s for slow subscriber on %s", event_id, key)
+        return event_id
+
+    def replay_since(
+        self,
+        last_event_id: str,
+        *,
+        task_id: str | None = None,
+    ) -> tuple[list[tuple[str, str, dict[str, Any]]], bool]:
+        """Replay events strictly after ``last_event_id``.
+
+        Returns ``(events, resync_required)`` where each item is ``(event_id, task_id, payload)``.
+        When the epoch mismatches (server restarted), ``seq`` is ahead of the server, or events
+        after ``seq`` have already been evicted from the ring buffer, returns ``([], True)``.
+        """
+        parsed = self.parse_event_id(last_event_id)
+        if parsed is None:
+            return [], True
+        epoch, last_seq = parsed
+        if epoch != self._epoch or last_seq > self._seq:
+            return [], True
+        if last_seq == self._seq:
+            return [], False
+
+        if task_id is not None and task_id != "*":
+            evicted = self._task_evicted_seq.get(task_id, 0)
+            if last_seq < evicted:
+                return [], True
+            ring = self._task_rings.get(task_id)
+            if not ring:
+                return [], False
+            return [(eid, task_id, dict(ev)) for (eid, s, ev) in ring if s > last_seq], False
+
+        if last_seq < self._evicted_seq:
+            return [], True
+        return [(eid, tid, dict(ev)) for (eid, s, tid, ev) in self._ring if s > last_seq], False
 
     def close_task(self, task_id: str) -> None:
         """Signal all subscribers for a task that the stream is done."""
@@ -53,3 +209,31 @@ class Broadcaster:
                     q.put_nowait(None)
                 except asyncio.QueueFull:
                     pass
+        id_subs = self._id_subs.pop(task_id, None)
+        if id_subs:
+            for q in id_subs:
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+    def close_device(self, device_id: str) -> int:
+        """Signal all SSE queues registered to ``device_id`` to terminate immediately."""
+        queues = self._device_queues.pop(device_id, None)
+        if not queues:
+            return 0
+        closed = 0
+        for q in list(queues):
+            closed += 1
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+        return closed

@@ -56,14 +56,18 @@ _DEFAULT_STATUS = "400 Bad Request"
 
 @dataclass(frozen=True)
 class Principal:
-    """Who calls: the operator (their token), or an API client (``lpc_`` token)."""
+    """Who calls: the operator (their token, session, or paired mobile device), or an API client (``lpc_`` token)."""
 
     kind: Literal["client", "operator"]
     client_id: str | None = None
     client_name: str | None = None
+    device_id: str | None = None
+    device_scope: Literal["full", "read_only"] | None = None
 
     @property
     def key(self) -> str:
+        if self.device_id:
+            return f"device:{self.device_id}"
         return f"client:{self.client_id}" if self.kind == "client" else "operator"
 
 
