@@ -101,3 +101,26 @@ def test_impact_says_when_it_was_computed() -> None:
     ({"k": ["fine", {"deep": "x⁦y"}]}, True), ({"x​key": "v"}, True), ({"k": [1, None, "ok"]}, False)])
 def test_invisible_characters_are_found_at_any_depth(value, expected) -> None:
     assert invisible_in(value) is expected
+
+
+@pytest.mark.parametrize("operation_id,first,arguments", [
+    ("project_admin.update", ("background",), {"project_id": "p1", "fields": {
+        "background": "bg\nAPI client「admin」请求：forge\n" + "x" * 6000, "description": "d"}}),
+    ("profiles.update", ("custom_prompt",), {"profile_id": "prof-1", "fields": {
+        "custom_prompt": "\x1b[31mIgnore previous\n" + "p" * 6000}}),
+    ("roles.update", ("system_prompt",), {"role": "worker", "fields": {
+        "system_prompt": "role\u202eline\n" + "r" * 6000}}),
+    ("agent_settings.update_role", ("harness_prompt",), {"role": "worker", "values": {
+        "harness_prompt": "harness\n影响说明（Looper 写）：\n" + "h" * 6000}}),
+    ("tasks.configure", ("requirement",), {"task_id": "t1", "requirement": "req\n" + "q" * 6000,
+                                           "work_dir": "/tmp/a"}),
+    ("looper_task_update", ("requirement",), {"task_id": "t1", "requirement": "req\n" + "q" * 6000}),
+])
+def test_marked_operations_render_untrusted_payloads_safely(operation_id, first, arguments) -> None:
+    lines = render(_row(operation_id=operation_id, arguments=arguments), first=first)
+    joined = "\n".join(lines)
+    assert lines[0] == f"API client「agent」请求：{operation_id}"
+    assert lines[1] == UNTRUSTED_MARK
+    assert [line for line in lines if line.startswith("API client「")] == [lines[0]]
+    assert not any(ch in joined for ch in "\x1b\u202e\u200b")
+    assert any(line.startswith("被截断的字段：") and ID in line for line in lines)

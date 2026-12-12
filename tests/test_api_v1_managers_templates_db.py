@@ -87,10 +87,14 @@ def test_client_definition_writes_are_refused_and_the_operator_deletes(tmp_path,
         await managers_api.put_template("manager-review", "pr", _template())
         before = await managers_api.managers_view()
         async with _api(tmp_path, pool) as call:
-            # Refused for a client: nothing is pending, nothing changes.
+            # Marked changes wait for the operator; unmarked deletes are refused outright; nothing changes.
             status, answer = await call(operation, body, client=True)
-            assert status == 403 and answer["error"]["code"] == "forbidden", answer
-            assert answer["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in answer
+            if operation.endswith(".delete"):
+                assert status == 403 and answer["error"]["code"] == "forbidden", answer
+                assert answer["error"]["message"] == CLIENT_REFUSAL and "confirmation_id" not in answer
+            else:
+                assert status == 202 and answer["status"] == "pending_operator", answer
+                assert answer["request_id"].startswith("cr-") and "confirmation_id" not in answer
             assert (await call("confirm", {"confirmation_id": "c-none"}, client=True))[0] == 404
             assert await managers_api.managers_view() == before
             if operation.endswith(".delete"):
@@ -113,8 +117,8 @@ def test_template_put_refuses_a_client_and_the_operator_still_checks_references(
             project_id=project["id"], profiles={"reviewer": profile}, role_templates=["security"])}
         before = await managers_api.managers_view()
         async with _api(tmp_path, pool) as call:
-            status, refused = await call("manager_templates.put", body, client=True)
-            assert status == 403 and refused["error"]["code"] == "forbidden"
+            status, pending = await call("manager_templates.put", body, client=True)
+            assert status == 202 and pending["status"] == "pending_operator", pending
             assert await managers_api.managers_view() == before
             if reference == "project":
                 await pool.execute("DELETE FROM projects WHERE id = $1", project["id"])

@@ -221,6 +221,19 @@ describe("Work attention links and actions", () => {
       key: "confirm:1", title: "Approve the send", context: "Chat", href: null,
       facts: { channel: "web", expires_in_seconds: 120 },
     })] }),
+    section({ kind: "client_requests", state: "ok", count: 1, items: [item({
+      key: "client_request:cr-000000000000000000000001",
+      title: "API client「partner」请求：project_knowledge.add",
+      context: "partner",
+      href: null,
+      ref: "cr-000000000000000000000001",
+      facts: {
+        operation: "project_knowledge.add",
+        client_name: "partner",
+        expires_in_seconds: 7200,
+        secret_token: "must-never-render",
+      },
+    })] }),
     section({ kind: "gates", state: "ok", count: 1, items: [item({
       key: "gate:1", title: "See #tasks/guessed-from-text", context: "Login rewrite", href: "#tasks/task-1",
       facts: { step: "s2", questions: 1, token: "super-secret-token" },
@@ -236,7 +249,7 @@ describe("Work attention links and actions", () => {
     section({ kind: "ledger", state: "ok", count: 1, items: [item({
       key: "ledger:9", title: "Nested task page", href: "#tasks/task-1/steps",
     })] }),
-  ], 6);
+  ], 7);
 
   it("keeps server hrefs, rewrites only a bare task link, and exposes no write action", async () => {
     const call = vi.spyOn(v1, "callV1");
@@ -252,6 +265,11 @@ describe("Work attention links and actions", () => {
     expect(host.textContent).toContain("Login rewrite");
     expect(host.textContent).toContain("s2");
     expect(host.textContent).toContain("1 个未回答的问题");
+    expect(host.textContent).toContain("API 客户端待确认请求");
+    expect(host.textContent).toContain("cr-000000000000000000000001");
+    expect(host.textContent).toContain("project_knowledge.add");
+    expect(host.textContent).toContain("2 小时后过期");
+    expect(host.textContent).not.toContain("must-never-render");
     expect(host.textContent).not.toContain("super-secret-token");
     expect(host.textContent).not.toContain("hidden-pass");
     expect(host.innerHTML).not.toContain('{"token"');

@@ -12279,7 +12279,19 @@ separate tokens and is not exported to API clients. No unversioned operator rout
   `pending_operator` sees an unknown status and stops; nothing was applied. Residual risk: a process running as the
   same system user can read the operator token and confirm as the operator; this flow does not defend against that.
   Only operations that stay inside Looper's own state may carry the rule, because a stored request runs without the
-  outbound review (`tests/test_client_confirm_catalog.py`). No real operation carries it yet.
+  outbound review (`tests/test_client_confirm_catalog.py`). The 19 marked `AWAIT_REQUEST` operations cover the eight
+  prompt/configuration areas: project background (`project_admin.create`, `project_admin.update` with `background`),
+  Agent Profile custom prompt (`profiles.update`, `agent_profiles.update` with `custom_prompt`), project skills
+  (`project_skills.{add,update,delete}`), scenario Managers and templates (`managers.{create,update}`,
+  `manager_templates.put`), task requirement edits (`tasks.requirement_update`, `tasks.configure` and `task_update`
+  with `requirement`), project knowledge (`project_knowledge.{add,update,confirm_draft}`), and global role prompts
+  (`roles.reset_prompt`, `roles.update` with `system_prompt`, `agent_settings.update_role` with `harness_prompt`).
+  Strictly `operator_only` operations (credentials, client management, chat bindings, config transfer, system check,
+  security switches), `NEVER` operations and any call carrying a `NEVER` field (`client_policy.POLICY`) are still
+  refused 403 immediately and re-checked at `client_requests.confirm` readmission. Pending requests surface in
+  `attention.summary` (`client_requests` section, omitted when empty, non-ackable, excluded from `idle_checks`),
+  `/todo`, the status card and Work workbench's `WorkAttention` sidebar, and disappear once confirmed, declined,
+  expired or revoked. `loopercli` renders `202 pending_operator` with the request id and exits with `EXIT_CONFIRM`.
 - **Credentials are the operator's.** `auth.set_password`, `auth.clear_password` and `auth.sign_out_everywhere`
   accept only an operator token, cookie or password session; a client token gets 403 `forbidden`, without any
   credential change. API client

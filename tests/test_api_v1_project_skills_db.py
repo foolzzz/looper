@@ -172,8 +172,8 @@ def test_delete_removes_current_cross_project_installs_for_the_operator_and_is_r
         await catalog.install({"item_id": skill_id, "scope": "project", "project_id": later["id"]})
         before = await library.list_installs()
         async with _api(tmp_path, pool) as call:
-            status, refused = await call("delete", {"project_id": owner["id"], "skill_id": skill_id}, client=True)
-            assert status == 403 and refused["error"]["code"] == "forbidden"
+            status, pending = await call("delete", {"project_id": owner["id"], "skill_id": skill_id}, client=True)
+            assert status == 202 and pending["status"] == "pending_operator", pending
             assert await library.list_installs() == before and await library.get_item(skill_id)
             status, done = await call("delete", {"project_id": owner["id"], "skill_id": skill_id})
             assert status == 200 and done["result"]["deleted"] == skill_id and done["result"]["owned_count"] == 0
