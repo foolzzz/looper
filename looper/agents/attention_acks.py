@@ -28,12 +28,14 @@ ACKABLE = ("schedules", "logins", "intents", "ledger", "deliveries", "reminders"
 NOT_ACKABLE = {
     "gates": "answer the gate (gates.answer, or /gate N <answer> in a chat)",
     "confirmations": "confirm or cancel the operation in the chat that asked (no operation; it expires in 10 minutes)",
+    "client_requests": "confirm or decline the API client request (client_requests.confirm or client_requests.decline)",
     "cost": "decide the spend hold (cost_holds.decide)",
     "failure_holds": "release or stop the held task (tasks.hold_release, or stop the task)",
     "task_manager_refs": "mark the report handled (tasks.task_manager_ref_report_resolve)",
     "host_holds": "release the held heavy run (host_admission.release)",
 }
-_PREFIX_KIND = {"gate": "gates", "confirmation": "confirmations", "cost": "cost", "failure": "failure_holds",
+_PREFIX_KIND = {"gate": "gates", "confirmation": "confirmations", "client_request": "client_requests",
+                "cost": "cost", "failure": "failure_holds",
                 "network_pause": "failure_holds", "tm_refs": "task_manager_refs"}
 # How long an acknowledgement covers an item that still fails, or a schedule's notices, before the next failure shows.
 COVER = timedelta(hours=24)
