@@ -357,18 +357,19 @@ def test_requirement_refusal_never_changes_task_or_history(tmp_path, monkeypatch
     run_db(run, monkeypatch, timeout=20)
 
 
-def test_client_requirement_edit_is_refused_and_audited(tmp_path, monkeypatch):
+def test_client_requirement_edit_waits_for_operator_and_is_audited(tmp_path, monkeypatch):
     async def run(pool):
         await _task(pool, "init")
         client, token = await api_clients.create("editor", pool=pool)
         async with _controls(tmp_path) as (_, bus, post):
             status, answer = await post("/api/v1/tasks/requirement_update",
                                        {"task_id": "task-a", "requirement": "Build v2"}, token=token)
-            assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}
+            assert status == 202 and answer["status"] == "pending_operator" and answer["request_id"].startswith("cr-")
             assert await task_changes.requirement_versions("task-a", pool=pool) == []
             assert (await tasks.get_task("task-a", pool=pool))["requirement"] == "build calc"
-            rows = await pool.fetch("SELECT client_id, status FROM manager_actions")
-            assert [(r["client_id"], r["status"]) for r in rows] == [(client["id"], "error")]
+            rows = await pool.fetch("SELECT client_id, status, confirmation_id FROM manager_actions")
+            assert [(r["client_id"], r["status"], r["confirmation_id"]) for r in rows] == [
+                (client["id"], "needs_confirmation", answer["request_id"])]
             assert _messages(bus) == []
     run_db(run, monkeypatch, timeout=20)
 

@@ -139,7 +139,11 @@ def test_client_cannot_unset_or_restore_an_inherited_variable(tmp_path, monkeypa
 @pytest.mark.parametrize("operation", LAYERS)
 def test_client_resending_the_stored_env_or_changing_other_fields_is_refused_too(tmp_path, monkeypatch, operation):
     async def run(pool):
+        from tests.test_api_v1_auth import CLIENT
+
         project_id = await _seed(pool)
+        await pool.execute("INSERT INTO api_clients (id, name, token_sha256) VALUES ($1, $2, $3) "
+                           "ON CONFLICT (id) DO NOTHING", CLIENT["id"], CLIENT["name"], "h" * 64)
         await _write_layer(operation, project_id, STORED)
         before = await _state(pool)
         async with _configured(tmp_path) as server:
@@ -147,10 +151,13 @@ def test_client_resending_the_stored_env_or_changing_other_fields_is_refused_too
             for values in ({"env": STORED, "harness_prompt": "Example"}, {"env": STORED}):
                 status, answer = await _post(server, LAYERS[operation][0], _body(operation, project_id, values))
                 assert status == 403 and answer["error"] == {"code": "forbidden", "message": LAYER_MESSAGE}, answer
-            # A call without env waits for the operator (refused for a client).
+            # Without env: update_role with harness_prompt waits for operator confirmation; other layers stay refused.
             status, answer = await _post(server, LAYERS[operation][0],
                                          _body(operation, project_id, {"harness_prompt": "Example"}))
-            assert status == 403 and answer["error"] == {"code": "forbidden", "message": AWAIT_MESSAGE}, answer
+            if operation == "agent_settings.update_role":
+                assert status == 202 and answer["status"] == "pending_operator", answer
+            else:
+                assert status == 403 and answer["error"] == {"code": "forbidden", "message": AWAIT_MESSAGE}, answer
             assert await _state(pool) == before
     run_db(run, monkeypatch, timeout=30)
 

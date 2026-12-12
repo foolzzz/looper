@@ -499,6 +499,15 @@ async def _confirming_profile(call: Call) -> str | None:
     """What deleting an Agent Profile does, or changing its custom prompt after outside content, for the user to
     confirm; None for the other calls."""
     if call.arguments["action"] in ("create", "update"):
+        if call.arguments["action"] == "update" and call.turn.client_id:
+            from ..acp_guards import AcpSelectionError, refuse_type
+
+            _required(call.arguments, "update", "profile")
+            profile = _profile(await _registry(call), call.arguments["profile"])
+            try:
+                refuse_type(profile["runtime_type"], "looper_agent_profiles")
+            except AcpSelectionError as exc:
+                raise OpError(ErrorCode.FORBIDDEN, str(exc)) from None
         return await _changing_custom_prompt(call)
     if call.arguments["action"] != "delete":
         return None

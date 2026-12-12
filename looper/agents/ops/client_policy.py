@@ -293,10 +293,12 @@ def _without_noop_start(operation_id: str, arguments: Mapping[str, Any]) -> Mapp
     return arguments
 
 
-async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool) -> str | None:
+async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, write: bool,
+                  allow_request: bool = False) -> str | None:
     """The refusal message for an API client's call of ``operation_id``; None when it may make it. ``write`` is the
     call's class from its typed declaration (``writes``, or a tool's ``risk_of``). Reads pass, except ``NEVER``
-    ones."""
+    ones. When ``allow_request`` is True (a call whose ``ClientConfirmRule`` stores it as a pending request for the
+    operator), an ``AWAIT_REQUEST`` call that carries no ``NEVER`` field passes through to ``ClientOps``."""
     rule = POLICY.get(operation_id)
     if rule is not None and rule.what is not None:  # a NEVER operation, read or write
         return never_message(rule.what)
@@ -305,8 +307,10 @@ async def refusal(operation_id: str, arguments: Any, *, client_id: str | None, w
     arguments = arguments if isinstance(arguments, Mapping) else {}
     if (what := never_field(operation_id, arguments)) is not None:  # refused whole, whatever else it carries
         return never_message(what)
-    if rule is None or rule.kind is Class.AWAIT_REQUEST:
+    if rule is None:
         return MESSAGE
+    if rule.kind is Class.AWAIT_REQUEST:
+        return None if allow_request else MESSAGE
     arguments = _without_noop_start(operation_id, arguments)  # start=false on a creation is a no-op
     if rule.fields is not None and not set(arguments) <= rule.fields:
         return MESSAGE

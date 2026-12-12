@@ -19,7 +19,7 @@ keeps the audit trail. The MCP tool list is generated from the catalog.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -276,27 +276,35 @@ def _carries(value: Any, field: str) -> bool:
 @dataclass(frozen=True)
 class ClientConfirmRule:
     """``who`` confirms; ``fields`` empty means every call, else only a call that carries one of the fields at any
-    depth of its arguments."""
+    depth of its arguments. ``actions`` empty means every action, else only those ``action`` values on a multi-action
+    tool."""
 
     who: ClientConfirm = ClientConfirm.SELF
     fields: frozenset[str] = frozenset()
+    actions: frozenset[str] = frozenset()
 
     def applies(self, arguments: Any) -> bool:
         """Whether a client's call with these arguments waits for the operator."""
-        return self.who is ClientConfirm.OPERATOR and (
-            not self.fields or any(_carries(arguments, field) for field in self.fields))
+        if self.who is not ClientConfirm.OPERATOR:
+            return False
+        if self.actions and (not isinstance(arguments, Mapping) or arguments.get("action") not in self.actions):
+            return False
+        return not self.fields or any(_carries(arguments, field) for field in self.fields)
 
 
 SELF = ClientConfirmRule()
 
 
-def OPERATOR(*fields: str) -> ClientConfirmRule:  # noqa: N802 (reads as a declaration: ``client_confirm=OPERATOR("x")``)
-    return ClientConfirmRule(ClientConfirm.OPERATOR, frozenset(fields))
+def OPERATOR(*fields: str, actions: Collection[str] = ()) -> ClientConfirmRule:  # noqa: N802 (reads as a declaration: ``client_confirm=OPERATOR("x")``)
+    return ClientConfirmRule(ClientConfirm.OPERATOR, frozenset(fields), frozenset(actions))
 
 
 # A tool's rule, by tool name. It is not a ``Tool`` field: an upgrade reads ``Tool``'s declaration from its target
 # byte for byte (``looper/_component_probe.py``). A domain operation declares its own (``Operation.client_confirm``).
-TOOL_CLIENT_CONFIRM: dict[str, ClientConfirmRule] = {}
+TOOL_CLIENT_CONFIRM: dict[str, ClientConfirmRule] = {
+    "looper_task_update": OPERATOR("requirement"),
+    "looper_agent_profiles": OPERATOR("custom_prompt", actions=("update",)),
+}
 
 
 @dataclass(frozen=True)

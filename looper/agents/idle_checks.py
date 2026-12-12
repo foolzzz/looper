@@ -229,6 +229,7 @@ def _intent_waited(item: Mapping[str, Any], now: datetime) -> bool:
 RULES: dict[str, SectionRule | None] = {
     "gates": None,  # a gate has its own reminder (24 h by default)
     "confirmations": None,  # void after ten minutes: not there after thirty idle ones
+    "client_requests": None,  # untrusted API client requests stay in the operator summary, never model-visible idle context
     "schedules": SectionRule(
         lambda item, now: True,  # the summary's own rule: failures in a row, or an alert
         # ``last_ok_at``, not ``last_success_at``: a gate that found nothing to do ends a streak and writes the

@@ -399,7 +399,11 @@ def test_dashboard_domains_refuse_client_selection_of_acp(monkeypatch, tmp_path,
         async with v1_api(tmp_path, pool) as call:
             status, answer = await call(operation, body, client=True)
             assert status == 403 and answer["error"]["code"] == "forbidden", answer
-            assert answer["error"]["message"] == CLIENT_REFUSAL
+            if entry == "profile_update":
+                assert "operator" in answer["error"]["message"].lower()
+                assert await pool.fetchval("SELECT count(*) FROM client_confirm_requests") == 0
+            else:
+                assert answer["error"]["message"] == CLIENT_REFUSAL
             # The policy refuses a client's Profile change whatever it selects, so a regular one is refused too.
             if entry == "profile_create":
                 normal = {"name": "Client regular", "runtime_id": "rt-claude-code", "model_id": builtin_model}

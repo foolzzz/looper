@@ -10,6 +10,8 @@ The sections, in this order (``KINDS``):
 - ``gates``: user gates waiting for the operator's answer (``gate_service.list_gates``, ``waiting_on=user``);
 - ``confirmations``: a Manager's operation waiting for the operator's word in a chat
   (``card_actions.pending_confirmations``: durable card rows while cards are on, otherwise Manager memory);
+- ``client_requests``: pending API client requests waiting for the operator's confirmation
+  (``db.client_requests.pending_summary``), left out when empty;
 - ``schedules``: failing schedules, as the dashboard's Schedules card lists them (``db.schedules.failing``);
 - ``logins``: a runtime login an Agent Profile uses, or the Claude Code CLI or login, failing, as the HTTP server's
   status checks report them now (``use_status_checks``);
@@ -45,10 +47,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..db import attention as store, attention_acks as db_acks, ledger as db_ledger, schedules as db_schedules, tasks as db_tasks
+from ..db import attention as store, attention_acks as db_acks, client_requests as db_client_requests, ledger as db_ledger, schedules as db_schedules, tasks as db_tasks
 from ..db import system_settings as db_settings
 from ..db import reminders as db_reminders
-from . import attention_acks, card_actions, gate_routing, gate_service, leads_model, operator_identity
+from . import attention_acks, card_actions, client_requests, gate_routing, gate_service, leads_model, operator_identity
 from .message import MessageEnvelope, is_lark, parse_channel_id
 from .log_redaction import redact_diagnostic
 from .ops import OpError
@@ -57,7 +59,7 @@ logger = logging.getLogger(__name__)
 
 ENABLED_KEY = "attention.enabled"
 DEFAULT_ENABLED = True
-KINDS = ("gates", "confirmations", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
+KINDS = ("gates", "confirmations", "client_requests", "schedules", "logins", "intents", "ledger", "deliveries", "cost", "failure_holds", "reminders", "vault_commits", "task_manager_refs", "host_holds")
 SHOWN = 20
 READ_MAX = attention_acks.READ_MAX  # items read before the acknowledged ones are split off
 DELIVERY_WINDOW = timedelta(hours=72)
@@ -163,6 +165,27 @@ async def _confirmations(managers: Any) -> Read:
     if items is None:
         return NotRead.UNKNOWN
     return items[:SHOWN], len(items)
+
+
+def _client_request_item(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    """One pending API client confirm request, rendered through the single untrusted-input renderer."""
+    title = client_requests.render(row)[0]
+    client_name = client_requests.one_line(row["client_name"])
+    expires_at = row["expires_at"]
+    expires_in = max(0, int((expires_at - now).total_seconds())) if isinstance(expires_at, datetime) else 0
+    return _item(
+        f"client_request:{row['id']}", title, context=client_name, since=row["created_at"], href=None,
+        ref=row["id"], operation=row["operation_id"], client_name=client_name,
+        expires_at=expires_at, expires_in_seconds=expires_in,
+    )
+
+
+async def _client_requests(_: Any) -> Read:
+    rows, total = await db_client_requests.pending_summary(limit=SHOWN)
+    if not total:
+        return NotRead.OFF
+    now = datetime.now(timezone.utc)
+    return [_client_request_item(row, now) for row in rows], total
 
 
 def _chat_href(manager_id: str, conversation: str | None) -> str:
@@ -444,6 +467,11 @@ async def _earliest_confirmations(managers: Any) -> dict[str, Any] | None:
     return _oldest(items) if items is not None else None
 
 
+async def _earliest_client_requests(_: Any) -> dict[str, Any] | None:
+    row = await db_client_requests.earliest_pending()
+    return None if row is None else _client_request_item(row, datetime.now(timezone.utc))
+
+
 async def _earliest_schedules(_: Any) -> dict[str, Any] | None:
     return _oldest(_schedule_items(await db_schedules.failing()))
 
@@ -528,11 +556,13 @@ async def _earliest_host_holds(_: Any) -> dict[str, Any] | None:
     return _oldest(read[0]) if isinstance(read, tuple) else None
 
 
-_READERS = {"gates": _gates, "confirmations": _confirmations, "schedules": _schedules, "logins": _logins,
+_READERS = {"gates": _gates, "confirmations": _confirmations, "client_requests": _client_requests,
+            "schedules": _schedules, "logins": _logins,
             "intents": _intents, "ledger": _ledger, "deliveries": _deliveries, "cost": _cost,
             "failure_holds": _failure_holds, "reminders": _reminders, "vault_commits": _vault_commits,
             "task_manager_refs": _task_manager_refs, "host_holds": _host_holds}
-_EARLIEST = {"gates": _earliest_gates, "confirmations": _earliest_confirmations, "schedules": _earliest_schedules,
+_EARLIEST = {"gates": _earliest_gates, "confirmations": _earliest_confirmations,
+             "client_requests": _earliest_client_requests, "schedules": _earliest_schedules,
              "logins": _earliest_logins, "intents": _earliest_intents, "ledger": _earliest_ledger,
              "deliveries": _earliest_deliveries, "cost": _earliest_cost,
              "failure_holds": _earliest_failure_holds, "reminders": _earliest_reminders,
@@ -627,7 +657,8 @@ _ACK_COMMAND = re.compile(r"^/todo(?:@\w+)?\s+知道了\s+(\S.*)$", re.IGNORECAS
 _UNDO_COMMAND = re.compile(r"^/todo(?:@\w+)?\s+撤销$", re.IGNORECASE)
 FORBIDDEN = "「需要你处理」只给你本人看：在你和机器人的私聊或控制台里发 /todo。"
 NOTHING = "现在没有需要你处理的事。"
-_TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的操作", "schedules": "失败的定时任务",
+_TITLES = {"gates": "等你回复的关卡", "confirmations": "等你确认的操作",
+           "client_requests": "API 客户端待确认请求", "schedules": "失败的定时任务",
            "logins": "登录失效", "intents": "待处理的意图", "ledger": "账本里等你的事",
            "deliveries": "可能没送到的消息", "cost": "花费等你决定",
            "failure_holds": "运行失败等你处理", "reminders": "未确认送达的提醒", "vault_commits": "知识库提交受阻",
@@ -647,6 +678,7 @@ _DELIVERY_SOURCES = {"subscription": "订阅推送", "intent": "意图消息", "
                      "answer_send": "回复投递", "result_file": "结果文件投递"}
 _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
           "confirmations": "在提问的那个聊天里回复「确认」，或回复别的放弃。",
+          "client_requests": "用 loopercli client-requests list 查看详情，loopercli client-requests confirm --request-id {ref} 确认，或 decline 拒绝。",
           "cost": "回复「继续 {ref} <新上限美元>」提高上限并继续，或「停 {ref}」。",
           "intents": "回复「建 {ref}」建任务，「驳回 {ref}」驳回。",
           "reminders": "回复「取消提醒 {ref}」移除此项；重新安排时取消旧提醒，再设置新提醒。",
@@ -692,6 +724,11 @@ def _line(kind: str, item: Mapping[str, Any], now: datetime) -> str:
     if kind == "confirmations":
         where = _CHANNELS.get(facts["channel"] or "", facts["channel"] or "聊天")
         return f"- {title}（{where}，{max(1, facts['expires_in_seconds'] // 60)} 分钟内有效）"
+    if kind == "client_requests":
+        remaining = max(1, int(facts.get("expires_in_seconds") or 0) // 60)
+        hours, mins = divmod(remaining, 60)
+        ttl = f"{hours} 小时 {mins} 分钟" if hours and mins else (f"{hours} 小时" if hours else f"{mins} 分钟")
+        return f"- {item['ref']} {title}（{ttl}内有效）"
     if kind == "schedules":
         alerts = "、".join(_ALERTS[name] for name in facts["alerts"])
         failures = f"连续失败 {facts['failures']} 次" if facts["failures"] else ""

@@ -10,7 +10,7 @@ from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _
 from ..model_uses import Incompatibility
 from ..turn_request_cap import MAX_TURNS_LIMIT
 from ..task_manager_runtime import NO_SANDBOX_NOTICE_REASON
-from ..ops import ErrorCode, OpError
+from ..ops import OPERATOR, SELF, ErrorCode, OpError
 from ..ops.config import answered
 from ..ops.settings import _Place, _checked, _layers, _raises_a_cap, _shown_value, LIMIT_NOTE
 
@@ -113,9 +113,9 @@ RESULTS = {"settings.set": _object({
 }, ["layer", "changes", "effective"], closed=True)}
 
 
-def _operation(name, description, request, result, risk="read", confirms=False):
+def _operation(name, description, request, result, risk="read", confirms=False, *, client_confirm=SELF):
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), description, description,
-                     request, result, risk=risk, confirms=confirms)
+                     request, result, risk=risk, confirms=confirms, client_confirm=client_confirm)
 
 
 OPERATIONS = (
@@ -123,15 +123,17 @@ OPERATIONS = (
                _object({"configs": _array(ROLE_CONFIG)}, closed=True)),
     _operation("roles.get", "Read a global role configuration.", _object({"role": ROLE}, closed=True), ROLE_CONFIG),
     _operation("roles.update", "Patch a global role configuration.",
-               _object({"role": ROLE, "fields": ROLE_CONFIG_PATCH}, closed=True), ROLE_CONFIG, "write"),
+               _object({"role": ROLE, "fields": ROLE_CONFIG_PATCH}, closed=True), ROLE_CONFIG, "write",
+               client_confirm=OPERATOR("system_prompt")),
     _operation("roles.reset_prompt", "Reset a role's prompt to its recommended default.",
-               _object({"role": ROLE}, closed=True), ROLE_CONFIG, "write"),
+               _object({"role": ROLE}, closed=True), ROLE_CONFIG, "write", client_confirm=OPERATOR()),
     _operation("agent_settings.get", "Read shared defaults and every global role's effective settings.",
                _object({}, closed=True), AGENT_SETTINGS),
     _operation("agent_settings.update_system", "Update the shared defaults every role inherits.",
                _object({"values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "high", True),
     _operation("agent_settings.update_role", "Update a global role's inherited settings.",
-               _object({"role": GLOBAL_ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True),
+               _object({"role": GLOBAL_ROLE, "values": LAYER_UPDATE}, closed=True), AGENT_SETTINGS, "write", True,
+               client_confirm=OPERATOR("harness_prompt")),
 )
 
 

@@ -3,7 +3,7 @@
 from .. import catalog, project_skills, skill_lifecycle, skill_proposals, skill_usage, skill_versions
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _INT, _BOOL
-from ..ops import ErrorCode, OpError
+from ..ops import OPERATOR, SELF, ErrorCode, OpError
 from ..ops.service import _plain
 from .catalog import PROJECT_INSTALLS, _answer as catalog_answer, _enum
 
@@ -19,13 +19,14 @@ _IDS = {"project_id": _STR, "skill_id": _STR}
 _CHANGE = _object({**PROJECT_INSTALLS["properties"], "skill": PROJECT_SKILL})
 
 
-def _op(action, request, result, risk):
+def _op(action, request, result, risk, *, client_confirm=SELF):
     name = f"project_skills.{action}"
     description = f"{action.capitalize()} a project-owned skill."
     if action == "delete":
         description += " Removes its installations in every project; client tokens require session confirmation."
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), description, description,
-                     request, result, risk=risk, confirms=risk == "high", level=ActionLevel.INSIDE)
+                     request, result, risk=risk, confirms=risk == "high", level=ActionLevel.INSIDE,
+                     client_confirm=client_confirm)
 
 
 _VERSIONS_SUMMARY = "List one project skill's versions, and the difference between two of them."
@@ -110,12 +111,12 @@ _EVENT = _object({"action": _STR, "actor_kind": _STR, "via": _STR, "content_sha2
 OPERATIONS = (
     _op("add", _object({"project_id": _STR, "skill": _object({**_FIELDS, "enabled": _BOOL},
                                                           list(_FIELDS), closed=True)}, closed=True),
-        _CHANGE, "write"),
+        _CHANGE, "write", client_confirm=OPERATOR()),
     _op("get", _object(_IDS, closed=True), _object({"skill": PROJECT_SKILL, "content": _STR}), "read"),
     _op("update", _object({**_IDS, "fields": {**_object(_FIELDS, [], closed=True), "minProperties": 1}},
-                           closed=True), _CHANGE, "write"),
+                           closed=True), _CHANGE, "write", client_confirm=OPERATOR()),
     _op("delete", _object(_IDS, closed=True),
-        _object({**PROJECT_INSTALLS["properties"], "deleted": _STR}), "high"),
+        _object({**PROJECT_INSTALLS["properties"], "deleted": _STR}), "high", client_confirm=OPERATOR()),
     Operation(
         "project_skills.rollback", "POST", "/api/v1/project_skills/rollback", _ROLLBACK_SUMMARY,
         _ROLLBACK_SUMMARY + " The new version keeps that content and hash. Returns the projects that install the skill.",

@@ -103,6 +103,29 @@ async def listing(*, state: str | None = None, limit: int = 50, pool: asyncpg.Po
     return [_row(r) for r in rows]  # type: ignore[misc]
 
 
+async def pending_summary(*, limit: int = 20, pool: asyncpg.Pool | None = None
+                          ) -> tuple[list[dict[str, Any]], int]:
+    """Pending requests newest first (up to ``limit``) and their total count, after settling expiry and revocation."""
+    pool = pool or get_pool()
+    await settle(pool=pool)
+    total = int(await pool.fetchval("SELECT count(*) FROM client_confirm_requests WHERE state = 'pending'") or 0)
+    if not total:
+        return [], 0
+    rows = await pool.fetch(
+        f"SELECT {_COLUMNS} FROM client_confirm_requests WHERE state = 'pending' "
+        "ORDER BY created_at DESC, id DESC LIMIT $1", limit)
+    return [_row(r) for r in rows], total  # type: ignore[misc]
+
+
+async def earliest_pending(*, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
+    """Oldest pending request, after settling expiry and revocation."""
+    pool = pool or get_pool()
+    await settle(pool=pool)
+    return _row(await pool.fetchrow(
+        f"SELECT {_COLUMNS} FROM client_confirm_requests WHERE state = 'pending' "
+        "ORDER BY created_at ASC, id ASC LIMIT 1"))
+
+
 async def claim(request_id: str, *, pool: asyncpg.Pool | None = None) -> dict[str, Any] | None:
     """The operator's claim: ``pending`` to ``applying`` in one conditional UPDATE, only while it has not expired and
     its client is not revoked. The row of the one caller that wins; None for every other (none, concurrent, decided,

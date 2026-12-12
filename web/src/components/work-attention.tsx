@@ -21,6 +21,7 @@ const TITLES: Record<AttentionKind, string> = {
   failure_holds: "运行失败等你处理",
   gates: "等待你回答的关卡",
   confirmations: "待确认的操作",
+  client_requests: "API 客户端待确认请求",
   schedules: "失败的定时任务",
   logins: "登录异常",
   intents: "意图",
@@ -72,6 +73,11 @@ function details(kind: AttentionKind, item: AttentionItem): { line: string; badg
       const minutes = Math.max(1, Math.floor(count(facts.expires_in_seconds) / 60));
       return { line: parts(context, `来自 ${channelLabel(text(facts.channel)) || "对话"}`, `${minutes} 分钟后过期`),
         badges: [] };
+    }
+    case "client_requests": {
+      const minutes = Math.max(1, Math.floor(count(facts.expires_in_seconds) / 60));
+      const ttl = minutes >= 60 ? `${Math.floor(minutes / 60)} 小时后过期` : `${minutes} 分钟后过期`;
+      return { line: parts(ref, context, text(facts.operation), ttl), badges: [] };
     }
     case "schedules": {
       const failures = count(facts.failures);

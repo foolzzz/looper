@@ -78,8 +78,8 @@ def test_real_crud_reads_back_changes_and_deletes_for_operator_and_is_refused_fo
             status, answer = await call("project_admin.create", {"name": "Example", "description": "Description",
                 "work_dir": "/srv/example", "background": "Background"}, client=client)
             if client:
-                assert status == 403 and answer["error"] == {"code": "forbidden", "message": CLIENT_REFUSAL}, answer
-                assert "confirmation_id" not in answer
+                assert status == 202 and answer["status"] == "pending_operator", answer
+                assert answer["request_id"].startswith("cr-") and "confirmation_id" not in answer
                 assert await pool.fetchval("SELECT count(*) FROM projects WHERE name = 'Example'") == 0
                 return
             assert status == 200, answer

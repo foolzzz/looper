@@ -954,16 +954,27 @@ class AgentHTTPServer:
             return {}
 
         # An API client's write is refused here unless ``client_policy`` allows it: before an upload's body is read,
-        # and before any operation (domain, tool, online or hand) validates, asks or runs.
-        policy = (await client_policy.refusal(
-            operation.operation_id, {} if upload is not None else self._v1_body(body),
-            client_id=principal.client_id, write=client_policy.writes(operation))
-            if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
+        # and before any operation (domain, tool, online or hand) validates, asks or runs. An ``AWAIT_REQUEST`` call
+        # that carries no ``NEVER`` field and matches its ``ClientConfirmRule`` passes through to ``ClientOps`` so it
+        # is stored as a pending request for the operator rather than refused outright. Operator-only operations are
+        # refused below without ever parsing their body.
+        raw_body: dict[str, Any] | None = None
+        policy: str | None = None
+        if principal.kind != "operator" and operation is not None and not operation.operator_only:
+            raw_body = {} if upload is not None else self._v1_body(body)
+            request_args = ({**raw_body, "action": operation.action}
+                            if isinstance(raw_body, Mapping) and operation.action else raw_body)
+            allow_request = (upload is None and isinstance(raw_body, Mapping)
+                             and operation.client_confirm.applies(request_args))
+            policy = await client_policy.refusal(
+                operation.operation_id, raw_body,
+                client_id=principal.client_id, write=client_policy.writes(operation),
+                allow_request=allow_request)
         if policy is not None:
             log_refusal(logger, operation, principal, "forbidden")
             if self._client_ops is not None:  # the action trail keeps the refused call, by name only
                 await self._client_ops.refused(principal, headers.get("x-looper-session") or DEFAULT_SESSION,
-                                               operation.operation_id, self._v1_body(body) if upload is None else {},
+                                               operation.operation_id, raw_body if upload is None else {},
                                                operation.risk)
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
         elif operation is not None and operation.operator_only and principal.kind != "operator":
@@ -983,7 +994,7 @@ class AgentHTTPServer:
             status, answer = await self._v1_online(operation, headers, body, principal, json_export=export_json)
         else:
             status, answer = await self._answer_v1(method, path, operation, headers, body, principal)
-        outcome = (answer["status"] if answer.get("status") in ("ok", "needs_confirmation")
+        outcome = (answer["status"] if answer.get("status") in ("ok", "needs_confirmation", "pending_operator")
                    else f"error:{answer['error']['code']}" if "error" in answer else status)
         if json_started:
             return outcome  # A failed export stays visibly truncated; never send a second response.
@@ -1187,7 +1198,7 @@ class AgentHTTPServer:
         invoke = self._domain_invoke(operation, headers, principal)
         # The operations whose confirmed run is bound to what their impact read (``call.confirmation``).
         bound = operation.operation_id in ("manager_chat_bindings.put", "managers.update", "installs.create",
-                                           "installs.update", "dsh_plugins.register")
+                                           "installs.update", "dsh_plugins.register", "project_admin.update")
 
         async def run(call: Call) -> dict[str, Any]:
             if bound:

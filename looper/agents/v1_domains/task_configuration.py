@@ -4,6 +4,7 @@ from .. import projects
 from ..agent_settings import CONCURRENCY_MAX, TASK_LIMIT_ROLES
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL, _OBJ
 from ..message import TASK_ROUTER_ADDRESS, MessageEnvelope, MessageType, RestartMode
+from ..ops import OPERATOR, SELF
 from ..ops.config import answered
 
 ORDER = 3
@@ -30,16 +31,17 @@ RESULTS = {"concurrency": _object({"task_id": _STR, "changes": _array(_object({
     "default": _VALUE})), "note": _STR})}
 
 
-def _operation(action, description, request, result, *, risk="write"):
+def _operation(action, description, request, result, *, risk="write", client_confirm=SELF):
     return Operation(f"tasks.{action}", "POST", f"/api/v1/tasks/{action}", description, description,
-                     request, result, risk=risk, confirms=risk == "high")
+                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm)
 
 
 OPERATIONS = (
     _operation("configure", "Edit an unstarted task's configuration.",
                _object({"task_id": _ID, "requirement": _STR, "work_dir": _STR, "config": _OBJ},
                        ["task_id"], closed=True),
-               _object({"task_id": _STR, "requirement": _STR, "work_dir": _STR, "status": _STR, "config": _OBJ})),
+               _object({"task_id": _STR, "requirement": _STR, "work_dir": _STR, "status": _STR, "config": _OBJ}),
+               client_confirm=OPERATOR("requirement")),
     _operation("move", "Move a task to another project, including its live placement.",
                _object({"task_id": _ID, "project_id": _ID}, closed=True),
                _object({"task_id": _STR, "project_id": _STR, "project_name": _STR})),

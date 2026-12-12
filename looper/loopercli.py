@@ -390,6 +390,14 @@ def render(answer: Mapping[str, Any], session: str | None = None) -> None:
         print(f"{answer.get('impact', '')}\n"
               f"Confirm with: loopercli {flag}confirm {answer.get('confirmation_id')}\n"
               f"(expires in {answer.get('expires_in_seconds')} s; same client and session)")
+    elif status == "pending_operator":
+        shown = answer.get("shown")
+        header = "\n".join(str(line) for line in shown) if isinstance(shown, list) and shown else ""
+        if header:
+            print(header)
+        print(f"Pending operator confirmation: {answer.get('request_id')}\n"
+              f"Check status with: loopercli client-requests status --request-id {answer.get('request_id')}\n"
+              f"(expires at {answer.get('expires_at')}; only the operator can confirm)")
     else:
         error = answer.get("error")
         error = error if isinstance(error, dict) else {}
@@ -406,7 +414,7 @@ def finish(status: int, answer: Mapping[str, Any], as_json: bool, session: str |
     kind = answer.get("status")
     if kind == "ok":
         return EXIT_OK
-    return EXIT_CONFIRM if kind == "needs_confirmation" else EXIT_ERROR
+    return EXIT_CONFIRM if kind in ("needs_confirmation", "pending_operator") else EXIT_ERROR
 
 
 # --- the commands ---
