@@ -1,4 +1,4 @@
-"""Operator-only Global Message Routing operations: chat admissions and dry-run routing simulation."""
+"""Operator-only Global Message Routing operations: chat admissions, deterministic routing rules, and dry-run simulation."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ from typing import Any
 
 from ...db import chat_admissions as admissions_storage
 from ...db import chat_bindings as bindings_storage
+from ...db import routing_rules as rules_storage
 from ...db.chat_admissions import (
     AdmissionSenderPolicy,
     AdmitMode,
     ChannelRoutingMode,
 )
 from ...db.connection import get_pool
+from ...db.routing_rules import RoutingRuleAction
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _BOOL, _INT, _NULL_STR, _STR
 from ..channels import chat_routing
@@ -28,6 +30,12 @@ _SENDER_POLICY = {"type": "string", "enum": [p.value for p in AdmissionSenderPol
 _CONFIDENCE = {"type": "number", "minimum": 0.0, "maximum": 1.0}
 _NULL_NUMBER = {"type": ["number", "null"]}
 _RATE_LIMIT = {"type": "integer", "minimum": 1, "maximum": 600}
+_RULE_ACTION = {"type": "string", "enum": [a.value for a in RoutingRuleAction]}
+_NULL_CHANNEL_TYPE = {"type": ["string", "null"], "enum": ["lark", "lark_bot", "telegram", None]}
+_NULL_CHAT_KIND = {"type": ["string", "null"], "enum": ["direct", "group", None]}
+_NULL_TRIGGER_KIND = {"type": ["string", "null"], "enum": ["mention", "ambient", "direct", None]}
+_NULL_SENDER_KIND = {"type": ["string", "null"], "enum": ["operator", "person", "bot", None]}
+_RULE_PRIORITY = {"type": "integer", "minimum": 0, "maximum": 10000}
 
 CHAT_ADMISSION = _object(
     {
@@ -44,11 +52,51 @@ CHAT_ADMISSION = _object(
     closed=True,
 )
 
+ROUTING_RULE = _object(
+    {
+        "id": _ID,
+        "name": _ID,
+        "enabled": _BOOL,
+        "priority": _RULE_PRIORITY,
+        "channel_id": _NULL_STR,
+        "channel_type": _NULL_CHANNEL_TYPE,
+        "chat_id": _NULL_STR,
+        "chat_kind": _NULL_CHAT_KIND,
+        "trigger_kind": _NULL_TRIGGER_KIND,
+        "sender_kind": _NULL_SENDER_KIND,
+        "text_regex": _NULL_STR,
+        "action": _RULE_ACTION,
+        "target_manager_id": _NULL_STR,
+        "pool_manager_ids": _array(_STR),
+        "created_at": _TIME,
+        "updated_at": _TIME,
+    },
+    closed=True,
+)
+
+_RULE_MUTABLE_FIELDS = {
+    "name": {"type": "string", "minLength": 1, "maxLength": 120},
+    "enabled": _BOOL,
+    "priority": _RULE_PRIORITY,
+    "channel_id": _NULL_STR,
+    "channel_type": _NULL_CHANNEL_TYPE,
+    "chat_id": _NULL_STR,
+    "chat_kind": _NULL_CHAT_KIND,
+    "trigger_kind": _NULL_TRIGGER_KIND,
+    "sender_kind": _NULL_SENDER_KIND,
+    "text_regex": {"type": ["string", "null"], "maxLength": 256},
+    "action": _RULE_ACTION,
+    "target_manager_id": _NULL_STR,
+    "pool_manager_ids": {"type": "array", "items": _ID, "maxItems": 20},
+}
+
 SIMULATE_RESULT = _object(
     {
         "action": {"type": "string", "enum": ["route", "ignore"]},
         "manager_id": _NULL_STR,
         "route_layer": _STR,
+        "matched_rule_id": _NULL_STR,
+        "matched_rule_name": _NULL_STR,
         "confidence": _NULL_NUMBER,
         "reason": _STR,
         "r0_eligible_ids": _array(_STR),
@@ -59,7 +107,11 @@ SIMULATE_RESULT = _object(
     closed=True,
 )
 
-SCHEMAS = {"ChatAdmission": CHAT_ADMISSION, "RoutingSimulateResult": SIMULATE_RESULT}
+SCHEMAS = {
+    "ChatAdmission": CHAT_ADMISSION,
+    "RoutingRule": ROUTING_RULE,
+    "RoutingSimulateResult": SIMULATE_RESULT,
+}
 
 
 def _op(name: str, summary: str, request: dict[str, Any], result: dict[str, Any], *, risk: str = "read") -> Operation:
@@ -140,8 +192,56 @@ OPERATIONS = (
         ),
         SIMULATE_RESULT,
     ),
+    _op(
+        "routing_rules.list",
+        "List deterministic R2 global routing rules ordered by (priority ASC, id ASC).",
+        _object({"enabled_only": _BOOL, "channel_id": _ID}, [], closed=True),
+        _object({"rules": _array(ROUTING_RULE)}, closed=True),
+    ),
+    _op(
+        "routing_rules.create",
+        "Create a deterministic R2 global routing rule (route_to, narrow_pool, or ignore).",
+        _object({**_RULE_MUTABLE_FIELDS}, ["name", "action"], closed=True),
+        _object({"rule": ROUTING_RULE}, closed=True),
+        risk="write",
+    ),
+    _op(
+        "routing_rules.update",
+        "Update a deterministic R2 global routing rule.",
+        _object({"rule_id": _ID, "fields": _object({**_RULE_MUTABLE_FIELDS}, [], closed=True)}, closed=True),
+        _object({"rule": ROUTING_RULE}, closed=True),
+        risk="write",
+    ),
+    _op(
+        "routing_rules.delete",
+        "Delete a deterministic R2 global routing rule.",
+        _object({"rule_id": _ID}, closed=True),
+        _object({"rule_id": _ID, "deleted": _BOOL}, closed=True),
+        risk="write",
+    ),
 )
 RESULTS: dict[str, Any] = {}
+
+
+def _rule_view(row: rules_storage.RoutingRule) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "enabled": row["enabled"],
+        "priority": row["priority"],
+        "channel_id": row["channel_id"],
+        "channel_type": row["channel_type"],
+        "chat_id": row["chat_id"],
+        "chat_kind": row["chat_kind"],
+        "trigger_kind": row["trigger_kind"],
+        "sender_kind": row["sender_kind"],
+        "text_regex": row["text_regex"],
+        "action": row["action"].value,
+        "target_manager_id": row["target_manager_id"],
+        "pool_manager_ids": list(row["pool_manager_ids"]),
+        "created_at": row["created_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
+    }
 
 
 def _admission_view(row: admissions_storage.ChatAdmission) -> dict[str, Any]:
@@ -251,6 +351,7 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         )
         admission = await admissions_storage.get_admission(channel_id, chat_id, pool=conn)
         all_managers = await chat_routing.load_all_manager_route_infos(pool=conn)
+        active_rules = await chat_routing.load_active_routing_rules(pool=conn)
 
     # 1. Explicit legacy binding takes precedence (D9) unless unbound.
     if binding is not None:
@@ -283,6 +384,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "action": "route",
             "manager_id": chosen_id,
             "route_layer": layer,
+            "matched_rule_id": None,
+            "matched_rule_name": None,
             "confidence": None,
             "reason": "explicit_binding",
             "r0_eligible_ids": list(pool_ids),
@@ -298,6 +401,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
                 "action": "ignore",
                 "manager_id": None,
                 "route_layer": chat_routing.RouteLayer.SILENT.value,
+                "matched_rule_id": None,
+                "matched_rule_name": None,
                 "confidence": None,
                 "reason": "only_bound_chats",
                 "r0_eligible_ids": [],
@@ -309,6 +414,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "action": "route",
             "manager_id": bot_manager_id,
             "route_layer": chat_routing.RouteLayer.BOT_MANAGER.value,
+            "matched_rule_id": None,
+            "matched_rule_name": None,
             "confidence": None,
             "reason": "legacy_bot",
             "r0_eligible_ids": [bot_manager_id],
@@ -326,6 +433,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "action": "ignore",
             "manager_id": None,
             "route_layer": chat_routing.RouteLayer.SILENT.value,
+            "matched_rule_id": None,
+            "matched_rule_name": None,
             "confidence": None,
             "reason": "admit_mode_off",
             "r0_eligible_ids": [],
@@ -338,6 +447,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "action": "ignore",
             "manager_id": None,
             "route_layer": chat_routing.RouteLayer.SILENT.value,
+            "matched_rule_id": None,
+            "matched_rule_name": None,
             "confidence": None,
             "reason": "ambient_not_admitted" if eff_admit is not AdmitMode.AMBIENT else "bot_sender_ambient_ignored",
             "r0_eligible_ids": [],
@@ -346,7 +457,7 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
         }
 
-    verdict_runner = server._channels.route_with_verdict if (use_llm and server._channels is not None) else None
+    verdict_runner = getattr(server._channels, "route_with_verdict", None) if use_llm else None
 
     async def _managers() -> list[chat_routing.ManagerRouteInfo]:
         return all_managers
@@ -373,8 +484,10 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             else admissions_storage.DEFAULT_AMBIENT_RATE_LIMIT
         ),
         all_managers_loader=_managers,
+        rules=active_rules,
         verdict_runner=verdict_runner,
         ambient_rate_limiter=None,  # Dry-run never consumes live rate-limit tokens.
+        event_recorder=None,  # Dry-run NEVER writes to chat_routing_events.
         emit_log=False,
     )
     info_by_id = {m.id: m for m in all_managers}
@@ -391,6 +504,8 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         "action": outcome.action.value,
         "manager_id": outcome.manager_id,
         "route_layer": outcome.route_layer.value,
+        "matched_rule_id": outcome.matched_rule_id,
+        "matched_rule_name": outcome.matched_rule_name,
         "confidence": outcome.confidence,
         "reason": outcome.reason,
         "r0_eligible_ids": list(outcome.r0_eligible_ids),
@@ -408,13 +523,14 @@ async def run(
     headers: Any,
 ) -> dict[str, Any]:
     name = operation.operation_id
-    if operation.risk in ("write", "high") and server._channels is None:
+    if name in ("channel_chat_admissions.put", "channel_chat_admissions.delete") and server._channels is None:
         raise OpError(ErrorCode.UNAVAILABLE, "live channel routing is not available")
     try:
-        if "channel_id" in arguments:
-            bindings_storage._kind(arguments["channel_id"])
-        if "chat_id" in arguments:
-            bindings_storage._chat_id(arguments["channel_id"], arguments["chat_id"])
+        if name.startswith("channel_chat_admissions.") or name == "routing.simulate":
+            if "channel_id" in arguments:
+                bindings_storage._kind(arguments["channel_id"])
+            if "chat_id" in arguments:
+                bindings_storage._chat_id(arguments["channel_id"], arguments["chat_id"])
         if name == "channel_chat_admissions.list":
             rows = await admissions_storage.list_admissions(arguments.get("channel_id"))
             return {"admissions": [_admission_view(row) for row in rows]}
@@ -442,9 +558,38 @@ async def run(
             return {"channel_id": arguments["channel_id"], "chat_id": arguments["chat_id"], "deleted": deleted}
         if name == "routing.simulate":
             return await _simulate(server, arguments)
+        if name == "routing_rules.list":
+            rows = await rules_storage.list_rules(
+                enabled_only=bool(arguments.get("enabled_only", False)),
+                channel_id=arguments.get("channel_id"),
+            )
+            return {"rules": [_rule_view(row) for row in rows]}
+        if name == "routing_rules.create":
+            created = await rules_storage.create_rule(**arguments)
+            invalidate = getattr(server._channels, "invalidate_routing_rules", None)
+            if callable(invalidate):
+                invalidate()
+            return {"rule": _rule_view(created)}
+        if name == "routing_rules.update":
+            updated = await rules_storage.update_rule(arguments["rule_id"], arguments["fields"])
+            if updated is None:
+                raise OpError(ErrorCode.NOT_FOUND, "routing rule not found")
+            invalidate = getattr(server._channels, "invalidate_routing_rules", None)
+            if callable(invalidate):
+                invalidate()
+            return {"rule": _rule_view(updated)}
+        if name == "routing_rules.delete":
+            deleted = await rules_storage.delete_rule(arguments["rule_id"])
+            if deleted:
+                invalidate = getattr(server._channels, "invalidate_routing_rules", None)
+                if callable(invalidate):
+                    invalidate()
+            return {"rule_id": arguments["rule_id"], "deleted": deleted}
         raise OpError(ErrorCode.NOT_FOUND, f"unknown operation {name!r}")
-    except LookupError:
-        raise OpError(ErrorCode.NOT_FOUND, "channel not found") from None
+    except OpError:
+        raise
+    except LookupError as exc:
+        raise OpError(ErrorCode.NOT_FOUND, str(exc) or "resource not found") from None
     except AllowlistError as exc:
         raise OpError(ErrorCode.INVALID, f"allowed_senders: {exc}") from None
     except ValueError as exc:

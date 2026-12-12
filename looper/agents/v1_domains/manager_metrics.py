@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 
-from ...db import manager_actions, proactive_deliveries
+from ...db import manager_actions, proactive_deliveries, routing_rules
 from ..channels import outbound_metrics
 from ...db.connection import get_pool
 from .. import chat_settings
@@ -34,6 +34,23 @@ _RESIDENTS = _object({"total": _INT, "cap": _INT,
                       "max_wait_s_24h": {"type": "number"}}, closed=True)
 _SCOPES = _object({"turns": _array(_SCOPE_TURN), "refusals": _array(_SCOPE_REFUSAL), "legacy_bindings": _INT,
                    "residents": _RESIDENTS, "since_start": _SINCE}, closed=True)
+_ROUTING_METRICS = _object({
+    "total": _INT,
+    "routed": _INT,
+    "ignored": _INT,
+    "ignore_rate": _NUMBER,
+    "fallback_rate": _NUMBER,
+    "rate_limited_count": _INT,
+    "r0_pruned_total": _INT,
+    "by_layer": _COUNTS,
+    "by_manager": _COUNTS,
+    "r4_calls": _INT,
+    "r4_latency_p50_ms": _NUMBER,
+    "r4_latency_p95_ms": _NUMBER,
+    "r4_error_count": _INT,
+    "r4_error_rate": _NUMBER,
+    "r4_alert": _BOOL,
+}, closed=True)
 SUMMARY = _object({"enabled": _BOOL, "window_days": _INT,
     "outbound": {"oneOf": [_array(_OUTBOUND_ROW), _object({"enabled": {"const": False}}, closed=True)]},
     "actions": _object({"by_category": {"type": "object", "additionalProperties": _COUNTS}}, closed=True),
@@ -42,7 +59,8 @@ SUMMARY = _object({"enabled": _BOOL, "window_days": _INT,
     "empty": _object({"count": _INT, "ratio": _NUMBER}),
     "proactive": _object({"per_day": _array(_object({"date": _STR, "by_source": _COUNTS})),
         "reply_rate": _object({"all": _NUMBER, "by_source": {"type": "object", "additionalProperties": _NUMBER}})}),
-    "scopes": _SCOPES},
+    "scopes": _SCOPES,
+    "routing": _ROUTING_METRICS},
     closed=True)
 SUMMARY["properties"]["work_mode"] = _object({"task_manager_launch_refusals_total": _array(_object({
     "reason": {"enum": ["review_hook_disabled", "cli_unverified",
@@ -113,6 +131,7 @@ async def run(server, operation, arguments, principal, headers):
     result["outbound_started_at"] = server._started_at.isoformat()
     result["outbound_since_start"] = datetime.now(timezone.utc) - server._started_at < timedelta(days=1)
     result["scopes"] = await _scopes(days)
+    result["routing"] = await routing_rules.routing_metrics(days, pool=db)
     from .. import task_conversations_settings, task_manager_denials, task_manager_safety
     if task_conversations_settings.enabled():
         result["work_mode"] = {"task_manager_launch_refusals_total": [

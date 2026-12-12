@@ -116,6 +116,12 @@ def test_a_stop_at_each_preparation_step(name: str, agent_db: Any, monkeypatch: 
             if name == "read_quote":  # only a message that quotes another reads it
                 envelope.payload["quote_ref"] = {"channel_id": "channel-lark", "chat_id": "oc_dm",
                                                  "message_id": "om_in", "kind": "forward"}
+            if name == "cross_manager_handoff":  # only a cross-manager routed message reads handoff context
+                envelope.metadata["handoff_context"] = {
+                    "turns": 2,
+                    "previous_manager_id": "manager-prev",
+                    "bot_manager_id": "manager",
+                }
             handling = asyncio.create_task(manager._handle(envelope))
             await asyncio.wait_for(hold.reached.wait(), 5)
             token = manager.turn_for(envelope.message_id)

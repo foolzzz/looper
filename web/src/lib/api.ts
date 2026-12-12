@@ -5345,6 +5345,7 @@ export async function fetchProjectInstalls(projectId: string): Promise<ProjectIn
 
 export type ChannelRoutingMode = "legacy_bot" | "global_router";
 export type AdmitMode = "off" | "mention_only" | "ambient";
+export type ReplyAttribution = "prefix" | "explicit_only" | "hidden";
 
 export interface ChannelConfig {
   channel_id: string;
@@ -5353,6 +5354,8 @@ export interface ChannelConfig {
   enabled: boolean;
   routing_mode?: ChannelRoutingMode;
   default_admit_mode?: AdmitMode;
+  reply_attribution?: ReplyAttribution;
+  handoff_context_turns?: number;
   /** Mostly environment variable names; a chat channel's sender allowlist is a list of ids. */
   config: Record<string, unknown>;
   /** Why this channel does not start as configured (its sender allowlist); null when nothing stops it. */

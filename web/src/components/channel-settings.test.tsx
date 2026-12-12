@@ -115,4 +115,33 @@ describe("Lark bot-token settings", () => {
     await act(async () => root.render(<ChannelsSection />));
     expect(container.textContent).toContain("Bot: unknown, the platform rejected the app credentials");
   });
+
+  it("saves reply_attribution and handoff_context_turns updates", async () => {
+    await act(async () => root.render(<ChannelsSection />));
+    const attrLabel = [...container.querySelectorAll("label")].find((node) => node.textContent === "Reply attribution")!;
+    const attrSelect = document.getElementById(attrLabel.htmlFor) as HTMLSelectElement;
+    const handoffLabel = [...container.querySelectorAll("label")].find(
+      (node) => node.textContent === "Cross-Manager handoff turns",
+    )!;
+    const handoffSelect = document.getElementById(handoffLabel.htmlFor) as HTMLSelectElement;
+
+    expect(attrSelect.value).toBe("prefix");
+    expect(handoffSelect.value).toBe("0");
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(attrSelect, "hidden");
+      attrSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(handoffSelect, "2");
+      handoffSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const save = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Save")!;
+    expect(save.disabled).toBe(false);
+    const calls = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    await act(async () => save.click());
+    const update = calls.find(([url]) => String(url) === "/api/v1/channel_configs/update")!;
+    const fields = JSON.parse(String(update[1].body)).fields;
+    expect(fields.reply_attribution).toBe("hidden");
+    expect(fields.handoff_context_turns).toBe(2);
+  });
 });

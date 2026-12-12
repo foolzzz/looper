@@ -39,6 +39,7 @@ import {
   type LarkPerson,
   type LarkStatus,
   type ManagerInfo,
+  type ReplyAttribution,
 } from "@/lib/api";
 import { larkPeopleSearchNote } from "@/lib/chat-channels";
 import { useSettingsTarget } from "@/lib/settings-target";
@@ -202,8 +203,12 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
   const [enabled, setEnabled] = useState(channel.enabled);
   const savedRoutingMode: ChannelRoutingMode = channel.routing_mode ?? "legacy_bot";
   const savedDefaultAdmit: AdmitMode = channel.default_admit_mode ?? "mention_only";
+  const savedReplyAttribution: ReplyAttribution = channel.reply_attribution ?? "prefix";
+  const savedHandoffTurns = channel.handoff_context_turns ?? 0;
   const [routingMode, setRoutingMode] = useState<ChannelRoutingMode>(savedRoutingMode);
   const [defaultAdmitMode, setDefaultAdmitMode] = useState<AdmitMode>(savedDefaultAdmit);
+  const [replyAttribution, setReplyAttribution] = useState<ReplyAttribution>(savedReplyAttribution);
+  const [handoffContextTurns, setHandoffContextTurns] = useState<number>(savedHandoffTurns);
   const [fields, setFields] = useState<Record<string, string>>(stringFields(saved, skip));
   const [ids, setIds] = useState<string[]>(allowlist ? storedIds(saved[allowlist.field]) : []);
   const savedOperator = typeof saved.operator_sender_id === "string" ? saved.operator_sender_id : "";
@@ -245,6 +250,8 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
     enabled !== channel.enabled ||
     routingMode !== savedRoutingMode ||
     defaultAdmitMode !== savedDefaultAdmit ||
+    replyAttribution !== savedReplyAttribution ||
+    handoffContextTurns !== savedHandoffTurns ||
     JSON.stringify(fields) !== JSON.stringify(stringFields(saved, skip)) ||
     JSON.stringify(ids) !== JSON.stringify(savedIds) ||
     (!!allowlist && operator !== savedOperator) ||
@@ -275,6 +282,8 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
       const payload: Partial<ChannelConfig> & { bot_token?: string } = { enabled, config };
       if (routingMode !== savedRoutingMode) payload.routing_mode = routingMode;
       if (defaultAdmitMode !== savedDefaultAdmit) payload.default_admit_mode = defaultAdmitMode;
+      if (replyAttribution !== savedReplyAttribution) payload.reply_attribution = replyAttribution;
+      if (handoffContextTurns !== savedHandoffTurns) payload.handoff_context_turns = handoffContextTurns;
       // Only send the token when it changed from the mask; the mask would keep it anyway, but this avoids a needless write.
       if (tokenChannel && botToken !== SECRET_MASK) payload.bot_token = botToken;
       await updateChannelConfig(channel.channel_id, payload);
@@ -463,6 +472,40 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
               </select>
               <p className="text-[10px] text-muted-foreground">
                 Applies to unconfigured chats when Global router is active.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${id}-reply-attribution`} className={LABEL}>Reply attribution</label>
+              <select
+                id={`${id}-reply-attribution`}
+                value={replyAttribution}
+                onChange={(e) => setReplyAttribution(e.target.value as ReplyAttribution)}
+                className={SELECT}
+              >
+                <option value="prefix">Prefix with 【Manager Name】</option>
+                <option value="explicit_only">Explicit #alias / /as only</option>
+                <option value="hidden">Hidden (unified single-bot feel)</option>
+              </select>
+              <p className="text-[10px] text-muted-foreground">
+                Controls whether multi-manager replies prepend the responding Manager&apos;s name. Applies immediately.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${id}-handoff-turns`} className={LABEL}>Cross-Manager handoff turns</label>
+              <select
+                id={`${id}-handoff-turns`}
+                value={handoffContextTurns}
+                onChange={(e) => setHandoffContextTurns(Number(e.target.value))}
+                className={SELECT}
+              >
+                <option value={0}>0 (off)</option>
+                <option value={1}>1 turn</option>
+                <option value={2}>2 turns</option>
+                <option value={3}>3 turns</option>
+                <option value={4}>4 turns</option>
+              </select>
+              <p className="text-[10px] text-muted-foreground">
+                Bounded same-trust-boundary turns passed when routing switches Managers in the same chat.
               </p>
             </div>
           </div>
