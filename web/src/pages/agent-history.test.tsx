@@ -663,3 +663,9 @@ describe("run failure class", () => {
     expect(render(undefined, {}, { status: "failed", failure_class: null, failure_cause: null })).not.toContain("Failure:");
   });
 });
+
+describe("session source", () => {
+  it("labels a run whose profile was chosen for the session", () => {
+    expect(sourceName({ code: "session", label: null })).toContain("chosen for this session");
+  });
+});

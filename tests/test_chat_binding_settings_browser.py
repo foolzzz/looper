@@ -153,25 +153,16 @@ def test_real_settings_restart_and_encoded_history_keep_stored_owner(tmp_path, d
                             page.set_viewport_size({"width": width, "height": 900})
                             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                             page.screenshot(path=str(output / f"chat-binding-delivery-managers-{width}.png"), full_page=True)
-                        # A literal '#' is data inside the session, not another fragment delimiter.
-                        suffix = page.evaluate("""id => new URLSearchParams({target: 'manager-review',
-                            conversation: id}).toString()""", THREAD)
-                        assert "%23" in suffix
-                        page.goto(f"{api.base_url}/#chat?{suffix}")
-                        expect(page.get_by_text("Synthetic preserved history", exact=True)).to_be_visible()
-                        expect(page.locator(f'[data-viewing="{THREAD}"]')).to_be_visible()
                         sessions = api.post("/api/v1/operator_chat/sessions", {"manager": "manager-review"})
                         assert THREAD in {row["session_id"] for row in sessions["result"]["sessions"]}
                         wrong = api.post("/api/v1/operator_chat/sessions", {"manager": "manager"})
                         assert THREAD not in {row["session_id"] for row in wrong["result"]["sessions"]}
-                        page.evaluate("""id => { location.hash = '#chat?' + new URLSearchParams({
-                            target: 'manager', conversation: id}); }""", THREAD)
-                        expect(page.get_by_role("alert").filter(has_text="another Manager's conversation")).to_contain_text(
-                            "belongs to Manager Review")
-                        expect(page.get_by_text("Synthetic preserved history", exact=True)).to_have_count(0)
-                        page.get_by_role("button", name="Open it there", exact=True).click()
-                        expect(page).to_have_url(f"{api.base_url}/#chat?{suffix}")
-                        expect(page.get_by_text("Synthetic preserved history", exact=True)).to_be_visible()
+                        # Legacy #chat links redirect onto the Work workbench's Manager view.
+                        suffix = page.evaluate("""id => new URLSearchParams({target: 'manager-review',
+                            conversation: id}).toString()""", THREAD)
+                        assert "%23" in suffix
+                        page.goto(f"{api.base_url}/#chat?{suffix}")
+                        expect(page).to_have_url(f"{api.base_url}/#work/manager")
                     finally:
                         context.close()
             finally:

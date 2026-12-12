@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkAttention } from "@/components/work-attention";
 import { displayText } from "@/lib/attention-display";
 import { attentionSettingsGet, fetchAttention, type AttentionSummary } from "@/lib/api-attention";
-import { NeedsYouPage } from "@/pages/needs-you";
 
 vi.mock("@/lib/api-attention", async (original) => ({
   ...await original<typeof import("@/lib/api-attention")>(),
@@ -78,23 +77,18 @@ function detail(host: HTMLElement, section: string): string | null | undefined {
 }
 
 let workRoot: Root;
-let needsRoot: Root;
 let workHost: HTMLElement;
-let needsHost: HTMLElement;
 
 beforeEach(() => {
   vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: true });
   workHost = document.createElement("div");
-  needsHost = document.createElement("div");
-  document.body.append(workHost, needsHost);
+  document.body.append(workHost);
   workRoot = createRoot(workHost);
-  needsRoot = createRoot(needsHost);
 });
 
 afterEach(() => {
-  act(() => { workRoot.unmount(); needsRoot.unmount(); });
+  act(() => { workRoot.unmount(); });
   workHost.remove();
-  needsHost.remove();
   vi.clearAllMocks();
 });
 
@@ -104,20 +98,13 @@ describe("attention display redaction", () => {
     vi.mocked(fetchAttention).mockResolvedValue(summary(input));
     await act(async () => {
       workRoot.render(<WorkAttention />);
-      needsRoot.render(<NeedsYouPage />);
     });
-    for (const { host, deliveryTitle, deliverySource } of [
-      { host: workHost, deliveryTitle: "可能未送达的消息", deliverySource: "订阅推送" },
-      { host: needsHost, deliveryTitle: "Messages that may not have arrived", deliverySource: "Subscription push" },
-    ]) {
-      expect(detail(host, "运行失败等你处理")).toBe(`${expected} · 连续失败 2 次`);
-      expect(detail(host, deliveryTitle)).toBe(`${deliverySource} · ${expected}`);
-      for (const secret of secrets) {
-        expect(host.textContent).not.toContain(secret);
-        expect(host.innerHTML).not.toContain(secret);
-      }
-    }
-    // Needs you leaves successful login reads to the startup banner; exercise the panel's detail/fix path too.
+    expect(detail(workHost, "运行失败等你处理")).toBe(`${expected} · 连续失败 2 次`);
+    expect(detail(workHost, "可能未送达的消息")).toBe(`订阅推送 · ${expected}`);
     expect(detail(workHost, "登录异常")).toBe(`${expected} · 处理方法：${expected}`);
+    for (const secret of secrets) {
+      expect(workHost.textContent).not.toContain(secret);
+      expect(workHost.innerHTML).not.toContain(secret);
+    }
   });
 });

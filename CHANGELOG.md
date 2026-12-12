@@ -18,6 +18,28 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.76] - 2026-12-11
+
+### Added
+
+- **Agy platform-tools launch mode (`LaunchMode.PLATFORM_TOOLS`):** Routed and restricted Manager sessions can now run on the Agy runtime (`agy acp`). Restricted Agy Manager launches omit `additionalDirectories`, pass `--include-default-customizations=false`, write a strict `antigravity-cli/settings.json` (`0o600`) in the private `--gemini-dir`, enforce a fail-closed ACP permission allowlist permitting only the session's configured MCP servers (and their lazy schema files under `<gemini-dir>/antigravity-cli/mcp/<server>/`), and fail closed if any unapproved tool call completes.
+
+- **Model-free Agy quota window collection (`agy 1.5.29`)**: `agy_usage` now collects real quota windows via `agy usage --json` for verified CLI version `1.5.29`, parses the `command.data.groups[].buckets[]` shape (`5h` and `weekly` buckets with optional `reset_time`) with fail-closed model-free assertions (`status == "SUCCESS"`, `num_turns == 0`, zero token usage), debounces collection per provider (`MIN_OBSERVE_INTERVAL_SEC = 60.0`), schedules observations non-blocking from `AgyRuntime.after_run` across both single-shot runs and resident turns, and registers `agy-login` in `limit_signals.SIGNAL_VENDORS` for quota self-checks.
+
+- **A granted task capability now gives a scoped chat session its tools** ([#2121](https://github.com/foolzzz/looper/pull/2121)): two built-in capability sets, `task_reader` (read) and `task_entry` (read, create, instruct, start, stop, restart), list the matching chat task tools in a scoped session and are enforced on every call (capability per action, project limits, chat visibility, a speaker's own turn). Cancel and start over are never granted. Tasks record the chat and sender they came from (`tasks.origin_chat`, `tasks.origin_sender`; one migration, order 2350, backfilled from the existing session column). Existing groups are not changed: no binding is rewritten, `legacy` groups keep today's effective capability, `chat_only` stays the default for everyone else, and scoped routing is not selectable yet, so an installation sees no difference until a later release lets a Manager use it.
+
+- **Operator-confirmed API client requests (storage and management endpoints)**: added the `client_confirm_requests` table, `ClientConfirmRule` / `x-looper-client-confirm` declaration, single-function untrusted-input renderer, operator-only `client_requests.list`, `client_requests.confirm` (two-step confirmation, applied at most once as the client with re-admission checks), and `client_requests.decline` endpoints, plus the client-scoped `client_requests.status` endpoint. No existing operation is marked yet.
+
+### Fixed
+
+- On a verification workflow, a later successful verification can cover an older unclassified failure on a skipped step. On an escalation workflow, exhausted retries open an operator gate when a required acceptance check fails even if the Worker reports success.
+
+- **Workflow review and verification rules are now enforced by the system instead of relying on Planner judgement** ([#2194](https://github.com/foolzzz/looper/pull/2194)): on a workflow with a review panel, a reviewed step cannot be retried or accepted until every panel member has reviewed its current attempt — a verdict only counts for the attempt it reviewed, and acceptance evaluates the latest attempt only. A retry commits the panel seats and the work attempt together, and a restart repairs a seat left ahead of that attempt. Invalidating a review keeps the re-review on the current attempt. A seat that did not run cannot be turned into a pass. On a verification workflow, a content failure stays unresolved until the reviewed repair has been accepted and a later verification that depends on that repair succeeds; an earlier or parallel verification does not clear it. An infrastructure failure stays retryable. A verification round that does not say whether it was infrastructure or content does not open that repair rule and does not count as success; the task waits for a classified round. With `escalate_on_exhaustion`, the Planner cannot fail the task while retries remain or once they are exhausted: exhaustion requires a replan that opens a user gate, and the gate question stays bound to the failing step and its typed error. The operator's stop, cancel, and start-over controls are unchanged. Workflows that do not use these features keep their previous behaviour unchanged.
+
+### Changed
+
+- **Always-on Work workbench and retired `#chat` / `#todo` pages**: `Work 工作台` (`#work`) is now always listed in the dashboard sidebar right after `Dashboard` and renders directly without waiting for `tasks.conversations.enabled` (which continues to control whether started task panes use `task-chat:<task_id>` vs. the Planner thread). The standalone `#chat` and `#todo` pages have been removed; legacy `#chat` and `#todo` links redirect to `#work/manager` (and `#chat?target=planner-<task_id>` redirects to `#work/task/<task_id>`), while `#settings/chat`, `attention.*` APIs, `/todo`, and `loopercli attention` remain unchanged.
+
 ## [2.15.75] - 2026-12-10
 
 ### Fixed

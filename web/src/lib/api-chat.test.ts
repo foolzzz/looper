@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fetchChatMessages, fetchChatSession, fetchChatSessions, fetchChatSettings, fetchChatTargets, fetchChatTurn,
-  fetchManagerSession, ForeignConversationError, saveChatMessage, sessionProfileLabel, setManagerSessionProfile,
+  fetchManagerSession, ForeignConversationError, saveChatMessage, sendChat, sessionProfileLabel, setManagerSessionProfile,
   stopChatReply, updateChatSettings,
 } from "@/lib/api";
 import { V1Error } from "@/lib/v1";
@@ -161,4 +161,12 @@ it("does not report a pending chat setting update as completed or auto-confirm i
   const fn = stubFetch(202, { status: "needs_confirmation", confirmation_id: "pending", impact: "Enable Stop for all chats.", expires_in_seconds: 60 });
   await expect(updateChatSettings({ stop_enabled: true })).rejects.toThrow("Enable Stop for all chats.");
   expect(fn).toHaveBeenCalledTimes(1);
+});
+
+it("posts new_session_profile_id only when given", async () => {
+  const fn = stubFetch(200, ok({ correlation_id: "new-session-reply" }));
+  await sendChat("/new", "s", "m", { kind: "manager" }, { newSessionProfileId: "agent-x" });
+  expect(JSON.parse(String(fn.mock.calls[0][1]?.body)).new_session_profile_id).toBe("agent-x");
+  await sendChat("/new", "s", "m", { kind: "manager" });
+  expect(JSON.parse(String(fn.mock.calls[1][1]?.body))).not.toHaveProperty("new_session_profile_id");
 });

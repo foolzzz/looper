@@ -1,15 +1,8 @@
 // @vitest-environment happy-dom
-import { act, useEffect, type ReactNode } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import App from "./App";
-import { attentionSettingsGet, fetchAttention } from "@/lib/api-attention";
-
-vi.mock("@/lib/api-attention", () => ({
-  attentionSettingsGet: vi.fn(),
-  fetchAttention: vi.fn().mockResolvedValue({ read_at: "2026-11-20T08:00:00Z", total: 0, sections: [] }),
-  isAttentionOff: () => false,
-}));
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
@@ -19,16 +12,12 @@ vi.mock("@/components/sidebar", () => ({ Sidebar: () => null, SIDEBAR_ID: "sideb
 vi.mock("@/components/claude-check-banner", () => ({ ClaudeCheckBanner: () => null }));
 vi.mock("@/components/drain-banner", () => ({ DrainBanner: () => null }));
 vi.mock("@/lib/session", () => ({ useSessionEnded: () => false }));
-const chatMounted = vi.hoisted(() => vi.fn());
-vi.mock("@/pages/chat", () => ({ ChatPage: () => {
-  useEffect(() => { chatMounted(); }, []);
-  return <div data-chat-mounted />;
-} }));
 vi.mock("@/lib/use-ledger", () => ({ LedgerProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/pages/ledger", () => ({ LedgerPage: ({ query, onQuery }: {
   query: string; onQuery: (query: string, replace?: boolean) => void;
 }) => <div>账本 {query}<button onClick={() => onQuery("status=done")}>关闭详情</button></div> }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
+vi.mock("@/pages/work", () => ({ WorkPage: ({ sub }: { sub: string }) => <div>Work {sub}</div> }));
 vi.mock("@/pages/agent-history", async (original) => ({
   ...await original<typeof import("@/pages/agent-history")>(),
   AgentHistoryPage: ({ sub, query }: { sub: string; query?: string }) => <div>History {sub}|{query ?? ""}</div>,
@@ -52,28 +41,24 @@ it("opens explicit collection query without changing the default messages page",
   } finally { act(() => root.unmount()); }
 });
 
-it("opens #todo directly with attention off without requesting a summary", async () => {
-  let resolveSettings!: (settings: { enabled: boolean }) => void;
-  vi.mocked(attentionSettingsGet).mockReturnValue(new Promise((resolve) => { resolveSettings = resolve; }));
-  window.history.replaceState(null, "", "#todo");
+it("renders #work immediately without waiting for task_conversations.get", async () => {
+  window.history.replaceState(null, "", "#work");
   const container = document.createElement("div");
   const root = createRoot(container);
   try {
     await act(async () => root.render(<App />));
-    expect(fetchAttention).not.toHaveBeenCalled();
-    await act(async () => { resolveSettings({ enabled: false }); });
-    expect(attentionSettingsGet).toHaveBeenCalledOnce();
-    expect(container.querySelector('[role="status"]')?.textContent).toContain("This summary is off");
-    expect(fetchAttention).not.toHaveBeenCalled();
-    expect(container.querySelector("section")).toBeNull();
+    expect(container.textContent).toContain("Work ");
+    expect(window.location.hash).toBe("#work");
   } finally {
     act(() => root.unmount());
-    vi.clearAllMocks();
   }
 });
 
 it.each([
   ["tasks?project=p1&manager=m1", "Tasks project=p1&manager=m1", "tasks?project=p1&manager=m1"],
+  ["work/manager", "Work manager", "work/manager"],
+  ["work/task/t-1", "Work task/t-1", "work/task/t-1"],
+  ["settings/chat", "Settings chat", "settings/chat"],
   ["settings/providers?focus=p1", "Settings providers?focus=p1", "settings/providers?focus=p1"],
   ["settings/unknown", "Settings roles", "settings/roles"],
   ["settings/provider/old", "Settings roles", "settings/roles"],
@@ -94,28 +79,45 @@ it.each([
   }
 });
 
-it("opens ledger links without changing Needs you or unmounting chat", async () => {
-  vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: false });
-  chatMounted.mockClear();
+it.each([
+  ["chat", "Work manager", "work/manager"],
+  ["chat/", "Work manager", "work/manager"],
+  ["chat?conversation=web-1", "Work manager", "work/manager"],
+  ["chat?target=manager-other", "Work manager", "work/manager"],
+  ["chat?target=planner-", "Work manager", "work/manager"],
+  ["chat?target=planner-task-a", "Work task/task-a", "work/task/task-a"],
+  ["chat?target=planner-task-a&conversation=web-1", "Work task/task-a", "work/task/task-a"],
+  ["todo", "Work manager", "work/manager"],
+  ["todo/", "Work manager", "work/manager"],
+  ["todo?section=gates", "Work manager", "work/manager"],
+])("redirects retired #%s to Work", async (hash, content, finalHash) => {
+  window.history.replaceState(null, "", `#${hash}`);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<App />));
+    expect(container.textContent).toContain(content);
+    expect(window.location.hash).toBe(`#${finalHash}`);
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("navigates ledger links and redirects #todo on hashchange", async () => {
   window.history.replaceState(null, "", "#ledger?status=done&item=L-0012");
   const container = document.createElement("div");
   const root = createRoot(container);
   try {
     await act(async () => root.render(<App />));
     expect(container.textContent).toContain("账本 status=done&item=L-0012");
-    const chat = container.querySelector("[data-chat-mounted]");
-    expect(chatMounted).toHaveBeenCalledOnce();
     await act(async () => container.querySelector<HTMLButtonElement>("button:last-child")!.click());
     expect(window.location.hash).toBe("#ledger?status=done");
-    expect(container.querySelector("[data-chat-mounted]")).toBe(chat);
     await act(async () => {
       window.location.hash = "todo";
       window.dispatchEvent(new Event("hashchange"));
     });
-    expect(container.textContent).toContain("This summary is off");
-    expect(window.location.hash).toBe("#todo");
-    expect(container.querySelector("[data-chat-mounted]")).toBe(chat);
-    expect(chatMounted).toHaveBeenCalledOnce();
+    expect(container.textContent).toContain("Work manager");
+    expect(window.location.hash).toBe("#work/manager");
     await act(async () => {
       window.location.hash = "ledger?status=done&item=L-0012";
       window.dispatchEvent(new Event("hashchange"));

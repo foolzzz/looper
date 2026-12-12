@@ -150,7 +150,7 @@ def test_dashboard_add_and_actions_leave_user_events(monkeypatch, tmp_path):
             status, answer = await call("ledger.action", {"item": relayed["id"], "action": "confirm"})
             assert status == 200 and answer["result"]["item"]["assurance"] == "user"
             for source, href in zip(sources, ["#tasks/task-1?gate=choose+database", "#tasks/task-1",
-                                             "#chat?conversation=demo+%26+chat"]):
+                                             "#work/manager"]):
                 _, operator = await call("ledger.get", {"item": source["id"]})
                 _, client = await call("ledger.get", {"item": source["id"]}, client=True)
                 assert operator["result"]["item"]["source"]["href"] == href

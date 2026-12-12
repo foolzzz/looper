@@ -35,7 +35,7 @@ export function TaskChatEntry({ taskId, availability }: { taskId: string; availa
 
   return planner ? (
     <a
-      href={`#chat?${new URLSearchParams({ target: planner.id })}`}
+      href={`#work/task/${encodeURIComponent(taskId)}`}
       onClick={event => event.stopPropagation()}
       className={`${className} text-primary hover:bg-accent`}
     >
