@@ -398,7 +398,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Per-session inbound message coalescing is operator-only and default off. It has no Manager tool.
         "inbound_coalesce.get", "inbound_coalesce.update",
         # Operator-confirmed API client requests: operator-only list/confirm/decline and read-only client status; no Manager tool.
-        "client_requests.list", "client_requests.confirm", "client_requests.decline", "client_requests.status"}
+        "client_requests.list", "client_requests.confirm", "client_requests.decline", "client_requests.status",
+        # Global message routing Phase 1: operator-only chat admissions and read-only simulation; no Manager tool.
+        "channel_chat_admissions.list", "channel_chat_admissions.put", "channel_chat_admissions.delete",
+        "routing.simulate"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
