@@ -33,6 +33,7 @@ from .acceptance_result import ResultEvidence
 from .delivery_state import DeliveryRecord, DeliveryState, TRIGGER_CHARS, body_digest, fact_line
 from .links import is_public, task_link
 from .message import builtin_channel_id, is_lark, parse_channel_id
+from .result_file_delivery import ResultFileSpec
 
 NAME_CHARS = 40
 LEAD_CHARS = 300
@@ -109,6 +110,7 @@ class Notice:
     target: NotifyTarget
     text: str
     channel_id: str  # the bot's explicit channel id
+    result_file: ResultFileSpec | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.channel, NotifyChannel):
@@ -118,11 +120,18 @@ class Notice:
         parsed = parse_channel_id(self.channel_id)
         if parsed is None or parsed.channel_type != self.channel.value:
             raise ValueError(f"channel id {self.channel_id!r} is not a {self.channel.value} bot")
+        if self.result_file is not None and not isinstance(self.result_file, ResultFileSpec):
+            raise ValueError("notice result_file must be a ResultFileSpec or None")
 
-    def payload(self) -> dict[str, str | bool | None]:
-        return {"channel": self.channel.value, "channel_id": self.channel_id, "chat": self.target.id,
-                "kind": self.target.kind.value, "mention": self.target.mention, "group": self.target.group,
-                "text": self.text}
+    def payload(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "channel": self.channel.value, "channel_id": self.channel_id, "chat": self.target.id,
+            "kind": self.target.kind.value, "mention": self.target.mention, "group": self.target.group,
+            "text": self.text,
+        }
+        if self.result_file is not None:
+            data["result_file"] = self.result_file.to_payload()
+        return data
 
     @classmethod
     def from_payload(cls, raw: Any) -> Notice | None:
@@ -140,7 +149,8 @@ class Notice:
         parsed = parse_channel_id(channel_id) if isinstance(channel_id, str) else None
         if parsed is None or parsed.channel_type != channel.value:
             return None
-        return cls(channel, target, text, channel_id=channel_id)
+        result_file = ResultFileSpec.from_payload(raw.get("result_file")) if raw.get("result_file") is not None else None
+        return cls(channel, target, text, channel_id=channel_id, result_file=result_file)
 
 
 def notify_channel(origin_channel_id: str | None) -> NotifyChannel | None:
@@ -253,31 +263,46 @@ def web_fact_link(base: str, task_id: str) -> str:
     return task_link(base, task_id)
 
 
-async def annotate_long_result(text: str, task_id: str, *, link: str | None, expected_run_no: int | None = None,
-                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
-    """Read the run, stored body and delivery together before rendering its fact."""
+async def annotate_long_result_with_stored(
+    text: str,
+    task_id: str,
+    *,
+    link: str | None,
+    expected_run_no: int | None = None,
+    lead: str | None = PLANNER_NOTE_LEAD,
+) -> tuple[str, str | None]:
+    """Read the run, stored body and delivery together; return ``(annotated_text, stored_step_summary)``."""
     from ..db.connection import PoolNotInitializedError
     from ..db.task_delivery import load_delivery_inputs
 
     if not task_id:
-        return text
+        return text, None
     try:
         async with asyncio.timeout(LONG_RESULT_READ_SECONDS):
             row = await load_delivery_inputs(task_id)
     except (PoolNotInitializedError, TimeoutError):
-        return text
+        return text, None
     except Exception:
         logger.warning("task %s: cannot read long-result facts", task_id, exc_info=True)
-        return text
+        return text, None
     if row is None or (expected_run_no is not None and row["run_no"] != expected_run_no):
-        return text
+        return text, None
     body = row["summary"]
-    if not isinstance(body, str) or len(body) <= TRIGGER_CHARS:
-        return text
+    stored = body if isinstance(body, str) else None
+    if stored is None or len(stored) <= TRIGGER_CHARS:
+        return text, stored
     record = DeliveryRecord.from_json(row["delivery"])
-    if record is not None and (record.run_no, record.body_sha256) != (row["run_no"], body_digest(body)):
+    if record is not None and (record.run_no, record.body_sha256) != (row["run_no"], body_digest(stored)):
         record = None
-    return with_long_result_fact(text, body, link=link, task_id=task_id, record=record, lead=lead)
+    return with_long_result_fact(text, stored, link=link, task_id=task_id, record=record, lead=lead), stored
+
+
+async def annotate_long_result(text: str, task_id: str, *, link: str | None, expected_run_no: int | None = None,
+                               lead: str | None = PLANNER_NOTE_LEAD) -> str:
+    """Read the run, stored body and delivery together before rendering its fact."""
+    annotated, _ = await annotate_long_result_with_stored(
+        text, task_id, link=link, expected_run_no=expected_run_no, lead=lead)
+    return annotated
 
 
 def web_end_text(status: str, title: str, summary: str, delivery_summary: str = "") -> str:

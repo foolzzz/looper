@@ -68,6 +68,13 @@ class BotTransport:
     async def react(self, message_id: str) -> None:
         await self._api.react(message_id)
 
+    async def upload_file(self, path: Path, *, filename: str | None = None) -> str:
+        return await self._api.upload_file(path, filename=filename or path.name)
+
+    async def send_file(self, file_key: str, *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None, return_id: bool = False) -> str | None:
+        return await self._api.send_file(file_key, chat_id=chat_id, user_id=user_id, idempotency_key=idempotency_key)
+
     async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
                         idempotency_key: str | None = None) -> tuple[str | None, str | None]:
         return await self._api.send_card(card, chat_id=chat_id, user_id=user_id, idempotency_key=idempotency_key)

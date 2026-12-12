@@ -13,10 +13,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, TypeVar
 
 from ..bus import MessageBus, Settlement, _journaled
 from ..message import MessageEnvelope, MessageType
+from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus
 from ..task_notice import NotifyTarget
 from .startup_gate import OutboundStartupGate
 
@@ -392,6 +394,26 @@ class ChannelAdapter(ABC):
         """Edit a bot's own message when this channel supports it."""
         return PostReceipt(False, error=f"the {self.channel_type} channel cannot edit messages",
                            outcome=PostOutcome.REJECTED)
+
+    async def send_file(
+        self,
+        target: NotifyTarget,
+        file_path: Path,
+        *,
+        filename: str,
+        caption: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> FileDeliveryResult:
+        """Send a local file to ``target`` as the channel's bot when supported."""
+        byte_size = file_path.stat().st_size if file_path.exists() else 0
+        return FileDeliveryResult(
+            status=FileDeliveryStatus.FAILED,
+            filename=filename,
+            byte_size=byte_size,
+            channel_id=self.channel_id,
+            error=f"the {self.channel_type} channel does not support file delivery",
+            dedupe_key=idempotency_key or "",
+        )
 
     def healthcheck(self) -> dict[str, Any]:
         """Return channel health status. Override for richer diagnostics."""

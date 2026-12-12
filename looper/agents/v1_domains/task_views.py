@@ -139,7 +139,16 @@ TASK_DETAIL["properties"]["delivery"] = _object({
     "state": {"type": "string", "enum": ["delivered_full", "delivered_partial", "delivery_failed", "not_applicable"]},
     "parts_sent": _INT, "parts_total": _INT, "chars_sent": _INT, "chars_total": _INT,
     "in_progress": _BOOL, "budget_seconds": _NULL_NUMBER, "wind_down_seconds": _NULL_NUMBER,
-    "remaining_seconds": _NULL_INT, "budget_exhausted": _BOOL, "failed_message": _NULL_STR}, closed=True)
+    "remaining_seconds": _NULL_INT, "budget_exhausted": _BOOL, "failed_message": _NULL_STR,
+    "file_delivery_status": {"type": "string", "enum": ["sent", "permission_missing", "failed", "skipped_too_large"]},
+    "file_delivery": _object({
+        "status": {"type": "string", "enum": ["sent", "permission_missing", "failed", "skipped_too_large"]},
+        "filename": _STR, "byte_size": _INT, "channel_id": _STR,
+        "external_id": _STR, "file_key": _STR, "error_code": _INT, "error": _STR,
+        "operator_note": _STR, "sha256": _STR, "dedupe_key": _STR, "recorded_at": _STR,
+    }, ["status", "filename", "byte_size", "channel_id"], closed=True),
+}, ["state", "parts_sent", "parts_total", "chars_sent", "chars_total", "in_progress",
+    "budget_seconds", "wind_down_seconds", "remaining_seconds", "budget_exhausted", "failed_message"], closed=True)
 TASK_DETAIL["properties"]["run_roles"] = {"type": "object", "additionalProperties": _object({
     "id": _STR, "kind": _STR, "version": _INT})}
 # Its Planner's consults of the advisor, in a task with some.

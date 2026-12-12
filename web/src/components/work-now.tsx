@@ -1,10 +1,12 @@
 import { useState } from "react";
+import { Download } from "lucide-react";
 import { Markdown } from "@/components/markdown";
 import { TaskGates } from "@/components/task-gates";
 import { Button } from "@/components/ui/button";
 import type { TaskDetail, TaskStep, TaskWait, UserGate } from "@/lib/api";
 import { isActiveTask } from "@/lib/api";
 import { gateWaitsOn, isGateShown, isGateWaiting } from "@/lib/gates";
+import { downloadResultMarkdown, fileDeliveryDegradationText, fullResultMarkdown } from "@/lib/result-file";
 import { cn } from "@/lib/utils";
 import { formatWhen } from "@/lib/work";
 import type { WorkPaneMessage } from "./work-conversation";
@@ -165,6 +167,8 @@ export function WorkNow({ task, messages, onGateChanged }: {
   const copy = nowCopy(task, messages);
   const shown = (task.gates ?? []).filter(isGateShown);
   const waiting = shown.some(isGateWaiting);
+  const fullResult = fullResultMarkdown(task);
+  const fileNotice = fileDeliveryDegradationText(task.delivery);
   const [open, setOpen] = useState(false);
   // Default collapsed into a compact bar across all widths so the conversation keeps vertical space.
   // Open gates stay outside the collapsible narrative and uncapped so the question and answer box are never clipped.
@@ -211,7 +215,26 @@ export function WorkNow({ task, messages, onGateChanged }: {
         data-now-extra
         className={cn("space-y-1.5 border-t border-border pt-2 max-h-[30dvh] overflow-y-auto", !open && "hidden")}
       >
-        <h3 className="text-xs font-medium text-muted-foreground">最新结论</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-medium text-muted-foreground">最新结论</h3>
+          {fullResult && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="pointer-coarse:min-h-11"
+              onClick={() => downloadResultMarkdown(task)}
+            >
+              <Download className="mr-1.5 h-3.5 w-3.5" />
+              下载完整结果 (.md)
+            </Button>
+          )}
+        </div>
+        {fileNotice && (
+          <p role="status" data-now-file-notice className="text-xs text-warning">
+            {fileNotice}
+          </p>
+        )}
         <div data-now-conclusion className="text-sm [overflow-wrap:anywhere]">
           <Markdown>{copy.conclusion}</Markdown>
         </div>

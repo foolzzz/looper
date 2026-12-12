@@ -33,6 +33,18 @@ class DeliveryState(StrEnum):
     NOT_APPLICABLE = "not_applicable"
 
 
+class FileDeliveryStatus(StrEnum):
+    """Typed outcome of delivering a long task result as a Markdown file."""
+
+    SENT = "sent"
+    PERMISSION_MISSING = "permission_missing"
+    FAILED = "failed"
+    SKIPPED_TOO_LARGE = "skipped_too_large"
+
+
+_FILE_DELIVERY_STATUSES = frozenset(status.value for status in FileDeliveryStatus)
+
+
 class PartOutcome(StrEnum):
     SUPERSEDED = "superseded"
     SENT = "sent"
@@ -66,6 +78,8 @@ class DeliveryRecord:
     budget_seconds: float | None = None
     wind_down_seconds: float | None = None
     budget_exhausted: bool = False
+    file_delivery_status: FileDeliveryStatus | None = None
+    file_delivery: dict[str, Any] | None = None
 
     @property
     def in_progress(self) -> bool:
@@ -126,6 +140,10 @@ class DeliveryRecord:
             payload["wind_down_seconds"] = self.wind_down_seconds
         if self.budget_exhausted:
             payload["budget_exhausted"] = True
+        if self.file_delivery_status is not None:
+            payload["file_delivery_status"] = self.file_delivery_status.value
+        if self.file_delivery is not None:
+            payload["file_delivery"] = dict(self.file_delivery)
         return payload
 
     @classmethod
@@ -144,6 +162,14 @@ class DeliveryRecord:
         failed = raw.get("failed_part")
         budget_raw = raw.get("budget_seconds")
         wind_down_raw = raw.get("wind_down_seconds")
+        raw_file_status = raw.get("file_delivery_status")
+        file_status = (
+            FileDeliveryStatus(raw_file_status)
+            if isinstance(raw_file_status, str) and raw_file_status in _FILE_DELIVERY_STATUSES
+            else None
+        )
+        raw_file_delivery = raw.get("file_delivery")
+        file_delivery = dict(raw_file_delivery) if isinstance(raw_file_delivery, dict) else None
         try:
             return cls(
                 DeliveryState(state),
@@ -167,6 +193,8 @@ class DeliveryRecord:
                 None if budget_raw is None else float(budget_raw),
                 None if wind_down_raw is None else float(wind_down_raw),
                 bool(raw.get("budget_exhausted")),
+                file_status,
+                file_delivery,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -332,7 +360,7 @@ def delivery_status_view(record: DeliveryRecord | None, *, now: datetime | None 
     if record is None:
         return None
     remaining = delivery_retry_after_seconds(record, now=now)
-    return {
+    view: dict[str, Any] = {
         "state": record.state.value,
         "parts_sent": record.parts_sent,
         "parts_total": record.parts_total,
@@ -345,6 +373,11 @@ def delivery_status_view(record: DeliveryRecord | None, *, now: datetime | None 
         "budget_exhausted": record.budget_exhausted,
         "failed_message": record.failed_message,
     }
+    if record.file_delivery_status is not None:
+        view["file_delivery_status"] = record.file_delivery_status.value
+    if record.file_delivery is not None:
+        view["file_delivery"] = dict(record.file_delivery)
+    return view
 
 
 def failure_reason(record: DeliveryRecord) -> str:

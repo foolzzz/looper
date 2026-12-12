@@ -2743,7 +2743,41 @@ export interface AdviceView {
   risks: string[];
 }
 
+export type FileDeliveryStatus = "sent" | "permission_missing" | "failed" | "skipped_too_large";
+
+export interface FileDeliveryDetail {
+  status: FileDeliveryStatus;
+  filename: string;
+  byte_size: number;
+  channel_id: string;
+  external_id?: string;
+  file_key?: string;
+  error_code?: number;
+  error?: string;
+  operator_note?: string;
+  sha256?: string;
+  dedupe_key?: string;
+  recorded_at?: string;
+}
+
+export interface TaskDeliveryStatus {
+  state: "delivered_full" | "delivered_partial" | "delivery_failed" | "not_applicable";
+  parts_sent: number;
+  parts_total: number;
+  chars_sent: number;
+  chars_total: number;
+  in_progress: boolean;
+  budget_seconds: number | null;
+  wind_down_seconds: number | null;
+  remaining_seconds: number | null;
+  budget_exhausted: boolean;
+  failed_message: string | null;
+  file_delivery_status?: FileDeliveryStatus;
+  file_delivery?: FileDeliveryDetail;
+}
+
 export interface TaskDetail extends TaskInfo {
+  delivery?: TaskDeliveryStatus | null;
   workflow?: Workflow | null;
   /** The task template the task was created from, as it said then; null for none. */
   template?: {

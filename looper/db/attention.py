@@ -107,6 +107,16 @@ _UNCERTAIN_DELIVERIES = """
             FROM channel_outbox
             WHERE source='answer' AND state IN ('failed','uncertain')
               AND coalesce(terminal_at, created_at) >= $1
+            UNION ALL
+            SELECT 'result_file', t.id || ':' || t.run_no::text, t.id, t.title,
+                   COALESCE(t.delivery->'file_delivery'->>'channel_id', t.origin_channel_id),
+                   t.updated_at, t.goal_id, left(t.requirement, 200),
+                   t.delivery->>'file_delivery_status'
+            FROM tasks t
+            WHERE t.delivery IS NOT NULL
+              AND t.delivery->>'file_delivery_status' IN ('permission_missing', 'failed')
+              AND (t.delivery->>'run_no')::int = t.run_no
+              AND t.updated_at >= $1
         """
 
 

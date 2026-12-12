@@ -32,6 +32,7 @@ import {
   MessagesSquare,
   Pencil,
   Lightbulb,
+  Download,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -58,6 +59,7 @@ import { WAIT_STATES, waitAnchor } from "@/lib/waits";
 import { TaskWorkspaceCard, TaskWorkspaces, WorktreeMarker } from "@/components/task-workspaces";
 import { TaskRoomTab } from "@/components/task-room";
 import { TaskMetricsCard } from "@/components/task-metrics-card";
+import { downloadResultMarkdown, fileDeliveryDegradationText, fullResultMarkdown } from "@/lib/result-file";
 import { TabStrip } from "@/components/tab-strip";
 import { GATE_STATES, GATE_TURNS, gateAnchor, gateLook, gateTurn, stepAnchor } from "@/lib/gates";
 import { useEventWindow } from "@/lib/use-event-window";
@@ -927,6 +929,8 @@ function TaskProgress({ task }: { task: TaskDetail }) {
   const notes = task.progress ?? [];
   const ending = ENDINGS[task.status];
   const endingText = ending && (task.status === "failed" ? task.error : task.result_summary);
+  const fullResult = fullResultMarkdown(task);
+  const fileNotice = fileDeliveryDegradationText(task.delivery);
   if (!endingText && notes.length === 0) return null;
   const [latest, ...earlier] = notes;
   return (
@@ -937,10 +941,29 @@ function TaskProgress({ task }: { task: TaskDetail }) {
       <div className="space-y-3">
         {ending && endingText && (
           <div className={cn("rounded-lg border px-4 py-3", ending.box)}>
-            <p className={cn("mb-2 flex items-center gap-1.5 text-xs font-medium", ending.label)}>
-              <ending.Icon className="h-3.5 w-3.5" />
-              {ending.title}
-            </p>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p className={cn("flex items-center gap-1.5 text-xs font-medium", ending.label)}>
+                <ending.Icon className="h-3.5 w-3.5" />
+                {ending.title}
+              </p>
+              {fullResult && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="pointer-coarse:min-h-11"
+                  onClick={() => downloadResultMarkdown(task)}
+                >
+                  <Download className="mr-1.5 h-3.5 w-3.5" />
+                  下载完整结果 (.md)
+                </Button>
+              )}
+            </div>
+            {fileNotice && (
+              <p role="status" data-testid="file-delivery-degradation" className="mb-2 text-xs text-warning">
+                {fileNotice}
+              </p>
+            )}
             {/* One heading per field, kept below the section's own heading. */}
             <div className="[&_h2]:mb-1 [&_h2]:mt-4 [&_h2]:text-sm [&_h2]:font-semibold">
               <Markdown>{endingText}</Markdown>

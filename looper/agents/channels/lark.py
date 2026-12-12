@@ -31,6 +31,18 @@ from .. import card_actions
 from .. import chat_attachments as files
 from .. import file_io
 from ..chat_attachments import Attachment, AttachmentKind, AttachmentState, TooLarge
+from ..log_redaction import redact
+from ..result_file_delivery import (
+    FileDeliveryResult,
+    FileDeliveryStatus,
+    append_note,
+    classify_lark_file_error,
+    concise_notice_text,
+    degradation_note,
+    prepare_result_file,
+    record_file_delivery_safe,
+    temp_result_file,
+)
 from ..message import (
     MessageEnvelope,
     MessageType,
@@ -818,10 +830,14 @@ class LarkChannelAdapter(ChannelAdapter):
             notice = Notice.from_payload(envelope.payload)
             if notice is None:
                 return DeliveryReceipt(channel=self.channel_type, success=False, error="a notice without a Lark target")
-            text = for_group(notice.text) if notice.target.group else notice.text
-            await store_envelope_body(self.channel_id, envelope, text)
-            with direct_reply(ReplyProgress(self._bus, envelope)):
-                receipt = await self._send_notice(notice.target, text, **receipt_kwargs)
+            progress = ReplyProgress(self._bus, envelope)
+            if notice.result_file is not None:
+                receipt = await self._deliver_notice_with_file(envelope, notice, progress, receipt_kwargs=receipt_kwargs)
+            else:
+                text = for_group(notice.text) if notice.target.group else notice.text
+                await store_envelope_body(self.channel_id, envelope, text)
+                with direct_reply(progress):
+                    receipt = await self._send_notice(notice.target, text, **receipt_kwargs)
             note = getattr(self._bus, "note_send_returned", None)
             if receipt.success and not receipt.pending and note is not None:
                 note(envelope.message_id)
@@ -1339,6 +1355,195 @@ class LarkChannelAdapter(ChannelAdapter):
         resolved_chat = target.id if target.kind is TargetKind.CHAT else self._resolve_user_chat(target.id)
         self._note_chat_activity(resolved_chat)
         return DeliveryReceipt(channel=self.channel_type, success=True, external_id=message_id)
+
+    async def _send_target_file(
+        self,
+        target: NotifyTarget,
+        file_key: str,
+        *,
+        idempotency_key: str | None = None,
+        return_id: bool = True,
+    ) -> str | None:
+        """Send an uploaded file strictly as the bot to a Lark user or group chat."""
+        if target.kind is TargetKind.USER:
+            return await self._transport.send_file(
+                file_key, user_id=target.id, idempotency_key=idempotency_key, return_id=return_id
+            )
+        return await self._transport.send_file(
+            file_key, chat_id=target.id, idempotency_key=idempotency_key, return_id=return_id
+        )
+
+    async def send_file(
+        self,
+        target: NotifyTarget,
+        file_path: Path,
+        *,
+        filename: str,
+        caption: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> FileDeliveryResult:
+        """Upload and send a file strictly as the bot (never ``send_as_user``)."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        byte_size = file_path.stat().st_size if file_path.exists() else 0
+        file_key: str | None = None
+        try:
+            file_key = await self._transport.upload_file(file_path, filename=filename)
+            external_id = await self._send_target_file(
+                target, file_key, idempotency_key=idempotency_key, return_id=True
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status, error_code = classify_lark_file_error(exc)
+            return FileDeliveryResult(
+                status=status,
+                filename=filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                file_key=file_key,
+                error_code=error_code,
+                error=redact(str(exc)),
+                operator_note=degradation_note(status, filename=filename, channel=self.channel_type),
+                dedupe_key=idempotency_key or "",
+                recorded_at=now_iso,
+            )
+        resolved_chat = target.id if target.kind is TargetKind.CHAT else self._resolve_user_chat(target.id)
+        self._note_chat_activity(resolved_chat)
+        return FileDeliveryResult(
+            status=FileDeliveryStatus.SENT,
+            filename=filename,
+            byte_size=byte_size,
+            channel_id=self.channel_id,
+            external_id=external_id,
+            file_key=file_key,
+            dedupe_key=idempotency_key or "",
+            recorded_at=now_iso,
+        )
+
+    async def _deliver_notice_with_file(
+        self,
+        envelope: MessageEnvelope,
+        notice: Notice,
+        progress: ReplyProgress,
+        *,
+        receipt_kwargs: dict[str, Any],
+    ) -> DeliveryReceipt:
+        spec = notice.result_file
+        assert spec is not None
+        plan = await prepare_result_file(
+            spec,
+            channel_id=self.channel_id,
+            chat_id=notice.target.id,
+            channel_type=self.channel_type,
+            resumed=progress.resumed("result_file"),
+        )
+        inline_base = concise_notice_text(notice.text)
+        inline_text = for_group(inline_base) if notice.target.group else inline_base
+
+        async def send_inline(body: str) -> DeliveryReceipt:
+            await store_envelope_body(self.channel_id, envelope, body)
+            with direct_reply(progress):
+                return await self._send_notice(notice.target, body, **receipt_kwargs)
+
+        if plan.already_handled:
+            return await send_inline(inline_text)
+
+        if plan.pre_result is not None:
+            await record_file_delivery_safe(spec, plan.pre_result)
+            body = append_note(inline_text, plan.pre_result.operator_note)
+            if notice.target.group:
+                body = for_group(body)
+            receipt = await send_inline(body)
+            if receipt.success and not receipt.pending:
+                progress.sent("result_file")
+            return receipt
+
+        assert plan.content is not None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        byte_size = len(plan.content.encode("utf-8"))
+        file_key: str | None = None
+        upload_failure: FileDeliveryResult | None = None
+        with temp_result_file(plan.content, spec.filename) as tmp_path:
+            try:
+                file_key = await self._transport.upload_file(tmp_path, filename=spec.filename)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                status, error_code = classify_lark_file_error(exc)
+                upload_failure = FileDeliveryResult(
+                    status=status,
+                    filename=spec.filename,
+                    byte_size=byte_size,
+                    channel_id=self.channel_id,
+                    error_code=error_code,
+                    error=redact(str(exc)),
+                    operator_note=degradation_note(status, filename=spec.filename, channel=self.channel_type),
+                    sha256=spec.sha256,
+                    dedupe_key=plan.dedupe_key,
+                    recorded_at=now_iso,
+                )
+
+        if upload_failure is not None:
+            # Degrade gracefully: append operator-actionable note directly to the inline summary.
+            await record_file_delivery_safe(spec, upload_failure)
+            body = append_note(inline_text, upload_failure.operator_note)
+            if notice.target.group:
+                body = for_group(body)
+            receipt = await send_inline(body)
+            if receipt.success and not receipt.pending:
+                progress.sent("result_file")
+            return receipt
+
+        assert file_key is not None
+        receipt = await send_inline(inline_text)
+        if not receipt.success or receipt.pending:
+            return receipt
+
+        try:
+            file_msg_id = await self._send_target_file(
+                notice.target, file_key, idempotency_key=plan.dedupe_key, return_id=True
+            )
+            file_result = FileDeliveryResult(
+                status=FileDeliveryStatus.SENT,
+                filename=spec.filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                external_id=file_msg_id,
+                file_key=file_key,
+                sha256=spec.sha256,
+                dedupe_key=plan.dedupe_key,
+                recorded_at=now_iso,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status, error_code = classify_lark_file_error(exc)
+            file_result = FileDeliveryResult(
+                status=status,
+                filename=spec.filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                file_key=file_key,
+                error_code=error_code,
+                error=redact(str(exc)),
+                operator_note=degradation_note(status, filename=spec.filename, channel=self.channel_type),
+                sha256=spec.sha256,
+                dedupe_key=plan.dedupe_key,
+                recorded_at=now_iso,
+            )
+
+        await record_file_delivery_safe(spec, file_result)
+        if file_result.status is FileDeliveryStatus.SENT:
+            resolved_chat = notice.target.id if notice.target.kind is TargetKind.CHAT else self._resolve_user_chat(notice.target.id)
+            self._note_chat_activity(resolved_chat)
+        elif file_result.operator_note:
+            note_body = for_group(file_result.operator_note) if notice.target.group else file_result.operator_note
+            try:
+                await self._send_target(replace(notice.target, mention=None), note_body)
+            except Exception:
+                logger.warning("%s: failed to send result file degradation note to %s", self.channel_id, notice.target.id, exc_info=True)
+        progress.sent("result_file")
+        return receipt
 
     async def _turned_off(self, chat_id: str, group_message: str | None, *, manager_id: str,
                           explicit: bool = False, stop: bool = False) -> bool:

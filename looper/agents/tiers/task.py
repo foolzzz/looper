@@ -845,12 +845,25 @@ class TaskRouter:
         if ends_task(status) and (notice := self._notice(
                 task, status, summary, branch_line, delivery_summary=payload.get("delivery_summary"),
                 evidence=acceptance_result.ResultEvidence.from_payload(payload.get("acceptance")))) is not None:
-            from ..task_notice import annotate_long_result, chat_fact_link
+            from ..result_file_delivery import build_result_file_spec
+            from ..task_notice import annotate_long_result_with_stored, chat_fact_link
 
-            text = await annotate_long_result(
-                notice.text, task_id, expected_run_no=run_no if completed else task.run_no,
+            effective_run_no = run_no if completed else task.run_no
+            text, stored_step_summary = await annotate_long_result_with_stored(
+                notice.text, task_id, expected_run_no=effective_run_no,
                 link=chat_fact_link(self._dashboard_url, task_id, notice.channel, group=notice.target.group))
-            notice = replace(notice, text=text)
+            result_file = None
+            if completed:
+                name = db_tasks.task_name(title=task.title, goal_id=task.goal_id, requirement=task.requirement,
+                                          task_id=task.task_id)
+                result_file = build_result_file_spec(
+                    task_id=task_id,
+                    run_no=effective_run_no,
+                    title=name,
+                    result_summary=summary,
+                    stored_step_summary=stored_step_summary,
+                )
+            notice = replace(notice, text=text, result_file=result_file)
             payload = {**payload, "notice": notice.payload()}
         if branch_line:  # where a worktree task's work is, for the Manager's completion turn (``completion_events``)
             payload = {**payload, "branch_line": branch_line}
