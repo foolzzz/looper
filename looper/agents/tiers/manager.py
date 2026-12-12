@@ -1480,7 +1480,8 @@ class ManagerAgent:
             channel, chat = origin["channel"], origin["chat"]
             exclude_operator_sessions = False
             if (session_routing.scoped(self.agent_id)
-                    or session_routing.operator_group_sessions(self.agent_id)) and origin["group"]:
+                    or session_routing.operator_group_sessions(self.agent_id)
+                    or envelope.metadata.get("global_routed") is True) and origin["group"]:
                 from ..operator_identity import GroupSender, group_sender, operator_sender_id
 
                 exclude_operator_sessions = True

@@ -6,10 +6,10 @@ dashboard for task management and real-time monitoring.
 ## Tiers
 
 ```
-User → Work/Lark/Telegram → [Ingress Gate → Global Message Router (RFC)] → Manager → TaskRouter → Planner → WorkerPool → Agent Runtime
+User → Work/Lark/Telegram → [Ingress Gate → Global Message Router] → Manager → TaskRouter → Planner → WorkerPool → Agent Runtime
 ```
 
-> **Note:** Native channels currently resolve messages via bot ownership and per-chat bindings / pools (`## Channels`). The decoupled three-layer model (**Ingress Gate → Global Message Router → Digital Employee Manager**, removing mandatory chat-to-Manager bindings and adding first-class `ignore` routing decisions) is specified in the [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md) (proposed, pending implementation).
+> **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 implemented; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md) — Phase 2 `routing_rules` and Phase 3 event unification remain planned).
 
 ### Manager (`looper/agents/tiers/manager.py`)
 
@@ -12658,24 +12658,31 @@ prefix and recorded in `chat_message_routes` so subsequent replies hit L1 in 0 m
 Chat scope checks (`scope_config`) and scope reconciliation apply uniformly across the
 primary Manager and every secondary pool Manager.
 
-**Global message routing & Digital Employee model (proposed; [PRD & ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)).**
+**Global message routing & Digital Employee model (Phase 1 implemented; [PRD & ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)).**
 To eliminate mandatory chat-to-Manager bindings and let each Manager operate as an independent
-digital employee within its declared capability scope, the proposed v0 design splits native
-messaging into three orthogonal layers:
+digital employee within its declared capability scope, native channels support switching
+`channel_configs.routing_mode` from `legacy_bot` (default, preserving existing behavior) to
+`global_router`, splitting native messaging into three orthogonal layers:
 1. **Ingress Gate (`channel_chat_admissions`):** owns per-chat admission (`off`, `mention_only`
-   default for new chats, or opt-in `ambient` listening), sender allowlists/policy, and a
-   chat/principal capability cap—independent of any `manager_id`.
+   default for new chats, or opt-in `ambient` listening), sender allowlists/policy
+   (`operator_only`, `listed`, or Lark-only `chat`), ambient thresholds (`ambient_min_conf`,
+   `ambient_rate_limit`), and a chat capability cap (`scope_cap_id`)—independent of any
+   `manager_id` (`channel_chat_admissions.{list,put,delete}`).
 2. **Global Message Router (`chat_routing.py`, R0–R4):** evaluates every admitted message
    against the global pool of eligible Managers (`managers.routing_mode`, `access_scope`,
-   `routing_aliases`, `routing_hint`) plus optional priority rules (`routing_rules`), with
-   first-class `ignore` outcomes. Hard R0 `access_scope` pruning runs before R1 explicit tags,
-   R2 rules, R3 thread/gate affinity, and R4 tool-less `chat_router` classification (RFC 0001).
-   Ambiguous or timed-out routes fail open to the default Manager for operator direct messages
-   and explicit `@mentions`, and fail closed to `ignore` for ambient group messages.
-3. **Digital Employee execution (`chat_scopes.py`):** computes effective permissions as the
-   intersection `manager_scope ∩ chat_or_sender_cap` for non-operator turns (enforced via
-   `PLATFORM_TOOLS` / `RESTRICTED_READ`), while preserving existing `manager_chat_bindings`
-   as backward-compatible high-priority pins and exposing read-only `routing.simulate` dry-runs.
+   `default_scope_id`, `routing_priority`, `routing_aliases`, `routing_hint`), with first-class
+   `ignore` outcomes (`RouteOutcomeAction.IGNORE`). Hard R0 `access_scope` pruning runs before
+   R1 explicit tags, R3 thread/gate affinity, `/stop` fast-path (non-ambient), and R4 tool-less
+   `chat_router` classification (RFC 0001). Ambiguous or timed-out routes fail open to an
+   eligible default Manager for direct messages and explicit `@mentions`, and fail closed to
+   `ignore` (silent drop: no reply, no reaction, no status line) for ambient group messages.
+   Phase 2 adds deterministic `routing_rules` (R2).
+3. **Digital Employee execution (`chat_scopes.py`):** computes effective permissions for
+   non-operator global-routed turns as the intersection
+   `intersect_capabilities(manager_scope, chat_cap)` (enforced via `PLATFORM_TOOLS` /
+   `RESTRICTED_READ`, never `SHELL`), while preserving existing `manager_chat_bindings` as
+   backward-compatible high-priority pins and exposing operator-only read-only `routing.simulate`
+   dry-runs.
 Bindings and policy share a committed registry snapshot; ordinary text never falls
 back to another Manager. Already admitted turns retain their destination, thread
 and correlation, and existing tasks retain their Manager and stored bot/chat for

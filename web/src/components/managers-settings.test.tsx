@@ -22,7 +22,10 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   fetchRegistry: vi.fn(async () => ({ providers: [], profiles: [] })),
 }));
 
-vi.mock("@/lib/chat-bindings-api", () => ({ fetchChatBindings: vi.fn(async () => []) }));
+vi.mock("@/lib/chat-bindings-api", () => ({
+  fetchChatBindings: vi.fn(async () => []),
+  listCapabilitySets: vi.fn(async () => []),
+}));
 vi.mock("@/lib/v1", async (original) => ({
   ...(await original<typeof import("@/lib/v1")>()),
   callV1: vi.fn(async (path: string) => {

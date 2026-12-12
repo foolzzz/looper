@@ -56,16 +56,21 @@ from .base import (
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
+from ...db.chat_admissions import AdmissionSenderPolicy, AdmitMode
+from ..chat_router_role import TriggerKind
+from ..operator_identity import is_operator_sender
 from .chat_routing import (
     ChatResolver,
     RouteAction,
     RouteDecision,
     RouteLayer,
+    RouteOutcomeAction,
     format_multi_manager_reply,
     load_manager_route_infos,
     log_route,
     observe_chat,
     record_message_route_safe,
+    resolve_global_route,
     resolve_message_route,
 )
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
@@ -136,9 +141,11 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
         self._manager_info_loader: Any = None
+        self._all_managers_loader: Any = None
         self._route_lookup: Any = None
         self._gate_lookup: Any = None
         self._router_runner: Any = None
+        self._verdict_runner: Any = None
         self._route_recorder: Any = None
         self._operator_id_loader: Any = None
         if type(backlog_max_age_seconds) is not int or backlog_max_age_seconds <= 0:
@@ -500,7 +507,8 @@ class TelegramChannelAdapter(ChannelAdapter):
         if chat_id is None or self._resolve_chat is None:
             return False
         try:
-            return len(self._resolve_chat(self.channel_id, str(chat_id)).pool) > 1
+            decision = self._resolve_chat(self.channel_id, str(chat_id))
+            return len(decision.pool) > 1 or (decision.global_router and not decision.explicit)
         except Exception:
             return False
 
@@ -1002,11 +1010,49 @@ class TelegramChannelAdapter(ChannelAdapter):
                 self._reached_publish.discard(update.update_id)
         return handle
 
+    def _is_group_mention(self, update: Any, text: str) -> bool:
+        """Whether a Telegram group message explicitly addresses this bot (@mention, command, or reply to bot)."""
+        message = getattr(update, "message", None)
+        bot = getattr(self._app, "bot", None) if self._app is not None else None
+        bot_username = (getattr(bot, "username", None) or "").lstrip("@").lower()
+        bot_id = getattr(bot, "id", None)
+        if message is not None:
+            replied = getattr(message, "reply_to_message", None)
+            replied_user = getattr(replied, "from_user", None) if replied is not None else None
+            if bot_id is not None and getattr(replied_user, "id", None) == bot_id:
+                return True
+            entities = getattr(message, "entities", None) or ()
+            for entity in entities:
+                etype = getattr(entity, "type", "")
+                offset = getattr(entity, "offset", 0)
+                length = getattr(entity, "length", 0)
+                if etype == "mention" and bot_username:
+                    mention_text = text[offset:offset + length].lstrip("@").lower()
+                    if mention_text == bot_username:
+                        return True
+                elif etype == "bot_command":
+                    cmd_text = text[offset:offset + length]
+                    if "@" not in cmd_text:
+                        return True
+                    _, _, target = cmd_text.partition("@")
+                    if bot_username and target.lower() == bot_username:
+                        return True
+        if bot_username and f"@{bot_username}" in text.lower():
+            return True
+        return False
+
     async def _admitted(self, update: Any, *, text_required: bool = False) -> RouteDecision | None:
         chat_id = update.effective_chat.id
         route = (self._resolve_chat(self.channel_id, str(chat_id)) if self._resolve_chat is not None
                  else RouteDecision(RouteAction.ADMIT, self._manager_id))
-        if not self._admits(update, route.senders):
+        if route.global_router and not route.explicit and route.admission_sender_policy is AdmissionSenderPolicy.OPERATOR_ONLY:
+            operator_id = await self._load_operator_id()
+            user = getattr(update, "effective_user", None)
+            is_bot = getattr(user, "is_bot", False) is True
+            uid = str(user.id) if user is not None else None
+            if is_bot or not is_operator_sender(uid, operator_id):
+                return None
+        elif not self._admits(update, route.senders):
             return None
         if text_required and (not update.message or not update.message.text):
             return None
@@ -1161,15 +1207,56 @@ class TelegramChannelAdapter(ChannelAdapter):
         import uuid as _uuid
 
         chat_id = update.effective_chat.id
+        group = chat_id < 0
+        is_bot = getattr(update.effective_user, "is_bot", False) is True
+        is_person = (
+            not is_bot
+            and getattr(update.message, "sender_chat", None) is None
+        )
         resolved_pool = None
-        if len(route.pool) > 1:
+        resolved_global = None
+        if route.global_router and not route.explicit:
+            if group:
+                mentioned = self._is_group_mention(update, text)
+                if not mentioned:
+                    if route.admit_mode is not AdmitMode.AMBIENT or is_bot:
+                        return
+                    trigger_kind = TriggerKind.AMBIENT
+                else:
+                    trigger_kind = TriggerKind.MENTION
+            else:
+                trigger_kind = TriggerKind.DIRECT
             operator_id = await self._load_operator_id()
             replied = getattr(update.message, "reply_to_message", None) if update.message is not None else None
             reply_refs = [str(replied.message_id)] if replied is not None else []
-            is_person = (
-                getattr(update.effective_user, "is_bot", False) is not True
-                and getattr(update.message, "sender_chat", None) is None
+            resolved_global = await resolve_global_route(
+                channel_id=self.channel_id,
+                channel_type="telegram",
+                chat_id=str(chat_id),
+                text=text,
+                sender_id=str(update.effective_user.id) if getattr(update, "effective_user", None) is not None else None,
+                group=group,
+                trigger_kind=trigger_kind,
+                person=is_person,
+                reply_refs=reply_refs,
+                operator_id=operator_id,
+                default_manager_id=self._manager_id,
+                ambient_min_conf=route.ambient_min_conf,
+                ambient_rate_limit=route.ambient_rate_limit,
+                all_managers_loader=self._all_managers_loader,
+                route_lookup=self._route_lookup,
+                gate_lookup=self._gate_lookup,
+                manager_running=self._manager_running,
+                verdict_runner=self._verdict_runner,
             )
+            if resolved_global.action is RouteOutcomeAction.IGNORE or resolved_global.manager_id is None:
+                return
+            text = resolved_global.text
+            route = replace(route, manager_id=resolved_global.manager_id, route_layer=resolved_global.route_layer)
+        elif len(route.pool) > 1:
+            operator_id = await self._load_operator_id()
+            replied = getattr(update.message, "reply_to_message", None) if update.message is not None else None
+            reply_refs = [str(replied.message_id)] if replied is not None else []
             resolved_pool = await resolve_message_route(
                 channel_id=self.channel_id,
                 channel_type="telegram",
@@ -1177,7 +1264,7 @@ class TelegramChannelAdapter(ChannelAdapter):
                 decision=route,
                 text=text,
                 sender_id=str(update.effective_user.id) if getattr(update, "effective_user", None) is not None else None,
-                group=chat_id < 0,
+                group=group,
                 person=is_person,
                 reply_refs=reply_refs,
                 operator_id=operator_id,
@@ -1192,8 +1279,9 @@ class TelegramChannelAdapter(ChannelAdapter):
 
         if await self._turned_off(update.effective_chat.id, route, text):
             return
-        if (resolved_pool is not None and update.message is not None
-                and resolved_pool.route_layer is not RouteLayer.STOP_ACTIVE):
+        active_route = resolved_global or resolved_pool
+        if (active_route is not None and update.message is not None
+                and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
             recorder = self._route_recorder or record_message_route_safe
             await recorder(
                 self.channel_id,
@@ -1201,13 +1289,13 @@ class TelegramChannelAdapter(ChannelAdapter):
                 str(chat_id),
                 route.manager_id,
                 direction="inbound",
-                route_layer=resolved_pool.route_layer.value,
+                route_layer=active_route.route_layer.value,
             )
         log_route(logger, self.channel_id, str(update.effective_chat.id), route,
                   via_chat_senders=str(update.effective_user.id) not in self._allowlist.ids,
-                  route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
-                  pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
-                  router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
+                  route_layer=active_route.route_layer if active_route is not None else None,
+                  pool_size=active_route.pool_size if active_route is not None else None,
+                  router_latency_ms=active_route.router_latency_ms if active_route is not None else None)
         self._acknowledge(update)
         correlation_id = str(_uuid.uuid4())
         self._remember(correlation_id, chat_id)
@@ -1235,8 +1323,10 @@ class TelegramChannelAdapter(ChannelAdapter):
             metadata["channel_manager_id"] = self._manager_id
             metadata["channel_thread_id"] = channel_thread_id(self.channel_id, str(chat_id), route.manager_id,
                                                               self._manager_id)
-        if resolved_pool is not None:
-            metadata["route_layer"] = resolved_pool.route_layer.value
+        if active_route is not None:
+            metadata["route_layer"] = active_route.route_layer.value
+        if resolved_global is not None:
+            metadata["global_routed"] = True
         envelope = MessageEnvelope.create(
             source=self._address,
             target=manager_address(route.manager_id),

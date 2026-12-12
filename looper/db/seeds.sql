@@ -1,6 +1,19 @@
 -- Builtin rows are initialized on every startup without overwriting saved choices.
-INSERT INTO managers (id, name, tools, task_scope, idle_timeout_seconds)
-    VALUES ('manager', 'Manager', 'all', 'all', 0) ON CONFLICT (id) DO NOTHING;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'managers' AND column_name = 'routing_mode'
+    ) THEN
+        INSERT INTO managers (id, name, tools, task_scope, idle_timeout_seconds, routing_mode)
+        VALUES ('manager', 'Manager', 'all', 'all', 0, 'global')
+        ON CONFLICT (id) DO NOTHING;
+    ELSE
+        INSERT INTO managers (id, name, tools, task_scope, idle_timeout_seconds)
+        VALUES ('manager', 'Manager', 'all', 'all', 0)
+        ON CONFLICT (id) DO NOTHING;
+    END IF;
+END $$;
 
 -- The role prompt is maintained by serve.seed_role_configs, as for the other roles.
 INSERT INTO role_configs (role, display_name, max_turns, timeout_seconds)

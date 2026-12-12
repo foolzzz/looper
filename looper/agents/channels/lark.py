@@ -55,17 +55,22 @@ from .base import (
 )
 from .chat_history import record_reply
 from .proactive import record_delivery, store_envelope_body
+from ...db.chat_admissions import AdmissionSenderPolicy, AdmitMode
+from ..chat_router_role import TriggerKind
+from ..operator_identity import is_operator_sender
 from .chat_routing import (
     ChatResolver,
     RouteAction,
     RouteDecision,
     RouteLayer,
+    RouteOutcomeAction,
     SenderPolicy,
     format_multi_manager_reply,
     load_manager_route_infos,
     log_route,
     observe_chat,
     record_message_route_safe,
+    resolve_global_route,
     resolve_message_route,
 )
 from . import lark_content, lark_quote
@@ -424,9 +429,11 @@ class LarkChannelAdapter(ChannelAdapter):
         self._resolve_chat = resolve_chat
         self._stop_chat = stop_chat
         self._manager_info_loader: Any = None
+        self._all_managers_loader: Any = None
         self._route_lookup: Any = None
         self._gate_lookup: Any = None
         self._router_runner: Any = None
+        self._verdict_runner: Any = None
         self._route_recorder: Any = None
         self._operator_id_loader: Any = None
         self._backoff = backoff
@@ -705,7 +712,8 @@ class LarkChannelAdapter(ChannelAdapter):
         if not chat_id or self._resolve_chat is None:
             return False
         try:
-            return len(self._resolve_chat(self.channel_id, chat_id).pool) > 1
+            decision = self._resolve_chat(self.channel_id, chat_id)
+            return len(decision.pool) > 1 or (decision.global_router and not decision.explicit)
         except Exception:
             return False
 
@@ -1172,9 +1180,17 @@ class LarkChannelAdapter(ChannelAdapter):
         return DeliveryReceipt(channel=self.channel_type, success=True)
 
     def _admits(self, sender: object, decision: RouteDecision | None, *, group: bool,
-                log_refusal: bool = True) -> bool:
-        """The admission rule of a message: a group bound explicitly with ``sender_policy`` ``chat`` admits everyone
-        in it; else the bot's allowlist or the binding's extra senders."""
+                log_refusal: bool = True, operator_id: str | None = None, bot: bool = False) -> bool:
+        """The admission rule of a message: global-router admission policies, explicit chat bindings, or allowlist."""
+        if decision is not None and decision.global_router and not decision.explicit:
+            if decision.admission_sender_policy is AdmissionSenderPolicy.OPERATOR_ONLY:
+                admitted = (not bot) and isinstance(sender, str) and is_operator_sender(sender, operator_id)
+                if not admitted and log_refusal:
+                    logger.warning("%s: dropped a message from sender %r under operator_only admission policy",
+                                   self.channel_id, str(sender or "<unknown>")[:80])
+                return admitted
+            if group and decision.admission_sender_policy is AdmissionSenderPolicy.CHAT:
+                return True
         chat_policy = group and decision is not None and decision.explicit and decision.sender_policy == "chat"
         return chat_policy or self._allowlist.admits(
             sender, chat_senders=decision.senders if decision is not None else frozenset(), log_refusal=log_refusal)
@@ -2737,22 +2753,40 @@ class LarkChannelAdapter(ChannelAdapter):
                         chat_id)
             event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
             return None
+        admitted = event.get("admitted")
+        decision = (self._resolve_chat(self.channel_id, chat_id)
+                    if admitted is not False and self._resolve_chat is not None else None)
+        sender_type = event.get("sender_type")
+        bot = sender_type in ("app", "bot")
         bot_mentions = self._bot_mentions(event)
-        if group and not bot_mentions:
+        ambient_allowed = bool(
+            group and decision is not None and decision.admit_mode is AdmitMode.AMBIENT and not bot
+        )
+        if group and not bot_mentions and not ambient_allowed:
             # Not addressed to the bot: nothing at all happens, not even a record of who wrote.
             logger.debug("%s: ignored a group message that does not @-mention the bot (%s)", self.channel_id, chat_id)
             event["_ignore_reason"] = CatchupIgnoreReason.NOT_MENTIONED
             return None
+        trigger_kind = (
+            TriggerKind.DIRECT
+            if not group
+            else (TriggerKind.MENTION if bot_mentions else TriggerKind.AMBIENT)
+        )
 
         # Before anything else: an unlisted sender is logged, recorded (who, where and when) and never answered.
         # The bot stream already decided admission before queueing; CLI events decide here.
-        admitted = event.get("admitted")
-        decision = (self._resolve_chat(self.channel_id, chat_id)
-                    if admitted is not False and self._resolve_chat is not None else None)
         if not group and decision is not None:
             decision = replace(decision, sender_policy=SenderPolicy.LISTED)
-        sender_type = event.get("sender_type")
-        bot = sender_type in ("app", "bot")
+        operator_id: str | None = None
+        operator_loaded = False
+        if (
+            decision is not None
+            and decision.global_router
+            and not decision.explicit
+            and decision.admission_sender_policy is AdmissionSenderPolicy.OPERATOR_ONLY
+        ):
+            operator_id = await self._load_operator_id()
+            operator_loaded = True
         log_refusal = True
         if bot:
             now = monotonic()
@@ -2763,7 +2797,8 @@ class LarkChannelAdapter(ChannelAdapter):
             logger.warning("%s: dropped a message from sender %r, refused by the stream prefilter",
                            self.channel_id, str(sender_open_id or "<unknown>")[:80])
         if admitted is False or (admitted is not True and not self._admits(sender_open_id, decision, group=group,
-                                                                           log_refusal=log_refusal)):
+                                                                           log_refusal=log_refusal,
+                                                                           operator_id=operator_id, bot=bot)):
             if bot:
                 event["_bot_outcome"] = "refused"
                 if log_refusal:
@@ -2828,6 +2863,9 @@ class LarkChannelAdapter(ChannelAdapter):
                 event["_ignore_reason"] = CatchupIgnoreReason.NOT_ADMITTED
                 return None
         if inbound.kind is lark_content.ContentKind.UNSUPPORTED:
+            if trigger_kind is TriggerKind.AMBIENT:
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
             if await self._turned_off(chat_id, message_id if group else None, manager_id=manager_id,
                                       explicit=explicit, stop=False):
                 event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
@@ -2852,8 +2890,49 @@ class LarkChannelAdapter(ChannelAdapter):
                                chat_id, exc_info=True)
             return True
         resolved_pool = None
-        if decision is not None and len(decision.pool) > 1:
-            operator_id = await self._load_operator_id()
+        resolved_global = None
+        if decision is not None and decision.global_router and not decision.explicit:
+            if not operator_loaded:
+                operator_id = await self._load_operator_id()
+                operator_loaded = True
+            reply_refs = [ref for ref in (event.get("reply_to"), event.get("root_id")) if isinstance(ref, str) and ref]
+            thread_key = event.get("thread_id") or event.get("root_id")
+            resolved_global = await resolve_global_route(
+                channel_id=self.channel_id,
+                channel_type=self.channel_type,
+                chat_id=chat_id,
+                text=text,
+                sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
+                group=group,
+                trigger_kind=trigger_kind,
+                person=not bot,
+                reply_refs=reply_refs,
+                thread_id=thread_key if isinstance(thread_key, str) else None,
+                operator_id=operator_id,
+                default_manager_id=self._manager_id,
+                ambient_min_conf=decision.ambient_min_conf,
+                ambient_rate_limit=decision.ambient_rate_limit,
+                all_managers_loader=self._all_managers_loader,
+                route_lookup=self._route_lookup,
+                gate_lookup=self._gate_lookup,
+                manager_running=self._manager_running,
+                verdict_runner=self._verdict_runner,
+            )
+            if resolved_global.action is RouteOutcomeAction.IGNORE or resolved_global.manager_id is None:
+                if ingress is not None:
+                    ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
+                event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
+                return None
+            manager_id = resolved_global.manager_id
+            text = resolved_global.text
+            decision = replace(decision, manager_id=manager_id, route_layer=resolved_global.route_layer)
+            metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
+            metadata["route_layer"] = resolved_global.route_layer.value
+            metadata["global_routed"] = True
+        elif decision is not None and len(decision.pool) > 1:
+            if not operator_loaded:
+                operator_id = await self._load_operator_id()
+                operator_loaded = True
             reply_refs = [ref for ref in (event.get("reply_to"), event.get("root_id")) if isinstance(ref, str) and ref]
             thread_key = event.get("thread_id") or event.get("root_id")
             resolved_pool = await resolve_message_route(
@@ -2884,7 +2963,8 @@ class LarkChannelAdapter(ChannelAdapter):
                                   explicit=explicit, stop=stop):
             event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
             return None
-        if resolved_pool is not None and message_id and resolved_pool.route_layer is not RouteLayer.STOP_ACTIVE:
+        active_route = resolved_global or resolved_pool
+        if active_route is not None and message_id and active_route.route_layer is not RouteLayer.STOP_ACTIVE:
             recorder = self._route_recorder or record_message_route_safe
             thread_key = event.get("thread_id") or event.get("root_id")
             await recorder(
@@ -2893,7 +2973,7 @@ class LarkChannelAdapter(ChannelAdapter):
                 chat_id,
                 manager_id,
                 direction="inbound",
-                route_layer=resolved_pool.route_layer.value,
+                route_layer=active_route.route_layer.value,
                 thread_id=thread_key if isinstance(thread_key, str) else None,
             )
         if bot:
@@ -2902,9 +2982,9 @@ class LarkChannelAdapter(ChannelAdapter):
             ingress["route_decided_at"] = datetime.now(timezone.utc).isoformat()
         log_route(logger, self.channel_id, chat_id, decision or RouteDecision(RouteAction.ADMIT, manager_id, explicit),
                   via_chat_senders=sender_open_id not in self._allowlist.ids,
-                  route_layer=resolved_pool.route_layer if resolved_pool is not None else None,
-                  pool_size=resolved_pool.pool_size if resolved_pool is not None else None,
-                  router_latency_ms=resolved_pool.router_latency_ms if resolved_pool is not None else None)
+                  route_layer=active_route.route_layer if active_route is not None else None,
+                  pool_size=active_route.pool_size if active_route is not None else None,
+                  router_latency_ms=active_route.router_latency_ms if active_route is not None else None)
         self._reactions.add(chat_id, message_id)  # the bot saw it; in the background, the Manager gets it now
         return _PreparedIngress(
             event=event,

@@ -182,3 +182,68 @@ export async function deleteOverride(binding: Pick<Binding, "channel_id" | "chat
   if ("status" in result) throw new ChatBindingConfirmation(result);
   return result;
 }
+
+export type AdmitMode = "off" | "mention_only" | "ambient";
+export type AdmissionSenderPolicy = "operator_only" | "listed" | "chat";
+
+export interface ChatAdmission {
+  channel_id: string;
+  chat_id: string;
+  admit_mode: AdmitMode;
+  sender_policy: AdmissionSenderPolicy;
+  allowed_senders: string[];
+  scope_cap_id: string | null;
+  ambient_min_conf: number;
+  ambient_rate_limit: number;
+  updated_at: string;
+}
+
+export interface ChatAdmissionInput {
+  channel_id: string;
+  chat_id: string;
+  admit_mode?: AdmitMode;
+  sender_policy?: AdmissionSenderPolicy;
+  allowed_senders?: string[];
+  scope_cap_id?: string | null;
+  ambient_min_conf?: number;
+  ambient_rate_limit?: number;
+}
+
+export async function fetchChatAdmissions(
+  filters: { channel_id?: string } = {},
+  signal?: AbortSignal,
+): Promise<ChatAdmission[]> {
+  const result = await callV1<{ admissions: ChatAdmission[] }>(
+    "/api/v1/channel_chat_admissions/list",
+    filters,
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "needs_confirmation", result.impact);
+  return result.admissions;
+}
+
+export async function putChatAdmission(input: ChatAdmissionInput): Promise<{ admission: ChatAdmission }> {
+  const result = await callV1<{ admission: ChatAdmission }>("/api/v1/channel_chat_admissions/put", input);
+  if ("status" in result) throw new ChatBindingConfirmation(result);
+  return result;
+}
+
+export async function confirmChatAdmission(
+  confirmation: V1PendingConfirmation,
+): Promise<{ admission: ChatAdmission }> {
+  const result = await confirmV1<{ admission: ChatAdmission }>(confirmation.confirmation_id, confirmation.session);
+  if ("status" in result) throw new ChatBindingConfirmation(result);
+  return result;
+}
+
+export async function deleteChatAdmission(
+  channelId: string,
+  chatId: string,
+): Promise<{ channel_id: string; chat_id: string; deleted: boolean }> {
+  const result = await callV1<{ channel_id: string; chat_id: string; deleted: boolean }>(
+    "/api/v1/channel_chat_admissions/delete",
+    { channel_id: channelId, chat_id: chatId },
+  );
+  if ("status" in result) throw new V1Error(202, "needs_confirmation", result.impact);
+  return result;
+}

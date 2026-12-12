@@ -281,6 +281,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "mcp_tool_levels.put": INSIDE,  # stores MCP trust declarations; runs no MCP call
 
     "manager_chat_bindings.put": EXTERNAL,  # a bound chat's people talk to a Manager, which answers them there
+    "channel_chat_admissions.put": EXTERNAL,  # an admitted chat's people reach global-routed digital employees there
     "intent_bindings.put": INSIDE,  # maps a chat to a project; sends nothing anywhere
     # toggles bound_chats_only; the admission it widens is chat_routing's operator-only refusal to guard
     "channel_chats.set_policy": INSIDE,

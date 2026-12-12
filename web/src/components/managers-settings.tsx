@@ -25,8 +25,10 @@ import {
   fetchRoleTemplates,
   putManagerTemplate,
   updateManager,
+  type ManagerAccessScope,
   type ManagerFields,
   type ManagerInfo,
+  type ManagerRoutingMode,
   type ManagerTools,
   type Project,
   type TaskPolicy,
@@ -39,7 +41,7 @@ import { ManagerChatBindings, useManagerChatBindings } from "@/components/manage
 import { ManagerSessions } from "@/components/manager-sessions";
 import { ManagerCleanup } from "@/components/manager-cleanup";
 import { ManagerInstalls } from "@/components/manager-installs";
-import type { Binding } from "@/lib/chat-bindings-api";
+import { listCapabilitySets, type Binding, type CapabilitySet } from "@/lib/chat-bindings-api";
 import { MANAGER_EXAMPLE } from "@/lib/manager-example";
 import { settingsHref } from "@/lib/settings-pages";
 import { errorText, useAction } from "@/lib/use-action";
@@ -70,6 +72,10 @@ interface ManagerDraft {
   idle_timeout_seconds: string;
   routing_aliases: string;
   routing_hint: string;
+  routing_mode: ManagerRoutingMode;
+  access_scope: ManagerAccessScope;
+  default_scope_id: string | null;
+  routing_priority: string;
   enabled: boolean;
 }
 
@@ -94,6 +100,10 @@ function draftOf(manager: ManagerInfo | null): ManagerDraft {
     idle_timeout_seconds: String(manager?.idle_timeout_seconds ?? 1800),
     routing_aliases: (manager?.routing_aliases ?? []).join(", "),
     routing_hint: manager?.routing_hint ?? "",
+    routing_mode: manager?.routing_mode ?? (manager?.builtin ? "global" : "explicit_only"),
+    access_scope: manager?.access_scope ?? "operator_only",
+    default_scope_id: manager?.default_scope_id ?? null,
+    routing_priority: String(manager?.routing_priority ?? 100),
     enabled: manager?.enabled ?? true,
   };
 }
@@ -127,10 +137,14 @@ function ManagerForm({
   const draftRevision = useRef(0);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsError, setProjectsError] = useState("");
+  const [capabilitySets, setCapabilitySets] = useState<CapabilitySet[]>([]);
   useEffect(() => {
     let alive = true;
     fetchProjects().then((list) => { if (alive) setProjects(list); })
       .catch((err) => { if (alive) setProjectsError(errorText(err)); });
+    listCapabilitySets().then((sets) => {
+      if (alive) setCapabilitySets(sets.filter((s) => s.id !== "full" && s.id !== "legacy"));
+    }).catch(() => {});
     return () => { alive = false; };
   }, []);
   const action = useAction();
@@ -166,17 +180,26 @@ function ManagerForm({
         }
         const aliases = parseAliases(draft.routing_aliases);
         const routingHint = draft.routing_hint.trim();
+        const routingPriority = Number(draft.routing_priority);
+        if (!draft.routing_priority.trim() || !Number.isInteger(routingPriority) || routingPriority < 0 || routingPriority > 1000) {
+          throw new Error("Routing priority must be a whole number from 0 to 1000.");
+        }
         if (!manager) {
-          const { key, scope_project_ids, routing_aliases: _rawAliases, routing_hint: _rawHint, ...rest } = draft;
+          const { key, scope_project_ids, routing_aliases: _rawAliases, routing_hint: _rawHint, routing_priority: _rawPrio, ...rest } = draft;
           await createManager({ key: key.trim(), ...rest,
             ...(draft.task_scope === "projects" ? { scope_project_ids } : {}),
             ...(aliases.length ? { routing_aliases: aliases } : {}),
             ...(routingHint ? { routing_hint: routingHint } : {}),
+            routing_priority: routingPriority,
             name, description, idle_timeout_seconds: idleTimeout });
         } else if (fixed) {
           const changes: ManagerFields = { name, description };
           if (aliases.join(",") !== (manager.routing_aliases ?? []).join(",")) changes.routing_aliases = aliases;
           if (routingHint !== (manager.routing_hint ?? "")) changes.routing_hint = routingHint;
+          if (draft.routing_mode !== (manager.routing_mode ?? "global")) changes.routing_mode = draft.routing_mode;
+          if (draft.access_scope !== (manager.access_scope ?? "operator_only")) changes.access_scope = draft.access_scope;
+          if (draft.default_scope_id !== (manager.default_scope_id ?? null)) changes.default_scope_id = draft.default_scope_id;
+          if (routingPriority !== (manager.routing_priority ?? 100)) changes.routing_priority = routingPriority;
           await updateManager(manager.id, changes);
         } else {
           const changes: ManagerFields = {};
@@ -195,6 +218,10 @@ function ManagerForm({
           if (idleTimeout !== manager.idle_timeout_seconds) changes.idle_timeout_seconds = idleTimeout;
           if (aliases.join(",") !== (manager.routing_aliases ?? []).join(",")) changes.routing_aliases = aliases;
           if (routingHint !== (manager.routing_hint ?? "")) changes.routing_hint = routingHint;
+          if (draft.routing_mode !== (manager.routing_mode ?? "explicit_only")) changes.routing_mode = draft.routing_mode;
+          if (draft.access_scope !== (manager.access_scope ?? "operator_only")) changes.access_scope = draft.access_scope;
+          if (draft.default_scope_id !== (manager.default_scope_id ?? null)) changes.default_scope_id = draft.default_scope_id;
+          if (routingPriority !== (manager.routing_priority ?? 100)) changes.routing_priority = routingPriority;
           if (draft.enabled !== manager.enabled) changes.enabled = draft.enabled;
           await updateManager(manager.id, changes);
         }
@@ -253,6 +280,38 @@ function ManagerForm({
           <Input id={`${id}-routing-hint`} value={draft.routing_hint}
                  onChange={(e) => set({ routing_hint: e.target.value })}
                  placeholder="What messages should route to this Manager" />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-routing-mode`} className={LABEL}>Routing mode</label>
+          <select id={`${id}-routing-mode`} value={draft.routing_mode} className={SELECT}
+                  onChange={(e) => set({ routing_mode: e.target.value as ManagerRoutingMode })}>
+            <option value="global">Global (auto-routed)</option>
+            <option value="explicit_only">Explicit only (#alias / binding)</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-access-scope`} className={LABEL}>Access scope</label>
+          <select id={`${id}-access-scope`} value={draft.access_scope} className={SELECT}
+                  onChange={(e) => set({ access_scope: e.target.value as ManagerAccessScope })}>
+            <option value="operator_only">Operator only</option>
+            <option value="all_admitted">All admitted senders</option>
+          </select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-default-scope`} className={LABEL}>Default capability scope</label>
+          <select id={`${id}-default-scope`} value={draft.default_scope_id ?? ""} className={SELECT}
+                  onChange={(e) => set({ default_scope_id: e.target.value || null })}>
+            <option value="">Default (chat_only)</option>
+            {capabilitySets.map((s) => (
+              <option key={s.id} value={s.id}>{s.name} ({s.id})</option>
+            ))}
+          </select>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-routing-priority`} className={LABEL}>Routing priority</label>
+          <Input id={`${id}-routing-priority`} type="number" min={0} max={1000} value={draft.routing_priority}
+                 onChange={(e) => set({ routing_priority: e.target.value })} className="font-mono" />
         </div>
       </div>
       {fixed ? (

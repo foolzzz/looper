@@ -34,6 +34,11 @@ _MANAGER_FIELDS = {
                         "description": "Short unique aliases for explicit #alias or /as <alias> routing."},
     "routing_hint": {"type": "string", "maxLength": 300,
                      "description": "Single-line routing hint describing which messages this Manager handles."},
+    "routing_mode": _enum("global", "explicit_only", "off"),
+    "access_scope": _enum("operator_only", "all_admitted"),
+    "default_scope_id": {**_NULL_STR,
+                         "description": "Default capability set id for non-operator global-routed sessions (cannot be full or legacy)."},
+    "routing_priority": {"type": "integer", "minimum": 0, "maximum": 1000},
 }
 _VIEW_FIELDS = {
     "id": _STR, **_MANAGER_FIELDS, "builtin": _BOOL, "profile_name": _NULL_STR,
@@ -100,6 +105,16 @@ async def impact(server, operation, arguments, principal, headers, confirmation=
             return (f"{len(open_chats)} chats are open to everyone; anyone in them can then reach a Manager with all tools. "
                     f"Open chats: {chats}. Change Manager {manager_id} fields: {changes}? "
                     "This Manager can run commands on this machine.")
+        if fields.get("access_scope") == "all_admitted":
+            from ...db import managers as db_managers
+
+            current_row = await db_managers.get_manager(manager_id)
+            if current_row is not None and current_row.get("access_scope") != "all_admitted":
+                return (
+                    f"Widen Manager {manager_id} access_scope to all_admitted? "
+                    "Admitted non-operator senders in global-router chats will be able to reach this Manager "
+                    "within the intersection of its default_scope_id and each chat's scope_cap_id."
+                )
         if principal.kind == "operator":
             return None
         return (f"Change Manager {manager_id} fields: {changes}? "
