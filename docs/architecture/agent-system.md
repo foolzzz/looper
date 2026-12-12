@@ -12071,6 +12071,11 @@ precedes reading the body, including configuration uploads. A shell agent under 
 still deliberately read the file, imitate a browser or access the database;
 see [the RFC, section 5](rfcs/operator-api-auth-v0.zh-CN.md#5-agent-还能做到什么).
 
+> **Planned mobile authentication & iOS native client:** Per-device paired tokens (`looper_dev_`),
+> SSE `Last-Event-ID` resync, direct APNs HTTP/2 push notifications, and the native SwiftUI iOS client
+> (with platform-neutral backend contracts for future Android support) are specified in
+> [Mobile & iOS Native App PRD/ERD RFC](rfcs/mobile-ios-v0.zh-CN.md).
+
 A request whose `Origin` is not the server's own is refused with 403 and no
 response carries CORS headers. While the server listens on a loopback address,
 the `Host` must name a loopback address too, which defeats DNS rebinding.
