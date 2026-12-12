@@ -2409,6 +2409,13 @@ class PlannerAgent:
             "question": _clip("; ".join(item.question for item in gate.agenda), 500),
             **({"gate_id": gate_id} if gate_id is not None else {}),
         })
+        from .. import mobile_push
+        mobile_push.schedule_notify(
+            "gate_opened",
+            str(gate_id if gate_id is not None else step.step_id),
+            title=f"Gate 待批 · {step.label}",
+            body=gate.topic[:120],
+        )
 
     async def _open_wait(self, plan: TaskPlan, step: PlanStep) -> None:
         """The steps ``step``, a wait, depends on are done: it opens and waits."""

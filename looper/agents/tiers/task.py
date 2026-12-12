@@ -823,6 +823,16 @@ class TaskRouter:
             self._end_planner_token(task_id)
             await db_tasks._task_ended(task_id)
             branch_line = await self._finish_workspace(task)
+            from .. import mobile_push
+            completed_name = db_tasks.task_name(
+                title=task.title, goal_id=task.goal_id, requirement=task.requirement, task_id=task.task_id
+            )
+            mobile_push.schedule_notify(
+                "task_completed",
+                task_id,
+                title="任务已完成",
+                body=completed_name[:120],
+            )
 
         try:
             await db_activity.insert_activity(

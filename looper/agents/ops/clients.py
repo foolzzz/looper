@@ -382,6 +382,13 @@ class ClientOps:
             raise OpError(ErrorCode.RATE_LIMITED, "too many requests wait for the operator"
                           + (" from this client" if str(exc) == "client" else "") + "; try again later") from None
         await self._record(turn, tool, arguments, Risk.HIGH, "needs_confirmation", confirmation_id=row["id"])
+        from .. import mobile_push
+        mobile_push.schedule_notify(
+            "client_confirm",
+            str(row["id"]),
+            title="API 客户端待确认",
+            body=f"{principal.client_name or 'client'} · {tool.name}",
+        )
         return {"status": "pending_operator", "request_id": row["id"], "expires_at": row["expires_at"].isoformat(),
                 "shown": client_requests.render(row, summary=_summary(tool.description), first=rule.fields)}
 

@@ -92,16 +92,37 @@ async def run(server, operation, arguments, principal, headers):
 async def stream(server, operation, arguments, principal, headers, writer):
     task_id, cursor = arguments["task_id"], arguments.get("since", 0)
     await _task(task_id)
-    sub = server._broadcaster.subscribe(task_id)
+    device_id = getattr(principal, "device_id", None)
+    last_event_id = (headers.get("last-event-id") or "").strip() if headers else ""
+    epoch_mode = False
+    replayed_events = []
+    resync_required = False
+    if last_event_id:
+        if server._broadcaster.parse_event_id(last_event_id) is not None:
+            epoch_mode = True
+            replayed_events, resync_required = server._broadcaster.replay_since(last_event_id, task_id=task_id)
+        elif last_event_id.isdigit() and cursor == 0:
+            cursor = int(last_event_id)
+    sub = server._broadcaster.subscribe(task_id, device_id=device_id)
     started = False
     try:
         # Subscribe before reading: notifications during replay remain queued. Use
         # the database for live payloads too: bus notifications can be thin rows.
-        rows = await activity.list_activity(task_id, since_seq=cursor, limit=500)
+        rows = [] if epoch_mode and not resync_required else await activity.list_activity(task_id, since_seq=cursor, limit=500)
         terminal = (await _task(task_id))["status"] in {"completed", "failed", "stopped", "cancelled"}
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
                      b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n")
         started = True
+        if resync_required:
+            payload = json.dumps({"reason": "stale_or_restarted", "current_id": server._broadcaster.current_event_id})
+            writer.write(f"event: resync_required\ndata: {payload}\n\n".encode())
+            await writer.drain()
+        elif replayed_events:
+            for eid, _, ev in replayed_events:
+                if isinstance(ev.get("seq"), int):
+                    cursor = max(cursor, ev["seq"])
+                writer.write(f"id: {eid}\nevent: activity\ndata: {json.dumps(_event(ev))}\n\n".encode())
+                await writer.drain()
         while True:
             while rows:
                 for row in rows:
@@ -128,4 +149,4 @@ async def stream(server, operation, arguments, principal, headers, writer):
             raise OpError(ErrorCode.UNAVAILABLE, "activity is unavailable") from None
         # After headers, close the stream; reconnect replays from its last seq.
     finally:
-        server._broadcaster.unsubscribe(task_id, sub)
+        server._broadcaster.unsubscribe(task_id, sub, device_id=device_id)

@@ -111,6 +111,13 @@ async def create_hold(scope, ref, currency=None, limit=None, spent=None, reason=
         if task is not None:
             task.status = 'awaiting_budget'
     if created:
+        from . import mobile_push
+        mobile_push.schedule_notify(
+            "cost_hold",
+            str(row["id"]),
+            title="花费达到上限",
+            body=f"{row['scope']} · {row['scope_ref']}",
+        )
         try:
             await _question(row, pool=pool)
         except Exception:

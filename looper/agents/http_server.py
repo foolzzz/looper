@@ -17,6 +17,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import time
 import uuid
 import urllib.parse
@@ -31,12 +32,13 @@ from .degraded import HINT as DEGRADED_HINT
 from .degraded import REASON as DEGRADED_REASON
 from .degraded import DatabaseDegraded
 from ..db import api_clients as db_api_clients
+from ..db import mobile_devices as db_mobile_devices
 from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
 from ..ops_config import OpsConfig
 from . import (
     api_v1, attention, config_imports, config_transfer, keeper, kept_dirs, knowledge,
-    links, operator_auth, overview, projects, request_guard,
+    links, mobile_auth, mobile_push, operator_auth, overview, projects, request_guard,
     self_check,
 )
 from .broadcast import Broadcaster
@@ -378,6 +380,9 @@ class AgentHTTPServer:
         self._task_message_claim_lock = asyncio.Lock()
         # Set only while serve waits for an unreachable database; None on a normally started server.
         self._degraded = degraded
+        # Mobile device pairing rate limiter and active SSE streams indexed by device_id.
+        self._pairing_limiter = mobile_auth.PairingRateLimiter(clock=clock)
+        self._device_streams: dict[str, set[tuple[asyncio.Task[Any], asyncio.StreamWriter]]] = {}
 
     @property
     def listening(self) -> bool:
@@ -450,6 +455,7 @@ class AgentHTTPServer:
         if self._port == 0:
             self._port = self._server.sockets[0].getsockname()[1]
         if self._runtime_root is not None:
+            mobile_push.set_runtime_root(self._runtime_root)
             from .server_address import Publication
 
             try:
@@ -715,7 +721,36 @@ class AgentHTTPServer:
                     credential = operator_auth.bearer(headers)
                     token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
-                    if operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
+                    if mobile_auth.is_device_bearer(headers):
+                        if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
+                            mobile_auth.log_auth_rejected(reason="https_required", path=path, peer_host=peer_host)
+                            status, answer = api_v1.error(
+                                ErrorCode.FORBIDDEN,
+                                "https_required: remote mobile device tokens require HTTPS",
+                                details={"reason": "https_required"},
+                            )
+                            writer.write(_json_response(status, answer, headers=V1_HEADERS))
+                            await writer.drain()
+                            writer.close()
+                            return
+                        device, reject_reason = await db_mobile_devices.lookup_device_token(
+                            credential or "",
+                            ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host),
+                        )
+                        if device is None:
+                            mobile_auth.log_auth_rejected(
+                                reason=reject_reason or "invalid", path=path, peer_host=peer_host
+                            )
+                            status, answer = api_v1.error(ErrorCode.UNAUTHORIZED, "invalid or revoked device token")
+                            writer.write(_json_response(status, answer, headers={
+                                **V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}))
+                            await writer.drain()
+                            writer.close()
+                            return
+                        principal = api_v1.Principal(
+                            "operator", device_id=device["device_id"], device_scope=device["scope"]
+                        )
+                    elif operator_auth.is_retrieval(headers, token=token, peer_host=peer_host,
                                                   listen_host=listen_host, bind_host=self._host):
                         # Scope is checked before body reads, uploads, streams or v1 dispatch. Never trust a
                         # caller-supplied client label to restrict an unrestricted operator credential.
@@ -797,22 +832,32 @@ class AgentHTTPServer:
 
             if area is operator_auth.Access.SIGN_IN:
                 await self._handle_sign_in(method, path, query, headers, body, peer_host, writer)
+            elif area is operator_auth.Access.MOBILE:
+                await self._handle_mobile_api(method, path, query, headers, body, peer_host, local, reader, writer)
             elif area is operator_auth.Access.AGENT:
                 await self._handle_agent_api(method, path, headers, body, writer)
             elif area is operator_auth.Access.CLIENT:
+                v1_headers = headers
+                if "last-event-id" not in headers and query.get("last_event_id"):
+                    v1_headers = {**headers, "last-event-id": query["last_event_id"]}
                 if method == "POST" and path in ("/api/v1/tasks/activity_stream",
                         "/api/v1/operator_chat/reply_events", "/api/v1/operator_chat/thread_events"):
-                    stream = asyncio.create_task(self._handle_v1(method, path, query, headers, body, writer, principal))
+                    stream = asyncio.create_task(self._handle_v1(method, path, query, v1_headers, body, writer, principal))
+                    device_id = principal.device_id if principal is not None else None
+                    if device_id:
+                        self._register_device_stream(device_id, stream, writer)
                     disconnected = asyncio.create_task(reader.read())
                     try:
                         await asyncio.wait((stream, disconnected), return_when=asyncio.FIRST_COMPLETED)
                     finally:
+                        if device_id:
+                            self._unregister_device_stream(device_id, stream, writer)
                         for task in (stream, disconnected):
                             if not task.done():
                                 task.cancel()
                         await asyncio.gather(stream, disconnected, return_exceptions=True)
                 else:
-                    await self._handle_v1(method, path, query, headers, body, writer, principal)
+                    await self._handle_v1(method, path, query, v1_headers, body, writer, principal)
             elif path == operator_auth.SIGN_IN_LINK_PATH:
                 await self._sign_in_link(method, headers, peer_host, writer)
             elif area is operator_auth.Access.OPERATOR:
@@ -977,6 +1022,17 @@ class AgentHTTPServer:
                                                operation.operation_id, raw_body if upload is None else {},
                                                operation.risk)
             status, answer = api_v1.error(ErrorCode.FORBIDDEN, policy)
+        elif (principal.device_scope == "read_only" and operation is not None
+              and not mobile_auth.is_read_only_allowed(operation)):
+            mobile_auth.log_auth_rejected(
+                reason="read_only", path=path, peer_host=None, device_id=principal.device_id
+            )
+            log_refusal(logger, operation, principal, "forbidden")
+            status, answer = api_v1.error(
+                ErrorCode.FORBIDDEN,
+                "device_read_only: this mobile device has read-only access",
+                details={"reason": "device_read_only"},
+            )
         elif operation is not None and operation.operator_only and principal.kind != "operator":
             # Before any upload byte is read or staged, as for every operator-only operation.
             log_refusal(logger, operation, principal, "forbidden")
@@ -1606,6 +1662,463 @@ class AgentHTTPServer:
         writer.write(_json_response(HTTP_404, {"error": "not found"}))
         await writer.drain()
 
+    # --- Mobile API (/api/mobile/*) & device stream tracking ---
+
+    def _register_device_stream(
+        self, device_id: str, task: asyncio.Task[Any], writer: asyncio.StreamWriter
+    ) -> None:
+        self._device_streams.setdefault(device_id, set()).add((task, writer))
+
+    def _unregister_device_stream(
+        self, device_id: str, task: asyncio.Task[Any], writer: asyncio.StreamWriter
+    ) -> None:
+        entries = self._device_streams.get(device_id)
+        if entries:
+            entries.discard((task, writer))
+            if not entries:
+                del self._device_streams[device_id]
+
+    def close_device_streams(self, device_id: str) -> int:
+        """Immediately cancel and close every live SSE connection owned by ``device_id``."""
+        closed = self._broadcaster.close_device(device_id)
+        entries = self._device_streams.pop(device_id, None)
+        if not entries:
+            return closed
+        count = 0
+        for task, writer in list(entries):
+            count += 1
+            transport = getattr(writer, "transport", None)
+            if transport is not None and not transport.is_closing():
+                transport.abort()
+            if not task.done():
+                task.cancel()
+        return max(closed, count)
+
+    def _mobile_server_name(self) -> str:
+        return self._public_host or socket.gethostname() or "looper"
+
+    async def _authenticate_mobile_request(
+        self,
+        path: str,
+        headers: Mapping[str, str],
+        *,
+        peer_host: str | None,
+        local: bool,
+        allow_operator: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool, tuple[str, dict[str, Any]] | None]:
+        """Authenticate a ``/api/mobile/*`` request.
+
+        Returns ``(device_or_none, is_operator, error_tuple_or_none)``.
+        """
+        if mobile_auth.is_device_bearer(headers):
+            if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
+                mobile_auth.log_auth_rejected(reason="https_required", path=path, peer_host=peer_host)
+                return None, False, (HTTP_403, {"error": "https_required"})
+            token = operator_auth.bearer(headers) or ""
+            device, reason = await db_mobile_devices.lookup_device_token(
+                token, ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host)
+            )
+            if device is None:
+                mobile_auth.log_auth_rejected(reason=reason or "invalid", path=path, peer_host=peer_host)
+                return None, False, (HTTP_401, {"error": "unauthorized"})
+            return device, False, None
+
+        if allow_operator and await self._is_operator(headers, local=local):
+            return None, True, None
+
+        mobile_auth.log_auth_rejected(reason="invalid", path=path, peer_host=peer_host)
+        return None, False, (HTTP_401, {"error": "unauthorized"})
+
+    async def _handle_mobile_api(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, str],
+        headers: Mapping[str, str],
+        body: bytes,
+        peer_host: str | None,
+        local: bool,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if path == "/api/mobile/pair/exchange":
+            if method != "POST":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            await self._mobile_pair_exchange(headers, body, peer_host, writer)
+            return
+
+        if path == "/api/mobile/bootstrap":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            device, _is_op, err = await self._authenticate_mobile_request(
+                path, headers, peer_host=peer_host, local=local, allow_operator=True
+            )
+            if err is not None:
+                status, payload = err
+                resp_headers = ({**V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}
+                                if status == HTTP_401 else V1_HEADERS)
+                writer.write(_json_response(status, payload, headers=resp_headers))
+                await writer.drain()
+                return
+            snapshot = await self._mobile_bootstrap(device)
+            writer.write(_json_response(HTTP_200, _serialize(snapshot), headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        if path == "/api/mobile/push_token":
+            if method != "POST":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            device, _, err = await self._authenticate_mobile_request(
+                path, headers, peer_host=peer_host, local=local, allow_operator=False
+            )
+            if err is not None or device is None:
+                status, payload = err or (HTTP_401, {"error": "unauthorized"})
+                resp_headers = ({**V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}
+                                if status == HTTP_401 else V1_HEADERS)
+                writer.write(_json_response(status, payload, headers=resp_headers))
+                await writer.drain()
+                return
+            await self._mobile_push_token(device, body, writer)
+            return
+
+        if path == "/api/mobile/disconnect":
+            if method != "POST":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            device, _, err = await self._authenticate_mobile_request(
+                path, headers, peer_host=peer_host, local=local, allow_operator=False
+            )
+            if err is not None or device is None:
+                status, payload = err or (HTTP_401, {"error": "unauthorized"})
+                resp_headers = ({**V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}
+                                if status == HTTP_401 else V1_HEADERS)
+                writer.write(_json_response(status, payload, headers=resp_headers))
+                await writer.drain()
+                return
+            dev_id = device["device_id"]
+            await db_mobile_devices.revoke_device(dev_id)
+            closed = self.close_device_streams(dev_id)
+            writer.write(_json_response(
+                HTTP_200, {"disconnected": True, "device_id": dev_id, "closed_streams": closed}, headers=V1_HEADERS
+            ))
+            await writer.drain()
+            return
+
+        if path == "/api/mobile/events":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            device, _is_op, err = await self._authenticate_mobile_request(
+                path, headers, peer_host=peer_host, local=local, allow_operator=True
+            )
+            if err is not None:
+                status, payload = err
+                resp_headers = ({**V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}
+                                if status == HTTP_401 else V1_HEADERS)
+                writer.write(_json_response(status, payload, headers=resp_headers))
+                await writer.drain()
+                return
+            dev_id = device["device_id"] if device is not None else None
+            stream_task = asyncio.create_task(self._mobile_events_stream(query, headers, dev_id, writer))
+            if dev_id:
+                self._register_device_stream(dev_id, stream_task, writer)
+            disconnected = asyncio.create_task(reader.read())
+            try:
+                await asyncio.wait((stream_task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if dev_id:
+                    self._unregister_device_stream(dev_id, stream_task, writer)
+                for t in (stream_task, disconnected):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(stream_task, disconnected, return_exceptions=True)
+            return
+
+        writer.write(_json_response(HTTP_404, {"error": "not found"}, headers=V1_HEADERS))
+        await writer.drain()
+
+    async def _mobile_pair_exchange(
+        self,
+        headers: Mapping[str, str],
+        body: bytes,
+        peer_host: str | None,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
+            mobile_auth.log_auth_rejected(reason="https_required", path="/api/mobile/pair/exchange", peer_host=peer_host)
+            writer.write(_json_response(HTTP_403, {"error": "https_required"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        source = mobile_auth.client_ip_hint(headers, peer_host=peer_host)
+        allowed, retry_after = self._pairing_limiter.check_and_record(source)
+        if not allowed:
+            mobile_auth.log_pair_exchange(outcome="rate_limited", peer_host=peer_host)
+            writer.write(_json_response(
+                HTTP_429,
+                {"error": "rate_limited"},
+                headers={**V1_HEADERS, "Retry-After": str(retry_after)},
+            ))
+            await writer.drain()
+            return
+
+        data = self._v1_body(body)
+        if data is None:
+            writer.write(_json_response(HTTP_400, {"error": "invalid_request"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        code = data.get("code")
+        name = data.get("name")
+        platform = data.get("platform", "ios")
+        if not isinstance(code, str) or not code.strip() or not isinstance(name, str) or not name.strip():
+            writer.write(_json_response(HTTP_400, {"error": "invalid_request"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        try:
+            exchanged = await db_mobile_devices.exchange_pairing_code(
+                code,
+                name=name,
+                platform=platform,
+                os_version=data.get("os_version") or "",
+                app_version=data.get("app_version") or "",
+                push_provider=data.get("push_provider") or "none",
+                push_token=data.get("push_token"),
+                ip_hint=source,
+            )
+        except db_mobile_devices.MobileDeviceError:
+            mobile_auth.log_pair_exchange(outcome="invalid_input", platform=str(platform), peer_host=peer_host)
+            writer.write(_json_response(HTTP_400, {"error": "invalid_request"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        if exchanged is None:
+            mobile_auth.log_pair_exchange(outcome="rejected", platform=str(platform), peer_host=peer_host)
+            writer.write(_json_response(HTTP_401, {"error": "invalid_pairing_code"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        device, plaintext_token = exchanged
+        mobile_auth.log_pair_exchange(
+            outcome="ok", platform=device["platform"], device_id=device["device_id"], peer_host=peer_host
+        )
+        import looper
+        writer.write(_json_response(
+            HTTP_200,
+            {
+                "device_id": device["device_id"],
+                "device_token": plaintext_token,
+                "scope": device["scope"],
+                "server_version": looper.__version__,
+                "server_name": self._mobile_server_name(),
+            },
+            headers=V1_HEADERS,
+        ))
+        await writer.drain()
+
+    async def _mobile_push_token(
+        self,
+        device: Mapping[str, Any],
+        body: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        data = self._v1_body(body)
+        if data is None or "push_provider" not in data:
+            writer.write(_json_response(HTTP_400, {"error": "push_provider is required"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+        try:
+            updated = await db_mobile_devices.update_push_token(
+                device["device_id"],
+                push_provider=data["push_provider"],
+                push_token=data.get("push_token"),
+                live_activity_tokens=data.get("live_activity_tokens"),
+            )
+        except db_mobile_devices.MobileDeviceError as exc:
+            writer.write(_json_response(HTTP_400, {"error": str(exc)}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+        if updated is None:
+            writer.write(_json_response(HTTP_401, {"error": "unauthorized"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+        writer.write(_json_response(
+            HTTP_200,
+            {
+                "device_id": updated["device_id"],
+                "push_provider": updated["push_provider"],
+                "has_push_token": updated["has_push_token"],
+                "live_activity_count": updated["live_activity_count"],
+            },
+            headers=V1_HEADERS,
+        ))
+        await writer.drain()
+
+    async def _mobile_bootstrap(self, device: Mapping[str, Any] | None) -> dict[str, Any]:
+        import looper
+        from ..db import client_requests as db_client_requests
+        from ..db import managers as db_managers
+        from ..db import tasks as db_tasks
+        from ..db import user_gates as db_user_gates
+
+        active_tasks: list[dict[str, Any]] = []
+        try:
+            rows = await db_tasks.list_tasks(limit=50)
+            for row in rows:
+                status_val = row.get("status") or ""
+                if status_val in db_tasks.ACTIVE_STATUSES or status_val in ("awaiting_budget", "waiting_user"):
+                    active_tasks.append({
+                        "task_id": row["id"],
+                        "name": db_tasks.task_name(
+                            title=row.get("title"),
+                            goal_id=row.get("goal_id"),
+                            requirement=row.get("requirement"),
+                            task_id=row["id"],
+                        ),
+                        "status": status_val,
+                        "group": db_tasks.task_group(status_val).value,
+                        "project_id": row.get("project_id"),
+                        "created_at": row.get("created_at"),
+                    })
+        except Exception:
+            logger.debug("mobile bootstrap active_tasks unavailable", exc_info=True)
+
+        pending_gates: list[dict[str, Any]] = []
+        try:
+            gate_rows = await db_user_gates.list_gates(state="open", limit=50)
+            for row in gate_rows:
+                pending_gates.append({
+                    "task_id": row.get("task_id"),
+                    "step_id": row.get("step_id"),
+                    "step_key": row.get("step_key"),
+                    "gate_id": row.get("gate_id"),
+                    "topic": row.get("topic") or "",
+                    "waiting_on": row.get("waiting_on") or "",
+                    "opened_at": row.get("opened_at"),
+                })
+        except Exception:
+            logger.debug("mobile bootstrap pending_gates unavailable", exc_info=True)
+
+        pending_client_requests: list[dict[str, Any]] = []
+        try:
+            req_rows, _total = await db_client_requests.pending_summary(limit=50)
+            for row in req_rows:
+                pending_client_requests.append({
+                    "request_id": row.get("id"),
+                    "client_name": row.get("client_name") or "",
+                    "operation_id": row.get("operation_id") or "",
+                    "created_at": row.get("created_at"),
+                    "expires_at": row.get("expires_at"),
+                })
+        except Exception:
+            logger.debug("mobile bootstrap pending_client_requests unavailable", exc_info=True)
+
+        unread_attention: dict[str, Any] = {"total": 0, "items": []}
+        try:
+            summary = await attention.summary()
+            unread_attention = {
+                "enabled": bool(summary.get("enabled", True)),
+                "total": int(summary.get("total", 0)),
+                "counts": summary.get("counts") or {},
+            }
+        except Exception:
+            logger.debug("mobile bootstrap attention unavailable", exc_info=True)
+
+        managers_count = 1
+        routing_mode = "explicit_only"
+        try:
+            mgr_rows = await db_managers.list_managers()
+            enabled_mgrs = [m for m in mgr_rows if m.get("enabled", True)]
+            managers_count = len(enabled_mgrs) or len(mgr_rows) or 1
+            default_mgr = next((m for m in mgr_rows if m.get("id") == "manager"), None)
+            if default_mgr and default_mgr.get("routing_mode"):
+                routing_mode = str(default_mgr["routing_mode"])
+        except Exception:
+            if self._managers is not None and hasattr(self._managers, "all"):
+                try:
+                    managers_count = len(list(self._managers.all()))
+                except Exception:
+                    pass
+
+        return {
+            "server_version": looper.__version__,
+            "server_name": self._mobile_server_name(),
+            "device_id": device["device_id"] if device is not None else None,
+            "event_seq": self._broadcaster.current_event_id,
+            "active_tasks": active_tasks,
+            "pending_gates": pending_gates,
+            "pending_client_requests": pending_client_requests,
+            "unread_attention": unread_attention,
+            "managers_count": managers_count,
+            "routing_mode": routing_mode,
+        }
+
+    async def _mobile_events_stream(
+        self,
+        query: Mapping[str, str],
+        headers: Mapping[str, str],
+        device_id: str | None,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        task_filter = (query.get("task_id") or "").strip() or "*"
+        last_event_id = (headers.get("last-event-id") or query.get("last_event_id") or "").strip()
+        sub = self._broadcaster.subscribe_events(task_filter, device_id=device_id)
+        try:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+                b"X-Content-Type-Options: nosniff\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+            )
+            await writer.drain()
+
+            replayed_ids: set[str] = set()
+            if last_event_id:
+                missed, needs_resync = self._broadcaster.replay_since(
+                    last_event_id, task_id=None if task_filter == "*" else task_filter
+                )
+                if needs_resync:
+                    payload = json.dumps(
+                        {"reason": "stale_or_restarted", "current_id": self._broadcaster.current_event_id},
+                        ensure_ascii=False,
+                    )
+                    writer.write(f"event: resync_required\ndata: {payload}\n\n".encode("utf-8"))
+                    await writer.drain()
+                else:
+                    for eid, tid, ev in missed:
+                        replayed_ids.add(eid)
+                        frame_data = json.dumps(_serialize({"task_id": tid, **ev}), ensure_ascii=False)
+                        writer.write(f"id: {eid}\nevent: activity\ndata: {frame_data}\n\n".encode("utf-8"))
+                        await writer.drain()
+
+            while True:
+                try:
+                    item = await asyncio.wait_for(sub.get(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    writer.write(b": ping\n\n")
+                    await writer.drain()
+                    continue
+                if item is None:
+                    return
+                eid, tid, ev = item
+                if eid in replayed_ids:
+                    replayed_ids.discard(eid)
+                    continue
+                frame_data = json.dumps(_serialize({"task_id": tid, **ev}), ensure_ascii=False)
+                writer.write(f"id: {eid}\nevent: activity\ndata: {frame_data}\n\n".encode("utf-8"))
+                await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            self._broadcaster.unsubscribe_events(sub, task_id=task_filter, device_id=device_id)
+
     # --- API handlers ---
 
     async def _handle_agent_api(
@@ -1874,6 +2387,27 @@ class AgentHTTPServer:
                                      "together; each source is limited by itself and nobody is locked for the total",
                            "fix": "look for the sources in the server log; a password that was guessed is changed "
                                   "with looper auth set-password"})
+        if self._runtime_root is not None:
+            try:
+                push_cfg = await mobile_push.load_config()
+                if push_cfg.get("enabled"):
+                    if not push_cfg.get("p8_key_path"):
+                        checks.append({
+                            "id": "mobile_apns", "status": "warn", "label": "APNs push key missing",
+                            "detail": "Direct APNs push is enabled but no .p8 key path is configured.",
+                            "fix": "Set p8_key_path in Settings -> Mobile Devices & Pairing or disable APNs push.",
+                        })
+                    else:
+                        try:
+                            await mobile_push.validate_p8_key(push_cfg["p8_key_path"], self._runtime_root)
+                        except mobile_push.PushConfigError as exc:
+                            checks.append({
+                                "id": "mobile_apns", "status": "warn", "label": "APNs .p8 key unreadable",
+                                "detail": str(exc),
+                                "fix": "Ensure the .p8 key is inside the runtime root with chmod 600.",
+                            })
+            except Exception:
+                pass
         pool = self._worker_pool
         if pool is None or not (status := pool.keeper_status()):
             return checks
