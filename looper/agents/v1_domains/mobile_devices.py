@@ -8,7 +8,7 @@ from typing import Any
 
 from ...db import mobile_devices as db_mobile_devices
 from .. import mobile_push
-from ..api_v1 import Operation, STATUS, _BOOL, _INT, _NULL_STR, _STR, _array, _object
+from ..api_v1 import Operation, STATUS, _BOOL, _INT, _NULL_STR, _STR, _array, _object, _summary
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
 from ..projects import RequestError
@@ -77,7 +77,10 @@ OPERATIONS = (
         "mobile_devices.pair_create",
         "POST",
         "/api/v1/mobile_devices/pair_create",
-        "Create a 60-second one-time mobile pairing code and QR payload.",
+        _summary(
+            "Create a short-lived one-time mobile pairing code and looper://pair URI. "
+            "Operator only; the plaintext pairing code is returned once and stored only as SHA-256."
+        ),
         "Create a short-lived one-time mobile pairing code and looper://pair URI. "
         "Operator only; the plaintext pairing code is returned once and stored only as SHA-256.",
         _object(
@@ -115,8 +118,10 @@ OPERATIONS = (
         "mobile_devices.list",
         "POST",
         "/api/v1/mobile_devices/list",
-        "List paired mobile devices.",
-        "List paired and optionally revoked mobile devices without exposing token hashes or raw push tokens.",
+        _summary(
+            "List paired mobile devices. Optionally includes revoked devices without exposing token hashes or raw push tokens."
+        ),
+        "List paired mobile devices. Optionally includes revoked devices without exposing token hashes or raw push tokens.",
         _object({"include_revoked": _BOOL}, [], closed=True),
         _object({"devices": _array(MOBILE_DEVICE), "default_server_url": _STR}, closed=True),
         risk="read",
@@ -126,7 +131,9 @@ OPERATIONS = (
         "mobile_devices.update",
         "POST",
         "/api/v1/mobile_devices/update",
-        "Rename a paired mobile device or change its scope.",
+        _summary(
+            "Update a non-revoked mobile device's display name or scope (full / read_only). Operator only."
+        ),
         "Update a non-revoked mobile device's display name or scope (full / read_only). Operator only.",
         _object(
             {
@@ -145,7 +152,9 @@ OPERATIONS = (
         "mobile_devices.revoke",
         "POST",
         "/api/v1/mobile_devices/revoke",
-        "Revoke a mobile device and terminate its live SSE streams.",
+        _summary(
+            "Immediately revoke a paired mobile device token and disconnect any open SSE streams owned by it. Operator only."
+        ),
         "Immediately revoke a paired mobile device token and disconnect any open SSE streams owned by it. Operator only.",
         _object({"device_id": {"type": "string", "minLength": 1, "maxLength": 64}}, ["device_id"], closed=True),
         _object({"revoked": _STR, "closed_streams": _INT}, closed=True),
@@ -157,7 +166,9 @@ OPERATIONS = (
         "mobile_push.status",
         "POST",
         "/api/v1/mobile_push/status",
-        "Read direct APNs push configuration status and 24-hour delivery counts.",
+        _summary(
+            "Return APNs direct push configuration health and 24-hour delivery counts. Never returns .p8 private key contents."
+        ),
         "Return APNs direct push configuration health and 24-hour delivery counts. Never returns .p8 private key contents.",
         _object({}, closed=True),
         PUSH_STATUS,
@@ -168,8 +179,10 @@ OPERATIONS = (
         "mobile_push.configure",
         "POST",
         "/api/v1/mobile_push/configure",
-        "Configure direct APNs HTTP/2 push settings.",
-        "Configure Apple APNs team_id, key_id, bundle_id, runtime-root .p8 key path, environment, and event switches. Operator only.",
+        _summary(
+            "Configure direct APNs HTTP/2 push settings. Sets Apple team_id, key_id, bundle_id, runtime-root .p8 key path, environment, and event switches. Operator only."
+        ),
+        "Configure direct APNs HTTP/2 push settings. Sets Apple team_id, key_id, bundle_id, runtime-root .p8 key path, environment, and event switches. Operator only.",
         _object(
             {
                 "enabled": _BOOL,
@@ -193,7 +206,9 @@ OPERATIONS = (
         "mobile_push.test",
         "POST",
         "/api/v1/mobile_push/test",
-        "Send a test APNs notification to paired devices.",
+        _summary(
+            "Send a test push notification (or dry-run check) to one or all active push-enabled mobile devices. Operator only."
+        ),
         "Send a test push notification (or dry-run check) to one or all active push-enabled mobile devices. Operator only.",
         _object(
             {

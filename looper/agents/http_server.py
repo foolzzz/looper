@@ -2100,8 +2100,9 @@ class AgentHTTPServer:
 
             while True:
                 try:
-                    item = await asyncio.wait_for(sub.get(), timeout=20.0)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(20.0):
+                        item = await sub.get()
+                except TimeoutError:
                     writer.write(b": ping\n\n")
                     await writer.drain()
                     continue
@@ -2387,7 +2388,7 @@ class AgentHTTPServer:
                                      "together; each source is limited by itself and nobody is locked for the total",
                            "fix": "look for the sources in the server log; a password that was guessed is changed "
                                   "with looper auth set-password"})
-        if self._runtime_root is not None:
+        if (runtime_root := getattr(self, "_runtime_root", None)) is not None:
             try:
                 push_cfg = await mobile_push.load_config()
                 if push_cfg.get("enabled"):
@@ -2399,7 +2400,7 @@ class AgentHTTPServer:
                         })
                     else:
                         try:
-                            await mobile_push.validate_p8_key(push_cfg["p8_key_path"], self._runtime_root)
+                            await mobile_push.validate_p8_key(push_cfg["p8_key_path"], runtime_root)
                         except mobile_push.PushConfigError as exc:
                             checks.append({
                                 "id": "mobile_apns", "status": "warn", "label": "APNs .p8 key unreadable",
