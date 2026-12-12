@@ -9,7 +9,7 @@ dashboard for task management and real-time monitoring.
 User → Work/Lark/Telegram → [Ingress Gate → Global Message Router] → Manager → TaskRouter → Planner → WorkerPool → Agent Runtime
 ```
 
-> **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 implemented; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md) — Phase 2 `routing_rules` and Phase 3 event unification remain planned).
+> **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 & Phase 2 implemented, including R2 `routing_rules`, unified bot reply attribution / cross-Manager handoff, Settings → Routing simulator, and `manager_metrics.get` `routing` observability; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md) — Phase 3 event unification remains planned).
 
 ### Manager (`looper/agents/tiers/manager.py`)
 
@@ -12696,7 +12696,7 @@ prefix and recorded in `chat_message_routes` so subsequent replies hit L1 in 0 m
 Chat scope checks (`scope_config`) and scope reconciliation apply uniformly across the
 primary Manager and every secondary pool Manager.
 
-**Global message routing & Digital Employee model (Phase 1 implemented; [PRD & ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)).**
+**Global message routing & Digital Employee model (Phase 1 & Phase 2 implemented; [PRD & ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)).**
 To eliminate mandatory chat-to-Manager bindings and let each Manager operate as an independent
 digital employee within its declared capability scope, native channels support switching
 `channel_configs.routing_mode` from `legacy_bot` (default, preserving existing behavior) to
@@ -12710,17 +12710,24 @@ digital employee within its declared capability scope, native channels support s
    against the global pool of eligible Managers (`managers.routing_mode`, `access_scope`,
    `default_scope_id`, `routing_priority`, `routing_aliases`, `routing_hint`), with first-class
    `ignore` outcomes (`RouteOutcomeAction.IGNORE`). Hard R0 `access_scope` pruning runs before
-   R1 explicit tags, R3 thread/gate affinity, `/stop` fast-path (non-ambient), and R4 tool-less
+   R1 explicit tags, R2 deterministic `routing_rules` (`routing_rules.{list,create,update,delete}`
+   with ReDoS-safe regex validation and atomic cache invalidation; `route_to` / `narrow_pool`
+   never bypass R0), R3 thread/gate affinity, `/stop` fast-path (non-ambient), and R4 tool-less
    `chat_router` classification (RFC 0001). Ambiguous or timed-out routes fail open to an
    eligible default Manager for direct messages and explicit `@mentions`, and fail closed to
    `ignore` (silent drop: no reply, no reaction, no status line) for ambient group messages.
-   Phase 2 adds deterministic `routing_rules` (R2).
-3. **Digital Employee execution (`chat_scopes.py`):** computes effective permissions for
-   non-operator global-routed turns as the intersection
+   Real inbound decisions are recorded non-blockingly in `chat_routing_events` (excluding
+   `routing.simulate` dry-runs and storing no message text, names, or credentials) and surfaced
+   in `manager_metrics.get` under `routing` and in **Settings → Routing**.
+3. **Digital Employee execution & unified bot experience (`chat_scopes.py`, `channel_configs`):**
+   computes effective permissions for non-operator global-routed turns as the intersection
    `intersect_capabilities(manager_scope, chat_cap)` (enforced via `PLATFORM_TOOLS` /
    `RESTRICTED_READ`, never `SHELL`), while preserving existing `manager_chat_bindings` as
    backward-compatible high-priority pins and exposing operator-only read-only `routing.simulate`
-   dry-runs.
+   dry-runs. Channels also expose `reply_attribution` (`prefix` default, `explicit_only`,
+   `hidden`) and `handoff_context_turns` (`0` default, `0–4`) to pass bounded,
+   `<recent_chat_handoff>` + `<untrusted>` same-trust-boundary turns when routing switches
+   Managers in the same chat.
 Bindings and policy share a committed registry snapshot; ordinary text never falls
 back to another Manager. Already admitted turns retain their destination, thread
 and correlation, and existing tasks retain their Manager and stored bot/chat for

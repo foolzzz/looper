@@ -1,6 +1,6 @@
 # RFC：全局消息路由层与数字员工模型（PRD & ERD，v0）
 
-- **状态：** 提案（PRD & ERD 文档，待确认后进入实现）。核心产品边界已于 2026-12-11 拍板（第 4 节 D1–D12）。
+- **状态：** Phase 1 与 Phase 2 已实现（Phase 3 规划中）。核心产品边界已于 2026-12-11 拍板（第 4 节 D1–D12）。
 - **相关：**
   - [场景管家 RFC](scenario-managers.zh-CN.md)（多管家定义、独立 bot 与按群绑定）
   - [群聊能力范围 RFC](chat-scopes-v0.zh-CN.md)（类型化能力集 `capability_sets`、按 `(chat, scope)` 隔离会话、`PLATFORM_TOOLS`）
@@ -352,7 +352,7 @@ Rules:
 
 ### 13. 分期实施与验证计划
 
-#### Phase 1：核心解耦与全局路由闭环（建议作为 `v2.15.77` 首个交付）
+#### Phase 1：核心解耦与全局路由闭环（已实现，`v2.15.78`）
 - **后端**：
   1. PG 迁移：`managers` 新增 `routing_mode` / `access_scope` / `default_scope_id` / `routing_priority`；新增 `channel_chat_admissions`；`channel_configs` 新增 `routing_mode` / `default_admit_mode`。
   2. `chat_scopes.py` 实现纯函数 `intersect_capabilities()` 及完备表驱动单测。
@@ -367,9 +367,10 @@ Rules:
   - 真实模型 eval：`chat_router` 新增 `ambient` 闲聊静默、专职员工命中、Prompt 注入拒绕过用例并在真实 CLI 上实测通过；
   - 隔离 `looper serve` + 无头浏览器检查 Settings UI（1280px / 768px / 390px）。
 
-#### Phase 2：确定性规则表 + 路由试算 UI + 路由可观测
-- 新增 `routing_rules` 迁移、v1 CRUD API、CLI 与 Settings → Routing（含交互式 Dry-Run 试算器）；
-- `manager_metrics.get` 补充 `routing` 指标分组与异常告警。
+#### Phase 2：确定性规则表 + 路由试算 UI + 统一机器人体验 + 路由可观测（已实现）
+- 新增 `routing_rules` 迁移（`global_message_routing_p2`）、ReDoS 安全正则校验、v1 CRUD API（`routing_rules.{list,create,update,delete}`）、CLI 与 Settings → Routing（含规则管理、交互式 `routing.simulate` Dry-Run 试算器与路由指标卡片）；
+- `channel_configs` 新增 `reply_attribution`（`prefix` / `explicit_only` / `hidden`）与 `handoff_context_turns`（`0–4`，同信任边界跨管家轻量交接，默认 `0` 无额外查询）；
+- 新增 `chat_routing_events` 观测表并在 `manager_metrics.get` 补充 `routing` 指标分组与 R4 失败率告警。
 
 #### Phase 3：统一事件入站与数字员工自主运维
 - 将消息流（Message Stream）、Intents 与外部告警事件接入同一 `Global Message Router`，让数字员工在各自 Scope 内同时具备「按需接单响应」与「主动巡检运维」能力。
