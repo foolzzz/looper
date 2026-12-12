@@ -18,6 +18,12 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.80] - 2026-12-12
+
+### Fixed
+
+- Republish the `v2.15.79` release set (`#2442`, `#2443`, `#2444`, `#2445`) with the required `docs/releases/v2.15.80.surfaces` manifest (`v2.15.79` was never published to GitHub Releases or GHCR).
+
 ## [2.15.79] - 2026-12-12
 
 ### Added
