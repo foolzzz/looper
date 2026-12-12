@@ -18,6 +18,12 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.77] - 2026-12-11
+
+### Fixed
+
+- Republish the `v2.15.76` release set (`#2431`, `#2432`, `#2194`, `#2121`, `#2125`/`#2433`, `#2434`) after fixing angle-bracket placeholder validation in the `v2.15.76` release notes (`v2.15.76` was never published to GitHub Releases or GHCR).
+
 ## [2.15.76] - 2026-12-11
 
 ### Added
