@@ -956,18 +956,20 @@ class AgentHTTPServer:
         # An API client's write is refused here unless ``client_policy`` allows it: before an upload's body is read,
         # and before any operation (domain, tool, online or hand) validates, asks or runs. An ``AWAIT_REQUEST`` call
         # that carries no ``NEVER`` field and matches its ``ClientConfirmRule`` passes through to ``ClientOps`` so it
-        # is stored as a pending request for the operator rather than refused outright.
-        raw_body = {} if upload is not None else self._v1_body(body)
-        request_args = ({**raw_body, "action": operation.action}
-                        if isinstance(raw_body, Mapping) and operation is not None and operation.action
-                        else raw_body)
-        allow_request = (upload is None and operation is not None and isinstance(raw_body, Mapping)
-                         and operation.client_confirm.applies(request_args))
-        policy = (await client_policy.refusal(
-            operation.operation_id, raw_body,
-            client_id=principal.client_id, write=client_policy.writes(operation),
-            allow_request=allow_request)
-            if principal.kind != "operator" and operation is not None and not operation.operator_only else None)
+        # is stored as a pending request for the operator rather than refused outright. Operator-only operations are
+        # refused below without ever parsing their body.
+        raw_body: dict[str, Any] | None = None
+        policy: str | None = None
+        if principal.kind != "operator" and operation is not None and not operation.operator_only:
+            raw_body = {} if upload is not None else self._v1_body(body)
+            request_args = ({**raw_body, "action": operation.action}
+                            if isinstance(raw_body, Mapping) and operation.action else raw_body)
+            allow_request = (upload is None and isinstance(raw_body, Mapping)
+                             and operation.client_confirm.applies(request_args))
+            policy = await client_policy.refusal(
+                operation.operation_id, raw_body,
+                client_id=principal.client_id, write=client_policy.writes(operation),
+                allow_request=allow_request)
         if policy is not None:
             log_refusal(logger, operation, principal, "forbidden")
             if self._client_ops is not None:  # the action trail keeps the refused call, by name only
