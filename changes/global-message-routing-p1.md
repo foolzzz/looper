@@ -1,3 +1,0 @@
-### Added
-
-- **Global Message Routing & Digital Employee Model (Phase 1):** decouple chat admission from Manager bindings, add self-declared Manager routing profiles (`routing_mode`, `access_scope`, `default_scope_id`, `routing_priority`), channel-level `global_router` mode with `channel_chat_admissions` (`off` / `mention_only` / `ambient`), pure capability intersection (`intersect_capabilities`) for non-operator global-routed sessions, upgraded tool-less `chat_router` with first-class `ignore` verdicts and D4 differentiated fallback, read-only `routing.simulate` dry-run API/CLI, and minimal Dashboard controls in Settings → Managers and Settings → Channels while preserving full backwards compatibility with `legacy_bot` and `manager_chat_bindings`.

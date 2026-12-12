@@ -18,6 +18,17 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.78] - 2026-12-11
+
+### Added
+
+- **Operator-confirmed API client requests (P2):** Mark the 19 eligible in-Looper `AWAIT_REQUEST` operations across the eight prompt and configuration areas (`project_admin.{create,update}` on `background`, `profiles.update` and `agent_profiles.update` on `custom_prompt`, `project_skills.{add,update,delete}`, `managers.{create,update}`, `manager_templates.put`, `tasks.requirement_update`, `tasks.configure` and `task_update` on `requirement`, `project_knowledge.{add,update,confirm_draft}`, `roles.reset_prompt`, `roles.update` on `system_prompt`, and `agent_settings.update_role` on `harness_prompt`) with `ClientConfirmRule` / `x-looper-client-confirm` while keeping strictly `operator_only`, `NEVER`, and `NEVER`-field calls refused 403. Surface pending API client confirm requests in `attention.summary` (`client_requests` section, omitted when empty and non-ackable), `/todo`, the status card, and Work workbench's `WorkAttention` sidebar, and render `202 pending_operator` cleanly in `loopercli`.
+
+- **Global Message Routing & Digital Employee Model (Phase 1):** decouple chat admission from Manager bindings, add self-declared Manager routing profiles (`routing_mode`, `access_scope`, `default_scope_id`, `routing_priority`), channel-level `global_router` mode with `channel_chat_admissions` (`off` / `mention_only` / `ambient`), pure capability intersection (`intersect_capabilities`) for non-operator global-routed sessions, upgraded tool-less `chat_router` with first-class `ignore` verdicts and D4 differentiated fallback, read-only `routing.simulate` dry-run API/CLI, and minimal Dashboard controls in Settings → Managers and Settings → Channels while preserving full backwards compatibility with `legacy_bot` and `manager_chat_bindings`.
+
+- **Long task result file delivery**: when a completed task's full result exceeds 1,000 characters, Telegram (`send_document`), Lark Bot (`im/v1/files` + `msg_type=file` using bot tenant tokens), and Lark CLI (`im files create --as bot` + `im +messages-send --as bot --msg-type file`) now deliver a concise inline summary together with the unmodified UTF-8 Markdown report as a `.md` file attachment (capped at 10 MiB, written atomically to a temp directory cleaned up in `finally`). Short results (`<= 1,000` characters) remain byte-identical. Missing bot upload permissions (such as Lark `im:resource` / `99991672`), oversized files, and transport errors degrade gracefully while keeping the inline summary delivered, recording typed `file_delivery_status` (`sent`, `permission_missing`, `failed`, `skipped_too_large`) on `tasks.delivery`, deduplicating retries, and surfacing failures in Needs You.
+- **Dashboard one-click `.md` download**: Task Detail and Work now include a `下载完整结果 (.md)` button for completed tasks and display channel file-delivery degradation notes when present.
+
 ## [2.15.77] - 2026-12-11
 
 ### Fixed
