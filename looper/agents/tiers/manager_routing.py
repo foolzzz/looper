@@ -584,15 +584,19 @@ class SessionRouter:
         from .manager import _message_origin, _sender_kind
 
         origin = _message_origin(envelope)
-        key, scope = await self._resolve_scope(origin, _sender_kind(envelope))
+        key, scope = await self._resolve_scope(
+            origin,
+            _sender_kind(envelope),
+            global_routed=envelope.metadata.get("global_routed") is True,
+        )
         resolved = scope.resolved
         self._principals[envelope.message_id] = (chat_scopes.Principal(
             resolved.audience, resolved.principal_kind, resolved.scope_id, scope.version), scope)
         return key
 
-    async def _resolve_scope(self, origin: dict[str, Any], kind: chat_scopes.PrincipalKind | None
-                             ) -> tuple[SessionKey, chat_scopes.SessionScope]:
-        from ...db import chat_bindings
+    async def _resolve_scope(self, origin: dict[str, Any], kind: chat_scopes.PrincipalKind | None,
+                             *, global_routed: bool = False) -> tuple[SessionKey, chat_scopes.SessionScope]:
+        from ...db import chat_admissions, chat_bindings
 
         channel, chat = origin["channel_id"], origin["chat"]
         operator = await self._operator_id(channel)
@@ -600,11 +604,86 @@ class SessionRouter:
             config = await chat_bindings.scope_config(channel, chat, self._agent.agent_id)
         except Exception as exc:
             raise IdentityUnavailable("cannot read the chat scope") from exc
+        if global_routed and not config.bound:
+            try:
+                admission = await chat_admissions.get_admission(channel, chat)
+            except Exception as exc:
+                raise IdentityUnavailable("cannot read the chat admission scope") from exc
+            resolved_kind = kind if kind is not None else chat_scopes.PrincipalKind.BOT
+            if resolved_kind is chat_scopes.PrincipalKind.PERSON and chat_scopes.is_operator_sender(
+                origin["sender"], operator
+            ):
+                resolved = chat_scopes.Resolved(
+                    chat_scopes.FULL, chat_scopes.ScopeAudience.OPERATOR, resolved_kind, False
+                )
+                scope = await self._session_scope(resolved)
+            else:
+                chat_scope_id = (
+                    chat_scopes.CHAT_ONLY
+                    if resolved_kind is chat_scopes.PrincipalKind.BOT
+                    else ((admission["scope_cap_id"] if admission is not None else None) or chat_scopes.CHAT_ONLY)
+                )
+                manager_scope_id = getattr(self._agent._definition, "default_scope_id", None) or chat_scopes.CHAT_ONLY
+                resolved = chat_scopes.Resolved(
+                    chat_scope_id, chat_scopes.ScopeAudience.SHARED, resolved_kind, False
+                )
+                scope = await self._intersected_session_scope(
+                    resolved, manager_scope_id=manager_scope_id, chat_scope_id=chat_scope_id
+                )
+            key = SessionKey(SessionKind.GROUP, channel, chat, scope_fingerprint=scope.fingerprint)
+            return key, scope
         resolved = chat_scopes.resolve_scope(sender=origin["sender"], sender_kind=kind, operator_id=operator, config=config)
         scope = await self._session_scope(resolved)
         key = SessionKey(SessionKind.GROUP, channel, chat, scope_fingerprint=scope.fingerprint)
         await self.reconcile(channel, chat, config=config, operator_id=operator)
         return key, scope
+
+    async def _intersected_session_scope(
+        self,
+        resolved: chat_scopes.Resolved,
+        *,
+        manager_scope_id: str,
+        chat_scope_id: str,
+    ) -> chat_scopes.SessionScope:
+        from ...db import capability_sets
+
+        needed = list(dict.fromkeys([manager_scope_id, chat_scope_id]))
+        try:
+            sets = await capability_sets.current(needed)
+        except Exception as exc:
+            raise IdentityUnavailable("cannot read the capability set") from exc
+        for sid in needed:
+            if sid not in sets:
+                raise ScopeUnavailable(sid, "set is missing or deleted")
+        m_ver, m_items = sets[manager_scope_id]
+        c_ver, c_items = sets[chat_scope_id]
+        scope = chat_scopes.intersected_session_scope(
+            resolved,
+            manager_scope_id=manager_scope_id,
+            manager_version=m_ver,
+            manager_raw_items=m_items,
+            chat_scope_id=chat_scope_id,
+            chat_version=c_ver,
+            chat_raw_items=c_items,
+            definition=self._agent._definition,
+            supported=frozenset(chat_scopes.LaunchMode),
+            inputs_version=0,
+        )
+        if any(isinstance(item, chat_scopes.FilesRead) and not item.required for item in scope.effective.items):
+            raise ScopeUnavailable(resolved.scope_id, "optional items need the session's runtime at routing")
+        final_scope = chat_scopes.intersected_session_scope(
+            resolved,
+            manager_scope_id=manager_scope_id,
+            manager_version=m_ver,
+            manager_raw_items=m_items,
+            chat_scope_id=chat_scope_id,
+            chat_version=c_ver,
+            chat_raw_items=c_items,
+            definition=self._agent._definition,
+            supported=frozenset(chat_scopes.LaunchMode),
+            inputs_version=session_visibility.inputs_for(scope).version,
+        )
+        return final_scope
 
     async def _session_scope(self, resolved: chat_scopes.Resolved) -> chat_scopes.SessionScope:
         from ...db import capability_sets
@@ -779,7 +858,8 @@ class SessionRouter:
         if self._agent.agent_id != DEFAULT_MANAGER_ID and not origin["group"] \
                 and not (client_id and origin["channel"] == "web"):
             return session_routing.MAIN_KEY  # an API client's message is its own session (``session_key_for``)
-        if session_routing.scoped(self._agent.agent_id) and origin["group"]:
+        if (session_routing.scoped(self._agent.agent_id)
+                or envelope.metadata.get("global_routed") is True) and origin["group"]:
             return await self._scoped_key(envelope)
         if session_routing.operator_group_sessions(self._agent.agent_id) and origin["group"] \
                 and not (client_id and origin["channel"] == "web"):

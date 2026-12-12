@@ -5343,11 +5343,16 @@ export async function fetchProjectInstalls(projectId: string): Promise<ProjectIn
 
 // --- Channel configs ---
 
+export type ChannelRoutingMode = "legacy_bot" | "global_router";
+export type AdmitMode = "off" | "mention_only" | "ambient";
+
 export interface ChannelConfig {
   channel_id: string;
   channel_type: string;
   display_name: string;
   enabled: boolean;
+  routing_mode?: ChannelRoutingMode;
+  default_admit_mode?: AdmitMode;
   /** Mostly environment variable names; a chat channel's sender allowlist is a list of ids. */
   config: Record<string, unknown>;
   /** Why this channel does not start as configured (its sender allowlist); null when nothing stops it. */
@@ -5733,6 +5738,9 @@ export interface TaskTemplate {
 
 export type TaskTemplateFields = Omit<TaskTemplate, "key" | "updated_at">;
 
+export type ManagerRoutingMode = "global" | "explicit_only" | "off";
+export type ManagerAccessScope = "operator_only" | "all_admitted";
+
 export interface ManagerInfo {
   id: string;
   name: string;
@@ -5746,6 +5754,10 @@ export interface ManagerInfo {
   idle_timeout_seconds: number;
   routing_aliases?: string[];
   routing_hint?: string;
+  routing_mode?: ManagerRoutingMode;
+  access_scope?: ManagerAccessScope;
+  default_scope_id?: string | null;
+  routing_priority?: number;
   system_prompt: string | null;
   profile_id: string | null;
   profile_name: string | null;
@@ -5770,6 +5782,10 @@ export interface ManagerFields {
   idle_timeout_seconds?: number;
   routing_aliases?: string[];
   routing_hint?: string;
+  routing_mode?: ManagerRoutingMode;
+  access_scope?: ManagerAccessScope;
+  default_scope_id?: string | null;
+  routing_priority?: number;
   enabled?: boolean;
 }
 

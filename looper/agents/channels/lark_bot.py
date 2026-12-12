@@ -200,18 +200,31 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                  resolve_chat: ChatResolver | None = None,
                  stop_chat: Callable[..., Awaitable[Any]] | None = None) -> LarkChannelAdapter:
     """Build a bot-token channel with its app, sender policy and event identity."""
+    from ...db.chat_admissions import AdmissionSenderPolicy, AdmitMode
+    from ..operator_identity import is_operator_sender
     from .lark_api import BASE_URLS
+
+    operator_sender = config.get("operator_sender_id")
 
     def admit(event: dict[str, Any]) -> bool:
         # The registry installs the live resolver on the adapter after construction.
         decision = (adapter._resolve_chat(adapter.channel_id, event["chat_id"])
                     if adapter._resolve_chat is not None else None)
         sender_id = event["sender_id"]
+        if decision is not None and decision.global_router and not decision.explicit:
+            if decision.admission_sender_policy is AdmissionSenderPolicy.OPERATOR_ONLY:
+                return (
+                    event.get("sender_type") not in ("app", "bot")
+                    and isinstance(sender_id, str)
+                    and is_operator_sender(sender_id, operator_sender if isinstance(operator_sender, str) else None)
+                )
+            if event.get("chat_type") == "group" and decision.admission_sender_policy is AdmissionSenderPolicy.CHAT:
+                return True
         return sender_id in allowlist.ids or (decision is not None and (sender_id in decision.senders or (event.get("chat_type") == "group"
                     and decision.explicit and decision.sender_policy == "chat")))
 
     def prefilter(event: dict[str, Any]) -> bool:
-        """Drop group chatter that does not @-mention this bot and own-bot echoes before the stream queue."""
+        """Drop group chatter that does not @-mention this bot (unless admitted as ambient) and own-bot echoes."""
         chat_type = event.get("chat_type")
         if chat_type not in {"p2p", "group"}:
             return False
@@ -227,6 +240,17 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
             if not mentioned:
                 raw_chat = event.get("chat_id")
                 if isinstance(raw_chat, str):
+                    decision = (
+                        adapter._resolve_chat(adapter.channel_id, raw_chat)
+                        if adapter._resolve_chat is not None
+                        else None
+                    )
+                    if (
+                        decision is not None
+                        and decision.admit_mode is AdmitMode.AMBIENT
+                        and event.get("sender_type") not in ("app", "bot")
+                    ):
+                        return True
                     adapter._note_chat_activity(raw_chat)
                 return False
             return True

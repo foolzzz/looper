@@ -31,6 +31,7 @@ from .chat_routing import (
     ManagerRouteInfo,
     RouteDecision,
     RoutingSnapshot,
+    load_all_manager_route_infos,
     load_manager_route_infos,
     load_snapshot,
 )
@@ -80,6 +81,7 @@ class ChannelRegistry:
         self._channels: dict[str, ChannelAdapter] = {}
         self._routing: dict[str, RoutingSnapshot] = {}
         self._manager_info_cache: dict[str, ManagerRouteInfo] | None = None
+        self._all_manager_infos_cache: tuple[ManagerRouteInfo, ...] | None = None
         self._manager_info_gen = 0
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         self._starts: dict[str, ChannelStartState] = {}
@@ -219,6 +221,22 @@ class ChannelRegistry:
         """Clear cached Manager routing metadata after any committed Manager definition change."""
         self._manager_info_gen += 1
         self._manager_info_cache = None
+        self._all_manager_infos_cache = None
+
+    async def load_all_manager_infos(self) -> Sequence[ManagerRouteInfo]:
+        gen = self._manager_info_gen
+        cached = self._all_manager_infos_cache
+        if cached is not None:
+            return cached
+        loaded = tuple(await load_all_manager_route_infos())
+        if gen == self._manager_info_gen:
+            self._all_manager_infos_cache = loaded
+            if self._manager_info_cache is None:
+                self._manager_info_cache = {info.id: info for info in loaded}
+            else:
+                for info in loaded:
+                    self._manager_info_cache[info.id] = info
+        return loaded
 
     async def load_manager_infos(self, manager_ids: Sequence[str]) -> Mapping[str, ManagerRouteInfo]:
         if not manager_ids:
@@ -256,6 +274,28 @@ class ChannelRegistry:
             return outcome.value
         return None
 
+    async def route_with_verdict(
+        self,
+        candidates: Sequence[Any],
+        message_text: str,
+        trigger_kind: Any,
+    ) -> Any:
+        from .. import chat_router_role, model_call
+
+        root = self._runtime_root or getattr(self._bus, "runtime_root", None)
+        if root is None:
+            return None
+        outcome = await chat_router_role.run_verdict(
+            candidates,
+            message_text,
+            trigger_kind=trigger_kind,
+            runtime_root=root,
+            claude_bin=self._claude_bin,
+        )
+        if isinstance(outcome, model_call.CallOk):
+            return outcome.value
+        return None
+
     def resolve_chat(self, channel_id: str, chat_id: str) -> RouteDecision:
         return self._routing[channel_id].resolve(chat_id)
 
@@ -270,7 +310,9 @@ class ChannelRegistry:
                 self.bindings_changed(adapter.channel_id, snapshot)
                 adapter._resolve_chat = self.resolve_chat
                 adapter._manager_info_loader = self.load_manager_infos
+                adapter._all_managers_loader = self.load_all_manager_infos
                 adapter._router_runner = self.route_with_llm
+                adapter._verdict_runner = self.route_with_verdict
         self._channels[adapter.channel_id] = adapter
         adapter.delivery_observer = lambda success: self.record_delivery(adapter.channel_id, success)
         adapter.outbound_gate = self.outbound_gate

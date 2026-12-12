@@ -30,7 +30,8 @@ MAX_ENABLED_MANAGERS = 8  # includes the default Manager
 DEFAULT_MANAGER_ID = "manager"
 MANAGER_KEY_PATTERN = r"^[a-z][a-z0-9-]{1,30}$"
 MANAGER_FIELDS = ("key", "name", "description", "system_prompt", "profile_id", "tools", "task_scope", "task_policy",
-                  "enabled", "idle_timeout_seconds", "scope_project_ids", "routing_aliases", "routing_hint")
+                  "enabled", "idle_timeout_seconds", "scope_project_ids", "routing_aliases", "routing_hint",
+                  "routing_mode", "access_scope", "default_scope_id", "routing_priority")
 TEMPLATE_FIELDS = ("name", "description", "project_id", "work_dir", "workspace_mode", "requirement",
                    "planner_instructions", "profiles", "role_templates", "inputs")
 SYSTEM_PROMPT_MAX = 20_000
@@ -70,6 +71,17 @@ class ScenarioSessionRouting(str, Enum):
     SCOPED = "scoped"
 
 
+class ManagerRoutingMode(str, Enum):
+    GLOBAL = "global"
+    EXPLICIT_ONLY = "explicit_only"
+    OFF = "off"
+
+
+class ManagerAccessScope(str, Enum):
+    OPERATOR_ONLY = "operator_only"
+    ALL_ADMITTED = "all_admitted"
+
+
 SELECTABLE_ROUTING = (ScenarioSessionRouting.OFF, ScenarioSessionRouting.PER_CHAT)
 
 
@@ -91,6 +103,10 @@ class ManagerDefinition:
     session_routing: ScenarioSessionRouting = ScenarioSessionRouting.OFF
     routing_aliases: tuple[str, ...] = ()
     routing_hint: str = ""
+    routing_mode: ManagerRoutingMode = ManagerRoutingMode.EXPLICIT_ONLY
+    access_scope: ManagerAccessScope = ManagerAccessScope.OPERATOR_ONLY
+    default_scope_id: str | None = None
+    routing_priority: int = 100
 
     def tool_tasks(self) -> TaskFilter:
         if self.task_scope is TaskScope.PROJECTS:
@@ -106,6 +122,7 @@ class ManagerDefinition:
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> "ManagerDefinition":
+        default_rm = ManagerRoutingMode.GLOBAL.value if row["id"] == DEFAULT_MANAGER_ID else ManagerRoutingMode.EXPLICIT_ONLY.value
         return cls(id=row["id"], name=row["name"], description=row.get("description") or "",
                    system_prompt=row.get("system_prompt"), profile_id=row.get("profile_id"),
                    tools=ManagerTools(row["tools"]), task_scope=TaskScope(row["task_scope"]),
@@ -115,7 +132,11 @@ class ManagerDefinition:
                    scope_project_ids=tuple(row.get("scope_project_ids") or ()),
                    session_routing=ScenarioSessionRouting(row.get("session_routing", "off")),
                    routing_aliases=tuple(row.get("routing_aliases") or ()),
-                   routing_hint=row.get("routing_hint") or "")
+                   routing_hint=row.get("routing_hint") or "",
+                   routing_mode=ManagerRoutingMode(row.get("routing_mode") or default_rm),
+                   access_scope=ManagerAccessScope(row.get("access_scope") or ManagerAccessScope.OPERATOR_ONLY.value),
+                   default_scope_id=row.get("default_scope_id"),
+                   routing_priority=int(row["routing_priority"]) if row.get("routing_priority") is not None else 100)
 
 
 _listener: Callable[[str], Awaitable[None]] | None = None
@@ -154,6 +175,15 @@ _ENUM_HELP = {
                                           "projects": "only the tasks of the projects in scope_project_ids"}),
     "task_policy": ("task_policy", TaskPolicy, {"free": "any task", "templates_only": "only tasks made from a "
                                                                                      "template"}),
+    "routing_mode": ("routing_mode", ManagerRoutingMode, {
+        "global": "participates in automatic global routing",
+        "explicit_only": "only reached via explicit #alias, /as, or explicit chat binding",
+        "off": "excluded from inbound routing",
+    }),
+    "access_scope": ("access_scope", ManagerAccessScope, {
+        "operator_only": "only the operator may reach this Manager via global routing",
+        "all_admitted": "any admitted chat sender may reach this Manager within intersected capability bounds",
+    }),
 }
 
 
@@ -283,6 +313,29 @@ async def checked_values(data: Mapping[str, Any], *, own_id: str | None,
         values["routing_aliases"] = aliases
     if "routing_hint" in data:
         values["routing_hint"] = _line("routing_hint", data["routing_hint"] or "", ROUTING_HINT_MAX, required=False)
+    if "default_scope_id" in data:
+        scope_id = data["default_scope_id"]
+        if scope_id is None or scope_id == "":
+            values["default_scope_id"] = None
+        else:
+            if not isinstance(scope_id, str) or not scope_id.strip():
+                raise _refuse("default_scope_id must be a capability set id or null")
+            scope_id = scope_id.strip()
+            if scope_id in ("full", "legacy"):
+                raise _refuse("default_scope_id cannot be 'full' or 'legacy'")
+            if check_references:
+                reader = conn or db_connection.get_pool()
+                if not await reader.fetchval(
+                    "SELECT true FROM capability_sets WHERE id = $1 AND deleted_at IS NULL",
+                    scope_id,
+                ):
+                    raise _refuse(f"default_scope_id: unknown or deleted capability set {scope_id!r}")
+            values["default_scope_id"] = scope_id
+    if "routing_priority" in data:
+        prio = data["routing_priority"]
+        if type(prio) is not int or not 0 <= prio <= 1000:
+            raise _refuse("routing_priority must be an integer between 0 and 1000")
+        values["routing_priority"] = prio
     return values
 
 
@@ -343,6 +396,7 @@ def template_view(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def manager_view(row: Mapping[str, Any], templates: list[Mapping[str, Any]]) -> dict[str, Any]:
+    default_rm = ManagerRoutingMode.GLOBAL.value if row["id"] == DEFAULT_MANAGER_ID else ManagerRoutingMode.EXPLICIT_ONLY.value
     return {
         "id": row["id"], "name": row["name"], "description": row["description"],
         "system_prompt": row["system_prompt"], "profile_id": row["profile_id"],
@@ -352,6 +406,10 @@ def manager_view(row: Mapping[str, Any], templates: list[Mapping[str, Any]]) -> 
         "idle_timeout_seconds": row.get("idle_timeout_seconds", 0 if row["id"] == DEFAULT_MANAGER_ID else 1800),
         "routing_aliases": list(row.get("routing_aliases") or []),
         "routing_hint": row.get("routing_hint") or "",
+        "routing_mode": row.get("routing_mode") or default_rm,
+        "access_scope": row.get("access_scope") or ManagerAccessScope.OPERATOR_ONLY.value,
+        "default_scope_id": row.get("default_scope_id"),
+        "routing_priority": int(row["routing_priority"]) if row.get("routing_priority") is not None else 100,
         "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"],
         "templates": [template_view(t) for t in templates],
     }
@@ -482,7 +540,10 @@ async def update_manager(manager_id: str, data: Mapping[str, Any], *,
     _fields(data, MANAGER_FIELDS)
     if not data:
         raise _refuse(f"nothing to change; the fields are {', '.join(f for f in MANAGER_FIELDS if f != 'key')}")
-    if manager_id == DEFAULT_MANAGER_ID and set(data) - {"name", "description", "idle_timeout_seconds", "routing_aliases", "routing_hint"}:
+    if manager_id == DEFAULT_MANAGER_ID and set(data) - {
+        "name", "description", "idle_timeout_seconds", "routing_aliases", "routing_hint",
+        "routing_mode", "access_scope", "default_scope_id", "routing_priority",
+    }:
         raise _refuse(_DEFAULT_ONLY)
     checked = await checked_values(data, own_id=manager_id)
     values = dict(checked)

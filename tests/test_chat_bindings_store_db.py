@@ -80,7 +80,7 @@ def test_schema_upgrade_preserves_existing_bot_and_transcript(bridge_source):
                 await connection.ensure_schema(pool)
                 after = dict(await pool.fetchrow("SELECT * FROM channel_configs WHERE channel_id = $1", BOT))
                 assert after["bound_chats_only"] is False
-                assert after == before
+                assert after == {**before, "routing_mode": "legacy_bot", "default_admit_mode": "mention_only"}
                 assert (await chat.list_messages("telegram-7", pool=pool))[0]["content"] == "Synthetic public example"
                 for table in ("channel_seen_chats", "channel_unbound_chats"):
                     await pool.execute(f"INSERT INTO {table} (channel_id, chat_id) VALUES ($1, '8')", OTHER_BOT)
@@ -347,8 +347,11 @@ def test_caller_rollback_reverts_binding_and_policy():
         assert await store.list_bindings(channel_id=BOT, pool=pool) == [before]
         async with pool.acquire() as conn, conn.transaction():
             snapshot = await store.routing_snapshot(BOT, conn=conn)
-        assert snapshot == {"channel_id": BOT, "manager_id": "manager", "bound_chats_only": False,
-                            "bindings": [before]}
+        assert snapshot == {
+            "channel_id": BOT, "manager_id": "manager", "bound_chats_only": False,
+            "bindings": [before], "routing_mode": "legacy_bot",
+            "default_admit_mode": "mention_only", "admissions": [],
+        }
 
     run_db(run, timeout=30)
 

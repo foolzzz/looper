@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from enum import StrEnum
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, ClassVar
 
@@ -307,6 +308,152 @@ def effective(items: tuple[Item, ...], definition: Any) -> Effective:
     return Effective(tuple(sorted(result, key=lambda item: item.kind)), ceiling)
 
 
+_VISIBILITY_RANK: Mapping[TaskVisibility, int] = MappingProxyType({
+    TaskVisibility.OWN: 0,
+    TaskVisibility.CHAT: 1,
+    TaskVisibility.PROJECT: 2,
+})
+
+
+def _norm_prefix(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    return str(PurePosixPath(text))
+
+
+def _is_subpath(child: str, parent: str) -> bool:
+    c_norm, p_norm = _norm_prefix(child), _norm_prefix(parent)
+    if not c_norm or not p_norm:
+        return False
+    if c_norm == p_norm:
+        return True
+    if c_norm.startswith("/") != p_norm.startswith("/"):
+        return False
+    c_parts = PurePosixPath(c_norm).parts
+    p_parts = PurePosixPath(p_norm).parts
+    return len(c_parts) >= len(p_parts) and c_parts[:len(p_parts)] == p_parts
+
+
+def _intersect_prefixes(left: Sequence[str], right: Sequence[str]) -> tuple[str, ...]:
+    kept: set[str] = set()
+    for a in left:
+        a_norm = _norm_prefix(a)
+        if not a_norm:
+            continue
+        for b in right:
+            b_norm = _norm_prefix(b)
+            if not b_norm:
+                continue
+            if _is_subpath(a_norm, b_norm):
+                kept.add(a_norm)
+            elif _is_subpath(b_norm, a_norm):
+                kept.add(b_norm)
+    return tuple(sorted(kept))
+
+
+def intersect_capabilities(
+    manager_caps: Sequence[Item] | Effective,
+    chat_cap: Sequence[Item] | Effective,
+    *,
+    audience: ScopeAudience = ScopeAudience.SHARED,
+) -> tuple[Item, ...]:
+    """Intersect a digital employee's capabilities with a chat/principal cap, always taking the stricter bound.
+
+    ``SHELL`` is strictly forbidden for non-operator audiences (``ScopeAudience.SHARED``), even if both inputs
+    carry ``Shell()``.
+    """
+    m_items = manager_caps.items if isinstance(manager_caps, Effective) else manager_caps
+    c_items = chat_cap.items if isinstance(chat_cap, Effective) else chat_cap
+    by_m: dict[CapabilityKind, Item] = {item.kind: item for item in m_items}
+    by_c: dict[CapabilityKind, Item] = {item.kind: item for item in c_items}
+    result: list[Item] = []
+
+    if CapabilityKind.CHAT in by_m and CapabilityKind.CHAT in by_c:
+        result.append(Chat())
+
+    if CapabilityKind.TASKS in by_m and CapabilityKind.TASKS in by_c:
+        m_tasks = by_m[CapabilityKind.TASKS]
+        c_tasks = by_c[CapabilityKind.TASKS]
+        assert isinstance(m_tasks, Tasks) and isinstance(c_tasks, Tasks)
+        actions = m_tasks.actions & c_tasks.actions
+        if m_tasks.projects == "manager" and c_tasks.projects == "manager":
+            projects: str | tuple[str, ...] = "manager"
+        elif m_tasks.projects == "manager":
+            projects = tuple(sorted(set(c_tasks.projects)))
+        elif c_tasks.projects == "manager":
+            projects = tuple(sorted(set(m_tasks.projects)))
+        else:
+            projects = tuple(sorted(set(m_tasks.projects) & set(c_tasks.projects)))
+        if actions and (projects == "manager" or len(projects) > 0):
+            visibility = (
+                m_tasks.visibility
+                if _VISIBILITY_RANK[m_tasks.visibility] <= _VISIBILITY_RANK[c_tasks.visibility]
+                else c_tasks.visibility
+            )
+            result.append(
+                Tasks(
+                    projects=projects,
+                    actions=actions,
+                    visibility=visibility,
+                    templates_only=m_tasks.templates_only or c_tasks.templates_only,
+                )
+            )
+
+    if CapabilityKind.SCHEDULES in by_m and CapabilityKind.SCHEDULES in by_c:
+        m_sched = by_m[CapabilityKind.SCHEDULES]
+        c_sched = by_c[CapabilityKind.SCHEDULES]
+        assert isinstance(m_sched, Schedules) and isinstance(c_sched, Schedules)
+        actions_s = m_sched.actions & c_sched.actions
+        if actions_s:
+            result.append(Schedules(actions=actions_s))
+
+    if CapabilityKind.FILES_READ in by_m and CapabilityKind.FILES_READ in by_c:
+        m_files = by_m[CapabilityKind.FILES_READ]
+        c_files = by_c[CapabilityKind.FILES_READ]
+        assert isinstance(m_files, FilesRead) and isinstance(c_files, FilesRead)
+        roots = _intersect_prefixes(m_files.roots, c_files.roots)
+        if roots:
+            deny = tuple(sorted(set(m_files.deny) | set(c_files.deny)))
+            result.append(FilesRead(roots=roots, deny=deny, required=m_files.required or c_files.required))
+
+    if CapabilityKind.VAULT_READ in by_m and CapabilityKind.VAULT_READ in by_c:
+        m_vault = by_m[CapabilityKind.VAULT_READ]
+        c_vault = by_c[CapabilityKind.VAULT_READ]
+        assert isinstance(m_vault, VaultRead) and isinstance(c_vault, VaultRead)
+        if not m_vault.paths and not c_vault.paths:
+            result.append(VaultRead(paths=()))
+        else:
+            paths = _intersect_prefixes(m_vault.paths, c_vault.paths)
+            if paths:
+                result.append(VaultRead(paths=paths))
+
+    if CapabilityKind.SKILLS in by_m and CapabilityKind.SKILLS in by_c:
+        m_skills = by_m[CapabilityKind.SKILLS]
+        c_skills = by_c[CapabilityKind.SKILLS]
+        assert isinstance(m_skills, Skills) and isinstance(c_skills, Skills)
+        ids = tuple(sorted(set(m_skills.ids) & set(c_skills.ids)))
+        if ids:
+            result.append(Skills(ids=ids))
+
+    if CapabilityKind.MCP in by_m and CapabilityKind.MCP in by_c:
+        m_mcp = by_m[CapabilityKind.MCP]
+        c_mcp = by_c[CapabilityKind.MCP]
+        assert isinstance(m_mcp, Mcp) and isinstance(c_mcp, Mcp)
+        servers = tuple(sorted(set(m_mcp.servers) & set(c_mcp.servers)))
+        if servers:
+            result.append(Mcp(servers=servers))
+
+    if (
+        audience is ScopeAudience.OPERATOR
+        and CapabilityKind.SHELL in by_m
+        and CapabilityKind.SHELL in by_c
+    ):
+        result.append(Shell())
+
+    return tuple(sorted(result, key=lambda item: item.kind))
+
+
 def launch_mode(eff: Effective, supported: frozenset[LaunchMode]) -> tuple[LaunchMode, Effective]:
     if any(isinstance(item, Shell) for item in eff.items):
         return LaunchMode.FULL, eff
@@ -434,6 +581,46 @@ def session_scope(resolved: Resolved, version: int, raw_items: Any, definition: 
     digest = fingerprint(scope_id=resolved.scope_id, version=version, eff=eff, audience=resolved.audience,
                          inputs_version=inputs_version, mode=mode)
     return SessionScope(resolved, version, eff, mode, digest)
+
+
+def intersected_session_scope(
+    resolved: Resolved,
+    *,
+    manager_scope_id: str,
+    manager_version: int,
+    manager_raw_items: Any,
+    chat_scope_id: str,
+    chat_version: int,
+    chat_raw_items: Any,
+    definition: Any,
+    supported: frozenset[LaunchMode],
+    inputs_version: int,
+) -> SessionScope:
+    """Resolve a global-routed non-operator session scope by intersecting Manager and chat capability sets."""
+    if resolved.audience is ScopeAudience.SHARED and (
+        manager_scope_id in SHELL_SETS or chat_scope_id in SHELL_SETS
+    ):
+        raise ScopeInvariantViolation("shared global-routed scope cannot reference full or legacy")
+    manager_items = parse_items(manager_raw_items, scope=manager_scope_id)
+    chat_items = parse_items(chat_raw_items, scope=chat_scope_id)
+    intersected = intersect_capabilities(manager_items, chat_items, audience=resolved.audience)
+    try:
+        mode, eff = launch_mode(effective(intersected, definition), supported)
+    except ScopeUnavailable as exc:
+        raise ScopeUnavailable(resolved.scope_id, exc.reason) from exc
+    payload = {
+        "manager_set": [manager_scope_id, manager_version],
+        "chat_set": [chat_scope_id, chat_version],
+        "items": to_json(eff.items),
+        "ceiling": asdict(eff.ceiling),
+        "audience": resolved.audience.value,
+        "inputs": inputs_version,
+        "mode": mode.value,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return SessionScope(resolved, max(manager_version, chat_version), eff, mode, digest)
 
 
 @dataclass(frozen=True)

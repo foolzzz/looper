@@ -1158,7 +1158,7 @@ class AgentHTTPServer:
             (name == "cost_guard.update" and data.get("mode") == "enforce")
             or (name == "cost_holds.decide" and data.get("new_limit_usd") is not None))
         requires_consent = cost_consent or principal.kind == "client" or name in (
-            "manager_chat_bindings.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
+            "manager_chat_bindings.put", "channel_chat_admissions.put", "chat_scope_overrides.put", "chat_scope_overrides.delete",
             "managers.update", "memory.settings_put", "memory_lessons.settings_put",
             "tasks.hold_release", "engine_settings.update", "dsh_plugins.register", "dsh_plugins.unregister",
             "dsh_plugins.switch_update", "client_requests.confirm", "system.capability_settings_update",

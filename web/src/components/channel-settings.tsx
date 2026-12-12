@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { ChannelChatAdmissions } from "@/components/channel-chat-admissions";
 import { ChannelChatBindings } from "@/components/channel-chat-bindings";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
@@ -30,7 +31,9 @@ import {
   searchLarkPeople,
   updateChannelConfig,
   updateGateSettings,
+  type AdmitMode,
   type ChannelConfig,
+  type ChannelRoutingMode,
   type GateSettings,
   type GateTarget,
   type LarkPerson,
@@ -197,6 +200,10 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
   const saved = channel.config || {};
   const skip = ["description", ...SERVER_KEYS, ...(channel.builtin === false ? ["bot_token_env"] : []), ...(allowlist ? [allowlist.field] : [])];
   const [enabled, setEnabled] = useState(channel.enabled);
+  const savedRoutingMode: ChannelRoutingMode = channel.routing_mode ?? "legacy_bot";
+  const savedDefaultAdmit: AdmitMode = channel.default_admit_mode ?? "mention_only";
+  const [routingMode, setRoutingMode] = useState<ChannelRoutingMode>(savedRoutingMode);
+  const [defaultAdmitMode, setDefaultAdmitMode] = useState<AdmitMode>(savedDefaultAdmit);
   const [fields, setFields] = useState<Record<string, string>>(stringFields(saved, skip));
   const [ids, setIds] = useState<string[]>(allowlist ? storedIds(saved[allowlist.field]) : []);
   const savedOperator = typeof saved.operator_sender_id === "string" ? saved.operator_sender_id : "";
@@ -236,6 +243,8 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
   const savedToken = channel.has_bot_token ? SECRET_MASK : "";
   const dirty =
     enabled !== channel.enabled ||
+    routingMode !== savedRoutingMode ||
+    defaultAdmitMode !== savedDefaultAdmit ||
     JSON.stringify(fields) !== JSON.stringify(stringFields(saved, skip)) ||
     JSON.stringify(ids) !== JSON.stringify(savedIds) ||
     (!!allowlist && operator !== savedOperator) ||
@@ -264,6 +273,8 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
         }
       }
       const payload: Partial<ChannelConfig> & { bot_token?: string } = { enabled, config };
+      if (routingMode !== savedRoutingMode) payload.routing_mode = routingMode;
+      if (defaultAdmitMode !== savedDefaultAdmit) payload.default_admit_mode = defaultAdmitMode;
       // Only send the token when it changed from the mask; the mask would keep it anyway, but this avoids a needless write.
       if (tokenChannel && botToken !== SECRET_MASK) payload.bot_token = botToken;
       await updateChannelConfig(channel.channel_id, payload);
@@ -419,6 +430,46 @@ function ChannelCard({ channel, onSaved, freshlySaved = false }: { channel: Chan
             onAdd={(openId) => setIds((current) => (current.some((v) => v.trim() === openId) ? current : [...current, openId]))}
             full={ids.length >= MAX_SENDERS}
           />
+        )}
+
+        {allowlist && (
+          <div className="grid gap-3 border-t border-border pt-4 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor={`${id}-routing-mode`} className={LABEL}>Routing mode</label>
+              <select
+                id={`${id}-routing-mode`}
+                value={routingMode}
+                onChange={(e) => setRoutingMode(e.target.value as ChannelRoutingMode)}
+                className={SELECT}
+              >
+                <option value="legacy_bot">Legacy bot (per-chat binding)</option>
+                <option value="global_router">Global router (digital employees)</option>
+              </select>
+              <p className="text-[10px] text-muted-foreground">
+                Global router dispatches unbound chats dynamically across eligible digital employees.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${id}-default-admit-mode`} className={LABEL}>Default admit mode</label>
+              <select
+                id={`${id}-default-admit-mode`}
+                value={defaultAdmitMode}
+                onChange={(e) => setDefaultAdmitMode(e.target.value as AdmitMode)}
+                className={SELECT}
+              >
+                <option value="off">Off (ignore unconfigured chats)</option>
+                <option value="mention_only">Mention only</option>
+                <option value="ambient">Ambient (listen without @mention)</option>
+              </select>
+              <p className="text-[10px] text-muted-foreground">
+                Applies to unconfigured chats when Global router is active.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {allowlist && routingMode === "global_router" && (
+          <ChannelChatAdmissions channelId={channel.channel_id} channelType={channel.channel_type} />
         )}
 
         {allowlist && <ChannelChatBindings channelId={channel.channel_id} botManagerId={channel.manager_id} botManagerName={channel.manager_name ?? undefined} />}

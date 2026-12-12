@@ -81,6 +81,9 @@ class RoutingSnapshot(TypedDict):
     manager_id: str
     bound_chats_only: bool
     bindings: list[ChatBinding]
+    routing_mode: str
+    default_admit_mode: str
+    admissions: list[Any]
 
 
 class ChannelChat(TypedDict):
@@ -140,8 +143,8 @@ def _transaction(conn: asyncpg.Connection) -> None:
 async def _channel(channel_id: str, reader: _Reader, *, lock: bool = False) -> asyncpg.Record:
     kind = _kind(channel_id)
     row = await reader.fetchrow(
-        "SELECT channel_id, channel_type, manager_id, bound_chats_only FROM channel_configs "
-        "WHERE channel_id = $1" + (" FOR UPDATE" if lock else ""), channel_id)
+        "SELECT channel_id, channel_type, manager_id, bound_chats_only, routing_mode, default_admit_mode "
+        "FROM channel_configs WHERE channel_id = $1" + (" FOR UPDATE" if lock else ""), channel_id)
     if row is None:
         raise LookupError("channel not found")
     if row["channel_type"] != kind:
@@ -481,12 +484,17 @@ async def delete_binding(channel_id: str, chat_id: str, *, conn: asyncpg.Connect
 
 
 async def routing_snapshot(channel_id: str, *, conn: asyncpg.Connection) -> RoutingSnapshot:
-    """A consistent bot policy and explicit rows, held stable until the caller commits."""
+    """A consistent bot policy, explicit rows and chat admissions, held stable until the caller commits."""
+    from . import chat_admissions
+
     _transaction(conn)
     row = await _channel(channel_id, conn, lock=True)
     return RoutingSnapshot(channel_id=channel_id, manager_id=row["manager_id"],
                            bound_chats_only=row["bound_chats_only"],
-                           bindings=await list_bindings(channel_id, pool=conn))
+                           bindings=await list_bindings(channel_id, pool=conn),
+                           routing_mode=row["routing_mode"],
+                           default_admit_mode=row["default_admit_mode"],
+                           admissions=await chat_admissions.list_admissions(channel_id, pool=conn))
 
 
 async def set_bound_chats_only(channel_id: str, enabled: bool, *, conn: asyncpg.Connection,

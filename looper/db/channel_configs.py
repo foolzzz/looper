@@ -10,7 +10,7 @@ import asyncpg
 
 from .connection import get_pool
 
-_UPDATABLE_FIELDS = ("display_name", "enabled", "config")
+_UPDATABLE_FIELDS = ("display_name", "enabled", "config", "routing_mode", "default_admit_mode")
 
 BUILTIN_CHANNEL_IDS = ("channel-telegram", "channel-lark", "channel-lark_bot")
 
@@ -114,6 +114,8 @@ async def create_bot(
     config: dict[str, Any],
     secret: str | None,
     conn: asyncpg.Connection,
+    routing_mode: str = "legacy_bot",
+    default_admit_mode: str = "mention_only",
 ) -> dict[str, Any]:
     """Add a bot of ``channel_type`` for Manager ``manager_id`` on ``conn`` (the caller owns the transaction and the
     advisory lock). ``LookupError`` for an unknown or deleted Manager; ``FOR KEY SHARE`` keeps it from being
@@ -126,9 +128,11 @@ async def create_bot(
     n = await conn.fetchval("SELECT nextval('channel_bot_seq')")
     channel_id = f"channel-{channel_type}-{n}"
     await conn.execute(
-        "INSERT INTO channel_configs (channel_id, channel_type, display_name, enabled, config, manager_id) "
-        "VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO channel_configs (channel_id, channel_type, display_name, enabled, config, manager_id, "
+        "routing_mode, default_admit_mode) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         channel_id, channel_type, display_name, enabled, json.dumps(config), manager_id,
+        routing_mode, default_admit_mode,
     )
     if secret:
         await set_bot_token(channel_id, secret, pool=conn)
