@@ -18,6 +18,14 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.79] - 2026-12-12
+
+### Added
+
+- **Global Message Routing Phase 2 — Deterministic R2 Rules, Unified Bot Controls, Simulator & Observability:** Added the `routing_rules` table, ReDoS-safe regex validation, operator-only v1 CRUD operations (`routing_rules.{list,create,update,delete}` + generated `loopercli routing-rules` commands), and atomic live rule cache invalidation in the R0–R4 Global Message Router pipeline (strictly after R1 explicit tags and before R3 thread affinity, never bypassing R0 security pruning). Added per-channel unified bot controls on `channel_configs`: `reply_attribution` (`prefix` default, `explicit_only`, `hidden`) and `handoff_context_turns` (`0` default, `0–4`) with strict same-trust-boundary cross-Manager handoff isolation. Added `chat_routing_events` structured routing observability aggregated into `manager_metrics.get` under `routing` (with R4 error-rate alerting), **Settings → Routing** (R2 rule CRUD, interactive `routing.simulate` dry-run simulator, and routing metrics summary), and **Settings → Channels** attribution/handoff controls.
+- **Mobile backend foundation (Phase M1):** Added PostgreSQL tables (`mobile_devices`, `mobile_pairing_codes`, `mobile_push_deliveries`), single-device `looper_dev_` bearer authentication with remote HTTPS enforcement and `full`/`read_only` scope separation, `/api/mobile/*` endpoints (`pair/exchange`, `bootstrap`, `push_token`, `disconnect`, `events`), bounded SSE `Last-Event-ID` replay with `resync_required` signaling, direct Apple APNs HTTP/2 ES256 push support, operator-only `/api/v1/mobile_devices/*` and `/api/v1/mobile_push/*` operations, and the **Settings → Mobile Devices** dashboard page with local SVG QR pairing codes.
+- **Native iOS App v1 and `LooperKit` Swift Package (`mobile/ios/`):** Added a Swift 6 / iOS 17+ native client (`LooperApp`) and standalone `LooperKit` Swift Package supporting 5 pairing and connection modes (QR scan, `looper://pair` deep link / JSON clipboard paste, Bonjour `_looper._tcp` discovery, direct `looper_dev_` token connection, and multi-endpoint auto-failover), Keychain device token storage, HTTPS enforcement, `/api/mobile/*` and `/api/v1/*` typed API clients, `Last-Event-ID` / `resync_required` SSE recovery, cross-instance APNs deep-link routing, Face ID lock, and XcodeGen / TestFlight build configuration.
+
 ## [2.15.78] - 2026-12-11
 
 ### Added
