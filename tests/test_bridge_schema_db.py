@@ -505,7 +505,13 @@ def test_unusual_rows_warn_and_keep_bridge_reading(bridge_source, caplog, damage
                 assert after == [{**r, "parent_record_id": None, "run_kind": None, "failure_class": None,
                                   "failure_cause": None, "attempt_id": None, "mode_selection": None} for r in before]
             elif table == "channel_configs":
-                assert after == [{**r, "routing_mode": "legacy_bot", "default_admit_mode": "mention_only"} for r in before]
+                assert after == [{
+                    **r,
+                    "routing_mode": "legacy_bot",
+                    "default_admit_mode": "mention_only",
+                    "reply_attribution": "prefix",
+                    "handoff_context_turns": 0,
+                } for r in before]
             else:
                 assert after == before
             assert any(r.levelname == "WARNING" and identity in r.message for r in caplog.records)

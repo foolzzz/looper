@@ -25,9 +25,12 @@ CONFIGS = {
 CHANNEL_CONFIG_VALUES = {"type": "object", "anyOf": list(CONFIGS.values())}
 _ROUTING_MODE = {"type": "string", "enum": ["legacy_bot", "global_router"]}
 _ADMIT_MODE = {"type": "string", "enum": ["off", "mention_only", "ambient"]}
+_REPLY_ATTRIBUTION = {"type": "string", "enum": ["prefix", "explicit_only", "hidden"]}
+_HANDOFF_TURNS = {"type": "integer", "minimum": 0, "maximum": 4}
 _VIEW_FIELDS = {
     "channel_id": _STR, "channel_type": _TYPE, "display_name": _STR, "enabled": _BOOL, "bound_chats_only": _BOOL,
     "routing_mode": _ROUTING_MODE, "default_admit_mode": _ADMIT_MODE,
+    "reply_attribution": _REPLY_ATTRIBUTION, "handoff_context_turns": _HANDOFF_TURNS,
     "config": CHANNEL_CONFIG_VALUES, "manager_id": _STR, "manager_name": _NULL_STR,
     "builtin": _BOOL, "start_problem": _NULL_STR, "created_at": _STR, "updated_at": _STR,
 }
@@ -42,7 +45,8 @@ CHANNEL_CONFIG = {**_object({**_VIEW_FIELDS, "has_bot_token": _BOOL,
               for kind, config in CONFIGS.items()]}
 SCHEMAS = {"ChannelConfigValues": CHANNEL_CONFIG_VALUES, "ChannelConfig": CHANNEL_CONFIG}
 _FIELDS = {"display_name": _NULL_STR, "enabled": _BOOL, "config": CHANNEL_CONFIG_VALUES,
-           "routing_mode": _ROUTING_MODE, "default_admit_mode": _ADMIT_MODE}
+           "routing_mode": _ROUTING_MODE, "default_admit_mode": _ADMIT_MODE,
+           "reply_attribution": _REPLY_ATTRIBUTION, "handoff_context_turns": _HANDOFF_TURNS}
 _TOKEN = {"type": "string", "writeOnly": True,
           "description": "Stored credential input only. Responses expose presence, never the credential."}
 
@@ -77,8 +81,9 @@ RESULTS = {}
 
 def _view(server, row):
     registry = getattr(server, "_channels", None)
-    return {**channel_view(row), "runtime": registry.start_state(row["channel_id"])
-            if registry is not None and row["enabled"] else None}
+    start_state = getattr(registry, "start_state", None)
+    return {**channel_view(row), "runtime": start_state(row["channel_id"])
+            if callable(start_state) and row["enabled"] else None}
 
 
 async def _get(channel_id, server=None):
@@ -162,7 +167,7 @@ async def run(server, operation, arguments, principal, headers):
         if server._channels is not None:
             if not row["enabled"]:
                 await server._channels.cancel_start(row["channel_id"])
-            elif "routing_mode" in fields or "default_admit_mode" in fields:
+            elif any(k in fields for k in ("routing_mode", "default_admit_mode", "reply_attribution", "handoff_context_turns")):
                 await chat_routing.refresh_channel_snapshot(row["channel_id"], registry=server._channels)
         return _view(server, row)
     # A pending confirmation reserves nothing: re-read the target immediately before deletion.

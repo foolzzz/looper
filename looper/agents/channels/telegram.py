@@ -88,7 +88,10 @@ from .chat_routing import (
     record_message_route_safe,
     resolve_global_route,
     resolve_message_route,
+    should_attribute_reply,
 )
+from ...db.chat_bindings import latest_chat_route_manager
+from ...db.routing_rules import ReplyAttribution
 from .status_line import Reactions, StatusKind, StatusLines, status_kind
 from .telegram_inbox import TelegramInbox
 from .outbound import Gateway, Outbox, OutboundProtocol, OutboxSource, derived_key
@@ -158,6 +161,9 @@ class TelegramChannelAdapter(ChannelAdapter):
         self._stop_chat = stop_chat
         self._manager_info_loader: Any = None
         self._all_managers_loader: Any = None
+        self._routing_rules_loader: Any = None
+        self._routing_event_recorder: Any = None
+        self._latest_route_lookup: Any = None
         self._route_lookup: Any = None
         self._gate_lookup: Any = None
         self._router_runner: Any = None
@@ -722,6 +728,14 @@ class TelegramChannelAdapter(ChannelAdapter):
         except Exception:
             return False
 
+    def _reply_attribution(self, chat_id: str | int | None) -> ReplyAttribution:
+        if chat_id is None or self._resolve_chat is None:
+            return ReplyAttribution.PREFIX
+        try:
+            return self._resolve_chat(self.channel_id, str(chat_id)).reply_attribution
+        except Exception:
+            return ReplyAttribution.PREFIX
+
     async def _multi_manager_name(self, chat_id: str | int | None, manager_id: str) -> str | None:
         if not self._is_multi_manager_chat(chat_id):
             return None
@@ -859,7 +873,13 @@ class TelegramChannelAdapter(ChannelAdapter):
         if not text:
             return DeliveryReceipt(channel="telegram", success=True)
         if (envelope.source.agent_type == "manager"
-                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)):
+                and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
+                and self._is_multi_manager_chat(chat_id)
+                and should_attribute_reply(
+                    self._reply_attribution(chat_id),
+                    multi_manager=True,
+                    route_layer=envelope.metadata.get("route_layer"),
+                )):
             manager_name = await self._multi_manager_name(chat_id, envelope.source.agent_id)
             if manager_name:
                 text = format_multi_manager_reply(text, manager_name, multi_manager=True)
@@ -1456,10 +1476,12 @@ class TelegramChannelAdapter(ChannelAdapter):
                 ambient_min_conf=route.ambient_min_conf,
                 ambient_rate_limit=route.ambient_rate_limit,
                 all_managers_loader=self._all_managers_loader,
+                rules_loader=self._routing_rules_loader,
                 route_lookup=self._route_lookup,
                 gate_lookup=self._gate_lookup,
                 manager_running=self._manager_running,
                 verdict_runner=self._verdict_runner,
+                event_recorder=self._routing_event_recorder,
             )
             if resolved_global.action is RouteOutcomeAction.IGNORE or resolved_global.manager_id is None:
                 return
@@ -1492,6 +1514,21 @@ class TelegramChannelAdapter(ChannelAdapter):
         if await self._turned_off(update.effective_chat.id, route, text):
             return
         active_route = resolved_global or resolved_pool
+        handoff_context: dict[str, Any] | None = None
+        if (active_route is not None
+                and route.handoff_context_turns > 0
+                and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
+            latest_lookup = self._latest_route_lookup or latest_chat_route_manager
+            try:
+                prev_manager_id = await latest_lookup(self.channel_id, str(chat_id))
+            except Exception:
+                prev_manager_id = None
+            if prev_manager_id and prev_manager_id != route.manager_id:
+                handoff_context = {
+                    "previous_manager_id": prev_manager_id,
+                    "turns": route.handoff_context_turns,
+                    "bot_manager_id": self._manager_id,
+                }
         if (active_route is not None and update.message is not None
                 and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
             recorder = self._route_recorder or record_message_route_safe
@@ -1537,6 +1574,8 @@ class TelegramChannelAdapter(ChannelAdapter):
                                                               self._manager_id)
         if active_route is not None:
             metadata["route_layer"] = active_route.route_layer.value
+        if handoff_context is not None:
+            metadata["handoff_context"] = handoff_context
         if resolved_global is not None:
             metadata["global_routed"] = True
         envelope = MessageEnvelope.create(

@@ -23,9 +23,10 @@ TYPE_WORDS = {"telegram": "Telegram", "lark": "Lark (lark-cli)", "lark_bot": "La
 DISPLAY_NAME_MAX = 60
 TOKEN_MAX = 4096
 _POST_KEYS = {"channel_type", "manager_id", "display_name", "enabled", "config", "bot_token",
-              "routing_mode", "default_admit_mode"}
+              "routing_mode", "default_admit_mode", "reply_attribution", "handoff_context_turns"}
 _VALID_ROUTING_MODES = frozenset({"legacy_bot", "global_router"})
 _VALID_ADMIT_MODES = frozenset({"off", "mention_only", "ambient"})
+_VALID_REPLY_ATTRIBUTIONS = frozenset({"prefix", "explicit_only", "hidden"})
 _LOCK = "SELECT pg_advisory_xact_lock(hashtext('looper.channel_bots'))"
 
 
@@ -139,6 +140,12 @@ async def add_bot(data: dict[str, Any]) -> dict[str, Any]:
     default_admit_mode = data.get("default_admit_mode", "mention_only")
     if default_admit_mode not in _VALID_ADMIT_MODES:
         raise _bad("default_admit_mode must be 'off', 'mention_only', or 'ambient'")
+    reply_attribution = data.get("reply_attribution", "prefix")
+    if reply_attribution not in _VALID_REPLY_ATTRIBUTIONS:
+        raise _bad("reply_attribution must be 'prefix', 'explicit_only', or 'hidden'")
+    handoff_context_turns = data.get("handoff_context_turns", 0)
+    if isinstance(handoff_context_turns, bool) or not isinstance(handoff_context_turns, int) or not 0 <= handoff_context_turns <= 4:
+        raise _bad("handoff_context_turns must be an integer between 0 and 4")
     display_name = data.get("display_name")
     if display_name is not None:
         if not isinstance(display_name, str) or len(display_name.strip()) > DISPLAY_NAME_MAX:
@@ -177,7 +184,8 @@ async def add_bot(data: dict[str, Any]) -> dict[str, Any]:
                 channel_type, manager_id,
                 display_name=display_name or f"{TYPE_WORDS[channel_type]} · {manager_name}"[:DISPLAY_NAME_MAX],
                 enabled=enabled, config=config, secret=token, conn=conn,
-                routing_mode=routing_mode, default_admit_mode=default_admit_mode)
+                routing_mode=routing_mode, default_admit_mode=default_admit_mode,
+                reply_attribution=reply_attribution, handoff_context_turns=handoff_context_turns)
     except LookupError as exc:
         raise projects.RequestError(projects.HTTP_404, str(exc)) from None
     except projects.RequestError:
@@ -211,6 +219,12 @@ async def update_bot(channel_id: str, data: dict[str, Any]) -> dict[str, Any]:
             raise _bad("routing_mode must be 'legacy_bot' or 'global_router'")
         if "default_admit_mode" in data and data["default_admit_mode"] not in _VALID_ADMIT_MODES:
             raise _bad("default_admit_mode must be 'off', 'mention_only', or 'ambient'")
+        if "reply_attribution" in data and data["reply_attribution"] not in _VALID_REPLY_ATTRIBUTIONS:
+            raise _bad("reply_attribution must be 'prefix', 'explicit_only', or 'hidden'")
+        if "handoff_context_turns" in data:
+            turns = data["handoff_context_turns"]
+            if isinstance(turns, bool) or not isinstance(turns, int) or not 0 <= turns <= 4:
+                raise _bad("handoff_context_turns must be an integer between 0 and 4")
         before = current.get("config") or {}
         config = before
         if "config" in data:

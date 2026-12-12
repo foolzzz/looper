@@ -83,6 +83,8 @@ class RoutingSnapshot(TypedDict):
     bindings: list[ChatBinding]
     routing_mode: str
     default_admit_mode: str
+    reply_attribution: str
+    handoff_context_turns: int
     admissions: list[Any]
 
 
@@ -143,7 +145,8 @@ def _transaction(conn: asyncpg.Connection) -> None:
 async def _channel(channel_id: str, reader: _Reader, *, lock: bool = False) -> asyncpg.Record:
     kind = _kind(channel_id)
     row = await reader.fetchrow(
-        "SELECT channel_id, channel_type, manager_id, bound_chats_only, routing_mode, default_admit_mode "
+        "SELECT channel_id, channel_type, manager_id, bound_chats_only, routing_mode, default_admit_mode, "
+        "reply_attribution, handoff_context_turns "
         "FROM channel_configs WHERE channel_id = $1" + (" FOR UPDATE" if lock else ""), channel_id)
     if row is None:
         raise LookupError("channel not found")
@@ -459,6 +462,86 @@ async def lookup_message_route(
     return None
 
 
+async def latest_chat_route_manager(
+    channel_id: str,
+    chat_id: str,
+    *,
+    pool: _Reader | None = None,
+) -> str | None:
+    """Most recently routed Manager for ``(channel_id, chat_id)``, or None if no route exists."""
+    if not channel_id or not chat_id:
+        return None
+    reader = pool or get_pool()
+    return await reader.fetchval(
+        "SELECT manager_id FROM chat_message_routes "
+        "WHERE channel_id = $1 AND chat_id = $2 "
+        "ORDER BY created_at DESC LIMIT 1",
+        channel_id,
+        chat_id,
+    )
+
+
+async def load_handoff_messages(
+    session_id: str,
+    previous_manager_id: str,
+    *,
+    is_operator: bool,
+    limit: int,
+    pool: _Reader | None = None,
+) -> list[dict[str, Any]]:
+    """Read recent messages from ``previous_manager_id`` within the exact same trust boundary.
+
+    - Non-operator callers (``is_operator=False``) ONLY ever read rows whose ``manager_session``
+      belongs to a ``manager_sessions`` row with ``audience = 'shared'`` (fail-closed: never reads
+      operator turns, ``main``, or NULL-session rows).
+    - Operator callers (``is_operator=True``) ONLY read operator-boundary rows (``audience = 'operator'``,
+      ``audience IS NULL``, ``manager_session = 'main'``, or legacy NULL ``manager_session``).
+    """
+    if not session_id or not previous_manager_id or limit <= 0:
+        return []
+    reader = pool or get_pool()
+    if is_operator:
+        rows = await reader.fetch(
+            "SELECT role, content, created_at, sender_kind, sender_name FROM ("
+            "  SELECT m.id, m.role, m.content, m.created_at, m.sender_kind, m.sender_name "
+            "  FROM chat_messages m "
+            "  WHERE m.session_id = $1 "
+            "    AND ("
+            "      m.manager_session IS NULL "
+            "      OR m.manager_session = 'main' "
+            "      OR EXISTS ("
+            "        SELECT 1 FROM manager_sessions ms "
+            "        WHERE ms.manager_id = $2 AND ms.session_key = m.manager_session "
+            "          AND (ms.audience IS NULL OR ms.audience = 'operator')"
+            "      )"
+            "    ) "
+            "  ORDER BY m.id DESC LIMIT $3"
+            ") recent ORDER BY id ASC",
+            session_id,
+            previous_manager_id,
+            int(limit),
+        )
+    else:
+        rows = await reader.fetch(
+            "SELECT role, content, created_at, sender_kind, sender_name FROM ("
+            "  SELECT m.id, m.role, m.content, m.created_at, m.sender_kind, m.sender_name "
+            "  FROM chat_messages m "
+            "  WHERE m.session_id = $1 "
+            "    AND m.manager_session IS NOT NULL "
+            "    AND EXISTS ("
+            "      SELECT 1 FROM manager_sessions ms "
+            "      WHERE ms.manager_id = $2 AND ms.session_key = m.manager_session "
+            "        AND ms.audience = 'shared'"
+            "    ) "
+            "  ORDER BY m.id DESC LIMIT $3"
+            ") recent ORDER BY id ASC",
+            session_id,
+            previous_manager_id,
+            int(limit),
+        )
+    return [dict(row) for row in rows]
+
+
 async def validate_default_scope(conn: _Reader, scope: object, legacy_allowed: bool = False) -> None:
     """Validate the operator's choice before writing; CHECKs remain the final guard."""
     if scope == "full":
@@ -494,6 +577,8 @@ async def routing_snapshot(channel_id: str, *, conn: asyncpg.Connection) -> Rout
                            bindings=await list_bindings(channel_id, pool=conn),
                            routing_mode=row["routing_mode"],
                            default_admit_mode=row["default_admit_mode"],
+                           reply_attribution=row["reply_attribution"],
+                           handoff_context_turns=int(row["handoff_context_turns"]),
                            admissions=await chat_admissions.list_admissions(channel_id, pool=conn))
 
 

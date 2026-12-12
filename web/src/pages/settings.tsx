@@ -10,6 +10,7 @@ import { CatalogCard } from "@/components/catalog-card";
 import { ChatSettingsSection } from "@/components/chat-settings";
 import { MorningBriefSettingsSection } from "@/components/morning-brief-settings";
 import { ChannelsSection } from "@/components/channel-settings";
+import { RoutingSettingsSection } from "@/components/routing-settings";
 import { ConfigTransferCard } from "@/components/config-transfer";
 import { ManagersSection } from "@/components/managers-settings";
 import { ModelUsesSection } from "@/components/model-uses";
@@ -58,6 +59,8 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
   channels:
     "Connect external messaging platforms. Each channel's card says where its credential comes from; saved " +
     "bot connection, credential and allowlist changes take effect after the server restarts. Chat bindings and Only bound chats apply immediately. Channels admit listed senders by default; a Lark chat binding can admit everyone in that chat. Each Manager can have its own bots; a bot's Manager is set when it is added.",
+  routing:
+    "Deterministic R2 routing rules, interactive dry-run simulator, and global message routing metrics.",
   chat: "How the chat with the Manager behaves, on the dashboard and on the channels.",
   security: "对外动作审查、不可信内容围栏与审计。两个开关独立保存，默认关闭。",
   browser: "Managed Chromium (Mode A) feature switches, host allowlists, write policy, login state, and action audit.",
@@ -98,6 +101,7 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "devices" && <DevicesSettingsSection />}
       {page === "catalog" && <CatalogCard />}
       {page === "channels" && <ChannelsSection />}
+      {page === "routing" && <RoutingSettingsSection />}
       {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}
       {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
         <SecuritySettingsSection />

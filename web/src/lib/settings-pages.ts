@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Bot, CalendarClock, Cloud, Globe, MessageSquare, Cpu, KeyRound, Layers, Library, MessageCircle, Puzzle, Shield, Smartphone, Users, UserCog, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Bot, CalendarClock, Cloud, GitBranch, Globe, MessageSquare, Cpu, KeyRound, Layers, Library, MessageCircle, Puzzle, Shield, Smartphone, Users, UserCog, type LucideIcon } from "lucide-react";
 
 /**
  * An Agent Profile: a row of `agent_profiles` (the API's `/api/v1/profiles/*`), a runtime, an LLM provider and a
@@ -24,6 +24,7 @@ export const SETTINGS_PAGES = [
   { id: "devices", label: "Mobile Devices", icon: Smartphone },
   { id: "catalog", label: "Skills & MCP", icon: Puzzle },
   { id: "channels", label: "Channels", icon: MessageCircle },
+  { id: "routing", label: "Routing", icon: GitBranch },
   { id: "chat", label: "Chat", icon: MessageSquare },
   { id: "security", label: "安全", icon: Shield },
   { id: "browser", label: "Browser", icon: Globe },
