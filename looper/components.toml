@@ -32,6 +32,6 @@ paths = [
   ".claude-plugin/**", ".github/**", ".env.example", ".gitignore", ".dockerignore",
   "Dockerfile", "LICENSE", "LICENSE-MIT", "NOTICE", "install.sh", "setup.py",
   "compose.yaml", "docker/**",
-  "examples/**", "plugins/**", "scripts/**",
+  "examples/**", "mobile/**", "plugins/**", "scripts/**",
   "web/README.md", "web/.gitignore", "web/.oxlintrc.json",
 ]

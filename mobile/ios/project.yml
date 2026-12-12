@@ -61,6 +61,3 @@ targets:
         aps-environment: development
         keychain-access-groups:
           - $(AppIdentifierPrefix)dev.looper.ios
-    scheme:
-      testTargets:
-        - LooperKitTests
