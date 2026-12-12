@@ -59,6 +59,7 @@ Looper 当前以桌面 Web Dashboard（`web/`）及飞书/Telegram 外部渠道�
 | **M-D8** | **宿主机直连 Apple APNs HTTP/2（`.p8` ES256 JWT）** | 复用仓库已有 `cryptography` 与 `httpx` 生态，免除额外推送中转服务器；支持按事件类型配置推送开关、静默免打扰与 `410 Unregistered` 自动清理失效 Token |
 | **M-D9** | **TestFlight 内部测试作为默认分发通道** | 个人 Apple Developer 账号（$99/年）即可支持 100 人内测、零苹果人工审核、完整解锁 APNs 与扩展能力 |
 | **M-D10** | **移动端信息架构严格聚焦 4 个高频 Tab** | `管家` / `工作台` / `待处理` / `实例与状态`；低频系统设置保留在 Web Dashboard，避免双端 UI 同步失控 |
+| **M-D11** | **多用户/多实例采用「同主域不同一级子域名」+ 单 App 多实例配对** | 每台 Looper 宿主独立分配一级子域名（如 `alice-looper.example.com`、`office-looper.example.com`）并运行各自独立的 Cloudflare Tunnel：免付费通配证书、凭据与故障完全隔离、浏览器 Cookie/Origin 天然不互串；单台 iPhone 可扫码配对多台 Looper，APNs 载荷携带来源 `device_id` 实现跨实例通知自动切换跳转 |
 
 ---
 
