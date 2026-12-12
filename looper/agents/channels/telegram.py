@@ -21,6 +21,7 @@ Fallback when the constructor's token is empty:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 from collections import OrderedDict
@@ -33,14 +34,17 @@ from uuid import uuid4
 
 from ... import env
 from ..bus import MessageBus
+from .. import file_io
 from ..log_redaction import add_secret, redact
 from ..result_file_delivery import (
     FileDeliveryResult,
     FileDeliveryStatus,
+    MAX_RESULT_FILE_BYTES,
     append_note,
     classify_telegram_file_error,
     concise_notice_text,
     degradation_note,
+    file_size_bytes,
     prepare_result_file,
     record_file_delivery_safe,
     temp_result_file,
@@ -522,7 +526,7 @@ class TelegramChannelAdapter(ChannelAdapter):
         from .telegram_request import classify_write_only
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        byte_size = file_path.stat().st_size if file_path.exists() else 0
+        byte_size = await file_size_bytes(file_path)
         if self._app is None:
             return FileDeliveryResult(
                 status=FileDeliveryStatus.FAILED,
@@ -555,8 +559,9 @@ class TelegramChannelAdapter(ChannelAdapter):
         if message_thread_id is not None:
             kwargs["message_thread_id"] = message_thread_id
         try:
-            with file_path.open("rb") as fh, classify_write_only():
-                msg = await self._app.bot.send_document(document=fh, **kwargs)
+            raw = await file_io.read_bytes(file_path, max_bytes=MAX_RESULT_FILE_BYTES)
+            with classify_write_only():
+                msg = await self._app.bot.send_document(document=io.BytesIO(raw), **kwargs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

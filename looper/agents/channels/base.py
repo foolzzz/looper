@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 
 from ..bus import MessageBus, Settlement, _journaled
 from ..message import MessageEnvelope, MessageType
-from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus
+from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus, file_size_bytes
 from ..task_notice import NotifyTarget
 from .startup_gate import OutboundStartupGate
 
@@ -405,7 +405,7 @@ class ChannelAdapter(ABC):
         idempotency_key: str | None = None,
     ) -> FileDeliveryResult:
         """Send a local file to ``target`` as the channel's bot when supported."""
-        byte_size = file_path.stat().st_size if file_path.exists() else 0
+        byte_size = await file_size_bytes(file_path)
         return FileDeliveryResult(
             status=FileDeliveryStatus.FAILED,
             filename=filename,

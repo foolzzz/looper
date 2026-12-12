@@ -25,7 +25,7 @@ from ..ops.leads import for_group
 from ..log_redaction import redact
 from ..supervisor import cancel_tasks
 from .base import ChannelAdapter, NotifyAnswer, PostOutcome, PostReceipt, notice_answer
-from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus
+from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus, file_size_bytes
 from .proactive import store_body
 from .chat_routing import (
     ManagerRouteInfo,
@@ -480,7 +480,7 @@ class ChannelRegistry:
         """Send a file through its running channel adapter."""
         adapter = self._channels.get(channel_id)
         if adapter is None:
-            byte_size = file_path.stat().st_size if file_path.exists() else 0
+            byte_size = await file_size_bytes(file_path)
             return FileDeliveryResult(
                 status=FileDeliveryStatus.FAILED,
                 filename=filename,

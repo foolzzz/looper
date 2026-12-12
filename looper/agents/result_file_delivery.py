@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..db.connection import PoolNotInitializedError
+from . import file_io
 from .delivery_state import TRIGGER_CHARS, FileDeliveryStatus
 from .log_redaction import redact
 
@@ -388,6 +389,18 @@ def classify_telegram_file_error(exc: Exception) -> FileDeliveryStatus:
     if name == "forbidden" or any(marker in message for marker in _TELEGRAM_PERMISSION_MARKERS):
         return FileDeliveryStatus.PERMISSION_MISSING
     return FileDeliveryStatus.FAILED
+
+
+def _file_size_sync(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+async def file_size_bytes(path: Path) -> int:
+    """Read ``path``'s byte size off the event loop, returning 0 if missing/unreadable."""
+    return await file_io.run(_file_size_sync, path)
 
 
 @contextlib.contextmanager

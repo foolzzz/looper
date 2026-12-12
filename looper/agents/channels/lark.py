@@ -39,6 +39,7 @@ from ..result_file_delivery import (
     classify_lark_file_error,
     concise_notice_text,
     degradation_note,
+    file_size_bytes,
     prepare_result_file,
     record_file_delivery_safe,
     temp_result_file,
@@ -1384,7 +1385,7 @@ class LarkChannelAdapter(ChannelAdapter):
     ) -> FileDeliveryResult:
         """Upload and send a file strictly as the bot (never ``send_as_user``)."""
         now_iso = datetime.now(timezone.utc).isoformat()
-        byte_size = file_path.stat().st_size if file_path.exists() else 0
+        byte_size = await file_size_bytes(file_path)
         file_key: str | None = None
         try:
             file_key = await self._transport.upload_file(file_path, filename=filename)
