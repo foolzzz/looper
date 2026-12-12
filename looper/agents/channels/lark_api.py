@@ -318,6 +318,88 @@ class LarkApi:
         await self.call("POST", f"/open-apis/im/v1/messages/{quote(message_id, safe='')}/reactions",
                         body={"reaction_type": {"emoji_type": emoji}})
 
+    async def upload_file(self, path: Path, *, filename: str | None = None, file_type: str = "stream") -> str:
+        """Upload a local file as the bot (tenant access token only) and return its ``file_key``."""
+        from .outbound import authorize_send
+
+        upload_name = filename or path.name
+        raw = await asyncio.to_thread(path.read_bytes)
+        if not raw:
+            raise LarkApiError("cannot upload an empty file")
+        for attempt in range(2):
+            token = await self.tenant_token()
+            await authorize_send()
+            try:
+                response = await self._http.request(
+                    "POST",
+                    self._base_url + "/open-apis/im/v1/files",
+                    headers={"Authorization": f"Bearer {token}"},
+                    data={"file_type": file_type, "file_name": upload_name},
+                    files={"file": (upload_name, raw, "text/markdown; charset=utf-8")},
+                    timeout=30.0,
+                )
+            except httpx.HTTPError as exc:
+                raise LarkApiError(f"could not reach the Lark platform: {type(exc).__name__}") from exc
+            if response.status_code == 429:
+                try:
+                    answer = self._json(response)
+                except LarkApiError as exc:
+                    error = exc
+                    answer = {}
+                else:
+                    error = self._error(answer, response.status_code, token=token)
+                self._retry_delay(error, response, answer)
+                raise error
+            if response.status_code == 401:
+                if self._token == token:
+                    self._token = None
+                if attempt == 0:
+                    continue
+                raise self._error(self._json(response), response.status_code, token=token)
+            answer = self._json(response)
+            if type(answer.get("code")) is int and answer["code"] in TOKEN_INVALID_CODES:
+                error = self._error(answer, response.status_code, token=token)
+                if self._token == token:
+                    self._token = None
+                if attempt == 0:
+                    continue
+                raise error
+            if answer.get("code") != 0 or response.is_error:
+                error = self._error(answer, response.status_code, token=token)
+                self._retry_delay(error, response, answer)
+                raise error
+            data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+            file_key = data.get("file_key")
+            if not isinstance(file_key, str) or not file_key:
+                raise LarkApiError("the Lark platform returned no file_key", http_status=response.status_code)
+            return file_key
+        raise AssertionError("unreachable token retry")
+
+    async def send_file(self, file_key: str, *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None) -> str | None:
+        """Send an uploaded file message as the bot (tenant access token only) to a chat or user."""
+        if (chat_id is None) == (user_id is None):
+            raise ValueError("send to exactly one of a chat and a user")
+        if not isinstance(file_key, str) or not file_key:
+            raise ValueError("file_key must be a nonempty string")
+        body: dict[str, Any] = {
+            "receive_id": chat_id if chat_id is not None else user_id,
+            "msg_type": "file",
+            "content": json.dumps({"file_key": file_key}),
+        }
+        if (key := normalize_key(idempotency_key)) is not None:
+            body["uuid"] = key
+        answer = await self.call(
+            "POST",
+            "/open-apis/im/v1/messages",
+            params={"receive_id_type": "chat_id" if chat_id is not None else "open_id"},
+            body=body,
+        )
+        sent_id, sent_chat = self._sent(answer)
+        if user_id is not None:
+            self._note_user_chat(user_id, sent_chat)
+        return sent_id
+
     async def download(self, message_id: str, file_key: str, kind: str, part: Path, *, max_bytes: int) -> None:
         """Stream one message-bound resource, refreshing its bot token at most once."""
         path = f"/open-apis/im/v1/messages/{quote(message_id, safe='')}/resources/{quote(file_key, safe='')}"

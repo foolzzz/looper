@@ -101,6 +101,7 @@ MESSAGE_WRITES = {
     ("looper/agents/channels/lark_api.py", "reply_card"): "card JSON built by card_actions.lark_card (neutralized)",
     ("looper/agents/channels/lark_api.py", "update_card"): "card JSON built by card_actions.lark_card (neutralized)",
     ("looper/agents/channels/lark_api.py", "react"): "an emoji type, no Markdown",
+    ("looper/agents/channels/lark_api.py", "send_file"): "a file_key reference, no Markdown",
 }
 # Functions that build a Markdown element of a message; each must call neutralize_images itself.
 MARKDOWN_BUILDERS = {
@@ -270,7 +271,7 @@ def test_lark_cli_write_flags_live_only_in_the_neutralizing_commands() -> None:
     # (``card_actions.lark_card``).
     assert set(found) == {(CLI_WRITE_FILE, name) for name in (
         "send_command", "reply_command", "edit_command", "send_card_command", "reply_card_command",
-        "update_card_command")}, found
+        "update_card_command", "send_file_command")}, found
 
 
 # --- The mention is validated where the Card is built ---

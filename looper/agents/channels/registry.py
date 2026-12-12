@@ -25,6 +25,7 @@ from ..ops.leads import for_group
 from ..log_redaction import redact
 from ..supervisor import cancel_tasks
 from .base import ChannelAdapter, NotifyAnswer, PostOutcome, PostReceipt, notice_answer
+from ..result_file_delivery import FileDeliveryResult, FileDeliveryStatus, file_size_bytes
 from .proactive import store_body
 from .chat_routing import (
     ManagerRouteInfo,
@@ -465,6 +466,32 @@ class ChannelRegistry:
         if adapter is None:
             return PostReceipt(False, error=self._not_running(channel_id), outcome=PostOutcome.REJECTED)
         return await adapter.edit(target, external_id, text)
+
+    async def send_file(
+        self,
+        channel_id: str,
+        target: NotifyTarget,
+        file_path: Path,
+        *,
+        filename: str,
+        caption: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> FileDeliveryResult:
+        """Send a file through its running channel adapter."""
+        adapter = self._channels.get(channel_id)
+        if adapter is None:
+            byte_size = await file_size_bytes(file_path)
+            return FileDeliveryResult(
+                status=FileDeliveryStatus.FAILED,
+                filename=filename,
+                byte_size=byte_size,
+                channel_id=channel_id,
+                error=self._not_running(channel_id),
+                dedupe_key=idempotency_key or "",
+            )
+        return await adapter.send_file(
+            target, file_path, filename=filename, caption=caption, idempotency_key=idempotency_key
+        )
 
     async def read_quote(self, ref: QuoteRef, *, after: int) -> QuoteRead:
         """What a received message quotes, read by the running channel that received it (``QuoteReader``); raises

@@ -283,6 +283,36 @@ def resource_command(message_id: str, file_key: str, kind: str, output: str, *,
             "--file-key", file_key, "--type", kind, "--output", output]
 
 
+def upload_file_command(filename: str, *, file_type: str = "stream", profile: str | None = None) -> list[str]:
+    """Upload a local file strictly as the bot (``im files create --as bot``), confined to a bare filename."""
+    if not filename or filename in {".", ".."} or re.search(r"[/\\\x00]", filename):
+        raise ValueError("filename must be a bare filename")
+    if file_type not in {"opus", "mp4", "pdf", "doc", "xls", "ppt", "stream"}:
+        raise ValueError(f"unsupported Lark file_type: {file_type!r}")
+    data = json.dumps({"file_type": file_type, "file_name": filename}, ensure_ascii=False)
+    return [*_base(profile), "im", "files", "create", "--as", "bot", "--data", data, "--file", f"file={filename}"]
+
+
+def send_file_command(file_key: str, *, chat_id: str | None = None, user_id: str | None = None,
+                      profile: str | None = None, idempotency_key: str | None = None) -> list[str]:
+    """Send an uploaded file strictly as the bot (``im +messages-send --as bot --msg-type file``)."""
+    if (chat_id is None) == (user_id is None):
+        raise ValueError("send to exactly one of a chat and a user")
+    if not isinstance(file_key, str) or not file_key:
+        raise ValueError("file_key must be a nonempty string")
+    target = ["--chat-id", chat_id] if chat_id is not None else ["--user-id", user_id]
+    content = json.dumps({"file_key": file_key}, ensure_ascii=False, separators=(",", ":"))
+    return [*_base(profile), "im", "+messages-send", "--as", "bot", *target, "--msg-type", "file",
+            "--content", content, *_key(idempotency_key)]
+
+
+def uploaded_file_key(answer: Mapping[str, Any]) -> str | None:
+    """Extract ``file_key`` from ``im files create`` JSON output."""
+    data = answer.get("data") if isinstance(answer.get("data"), Mapping) else answer
+    key = data.get("file_key") if isinstance(data, Mapping) else None
+    return str(key) if isinstance(key, str) and key else None
+
+
 def sent_message_id(answer: Mapping[str, Any]) -> str | None:
     """The id of the message ``+messages-send`` or ``+messages-reply`` sent, from its JSON answer."""
     data = answer.get("data") if isinstance(answer.get("data"), Mapping) else answer

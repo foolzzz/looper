@@ -106,6 +106,9 @@ class LarkTransport(Protocol):
     async def edit(self, message_id: str, *, text: str | None = None, markdown: str | None = None) -> None: ...
     async def delete(self, message_id: str) -> None: ...
     async def react(self, message_id: str) -> None: ...
+    async def upload_file(self, path: Path, *, filename: str | None = None) -> str: ...
+    async def send_file(self, file_key: str, *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None, return_id: bool = False) -> str | None: ...
     async def download(self, message_id: str, ref: ResourceRef, part: Path, *, max_bytes: int) -> None: ...
     def events(self) -> AsyncIterator[dict[str, Any]]: ...
     async def names(self, open_ids: Iterable[str]) -> dict[str, str]: ...
@@ -117,7 +120,10 @@ class LarkTransport(Protocol):
 # transport write cannot silently bypass the gateway even before it is added to the protocol.
 # The card writes of a transport that has cards (``CliTransport``, ``BotTransport``), gated like the text writes.
 LARK_CARD_WRITE_METHODS: frozenset[str] = frozenset({'send_card', 'reply_card', 'update_card'})
-LARK_WRITE_METHODS: frozenset[str] = frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS
+LARK_FILE_WRITE_METHODS: frozenset[str] = frozenset({'upload_file', 'send_file'})
+LARK_WRITE_METHODS: frozenset[str] = (
+    frozenset({'send', 'reply', 'edit', 'delete', 'react'}) | LARK_CARD_WRITE_METHODS | LARK_FILE_WRITE_METHODS
+)
 _LARK_READ_ATTRIBUTES = frozenset({'download', 'events', 'names', 'available', 'consumer_started',
                                  'get_message', 'list_messages', 'list_threads', 'list_thread_messages',
                                  'chat_mode', 'user_chat_id'})  # card authorization checks whether the source chat is direct
@@ -634,6 +640,29 @@ class CliTransport:
     async def react(self, message_id: str) -> None:
         await lark_cli.run(lark_cli.reaction_command(message_id, profile=self._profile))
 
+    async def upload_file(self, path: Path, *, filename: str | None = None) -> str:
+        """Upload a file strictly as the bot via ``lark-cli im files create --as bot``."""
+        try:
+            argv = lark_cli.upload_file_command(path.name, profile=self._profile)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        answer = await lark_cli.run_json(argv, timeout=30.0, cwd=path.parent)
+        file_key = lark_cli.uploaded_file_key(answer)
+        if not file_key:
+            raise lark_cli.LarkCliError("lark-cli did not return a file_key")
+        return file_key
+
+    async def send_file(self, file_key: str, *, chat_id: str | None = None, user_id: str | None = None,
+                        idempotency_key: str | None = None, return_id: bool = False) -> str | None:
+        """Send an uploaded file strictly as the bot via ``lark-cli im +messages-send --as bot``."""
+        try:
+            argv = lark_cli.send_file_command(
+                file_key, chat_id=chat_id, user_id=user_id, profile=self._profile, idempotency_key=idempotency_key)
+        except ValueError as exc:
+            raise lark_cli.LarkCliError(str(exc), not_sent=True) from exc
+        return await self._message(
+            argv, return_id=return_id, resolve_thread=chat_id is not None, chat_id=chat_id, user_id=user_id)
+
     async def send_card(self, card: dict[str, Any], *, chat_id: str | None = None, user_id: str | None = None,
                         idempotency_key: str | None = None) -> tuple[str | None, str | None]:
         """Send an interactive card as the bot: the message it became and its chat."""
@@ -992,3 +1021,16 @@ class GatedLarkTransport:
         if not self._enabled():
             return await self.inner.react(message_id)
         await self.gateway.write("react", lambda: self.inner.react(message_id))
+
+    async def upload_file(self, path: Path, *, filename: str | None = None) -> str:
+        await self._wait_for_startup("upload_file")
+        if not self._enabled():
+            return await self.inner.upload_file(path, filename=filename)
+        return await self.gateway.write("send", lambda: self.inner.upload_file(path, filename=filename), keyed=False)
+
+    async def send_file(self, file_key: str, **kwargs: Any) -> str | None:
+        await self._wait_for_startup("send_file")
+        if not self._enabled():
+            return await self.inner.send_file(file_key, **kwargs)
+        return await self.gateway.write(
+            "send", lambda: self.inner.send_file(file_key, **kwargs), keyed=kwargs.get("idempotency_key") is not None)

@@ -21,18 +21,34 @@ Fallback when the constructor's token is empty:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
 from ... import env
 from ..bus import MessageBus
+from .. import file_io
 from ..log_redaction import add_secret, redact
+from ..result_file_delivery import (
+    FileDeliveryResult,
+    FileDeliveryStatus,
+    MAX_RESULT_FILE_BYTES,
+    append_note,
+    classify_telegram_file_error,
+    concise_notice_text,
+    degradation_note,
+    file_size_bytes,
+    prepare_result_file,
+    record_file_delivery_safe,
+    temp_result_file,
+)
 from ..message import (
     MessageEnvelope,
     MessageType,
@@ -496,6 +512,200 @@ class TelegramChannelAdapter(ChannelAdapter):
             return PostReceipt(False, error=redact(str(exc)), outcome=_post_outcome(exc))
         return PostReceipt(True, external_ids=(external_id,))
 
+    async def send_file(
+        self,
+        target: NotifyTarget,
+        file_path: Path,
+        *,
+        filename: str,
+        caption: str | None = None,
+        idempotency_key: str | None = None,
+        message_thread_id: int | None = None,
+    ) -> FileDeliveryResult:
+        """Send a UTF-8 Markdown file via Telegram Bot API ``send_document``."""
+        from .telegram_request import classify_write_only
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        byte_size = await file_size_bytes(file_path)
+        if self._app is None:
+            return FileDeliveryResult(
+                status=FileDeliveryStatus.FAILED,
+                filename=filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                error="the Telegram bot is not started",
+                operator_note=degradation_note(FileDeliveryStatus.FAILED, filename=filename, channel="telegram"),
+                dedupe_key=idempotency_key or "",
+                recorded_at=now_iso,
+            )
+        try:
+            chat = int(target.id)
+        except ValueError:
+            return FileDeliveryResult(
+                status=FileDeliveryStatus.FAILED,
+                filename=filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                error=f"not a Telegram chat id: {target.id!r}",
+                operator_note=degradation_note(FileDeliveryStatus.FAILED, filename=filename, channel="telegram"),
+                dedupe_key=idempotency_key or "",
+                recorded_at=now_iso,
+            )
+        if self.outbound_gate is not None:
+            await self.outbound_gate.wait(f"{self.channel_id}.sendDocument")
+        kwargs: dict[str, Any] = {"chat_id": chat, "filename": filename}
+        if caption:
+            kwargs["caption"] = self._redact(caption)[:1024]
+        if message_thread_id is not None:
+            kwargs["message_thread_id"] = message_thread_id
+        try:
+            raw = await file_io.read_bytes(file_path, max_bytes=MAX_RESULT_FILE_BYTES)
+            with classify_write_only():
+                msg = await self._app.bot.send_document(document=io.BytesIO(raw), **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = classify_telegram_file_error(exc)
+            err = str(exc)
+            if self._bot_token:
+                err = err.replace(self._bot_token, "[redacted]")
+            return FileDeliveryResult(
+                status=status,
+                filename=filename,
+                byte_size=byte_size,
+                channel_id=self.channel_id,
+                error=redact(err),
+                operator_note=degradation_note(status, filename=filename, channel="telegram"),
+                dedupe_key=idempotency_key or "",
+                recorded_at=now_iso,
+            )
+        return FileDeliveryResult(
+            status=FileDeliveryStatus.SENT,
+            filename=filename,
+            byte_size=byte_size,
+            channel_id=self.channel_id,
+            external_id=str(msg.message_id) if getattr(msg, "message_id", None) is not None else None,
+            dedupe_key=idempotency_key or "",
+            recorded_at=now_iso,
+        )
+
+    @staticmethod
+    def _notice_thread_id(envelope: MessageEnvelope) -> int | None:
+        route = envelope.metadata.get("reply_route")
+        if not isinstance(route, dict):
+            return None
+        raw = route.get("message_thread_id")
+        if raw is None:
+            raw = route.get("thread_id")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.lstrip("-").isdigit():
+            return int(raw)
+        return None
+
+    async def _send_notice_inline(
+        self,
+        envelope: MessageEnvelope,
+        chat: int,
+        text: str,
+        *,
+        group: bool,
+        progress: ReplyProgress,
+    ) -> DeliveryReceipt:
+        rendered = for_group(text) if group else text
+        await store_envelope_body(self.channel_id, envelope, rendered)
+        if not group:
+            if progress.resumed("notice"):
+                return DeliveryReceipt(channel="telegram", success=True)
+            with direct_reply(progress, "notice"):
+                receipt = await self._send_answer(
+                    chat, rendered, message_id=envelope.message_id, source=OutboxSource.NOTICE
+                )
+            if receipt.success and not receipt.pending:
+                progress.sent("notice")
+            return receipt
+        parts = split_message(rendered)
+        receipt = DeliveryReceipt(channel="telegram", success=True)
+        for number, part in enumerate(parts):
+            key = f"notice:{number}"
+            if progress.resumed(key):
+                continue
+            with direct_reply(progress, key):
+                receipt = await self._send_answer(
+                    chat, part, message_id=f"{envelope.message_id}:{number}", source=OutboxSource.NOTICE
+                )
+            if not receipt.success:
+                logger.warning(
+                    "%s: part %d of %d of a task's end notice to %s failed: %s",
+                    self._channel_id, number + 1, len(parts), chat, receipt.error,
+                )
+                return receipt
+            progress.sent(key)
+        return receipt
+
+    async def _deliver_notice_with_file(
+        self,
+        envelope: MessageEnvelope,
+        chat: int,
+        notice: Notice,
+        progress: ReplyProgress,
+    ) -> DeliveryReceipt:
+        spec = notice.result_file
+        assert spec is not None
+        plan = await prepare_result_file(
+            spec,
+            channel_id=self.channel_id,
+            chat_id=str(chat),
+            channel_type="telegram",
+            resumed=progress.resumed("result_file"),
+        )
+        inline_text = concise_notice_text(notice.text)
+        if plan.already_handled:
+            return await self._send_notice_inline(
+                envelope, chat, inline_text, group=notice.target.group, progress=progress
+            )
+        if plan.pre_result is not None:
+            await record_file_delivery_safe(spec, plan.pre_result)
+            inline_with_note = append_note(inline_text, plan.pre_result.operator_note)
+            receipt = await self._send_notice_inline(
+                envelope, chat, inline_with_note, group=notice.target.group, progress=progress
+            )
+            if receipt.success and not receipt.pending:
+                progress.sent("result_file")
+            return receipt
+
+        assert plan.content is not None
+        receipt = await self._send_notice_inline(
+            envelope, chat, inline_text, group=notice.target.group, progress=progress
+        )
+        if not receipt.success or receipt.pending:
+            return receipt
+
+        thread_id = self._notice_thread_id(envelope)
+        with temp_result_file(plan.content, spec.filename) as tmp_path:
+            file_result = await self.send_file(
+                notice.target,
+                tmp_path,
+                filename=spec.filename,
+                idempotency_key=plan.dedupe_key,
+                message_thread_id=thread_id,
+            )
+        file_result = replace(file_result, sha256=spec.sha256, dedupe_key=plan.dedupe_key)
+        await record_file_delivery_safe(spec, file_result)
+        if file_result.status is not FileDeliveryStatus.SENT and file_result.operator_note:
+            note_text = for_group(file_result.operator_note) if notice.target.group else file_result.operator_note
+            try:
+                await self._send_answer(
+                    chat,
+                    note_text,
+                    message_id=f"{envelope.message_id}:file-note",
+                    source=OutboxSource.NOTICE,
+                )
+            except Exception:
+                logger.warning("%s: failed to send result file degradation note to %s", self.channel_id, chat, exc_info=True)
+        progress.sent("result_file")
+        return receipt
+
     def _is_multi_manager_chat(self, chat_id: str | int | None) -> bool:
         if chat_id is None or self._resolve_chat is None:
             return False
@@ -572,10 +782,12 @@ class TelegramChannelAdapter(ChannelAdapter):
             except ValueError:
                 return DeliveryReceipt(channel="telegram", success=False, error="a notice without a Telegram chat id")
             notice = Notice.from_payload(envelope.payload)
+            progress = ReplyProgress(self._bus, envelope)
+            if notice is not None and notice.result_file is not None:
+                return await self._deliver_notice_with_file(envelope, chat, notice, progress)
             await store_envelope_body(self.channel_id, envelope,
                                       for_group(notice.text) if notice is not None and notice.target.group
                                       else str(envelope.payload.get("text") or ""))
-            progress = ReplyProgress(self._bus, envelope)
             if notice is None or not notice.target.group:
                 with direct_reply(progress, "notice"):
                     return await self._send_answer(chat, str(envelope.payload.get("text") or ""),

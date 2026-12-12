@@ -250,7 +250,7 @@ def _channel_type(channel: str | None) -> str | None:
 
 
 _DELIVERY_HREF = {"subscription": "#schedules/{ref}", "intent": "#intents", "task_end": "#tasks/{ref}",
-                  "intent_rule": "#intents"}
+                  "intent_rule": "#intents", "result_file": "#tasks/{ref}"}
 
 
 def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -265,8 +265,13 @@ def _delivery_item(row: Mapping[str, Any]) -> dict[str, Any]:
         return _item(f"delivery:intent_rule:{row['key']}", row["title"], since=row["at"],
                      href=f"#tasks/{task}" if task else "#intents", ref=task,
                      source="intent_rule", channel=_channel_type(row["channel"]), reason=row.get("reason"))
-    title = _task_name(row, row["ref"]) if row["source"] == "task_end" else row["title"]
-    if row.get("reason") == "final_notice_retry_exhausted":
+    title = _task_name(row, row["ref"]) if row["source"] in ("task_end", "result_file") else row["title"]
+    if row["source"] == "result_file":
+        if row.get("reason") == "permission_missing":
+            title += "（缺少机器人文件上传权限 im:resource）"
+        elif row.get("reason") == "failed":
+            title += "（结果文件发送失败，摘要已送达）"
+    elif row.get("reason") == "final_notice_retry_exhausted":
         title += "（最终状态通知重试已耗尽）"
     return _item(f"delivery:{row['source']}:{row['key']}",
                  title, since=row["at"],
@@ -639,7 +644,7 @@ _ALERTS = {"failures": "连续失败告警", "stale": "太久没成功", "deadli
 _LEDGER_KINDS = {"pending": "待办", "decision": "待确认的决定", "work_item": "在做的事"}
 _DELIVERY_SOURCES = {"subscription": "订阅推送", "intent": "意图消息", "task_end": "任务结束通知", "catchup": "飞书消息补收失败",
                      "intent_rule": "规则执行通知", "message_stream": "消息流采集/对账需处理",
-                     "answer_send": "回复投递"}
+                     "answer_send": "回复投递", "result_file": "结果文件投递"}
 _HINTS = {"gates": "发 /gates 看编号，再用 /gate N <回答> 回答。",
           "confirmations": "在提问的那个聊天里回复「确认」，或回复别的放弃。",
           "cost": "回复「继续 {ref} <新上限美元>」提高上限并继续，或「停 {ref}」。",

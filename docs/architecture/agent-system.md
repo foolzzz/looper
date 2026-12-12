@@ -1670,6 +1670,32 @@ directly. It is not an isolation boundary.
     task's page. Dashboard links (`task_link_line`) are omitted on remote chat
     channels whenever the resolved address is loopback (`127.0.0.1`, `localhost`,
     `::1`), and in group chats whenever `server.public_url` is not set.
+  - **Long task result file delivery** (`looper/agents/result_file_delivery.py`).
+    When a completed task's full result (the longer of its `result_summary` and
+    last verified step summary) exceeds `INLINE_RESULT_THRESHOLD_CHARS`
+    (`1,000` characters), the `Notice` attaches lightweight `ResultFileSpec`
+    metadata (`task_id`, `run_no`, sanitized bare `.md` filename, `char_count`,
+    `byte_size`, `sha256`, `source`). Short results (`<= 1,000` characters)
+    omit `result_file` and stay byte-identical. When delivering a `CHAT_NOTICE`
+    with `result_file`, Telegram (`send_document`, including forum topic
+    `message_thread_id` when present), Lark Bot (`POST /open-apis/im/v1/files`
+    + `msg_type="file"` strictly via bot tenant access token), and Lark CLI
+    (`lark-cli im files create --as bot` + `im +messages-send --as bot
+    --msg-type file`) send a concise inline summary plus the complete,
+    unmodified UTF-8 Markdown report written atomically to an isolated temp
+    file that is always removed in `finally`. Files over `MAX_RESULT_FILE_BYTES`
+    (`10 MiB`) are skipped without upload (`skipped_too_large`). Missing bot
+    upload permission (such as Lark `im:resource` / error `99991672`) or upload
+    failures degrade gracefully: the inline summary is still delivered with a
+    concise operator-actionable note, credentials are redacted from logs, the
+    typed `file_delivery_status` (`sent`, `permission_missing`, `failed`,
+    `skipped_too_large`) and `file_delivery` metadata are persisted in
+    `tasks.delivery` (exposed by `tasks.detail` and surfaced in Needs You
+    `deliveries` for `permission_missing` / `failed`), and retries deduplicate
+    by `(task_id, run_no, channel_id, chat_id)` and `ReplyProgress` without
+    retrying infinitely. The dashboard's Task Detail and Work views also
+    provide one-click `下载完整结果 (.md)` download and show degraded file
+    delivery notices.
   - In a group chat (`chat_group`) the people reading cannot open a local
     server address, so the notice carries the whole summary or closing
     note, and the link only when the dashboard
