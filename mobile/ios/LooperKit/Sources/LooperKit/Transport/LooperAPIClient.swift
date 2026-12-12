@@ -30,6 +30,29 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
+    /// True when the error represents an authentication or permission rejection
+    /// that must never be masked by endpoint failover.
+    public var isAuthOrPolicyError: Bool {
+        switch self {
+        case .unauthorized, .missingToken, .httpsRequired, .deviceReadOnly, .forbidden:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True when trying an alternate endpoint (e.g. Tailscale/LAN fallback) may succeed.
+    public var isRetryableEndpointError: Bool {
+        switch self {
+        case .networkError, .invalidResponse:
+            return true
+        case .httpError(let statusCode, _):
+            return statusCode >= 500 || statusCode == 408
+        default:
+            return false
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .missingToken:
@@ -77,6 +100,8 @@ public protocol LooperClientProtocol: Sendable {
     ) async throws -> PairExchangeResponse
 
     func fetchBootstrap() async throws -> BootstrapSnapshot
+    func fetchBootstrap(at baseURL: URL, bearerToken: String) async throws -> BootstrapSnapshot
+    func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot)
     func fetchTaskDetail(taskId: String) async throws -> TaskSummary
     func fetchChatHistory(sessionId: String, limit: Int) async throws -> ChatHistoryResponse
     func fetchHealth() async throws -> ServerHealthSummary
@@ -155,6 +180,50 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     public func fetchBootstrap() async throws -> BootstrapSnapshot {
         let request = try authenticatedRequest(method: "GET", path: "/api/mobile/bootstrap")
         return try await execute(request, expecting: BootstrapSnapshot.self)
+    }
+
+    /// Fetches `/api/mobile/bootstrap` against an explicit URL and Bearer token (used by
+    /// direct-token pairing and multi-endpoint failover probes).
+    public func fetchBootstrap(at baseURL: URL, bearerToken: String) async throws -> BootstrapSnapshot {
+        let normalized = try ServerProfile.validateAndNormalizeURL(baseURL)
+        let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw LooperAPIError.missingToken
+        }
+        var request = URLRequest(url: ServerProfile.endpointURL(baseURL: normalized, path: "/api/mobile/bootstrap"))
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await execute(request, expecting: BootstrapSnapshot.self)
+    }
+
+    /// Probes `profile.candidateURLs` in order (primary first, then alternates), falling back
+    /// only on network/transport or 5xx errors and never swallowing 401/403 auth errors.
+    public func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot) {
+        guard let token = try? tokenStore.load(forKey: profile.tokenKey), !token.isEmpty else {
+            throw LooperAPIError.missingToken
+        }
+
+        var lastError: (any Error)?
+        for candidate in profile.candidateURLs {
+            do {
+                let snapshot = try await fetchBootstrap(at: candidate, bearerToken: token)
+                return (candidate, snapshot)
+            } catch let apiError as LooperAPIError {
+                if apiError.isAuthOrPolicyError {
+                    throw apiError
+                }
+                if apiError.isRetryableEndpointError {
+                    lastError = apiError
+                    continue
+                }
+                throw apiError
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        throw lastError ?? LooperAPIError.networkError("No reachable endpoint for \(profile.name).")
     }
 
     public func registerPushToken(_ registration: PushTokenRegistration) async throws {

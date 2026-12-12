@@ -42,9 +42,15 @@ open Looper.xcodeproj
 
 Select your Apple Developer Team under **Signing & Capabilities** for the `LooperApp` target and update `PRODUCT_BUNDLE_IDENTIFIER` if using your own team's bundle ID (for example `com.yourteam.looper`).
 
-## 3. Connecting to Looper Remotely
+## 3. Pairing & Connection Modes
 
-Remote pairing strictly requires `https://` (`http://127.0.0.1` and `http://localhost` are allowed only for local iOS Simulator development).
+Remote pairing strictly requires `https://` (`http://127.0.0.1` and `http://localhost` are allowed only for local iOS Simulator development). Looper iOS supports 5 flexible pairing and connection modes:
+
+1. **QR Code Scan**: Scan the 60-second QR code from desktop **Settings → Devices** via `Servers → Scan Pairing QR Code`.
+2. **Deep Link (`looper://pair?...`) & One-Tap Paste**: Tap a `looper://pair?url=...&code=...` link sent via chat/notes to open Looper directly into a confirmation sheet, or use **Paste Pairing Link or JSON** (`{"url": "...", "code": "..."}`) in the Servers tab.
+3. **Local Network Discovery (Bonjour `_looper._tcp`)**: Nearby Looper hosts on the same LAN appear automatically inside the pairing sheet; tap a host to pre-fill its URL and enter only the pairing code.
+4. **Direct Device Token (`looper_dev_...`)**: Switch to **Direct Token** in the connect sheet to enter a server URL and an existing `looper_dev_` token; Looper validates it against `GET /api/mobile/bootstrap`, stores it in Keychain, and activates immediately.
+5. **Multi-Endpoint Auto-Failover**: Add alternate HTTPS URLs (for example, a Cloudflare Tunnel primary URL plus a Tailscale Serve or LAN HTTPS fallback URL) under **Servers → Endpoints & Auto-Failover**. Looper probes the primary URL first and automatically fails over on network/transport errors without ever masking `401`/`403` authentication errors.
 
 ### Option A: Cloudflare Tunnel (Recommended — no VPS, does not occupy the iOS VPN slot)
 

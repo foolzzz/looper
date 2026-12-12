@@ -14,6 +14,7 @@ struct LooperApp: App {
     @State private var store: LooperStore
     @State private var isUnlocked: Bool = true
     @State private var authErrorMessage: String?
+    @State private var incomingURLError: String?
 
     init() {
         let tokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
@@ -72,6 +73,24 @@ struct LooperApp: App {
                 default:
                     break
                 }
+            }
+            .onOpenURL { url in
+                do {
+                    _ = try store.handleIncomingURL(url)
+                } catch {
+                    incomingURLError = error.localizedDescription
+                }
+            }
+            .sheet(item: $store.pendingIncomingPairingURI) { pairingURI in
+                IncomingPairingConfirmSheet(pairingURI: pairingURI, store: store)
+            }
+            .alert("Invalid Pairing Link", isPresented: Binding(
+                get: { incomingURLError != nil },
+                set: { if !$0 { incomingURLError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(incomingURLError ?? "")
             }
         }
     }
@@ -166,6 +185,107 @@ private struct ReauthBanner: View {
         .background(.ultraThinMaterial)
         .overlay(alignment: .bottom) {
             Divider()
+        }
+    }
+}
+
+private struct IncomingPairingConfirmSheet: View {
+    let pairingURI: PairingURI
+    @Bindable var store: LooperStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var isPairing: Bool = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(LooperTheme.accent)
+                    .padding(.top, 12)
+
+                Text("Pair Looper Instance?")
+                    .font(.title3.weight(.semibold))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let name = pairingURI.suggestedName {
+                        LabeledContent("Instance", value: name)
+                    }
+                    LabeledContent("Server URL", value: pairingURI.serverURL.absoluteString)
+                        .lineLimit(1)
+                    LabeledContent("Pairing Code", value: pairingURI.code)
+                        .font(.footnote.monospaced())
+                }
+                .padding(14)
+                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(LooperTheme.danger)
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await confirmPairing() }
+                } label: {
+                    Group {
+                        if isPairing {
+                            ProgressView()
+                        } else {
+                            Label("Confirm & Pair", systemImage: "checkmark.circle.fill")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isPairing)
+            }
+            .padding(20)
+            .navigationTitle("Deep-Link Pairing")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        store.pendingIncomingPairingURI = nil
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func confirmPairing() async {
+        isPairing = true
+        errorMessage = nil
+        defer { isPairing = false }
+        do {
+            let deviceName: String
+            let osVersion: String
+            #if canImport(UIKit)
+            deviceName = UIDevice.current.name
+            osVersion = UIDevice.current.systemVersion
+            #else
+            deviceName = "iPhone"
+            osVersion = "17.0"
+            #endif
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+            _ = try await store.pairServer(
+                uri: pairingURI,
+                deviceName: deviceName,
+                osVersion: osVersion,
+                appVersion: appVersion
+            )
+            LooperHaptics.success()
+            store.selectedTab = .managerChat
+            dismiss()
+        } catch {
+            LooperHaptics.error()
+            errorMessage = error.localizedDescription
         }
     }
 }

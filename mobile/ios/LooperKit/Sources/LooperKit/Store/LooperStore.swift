@@ -103,6 +103,21 @@ public final class UserDefaultsServerProfileStore: ServerProfileStore, @unchecke
     }
 }
 
+/// Validation errors when pairing via a direct device token (`looper_dev_...`).
+public enum DirectTokenError: Error, LocalizedError, Sendable, Equatable {
+    case emptyToken
+    case invalidPrefix
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyToken:
+            return "Please enter a device token."
+        case .invalidPrefix:
+            return "Device token must start with 'looper_dev_'."
+        }
+    }
+}
+
 /// `@MainActor @Observable` state coordinator for Looper iOS.
 @MainActor
 @Observable
@@ -116,6 +131,7 @@ public final class LooperStore {
     public var highlightedGateId: String?
     public var highlightedClientRequestId: String?
     public var highlightedTaskId: String?
+    public var pendingIncomingPairingURI: PairingURI?
 
     public var connectionState: ConnectionState = .disconnected
     public var snapshot: BootstrapSnapshot?
@@ -127,6 +143,7 @@ public final class LooperStore {
     public var lastErrorMessage: String?
     public var chatSessionId: String = "mobile-main"
     public var pendingPushRegistration: PushTokenRegistration?
+    public private(set) var resolvedEndpointByServerId: [UUID: URL] = [:]
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
@@ -136,6 +153,18 @@ public final class LooperStore {
     public var activeServer: ServerProfile? {
         guard let activeServerId else { return servers.first }
         return servers.first(where: { $0.id == activeServerId })
+    }
+
+    public var activeEndpointURL: URL? {
+        guard let server = activeServer else { return nil }
+        return resolvedEndpointByServerId[server.id] ?? server.baseURL
+    }
+
+    public var isUsingFallbackEndpoint: Bool {
+        guard let server = activeServer, let resolved = resolvedEndpointByServerId[server.id] else {
+            return false
+        }
+        return resolved != server.baseURL
     }
 
     public var inboxBadgeCount: Int {
@@ -163,6 +192,15 @@ public final class LooperStore {
     }
 
     // MARK: - Pairing & Multi-Server Management
+
+    /// Parses an incoming `looper://pair?...` deep link from `.onOpenURL` and stages it
+    /// for one-tap operator confirmation in the UI.
+    @discardableResult
+    public func handleIncomingURL(_ url: URL) throws -> PairingURI {
+        let parsed = try PairingURI.parse(url: url)
+        pendingIncomingPairingURI = parsed
+        return parsed
+    }
 
     @discardableResult
     public func pairServer(
@@ -201,11 +239,90 @@ public final class LooperStore {
         servers.removeAll { $0.deviceId == profile.deviceId }
         servers.append(profile)
         activeServerId = profile.id
+        resolvedEndpointByServerId[profile.id] = profile.baseURL
+        pendingIncomingPairingURI = nil
         persistProfiles()
 
         await refreshBootstrap()
         await flushPendingPushTokenIfNeeded()
         return profile
+    }
+
+    /// Direct Device Token connection mode: validates the URL (HTTPS remote / localhost dev) and
+    /// `looper_dev_` token via `GET /api/mobile/bootstrap`, saves credentials, and activates immediately.
+    @discardableResult
+    public func connectWithDirectToken(
+        serverURL: URL,
+        deviceToken: String,
+        suggestedName: String? = nil,
+        alternateURLs: [URL] = []
+    ) async throws -> ServerProfile {
+        let normalizedURL = try ServerProfile.validateAndNormalizeURL(serverURL)
+        let trimmedToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw DirectTokenError.emptyToken
+        }
+        guard trimmedToken.hasPrefix("looper_dev_") else {
+            throw DirectTokenError.invalidPrefix
+        }
+
+        let client = clientFactory(nil, tokenStore)
+        let verifiedSnapshot = try await client.fetchBootstrap(at: normalizedURL, bearerToken: trimmedToken)
+
+        let derivedDeviceId: String
+        if let serverDeviceId = verifiedSnapshot.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !serverDeviceId.isEmpty {
+            derivedDeviceId = serverDeviceId
+        } else {
+            let suffix = String(trimmedToken.dropFirst("looper_dev_".count).prefix(12))
+            derivedDeviceId = "dev-\(suffix.isEmpty ? UUID().uuidString.prefix(12).lowercased() : suffix)"
+        }
+
+        let trimmedSuggested = suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (trimmedSuggested?.isEmpty == false ? trimmedSuggested : nil)
+            ?? verifiedSnapshot.serverName
+            ?? normalizedURL.host
+            ?? "Looper"
+
+        let profile = try ServerProfile(
+            name: displayName,
+            baseURL: normalizedURL,
+            alternateURLs: alternateURLs,
+            deviceId: derivedDeviceId,
+            scope: verifiedSnapshot.deviceScope ?? .full
+        )
+        try tokenStore.save(token: trimmedToken, forKey: profile.tokenKey)
+
+        servers.removeAll { $0.deviceId == profile.deviceId }
+        servers.append(profile)
+        activeServerId = profile.id
+        resolvedEndpointByServerId[profile.id] = normalizedURL
+        persistProfiles()
+
+        snapshot = verifiedSnapshot
+        if !verifiedSnapshot.eventSeq.isEmpty {
+            lastEventId = verifiedSnapshot.eventSeq
+        }
+        connectionState = .connected
+        lastErrorMessage = nil
+
+        await flushPendingPushTokenIfNeeded()
+        return profile
+    }
+
+    public func addAlternateURL(_ url: URL, to serverId: UUID) throws {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        try servers[index].addAlternateURL(url)
+        persistProfiles()
+    }
+
+    public func removeAlternateURL(_ url: URL, from serverId: UUID) {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        servers[index].removeAlternateURL(url)
+        if resolvedEndpointByServerId[serverId] == url {
+            resolvedEndpointByServerId[serverId] = servers[index].baseURL
+        }
+        persistProfiles()
     }
 
     public func selectServer(_ serverId: UUID, refresh: Bool = true) async {
@@ -228,11 +345,12 @@ public final class LooperStore {
     public func disconnectActiveServer() async {
         guard let server = activeServer else { return }
         stopEventStream()
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         try? await client.disconnect()
         try? tokenStore.delete(forKey: server.tokenKey)
 
         servers.removeAll { $0.id == server.id }
+        resolvedEndpointByServerId.removeValue(forKey: server.id)
         activeServerId = servers.first?.id
         persistProfiles()
 
@@ -263,7 +381,15 @@ public final class LooperStore {
 
         let client = clientFactory(server, tokenStore)
         do {
-            let latest = try await client.fetchBootstrap()
+            let latest: BootstrapSnapshot
+            if server.alternateURLs.isEmpty {
+                latest = try await client.fetchBootstrap()
+                resolvedEndpointByServerId[server.id] = server.baseURL
+            } else {
+                let resolved = try await client.resolveReachableEndpoint(for: server)
+                latest = resolved.snapshot
+                resolvedEndpointByServerId[server.id] = resolved.url
+            }
             snapshot = latest
             if !latest.eventSeq.isEmpty {
                 lastEventId = latest.eventSeq
@@ -298,7 +424,7 @@ public final class LooperStore {
     public func startEventStream() {
         stopEventStream()
         guard let server = activeServer else { return }
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         let cursor = lastEventId
         eventStreamTask = Task { [weak self] in
             guard let self else { return }
@@ -424,7 +550,7 @@ public final class LooperStore {
             }
         }
 
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             let sent = try await client.sendManagerMessage(
                 text: trimmed,
@@ -479,7 +605,7 @@ public final class LooperStore {
 
     public func stopCurrentTurn() async {
         guard let server = activeServer, let messageId = activeTurnMessageId else { return }
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             try await client.stopManagerTurn(messageId: messageId)
         } catch let error as LooperAPIError {
@@ -505,7 +631,7 @@ public final class LooperStore {
             snapshot = copySnapshot(current, pendingGates: remaining)
         }
 
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             _ = try await client.replyGate(
                 taskId: gate.taskId,
@@ -536,7 +662,7 @@ public final class LooperStore {
             snapshot = copySnapshot(current, pendingClientRequests: remaining)
         }
 
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             _ = try await client.confirmClientRequest(requestId: request.requestId)
             if highlightedClientRequestId == request.requestId {
@@ -561,7 +687,7 @@ public final class LooperStore {
             snapshot = copySnapshot(current, pendingClientRequests: remaining)
         }
 
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
             _ = try await client.declineClientRequest(requestId: request.requestId, reason: reason)
             if highlightedClientRequestId == request.requestId {
@@ -579,9 +705,18 @@ public final class LooperStore {
 
     // MARK: - Private Helpers
 
+    private func effectiveProfile(for server: ServerProfile) -> ServerProfile {
+        guard let resolved = resolvedEndpointByServerId[server.id],
+              resolved != server.baseURL,
+              let adjusted = try? server.usingEndpoint(resolved) else {
+            return server
+        }
+        return adjusted
+    }
+
     private func flushPendingPushTokenIfNeeded() async {
         guard let registration = pendingPushRegistration, let server = activeServer else { return }
-        let client = clientFactory(server, tokenStore)
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
         try? await client.registerPushToken(registration)
     }
 

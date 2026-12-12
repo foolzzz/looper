@@ -4,7 +4,8 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Primary Tab 4: Multi-instance switcher, QR/manual pairing, health summary, Face ID lock, and sign-out.
+/// Primary Tab 4: Multi-instance switcher, 5 pairing/connection modes (QR, Deep Link / Paste,
+/// Bonjour LAN Discovery, Direct Token, Multi-Endpoint Failover), health summary, Face ID lock, and sign-out.
 struct ServersView: View {
     @Bindable var store: LooperStore
     @Binding var faceIDLockEnabled: Bool
@@ -14,6 +15,7 @@ struct ServersView: View {
     @State private var isConfirmingDisconnect: Bool = false
     @State private var pairingError: String?
     @State private var isPairing: Bool = false
+    @State private var newFallbackURLText: String = ""
 
     var body: some View {
         NavigationStack {
@@ -46,6 +48,11 @@ struct ServersView: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        if !server.alternateURLs.isEmpty {
+                                            Text("\(server.alternateURLs.count) fallback endpoint(s)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
                                         Text("Device: \(server.deviceId)")
                                             .font(.caption2.monospaced())
                                             .foregroundStyle(.secondary)
@@ -64,9 +71,16 @@ struct ServersView: View {
                     .disabled(isPairing)
 
                     Button {
+                        pastePairingPayloadFromClipboard()
+                    } label: {
+                        Label("Paste Pairing Link or JSON", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(isPairing)
+
+                    Button {
                         isShowingManualPair = true
                     } label: {
-                        Label("Pair Manually (URL & Code)", systemImage: "keyboard")
+                        Label("Nearby / Manual / Direct Token", systemImage: "network")
                     }
                     .disabled(isPairing)
                 }
@@ -75,6 +89,13 @@ struct ServersView: View {
                     Section("Active Instance Health") {
                         LabeledContent("Status") {
                             StatusPill(connectionBadgeText, color: connectionBadgeColor)
+                        }
+                        if let activeEndpoint = store.activeEndpointURL {
+                            LabeledContent(store.isUsingFallbackEndpoint ? "Active (Fallback)" : "Active Endpoint") {
+                                Text(activeEndpoint.host ?? activeEndpoint.absoluteString)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(store.isUsingFallbackEndpoint ? LooperTheme.warning : .secondary)
+                            }
                         }
                         if let snapshot = store.snapshot {
                             LabeledContent("Server Version", value: snapshot.serverVersion.isEmpty ? "Unknown" : snapshot.serverVersion)
@@ -89,6 +110,56 @@ struct ServersView: View {
                         }
                         LabeledContent("Device ID", value: active.deviceId)
                             .font(.footnote.monospaced())
+                    }
+
+                    Section {
+                        LabeledContent("Primary") {
+                            Text(active.baseURL.absoluteString)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                        }
+
+                        ForEach(active.alternateURLs, id: \.self) { altURL in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Fallback")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(altURL.absoluteString)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if store.activeEndpointURL == altURL {
+                                    StatusPill("In Use", color: LooperTheme.warning)
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    store.removeAlternateURL(altURL, from: active.id)
+                                } label: {
+                                    Label("Remove", systemImage: "trash")
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField("https://mac.tailnet.ts.net", text: $newFallbackURLText)
+                                .font(.footnote)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Add") {
+                                addFallbackEndpoint(to: active.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(newFallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } header: {
+                        Text("Endpoints & Auto-Failover")
+                    } footer: {
+                        Text("Looper tries the primary URL first (e.g., Cloudflare Tunnel) and falls back to alternate URLs (e.g., Tailscale or LAN HTTPS) on transport errors.")
                     }
                 }
 
@@ -113,7 +184,7 @@ struct ServersView: View {
             .navigationTitle("Servers")
             .overlay {
                 if isPairing {
-                    ProgressView("Pairing device...")
+                    ProgressView("Connecting...")
                         .padding(20)
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
@@ -124,9 +195,21 @@ struct ServersView: View {
                 }
             }
             .sheet(isPresented: $isShowingManualPair) {
-                ManualPairingSheet { uri in
-                    Task { await pairFromParsedURI(uri) }
-                }
+                ManualPairingSheet(
+                    onSubmitPairingURI: { uri in
+                        Task { await pairFromParsedURI(uri) }
+                    },
+                    onSubmitDirectToken: { url, token, name, alternateURLs in
+                        Task {
+                            await connectDirectToken(
+                                url: url,
+                                token: token,
+                                name: name,
+                                alternateURLs: alternateURLs
+                            )
+                        }
+                    }
+                )
             }
             .confirmationDialog(
                 "Sign Out & Revoke Device?",
@@ -141,7 +224,7 @@ struct ServersView: View {
             } message: {
                 Text("This device token will be revoked immediately on the Looper server.")
             }
-            .alert("Pairing Failed", isPresented: Binding(
+            .alert("Connection Error", isPresented: Binding(
                 get: { pairingError != nil },
                 set: { if !$0 { pairingError = nil } }
             )) {
@@ -168,6 +251,36 @@ struct ServersView: View {
         case .connecting: return LooperTheme.info
         case .disconnected: return .secondary
         case .reauthRequired, .error: return LooperTheme.danger
+        }
+    }
+
+    private func pastePairingPayloadFromClipboard() {
+        #if canImport(UIKit)
+        let clipboard = UIPasteboard.general.string ?? ""
+        #else
+        let clipboard = ""
+        #endif
+        let trimmed = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pairingError = "Clipboard is empty. Copy a looper://pair?... link or JSON pairing payload first."
+            return
+        }
+        Task { await pairFromRawURI(trimmed) }
+    }
+
+    private func addFallbackEndpoint(to serverId: UUID) {
+        let trimmed = newFallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else {
+            pairingError = "Please enter a valid HTTPS fallback URL."
+            return
+        }
+        do {
+            try store.addAlternateURL(url, to: serverId)
+            newFallbackURLText = ""
+            LooperHaptics.success()
+        } catch {
+            LooperHaptics.error()
+            pairingError = error.localizedDescription
         }
     }
 
@@ -208,36 +321,146 @@ struct ServersView: View {
             pairingError = error.localizedDescription
         }
     }
+
+    private func connectDirectToken(
+        url: URL,
+        token: String,
+        name: String?,
+        alternateURLs: [URL]
+    ) async {
+        isPairing = true
+        defer { isPairing = false }
+        do {
+            _ = try await store.connectWithDirectToken(
+                serverURL: url,
+                deviceToken: token,
+                suggestedName: name,
+                alternateURLs: alternateURLs
+            )
+            LooperHaptics.success()
+            store.selectedTab = .managerChat
+        } catch {
+            LooperHaptics.error()
+            pairingError = error.localizedDescription
+        }
+    }
+}
+
+private enum ManualPairingMode: String, CaseIterable, Identifiable {
+    case pairingCode = "Pairing Code (60s)"
+    case directToken = "Direct Token"
+
+    var id: String { rawValue }
 }
 
 private struct ManualPairingSheet: View {
-    let onSubmit: (PairingURI) -> Void
+    let onSubmitPairingURI: (PairingURI) -> Void
+    let onSubmitDirectToken: (URL, String, String?, [URL]) -> Void
     @Environment(\.dismiss) private var dismiss
 
+    @State private var mode: ManualPairingMode = .pairingCode
     @State private var rawURI: String = ""
     @State private var serverURLText: String = "https://"
+    @State private var fallbackURLText: String = ""
     @State private var codeText: String = ""
+    @State private var directTokenText: String = ""
     @State private var nameText: String = ""
     @State private var validationError: String?
+    @State private var discoveredServices: [DiscoveredLooperService] = []
+    @FocusState private var isCodeFocused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Paste Pairing URI") {
-                    TextField("looper://pair?url=...&code=...", text: $rawURI)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Section {
+                    Picker("Connection Mode", selection: $mode) {
+                        ForEach(ManualPairingMode.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
                 }
 
-                Section("Or Enter Server & 60s Code") {
-                    TextField("https://looper.example.com", text: $serverURLText)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Pairing Code", text: $codeText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Instance Name (Optional)", text: $nameText)
+                if !discoveredServices.isEmpty {
+                    Section("Nearby Looper Instances (Bonjour)") {
+                        ForEach(discoveredServices) { service in
+                            Button {
+                                if let url = service.suggestedURL {
+                                    serverURLText = url.absoluteString
+                                }
+                                if nameText.isEmpty {
+                                    nameText = service.name
+                                }
+                                LooperHaptics.impactLight()
+                                if mode == .pairingCode {
+                                    isCodeFocused = true
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(service.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text(service.suggestedURL?.absoluteString ?? service.domain)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "bonjour")
+                                        .foregroundStyle(LooperTheme.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if mode == .pairingCode {
+                    Section("Paste Pairing Link or JSON") {
+                        TextField("looper://pair?url=...&code=... or {\"url\":...,\"code\":...}", text: $rawURI)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            #if canImport(UIKit)
+                            if let pasted = UIPasteboard.general.string {
+                                rawURI = pasted
+                            }
+                            #endif
+                        } label: {
+                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                                .font(.footnote)
+                        }
+                    }
+
+                    Section("Or Enter Server & 60s Code") {
+                        TextField("https://looper.example.com", text: $serverURLText)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Pairing Code", text: $codeText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($isCodeFocused)
+                        TextField("Instance Name (Optional)", text: $nameText)
+                    }
+                } else {
+                    Section {
+                        TextField("https://looper.example.com", text: $serverURLText)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("looper_dev_...", text: $directTokenText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Fallback URL (Optional, e.g. Tailscale)", text: $fallbackURLText)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Instance Name (Optional)", text: $nameText)
+                    } header: {
+                        Text("Direct Device Token")
+                    } footer: {
+                        Text("Verifies the token via GET /api/mobile/bootstrap and saves it to Keychain. Remote URLs require HTTPS.")
+                    }
                 }
 
                 if let validationError {
@@ -248,36 +471,84 @@ private struct ManualPairingSheet: View {
                     }
                 }
             }
-            .navigationTitle("Pair Manually")
+            .navigationTitle("Connect Looper")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Pair") { submit() }
+                    Button(mode == .pairingCode ? "Pair" : "Connect") { submit() }
                 }
+            }
+            .task {
+                #if canImport(Network)
+                let browser = NetworkBonjourBrowser()
+                for await services in browser.discover() {
+                    discoveredServices = services
+                }
+                #endif
             }
         }
     }
 
     private func submit() {
-        do {
-            let uri: PairingURI
-            let trimmedRaw = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedRaw.isEmpty {
-                uri = try PairingURI.parse(trimmedRaw)
-            } else {
-                guard let url = URL(string: serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                    validationError = "Please enter a valid server URL."
+        validationError = nil
+        if mode == .pairingCode {
+            do {
+                let uri: PairingURI
+                let trimmedRaw = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedRaw.isEmpty {
+                    uri = try PairingURI.parse(trimmedRaw)
+                } else {
+                    guard let url = URL(string: serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                        validationError = "Please enter a valid server URL."
+                        return
+                    }
+                    uri = try PairingURI(serverURL: url, code: codeText, suggestedName: nameText)
+                }
+                onSubmitPairingURI(uri)
+                dismiss()
+            } catch {
+                validationError = error.localizedDescription
+            }
+        } else {
+            let trimmedURL = serverURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: trimmedURL) else {
+                validationError = "Please enter a valid server URL."
+                return
+            }
+            do {
+                _ = try ServerProfile.validateAndNormalizeURL(url)
+            } catch {
+                validationError = error.localizedDescription
+                return
+            }
+
+            let trimmedToken = directTokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmedToken.hasPrefix("looper_dev_") else {
+                validationError = DirectTokenError.invalidPrefix.localizedDescription
+                return
+            }
+
+            var alternates: [URL] = []
+            let trimmedFallback = fallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedFallback.isEmpty {
+                guard let fallbackURL = URL(string: trimmedFallback) else {
+                    validationError = "Fallback URL is invalid."
                     return
                 }
-                uri = try PairingURI(serverURL: url, code: codeText, suggestedName: nameText)
+                do {
+                    alternates.append(try ServerProfile.validateAndNormalizeURL(fallbackURL))
+                } catch {
+                    validationError = error.localizedDescription
+                    return
+                }
             }
-            onSubmit(uri)
+
+            let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+            onSubmitDirectToken(url, trimmedToken, trimmedName.isEmpty ? nil : trimmedName, alternates)
             dismiss()
-        } catch {
-            validationError = error.localizedDescription
         }
     }
 }

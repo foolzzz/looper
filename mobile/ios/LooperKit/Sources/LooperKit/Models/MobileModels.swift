@@ -141,6 +141,7 @@ public struct PushTokenRegistration: Codable, Sendable, Equatable {
 public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     public let serverVersion: String
     public let serverName: String?
+    public let deviceId: String?
     public let eventSeq: String
     public let activeTasks: [TaskSummary]
     public let pendingGates: [GateItem]
@@ -154,6 +155,7 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case serverVersion = "server_version"
         case serverName = "server_name"
+        case deviceId = "device_id"
         case eventSeq = "event_seq"
         case activeTasks = "active_tasks"
         case pendingGates = "pending_gates"
@@ -168,6 +170,7 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     public init(
         serverVersion: String,
         serverName: String? = nil,
+        deviceId: String? = nil,
         eventSeq: String,
         activeTasks: [TaskSummary] = [],
         pendingGates: [GateItem] = [],
@@ -180,6 +183,7 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     ) {
         self.serverVersion = serverVersion
         self.serverName = serverName
+        self.deviceId = deviceId
         self.eventSeq = eventSeq
         self.activeTasks = activeTasks
         self.pendingGates = pendingGates
@@ -195,6 +199,7 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.serverVersion = try container.decodeIfPresent(String.self, forKey: .serverVersion) ?? ""
         self.serverName = try container.decodeIfPresent(String.self, forKey: .serverName)
+        self.deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId)
         self.eventSeq = try container.decodeIfPresent(String.self, forKey: .eventSeq) ?? ""
         self.activeTasks = try container.decodeIfPresent([TaskSummary].self, forKey: .activeTasks) ?? []
         self.pendingGates = try container.decodeIfPresent([GateItem].self, forKey: .pendingGates) ?? []

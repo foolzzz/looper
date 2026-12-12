@@ -46,6 +46,9 @@ targets:
         NSCameraUsageDescription: "Scan the pairing QR code displayed in your Looper desktop Dashboard under Settings -> Devices."
         NSFaceIDUsageDescription: "Protect your paired Looper servers and approvals with Face ID."
         NSPhotoLibraryUsageDescription: "Attach screenshots or photos to your Looper Manager conversation."
+        NSLocalNetworkUsageDescription: "Discover nearby Looper instances on your local network via Bonjour."
+        NSBonjourServices:
+          - _looper._tcp
         CFBundleURLTypes:
           - CFBundleURLName: dev.looper.ios.pair
             CFBundleURLSchemes:

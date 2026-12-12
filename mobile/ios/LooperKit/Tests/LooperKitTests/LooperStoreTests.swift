@@ -8,12 +8,14 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
 
     let deviceId: String
     var bootstrapResult: Result<BootstrapSnapshot, any Error>
+    var resolvedEndpointResult: Result<(url: URL, snapshot: BootstrapSnapshot), any Error>?
     var replyGateError: (any Error)?
     var confirmRequestError: (any Error)?
     var streamedReplyEvents: [ManagerReplyEvent]
     var serverStreamOutputs: [SSEStreamOutput]
 
     private(set) var bootstrapCallCount = 0
+    private(set) var directBootstrapCalls: [(url: URL, token: String)] = []
     private(set) var replyGateCalls: [(taskId: String, gate: String, text: String)] = []
     private(set) var confirmedRequestIds: [String] = []
     private(set) var registeredPushTokens: [PushTokenRegistration] = []
@@ -47,6 +49,25 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
             return bootstrapResult
         }
         return try result.get()
+    }
+
+    func fetchBootstrap(at baseURL: URL, bearerToken: String) async throws -> BootstrapSnapshot {
+        let result = lock.withLock {
+            bootstrapCallCount += 1
+            directBootstrapCalls.append((baseURL, bearerToken))
+            return bootstrapResult
+        }
+        return try result.get()
+    }
+
+    func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot) {
+        let custom = lock.withLock { resolvedEndpointResult }
+        if let custom {
+            lock.withLock { bootstrapCallCount += 1 }
+            return try custom.get()
+        }
+        let snapshot = try await fetchBootstrap()
+        return (profile.baseURL, snapshot)
     }
 
     func fetchTaskDetail(taskId: String) async throws -> TaskSummary {
@@ -351,5 +372,123 @@ struct LooperStoreTests {
         #expect(store.highlightedGateId == "t-home-7:confirm-prune")
         #expect(store.snapshot?.pendingGates.count == 1)
         #expect(homeStub.bootstrapCallCount == 1)
+    }
+
+    @Test("Direct token connection verifies bootstrap, persists credentials, and rejects invalid token or HTTP")
+    func directTokenConnectionFlow() async throws {
+        let tokenStore = InMemoryTokenStore()
+        let profileStore = InMemoryServerProfileStore()
+        let stub = StubLooperClient(
+            deviceId: "dev-direct-01",
+            bootstrapSnapshot: BootstrapSnapshot(
+                serverVersion: "0.18.0",
+                serverName: "Direct Mac",
+                deviceId: "dev-direct-01",
+                eventSeq: "d:1",
+                deviceScope: .full
+            )
+        )
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            clientFactory: { _, _ in stub }
+        )
+
+        // Rejects non-HTTPS remote URL.
+        await #expect(throws: ServerURLValidationError.insecureScheme("remote.example.com")) {
+            _ = try await store.connectWithDirectToken(
+                serverURL: URL(string: "http://remote.example.com")!,
+                deviceToken: "looper_dev_validtoken123"
+            )
+        }
+        #expect(store.servers.isEmpty)
+
+        // Rejects invalid token prefix.
+        await #expect(throws: DirectTokenError.invalidPrefix) {
+            _ = try await store.connectWithDirectToken(
+                serverURL: URL(string: "https://remote.example.com")!,
+                deviceToken: "not_a_device_token"
+            )
+        }
+
+        // Rejects 401 unauthorized token without persisting credentials.
+        stub.bootstrapResult = .failure(LooperAPIError.unauthorized)
+        await #expect(throws: LooperAPIError.unauthorized) {
+            _ = try await store.connectWithDirectToken(
+                serverURL: URL(string: "https://remote.example.com")!,
+                deviceToken: "looper_dev_revokedtoken"
+            )
+        }
+        #expect(store.servers.isEmpty)
+        #expect(tokenStore.count == 0)
+
+        // Succeeds on valid bootstrap response and activates server immediately.
+        stub.bootstrapResult = .success(BootstrapSnapshot(
+            serverVersion: "0.18.0",
+            serverName: "Direct Mac",
+            deviceId: "dev-direct-01",
+            eventSeq: "d:1",
+            deviceScope: .full
+        ))
+        let profile = try await store.connectWithDirectToken(
+            serverURL: URL(string: "https://remote.example.com/")!,
+            deviceToken: "looper_dev_validtoken123"
+        )
+        #expect(profile.name == "Direct Mac")
+        #expect(profile.deviceId == "dev-direct-01")
+        #expect(store.activeServerId == profile.id)
+        #expect(store.connectionState == .connected)
+        #expect(try tokenStore.load(forKey: profile.tokenKey) == "looper_dev_validtoken123")
+    }
+
+    @Test("Multi-endpoint failover in store records active fallback URL and supports editing alternates")
+    func storeMultiEndpointFailoverAndEditing() async throws {
+        let primaryURL = URL(string: "https://tunnel.example.com")!
+        let fallbackURL = URL(string: "https://mac.tailnet.ts.net")!
+        let server = try ServerProfile(
+            name: "Studio Mac",
+            baseURL: primaryURL,
+            alternateURLs: [fallbackURL],
+            deviceId: "dev-studio"
+        )
+        let stub = StubLooperClient(
+            deviceId: server.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "0.18.0", eventSeq: "fb:9")
+        )
+        stub.resolvedEndpointResult = .success((
+            url: fallbackURL,
+            snapshot: BootstrapSnapshot(serverVersion: "0.18.0", eventSeq: "fb:9")
+        ))
+
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [server.tokenKey: "looper_dev_studio"]),
+            profileStore: InMemoryServerProfileStore(profiles: [server], activeId: server.id),
+            clientFactory: { _, _ in stub }
+        )
+
+        await store.refreshBootstrap()
+        #expect(store.connectionState == .connected)
+        #expect(store.activeEndpointURL == fallbackURL)
+        #expect(store.isUsingFallbackEndpoint == true)
+
+        let extraURL = URL(string: "https://studio-lan.example.com")!
+        try store.addAlternateURL(extraURL, to: server.id)
+        #expect(store.activeServer?.alternateURLs.contains(extraURL) == true)
+
+        store.removeAlternateURL(fallbackURL, from: server.id)
+        #expect(store.activeServer?.alternateURLs.contains(fallbackURL) == false)
+        #expect(store.activeEndpointURL == primaryURL)
+    }
+
+    @Test("Incoming looper://pair deep link stages pendingIncomingPairingURI for confirmation")
+    func incomingDeepLinkStaging() throws {
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(),
+            profileStore: InMemoryServerProfileStore()
+        )
+        let url = URL(string: "looper://pair?url=https%3A%2F%2Flooper.example.com&code=LINK-7777&name=Office")!
+        let parsed = try store.handleIncomingURL(url)
+        #expect(parsed.code == "LINK-7777")
+        #expect(store.pendingIncomingPairingURI == parsed)
     }
 }

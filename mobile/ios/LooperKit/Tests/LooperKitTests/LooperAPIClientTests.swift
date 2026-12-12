@@ -296,4 +296,65 @@ struct LooperAPIClientTests {
             _ = try await client.fetchBootstrap()
         }
     }
+
+    @Test("Multi-endpoint failover falls back to alternate URL on network error")
+    func multiEndpointFailoverOnNetworkError() async throws {
+        let profile = try ServerProfile(
+            name: "Work Mac",
+            baseURL: URL(string: "https://tunnel.example.com")!,
+            alternateURLs: [URL(string: "https://work-mac.tailnet.ts.net")!],
+            deviceId: "dev-multi01"
+        )
+        let store = InMemoryTokenStore(initial: [profile.tokenKey: "looper_dev_multi01"])
+
+        let mock = MockURLSession(handlers: [
+            { request in
+                #expect(request.url?.host == "tunnel.example.com")
+                throw URLError(.cannotConnectToHost)
+            },
+            { request in
+                #expect(request.url?.host == "work-mac.tailnet.ts.net")
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer looper_dev_multi01")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"status":"ok","result":{"server_version":"0.18.0","event_seq":"ts:12"}}"#
+                )
+            },
+        ])
+
+        let client = LooperAPIClient(profile: profile, tokenStore: store, session: mock)
+        let resolved = try await client.resolveReachableEndpoint(for: profile)
+
+        #expect(resolved.url.absoluteString == "https://work-mac.tailnet.ts.net")
+        #expect(resolved.snapshot.eventSeq == "ts:12")
+        #expect(mock.requests.count == 2)
+    }
+
+    @Test("Multi-endpoint failover stops immediately on 401 unauthorized without trying alternates")
+    func multiEndpointFailoverDoesNotSwallow401() async throws {
+        let profile = try ServerProfile(
+            name: "Work Mac",
+            baseURL: URL(string: "https://tunnel.example.com")!,
+            alternateURLs: [URL(string: "https://work-mac.tailnet.ts.net")!],
+            deviceId: "dev-multi02"
+        )
+        let store = InMemoryTokenStore(initial: [profile.tokenKey: "looper_dev_revoked"])
+
+        let mock = MockURLSession(handlers: [
+            { request in
+                #expect(request.url?.host == "tunnel.example.com")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 401,
+                    json: #"{"status":"error","error":{"code":"unauthorized","message":"revoked"}}"#
+                )
+            },
+        ])
+
+        let client = LooperAPIClient(profile: profile, tokenStore: store, session: mock)
+        await #expect(throws: LooperAPIError.unauthorized) {
+            _ = try await client.resolveReachableEndpoint(for: profile)
+        }
+        #expect(mock.requests.count == 1)
+    }
 }

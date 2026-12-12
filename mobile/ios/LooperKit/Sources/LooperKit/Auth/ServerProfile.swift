@@ -31,32 +31,99 @@ public enum ServerURLValidationError: Error, LocalizedError, Sendable, Equatable
     }
 }
 
-/// Configuration for one paired Looper server instance.
+/// Configuration for one paired Looper server instance, supporting a primary `baseURL`
+/// plus optional ordered `alternateURLs` for automatic transport failover (e.g. Cloudflare Tunnel + Tailscale/LAN).
 public struct ServerProfile: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: UUID
     public var name: String
     public var baseURL: URL
+    public var alternateURLs: [URL]
     public var deviceId: String
     public var scope: DeviceScope
     public let createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case baseURL
+        case alternateURLs
+        case deviceId
+        case scope
+        case createdAt
+    }
 
     public init(
         id: UUID = UUID(),
         name: String,
         baseURL: URL,
+        alternateURLs: [URL] = [],
         deviceId: String,
         scope: DeviceScope = .full,
         createdAt: Date = Date()
     ) throws {
         let normalized = try Self.validateAndNormalizeURL(baseURL)
+        var normalizedAlternates: [URL] = []
+        for alt in alternateURLs {
+            let candidate = try Self.validateAndNormalizeURL(alt)
+            if candidate != normalized && !normalizedAlternates.contains(candidate) {
+                normalizedAlternates.append(candidate)
+            }
+        }
         self.id = id
         self.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (normalized.host ?? "Looper")
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.baseURL = normalized
+        self.alternateURLs = normalizedAlternates
         self.deviceId = deviceId
         self.scope = scope
         self.createdAt = createdAt
+    }
+
+    /// Backward-compatible decoder defaulting `alternateURLs` to `[]` when absent.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.baseURL = try container.decode(URL.self, forKey: .baseURL)
+        self.alternateURLs = try container.decodeIfPresent([URL].self, forKey: .alternateURLs) ?? []
+        self.deviceId = try container.decode(String.self, forKey: .deviceId)
+        self.scope = try container.decodeIfPresent(DeviceScope.self, forKey: .scope) ?? .full
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    /// Ordered candidate endpoints: primary `baseURL` first, followed by deduplicated `alternateURLs`.
+    public var candidateURLs: [URL] {
+        var result: [URL] = [baseURL]
+        for alt in alternateURLs where !result.contains(alt) {
+            result.append(alt)
+        }
+        return result
+    }
+
+    /// Returns a copy of this profile pointing at a specific reachable endpoint while preserving `id` & `tokenKey`.
+    public func usingEndpoint(_ endpoint: URL) throws -> ServerProfile {
+        let normalized = try Self.validateAndNormalizeURL(endpoint)
+        return try ServerProfile(
+            id: id,
+            name: name,
+            baseURL: normalized,
+            alternateURLs: candidateURLs.filter { $0 != normalized },
+            deviceId: deviceId,
+            scope: scope,
+            createdAt: createdAt
+        )
+    }
+
+    /// Validates and appends a fallback URL if not already present.
+    public mutating func addAlternateURL(_ url: URL) throws {
+        let normalized = try Self.validateAndNormalizeURL(url)
+        guard normalized != baseURL, !alternateURLs.contains(normalized) else { return }
+        alternateURLs.append(normalized)
+    }
+
+    public mutating func removeAlternateURL(_ url: URL) {
+        alternateURLs.removeAll { $0 == url }
     }
 
     /// Validates that remote servers use `https://`, while allowing `http://127.0.0.1`,
@@ -109,14 +176,19 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Equatable, Hashabl
             || normalized == "[::1]"
     }
 
-    /// Convenience for building an endpoint URL under this server's `baseURL`.
-    public func endpointURL(path: String) -> URL {
+    /// Convenience for building an endpoint URL under any validated server `baseURL`.
+    public static func endpointURL(baseURL: URL, path: String) -> URL {
         let trimmed = path.hasPrefix("/") ? path : "/\(path)"
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             return baseURL.appendingPathComponent(trimmed)
         }
         components.path = components.path + trimmed
         return components.url ?? baseURL.appendingPathComponent(trimmed)
+    }
+
+    /// Convenience for building an endpoint URL under this server's `baseURL`.
+    public func endpointURL(path: String) -> URL {
+        Self.endpointURL(baseURL: baseURL, path: path)
     }
 
     /// Keychain lookup key scoped per server profile and device ID.
