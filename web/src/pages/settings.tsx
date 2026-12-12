@@ -5,6 +5,7 @@ import { LlmrecSettingsSection } from "@/components/llmrec-settings";
 import { GatewaySettingsSection } from "@/components/gateway-settings";
 import { AgentProfilesSection } from "@/components/agent-profiles";
 import { ApiClientsSection } from "@/components/api-clients";
+import { DevicesSettingsSection } from "@/components/devices-settings";
 import { CatalogCard } from "@/components/catalog-card";
 import { ChatSettingsSection } from "@/components/chat-settings";
 import { MorningBriefSettingsSection } from "@/components/morning-brief-settings";
@@ -48,6 +49,9 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
   clients:
     "Tokens for agents and scripts on this machine that use Looper through loopercli. Each token can do everything " +
     "the Manager's tools can; revoke it when it is no longer needed.",
+  devices:
+    "Pair native iOS/Android devices with 60-second one-time QR codes, manage per-device access scope and revocation, " +
+    "and configure direct Apple APNs HTTP/2 push notifications.",
   catalog:
     "Plugins, skills and MCP servers: import, upload, take from git or write them, then install them globally or " +
     "in a project, for the roles that load them.",
@@ -91,6 +95,7 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "workflows" && <WorkflowsSection />}
       {page === "managers" && <ManagersSection />}
       {page === "clients" && <ApiClientsSection />}
+      {page === "devices" && <DevicesSettingsSection />}
       {page === "catalog" && <CatalogCard />}
       {page === "channels" && <ChannelsSection />}
       {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}

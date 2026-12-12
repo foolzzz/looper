@@ -5898,3 +5898,147 @@ export async function deleteWorkflow(key: string, confirmation?: V1PendingConfir
     : await callV1<{ deleted: string }>("/api/v1/workflows/delete", { key });
   if ("status" in result) return result;
 }
+
+// --- Mobile Devices & Direct APNs Push ---
+
+export type MobileDeviceScope = "full" | "read_only";
+export type MobilePushEnvironment = "production" | "sandbox";
+export type MobilePushEventKey = "gate_opened" | "client_confirm" | "cost_hold" | "task_completed" | "oncall_alert";
+
+export interface MobileDevice {
+  device_id: string;
+  name: string;
+  platform: "ios" | "android";
+  os_version: string;
+  app_version: string;
+  scope: MobileDeviceScope;
+  token_prefix: string;
+  push_provider: "apns" | "apns_sandbox" | "fcm" | "none";
+  has_push_token: boolean;
+  live_activity_count: number;
+  last_seen_at: string | null;
+  last_ip_hint: string;
+  created_at: string;
+  revoked_at: string | null;
+  active: boolean;
+}
+
+export interface MobileDevicesList {
+  devices: MobileDevice[];
+  default_server_url: string;
+}
+
+export interface MobilePairingPayload {
+  code: string;
+  pairing_uri: string;
+  server_url: string;
+  server_name: string;
+  scope: MobileDeviceScope;
+  label: string;
+  expires_at: string;
+  ttl_seconds: number;
+}
+
+export interface MobilePushStatus {
+  enabled: boolean;
+  configured: boolean;
+  team_id: string;
+  key_id: string;
+  bundle_id: string;
+  p8_key_path: string;
+  p8_key_valid: boolean;
+  p8_key_error: string;
+  h2_available: boolean;
+  environment: MobilePushEnvironment;
+  events: Record<MobilePushEventKey, boolean>;
+  cooldown_seconds: number;
+  stats_24h: { sent: number; failed: number; skipped: number };
+  active_push_devices: number;
+}
+
+export interface MobilePushTestResult {
+  dry_run: boolean;
+  attempted: number;
+  sent: number;
+  failed: number;
+  skipped: number;
+  results: {
+    device_id: string;
+    status: "sent" | "failed" | "skipped";
+    apns_status: number | null;
+    error_code: string;
+    token_cleared: boolean;
+  }[];
+}
+
+export async function fetchMobileDevices(includeRevoked = true): Promise<MobileDevicesList> {
+  const result = await callV1<MobileDevicesList>("/api/v1/mobile_devices/list", { include_revoked: includeRevoked });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function createMobilePairingCode(params: {
+  label?: string;
+  scope?: MobileDeviceScope;
+  public_url?: string;
+  ttl_seconds?: number;
+}): Promise<MobilePairingPayload> {
+  const payload: Record<string, unknown> = {};
+  if (params.label !== undefined && params.label.trim()) payload.label = params.label.trim();
+  if (params.scope) payload.scope = params.scope;
+  if (params.public_url !== undefined && params.public_url.trim()) payload.public_url = params.public_url.trim();
+  if (params.ttl_seconds !== undefined) payload.ttl_seconds = params.ttl_seconds;
+  const result = await callV1<MobilePairingPayload>("/api/v1/mobile_devices/pair_create", payload);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function updateMobileDevice(params: {
+  device_id: string;
+  name?: string;
+  scope?: MobileDeviceScope;
+}): Promise<MobileDevice> {
+  const result = await callV1<{ device: MobileDevice }>("/api/v1/mobile_devices/update", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.device;
+}
+
+export async function revokeMobileDevice(deviceId: string): Promise<{ revoked: string; closed_streams: number }> {
+  const result = await callV1<{ revoked: string; closed_streams: number }>("/api/v1/mobile_devices/revoke", {
+    device_id: deviceId,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchMobilePushStatus(): Promise<MobilePushStatus> {
+  const result = await callV1<MobilePushStatus>("/api/v1/mobile_push/status", {});
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function configureMobilePush(params: {
+  enabled?: boolean;
+  team_id?: string;
+  key_id?: string;
+  bundle_id?: string;
+  p8_key_path?: string;
+  environment?: MobilePushEnvironment;
+  events?: Partial<Record<MobilePushEventKey, boolean>>;
+  cooldown_seconds?: number;
+}): Promise<MobilePushStatus> {
+  const result = await callV1<MobilePushStatus>("/api/v1/mobile_push/configure", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function testMobilePush(params: {
+  device_id?: string;
+  dry_run?: boolean;
+  title?: string;
+  body?: string;
+}): Promise<MobilePushTestResult> {
+  const result = await callV1<MobilePushTestResult>("/api/v1/mobile_push/test", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
