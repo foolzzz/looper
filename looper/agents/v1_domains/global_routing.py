@@ -217,6 +217,10 @@ async def impact(
     return " ".join(warnings) if warnings else None
 
 
+def _snapshot_decision(snapshot: chat_routing.RoutingSnapshot, chat_id: str) -> chat_routing.RouteDecision:
+    return snapshot.resolve(chat_id)
+
+
 async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
     channel_id = arguments["channel_id"]
@@ -251,7 +255,7 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     # 1. Explicit legacy binding takes precedence (D9) unless unbound.
     if binding is not None:
         pool_ids = await bindings_storage.binding_pool_manager_ids(channel_id, chat_id)
-        decision = (await chat_routing.load_snapshot(channel_id)).resolve(chat_id)
+        decision = _snapshot_decision(await chat_routing.load_snapshot(channel_id), chat_id)
         if len(decision.pool) > 1:
             llm_runner = server._channels.route_with_llm if (use_llm and server._channels is not None) else None
             resolved = await chat_routing.resolve_message_route(
