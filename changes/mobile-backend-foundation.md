@@ -1,0 +1,3 @@
+### Added
+
+- **Mobile backend foundation (Phase M1)**: added PostgreSQL tables (`mobile_devices`, `mobile_pairing_codes`, `mobile_push_deliveries`), single-device `looper_dev_` bearer authentication with remote HTTPS enforcement and `full`/`read_only` scope separation, `/api/mobile/*` endpoints (`pair/exchange`, `bootstrap`, `push_token`, `disconnect`, `events`), bounded SSE `Last-Event-ID` replay with `resync_required` signaling, direct Apple APNs HTTP/2 ES256 push support, operator-only `/api/v1/mobile_devices/*` and `/api/v1/mobile_push/*` operations, and the **Settings → Mobile Devices** dashboard page with local SVG QR pairing codes.
