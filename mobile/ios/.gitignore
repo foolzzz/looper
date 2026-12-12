@@ -1,0 +1,15 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace/xcuserdata/
+LooperApp/Info.plist
+LooperApp/LooperApp.entitlements
+xcuserdata/
+*.xcuserstate
+*.ipa
+*.dSYM.zip
+*.dSYM
+Package.resolved
+.DS_Store

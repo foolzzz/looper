@@ -443,6 +443,22 @@ def test_changelog_fragment_directory_is_ignored_documentation_without_a_compone
     check_coverage(["changes/README.md", fragment, "changes/none-readme-typo.md"])
 
 
+def test_mobile_client_directory_is_ignored_without_triggering_host_restart():
+    # Native mobile client sources under mobile/ are built out-of-band (Xcode/SwiftPM)
+    # and must never trigger a host service restart or trip tracked-file coverage.
+    import tomllib
+
+    from looper.components import CONFIG, _matches
+
+    config = tomllib.loads(CONFIG.read_text())
+    sample = "mobile/ios/LooperApp/App/LooperApp.swift"
+    assert _matches(sample, config["ignore"]["paths"])
+    assert not any(_matches(sample, spec["include"])
+                   and not _matches(sample, spec.get("exclude", ()))
+                   for spec in config["components"].values())
+    check_coverage(["mobile/ios/README.md", sample, "mobile/ios/LooperKit/Package.swift"])
+
+
 def test_adoption_seat_fingerprints_match_the_runtime_tool_listings():
     import hashlib
     import json

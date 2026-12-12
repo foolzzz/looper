@@ -1,0 +1,327 @@
+import LocalAuthentication
+import LooperKit
+import SwiftUI
+
+@main
+struct LooperApp: App {
+    #if canImport(UIKit)
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #endif
+
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("looper.ios.face_id_lock") private var faceIDLockEnabled: Bool = false
+
+    @State private var store: LooperStore
+    @State private var isUnlocked: Bool = true
+    @State private var authErrorMessage: String?
+    @State private var incomingURLError: String?
+
+    init() {
+        let tokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
+        let profileStore = UserDefaultsServerProfileStore()
+        _store = State(
+            initialValue: LooperStore(
+                tokenStore: tokenStore,
+                profileStore: profileStore
+            )
+        )
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ZStack {
+                RootTabView(store: store, faceIDLockEnabled: $faceIDLockEnabled)
+                    .disabled(faceIDLockEnabled && !isUnlocked)
+                    .blur(radius: (faceIDLockEnabled && !isUnlocked) ? 14 : 0)
+
+                if faceIDLockEnabled && !isUnlocked {
+                    BiometricLockOverlay(
+                        errorMessage: authErrorMessage,
+                        onUnlock: { Task { await authenticateWithBiometrics() } }
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .task {
+                #if canImport(UIKit)
+                appDelegate.attachStore(store)
+                #endif
+                if faceIDLockEnabled {
+                    isUnlocked = false
+                    await authenticateWithBiometrics()
+                }
+                if store.activeServer != nil {
+                    await store.handleForegroundResume()
+                    store.startEventStream()
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                switch newPhase {
+                case .active:
+                    Task {
+                        if faceIDLockEnabled && !isUnlocked {
+                            await authenticateWithBiometrics()
+                        }
+                        await store.handleForegroundResume()
+                        store.startEventStream()
+                    }
+                case .background:
+                    store.stopEventStream()
+                    if faceIDLockEnabled {
+                        isUnlocked = false
+                    }
+                default:
+                    break
+                }
+            }
+            .onOpenURL { url in
+                do {
+                    _ = try store.handleIncomingURL(url)
+                } catch {
+                    incomingURLError = error.localizedDescription
+                }
+            }
+            .sheet(item: $store.pendingIncomingPairingURI) { pairingURI in
+                IncomingPairingConfirmSheet(pairingURI: pairingURI, store: store)
+            }
+            .alert("Invalid Pairing Link", isPresented: Binding(
+                get: { incomingURLError != nil },
+                set: { if !$0 { incomingURLError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(incomingURLError ?? "")
+            }
+        }
+    }
+
+    @MainActor
+    private func authenticateWithBiometrics() async {
+        let context = LAContext()
+        var error: NSError?
+        let reason = "Unlock Looper to access your connected agents and approvals."
+
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            authErrorMessage = error?.localizedDescription ?? "Biometric authentication is unavailable."
+            return
+        }
+
+        do {
+            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            if success {
+                authErrorMessage = nil
+                withAnimation(.easeOut(duration: 0.2)) {
+                    isUnlocked = true
+                }
+            }
+        } catch {
+            authErrorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Primary 4-tab navigation shell (Manager / Workbench / Inbox / Servers).
+struct RootTabView: View {
+    @Bindable var store: LooperStore
+    @Binding var faceIDLockEnabled: Bool
+
+    var body: some View {
+        TabView(selection: $store.selectedTab) {
+            ManagerChatView(store: store)
+                .tabItem {
+                    Label("Manager", systemImage: "sparkles")
+                }
+                .tag(AppTab.managerChat)
+
+            WorkbenchView(store: store)
+                .tabItem {
+                    Label("Workbench", systemImage: "hammer.fill")
+                }
+                .tag(AppTab.workbench)
+
+            InboxView(store: store)
+                .tabItem {
+                    Label("Needs You", systemImage: "tray.full.fill")
+                }
+                .badge(store.inboxBadgeCount)
+                .tag(AppTab.inbox)
+
+            ServersView(store: store, faceIDLockEnabled: $faceIDLockEnabled)
+                .tabItem {
+                    Label("Servers", systemImage: "server.rack")
+                }
+                .tag(AppTab.servers)
+        }
+        .tint(LooperTheme.accent)
+        .safeAreaInset(edge: .top) {
+            if case .reauthRequired(let message) = store.connectionState {
+                ReauthBanner(message: message) {
+                    store.selectedTab = .servers
+                }
+            }
+        }
+    }
+}
+
+private struct ReauthBanner: View {
+    let message: String
+    let onOpenServers: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(LooperTheme.warning)
+            Text(message)
+                .font(.caption)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("Re-pair", action: onOpenServers)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+}
+
+private struct IncomingPairingConfirmSheet: View {
+    let pairingURI: PairingURI
+    @Bindable var store: LooperStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var isPairing: Bool = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(LooperTheme.accent)
+                    .padding(.top, 12)
+
+                Text("Pair Looper Instance?")
+                    .font(.title3.weight(.semibold))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let name = pairingURI.suggestedName {
+                        LabeledContent("Instance", value: name)
+                    }
+                    LabeledContent("Server URL", value: pairingURI.serverURL.absoluteString)
+                        .lineLimit(1)
+                    LabeledContent("Pairing Code", value: pairingURI.code)
+                        .font(.footnote.monospaced())
+                }
+                .padding(14)
+                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(LooperTheme.danger)
+                        .multilineTextAlignment(.center)
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await confirmPairing() }
+                } label: {
+                    Group {
+                        if isPairing {
+                            ProgressView()
+                        } else {
+                            Label("Confirm & Pair", systemImage: "checkmark.circle.fill")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isPairing)
+            }
+            .padding(20)
+            .navigationTitle("Deep-Link Pairing")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        store.pendingIncomingPairingURI = nil
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func confirmPairing() async {
+        isPairing = true
+        errorMessage = nil
+        defer { isPairing = false }
+        do {
+            let deviceName: String
+            let osVersion: String
+            #if canImport(UIKit)
+            deviceName = UIDevice.current.name
+            osVersion = UIDevice.current.systemVersion
+            #else
+            deviceName = "iPhone"
+            osVersion = "17.0"
+            #endif
+            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+            _ = try await store.pairServer(
+                uri: pairingURI,
+                deviceName: deviceName,
+                osVersion: osVersion,
+                appVersion: appVersion
+            )
+            LooperHaptics.success()
+            store.selectedTab = .managerChat
+            dismiss()
+        } catch {
+            LooperHaptics.error()
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct BiometricLockOverlay: View {
+    let errorMessage: String?
+    let onUnlock: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "faceid")
+                .font(.system(size: 52, weight: .light))
+                .foregroundStyle(LooperTheme.accent)
+
+            Text("Looper Locked")
+                .font(.title2.weight(.semibold))
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+
+            Button {
+                onUnlock()
+            } label: {
+                Label("Unlock with Face ID", systemImage: "lock.open.fill")
+                    .font(.headline)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LooperTheme.background.opacity(0.92))
+    }
+}

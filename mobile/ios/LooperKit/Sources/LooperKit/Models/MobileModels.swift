@@ -1,0 +1,861 @@
+import Foundation
+
+// MARK: - V1 Envelope & Errors
+
+/// Standard Looper `/api/v1/` & `/api/mobile/` error body.
+public struct APIErrorDetail: Codable, Sendable, Equatable {
+    public let code: String
+    public let message: String
+    public let field: String?
+
+    public init(code: String, message: String, field: String? = nil) {
+        self.code = code
+        self.message = message
+        self.field = field
+    }
+}
+
+/// Standard Looper response envelope (`status`: `"ok"` | `"error"` | `"needs_confirmation"` | `"pending_operator"`).
+public struct APIEnvelope<T: Decodable & Sendable>: Decodable, Sendable {
+    public let status: String
+    public let result: T?
+    public let error: APIErrorDetail?
+    public let confirmationId: String?
+    public let expiresInSeconds: Int?
+    public let impact: String?
+    public let notes: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case result
+        case error
+        case confirmationId = "confirmation_id"
+        case expiresInSeconds = "expires_in_seconds"
+        case impact
+        case notes
+    }
+}
+
+/// Empty payload for endpoints whose `result` is `{}` or omitted.
+public struct EmptyResult: Codable, Sendable, Equatable {
+    public init() {}
+}
+
+// MARK: - Pairing & Push Token Registration
+
+public struct PairExchangeRequest: Codable, Sendable, Equatable {
+    public let code: String
+    public let deviceName: String
+    public let platform: String
+    public let osVersion: String
+    public let appVersion: String
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case deviceName = "device_name"
+        case platform
+        case osVersion = "os_version"
+        case appVersion = "app_version"
+    }
+
+    public init(
+        code: String,
+        deviceName: String,
+        platform: String = "ios",
+        osVersion: String = "",
+        appVersion: String = ""
+    ) {
+        self.code = code
+        self.deviceName = deviceName
+        self.platform = platform
+        self.osVersion = osVersion
+        self.appVersion = appVersion
+    }
+}
+
+public struct PairExchangeResponse: Codable, Sendable, Equatable {
+    public let deviceId: String
+    public let deviceToken: String
+    public let scope: DeviceScope
+    public let serverVersion: String
+    public let serverName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case deviceToken = "device_token"
+        case scope
+        case serverVersion = "server_version"
+        case serverName = "server_name"
+    }
+
+    public init(
+        deviceId: String,
+        deviceToken: String,
+        scope: DeviceScope = .full,
+        serverVersion: String = "",
+        serverName: String? = nil
+    ) {
+        self.deviceId = deviceId
+        self.deviceToken = deviceToken
+        self.scope = scope
+        self.serverVersion = serverVersion
+        self.serverName = serverName
+    }
+}
+
+public enum PushProvider: String, Codable, Sendable, Equatable {
+    case apns
+    case apnsSandbox = "apns_sandbox"
+    case fcm
+    case none
+}
+
+public struct PushTokenRegistration: Codable, Sendable, Equatable {
+    public let pushProvider: PushProvider
+    public let pushToken: String
+    public let taskId: String?
+    public let liveActivityToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case pushProvider = "push_provider"
+        case pushToken = "push_token"
+        case taskId = "task_id"
+        case liveActivityToken = "live_activity_token"
+    }
+
+    public init(
+        pushProvider: PushProvider,
+        pushToken: String,
+        taskId: String? = nil,
+        liveActivityToken: String? = nil
+    ) {
+        self.pushProvider = pushProvider
+        self.pushToken = pushToken
+        self.taskId = taskId
+        self.liveActivityToken = liveActivityToken
+    }
+}
+
+// MARK: - Bootstrap & Core Domain Models
+
+public struct BootstrapSnapshot: Codable, Sendable, Equatable {
+    public let serverVersion: String
+    public let serverName: String?
+    public let deviceId: String?
+    public let eventSeq: String
+    public let activeTasks: [TaskSummary]
+    public let pendingGates: [GateItem]
+    public let pendingClientRequests: [ClientConfirmRequest]
+    public let unreadAttention: Int
+    public let managersCount: Int
+    public let routingMode: String
+    public let deviceScope: DeviceScope?
+    public let health: ServerHealthSummary?
+
+    enum CodingKeys: String, CodingKey {
+        case serverVersion = "server_version"
+        case serverName = "server_name"
+        case deviceId = "device_id"
+        case eventSeq = "event_seq"
+        case activeTasks = "active_tasks"
+        case pendingGates = "pending_gates"
+        case pendingClientRequests = "pending_client_requests"
+        case unreadAttention = "unread_attention"
+        case managersCount = "managers_count"
+        case routingMode = "routing_mode"
+        case deviceScope = "device_scope"
+        case health
+    }
+
+    public init(
+        serverVersion: String,
+        serverName: String? = nil,
+        deviceId: String? = nil,
+        eventSeq: String,
+        activeTasks: [TaskSummary] = [],
+        pendingGates: [GateItem] = [],
+        pendingClientRequests: [ClientConfirmRequest] = [],
+        unreadAttention: Int = 0,
+        managersCount: Int = 1,
+        routingMode: String = "global",
+        deviceScope: DeviceScope? = nil,
+        health: ServerHealthSummary? = nil
+    ) {
+        self.serverVersion = serverVersion
+        self.serverName = serverName
+        self.deviceId = deviceId
+        self.eventSeq = eventSeq
+        self.activeTasks = activeTasks
+        self.pendingGates = pendingGates
+        self.pendingClientRequests = pendingClientRequests
+        self.unreadAttention = unreadAttention
+        self.managersCount = managersCount
+        self.routingMode = routingMode
+        self.deviceScope = deviceScope
+        self.health = health
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverVersion = try container.decodeIfPresent(String.self, forKey: .serverVersion) ?? ""
+        self.serverName = try container.decodeIfPresent(String.self, forKey: .serverName)
+        self.deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId)
+        self.eventSeq = try container.decodeIfPresent(String.self, forKey: .eventSeq) ?? ""
+        self.activeTasks = try container.decodeIfPresent([TaskSummary].self, forKey: .activeTasks) ?? []
+        self.pendingGates = try container.decodeIfPresent([GateItem].self, forKey: .pendingGates) ?? []
+        self.pendingClientRequests = try container.decodeIfPresent([ClientConfirmRequest].self, forKey: .pendingClientRequests) ?? []
+        self.unreadAttention = try container.decodeIfPresent(Int.self, forKey: .unreadAttention) ?? 0
+        self.managersCount = try container.decodeIfPresent(Int.self, forKey: .managersCount) ?? 1
+        self.routingMode = try container.decodeIfPresent(String.self, forKey: .routingMode) ?? "default"
+        self.deviceScope = try container.decodeIfPresent(DeviceScope.self, forKey: .deviceScope)
+        self.health = try container.decodeIfPresent(ServerHealthSummary.self, forKey: .health)
+    }
+
+    public var totalInboxCount: Int {
+        pendingGates.count + pendingClientRequests.count + costHoldTasks.count
+    }
+
+    public var costHoldTasks: [TaskSummary] {
+        activeTasks.filter { $0.hasCostHold }
+    }
+}
+
+public struct TaskStepSummary: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let stepKey: String?
+    public let kind: String
+    public let status: String
+    public let instruction: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case stepKey = "step_key"
+        case kind
+        case status
+        case instruction
+    }
+
+    public init(
+        id: String,
+        stepKey: String? = nil,
+        kind: String = "work",
+        status: String,
+        instruction: String? = nil
+    ) {
+        self.id = id
+        self.stepKey = stepKey
+        self.kind = kind
+        self.status = status
+        self.instruction = instruction
+    }
+}
+
+/// Task summary matching `tasks.page` / `BootstrapSnapshot.active_tasks`.
+public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { taskId }
+
+    public let taskId: String
+    public let name: String
+    public let status: String
+    public let group: String
+    public let phase: String?
+    public let projectName: String?
+    public let managerId: String?
+    public let managerName: String?
+    public let requirement: String?
+    public let resultSummary: String?
+    public let latestProgress: String?
+    public let completedSteps: Int?
+    public let totalSteps: Int?
+    public let costUsd: Double?
+    public let hasCostHold: Bool
+    public let createdAt: String?
+    public let updatedAt: String?
+    public let steps: [TaskStepSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case name
+        case status
+        case group
+        case phase
+        case projectName = "project_name"
+        case managerId = "manager_id"
+        case managerName = "manager_name"
+        case requirement
+        case resultSummary = "result_summary"
+        case latestProgress = "latest_progress"
+        case completedSteps = "completed_steps"
+        case totalSteps = "total_steps"
+        case costUsd = "cost_usd"
+        case hasCostHold = "has_cost_hold"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case steps
+    }
+
+    public init(
+        taskId: String,
+        name: String,
+        status: String,
+        group: String = "in_progress",
+        phase: String? = nil,
+        projectName: String? = nil,
+        managerId: String? = nil,
+        managerName: String? = nil,
+        requirement: String? = nil,
+        resultSummary: String? = nil,
+        latestProgress: String? = nil,
+        completedSteps: Int? = nil,
+        totalSteps: Int? = nil,
+        costUsd: Double? = nil,
+        hasCostHold: Bool = false,
+        createdAt: String? = nil,
+        updatedAt: String? = nil,
+        steps: [TaskStepSummary] = []
+    ) {
+        self.taskId = taskId
+        self.name = name
+        self.status = status
+        self.group = group
+        self.phase = phase
+        self.projectName = projectName
+        self.managerId = managerId
+        self.managerName = managerName
+        self.requirement = requirement
+        self.resultSummary = resultSummary
+        self.latestProgress = latestProgress
+        self.completedSteps = completedSteps
+        self.totalSteps = totalSteps
+        self.costUsd = costUsd
+        self.hasCostHold = hasCostHold
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.steps = steps
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try container.decode(String.self, forKey: .taskId)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? taskId
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "running"
+        self.group = try container.decodeIfPresent(String.self, forKey: .group) ?? "in_progress"
+        self.phase = try container.decodeIfPresent(String.self, forKey: .phase)
+        self.projectName = try container.decodeIfPresent(String.self, forKey: .projectName)
+        self.managerId = try container.decodeIfPresent(String.self, forKey: .managerId)
+        self.managerName = try container.decodeIfPresent(String.self, forKey: .managerName)
+        self.requirement = try container.decodeIfPresent(String.self, forKey: .requirement)
+        self.resultSummary = try container.decodeIfPresent(String.self, forKey: .resultSummary)
+        self.latestProgress = try container.decodeIfPresent(String.self, forKey: .latestProgress)
+        self.completedSteps = try container.decodeIfPresent(Int.self, forKey: .completedSteps)
+        self.totalSteps = try container.decodeIfPresent(Int.self, forKey: .totalSteps)
+        self.costUsd = try container.decodeIfPresent(Double.self, forKey: .costUsd)
+        self.hasCostHold = try container.decodeIfPresent(Bool.self, forKey: .hasCostHold) ?? (status == "cost_hold")
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+        self.steps = try container.decodeIfPresent([TaskStepSummary].self, forKey: .steps) ?? []
+    }
+
+    public var progressFraction: Double? {
+        if let completed = completedSteps, let total = totalSteps, total > 0 {
+            return min(max(Double(completed) / Double(total), 0), 1)
+        }
+        guard !steps.isEmpty else { return nil }
+        let done = steps.filter { $0.status == "completed" || $0.status == "accepted" || $0.status == "skipped" }.count
+        return Double(done) / Double(steps.count)
+    }
+}
+
+public struct GateAgendaItem: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let question: String
+    public let status: String
+    public let answer: String?
+    public let options: [String]
+
+    public init(
+        id: String,
+        question: String,
+        status: String = "open",
+        answer: String? = nil,
+        options: [String] = []
+    ) {
+        self.id = id
+        self.question = question
+        self.status = status
+        self.answer = answer
+        self.options = options
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.question = try container.decode(String.self, forKey: .question)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "open"
+        self.answer = try container.decodeIfPresent(String.self, forKey: .answer)
+        self.options = try container.decodeIfPresent([String].self, forKey: .options) ?? []
+    }
+}
+
+/// Pending user gate matching `looper_gates` & `gate_service.gate_view`.
+public struct GateItem: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let taskId: String
+    public let taskName: String
+    public let step: String
+    public let stepId: String?
+    public let topic: String
+    public let findings: String
+    public let state: String
+    public let waitingOn: String?
+    public let agenda: [GateAgendaItem]
+    public let openedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case taskId = "task_id"
+        case taskName = "task_name"
+        case step
+        case stepId = "step_id"
+        case topic
+        case findings
+        case state
+        case waitingOn = "waiting_on"
+        case agenda
+        case openedAt = "opened_at"
+    }
+
+    public init(
+        id: String? = nil,
+        taskId: String,
+        taskName: String,
+        step: String,
+        stepId: String? = nil,
+        topic: String,
+        findings: String = "",
+        state: String = "waiting",
+        waitingOn: String? = "user",
+        agenda: [GateAgendaItem] = [],
+        openedAt: String? = nil
+    ) {
+        self.id = id ?? "\(taskId):\(step)"
+        self.taskId = taskId
+        self.taskName = taskName
+        self.step = step
+        self.stepId = stepId
+        self.topic = topic
+        self.findings = findings
+        self.state = state
+        self.waitingOn = waitingOn
+        self.agenda = agenda
+        self.openedAt = openedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let taskId = try container.decode(String.self, forKey: .taskId)
+        let step = try container.decode(String.self, forKey: .step)
+        self.taskId = taskId
+        self.step = step
+        self.stepId = try container.decodeIfPresent(String.self, forKey: .stepId)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? "\(taskId):\(step)"
+        self.taskName = try container.decodeIfPresent(String.self, forKey: .taskName) ?? taskId
+        self.topic = try container.decodeIfPresent(String.self, forKey: .topic) ?? step
+        self.findings = try container.decodeIfPresent(String.self, forKey: .findings) ?? ""
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "waiting"
+        self.waitingOn = try container.decodeIfPresent(String.self, forKey: .waitingOn)
+        self.agenda = try container.decodeIfPresent([GateAgendaItem].self, forKey: .agenda) ?? []
+        self.openedAt = try container.decodeIfPresent(String.self, forKey: .openedAt)
+    }
+}
+
+public struct ClientIdentity: Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+/// Pending API client request requiring operator confirmation (`client_requests.list` view).
+public struct ClientConfirmRequest: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { requestId }
+
+    public let requestId: String
+    public let client: ClientIdentity
+    public let operation: String
+    public let state: String
+    public let createdAt: String
+    public let expiresAt: String
+    public let decidedAt: String?
+    public let reason: String?
+    public let shown: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case client
+        case operation
+        case state
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case decidedAt = "decided_at"
+        case reason
+        case shown
+    }
+
+    public init(
+        requestId: String,
+        client: ClientIdentity,
+        operation: String,
+        state: String = "pending",
+        createdAt: String = "",
+        expiresAt: String = "",
+        decidedAt: String? = nil,
+        reason: String? = nil,
+        shown: [String] = []
+    ) {
+        self.requestId = requestId
+        self.client = client
+        self.operation = operation
+        self.state = state
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.decidedAt = decidedAt
+        self.reason = reason
+        self.shown = shown
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestId = try container.decode(String.self, forKey: .requestId)
+        self.client = try container.decodeIfPresent(ClientIdentity.self, forKey: .client)
+            ?? ClientIdentity(id: "unknown", name: "API Client")
+        self.operation = try container.decode(String.self, forKey: .operation)
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "pending"
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
+        self.decidedAt = try container.decodeIfPresent(String.self, forKey: .decidedAt)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.shown = try container.decodeIfPresent([String].self, forKey: .shown) ?? []
+    }
+}
+
+public struct ChatAttachmentUpload: Codable, Sendable, Equatable {
+    public let filename: String
+    public let contentBase64: String
+
+    enum CodingKeys: String, CodingKey {
+        case filename
+        case contentBase64 = "content_base64"
+    }
+
+    public init(filename: String, contentBase64: String) {
+        self.filename = filename
+        self.contentBase64 = contentBase64
+    }
+
+    public init(filename: String, data: Data) {
+        self.filename = filename
+        self.contentBase64 = data.base64EncodedString()
+    }
+}
+
+public enum ChatRole: String, Codable, Sendable, Equatable {
+    case user
+    case assistant
+    case system
+}
+
+/// One message turn in the unified Manager conversation.
+public struct ChatTurnItem: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let role: ChatRole
+    public var content: String
+    public var createdAt: Date
+    public var isStreaming: Bool
+    public var phaseLabel: String?
+    public var activeTool: String?
+    public var canStop: Bool
+    public var attachmentNames: [String]
+
+    public init(
+        id: String = UUID().uuidString,
+        role: ChatRole,
+        content: String,
+        createdAt: Date = Date(),
+        isStreaming: Bool = false,
+        phaseLabel: String? = nil,
+        activeTool: String? = nil,
+        canStop: Bool = false,
+        attachmentNames: [String] = []
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+        self.isStreaming = isStreaming
+        self.phaseLabel = phaseLabel
+        self.activeTool = activeTool
+        self.canStop = canStop
+        self.attachmentNames = attachmentNames
+    }
+}
+
+/// Summary returned by `/api/v1/system/health` or embedded in `/api/mobile/bootstrap`.
+public struct ServerHealthSummary: Codable, Sendable, Equatable {
+    public let status: String
+    public let version: String
+    public let startedAt: String?
+    public let schedulerRunning: Bool
+    public let spendTodayUsd: Double?
+    public let activeDevices: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case version
+        case startedAt = "started_at"
+        case scheduler
+        case schedulerRunning = "scheduler_running"
+        case spendTodayUsd = "spend_today_usd"
+        case activeDevices = "active_devices"
+    }
+
+    private struct SchedulerHealth: Decodable {
+        let running: Bool
+    }
+
+    public init(
+        status: String = "ok",
+        version: String = "",
+        startedAt: String? = nil,
+        schedulerRunning: Bool = true,
+        spendTodayUsd: Double? = nil,
+        activeDevices: Int? = nil
+    ) {
+        self.status = status
+        self.version = version
+        self.startedAt = startedAt
+        self.schedulerRunning = schedulerRunning
+        self.spendTodayUsd = spendTodayUsd
+        self.activeDevices = activeDevices
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "ok"
+        self.version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        self.startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt)
+        if let nested = try? container.decodeIfPresent(SchedulerHealth.self, forKey: .scheduler) {
+            self.schedulerRunning = nested.running
+        } else {
+            self.schedulerRunning = try container.decodeIfPresent(Bool.self, forKey: .schedulerRunning) ?? true
+        }
+        self.spendTodayUsd = try container.decodeIfPresent(Double.self, forKey: .spendTodayUsd)
+        self.activeDevices = try container.decodeIfPresent(Int.self, forKey: .activeDevices)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(status, forKey: .status)
+        try container.encode(version, forKey: .version)
+        try container.encodeIfPresent(startedAt, forKey: .startedAt)
+        try container.encode(schedulerRunning, forKey: .schedulerRunning)
+        try container.encodeIfPresent(spendTodayUsd, forKey: .spendTodayUsd)
+        try container.encodeIfPresent(activeDevices, forKey: .activeDevices)
+    }
+}
+
+// MARK: - Operator Chat & Gate Wire DTOs
+
+public struct ChatSendResponse: Codable, Sendable, Equatable {
+    public let correlationId: String
+
+    enum CodingKeys: String, CodingKey {
+        case correlationId = "correlation_id"
+    }
+
+    public init(correlationId: String) {
+        self.correlationId = correlationId
+    }
+}
+
+public struct GateReplyResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let delivered: String
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case delivered
+    }
+
+    public init(taskId: String, delivered: String) {
+        self.taskId = taskId
+        self.delivered = delivered
+    }
+}
+
+public struct ClientRequestDecisionResponse: Codable, Sendable, Equatable {
+    public let requestId: String
+    public let state: String
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case state
+    }
+
+    public init(requestId: String, state: String) {
+        self.requestId = requestId
+        self.state = state
+    }
+}
+
+public struct ChatHistoryMessage: Codable, Sendable, Equatable {
+    public let messageId: String
+    public let role: String
+    public let content: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case messageId = "message_id"
+        case role
+        case content
+        case createdAt = "created_at"
+    }
+}
+
+public struct ChatHistoryResponse: Codable, Sendable, Equatable {
+    public let messages: [ChatHistoryMessage]
+    public let hasMore: Bool
+    public let nextBefore: String?
+
+    enum CodingKeys: String, CodingKey {
+        case messages
+        case hasMore = "has_more"
+        case nextBefore = "next_before"
+    }
+}
+
+// MARK: - APNs Deep-Link Routing
+
+public enum PushNotificationDestination: Sendable, Equatable, Hashable {
+    case gate(id: String)
+    case clientRequest(id: String)
+    case task(id: String)
+    case costHold(taskId: String)
+    case managerChat
+}
+
+/// Deep-link route parsed from an APNs `userInfo` dictionary.
+/// Supports multi-Looper targeting via `userInfo["looper"]["device_id"]`.
+public struct PushNotificationRoute: Sendable, Equatable, Hashable {
+    public let destination: PushNotificationDestination
+    public let deviceId: String?
+    public let eventKind: String?
+    public let entityId: String?
+
+    public init(
+        destination: PushNotificationDestination,
+        deviceId: String? = nil,
+        eventKind: String? = nil,
+        entityId: String? = nil
+    ) {
+        self.destination = destination
+        self.deviceId = deviceId
+        self.eventKind = eventKind
+        self.entityId = entityId
+    }
+
+    public static func gate(id: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .gate(id: id), deviceId: deviceId, eventKind: "gate_opened", entityId: id)
+    }
+
+    public static func clientRequest(id: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .clientRequest(id: id), deviceId: deviceId, eventKind: "client_confirm", entityId: id)
+    }
+
+    public static func task(id: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .task(id: id), deviceId: deviceId, eventKind: "task_completed", entityId: id)
+    }
+
+    public static func costHold(taskId: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .costHold(taskId: taskId), deviceId: deviceId, eventKind: "cost_hold", entityId: taskId)
+    }
+
+    public static func managerChat(deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .managerChat, deviceId: deviceId)
+    }
+
+    /// Parses APNs `userInfo`, checking `userInfo["looper"]` first and falling back to top-level keys.
+    public static func parse(userInfo: [AnyHashable: Any]) -> PushNotificationRoute? {
+        let payload: [AnyHashable: Any]
+        if let nested = userInfo["looper"] as? [AnyHashable: Any] {
+            payload = nested
+        } else if let nested = userInfo["looper"] as? [String: Any] {
+            payload = Dictionary(uniqueKeysWithValues: nested.map { (AnyHashable($0.key), $0.value) })
+        } else {
+            payload = userInfo
+        }
+
+        guard let rawKind = (payload["event_kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawKind.isEmpty else {
+            return nil
+        }
+
+        let rawDeviceId = (payload["device_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+
+        let rawEntityId = (payload["entity_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entityId = (rawEntityId?.isEmpty == false) ? rawEntityId : nil
+
+        switch rawKind {
+        case "gate_opened":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .gate(id: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        case "client_confirm":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .clientRequest(id: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        case "task_completed":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .task(id: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        case "cost_hold":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .costHold(taskId: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        case "oncall_alert", "test", "manager_message":
+            return PushNotificationRoute(
+                destination: .managerChat,
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        default:
+            return PushNotificationRoute(
+                destination: .managerChat,
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId
+            )
+        }
+    }
+}
