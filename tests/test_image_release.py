@@ -1893,6 +1893,68 @@ def test_fetch_state_follows_container_package_version_pagination() -> None:
     _assert_link_was_credentialed(transport, page)
 
 
+def test_fetch_state_follows_numeric_user_package_version_pagination() -> None:
+    versions = (
+        f"{image_release.API}/users/{image_release.OWNER}/packages/container/"
+        f"{image_release.PACKAGE}/versions?per_page=100"
+    )
+    user_endpoint = f"{image_release.API}/users/{image_release.OWNER}"
+    page2 = f"{image_release.API}/user/5143340/packages/container/{image_release.PACKAGE}/versions?per_page=100&page=2"
+    page3 = f"{image_release.API}/user/5143340/packages/container/{image_release.PACKAGE}/versions?per_page=100&page=3"
+    releases = f"{image_release.API}/repos/{image_release.REPOSITORY}/releases?per_page=100"
+    package = f"{image_release.API}/users/{image_release.OWNER}/packages/container/{image_release.PACKAGE}"
+
+    def respond(_method: str, url: str, _headers: dict[str, str]) -> image_release.HttpResult:
+        if url == package:
+            return _http(200, {"visibility": "public", "repository": {"full_name": image_release.REPOSITORY}})
+        if url == user_endpoint:
+            return _http(200, {"id": 5143340})
+        if url == versions:
+            return _http(200, [_package_version("v2.15.80", DIGEST_A)], _pagination_header(page2))
+        if url == page2:
+            return _http(200, [_package_version("v2.15.79", DIGEST_B)], _pagination_header(page3))
+        if url == page3:
+            return _http(200, [_package_version("v2.15.78", DIGEST_C)])
+        if url == releases:
+            return _http(200, [_release_page("v2.15.80")])
+        return _http(500, {"message": "unexpected url"})
+
+    transport = ScriptedTransport(respond)
+    state = image_release.fetch_state(transport, "token")
+    assert state.error_kind is None
+    assert state.package_missing is False
+    assert {tag.name for tag in state.tags} == {"v2.15.80", "v2.15.79", "v2.15.78"}
+    assert _call_urls(transport).count(user_endpoint) == 1
+    _assert_link_was_credentialed(transport, page2)
+    _assert_link_was_credentialed(transport, page3)
+
+
+def test_fetch_state_refuses_numeric_user_package_pagination_with_wrong_owner_or_package() -> None:
+    versions = (
+        f"{image_release.API}/users/{image_release.OWNER}/packages/container/"
+        f"{image_release.PACKAGE}/versions?per_page=100"
+    )
+    user_endpoint = f"{image_release.API}/users/{image_release.OWNER}"
+    package = f"{image_release.API}/users/{image_release.OWNER}/packages/container/{image_release.PACKAGE}"
+    wrong_owner = f"{image_release.API}/user/9999999/packages/container/{image_release.PACKAGE}/versions?per_page=100&page=2"
+    wrong_pkg = f"{image_release.API}/user/5143340/packages/container/other/versions?per_page=100&page=2"
+
+    for hostile in (wrong_owner, wrong_pkg):
+        def respond(_method: str, url: str, _headers: dict[str, str], target: str = hostile) -> image_release.HttpResult:
+            if url == package:
+                return _http(200, {"visibility": "public", "repository": {"full_name": image_release.REPOSITORY}})
+            if url == user_endpoint:
+                return _http(200, {"id": 5143340})
+            if url == versions:
+                return _http(200, [_package_version("v2.15.80", DIGEST_A)], _pagination_header(target))
+            return _http(500, {"message": "unexpected url"})
+
+        transport = ScriptedTransport(respond)
+        state = image_release.fetch_state(transport, "token")
+        assert state.error_kind == "query"
+        _assert_link_was_not_requested(transport, hostile, state.error_message)
+
+
 def test_fetch_state_pins_the_numeric_repository_id_across_release_pages() -> None:
     releases = f"{image_release.API}/repos/{image_release.REPOSITORY}/releases?per_page=100"
     page = f"{image_release.API}/repositories/123456/releases?per_page=100&page=2"

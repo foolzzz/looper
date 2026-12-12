@@ -401,6 +401,19 @@ def _collection_from_segments(segments: tuple[str, ...]) -> _GitHubCollection | 
             package_name=segments[4],
             tail=segments[5:],
         )
+    if (
+        len(segments) >= 5
+        and segments[0] == "user"
+        and _ascii_repository_id(segments[1])
+        and segments[2] == "packages"
+    ):
+        return _GitHubCollection(
+            "numeric_package",
+            repository_id=segments[1],
+            package_type=segments[3],
+            package_name=segments[4],
+            tail=segments[5:],
+        )
     return None
 
 
@@ -439,15 +452,33 @@ def _same_collection_reason(
 ) -> str | None:
     if candidate.tail != collection.tail:
         return "the link addresses a different collection"
-    if candidate.form == "package" or collection.form == "package":
+    if candidate.form in ("package", "numeric_package") or collection.form in ("package", "numeric_package"):
         if (
-            candidate.form != collection.form
-            or candidate.owner != collection.owner
-            or candidate.package_type != collection.package_type
+            candidate.package_type != collection.package_type
             or candidate.package_name != collection.package_name
         ):
             return "the link addresses a different package"
-        return None
+        if candidate.form == "package" and collection.form == "package":
+            if candidate.owner != collection.owner:
+                return "the link addresses a different package"
+            return None
+        if candidate.form == "numeric_package" and collection.form == "numeric_package":
+            if candidate.repository_id != collection.repository_id:
+                return "the link addresses a different package"
+            return None
+        # GitHub rewrites /users/<owner>/packages/... to /user/<id>/packages/...
+        # on the next page. That numeric user id must match the /users/<owner>
+        # endpoint's id and stays pinned across later pages.
+        if candidate.form == "numeric_package" and collection.form == "package":
+            if pinned_repository_id is None:
+                return "the link addresses a different package because its user id was not resolved"
+            if candidate.repository_id != pinned_repository_id:
+                return (
+                    "the link addresses a different package owner "
+                    f"{candidate.repository_id}, not the named owner {pinned_repository_id}"
+                )
+            return None
+        return "the link addresses a different package"
     if candidate.form == "named" and collection.form == "named":
         if candidate.owner != collection.owner or candidate.repository != collection.repository:
             return "the link addresses a different repository"
@@ -483,7 +514,7 @@ def _pagination_refusal(url: str, collection_url: str, pinned_repository_id: str
 
 def _numeric_repository_id(url: str) -> str | None:
     collection, reason = _parse_github_collection(url)
-    if reason is not None or collection is None or collection.form != "numeric":
+    if reason is not None or collection is None or collection.form not in ("numeric", "numeric_package"):
         return None
     return collection.repository_id
 
@@ -492,6 +523,11 @@ def _repository_endpoint(collection: _GitHubCollection) -> str:
     owner = quote(collection.owner, safe="")
     repository = quote(collection.repository, safe="")
     return f"{API}/repos/{owner}/{repository}"
+
+
+def _user_endpoint(collection: _GitHubCollection) -> str:
+    owner = quote(collection.owner, safe="")
+    return f"{API}/users/{owner}"
 
 
 def _canonical_repository_id(value: object) -> str | None:
@@ -536,6 +572,38 @@ def _resolve_named_repository_id(
     return repository_id
 
 
+def _resolve_named_user_id(
+    transport: Transport,
+    collection: _GitHubCollection,
+    request_headers: Mapping[str, str],
+    link: str,
+) -> str:
+    """Read this user's numeric id from the users endpoint. Never guess it."""
+    identity = collection.owner
+    try:
+        status, _response_headers, payload = _get_json(transport, _user_endpoint(collection), request_headers)
+    except ReleaseFailure as exc:
+        raise ReleaseFailure(
+            exc.kind,
+            f"refusing a pagination link {link!r}: cannot resolve package owner {identity}: {exc}",
+        ) from exc
+    if status != 200:
+        body = json.dumps(payload).encode() if payload is not None else b""
+        kind, message = _error_kind_for_status(status, body)
+        raise ReleaseFailure(
+            kind,
+            f"refusing a pagination link {link!r}: cannot resolve package owner {identity}: {message}",
+        )
+    user_id = _canonical_repository_id(payload.get("id")) if isinstance(payload, dict) else None
+    if user_id is None:
+        raise ReleaseFailure(
+            "query",
+            f"refusing a pagination link {link!r}: cannot resolve package owner {identity}: "
+            "the user endpoint returned no id",
+        )
+    return user_id
+
+
 def _repository_id_for_numeric_page(
     url: str,
     collection_url: str,
@@ -543,7 +611,7 @@ def _repository_id_for_numeric_page(
     transport: Transport,
     request_headers: Mapping[str, str],
 ) -> str | None:
-    """Resolve the named repository before accepting its first numeric page."""
+    """Resolve the named repository or user before accepting its first numeric page."""
     if pinned_repository_id is not None:
         return pinned_repository_id
     candidate, candidate_reason = _parse_github_collection(url)
@@ -552,9 +620,18 @@ def _repository_id_for_numeric_page(
     base, base_reason = _parse_github_collection(collection_url)
     if base_reason is not None or base is None:
         return None
-    if candidate.form != "numeric" or base.form != "named" or candidate.tail != base.tail:
+    if candidate.tail != base.tail:
         return None
-    return _resolve_named_repository_id(transport, base, request_headers, url)
+    if candidate.form == "numeric" and base.form == "named":
+        return _resolve_named_repository_id(transport, base, request_headers, url)
+    if (
+        candidate.form == "numeric_package"
+        and base.form == "package"
+        and candidate.package_type == base.package_type
+        and candidate.package_name == base.package_name
+    ):
+        return _resolve_named_user_id(transport, base, request_headers, url)
+    return None
 
 
 def _next_link(
