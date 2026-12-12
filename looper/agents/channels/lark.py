@@ -85,7 +85,10 @@ from .chat_routing import (
     record_message_route_safe,
     resolve_global_route,
     resolve_message_route,
+    should_attribute_reply,
 )
+from ...db.chat_bindings import latest_chat_route_manager
+from ...db.routing_rules import ReplyAttribution
 from . import lark_content, lark_quote
 from .lark_cli import MESSAGE_GONE_CODES, RECEIVE_EVENT, LarkCliError, LarkCliOutputError, mention
 from .lark_transport import (
@@ -443,6 +446,9 @@ class LarkChannelAdapter(ChannelAdapter):
         self._stop_chat = stop_chat
         self._manager_info_loader: Any = None
         self._all_managers_loader: Any = None
+        self._routing_rules_loader: Any = None
+        self._routing_event_recorder: Any = None
+        self._latest_route_lookup: Any = None
         self._route_lookup: Any = None
         self._gate_lookup: Any = None
         self._router_runner: Any = None
@@ -730,6 +736,14 @@ class LarkChannelAdapter(ChannelAdapter):
         except Exception:
             return False
 
+    def _reply_attribution(self, chat_id: str | None) -> ReplyAttribution:
+        if not chat_id or self._resolve_chat is None:
+            return ReplyAttribution.PREFIX
+        try:
+            return self._resolve_chat(self.channel_id, chat_id).reply_attribution
+        except Exception:
+            return ReplyAttribution.PREFIX
+
     async def _multi_manager_name(self, chat_id: str | None, manager_id: str) -> str | None:
         if not self._is_multi_manager_chat(chat_id):
             return None
@@ -938,9 +952,14 @@ class LarkChannelAdapter(ChannelAdapter):
                 and envelope.message_type in (MessageType.AGENT_REPLY, MessageType.CLARIFICATION_REQUEST)
                 and self._is_multi_manager_chat(resolved.chat_id)):
             receipt_kwargs = {**receipt_kwargs, "return_id": True}
-            manager_name = await self._multi_manager_name(resolved.chat_id, envelope.source.agent_id)
-            if manager_name:
-                text = format_multi_manager_reply(text, manager_name, multi_manager=True)
+            if should_attribute_reply(
+                self._reply_attribution(resolved.chat_id),
+                multi_manager=True,
+                route_layer=envelope.metadata.get("route_layer"),
+            ):
+                manager_name = await self._multi_manager_name(resolved.chat_id, envelope.source.agent_id)
+                if manager_name:
+                    text = format_multi_manager_reply(text, manager_name, multi_manager=True)
 
         in_cards = "card_index" in envelope.metadata.get("answer_delivery", {})
         cards: list[card_actions.Card] = []
@@ -3119,10 +3138,12 @@ class LarkChannelAdapter(ChannelAdapter):
                 ambient_min_conf=decision.ambient_min_conf,
                 ambient_rate_limit=decision.ambient_rate_limit,
                 all_managers_loader=self._all_managers_loader,
+                rules_loader=self._routing_rules_loader,
                 route_lookup=self._route_lookup,
                 gate_lookup=self._gate_lookup,
                 manager_running=self._manager_running,
                 verdict_runner=self._verdict_runner,
+                event_recorder=self._routing_event_recorder,
             )
             if resolved_global.action is RouteOutcomeAction.IGNORE or resolved_global.manager_id is None:
                 if ingress is not None:
@@ -3170,6 +3191,21 @@ class LarkChannelAdapter(ChannelAdapter):
             event["_ignore_reason"] = CatchupIgnoreReason.SILENT_OR_CLOSED
             return None
         active_route = resolved_global or resolved_pool
+        if (active_route is not None
+                and decision is not None
+                and decision.handoff_context_turns > 0
+                and active_route.route_layer is not RouteLayer.STOP_ACTIVE):
+            latest_lookup = self._latest_route_lookup or latest_chat_route_manager
+            try:
+                prev_manager_id = await latest_lookup(self.channel_id, chat_id)
+            except Exception:
+                prev_manager_id = None
+            if prev_manager_id and prev_manager_id != manager_id:
+                metadata["handoff_context"] = {
+                    "previous_manager_id": prev_manager_id,
+                    "turns": decision.handoff_context_turns,
+                    "bot_manager_id": self._manager_id,
+                }
         if active_route is not None and message_id and active_route.route_layer is not RouteLayer.STOP_ACTIVE:
             recorder = self._route_recorder or record_message_route_safe
             thread_key = event.get("thread_id") or event.get("root_id")

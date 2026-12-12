@@ -455,6 +455,7 @@ class Ask:
     stop_notice: str = ""  # session-owned code notice; generic notes are not a routed input grant
     activity: tuple[str, ...] = ()  # keep the same activity when a failed resume retries preparation
     activity_cursor: int | None = None  # commit the read watermark only after a successful reply
+    handoff: str = ""  # bounded same-trust-boundary handoff from previous routed Manager in this chat
 
 
 @dataclass
@@ -1038,6 +1039,8 @@ def reply_envelope(original: MessageEnvelope, text: str, source: AgentAddress, *
         correlation_id=original.correlation_id,
         reply_to=original.message_id,
         metadata={"origin_channel_id": original.metadata.get("origin_channel_id"), **_reply_route(original), **record,
+                  **({"route_layer": original.metadata["route_layer"]}
+                     if isinstance(original.metadata.get("route_layer"), str) else {}),
                   **({gate_commands.SNAPSHOT_TOKEN: snapshot} if snapshot else {}),
                   **({"cards": cards} if cards else {}),
                   **({status_card.EPHEMERAL_CHAT: True} if ephemeral else {})},
@@ -2161,6 +2164,7 @@ class ManagerAgent:
         restricted = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id) is not None
         activity = list(ask.activity) if ask is not None else []
         activity_cursor = None
+        handoff_context_block = ask.handoff if ask is not None else ""
         if restricted and ask is not None and ask.turn is not None and (
                 lanes.manager_lane(ask.turn.origin) is lanes.Lane.BACKGROUND):
             raise _CompletionNotTaken()  # no background model input is on the allowlist
@@ -2276,6 +2280,40 @@ class ManagerAgent:
                     raise
                 except Exception:
                     logger.warning("%s: cannot read group activity", self._log, exc_info=True)
+            handoff_meta = envelope.metadata.get("handoff_context")
+            if (isinstance(handoff_meta, Mapping)
+                    and turn.origin is TurnOrigin.USER
+                    and _stored_chat(origin)
+                    and origin.get("channel_id")
+                    and origin.get("chat")):
+                from .. import turn_context as _turn_context
+                from ..channels.chat_routing import load_cross_manager_handoff
+
+                h_turns = int(handoff_meta.get("turns") or 0)
+                prev_mid = str(handoff_meta.get("previous_manager_id") or "")
+                bot_mid = str(handoff_meta.get("bot_manager_id") or "manager")
+                if h_turns > 0 and prev_mid and prev_mid != self.agent_id:
+                    if session.scope is not None:
+                        is_op_turn = session.scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR
+                    else:
+                        is_op_turn = turn.speaker is _turn_context.SpeakerKind.OPERATOR
+                    try:
+                        handoff_context_block = await token.step(
+                            "cross_manager_handoff",
+                            load_cross_manager_handoff(
+                                channel_id=str(origin["channel_id"]),
+                                chat_id=str(origin["chat"]),
+                                previous_manager_id=prev_mid,
+                                bot_manager_id=bot_mid,
+                                is_operator=is_op_turn,
+                                max_turns=h_turns,
+                            ),
+                        )
+                    except TurnStopped:
+                        raise
+                    except Exception:
+                        logger.warning("%s: cannot load cross-manager handoff context", self._log, exc_info=True)
+                        handoff_context_block = ""
             await token.keep("persist_user_message", self._persist_user(envelope, text), 10)
             await token.step("status_thinking", self._send_status(envelope, "thinking", phase=True, activity="thinking"))
             # Read after the status, in the message's turn: in order, stoppable, and again on restart replay.
@@ -2307,7 +2345,7 @@ class ManagerAgent:
                        if self.ops is not None and not self._mid_turn.native_started(token) else "")
             ask = Ask(text, "\n".join(part for part in (waiting, gate.note, stopped_note, side_note) if part), turn,
                       quoted=quoted, stop_notice=stopped_note, activity=tuple(activity),
-                      activity_cursor=activity_cursor)
+                      activity_cursor=activity_cursor, handoff=handoff_context_block)
         else:
             await token.keep("resident_settlement", self._settle_native_inputs(token), 60)
         if restricted:
@@ -2511,7 +2549,8 @@ class ManagerAgent:
                 ask.message, ask.note, channel=channel_line(envelope), envelope=envelope,
                 attachments=[*attachments, *(ask.quoted.attachments if ask.quoted else ())],
                 quoted=ask.quoted.quotes if ask.quoted else (), image_input=launch.runtime.image_input,
-                sections=state is None, turn=ask.turn, persona_scope=persona_scope, activity=activity))
+                sections=state is None, turn=ask.turn, persona_scope=persona_scope, activity=activity,
+                handoff=handoff_context_block))
         return Prepared(
             envelope=envelope, turn=ask.turn, message=ask.message, note=ask.note, retried=ask.retried, system_prompt=system_prompt,
             launch=launch, prompt_file=prompt_file, signature=signature, switch=switch, turn_text=turn_text,
@@ -3379,7 +3418,8 @@ class ManagerAgent:
         ask = Ask(message, note, ops_turn, retried, quoted)
         if retried and token.prepared_ask is not None:
             ask = replace(ask, activity=token.prepared_ask.activity,
-                          activity_cursor=token.prepared_ask.activity_cursor)
+                          activity_cursor=token.prepared_ask.activity_cursor,
+                          handoff=token.prepared_ask.handoff)
         prepared = await self._prepare_turn(token, context_envelope, ask=ask)
         return await self._run_prepared(token, prepared)
 
@@ -4463,7 +4503,8 @@ class ManagerAgent:
                                   image_input: ImageInput = ImageInput.NONE, sections: bool = True,
                                   turn: Turn | None = None,
                                   persona_scope: manager_persona_context.Scope | None = None,
-                                  activity: Sequence[str] = ()) -> str:
+                                  activity: Sequence[str] = (),
+                                  handoff: str = "") -> str:
         scope = self._session_now().scope
         policy = session_visibility.for_session(self._session_now().route, manager_id=self.agent_id)
         if scope is not None and scope.resolved.audience is chat_scopes.ScopeAudience.OPERATOR:
@@ -4492,6 +4533,8 @@ class ManagerAgent:
                       if fence and envelope is not None and channel == channel_line(envelope) else channel, ""]
         if activity:
             parts += [*activity, ""]
+        if handoff and allowed(SessionInput.MESSAGE):
+            parts += [handoff, ""]
         if not allowed(SessionInput.MESSAGE):
             user_message = ""
         quoted = quoted if allowed(SessionInput.QUOTES) else ()

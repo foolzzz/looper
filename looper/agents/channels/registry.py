@@ -30,10 +30,13 @@ from .proactive import store_body
 from .chat_routing import (
     ManagerRouteInfo,
     RouteDecision,
+    RoutingRuleInfo,
     RoutingSnapshot,
+    load_active_routing_rules,
     load_all_manager_route_infos,
     load_manager_route_infos,
     load_snapshot,
+    record_routing_event_safe,
 )
 from .lark_inbox import CatchupDropReason, CatchupState, UnhandledReason
 from .lark_quote import QuoteRead, QuoteReader, QuoteRef, QuoteUnavailable
@@ -83,6 +86,8 @@ class ChannelRegistry:
         self._manager_info_cache: dict[str, ManagerRouteInfo] | None = None
         self._all_manager_infos_cache: tuple[ManagerRouteInfo, ...] | None = None
         self._manager_info_gen = 0
+        self._routing_rules_cache: tuple[RoutingRuleInfo, ...] | None = None
+        self._routing_rules_gen = 0
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         self._starts: dict[str, ChannelStartState] = {}
         self._retries: dict[str, asyncio.Task[None]] = {}
@@ -223,6 +228,21 @@ class ChannelRegistry:
         self._manager_info_cache = None
         self._all_manager_infos_cache = None
 
+    def invalidate_routing_rules(self) -> None:
+        """Atomically drop cached R2 routing rules after any committed routing_rules mutation."""
+        self._routing_rules_gen += 1
+        self._routing_rules_cache = None
+
+    async def load_routing_rules(self) -> Sequence[RoutingRuleInfo]:
+        gen = self._routing_rules_gen
+        cached = self._routing_rules_cache
+        if cached is not None:
+            return cached
+        loaded = tuple(await load_active_routing_rules())
+        if gen == self._routing_rules_gen:
+            self._routing_rules_cache = loaded
+        return loaded
+
     async def load_all_manager_infos(self) -> Sequence[ManagerRouteInfo]:
         gen = self._manager_info_gen
         cached = self._all_manager_infos_cache
@@ -311,6 +331,8 @@ class ChannelRegistry:
                 adapter._resolve_chat = self.resolve_chat
                 adapter._manager_info_loader = self.load_manager_infos
                 adapter._all_managers_loader = self.load_all_manager_infos
+                adapter._routing_rules_loader = self.load_routing_rules
+                adapter._routing_event_recorder = record_routing_event_safe
                 adapter._router_runner = self.route_with_llm
                 adapter._verdict_runner = self.route_with_verdict
         self._channels[adapter.channel_id] = adapter

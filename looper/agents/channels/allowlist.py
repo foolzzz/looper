@@ -169,6 +169,8 @@ def channel_view(row: Mapping[str, Any]) -> dict[str, Any]:
     return {**row, "bound_chats_only": row.get("bound_chats_only", False),
             "routing_mode": row.get("routing_mode") or "legacy_bot",
             "default_admit_mode": row.get("default_admit_mode") or "mention_only",
+            "reply_attribution": row.get("reply_attribution") or "prefix",
+            "handoff_context_turns": int(row.get("handoff_context_turns") or 0),
             "manager_id": row.get("manager_id"), "manager_name": row.get("manager_name"),
             "builtin": row.get("channel_id") in BUILTIN_CHANNEL_IDS, "start_problem": start_problem(str(row.get("channel_type") or ""),
                                                   config if isinstance(config, Mapping) else {})}
