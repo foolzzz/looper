@@ -1,0 +1,51 @@
+{
+  "runtime": "grok",
+  "launch_path": "cli",
+  "status": "pass",
+  "known_issue": null,
+  "loads_operator_config": false,
+  "home_private": true,
+  "user_mcp_excluded": true,
+  "listable_offline": false,
+  "listable_reason": "not listable offline",
+  "desktop_tools_absent": "not listable offline",
+  "launch_desktop_names": [],
+  "named_tools": [],
+  "denied_tools": [],
+  "platform_tools": [],
+  "sdk_builtin_tools": [],
+  "switch_gated_tools": [],
+  "effective_tools": [],
+  "env": [
+    "GROK_HOME=<root>/grok/<fresh>",
+    "HOME=<root>/grok/<fresh>"
+  ],
+  "default_mcp_servers": [],
+  "configured_mcp_servers": [
+    "inventory_desktop_probe"
+  ],
+  "user_level_standin_loaded": false,
+  "looper_standin_loaded": true,
+  "looper_standin_skipped": false,
+  "argv": [
+    "env",
+    "GROK_HOME=<root>/grok/<fresh>",
+    "HOME=<root>/grok/<fresh>",
+    "bin",
+    "--prompt-file",
+    "/dev/stdin",
+    "--output-format",
+    "streaming-messages-json",
+    "--always-approve",
+    "--trust",
+    "--no-auto-update",
+    "-m",
+    "gpt-5.5",
+    "--effort",
+    "low"
+  ],
+  "cli_probe": {
+    "version": "looper-inventory-probe 1",
+    "exit_code": 0
+  }
+}
