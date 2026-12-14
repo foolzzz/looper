@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .allowlist import SenderAllowlist
-from .chat_routing import ChatResolver
+from .chat_routing import ChatResolver, admits_ambient_sender
 from .lark import LarkChannelAdapter, RejectedListener
 from .lark_bot_settings import stored_config
 from .lark_cli import LarkCliError
@@ -245,10 +245,10 @@ def make_adapter(config: Mapping[str, Any], app_secret: str, *, runtime_root: Pa
                         if adapter._resolve_chat is not None
                         else None
                     )
-                    if (
-                        decision is not None
-                        and decision.admit_mode is AdmitMode.AMBIENT
-                        and event.get("sender_type") not in ("app", "bot")
+                    if admits_ambient_sender(
+                        decision,
+                        event.get("sender_id"),
+                        bot=event.get("sender_type") in ("app", "bot"),
                     ):
                         return True
                     adapter._note_chat_activity(raw_chat)
