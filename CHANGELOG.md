@@ -18,6 +18,33 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.81] - 2026-12-14
+
+### Fixed
+
+- **iOS client & `/api/mobile/bootstrap` runtime reliability**:
+  - Decoded integer `gate_id` values in `GateItem`, buffered SSE frames as raw UTF-8 `Data` before decoding so multi-byte characters never corrupt across 1024-byte chunks, aligned flat `/api/mobile/*` and nested `/api/v1/*` (`details.reason`) error mapping (including distinct `invalid_pairing_code` handling), stopped infinite SSE reconnect loops on HTTP 403, and exposed nested envelope decoding errors directly.
+  - Wired SSE `activity` debounced refresh, automatic stream restart with the updated `lastEventId` after `resync_required`, cross-server session reset and Keychain cleanup on re-pairing/switching, `refreshBootstrap()` concurrency deduplication, and stale writeback/rollback guards.
+  - Completed `/api/mobile/bootstrap` with `device_scope`, user-waiting gate filtering and metadata (`task_name`, `findings`, `agenda`, `waiting_on`), rendered client request summaries (`shown`), task `project_name`/`phase`/`has_cost_hold` (`awaiting_budget`), and real `attention.collect()` totals; aligned iOS Workbench/Inbox error states, on-demand task detail loading, Manager chat history/stop gating/JPEG attachment validation, server health fetching, biometric lock gating, notification categories, and camera permission checks.
+
+### Added
+
+- **iOS direct-first transport, TLS certificate pinning, multi-endpoint routing, and host-offline resilience**:
+  - Extended `ServerProfile` and `ServerEndpoint` with `EndpointKind` (`.directLAN`, `.directPublic`, `.relay`), optional normalized 64-char SHA-256 `pinnedCertSHA256`, and private-LAN plaintext HTTP support (RFC1918, RFC6598 CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`, link-local `fe80::/10`, and `.local` Bonjour hosts) while continuing to reject public plaintext `http://` and preserving backward-compatible JSON decoding.
+  - Upgraded `PairingURI` to support `looper://pair` v1.1 repeatable `alt=` endpoints, `fp=` SHA-256 certificate fingerprints (bound strictly to direct `https://` endpoints without overriding Relay CA verification), and JSON payloads carrying `endpoints`/`alt`/`cert_sha256`/`fp`.
+  - Added zero-dependency `Security` + `CryptoKit` TLS certificate SHA-256 pinning (`PinnedCertSessionDelegate` & `PinnedCertSessionPool`) wired into `LooperAPIClient` and `URLSessionSSETransport` with leaf DER SHA-256 primary matching and SPKI SHA-256 compatibility.
+  - Added `ConnectionManager` and `NWPathMonitorAdapter` for direct-first endpoint probing (800 ms fast/parallel LAN probes on Wi-Fi, skipping `.directLAN` on Cellular 5G, and automatic re-probing on network interface switches while preserving `deviceId`, Keychain token, and SSE `lastEventId`).
+  - Added `LooperAPIError.tunnelOffline(slug:)` and `ConnectionState.hostOffline` handling for Relay `503 tunnel_offline` responses (preserving Keychain tokens, failing over when alternate endpoints exist, and displaying a non-destructive Host Offline banner with one-tap Retry) plus transport status badges, TLS pin summary, and endpoint management/reordering in `ServersView`.
+
+- **Optional zero-config Docker Relay (`looper/relay/`, `deploy/relay/`)**: added the `looper-relay/v1` multiplexed reverse-tunnel protocol, zero-config Docker volume and static YAML state stores, single-port HTTP/1.1 + WebSocket relay server with On-Demand TLS admission (`/_relay/tls-allow`), self-enrollment (`POST /v1/enroll`), zero-buffered SSE streaming and disconnect cancellation, outbound `RelayClient`, `looper relay` CLI subcommands, and a stock Caddy + Looper Docker Compose deployment template.
+
+- **Direct-first remote access, native TLS, Bonjour LAN discovery, optional Relay integration, and Dashboard Remote Access UI**:
+  - Extended `looper/agents/mobile_auth.py` with strict RFC1918/CGNAT/ULA/link-local `is_private_lan_ip()` and `is_mobile_transport_allowed(..., is_tls=..., allow_private_lan_http=...)` while keeping `operator-token` strictly loopback-only (`NOT_LOCAL`).
+  - Added native TLS support to `looper serve` (`--tls-cert`, `--tls-key`, `--tls-self-signed`) in `looper/agents/direct_tls.py` with auto-generated `0600` ECDSA P-256 certificates and leaf DER SHA-256 fingerprint pinning.
+  - Added optional zero-dependency Bonjour `_looper._tcp` LAN advertiser (`looper/agents/bonjour.py`) via `dns-sd` / `avahi-publish-service` with silent degradation.
+  - Added `RemoteAccessController` (`looper/agents/remote_access.py`) and operator-only `/api/v1/remote_access/{status,configure_direct,configure_relay,relay_join}` endpoints (plus `loopercli remote-access` commands) integrating optional `looper.relay.client.RelayClient` hot start/stop and multi-endpoint `looper://pair` QR generation (`mode: both | direct | relay`, `alt=`, `fp=`).
+  - Added the **Remote Access (Direct-First & Optional Relay)** management card and endpoint-mode QR selector to Dashboard **Settings → Mobile Devices**.
+
 ## [2.15.80] - 2026-12-12
 
 ### Fixed

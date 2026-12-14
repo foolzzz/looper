@@ -1,6 +1,0 @@
-### Fixed
-
-- **iOS client & `/api/mobile/bootstrap` runtime reliability**:
-  - Decoded integer `gate_id` values in `GateItem`, buffered SSE frames as raw UTF-8 `Data` before decoding so multi-byte characters never corrupt across 1024-byte chunks, aligned flat `/api/mobile/*` and nested `/api/v1/*` (`details.reason`) error mapping (including distinct `invalid_pairing_code` handling), stopped infinite SSE reconnect loops on HTTP 403, and exposed nested envelope decoding errors directly.
-  - Wired SSE `activity` debounced refresh, automatic stream restart with the updated `lastEventId` after `resync_required`, cross-server session reset and Keychain cleanup on re-pairing/switching, `refreshBootstrap()` concurrency deduplication, and stale writeback/rollback guards.
-  - Completed `/api/mobile/bootstrap` with `device_scope`, user-waiting gate filtering and metadata (`task_name`, `findings`, `agenda`, `waiting_on`), rendered client request summaries (`shown`), task `project_name`/`phase`/`has_cost_hold` (`awaiting_budget`), and real `attention.collect()` totals; aligned iOS Workbench/Inbox error states, on-demand task detail loading, Manager chat history/stop gating/JPEG attachment validation, server health fetching, biometric lock gating, notification categories, and camera permission checks.
