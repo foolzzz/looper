@@ -68,6 +68,7 @@ struct LooperApp: App {
                     }
                 case .background:
                     store.stopEventStream()
+                    store.stopNetworkMonitoring()
                     if faceIDLockEnabled {
                         isUnlocked = false
                     }
@@ -102,9 +103,12 @@ struct LooperApp: App {
     @MainActor
     private func syncIfUnlocked() async {
         guard !isLocked, store.activeServer != nil else { return }
+        store.startNetworkMonitoring()
         await store.handleForegroundResume()
         guard !isLocked, store.activeServer != nil else { return }
-        store.startEventStream()
+        if store.connectionState == .connected {
+            store.startEventStream()
+        }
     }
 
     @MainActor
@@ -171,6 +175,19 @@ struct RootTabView: View {
                 ReauthBanner(message: message) {
                     store.selectedTab = .servers
                 }
+            } else if case .hostOffline(let slug, let message) = store.connectionState {
+                HostOfflineBanner(
+                    slug: slug,
+                    message: message,
+                    isRetrying: store.isRefreshing
+                ) {
+                    Task {
+                        await store.refreshBootstrap()
+                        if store.connectionState == .connected {
+                            store.startEventStream()
+                        }
+                    }
+                }
             }
         }
     }
@@ -224,8 +241,18 @@ private struct IncomingPairingConfirmSheet: View {
                     if let name = pairingURI.suggestedName {
                         LabeledContent("Instance", value: name)
                     }
-                    LabeledContent("Server URL", value: pairingURI.serverURL.absoluteString)
+                    LabeledContent("Primary URL", value: pairingURI.serverURL.absoluteString)
                         .lineLimit(1)
+                    if !pairingURI.alternateURLs.isEmpty {
+                        LabeledContent("Alternates", value: "\(pairingURI.alternateURLs.count) endpoint(s)")
+                    }
+                    if let fpPrefix = pairingURI.endpoints.compactMap(\.fingerprintPrefix).first {
+                        LabeledContent("TLS Pin") {
+                            Label("\(fpPrefix)…", systemImage: "checkmark.shield.fill")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(LooperTheme.success)
+                        }
+                    }
                     LabeledContent("Pairing Code", value: pairingURI.code)
                         .font(.footnote.monospaced())
                 }

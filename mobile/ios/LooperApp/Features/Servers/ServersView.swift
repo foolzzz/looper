@@ -15,7 +15,9 @@ struct ServersView: View {
     @State private var isConfirmingDisconnect: Bool = false
     @State private var pairingError: String?
     @State private var isPairing: Bool = false
-    @State private var newFallbackURLText: String = ""
+    @State private var newEndpointURLText: String = ""
+    @State private var newEndpointKindSelection: EndpointKindSelection = .auto
+    @State private var newEndpointPinText: String = ""
 
     var body: some View {
         NavigationStack {
@@ -43,13 +45,29 @@ struct ServersView: View {
                                                 server.scope == .full ? "Full" : "Read Only",
                                                 color: server.scope == .full ? LooperTheme.success : LooperTheme.warning
                                             )
+                                            if store.activeServerId == server.id {
+                                                TransportBadge(
+                                                    label: store.activeTransportLabel,
+                                                    isPlaintextLAN: store.isUsingPlaintextLAN,
+                                                    isOffline: store.connectionState.isHostOffline
+                                                )
+                                            } else if let primary = server.endpoints.first {
+                                                TransportBadge(
+                                                    label: primary.transportLabel,
+                                                    isPlaintextLAN: primary.isPlaintextLAN
+                                                )
+                                            }
                                         }
-                                        Text(server.baseURL.absoluteString)
+                                        Text(
+                                            store.activeServerId == server.id
+                                                ? (store.activeEndpointURL?.absoluteString ?? server.baseURL.absoluteString)
+                                                : server.baseURL.absoluteString
+                                        )
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
-                                        if !server.alternateURLs.isEmpty {
-                                            Text("\(server.alternateURLs.count) fallback endpoint(s)")
+                                        if server.endpoints.count > 1 {
+                                            Text("\(server.endpoints.count) endpoints configured")
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
                                         }
@@ -90,11 +108,50 @@ struct ServersView: View {
                         LabeledContent("Status") {
                             StatusPill(connectionBadgeText, color: connectionBadgeColor)
                         }
+                        LabeledContent("Transport") {
+                            HStack(spacing: 6) {
+                                TransportBadge(
+                                    label: store.activeTransportLabel,
+                                    isPlaintextLAN: store.isUsingPlaintextLAN,
+                                    isOffline: store.connectionState.isHostOffline
+                                )
+                                Text(store.currentNetworkInterface.displayName)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if store.isUsingPlaintextLAN {
+                            Label(
+                                "Plaintext private LAN HTTP (no TLS). Recommended only on trusted home/VPN networks.",
+                                systemImage: "exclamationmark.shield.fill"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(LooperTheme.warning)
+                        }
+                        if let fpPrefix = store.activePinnedFingerprintPrefix {
+                            LabeledContent("TLS Cert Pin") {
+                                Label("sha256:\(fpPrefix)…", systemImage: "checkmark.shield.fill")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(LooperTheme.success)
+                            }
+                        }
                         if let activeEndpoint = store.activeEndpointURL {
                             LabeledContent(store.isUsingFallbackEndpoint ? "Active (Fallback)" : "Active Endpoint") {
                                 Text(activeEndpoint.host ?? activeEndpoint.absoluteString)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(store.isUsingFallbackEndpoint ? LooperTheme.warning : .secondary)
+                            }
+                        }
+                        if case .hostOffline = store.connectionState {
+                            Button {
+                                Task {
+                                    await store.refreshBootstrap()
+                                    if store.connectionState == .connected {
+                                        store.startEventStream()
+                                    }
+                                }
+                            } label: {
+                                Label("Retry Connection", systemImage: "arrow.clockwise")
                             }
                         }
                         let resolvedHealth = store.serverHealth ?? store.snapshot?.health
@@ -117,53 +174,85 @@ struct ServersView: View {
                     }
 
                     Section {
-                        LabeledContent("Primary") {
-                            Text(active.baseURL.absoluteString)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                        }
-
-                        ForEach(active.alternateURLs, id: \.self) { altURL in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Fallback")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    Text(altURL.absoluteString)
+                        ForEach(active.endpoints) { endpoint in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        TransportBadge(
+                                            label: endpoint.transportLabel,
+                                            isPlaintextLAN: endpoint.isPlaintextLAN
+                                        )
+                                        if store.activeEndpointURL == endpoint.url && store.connectionState == .connected {
+                                            StatusPill("In Use", color: LooperTheme.success)
+                                        }
+                                    }
+                                    Text(endpoint.url.absoluteString)
                                         .font(.caption.monospaced())
                                         .lineLimit(1)
+                                    if let fpPrefix = endpoint.fingerprintPrefix {
+                                        Label("Pin: \(fpPrefix)…", systemImage: "checkmark.shield.fill")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
-                                if store.activeEndpointURL == altURL {
-                                    StatusPill("In Use", color: LooperTheme.warning)
-                                }
                             }
                             .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    store.removeAlternateURL(altURL, from: active.id)
-                                } label: {
-                                    Label("Remove", systemImage: "trash")
+                                if active.endpoints.count > 1 {
+                                    Button(role: .destructive) {
+                                        store.removeEndpoint(url: endpoint.url, from: active.id)
+                                    } label: {
+                                        Label("Remove", systemImage: "trash")
+                                    }
                                 }
                             }
                         }
-
-                        HStack(spacing: 8) {
-                            TextField("https://mac.tailnet.ts.net", text: $newFallbackURLText)
-                                .font(.footnote)
-                                .keyboardType(.URL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button("Add") {
-                                addFallbackEndpoint(to: active.id)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(newFallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .onMove { source, destination in
+                            store.moveEndpoints(fromOffsets: source, toOffset: destination, in: active.id)
                         }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                TextField("https://192.168.1.50:8767 or relay URL", text: $newEndpointURLText)
+                                    .font(.footnote)
+                                    .keyboardType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                Button("Add") {
+                                    addEndpoint(to: active.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+
+                            Picker("Type", selection: $newEndpointKindSelection) {
+                                ForEach(EndpointKindSelection.allCases) { option in
+                                    Text(option.title).tag(option)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            if newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("https://") {
+                                TextField("Optional TLS SHA-256 Pin (64 hex chars)", text: $newEndpointPinText)
+                                    .font(.caption.monospaced())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        }
+                        .padding(.vertical, 2)
                     } header: {
-                        Text("Endpoints & Auto-Failover")
+                        HStack {
+                            Text("Endpoints & Direct-First Routing")
+                            Spacer()
+                            if active.endpoints.count > 1 {
+                                EditButton()
+                                    .font(.caption)
+                                    .textCase(nil)
+                            }
+                        }
                     } footer: {
-                        Text("Looper tries the primary URL first (e.g., Cloudflare Tunnel) and falls back to alternate URLs (e.g., Tailscale or LAN HTTPS) on transport errors.")
+                        Text("On Wi-Fi, Looper probes Direct LAN endpoints first (800 ms) and falls back to Direct HTTPS or Relay. On Cellular, LAN endpoints are skipped automatically.")
                     }
                 }
 
@@ -210,12 +299,13 @@ struct ServersView: View {
                     onSubmitPairingURI: { uri in
                         try await pairFromParsedURIThrowing(uri)
                     },
-                    onSubmitDirectToken: { url, token, name, alternateURLs in
+                    onSubmitDirectToken: { url, token, name, alternateURLs, pinnedCertSHA256 in
                         try await connectDirectTokenThrowing(
                             url: url,
                             token: token,
                             name: name,
-                            alternateURLs: alternateURLs
+                            alternateURLs: alternateURLs,
+                            pinnedCertSHA256: pinnedCertSHA256
                         )
                     }
                 )
@@ -248,6 +338,7 @@ struct ServersView: View {
         switch store.connectionState {
         case .connected: return "connected"
         case .connecting: return "connecting"
+        case .hostOffline: return "host offline"
         case .disconnected: return "disconnected"
         case .reauthRequired: return "revoked"
         case .error: return "error"
@@ -258,6 +349,7 @@ struct ServersView: View {
         switch store.connectionState {
         case .connected: return LooperTheme.success
         case .connecting: return LooperTheme.info
+        case .hostOffline: return LooperTheme.warning
         case .disconnected: return .secondary
         case .reauthRequired, .error: return LooperTheme.danger
         }
@@ -277,15 +369,23 @@ struct ServersView: View {
         Task { await pairFromRawURI(trimmed) }
     }
 
-    private func addFallbackEndpoint(to serverId: UUID) {
-        let trimmed = newFallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func addEndpoint(to serverId: UUID) {
+        let trimmed = newEndpointURLText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed) else {
-            pairingError = "Please enter a valid HTTPS fallback URL."
+            pairingError = "Please enter a valid server URL."
             return
         }
+        let trimmedPin = newEndpointPinText.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try store.addAlternateURL(url, to: serverId)
-            newFallbackURLText = ""
+            let endpoint = try ServerEndpoint(
+                url: url,
+                kind: newEndpointKindSelection.endpointKind,
+                pinnedCertSHA256: trimmedPin.isEmpty ? nil : trimmedPin
+            )
+            try store.addEndpoint(endpoint, to: serverId)
+            newEndpointURLText = ""
+            newEndpointPinText = ""
+            newEndpointKindSelection = .auto
             LooperHaptics.success()
         } catch {
             LooperHaptics.error()
@@ -339,16 +439,45 @@ struct ServersView: View {
         url: URL,
         token: String,
         name: String?,
-        alternateURLs: [URL]
+        alternateURLs: [URL],
+        pinnedCertSHA256: String?
     ) async throws {
         _ = try await store.connectWithDirectToken(
             serverURL: url,
             deviceToken: token,
             suggestedName: name,
-            alternateURLs: alternateURLs
+            alternateURLs: alternateURLs,
+            pinnedCertSHA256: pinnedCertSHA256
         )
         LooperHaptics.success()
         store.selectedTab = .managerChat
+    }
+}
+
+private enum EndpointKindSelection: String, CaseIterable, Identifiable {
+    case auto
+    case directLAN
+    case directPublic
+    case relay
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .directLAN: return "LAN"
+        case .directPublic: return "HTTPS"
+        case .relay: return "Relay"
+        }
+    }
+
+    var endpointKind: EndpointKind? {
+        switch self {
+        case .auto: return nil
+        case .directLAN: return .directLAN
+        case .directPublic: return .directPublic
+        case .relay: return .relay
+        }
     }
 }
 
@@ -361,13 +490,14 @@ private enum ManualPairingMode: String, CaseIterable, Identifiable {
 
 private struct ManualPairingSheet: View {
     let onSubmitPairingURI: (PairingURI) async throws -> Void
-    let onSubmitDirectToken: (URL, String, String?, [URL]) async throws -> Void
+    let onSubmitDirectToken: (URL, String, String?, [URL], String?) async throws -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: ManualPairingMode = .pairingCode
     @State private var rawURI: String = ""
     @State private var serverURLText: String = ""
     @State private var fallbackURLText: String = ""
+    @State private var pinnedCertText: String = ""
     @State private var codeText: String = ""
     @State private var directTokenText: String = ""
     @State private var nameText: String = ""
@@ -411,6 +541,11 @@ private struct ManualPairingSheet: View {
                                         Text(service.suggestedURL?.absoluteString ?? service.domain)
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
+                                        if let fpHint = service.certFingerprintHint {
+                                            Label("TLS fp: \(fpHint.prefix(12))…", systemImage: "checkmark.shield.fill")
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(LooperTheme.success)
+                                        }
                                     }
                                     Spacer()
                                     Image(systemName: "bonjour")
@@ -438,8 +573,8 @@ private struct ManualPairingSheet: View {
                         }
                     }
 
-                    Section("Or Enter Server & 60s Code") {
-                        TextField("https://looper.example.com", text: $serverURLText)
+                    Section {
+                        TextField("https://192.168.1.50:8767 or http://my-mac.local:8767", text: $serverURLText)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -447,18 +582,30 @@ private struct ManualPairingSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .focused($isCodeFocused)
+                        TextField("TLS SHA-256 Fingerprint (Optional)", text: $pinnedCertText)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                         TextField("Instance Name (Optional)", text: $nameText)
+                    } header: {
+                        Text("Or Enter Server & 60s Code (Direct or Relay)")
+                    } footer: {
+                        Text("Direct LAN pairing requires no Relay server. Supports self-signed HTTPS with SHA-256 pin or private LAN HTTP.")
                     }
                 } else {
                     Section {
-                        TextField("https://looper.example.com", text: $serverURLText)
+                        TextField("https://192.168.1.50:8767 or http://my-mac.local:8767", text: $serverURLText)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         SecureField("looper_dev_...", text: $directTokenText)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("Fallback URL (Optional, e.g. Tailscale)", text: $fallbackURLText)
+                        TextField("TLS SHA-256 Fingerprint (Optional)", text: $pinnedCertText)
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Fallback URL (Optional, e.g. Relay or Direct HTTPS)", text: $fallbackURLText)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -466,7 +613,7 @@ private struct ManualPairingSheet: View {
                     } header: {
                         Text("Direct Device Token")
                     } footer: {
-                        Text("Verifies the token via GET /api/mobile/bootstrap and saves it to Keychain. Remote URLs require HTTPS.")
+                        Text("Verifies the token via GET /api/mobile/bootstrap and saves it to Keychain. Public servers require HTTPS; private LAN supports self-signed HTTPS pin or HTTP.")
                     }
                 }
 
@@ -522,7 +669,13 @@ private struct ManualPairingSheet: View {
                         validationError = "Please enter a valid server URL."
                         return
                     }
-                    uri = try PairingURI(serverURL: url, code: codeText, suggestedName: nameText)
+                    let trimmedPin = pinnedCertText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    uri = try PairingURI(
+                        serverURL: url,
+                        code: codeText,
+                        suggestedName: nameText,
+                        pinnedCertSHA256: trimmedPin.isEmpty ? nil : trimmedPin
+                    )
                 }
             } catch {
                 validationError = error.localizedDescription
@@ -573,10 +726,25 @@ private struct ManualPairingSheet: View {
             }
 
             let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPin = pinnedCertText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPin.isEmpty {
+                do {
+                    _ = try ServerEndpoint.normalizeCertSHA256(trimmedPin)
+                } catch {
+                    validationError = error.localizedDescription
+                    return
+                }
+            }
             isSubmitting = true
             defer { isSubmitting = false }
             do {
-                try await onSubmitDirectToken(url, trimmedToken, trimmedName.isEmpty ? nil : trimmedName, alternates)
+                try await onSubmitDirectToken(
+                    url,
+                    trimmedToken,
+                    trimmedName.isEmpty ? nil : trimmedName,
+                    alternates,
+                    trimmedPin.isEmpty ? nil : trimmedPin
+                )
                 dismiss()
             } catch {
                 LooperHaptics.error()

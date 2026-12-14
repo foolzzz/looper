@@ -1,0 +1,8 @@
+### Added
+
+- **iOS direct-first transport, TLS certificate pinning, multi-endpoint routing, and host-offline resilience**:
+  - Extended `ServerProfile` and `ServerEndpoint` with `EndpointKind` (`.directLAN`, `.directPublic`, `.relay`), optional normalized 64-char SHA-256 `pinnedCertSHA256`, and private-LAN plaintext HTTP support (RFC1918, RFC6598 CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`, link-local `fe80::/10`, and `.local` Bonjour hosts) while continuing to reject public plaintext `http://` and preserving backward-compatible JSON decoding.
+  - Upgraded `PairingURI` to support `looper://pair` v1.1 repeatable `alt=` endpoints, `fp=` SHA-256 certificate fingerprints (bound strictly to direct `https://` endpoints without overriding Relay CA verification), and JSON payloads carrying `endpoints`/`alt`/`cert_sha256`/`fp`.
+  - Added zero-dependency `Security` + `CryptoKit` TLS certificate SHA-256 pinning (`PinnedCertSessionDelegate` & `PinnedCertSessionPool`) wired into `LooperAPIClient` and `URLSessionSSETransport` with leaf DER SHA-256 primary matching and SPKI SHA-256 compatibility.
+  - Added `ConnectionManager` and `NWPathMonitorAdapter` for direct-first endpoint probing (800 ms fast/parallel LAN probes on Wi-Fi, skipping `.directLAN` on Cellular 5G, and automatic re-probing on network interface switches while preserving `deviceId`, Keychain token, and SSE `lastEventId`).
+  - Added `LooperAPIError.tunnelOffline(slug:)` and `ConnectionState.hostOffline` handling for Relay `503 tunnel_offline` responses (preserving Keychain tokens, failing over when alternate endpoints exist, and displaying a non-destructive Host Offline banner with one-tap Retry) plus transport status badges, TLS pin summary, and endpoint management/reordering in `ServersView`.

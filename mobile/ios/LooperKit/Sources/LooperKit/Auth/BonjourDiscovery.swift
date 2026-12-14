@@ -42,7 +42,7 @@ public struct DiscoveredLooperService: Identifiable, Sendable, Equatable, Hashab
         guard !resolvedHost.isEmpty else { return nil }
 
         let resolvedPort = port ?? txtRecord["port"].flatMap(Int.init)
-        let scheme = (txtRecord["scheme"]?.lowercased() == "http" && ServerProfile.isLocalDevelopmentHost(resolvedHost))
+        let scheme = (txtRecord["scheme"]?.lowercased() == "http" && ServerProfile.isAllowedPlaintextHost(resolvedHost))
             ? "http"
             : "https"
 
@@ -52,6 +52,12 @@ public struct DiscoveredLooperService: Identifiable, Sendable, Equatable, Hashab
         components.port = resolvedPort
         guard let url = components.url else { return nil }
         return try? ServerProfile.validateAndNormalizeURL(url)
+    }
+
+    /// Optional certificate fingerprint hint advertised via Bonjour TXT `fp` record.
+    public var certFingerprintHint: String? {
+        let raw = txtRecord["fp"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
     }
 }
 
