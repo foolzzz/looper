@@ -1,53 +1,73 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
     <title>Looper Offline</title>
     <style>
+      :root, :root[data-theme="dark"] {
+        --bg: #111114;
+        --card: #18181c;
+        --border: rgba(255, 255, 255, 0.08);
+        --fg: #ebebef;
+        --muted: #9a9aa4;
+        --btn-bg: rgba(255, 255, 255, 0.06);
+        --accent: #7c85e6;
+      }
+      :root[data-theme="light"] {
+        --bg: #f3f3f0;
+        --card: #ffffff;
+        --border: rgba(24, 24, 27, 0.08);
+        --fg: #1c1c20;
+        --muted: #686872;
+        --btn-bg: rgba(24, 24, 27, 0.05);
+        --accent: #4f58c8;
+      }
       * { box-sizing: border-box; }
       html, body {
         margin: 0;
         height: 100%;
-        background: #0b0d12;
-        color: #e7ebf3;
+        background: var(--bg);
+        color: var(--fg);
         font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
         display: flex;
         align-items: center;
         justify-content: center;
+        -webkit-font-smoothing: antialiased;
       }
       .card {
         width: 460px;
         max-width: 92vw;
-        background: #141822;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 12px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
         padding: 24px;
       }
-      h1 { margin: 0 0 8px; font-size: 18px; }
-      p { margin: 0 0 16px; color: #9aa4ba; font-size: 13px; line-height: 1.5; }
+      h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+      p { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.6; }
       .actions { display: flex; gap: 8px; flex-wrap: wrap; }
       button {
         height: 34px;
         padding: 0 14px;
         border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: #1e2433;
-        color: #e7ebf3;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--fg);
         font-size: 13px;
+        font-weight: 500;
         cursor: pointer;
       }
       button.primary {
-        background: #6366f1;
-        border-color: #6366f1;
+        background: var(--accent);
+        border-color: var(--accent);
         color: #fff;
       }
       pre {
         margin-top: 14px;
         padding: 10px;
         border-radius: 8px;
-        background: #0b0d12;
-        color: #9aa4ba;
+        background: var(--bg);
+        color: var(--muted);
         font-size: 11px;
         max-height: 140px;
         overflow: auto;
@@ -73,6 +93,13 @@
     <script>
       const api = window.looperShell;
       const out = document.getElementById("out");
+      function applyState(s) {
+        if (s && (s.resolvedTheme === "light" || s.resolvedTheme === "dark")) {
+          document.documentElement.dataset.theme = s.resolvedTheme;
+        }
+      }
+      api.getState().then(applyState).catch(() => {});
+      api.onStateChanged(applyState);
       document.getElementById("btn-start").addEventListener("click", async () => {
         out.style.display = "block";
         out.textContent = "Starting local looper service…";

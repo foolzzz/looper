@@ -18,6 +18,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Sun,
+  Moon,
+  Monitor,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +30,7 @@ import { ProjectDialog } from "@/components/project-dialog";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
 import { intentsSettingsGet } from "@/lib/api-leads";
+import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useProjects } from "@/lib/use-projects";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { useLedger } from "@/lib/use-ledger";
@@ -142,15 +146,15 @@ export function Sidebar({
       data-collapsed={collapsed ? "true" : undefined}
       className={cn(
         // The whole column scrolls when it is taller than the screen (a phone on its side, Settings open).
-        "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card",
+        "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card shadow-xl",
         "transition-[transform,visibility,width] duration-200 motion-reduce:transition-none",
-        "lg:visible lg:static lg:z-auto lg:translate-x-0",
+        "lg:visible lg:static lg:z-auto lg:translate-x-0 lg:border-r-0 lg:bg-[var(--surface-shell)] lg:shadow-none",
         open ? "visible translate-x-0" : "invisible -translate-x-full",
         collapsed && "lg:w-16 lg:overflow-x-hidden",
         hidden && "hidden lg:hidden",
       )}
     >
-      <div className={cn("flex h-14 shrink-0 items-center gap-2 px-4 border-b border-border", collapsed && "lg:justify-center lg:px-2")}>
+      <div className={cn("flex h-13 shrink-0 items-center gap-2 px-4 border-b border-border/50 lg:border-b-0", collapsed && "lg:justify-center lg:px-2")}>
         <Bot className={cn("h-6 w-6 text-primary", collapsed && "lg:hidden")} />
         <span className={cn("text-lg font-semibold tracking-tight", collapsed && "lg:hidden")}>Looper</span>
         {version && (
@@ -196,7 +200,7 @@ export function Sidebar({
               aria-label={collapsed ? (badgeNote ? `${label}, ${badgeNote}` : label) : undefined}
               aria-current={collapsed && activePage === page ? "page" : undefined}
               className={cn(
-                "flex w-full items-center gap-3 rounded-md px-3 py-2 pointer-coarse:py-3 text-sm font-medium transition-colors",
+                "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors",
                 page === "work" && "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 collapsed && "relative lg:justify-center lg:px-0 lg:py-2.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 activePage === page
@@ -234,11 +238,69 @@ export function Sidebar({
 
       <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
 
-      <div className="shrink-0 space-y-1 border-t border-border px-2 py-3">
+      <div className="shrink-0 space-y-1.5 border-t border-border/60 px-2 py-2.5">
+        <ThemeSwitcher collapsed={collapsed} />
         <SignOut collapsed={collapsed} />
-        <p className={cn("px-2 text-xs text-muted-foreground", collapsed && "lg:hidden")}>Looper Agent System</p>
+        <p className={cn("px-2 text-[11px] text-muted-foreground/80", collapsed && "lg:hidden")}>Looper Agent System</p>
       </div>
     </aside>
+  );
+}
+
+const THEME_OPTIONS: { value: ThemePreference; label: string; icon: React.ElementType }[] = [
+  { value: "light", label: "浅色", icon: Sun },
+  { value: "dark", label: "深色", icon: Moon },
+  { value: "system", label: "自动", icon: Monitor },
+];
+
+function ThemeSwitcher({ collapsed }: { collapsed: boolean }) {
+  const { preference, setPreference } = useThemePreference();
+
+  if (collapsed) {
+    const idx = THEME_OPTIONS.findIndex((opt) => opt.value === preference);
+    const current = THEME_OPTIONS[idx >= 0 ? idx : 1];
+    const next = THEME_OPTIONS[(idx + 1) % THEME_OPTIONS.length];
+    const Icon = current.icon;
+    return (
+      <button
+        type="button"
+        onClick={() => setPreference(next.value)}
+        aria-label={`外观主题：${current.label}，点击切换至${next.label}`}
+        title={`外观：${current.label}（点击切换）`}
+        className="flex h-8 w-full items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <Icon className="h-4 w-4" aria-hidden="true" />
+      </button>
+    );
+  }
+
+  return (
+    <div
+      role="group"
+      aria-label="外观主题"
+      className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted/60 p-0.5"
+    >
+      {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+        const active = preference === value;
+        return (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={active}
+            onClick={() => setPreference(value)}
+            className={cn(
+              "flex h-7 items-center justify-center gap-1 rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              active
+                ? "bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        );
+      })}
+    </div>
   );
 }
 

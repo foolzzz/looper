@@ -344,7 +344,7 @@ looper/agents/
 
 ### 设计令牌与组件
 
-- 颜色、字体和圆角只用 `web/src/index.css` 里 `@theme` 定义的令牌：深色底，`--color-primary` 是靛蓝强调色，字体是 Inter 和 JetBrains Mono。组件里不写一次性的颜色、圆角或间距。
+- 颜色、字体和圆角只用 `web/src/index.css` 里 `@theme` 定义的令牌：默认柔和暖深色（并支持浅色纸张模式与跟随系统切换），外框与侧栏统一铺在 `--surface-shell` 柔和哑光底上，桌面端主工作区以圆角浮层卡片呈现，边框使用低对比度半透明细线，`--color-primary` 是低饱和靛蓝强调色，字体是 Inter 和 JetBrains Mono。组件里不写一次性的颜色、圆角或间距。
 - 先复用 `web/src/components/ui/` 里的基础组件（Badge、Button、Card、Input、Switch），不为某一个页面另起一套视觉语言。
 - 颜色用来表示状态，外加一处主要强调，不用来铺满大块区域。结构靠留白、网格和细边框。不用玻璃拟态、霓虹光晕、重阴影或大面积模糊。
 
