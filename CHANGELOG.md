@@ -18,6 +18,15 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.82] - 2026-12-14
+
+### Added
+
+- **Looper Desktop workstation client (`desktop/`)**: Added an Electron + TypeScript native desktop shell (`Looper.app`) with zero-password local `/api/sign_in_link` cookie sign-in, isolated per-server `persist:looper-<id>` partitions, `looper://pair` Direct-First/Relay pairing with fail-closed DER SHA-256 self-signed certificate pinning, macOS Menu Bar `Tray` live task/attention & provider login pool quota summary, Dock badges and native notifications, `Cmd+Shift+L` / `Option+Space` Quick-Ask global hotkeys, and progressive `Open in Cursor / VS Code / Zed / Terminal / Finder` worktree actions in `web/src/components/task-workspaces.tsx`.
+- **Desktop paired device platforms**: Expanded `mobile_devices.platform` (migration `2670`) to accept `macos`, `windows`, and `linux` alongside `ios` and `android` so paired desktop clients are recorded accurately in Settings → Paired Devices.
+
+- **Provider multi-account login pool, real-time quota observability, and two-tier auto-failover**: OAuth CLI providers (`agy`, `claude-code`, `codex`, `grok`) now support isolated per-account credential vaults under `<runtime_root>/.local/accounts/` (migration `2660`), non-destructive host login import and isolated `looper provider-pool login`, model-free quota polling for `agy >= 1.5.29` (including `1.5.30+` unified slots) and Claude OAuth usage, per-`(account, quota_group)` cooldowns with thundering-herd-safe intra-pool failover across Workers, Reviewers, Planners, and Managers, operator-only `/api/v1/provider_pool/*` APIs, `looper provider-pool` CLI commands, and the `Settings → LLM Providers → Accounts` panel.
+
 ## [2.15.81] - 2026-12-14
 
 ### Fixed
