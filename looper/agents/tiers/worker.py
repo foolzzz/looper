@@ -3941,8 +3941,9 @@ class WorkerPool:
                 error += f": {stderr.strip()[:500]}"
             await recorder.finish(output_text=final_text, result_event=recorded, error=error,
                                   outcome=RunOutcome.RUN_FAILED.value)
-            ctx.last_failure = recorder.failure_signal()
-            ctx.last_record_id = recorder.record_id
+            if getattr(launch, "pool_account", None) is not None and hasattr(recorder, "failure_signal"):
+                ctx.last_failure = recorder.failure_signal()
+                ctx.last_record_id = getattr(recorder, "record_id", None)
             return {"status": "failed", "error": error,
                     "stderr": stderr[:500] if launch.exit_code_reliable and len(attempt_stderr) <= 1 else stderr}
         if return_code != 0 and result_ok:
@@ -3991,8 +3992,9 @@ class WorkerPool:
         ctx.outcome = run_outcome(result_event, outcome, is_verify=is_verify, diagnostics=diagnostics)
         await recorder.finish(output_text=final_text, result_event=recorded, error=error,
                               outcome=ctx.outcome.value)
-        ctx.last_failure = recorder.failure_signal()
-        ctx.last_record_id = recorder.record_id
+        if getattr(launch, "pool_account", None) is not None and hasattr(recorder, "failure_signal"):
+            ctx.last_failure = recorder.failure_signal()
+            ctx.last_record_id = getattr(recorder, "record_id", None)
         if diagnostics.repaired:
             await recorder.annotate({"report_repaired": True})
         return outcome

@@ -29,7 +29,7 @@
     "function:looper/agents/claude_cli.py:permission_args": "5465397e836075d97582e1a8ca77d234585ba2026af9036108b4a7c00ea8f3f9",
     "function:looper/agents/claude_cli.py:system_prompt_args": "af739fafe1bc200e12824395b985e1cec61e1855131246dc8564dd7f7d291a27",
     "function:looper/agents/memory_routing.py:route": "be8579454890412d71865416ad69167a0d3c67bbcb252a1c6cc02c3f79c041d3",
-    "function:looper/agents/runtimes/codex.py:CodexRuntime._command": "6b21682939431db862432ac76be387bd2ded0f5f73c586069d9b4bcf1301bd7a",
+    "function:looper/agents/runtimes/codex.py:CodexRuntime._command": "6686f2c90bf3db56d014091fd4c9d764b7a21e601ce5507ab5e879f17697a023",
     "function:looper/agents/runtimes/codex.py:CodexRuntime.resident_command": "2ee921ed601522282c7288d37eba36b532f2d0bd42ab6433a7e65226b5a385e2",
     "function:looper/agents/runtimes/codex.py:CodexRuntime.run_command": "4a95a4175854d3b63fe955776cf39dd3cee347a19bcd3f2caecf06b721ded3fc",
     "function:looper/agents/system_prompt.py:build_role_prompt": "bb74ae5972f5a03ecfceac36df957cfe2e3eaf02bd7f589cf3f49431807db469",

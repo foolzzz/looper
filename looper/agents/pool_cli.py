@@ -17,8 +17,12 @@ from . import account_pool, pool_quota
 from .runtimes import instructions
 
 
+def _resolve_runtime_root(raw: str | None) -> Path:
+    return Path(raw or ops_config.default_runtime_root()).expanduser().resolve()
+
+
 async def _with_db(args: argparse.Namespace, fn):
-    runtime_root = Path(getattr(args, "runtime_root", None) or ops_config.default_runtime_root()).expanduser().resolve()
+    runtime_root = await asyncio.to_thread(_resolve_runtime_root, getattr(args, "runtime_root", None))
     instructions.configure_runtime_root(runtime_root)
     loaded = ops_config.load(runtime_root=runtime_root)
     dsn = loaded.database_url

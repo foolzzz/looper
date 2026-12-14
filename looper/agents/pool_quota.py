@@ -235,7 +235,7 @@ async def poll_account_usage(
 
     if runtime_type == "agy":
         exe = executable or await _resolve_runtime_executable("agy")
-        if not exe or not os.path.isabs(exe) or not Path(exe).exists():
+        if not exe or not os.path.isabs(exe) or not await asyncio.to_thread(os.path.exists, exe):
             await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="agy executable not found")
             return {"account_id": account_id, "ok": False, "error": "agy executable not found", "windows": []}
         probe_root = root.absolute() / ".local" / "agy" / "usage-probes"
