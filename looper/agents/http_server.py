@@ -1969,6 +1969,7 @@ class AgentHTTPServer:
         from ..db import managers as db_managers
         from ..db import tasks as db_tasks
         from ..db import user_gates as db_user_gates
+        from . import client_requests as client_request_views
 
         active_tasks: list[dict[str, Any]] = []
         try:
@@ -1986,7 +1987,10 @@ class AgentHTTPServer:
                         ),
                         "status": status_val,
                         "group": db_tasks.task_group(status_val).value,
+                        "phase": row.get("phase"),
                         "project_id": row.get("project_id"),
+                        "project_name": row.get("project_name"),
+                        "has_cost_hold": status_val == "awaiting_budget",
                         "created_at": row.get("created_at"),
                     })
         except Exception:
@@ -1996,13 +2000,26 @@ class AgentHTTPServer:
         try:
             gate_rows = await db_user_gates.list_gates(state="open", limit=50)
             for row in gate_rows:
+                if row.get("waiting_for_planner"):
+                    continue
+                task_id = str(row.get("task_id") or "")
                 pending_gates.append({
                     "task_id": row.get("task_id"),
+                    "task_name": db_tasks.task_name(
+                        title=row.get("title"),
+                        goal_id=row.get("goal_id"),
+                        requirement=row.get("requirement"),
+                        task_id=task_id,
+                    ),
+                    "step": row.get("step_key"),
                     "step_id": row.get("step_id"),
                     "step_key": row.get("step_key"),
                     "gate_id": row.get("gate_id"),
                     "topic": row.get("topic") or "",
-                    "waiting_on": row.get("waiting_on") or "",
+                    "findings": row.get("findings") or "",
+                    "agenda": list(row.get("agenda") or []),
+                    "state": row.get("state") or "open",
+                    "waiting_on": "user",
                     "opened_at": row.get("opened_at"),
                 })
         except Exception:
@@ -2014,22 +2031,34 @@ class AgentHTTPServer:
             for row in req_rows:
                 pending_client_requests.append({
                     "request_id": row.get("id"),
+                    "client_id": row.get("client_id") or "",
                     "client_name": row.get("client_name") or "",
                     "operation_id": row.get("operation_id") or "",
+                    "state": row.get("state") or "pending",
                     "created_at": row.get("created_at"),
                     "expires_at": row.get("expires_at"),
+                    "shown": client_request_views.render(row),
                 })
         except Exception:
             logger.debug("mobile bootstrap pending_client_requests unavailable", exc_info=True)
 
-        unread_attention: dict[str, Any] = {"total": 0, "items": []}
+        unread_attention: dict[str, Any] = {"enabled": True, "total": 0, "counts": {}}
         try:
-            summary = await attention.summary()
-            unread_attention = {
-                "enabled": bool(summary.get("enabled", True)),
-                "total": int(summary.get("total", 0)),
-                "counts": summary.get("counts") or {},
-            }
+            is_enabled = await attention.enabled()
+            if is_enabled:
+                summary = await attention.collect(managers=self._managers)
+                counts = {
+                    s["kind"]: int(s.get("count", 0))
+                    for s in (summary.get("sections") or [])
+                    if s.get("state") == "ok" and int(s.get("count", 0)) > 0
+                }
+                unread_attention = {
+                    "enabled": True,
+                    "total": int(summary.get("total", 0)),
+                    "counts": counts,
+                }
+            else:
+                unread_attention = {"enabled": False, "total": 0, "counts": {}}
         except Exception:
             logger.debug("mobile bootstrap attention unavailable", exc_info=True)
 
@@ -2053,6 +2082,7 @@ class AgentHTTPServer:
             "server_version": looper.__version__,
             "server_name": self._mobile_server_name(),
             "device_id": device["device_id"] if device is not None else None,
+            "device_scope": device.get("scope") if device is not None else None,
             "event_seq": self._broadcaster.current_event_id,
             "active_tasks": active_tasks,
             "pending_gates": pending_gates,
