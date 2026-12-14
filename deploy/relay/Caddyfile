@@ -1,0 +1,47 @@
+# Stock Caddy 2 configuration for zero-config Looper Relay.
+# Uses On-Demand TLS with `ask` pointing at the internal relay admission endpoint
+# so Let's Encrypt certificates are issued only for `relay.<domain>` and registered
+# `<slug>.<domain>` tunnels — no DNS provider API key or custom Caddy build required.
+
+{
+	# Optional: set RELAY_ACME_EMAIL in your environment for Let's Encrypt expiry notices.
+	# email {$RELAY_ACME_EMAIL}
+
+	on_demand_tls {
+		ask http://relay:8080/_relay/tls-allow
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+
+	reverse_proxy relay:8080 {
+		# Zero-buffered streaming so SSE (/api/mobile/events) flushes immediately.
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Optional alternative: single wildcard certificate via DNS-01 challenge.
+# Requires a Caddy image compiled with your DNS provider module (e.g. Cloudflare).
+# Replace the `on_demand_tls` and `https://` blocks above with:
+#
+# *.{$RELAY_DOMAIN} {
+# 	tls {
+# 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+# 	}
+# 	reverse_proxy relay:8080 {
+# 		flush_interval -1
+# 		header_up Host {host}
+# 		header_up X-Forwarded-Proto {scheme}
+# 		header_up X-Forwarded-For {remote_host}
+# 		header_up X-Forwarded-Host {host}
+# 	}
+# }
+# ---------------------------------------------------------------------------
