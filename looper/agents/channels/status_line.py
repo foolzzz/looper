@@ -289,6 +289,37 @@ class StatusLines:
             self._retire(correlation_id)
             return True
 
+    async def dismiss(
+        self,
+        correlation_id: str,
+        delete: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> None:
+        """Retire a turn's status line silently, retracting the open status message when possible."""
+        self._finished[correlation_id] = None
+        while len(self._finished) > FINISHED_MAX:
+            self._finished.popitem(last=False)
+        line = self._open.pop(correlation_id, None)
+        if line is None:
+            return
+        self._close(line)
+        if line.trailing is not None:
+            await asyncio.gather(line.trailing, return_exceptions=True)
+        async with line.lock:
+            if line.broken or line.message_id is None:
+                return
+            if delete is not None:
+                try:
+                    await delete(line.chat, line.message_id)
+                    line.broken = True
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "%s: could not retract status message %s; closing in place: %s",
+                        self._channel, line.message_id, exc,
+                    )
+            elapsed = int(self._clock() - line.started)
+            await self._apply(line, f"✅ 完成 · 用时 {elapsed}s · 工具 {line.tools} 次", progress=False)
+
     async def finish(self, correlation_id: str, *, error: str | None = None, stopped: bool = False,
                      send_failed: bool = False) -> None:
         """The message ``correlation_id`` was answered: close its status message (done, stopped, or the error)."""
