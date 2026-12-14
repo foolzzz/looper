@@ -63,15 +63,20 @@ struct ManagerChatView: View {
                     VStack(spacing: 1) {
                         Text(store.activeServer?.name ?? "Looper")
                             .font(.headline)
-                        if let snapshot = store.snapshot {
+                    if let snapshot = store.snapshot {
+                        HStack(spacing: 4) {
                             Text("Manager · \(snapshot.routingMode.capitalized) (\(snapshot.managersCount))")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                        } else if store.activeServer != nil {
-                            Text(connectionSubtitle)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                            Text("· \(store.activeTransportLabel)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(transportSubtitleColor)
                         }
+                    } else if store.activeServer != nil {
+                        Text(connectionSubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(transportSubtitleColor)
+                    }
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -108,10 +113,18 @@ struct ManagerChatView: View {
         }
     }
 
+    private var transportSubtitleColor: Color {
+        if store.connectionState.isHostOffline || store.isUsingPlaintextLAN {
+            return LooperTheme.warning
+        }
+        return .secondary
+    }
+
     private var connectionSubtitle: String {
         switch store.connectionState {
-        case .connected: return "Connected"
+        case .connected: return "Connected · \(store.activeTransportLabel)"
         case .connecting: return "Connecting..."
+        case .hostOffline: return "Host Offline"
         case .disconnected: return "Not connected"
         case .reauthRequired: return "Re-pairing required"
         case .error: return "Connection issue"

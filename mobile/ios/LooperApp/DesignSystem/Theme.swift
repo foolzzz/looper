@@ -87,6 +87,113 @@ struct StatusPill: View {
     }
 }
 
+/// Capsule badge indicating the active or configured transport path
+/// (`Direct LAN`, `LAN HTTP` warning, `Direct HTTPS`, `Relay`, or `Host Offline`).
+struct TransportBadge: View {
+    let label: String
+    let isPlaintextLAN: Bool
+    let isOffline: Bool
+
+    init(label: String, isPlaintextLAN: Bool = false, isOffline: Bool = false) {
+        self.label = label
+        self.isPlaintextLAN = isPlaintextLAN
+        self.isOffline = isOffline
+    }
+
+    private var iconName: String {
+        if isOffline || label == "Host Offline" {
+            return "desktopcomputer.trianglebadge.exclamationmark"
+        }
+        if isPlaintextLAN || label == "LAN HTTP" {
+            return "exclamationmark.shield.fill"
+        }
+        switch label {
+        case "Direct LAN":
+            return "wifi"
+        case "Direct HTTPS":
+            return "lock.fill"
+        case "Relay":
+            return "arrow.triangle.branch"
+        default:
+            return "network"
+        }
+    }
+
+    private var color: Color {
+        if isOffline || label == "Host Offline" {
+            return LooperTheme.warning
+        }
+        if isPlaintextLAN || label == "LAN HTTP" {
+            return LooperTheme.warning
+        }
+        switch label {
+        case "Direct LAN":
+            return LooperTheme.success
+        case "Direct HTTPS":
+            return LooperTheme.info
+        case "Relay":
+            return LooperTheme.accent
+        default:
+            return .secondary
+        }
+    }
+
+    var body: some View {
+        Label(label, systemImage: iconName)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+/// Non-destructive banner displayed when Relay reports `503 tunnel_offline` and no direct
+/// endpoint is reachable. Preserves device pairing and offers a one-tap retry action.
+struct HostOfflineBanner: View {
+    let slug: String?
+    let message: String
+    let isRetrying: Bool
+    let onRetry: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
+                .foregroundStyle(LooperTheme.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(slug.map { "Host '\($0)' Offline" } ?? "Host Offline")
+                    .font(.caption.weight(.semibold))
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button {
+                onRetry()
+            } label: {
+                if isRetrying {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Text("Retry")
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(LooperTheme.warning)
+            .controlSize(.mini)
+            .disabled(isRetrying)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+}
+
 /// Subtle haptic feedback helper for thumb-zone actions and streaming completions.
 @MainActor
 enum LooperHaptics {
