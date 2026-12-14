@@ -204,9 +204,9 @@ export function WorkMessageRow({ message }: { message: WorkPaneMessage }) {
   return (
     <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
       className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
-      <div className={cn("min-w-0 max-w-[85%] rounded-lg px-4 py-2.5 text-sm [overflow-wrap:anywhere]",
-        message.role === "user" ? "border border-border bg-card text-card-foreground"
-          : known ? "bg-muted text-foreground" : "text-muted-foreground")}>
+      <div className={cn("min-w-0 max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed [overflow-wrap:anywhere]",
+        message.role === "user" ? "border border-border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+          : known ? "bg-muted/55 text-foreground" : "text-muted-foreground")}>
         {message.role === "assistant" ? <Markdown>{message.content}</Markdown>
           : <p className="whitespace-pre-wrap">{message.content}</p>}
         {message.steerState && (
@@ -358,7 +358,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
           const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
           return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
             {dividerBefore === key && <WorkSinceAway />}
-            <details className="rounded border border-border text-xs text-muted-foreground">
+            <details className="rounded-lg border border-border/60 bg-card/40 text-xs text-muted-foreground transition-colors hover:bg-accent/60">
               <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
                 {entry.latest.summary || "活动事件"} · {formatWhen(entry.latest.created_at)} · 共 {entry.shown.length} 条
               </summary>
@@ -372,8 +372,8 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         if (row.source === "tool") return <Fragment key={row.key}>
           {dividerBefore === row.key && <WorkSinceAway />}
           <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
-            className={cn("shrink-0 rounded-lg border text-xs",
-              row.isError ? "border-destructive/50 bg-destructive/5" : "border-border")}>
+            className={cn("shrink-0 rounded-lg border text-xs transition-colors",
+              row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/60 bg-card/40 hover:bg-accent/50")}>
           <summary className={cn("min-h-11 cursor-pointer break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring",
             row.isError && "font-medium text-destructive")}>
             工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}
@@ -404,7 +404,7 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
                   <code key={command} className="mt-2 block whitespace-pre-wrap rounded bg-muted px-2 py-1 font-mono [overflow-wrap:anywhere]">{command}</code>
                 ))}
               </div>
-            ) : <details className="rounded border border-border text-xs text-muted-foreground">
+            ) : <details className="rounded-lg border border-border/60 bg-card/40 text-xs text-muted-foreground transition-colors hover:bg-accent/50">
                 <summary className="min-h-11 cursor-pointer px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring">任务事件</summary>
                 <p className="px-3 pb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{row.kind} · {row.text}</p>
                 {row.code?.map((command) => (
@@ -412,10 +412,10 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
                 ))}
               </details>
               : row.source === "activity" ? <details open={row.activity.kind === "error" || undefined}
-                  className={cn("rounded border text-xs",
+                  className={cn("rounded-lg border text-xs transition-colors",
                     row.activity.kind === "error"
-                      ? "border-destructive/50 bg-destructive/5 text-destructive"
-                      : "border-border text-muted-foreground")}>
+                      ? "border-destructive/40 bg-destructive/5 text-destructive"
+                      : "border-border/60 bg-card/40 text-muted-foreground hover:bg-accent/50")}>
                   <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
                     {row.activity.summary || "活动事件"} · {formatWhen(row.activity.created_at)}
                   </summary>

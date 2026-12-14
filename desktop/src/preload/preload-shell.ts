@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer } from "electron";
 
 export interface ShellStatePayload {
+  resolvedTheme: "dark" | "light";
+  themePreference: "dark" | "light" | "system";
   activeServer: {
     id: string;
     kind: "local" | "remote";

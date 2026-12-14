@@ -23,4 +23,6 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     appId?: string,
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("looper-desktop:open-path", dirPath, appId),
+  setTheme: (preference: "dark" | "light" | "system"): Promise<void> =>
+    ipcRenderer.invoke("looper-desktop:set-theme", preference),
 });
