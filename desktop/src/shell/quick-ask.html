@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Quick Ask Looper</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: rgba(15, 18, 26, 0.96);
+        color: #e7ebf3;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+        border-radius: 12px;
+        overflow: hidden;
+      }
+      .wrap {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        padding: 14px 16px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 12px;
+        gap: 10px;
+      }
+      .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        color: #9aa4ba;
+      }
+      textarea {
+        flex: 1;
+        width: 100%;
+        resize: none;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #0b0d12;
+        color: #f8fafc;
+        padding: 10px 12px;
+        font-size: 14px;
+        font-family: inherit;
+        outline: none;
+      }
+      textarea:focus { border-color: #6366f1; }
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 11px;
+        color: #8c96ab;
+      }
+      .actions { display: flex; gap: 8px; }
+      button {
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #1a2030;
+        color: #e7ebf3;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #6366f1;
+        border-color: #6366f1;
+        color: #fff;
+      }
+      .status { color: #9aa4ba; min-height: 16px; }
+      .status.error { color: #f87171; }
+      .status.ok { color: #4ade80; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <div class="header">
+        <span id="target-label">Quick Ask → Manager</span>
+        <span>Esc to close · ↵ Send · ⌘↵ Send & Open</span>
+      </div>
+      <textarea id="prompt" placeholder="Ask Looper Manager to check a PR, start a task, or inspect alerts…" autofocus></textarea>
+      <div class="footer">
+        <span id="status" class="status"></span>
+        <div class="actions">
+          <button id="btn-cancel" type="button">Cancel</button>
+          <button id="btn-send" class="primary" type="button">Send</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      const api = window.looperShell;
+      const input = document.getElementById("prompt");
+      const statusEl = document.getElementById("status");
+      const labelEl = document.getElementById("target-label");
+
+      api.getState().then((s) => {
+        if (s && s.activeServer) {
+          labelEl.textContent = `Quick Ask → ${s.activeServer.name} Manager`;
+        }
+      }).catch(() => {});
+
+      async function send(openAfter) {
+        const text = input.value.trim();
+        if (!text) return;
+        statusEl.className = "status";
+        statusEl.textContent = "Sending…";
+        const res = await api.submitQuickAsk(text, openAfter);
+        if (res.ok) {
+          input.value = "";
+          statusEl.className = "status ok";
+          statusEl.textContent = "Sent to Manager";
+          setTimeout(() => api.closeQuickAsk(), 250);
+        } else {
+          statusEl.className = "status error";
+          statusEl.textContent = res.error || "Failed to send";
+        }
+      }
+
+      document.getElementById("btn-send").addEventListener("click", () => send(true));
+      document.getElementById("btn-cancel").addEventListener("click", () => api.closeQuickAsk());
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          api.closeQuickAsk();
+        } else if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          send(e.metaKey || e.ctrlKey);
+        }
+      });
+    </script>
+  </body>
+</html>

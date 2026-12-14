@@ -189,3 +189,70 @@ describe("TaskWorkspaceField", () => {
     }
   });
 });
+
+describe("Looper Desktop local worktree opener", () => {
+  it("renders Open in button only when attached to local server inside Looper Desktop", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const openPath = vi.fn(async () => ({ ok: true }));
+    window.looperDesktop = {
+      isDesktop: true,
+      getContext: async () => ({
+        isDesktop: true,
+        isLocalServer: true,
+        serverId: "local",
+        serverName: "Local Looper",
+      }),
+      listApps: async () => [
+        { id: "cursor", label: "Cursor" },
+        { id: "terminal", label: "Terminal" },
+      ],
+      openPath,
+    };
+
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<TaskWorkspaces task={task("attention")} onChanged={() => {}} />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const btn = container.querySelector('button[aria-label="Open worktree of step s2 in Cursor"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      await act(async () => {
+        btn!.click();
+      });
+      expect(openPath).toHaveBeenCalledWith("/rt/worktrees/t1/s2-2", "cursor");
+
+      // Switch to remote server: opener buttons must not render.
+      window.looperDesktop = {
+        isDesktop: true,
+        getContext: async () => ({
+          isDesktop: true,
+          isLocalServer: false,
+          serverId: "srv-remote",
+          serverName: "Remote",
+        }),
+        listApps: async () => [],
+        openPath,
+      };
+      const container2 = document.createElement("div");
+      const root2 = createRoot(container2);
+      try {
+        await act(async () => {
+          root2.render(<TaskWorkspaces task={task("attention")} onChanged={() => {}} />);
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(container2.querySelector('button[aria-label^="Open worktree"]')).toBeNull();
+      } finally {
+        act(() => root2.unmount());
+      }
+    } finally {
+      act(() => root.unmount());
+      delete window.looperDesktop;
+    }
+  });
+});

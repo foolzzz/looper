@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Looper Offline</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: #0b0d12;
+        color: #e7ebf3;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .card {
+        width: 460px;
+        max-width: 92vw;
+        background: #141822;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 12px;
+        padding: 24px;
+      }
+      h1 { margin: 0 0 8px; font-size: 18px; }
+      p { margin: 0 0 16px; color: #9aa4ba; font-size: 13px; line-height: 1.5; }
+      .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+      button {
+        height: 34px;
+        padding: 0 14px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #1e2433;
+        color: #e7ebf3;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: #6366f1;
+        border-color: #6366f1;
+        color: #fff;
+      }
+      pre {
+        margin-top: 14px;
+        padding: 10px;
+        border-radius: 8px;
+        background: #0b0d12;
+        color: #9aa4ba;
+        font-size: 11px;
+        max-height: 140px;
+        overflow: auto;
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Local Looper Service Is Offline</h1>
+      <p>
+        Looper Desktop could not reach the local server. Start the local service below,
+        inspect <code>serve.log</code>, or switch to a remote server in the top bar.
+        Auto-retrying every 3 seconds…
+      </p>
+      <div class="actions">
+        <button id="btn-start" class="primary" type="button">Start Local Looper Service</button>
+        <button id="btn-retry" type="button">Retry Now</button>
+        <button id="btn-log" type="button">Open serve.log</button>
+      </div>
+      <pre id="out"></pre>
+    </div>
+    <script>
+      const api = window.looperShell;
+      const out = document.getElementById("out");
+      document.getElementById("btn-start").addEventListener("click", async () => {
+        out.style.display = "block";
+        out.textContent = "Starting local looper service…";
+        const res = await api.startLocalService();
+        out.textContent = res.ok
+          ? (res.stdout || "Service started. Connecting…")
+          : (res.stderr || res.stdout || "Failed to start service");
+        if (res.ok) {
+          setTimeout(() => api.retryLocalAttach(), 1000);
+        }
+      });
+      document.getElementById("btn-retry").addEventListener("click", () => api.retryLocalAttach());
+      document.getElementById("btn-log").addEventListener("click", () => api.openServeLog());
+    </script>
+  </body>
+</html>

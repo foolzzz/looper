@@ -6022,7 +6022,7 @@ export type MobilePushEventKey = "gate_opened" | "client_confirm" | "cost_hold" 
 export interface MobileDevice {
   device_id: string;
   name: string;
-  platform: "ios" | "android";
+  platform: "ios" | "android" | "macos" | "windows" | "linux";
   os_version: string;
   app_version: string;
   scope: MobileDeviceScope;

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Add or Pair Looper Server</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 18px;
+        background: #0f121a;
+        color: #e7ebf3;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+        font-size: 13px;
+      }
+      h2 { margin: 0 0 12px; font-size: 16px; }
+      .section {
+        background: #151a26;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 14px;
+        margin-bottom: 14px;
+      }
+      label { display: block; margin-bottom: 4px; color: #9aa4ba; font-size: 12px; }
+      input {
+        width: 100%;
+        height: 32px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #0b0d12;
+        color: #f8fafc;
+        padding: 0 10px;
+        margin-bottom: 10px;
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+      }
+      button {
+        height: 30px;
+        padding: 0 14px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #1d2434;
+        color: #e7ebf3;
+        cursor: pointer;
+        font-size: 12px;
+      }
+      button.primary { background: #6366f1; border-color: #6366f1; color: #fff; }
+      .status { margin-top: 8px; font-size: 12px; min-height: 16px; }
+      .status.error { color: #f87171; }
+      .status.ok { color: #4ade80; }
+    </style>
+  </head>
+  <body>
+    <h2>Add or Pair Remote Looper Server</h2>
+    <div class="section">
+      <label for="pair-uri">Option 1 — Paste <code>looper://pair?...</code> URI (Direct TLS + Relay + Device Token)</label>
+      <input id="pair-uri" placeholder="looper://pair?url=https%3A%2F%2F...&code=...&fp=sha256%3A..." />
+      <button id="btn-pair" class="primary" type="button">Pair Server</button>
+    </div>
+    <div class="section">
+      <label for="manual-name">Option 2 — Manual Server URL (Cookie Login)</label>
+      <input id="manual-name" placeholder="Display name (e.g. Home Mac Studio)" />
+      <label for="manual-url">Server URL</label>
+      <input id="manual-url" placeholder="https://looper.example.com" />
+      <label for="manual-fp">Optional Self-Signed Cert Pin (<code>sha256:...</code>)</label>
+      <input id="manual-fp" placeholder="sha256:..." />
+      <button id="btn-manual" type="button">Add Server</button>
+    </div>
+    <div id="status" class="status"></div>
+    <script>
+      const api = window.looperShell;
+      const statusEl = document.getElementById("status");
+
+      function show(msg, cls) {
+        statusEl.textContent = msg;
+        statusEl.className = "status " + (cls || "");
+      }
+
+      document.getElementById("btn-pair").addEventListener("click", async () => {
+        const uri = document.getElementById("pair-uri").value.trim();
+        if (!uri) return show("Please paste a looper://pair URI", "error");
+        show("Probing endpoint and exchanging pairing code…");
+        const res = await api.submitPairUri(uri);
+        if (res.ok) {
+          show("Paired successfully!", "ok");
+          setTimeout(() => api.closePairDialog(), 300);
+        } else {
+          show(res.error || "Pairing failed", "error");
+        }
+      });
+
+      document.getElementById("btn-manual").addEventListener("click", async () => {
+        const name = document.getElementById("manual-name").value.trim();
+        const url = document.getElementById("manual-url").value.trim();
+        const certSha256 = document.getElementById("manual-fp").value.trim();
+        if (!url) return show("Please enter a server URL", "error");
+        const res = await api.addManualServer({ name, url, certSha256: certSha256 || undefined });
+        if (res.ok) {
+          show("Server added!", "ok");
+          setTimeout(() => api.closePairDialog(), 250);
+        } else {
+          show(res.error || "Failed to add server", "error");
+        }
+      });
+    </script>
+  </body>
+</html>
