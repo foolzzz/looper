@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -79,17 +79,46 @@ private struct QRCameraPreviewRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: QRCameraViewController, context: Context) {}
 }
 
-private final class QRCameraViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+private final class QRMetadataProxy: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+    var onValue: (@MainActor @Sendable (String) -> Void)?
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let value = readable.stringValue else {
+            return
+        }
+        let callback = onValue
+        Task { @MainActor in
+            callback?(value)
+        }
+    }
+}
+
+private final class CaptureSessionBox: @unchecked Sendable {
+    let session = AVCaptureSession()
+}
+
+private final class QRCameraViewController: UIViewController {
     var onScanned: ((String) -> Void)?
     var onFailure: ((String) -> Void)?
 
-    private let session = AVCaptureSession()
+    private let sessionBox = CaptureSessionBox()
+    private let metadataProxy = QRMetadataProxy()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didEmitCode = false
+
+    private var session: AVCaptureSession { sessionBox.session }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        metadataProxy.onValue = { [weak self] value in
+            self?.handleScannedValue(value)
+        }
         configureCaptureSession()
     }
 
@@ -101,9 +130,9 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         if session.isRunning {
-            let captureSession = session
+            let box = sessionBox
             DispatchQueue.global(qos: .userInitiated).async {
-                captureSession.stopRunning()
+                box.session.stopRunning()
             }
         }
     }
@@ -128,7 +157,7 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
                 return
             }
             session.addOutput(output)
-            output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+            output.setMetadataObjectsDelegate(metadataProxy, queue: DispatchQueue.main)
             output.metadataObjectTypes = [.qr]
 
             let preview = AVCaptureVideoPreviewLayer(session: session)
@@ -137,27 +166,22 @@ private final class QRCameraViewController: UIViewController, AVCaptureMetadataO
             view.layer.addSublayer(preview)
             self.previewLayer = preview
 
-            let captureSession = session
+            let box = sessionBox
             DispatchQueue.global(qos: .userInitiated).async {
-                captureSession.startRunning()
+                box.session.startRunning()
             }
         } catch {
             onFailure?(error.localizedDescription)
         }
     }
 
-    func metadataOutput(
-        _ output: AVCaptureMetadataOutput,
-        didOutput metadataObjects: [AVMetadataObject],
-        from connection: AVCaptureConnection
-    ) {
-        guard !didEmitCode,
-              let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let value = readable.stringValue else {
-            return
-        }
+    private func handleScannedValue(_ value: String) {
+        guard !didEmitCode else { return }
         didEmitCode = true
-        session.stopRunning()
+        let box = sessionBox
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.session.stopRunning()
+        }
         LooperHaptics.success()
         onScanned?(value)
     }

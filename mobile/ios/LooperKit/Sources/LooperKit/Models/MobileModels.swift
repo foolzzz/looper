@@ -52,7 +52,7 @@ public struct PairExchangeRequest: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case code
-        case deviceName = "device_name"
+        case deviceName = "name"
         case platform
         case osVersion = "os_version"
         case appVersion = "app_version"
@@ -119,6 +119,7 @@ public struct PushTokenRegistration: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case pushProvider = "push_provider"
         case pushToken = "push_token"
+        case liveActivityTokens = "live_activity_tokens"
         case taskId = "task_id"
         case liveActivityToken = "live_activity_token"
     }
@@ -133,6 +134,29 @@ public struct PushTokenRegistration: Codable, Sendable, Equatable {
         self.pushToken = pushToken
         self.taskId = taskId
         self.liveActivityToken = liveActivityToken
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.pushProvider = try container.decode(PushProvider.self, forKey: .pushProvider)
+        self.pushToken = try container.decode(String.self, forKey: .pushToken)
+        if let tokens = try container.decodeIfPresent([String: String].self, forKey: .liveActivityTokens),
+           let first = tokens.first {
+            self.taskId = first.key
+            self.liveActivityToken = first.value
+        } else {
+            self.taskId = try container.decodeIfPresent(String.self, forKey: .taskId)
+            self.liveActivityToken = try container.decodeIfPresent(String.self, forKey: .liveActivityToken)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(pushProvider, forKey: .pushProvider)
+        try container.encode(pushToken, forKey: .pushToken)
+        if let taskId, !taskId.isEmpty, let liveActivityToken, !liveActivityToken.isEmpty {
+            try container.encode([taskId: liveActivityToken], forKey: .liveActivityTokens)
+        }
     }
 }
 
@@ -195,6 +219,10 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         self.health = health
     }
 
+    private struct AttentionTotalPayload: Decodable {
+        let total: Int?
+    }
+
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.serverVersion = try container.decodeIfPresent(String.self, forKey: .serverVersion) ?? ""
@@ -204,7 +232,13 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         self.activeTasks = try container.decodeIfPresent([TaskSummary].self, forKey: .activeTasks) ?? []
         self.pendingGates = try container.decodeIfPresent([GateItem].self, forKey: .pendingGates) ?? []
         self.pendingClientRequests = try container.decodeIfPresent([ClientConfirmRequest].self, forKey: .pendingClientRequests) ?? []
-        self.unreadAttention = try container.decodeIfPresent(Int.self, forKey: .unreadAttention) ?? 0
+        if let intUnread = try? container.decodeIfPresent(Int.self, forKey: .unreadAttention) {
+            self.unreadAttention = intUnread
+        } else if let objUnread = try? container.decodeIfPresent(AttentionTotalPayload.self, forKey: .unreadAttention) {
+            self.unreadAttention = objUnread.total ?? 0
+        } else {
+            self.unreadAttention = 0
+        }
         self.managersCount = try container.decodeIfPresent(Int.self, forKey: .managersCount) ?? 1
         self.routingMode = try container.decodeIfPresent(String.self, forKey: .routingMode) ?? "default"
         self.deviceScope = try container.decodeIfPresent(DeviceScope.self, forKey: .deviceScope)
@@ -413,9 +447,11 @@ public struct GateItem: Identifiable, Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id
+        case gateId = "gate_id"
         case taskId = "task_id"
         case taskName = "task_name"
         case step
+        case stepKey = "step_key"
         case stepId = "step_id"
         case topic
         case findings
@@ -454,11 +490,15 @@ public struct GateItem: Identifiable, Codable, Sendable, Equatable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let taskId = try container.decode(String.self, forKey: .taskId)
-        let step = try container.decode(String.self, forKey: .step)
+        let gateId = try container.decodeIfPresent(String.self, forKey: .gateId)
+        let step = try container.decodeIfPresent(String.self, forKey: .step)
+            ?? container.decodeIfPresent(String.self, forKey: .stepKey)
+            ?? gateId
+            ?? "gate"
         self.taskId = taskId
         self.step = step
         self.stepId = try container.decodeIfPresent(String.self, forKey: .stepId)
-        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? "\(taskId):\(step)"
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? gateId ?? "\(taskId):\(step)"
         self.taskName = try container.decodeIfPresent(String.self, forKey: .taskName) ?? taskId
         self.topic = try container.decodeIfPresent(String.self, forKey: .topic) ?? step
         self.findings = try container.decodeIfPresent(String.self, forKey: .findings) ?? ""
@@ -466,6 +506,21 @@ public struct GateItem: Identifiable, Codable, Sendable, Equatable {
         self.waitingOn = try container.decodeIfPresent(String.self, forKey: .waitingOn)
         self.agenda = try container.decodeIfPresent([GateAgendaItem].self, forKey: .agenda) ?? []
         self.openedAt = try container.decodeIfPresent(String.self, forKey: .openedAt)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(taskId, forKey: .taskId)
+        try container.encode(taskName, forKey: .taskName)
+        try container.encode(step, forKey: .step)
+        try container.encodeIfPresent(stepId, forKey: .stepId)
+        try container.encode(topic, forKey: .topic)
+        try container.encode(findings, forKey: .findings)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(waitingOn, forKey: .waitingOn)
+        try container.encode(agenda, forKey: .agenda)
+        try container.encodeIfPresent(openedAt, forKey: .openedAt)
     }
 }
 
@@ -496,7 +551,9 @@ public struct ClientConfirmRequest: Identifiable, Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
         case client
+        case clientName = "client_name"
         case operation
+        case operationId = "operation_id"
         case state
         case createdAt = "created_at"
         case expiresAt = "expires_at"
@@ -530,15 +587,34 @@ public struct ClientConfirmRequest: Identifiable, Codable, Sendable, Equatable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.requestId = try container.decode(String.self, forKey: .requestId)
-        self.client = try container.decodeIfPresent(ClientIdentity.self, forKey: .client)
-            ?? ClientIdentity(id: "unknown", name: "API Client")
-        self.operation = try container.decode(String.self, forKey: .operation)
+        if let decodedClient = try container.decodeIfPresent(ClientIdentity.self, forKey: .client) {
+            self.client = decodedClient
+        } else if let name = try container.decodeIfPresent(String.self, forKey: .clientName), !name.isEmpty {
+            self.client = ClientIdentity(id: name, name: name)
+        } else {
+            self.client = ClientIdentity(id: "unknown", name: "API Client")
+        }
+        self.operation = try container.decodeIfPresent(String.self, forKey: .operation)
+            ?? container.decode(String.self, forKey: .operationId)
         self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "pending"
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         self.expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
         self.decidedAt = try container.decodeIfPresent(String.self, forKey: .decidedAt)
         self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
         self.shown = try container.decodeIfPresent([String].self, forKey: .shown) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(requestId, forKey: .requestId)
+        try container.encode(client, forKey: .client)
+        try container.encode(operation, forKey: .operation)
+        try container.encode(state, forKey: .state)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(expiresAt, forKey: .expiresAt)
+        try container.encodeIfPresent(decidedAt, forKey: .decidedAt)
+        try container.encodeIfPresent(reason, forKey: .reason)
+        try container.encode(shown, forKey: .shown)
     }
 }
 
