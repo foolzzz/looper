@@ -2,6 +2,7 @@
 
 - **状态：** 已拍板（2026-12-12 确认架构方向：纯 SwiftUI iOS 17+ 原生应用 + TestFlight 内部测试分发 + 与客户端形态解耦的 Looper 后端移动端底座，为未来 Android 原生客户端预留统一 `/api/v1/` 契约）。
 - **相关：**
+  - [多模式接入与可选轻量 Relay RFC](looper-remote-access-v0.zh-CN.md)（直连优先、自签 TLS 指纹 Pin、零配置 Docker Relay 与多端点故障转移）
   - [操作者 API 认证 RFC](operator-api-auth-v0.zh-CN.md)（`operator-token` 本机限定与浏览器 Session 边界）
   - [全局消息路由与数字员工 RFC](global-message-routing-v0.zh-CN.md)（移动端主对话直连全局消息路由，提供统一管家体验）
   - [用户关卡 RFC](user-gate-v0.zh-CN.md)（人工 Gate 审批与短号回复）
