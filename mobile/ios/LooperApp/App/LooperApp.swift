@@ -12,9 +12,13 @@ struct LooperApp: App {
     @AppStorage("looper.ios.face_id_lock") private var faceIDLockEnabled: Bool = false
 
     @State private var store: LooperStore
-    @State private var isUnlocked: Bool = true
+    @State private var isUnlocked: Bool
     @State private var authErrorMessage: String?
     @State private var incomingURLError: String?
+
+    private var isLocked: Bool {
+        faceIDLockEnabled && !isUnlocked
+    }
 
     init() {
         let tokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
@@ -25,16 +29,18 @@ struct LooperApp: App {
                 profileStore: profileStore
             )
         )
+        let lockRequired = UserDefaults.standard.bool(forKey: "looper.ios.face_id_lock")
+        _isUnlocked = State(initialValue: !lockRequired)
     }
 
     var body: some Scene {
         WindowGroup {
             ZStack {
                 RootTabView(store: store, faceIDLockEnabled: $faceIDLockEnabled)
-                    .disabled(faceIDLockEnabled && !isUnlocked)
-                    .blur(radius: (faceIDLockEnabled && !isUnlocked) ? 14 : 0)
+                    .disabled(isLocked)
+                    .blur(radius: isLocked ? 14 : 0)
 
-                if faceIDLockEnabled && !isUnlocked {
+                if isLocked {
                     BiometricLockOverlay(
                         errorMessage: authErrorMessage,
                         onUnlock: { Task { await authenticateWithBiometrics() } }
@@ -46,24 +52,19 @@ struct LooperApp: App {
                 #if canImport(UIKit)
                 appDelegate.attachStore(store)
                 #endif
-                if faceIDLockEnabled {
-                    isUnlocked = false
+                if isLocked {
                     await authenticateWithBiometrics()
                 }
-                if store.activeServer != nil {
-                    await store.handleForegroundResume()
-                    store.startEventStream()
-                }
+                await syncIfUnlocked()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .active:
                     Task {
-                        if faceIDLockEnabled && !isUnlocked {
+                        if isLocked {
                             await authenticateWithBiometrics()
                         }
-                        await store.handleForegroundResume()
-                        store.startEventStream()
+                        await syncIfUnlocked()
                     }
                 case .background:
                     store.stopEventStream()
@@ -81,7 +82,10 @@ struct LooperApp: App {
                     incomingURLError = error.localizedDescription
                 }
             }
-            .sheet(item: $store.pendingIncomingPairingURI) { pairingURI in
+            .sheet(item: Binding(
+                get: { isLocked ? nil : store.pendingIncomingPairingURI },
+                set: { store.pendingIncomingPairingURI = $0 }
+            )) { pairingURI in
                 IncomingPairingConfirmSheet(pairingURI: pairingURI, store: store)
             }
             .alert("Invalid Pairing Link", isPresented: Binding(
@@ -93,6 +97,14 @@ struct LooperApp: App {
                 Text(incomingURLError ?? "")
             }
         }
+    }
+
+    @MainActor
+    private func syncIfUnlocked() async {
+        guard !isLocked, store.activeServer != nil else { return }
+        await store.handleForegroundResume()
+        guard !isLocked, store.activeServer != nil else { return }
+        store.startEventStream()
     }
 
     @MainActor
@@ -113,6 +125,7 @@ struct LooperApp: App {
                 withAnimation(.easeOut(duration: 0.2)) {
                     isUnlocked = true
                 }
+                await syncIfUnlocked()
             }
         } catch {
             authErrorMessage = error.localizedDescription

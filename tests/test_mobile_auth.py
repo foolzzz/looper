@@ -109,6 +109,7 @@ def test_pairing_exchange_rate_limit_replay_and_bootstrap(monkeypatch, tmp_path:
             )
             assert st == 200, boot
             assert boot["device_id"] == device_id
+            assert boot["device_scope"] == "full"
             assert boot["server_name"]
             assert boot["server_version"]
             assert ":" in boot["event_seq"]
@@ -199,6 +200,7 @@ def test_read_only_device_scope_enforced_on_v1(monkeypatch, tmp_path: Path):
 
             st, _, boot = await _send(server, "GET /api/mobile/bootstrap", _bearer(ro_token))
             assert st == 200
+            assert boot["device_scope"] == "read_only"
 
             st, _, pt = await _send(
                 server,

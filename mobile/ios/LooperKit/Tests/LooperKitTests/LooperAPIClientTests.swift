@@ -403,4 +403,155 @@ struct LooperAPIClientTests {
         #expect(snapshot.pendingClientRequests.first?.client.name == "CLI Bot")
         #expect(snapshot.pendingClientRequests.first?.operation == "tasks.configure")
     }
+
+    @Test("Decodes integer BIGSERIAL gate_id and TaskSummary awaiting_budget, nested cost, and progress.first")
+    func decodesIntegerGateIdAndTaskDetailShapes() throws {
+        let bootstrapJSON = #"""
+        {
+          "server_version": "2.15.80",
+          "device_id": "dev-intgate",
+          "device_scope": "read_only",
+          "event_seq": "epoch1:12",
+          "active_tasks": [
+            {
+              "task_id": "task-budget-1",
+              "name": "Refactor Billing",
+              "status": "awaiting_budget",
+              "group": "needs_you",
+              "phase": "awaiting_budget",
+              "project_name": "Billing Core",
+              "cost": {"cost_usd": 4.75, "runs": 3},
+              "progress": [
+                {"done": "Analyzed schema", "now": "Waiting for budget", "next": "Apply migration", "risks": "", "estimate": "10m", "at": "2026-12-14T09:00:00Z"},
+                {"done": "Started", "now": "Reading files", "next": "", "risks": "", "estimate": "", "at": "2026-12-14T08:00:00Z"}
+              ]
+            }
+          ],
+          "pending_gates": [
+            {
+              "task_id": "task-budget-1",
+              "task_name": "Refactor Billing",
+              "step_id": "step-9",
+              "step_key": "budget-review",
+              "gate_id": 42,
+              "topic": "Approve extra budget",
+              "findings": "Spent $4.75 of $5.00 cap.",
+              "agenda": [{"id": "q1", "question": "Raise cap?", "status": "open", "options": ["$10", "Stop"]}],
+              "state": "open",
+              "waiting_on": "user"
+            }
+          ],
+          "pending_client_requests": [],
+          "unread_attention": {"total": 1}
+        }
+        """#
+        let snapshot = try JSONDecoder().decode(BootstrapSnapshot.self, from: Data(bootstrapJSON.utf8))
+        #expect(snapshot.deviceScope == .readOnly)
+
+        let gate = try #require(snapshot.pendingGates.first)
+        #expect(gate.id == "42")
+        #expect(gate.step == "budget-review")
+        #expect(gate.taskName == "Refactor Billing")
+        #expect(gate.findings == "Spent $4.75 of $5.00 cap.")
+        #expect(gate.agenda.count == 1)
+
+        let task = try #require(snapshot.activeTasks.first)
+        #expect(task.hasCostHold == true)
+        #expect(task.costUsd == 4.75)
+        #expect(task.projectName == "Billing Core")
+        #expect(task.latestProgress?.contains("Now: Waiting for budget") == true)
+        #expect(task.latestProgress?.contains("Done: Analyzed schema") == true)
+        #expect(snapshot.costHoldTasks.count == 1)
+    }
+
+    @Test("Maps flat /api/mobile errors, v1 details.reason 403 errors, and 401 invalid_pairing_code accurately")
+    func mapsFlatAndV1ReasonErrorsAndPairingCode401() async throws {
+        let (profile, store) = try makeProfileAndStore()
+        let recorder = FlagRecorder()
+        let mock = MockURLSession(handlers: [
+            // 1) /api/mobile/pair/exchange 401 invalid_pairing_code -> .invalidPairingCode (NOT .unauthorized, no onUnauthorized).
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 401,
+                    json: #"{"error":"invalid_pairing_code"}"#
+                )
+            },
+            // 2) /api/mobile/bootstrap flat 403 {"error":"https_required"} -> .httpsRequired.
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    json: #"{"error":"https_required"}"#
+                )
+            },
+            // 3) /api/v1/* 403 with details.reason = https_required -> .httpsRequired.
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    json: #"{"status":"error","error":{"code":"forbidden","message":"https_required: remote mobile device tokens require HTTPS","details":{"reason":"https_required"}}}"#
+                )
+            },
+            // 4) /api/v1/* 403 with details.reason = device_read_only -> .deviceReadOnly.
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    json: #"{"status":"error","error":{"code":"forbidden","message":"device_read_only: this mobile device has read-only access","details":{"reason":"device_read_only"}}}"#
+                )
+            },
+        ])
+
+        let client = LooperAPIClient(
+            profile: profile,
+            tokenStore: store,
+            session: mock,
+            onUnauthorized: { await recorder.record() }
+        )
+
+        await #expect(throws: LooperAPIError.invalidPairingCode("")) {
+            _ = try await client.exchangePairingCode(
+                baseURL: URL(string: "https://looper.example.com")!,
+                request: PairExchangeRequest(code: "EXPIRED", deviceName: "iPhone")
+            )
+        }
+        #expect(await recorder.triggeredCount == 0)
+
+        await #expect(throws: LooperAPIError.httpsRequired("")) {
+            _ = try await client.fetchBootstrap()
+        }
+
+        await #expect(throws: LooperAPIError.httpsRequired("https_required: remote mobile device tokens require HTTPS")) {
+            _ = try await client.fetchHealth()
+        }
+
+        await #expect(throws: LooperAPIError.deviceReadOnly("device_read_only: this mobile device has read-only access")) {
+            _ = try await client.replyGate(taskId: "t-1", gate: "g-1", text: "ok", agendaItem: nil, option: nil)
+        }
+    }
+
+    @Test("Exposes real envelope decoding error when top-level JSON contains status instead of masking with fallback")
+    func exposesEnvelopeDecodingError() async throws {
+        let (profile, store) = try makeProfileAndStore()
+        let mock = MockURLSession(handlers: [
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    json: #"{"status":"ok","result":{"task_id":12345}}"#
+                )
+            },
+        ])
+        let client = LooperAPIClient(profile: profile, tokenStore: store, session: mock)
+
+        do {
+            _ = try await client.fetchTaskDetail(taskId: "t-1")
+            Issue.record("Expected decodingError to be thrown")
+        } catch let LooperAPIError.decodingError(detail) {
+            #expect(detail.contains("task_id") || detail.contains("typeMismatch"))
+        } catch {
+            Issue.record("Expected LooperAPIError.decodingError, got \(error)")
+        }
+    }
 }

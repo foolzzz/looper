@@ -119,4 +119,74 @@ struct SSEStreamClientTests {
         #expect(policy.delay(forAttempt: 4) == 8.0)
         #expect(policy.delay(forAttempt: 5) == 10.0)
     }
+
+    @Test("Preserves multi-byte UTF-8 Chinese characters split across the 1024-byte chunk boundary")
+    func preservesMultibyteUTF8Across1024ByteBoundary() throws {
+        // Construct a single SSE data line where a 3-byte Chinese UTF-8 character straddles byte offset 1024.
+        let prefix = "id: epoch1:77\nevent: answer.delta\ndata: "
+        let chinesePhrase = String(repeating: "中文测试边界字符", count: 80) // 640 chars * 3 bytes = 1920 bytes
+        let frame = "\(prefix)\(chinesePhrase)\n\n"
+        let fullData = Data(frame.utf8)
+        #expect(fullData.count > 1024)
+
+        // Ensure byte 1023/1024 splits a multi-byte UTF-8 sequence (not an ASCII boundary).
+        var splitIndex = 1024
+        if (fullData[splitIndex] & 0b1100_0000) != 0b1000_0000 {
+            splitIndex += 1
+        }
+        #expect((fullData[splitIndex] & 0b1100_0000) == 0b1000_0000)
+
+        let chunk1 = fullData.subdata(in: 0 ..< splitIndex)
+        let chunk2 = fullData.subdata(in: splitIndex ..< fullData.count)
+
+        var parser = SSEParser()
+        var events = parser.feed(chunk1)
+        events.append(contentsOf: parser.feed(chunk2))
+        events.append(contentsOf: parser.finish())
+
+        #expect(events.count == 1)
+        let event = try #require(events.first)
+        #expect(event.id == "epoch1:77")
+        #expect(event.event == "answer.delta")
+        #expect(!event.data.contains("\u{FFFD}"))
+        #expect(event.data == chinesePhrase)
+    }
+
+    @Test("Stops reconnecting immediately on HTTP 403 policy errors instead of looping")
+    func stopsReconnectingOn403() async {
+        final class FailingSSETransport: SSETransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let error: any Error
+            private var attempts = 0
+
+            init(error: any Error) {
+                self.error = error
+            }
+
+            var openCount: Int {
+                lock.withLock { attempts }
+            }
+
+            func openStream(for request: URLRequest) async throws -> AsyncThrowingStream<Data, any Error> {
+                lock.withLock { attempts += 1 }
+                throw error
+            }
+        }
+
+        let transport = FailingSSETransport(error: LooperAPIError.forbidden(code: "forbidden", message: "blocked"))
+        let client = SSEStreamClient(
+            transport: transport,
+            reconnectPolicy: SSEReconnectPolicy(initialDelaySeconds: 0.01, maxDelaySeconds: 0.1, multiplier: 2.0, maxAttempts: 5),
+            sleep: { _ in }
+        )
+
+        let stream = client.stream(initialLastEventId: nil, reconnectOnEOF: true) { _ in
+            URLRequest(url: URL(string: "https://looper.example.com/api/mobile/events")!)
+        }
+
+        await #expect(throws: LooperAPIError.forbidden(code: "forbidden", message: "blocked")) {
+            for try await _ in stream {}
+        }
+        #expect(transport.openCount == 1)
+    }
 }

@@ -11,6 +11,7 @@ extension URLSession: URLSessionProtocol {}
 public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case missingToken
     case unauthorized
+    case invalidPairingCode(String)
     case httpsRequired(String)
     case deviceReadOnly(String)
     case forbidden(code: String, message: String)
@@ -23,7 +24,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
 
     public var isFatalAuthError: Bool {
         switch self {
-        case .unauthorized, .missingToken, .httpsRequired:
+        case .unauthorized, .missingToken, .httpsRequired, .deviceReadOnly, .forbidden:
             return true
         default:
             return false
@@ -34,7 +35,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     /// that must never be masked by endpoint failover.
     public var isAuthOrPolicyError: Bool {
         switch self {
-        case .unauthorized, .missingToken, .httpsRequired, .deviceReadOnly, .forbidden:
+        case .unauthorized, .missingToken, .invalidPairingCode, .httpsRequired, .deviceReadOnly, .forbidden:
             return true
         default:
             return false
@@ -59,6 +60,10 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return "No device token found for this server. Please pair again."
         case .unauthorized:
             return "This device token was revoked or is no longer valid. Please pair again."
+        case .invalidPairingCode(let message):
+            return message.isEmpty
+                ? "Invalid or expired pairing code. Please generate a new code and try again."
+                : message
         case .httpsRequired(let message):
             return message.isEmpty ? "HTTPS is required to connect to a remote Looper instance." : message
         case .deviceReadOnly(let message):
@@ -172,7 +177,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.httpBody = try JSONEncoder().encode(request)
-        return try await execute(urlRequest, expecting: PairExchangeResponse.self)
+        return try await execute(urlRequest, expecting: PairExchangeResponse.self, isAuthenticated: false)
     }
 
     // MARK: - Mobile Endpoints
@@ -483,13 +488,21 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
 
     private func execute<T: Decodable & Sendable>(
         _ request: URLRequest,
-        expecting type: T.Type
+        expecting type: T.Type,
+        isAuthenticated: Bool = true
     ) async throws -> T {
         let (data, http) = try await performRaw(request)
-        try await checkStatus(http, data: data)
+        try await checkStatus(http, data: data, isAuthenticated: isAuthenticated)
 
         let decoder = JSONDecoder()
-        if let envelope = try? decoder.decode(APIEnvelope<T>.self, from: data) {
+        if let jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           jsonObject["status"] != nil {
+            let envelope: APIEnvelope<T>
+            do {
+                envelope = try decoder.decode(APIEnvelope<T>.self, from: data)
+            } catch {
+                throw LooperAPIError.decodingError(String(describing: error))
+            }
             switch envelope.status {
             case "ok":
                 if let result = envelope.result {
@@ -507,13 +520,18 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             case "error":
                 let code = envelope.error?.code ?? "error"
                 let message = envelope.error?.message ?? "Unknown API error"
-                throw mapAPIError(code: code, message: message, statusCode: http.statusCode)
+                throw Self.mapAPIError(
+                    code: code,
+                    message: message,
+                    statusCode: http.statusCode,
+                    reason: envelope.error?.details?.reason
+                )
             default:
-                break
+                throw LooperAPIError.decodingError("Unexpected API envelope status '\(envelope.status)'.")
             }
         }
 
-        // Fallback for non-envelope flat JSON payloads on mobile endpoints if returned directly.
+        // Non-envelope flat JSON payloads returned by /api/mobile/* endpoints.
         do {
             return try decoder.decode(T.self, from: data)
         } catch {
@@ -523,7 +541,7 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
 
     private func executeAllowingEmpty(_ request: URLRequest) async throws -> EmptyResult {
         let (data, http) = try await performRaw(request)
-        try await checkStatus(http, data: data)
+        try await checkStatus(http, data: data, isAuthenticated: true)
         if data.isEmpty {
             return EmptyResult()
         }
@@ -531,7 +549,12 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
            envelope.status == "error" {
             let code = envelope.error?.code ?? "error"
             let message = envelope.error?.message ?? "Unknown API error"
-            throw mapAPIError(code: code, message: message, statusCode: http.statusCode)
+            throw Self.mapAPIError(
+                code: code,
+                message: message,
+                statusCode: http.statusCode,
+                reason: envelope.error?.details?.reason
+            )
         }
         return EmptyResult()
     }
@@ -550,16 +573,31 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         return (data, http)
     }
 
-    private func checkStatus(_ http: HTTPURLResponse, data: Data) async throws {
+    private func checkStatus(
+        _ http: HTTPURLResponse,
+        data: Data,
+        isAuthenticated: Bool
+    ) async throws {
         if http.statusCode == 401 {
+            let errorDetail = Self.decodeErrorDetail(from: data)
+            if !isAuthenticated || errorDetail?.code == "invalid_pairing_code" {
+                let rawMessage = errorDetail?.message ?? ""
+                let cleaned = (rawMessage == "invalid_pairing_code" || rawMessage == "unauthorized") ? "" : rawMessage
+                throw LooperAPIError.invalidPairingCode(cleaned)
+            }
             await onUnauthorized?()
             throw LooperAPIError.unauthorized
         }
         if http.statusCode == 403 {
-            let errorDetail = decodeErrorDetail(from: data)
+            let errorDetail = Self.decodeErrorDetail(from: data)
             let code = errorDetail?.code ?? "forbidden"
             let message = errorDetail?.message ?? "Access forbidden."
-            throw mapAPIError(code: code, message: message, statusCode: 403)
+            throw Self.mapAPIError(
+                code: code,
+                message: message,
+                statusCode: 403,
+                reason: errorDetail?.details?.reason
+            )
         }
         if http.statusCode == 202 {
             if let envelope = try? JSONDecoder().decode(APIEnvelope<EmptyResult>.self, from: data),
@@ -572,11 +610,12 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             }
         }
         if !(200 ..< 300).contains(http.statusCode) {
-            if let errorDetail = decodeErrorDetail(from: data) {
-                throw mapAPIError(
+            if let errorDetail = Self.decodeErrorDetail(from: data) {
+                throw Self.mapAPIError(
                     code: errorDetail.code,
                     message: errorDetail.message,
-                    statusCode: http.statusCode
+                    statusCode: http.statusCode,
+                    reason: errorDetail.details?.reason
                 )
             }
             let rawText = String(data: data, encoding: .utf8) ?? ""
@@ -584,29 +623,64 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         }
     }
 
-    private func decodeErrorDetail(from data: Data) -> APIErrorDetail? {
-        if let envelope = try? JSONDecoder().decode(APIEnvelope<EmptyResult>.self, from: data),
+    static func decodeErrorDetail(from data: Data) -> APIErrorDetail? {
+        guard !data.isEmpty else { return nil }
+        let decoder = JSONDecoder()
+        if let envelope = try? decoder.decode(APIEnvelope<EmptyResult>.self, from: data),
            let detail = envelope.error {
             return detail
         }
-        return try? JSONDecoder().decode(APIErrorDetail.self, from: data)
+        struct FlatErrorPayload: Decodable {
+            let error: String
+            let message: String?
+        }
+        if let flat = try? decoder.decode(FlatErrorPayload.self, from: data) {
+            return APIErrorDetail(code: flat.error, message: flat.message ?? flat.error)
+        }
+        return try? decoder.decode(APIErrorDetail.self, from: data)
     }
 
-    private func mapAPIError(code: String, message: String, statusCode: Int) -> LooperAPIError {
-        switch code {
+    static func mapAPIError(
+        code: String,
+        message: String,
+        statusCode: Int,
+        reason: String? = nil
+    ) -> LooperAPIError {
+        let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryKey = (normalizedReason?.isEmpty == false) ? normalizedReason! : code
+
+        func resolvedMessage(for key: String) -> String {
+            message == key ? "" : message
+        }
+
+        switch primaryKey {
         case "https_required":
-            return .httpsRequired(message)
+            return .httpsRequired(resolvedMessage(for: "https_required"))
         case "device_read_only":
-            return .deviceReadOnly(message)
+            return .deviceReadOnly(resolvedMessage(for: "device_read_only"))
+        case "invalid_pairing_code":
+            return .invalidPairingCode(resolvedMessage(for: "invalid_pairing_code"))
         case "unauthorized":
             return .unauthorized
         case "forbidden", "blocked":
+            if code == "https_required" {
+                return .httpsRequired(resolvedMessage(for: "https_required"))
+            }
+            if code == "device_read_only" {
+                return .deviceReadOnly(resolvedMessage(for: "device_read_only"))
+            }
             return .forbidden(code: code, message: message)
         default:
-            if statusCode == 403 {
-                return .forbidden(code: code, message: message)
+            if code == "https_required" {
+                return .httpsRequired(resolvedMessage(for: "https_required"))
             }
-            return .apiError(code: code, message: message, statusCode: statusCode)
+            if code == "device_read_only" {
+                return .deviceReadOnly(resolvedMessage(for: "device_read_only"))
+            }
+            if statusCode == 403 {
+                return .forbidden(code: primaryKey, message: message)
+            }
+            return .apiError(code: primaryKey, message: message, statusCode: statusCode)
         }
     }
 
