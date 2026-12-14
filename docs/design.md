@@ -395,11 +395,11 @@ looper/agents/
 
 ---
 
-## 桌面交互与编排演进规划（对标桌面级 ADE）
+## 桌面交互与编排演进规划（对标 Orca 源码级差距）
 
-Looper 已具备 7×24 常驻数字员工后端、全局消息路由、PostgreSQL 持久化账本、Cost Guard、原生 iOS 端、Managed Browser（Mode A）与无打扰后台桌面服务（Mode C）。为进一步缩小与桌面级 Agent 工作站（如 Orca）在桌面白盒交互、多账号韧性与即兴编排上的体验差距，已将系统化差距盘点与 P0–P2 分期补齐路线沉淀至 [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)，核心方向包括：
+Looper 已具备三层强约束质量闭环（`Manager → Planner → Worker + 强制独立 Reviewer`）、PostgreSQL 持久化账本、`AgentRoom` 代码级防游说边界、Cost Guard、全局消息路由、原生 SwiftUI iOS 客户端与零配置可选 Docker Relay、Managed Browser（Mode A）与无打扰后台桌面服务（Mode C）。通过对标桌面级 Agent 工作站（Orca）的源码级对照，已将 8 大真实差距与 P0–P2 分期补齐路线（含明确不照搬的反模式边界）沉淀至 [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)：
 
-1. **P0-1 Provider 多账号凭证池与限流自动切换**：为 `claude_code`/`codex`/`agy` 提供托管多账号、5h/周额度监控与撞限流自动切池（优先通过文件级凭据隔离消除 `agy` 老进程覆写新凭证竞态）。
-2. **P0-2 白盒交互工作台与一键人工接管**：在 `web/` 补齐 Worktree 拓扑视图、Live Agent 实时流分屏、暂停接管/交还与跨会话全文检索。
-3. **P1-1 轻量即兴动态组队与围栏止损**：在三层重治理流水线之外补充轻量 `dispatch / mailbox / fence` 原语，支持任意 Manager 临时拉起异构子 Agent、休眠唤醒与分支原地续聊。
-4. **P1-2 / P2 移动端模拟器验收、弹性环境与工作台轻插件**：复用 Mode C 安全模型补齐 iOS/Android 模拟器验收，并演进跨机派单与声明式面板扩展。
+1. **Phase E1（P0-1）多账号凭证池、实时额度监控与限流自动切换**：为 `agy`（基于 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 文件级物理隔离与 `1.5.30` unified 槽位，根治老进程覆写新号并修复 `agy_usage.py`）、`claude_code`（`CLAUDE_CONFIG_DIR`）与 `codex`（`CODEX_HOME`）构建独立账号池、后台额度采集与防惊群 429 自动轮转。
+2. **Phase E2（P0-2 / P0-3）Webhook/工单事件驱动 + Web 工作台白盒评审升级**：复用 `looper/relay/` 落地带 `where/pick/subjectFrom` 主体折叠的通用 Webhook、定时任务无 LLM Precheck 与 Issue Tracker 闭环；在 `web/` 补齐 `WorkChanges` 轻量内联 Diff + 行内 Review Note 回传对话、全局 `Cmd/Ctrl+K` PG 全文检索、全局单点 Attention 胶囊与划词引用。
+3. **Phase E3（P1-1）单机引擎韧性与续做原语**：Worker 返工三级上下文复用（`steer → resume_session → fresh`）+ Turn-Only Interrupt、`unverifiable ≠ exited` 三段围栏止损、Awake-Only Clock 防合盖误超时与 `keeper` 原子发布/子进程风暴熔断。
+4. **Phase E4–E5（P1–P2）全端验证跃升与弹性联邦**：Mode A `ActionEffects` + 增量快照与受控 Cookie 导入、Mode C 后台无打扰事件投递与树 Diff、轻量 iOS Simulator 验收驱动、iOS 链路滞回防抖，以及弹性环境 `EnvironmentProviderDriver` 与轻量化远端执行节点 `looper-node`。
