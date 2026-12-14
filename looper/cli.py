@@ -81,6 +81,12 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("desktop-service", "status"): CommandScope.REFUSE,
     ("desktop-service", "stop"): CommandScope.REFUSE,
     ("desktop-service", "print-launchd-plist"): CommandScope.REFUSE,
+    ("relay", "serve"): CommandScope.REFUSE,
+    ("relay", "token-create"): CommandScope.REFUSE,
+    ("relay", "list"): CommandScope.REFUSE,
+    ("relay", "revoke"): CommandScope.REFUSE,
+    ("relay", "rotate-join-secret"): CommandScope.REFUSE,
+    ("relay", "join-command"): CommandScope.REFUSE,
 }
 
 
@@ -207,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_location_flags(init_ops)
     _add_service_parser(commands)
     _add_desktop_service_parser(commands)
+    _add_relay_parser(commands)
     _add_msgflow_parser(commands)
     _add_ledger_parser(commands)
     _add_leads_parser(commands)
@@ -514,6 +521,82 @@ def _add_desktop_service_parser(commands: argparse._SubParsersAction) -> None:
     plist_cmd.add_argument("--looper-bin", help="Path to the looper executable written into the plist.")
 
 
+def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
+    relay = commands.add_parser(
+        "relay",
+        allow_abbrev=False,
+        help="Run and manage an optional self-hosted Looper Relay node (looper-relay/v1).",
+        description=(
+            "Operate an optional lightweight reverse-tunnel Relay node for remote access behind NAT. "
+            "Supports zero-config Docker volume mode (--data-dir) and static declarative YAML mode (--config)."
+        ),
+    )
+    sub = relay.add_subparsers(dest="relay_command", required=True)
+
+    serve_cmd = sub.add_parser("serve", allow_abbrev=False, help="Run the HTTP/1.1 + WebSocket relay server.")
+    serve_cmd.add_argument("--domain", help="Base domain for <slug>.<domain> (or RELAY_DOMAIN env / relay.yaml).")
+    serve_cmd.add_argument("--control-host", help="Control-plane host (default: relay.<domain>).")
+    serve_cmd.add_argument("--listen", help="Bind HOST:PORT (default: 127.0.0.1:8080).")
+    serve_cmd.add_argument("--data-dir", help="Directory for zero-config relay-state.json (volume mode).")
+    serve_cmd.add_argument("--config", help="Path to read-only declarative relay.yaml (static mode).")
+    serve_cmd.add_argument(
+        "--allow-insecure-http",
+        action="store_true",
+        help="Allow HTTP without X-Forwarded-Proto: https (only permitted on loopback bind addresses).",
+    )
+    serve_cmd.add_argument(
+        "--no-trust-proxy-headers",
+        action="store_true",
+        help="Do not trust X-Forwarded-Proto / X-Forwarded-For from an upstream reverse proxy.",
+    )
+    serve_cmd.add_argument("--max-streams", type=int, help="Max concurrent streams per tunnel (default: 64).")
+    serve_cmd.add_argument("--max-body-bytes", type=int, help="Max request body bytes (default: 33554432).")
+    serve_cmd.add_argument("--stream-window-bytes", type=int, help="Per-stream flow-control window bytes (default: 524288).")
+    serve_cmd.add_argument("--verbose", action="store_true", help="Enable debug logging.")
+
+    token_cmd = sub.add_parser(
+        "token-create",
+        allow_abbrev=False,
+        help="Generate a per-slug looper_rly_ token and its sha256 digest for static relay.yaml.",
+    )
+    token_cmd.add_argument("--slug", required=True, help="Target subdomain slug.")
+    token_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+
+    list_cmd = sub.add_parser("list", allow_abbrev=False, help="List registered tunnels.")
+    list_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
+    list_cmd.add_argument("--config", help="Static relay.yaml path.")
+    list_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+
+    revoke_cmd = sub.add_parser("revoke", allow_abbrev=False, help="Revoke a registered tunnel slug (volume mode).")
+    revoke_cmd.add_argument("--slug", required=True, help="Slug to revoke.")
+    revoke_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
+    revoke_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+
+    rotate_cmd = sub.add_parser(
+        "rotate-join-secret",
+        allow_abbrev=False,
+        help="Rotate the enrollment join secret without disrupting existing tunnels (volume mode).",
+    )
+    rotate_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
+    rotate_cmd.add_argument("--domain", help="Relay domain for formatting the printed join command.")
+    rotate_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+
+    join_cmd = sub.add_parser(
+        "join-command",
+        allow_abbrev=False,
+        help="Print a copyable `loopercli remote-access relay-join` command.",
+    )
+    join_cmd.add_argument("--data-dir", help="Volume state directory (default: RELAY_DATA_DIR or ~/.looper/relay).")
+    join_cmd.add_argument("--domain", help="Relay domain (default: RELAY_DOMAIN env).")
+    join_cmd.add_argument("--slug", default="<your-slug>", help="Slug placeholder or target slug.")
+    join_cmd.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Rotate the join secret and include the newly generated secret in the command.",
+    )
+    join_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
+
+
 def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     service = commands.add_parser(
         "service",
@@ -655,6 +738,10 @@ def main(argv: list[str] | None = None) -> int:
         from .agents.browser.desktop import cli_commands as desktop_service_commands
 
         return desktop_service_commands.run(args)
+    if args.command == "relay":
+        from .relay import cli_commands as relay_commands
+
+        return relay_commands.run(args)
     if args.command == "msgflow":
         from .agents import msgflow_commands
 

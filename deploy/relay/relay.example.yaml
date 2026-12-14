@@ -1,0 +1,27 @@
+# Example static declarative configuration for `looper relay serve --config relay.yaml`.
+# In static YAML mode:
+# - Dynamic self-enrollment (`POST /v1/enroll`) is disabled.
+# - Generate per-slug tokens offline with:
+#     looper relay token-create --slug alice-mac
+# - Reload without restarting the relay process by sending SIGHUP.
+
+domain: looper.example.com
+control_host: relay.looper.example.com
+listen: 0.0.0.0:8080
+trust_proxy_headers: true
+
+limits:
+  max_streams_per_tunnel: 64
+  max_body_bytes: 33554432
+  stream_window_bytes: 524288
+
+tunnels:
+  alice-mac:
+    # Replace with the output of `looper relay token-create --slug alice-mac`.
+    token_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    enabled: true
+
+  # Set `enabled: false` and send SIGHUP to immediately revoke and disconnect a host.
+  bob-mac:
+    token_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    enabled: false

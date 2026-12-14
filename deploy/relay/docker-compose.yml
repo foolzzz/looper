@@ -1,0 +1,54 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - RELAY_DOMAIN=${RELAY_DOMAIN:?set RELAY_DOMAIN, e.g. looper.example.com}
+      - RELAY_ACME_EMAIL=${RELAY_ACME_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      relay:
+        condition: service_healthy
+
+  relay:
+    image: ghcr.io/foolzzz/looper:latest
+    restart: unless-stopped
+    command:
+      - looper
+      - relay
+      - serve
+      - --domain
+      - "${RELAY_DOMAIN}"
+      - --listen
+      - "0.0.0.0:8080"
+      - --data-dir
+      - /data
+    environment:
+      - RELAY_DOMAIN=${RELAY_DOMAIN:?set RELAY_DOMAIN, e.g. looper.example.com}
+      - RELAY_DATA_DIR=/data
+      - RELAY_JOIN_SECRET=${RELAY_JOIN_SECRET:-}
+    volumes:
+      - relay_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_relay/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  caddy_data:
+  caddy_config:
+  relay_data:
