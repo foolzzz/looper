@@ -7,6 +7,9 @@ public protocol URLSessionProtocol: Sendable {
 
 extension URLSession: URLSessionProtocol {}
 
+/// Alias matching the remote-access RFC naming.
+public typealias APIError = LooperAPIError
+
 /// Typed errors produced by `LooperAPIClient`.
 public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case missingToken
@@ -15,12 +18,20 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case httpsRequired(String)
     case deviceReadOnly(String)
     case forbidden(code: String, message: String)
+    case tunnelOffline(slug: String?)
     case apiError(code: String, message: String, statusCode: Int)
     case needsConfirmation(confirmationId: String, impact: String)
     case httpError(statusCode: Int, message: String)
     case invalidResponse
     case decodingError(String)
     case networkError(String)
+
+    public var isTunnelOffline: Bool {
+        if case .tunnelOffline = self {
+            return true
+        }
+        return false
+    }
 
     public var isFatalAuthError: Bool {
         switch self {
@@ -42,10 +53,10 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
-    /// True when trying an alternate endpoint (e.g. Tailscale/LAN fallback) may succeed.
+    /// True when trying an alternate endpoint (e.g. Direct LAN or Relay fallback) may succeed.
     public var isRetryableEndpointError: Bool {
         switch self {
-        case .networkError, .invalidResponse:
+        case .networkError, .invalidResponse, .tunnelOffline:
             return true
         case .httpError(let statusCode, _):
             return statusCode >= 500 || statusCode == 408
@@ -70,6 +81,11 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
             return message.isEmpty ? "This device is paired with read-only access." : message
         case .forbidden(_, let message):
             return message.isEmpty ? "Action forbidden." : message
+        case .tunnelOffline(let slug):
+            if let slug, !slug.isEmpty {
+                return "Host '\(slug)' is currently offline. Check that Looper is running on your computer."
+            }
+            return "Host is currently offline. Check that Looper is running on your computer."
         case .apiError(_, let message, _):
             return message
         case .needsConfirmation(_, let impact):
@@ -104,9 +120,25 @@ public protocol LooperClientProtocol: Sendable {
         request: PairExchangeRequest
     ) async throws -> PairExchangeResponse
 
+    func exchangePairingCode(
+        baseURL: URL,
+        request: PairExchangeRequest,
+        pinnedCertSHA256: String?
+    ) async throws -> PairExchangeResponse
+
     func fetchBootstrap() async throws -> BootstrapSnapshot
     func fetchBootstrap(at baseURL: URL, bearerToken: String) async throws -> BootstrapSnapshot
+    func fetchBootstrap(
+        at baseURL: URL,
+        bearerToken: String,
+        pinnedCertSHA256: String?,
+        timeout: TimeInterval?
+    ) async throws -> BootstrapSnapshot
     func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot)
+    func resolveReachableEndpoint(
+        for profile: ServerProfile,
+        networkInterface: NetworkInterfaceClass
+    ) async throws -> (endpoint: ServerEndpoint, snapshot: BootstrapSnapshot)
     func fetchTaskDetail(taskId: String) async throws -> TaskSummary
     func fetchChatHistory(sessionId: String, limit: Int) async throws -> ChatHistoryResponse
     func fetchHealth() async throws -> ServerHealthSummary
@@ -142,25 +174,75 @@ public protocol LooperClientProtocol: Sendable {
     func streamServerEvents(lastEventId: String?) -> AsyncThrowingStream<SSEStreamOutput, any Error>
 }
 
+public extension LooperClientProtocol {
+    func exchangePairingCode(
+        baseURL: URL,
+        request: PairExchangeRequest,
+        pinnedCertSHA256: String?
+    ) async throws -> PairExchangeResponse {
+        try await exchangePairingCode(baseURL: baseURL, request: request)
+    }
+
+    func fetchBootstrap(
+        at baseURL: URL,
+        bearerToken: String,
+        pinnedCertSHA256: String?,
+        timeout: TimeInterval?
+    ) async throws -> BootstrapSnapshot {
+        try await fetchBootstrap(at: baseURL, bearerToken: bearerToken)
+    }
+
+    func resolveReachableEndpoint(
+        for profile: ServerProfile,
+        networkInterface: NetworkInterfaceClass
+    ) async throws -> (endpoint: ServerEndpoint, snapshot: BootstrapSnapshot) {
+        let resolved = try await resolveReachableEndpoint(for: profile)
+        let endpoint: ServerEndpoint
+        if let existing = profile.endpoint(for: resolved.url) {
+            endpoint = existing
+        } else {
+            endpoint = try ServerEndpoint(url: resolved.url)
+        }
+        return (endpoint, resolved.snapshot)
+    }
+}
+
 /// Async/await HTTP & SSE client for Looper's `/api/mobile/*` and `/api/v1/*` contracts.
 public final class LooperAPIClient: LooperClientProtocol, Sendable {
     public let profile: ServerProfile?
     private let tokenStore: any TokenStore
-    private let session: any URLSessionProtocol
+    private let explicitSession: (any URLSessionProtocol)?
+    private let sessionProvider: any EndpointSessionProvider
+    private let connectionManager: ConnectionManager
     private let sseClient: SSEStreamClient
     private let onUnauthorized: (@Sendable () async -> Void)?
 
     public init(
         profile: ServerProfile?,
         tokenStore: any TokenStore,
-        session: any URLSessionProtocol = URLSession.shared,
-        sseClient: SSEStreamClient = SSEStreamClient(),
+        session: (any URLSessionProtocol)? = nil,
+        sessionProvider: any EndpointSessionProvider = PinnedCertSessionPool.shared,
+        connectionManager: ConnectionManager = ConnectionManager(),
+        sseClient: SSEStreamClient? = nil,
         onUnauthorized: (@Sendable () async -> Void)? = nil
     ) {
         self.profile = profile
         self.tokenStore = tokenStore
-        self.session = session
-        self.sseClient = sseClient
+        self.explicitSession = session
+        self.sessionProvider = sessionProvider
+        self.connectionManager = connectionManager
+        if let sseClient {
+            self.sseClient = sseClient
+        } else {
+            let capturedProfile = profile
+            let transport = URLSessionSSETransport(
+                sessionProvider: sessionProvider,
+                pinProvider: { url in
+                    Self.resolvePinnedCertSHA256(for: url, in: capturedProfile)
+                }
+            )
+            self.sseClient = SSEStreamClient(transport: transport)
+        }
         self.onUnauthorized = onUnauthorized
     }
 
@@ -170,6 +252,14 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         baseURL: URL,
         request: PairExchangeRequest
     ) async throws -> PairExchangeResponse {
+        try await exchangePairingCode(baseURL: baseURL, request: request, pinnedCertSHA256: nil)
+    }
+
+    public func exchangePairingCode(
+        baseURL: URL,
+        request: PairExchangeRequest,
+        pinnedCertSHA256: String?
+    ) async throws -> PairExchangeResponse {
         let normalized = try ServerProfile.validateAndNormalizeURL(baseURL)
         let url = endpointURL(baseURL: normalized, path: "/api/mobile/pair/exchange")
         var urlRequest = URLRequest(url: url)
@@ -177,7 +267,12 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.httpBody = try JSONEncoder().encode(request)
-        return try await execute(urlRequest, expecting: PairExchangeResponse.self, isAuthenticated: false)
+        return try await execute(
+            urlRequest,
+            expecting: PairExchangeResponse.self,
+            isAuthenticated: false,
+            pinnedCertSHA256: pinnedCertSHA256
+        )
     }
 
     // MARK: - Mobile Endpoints
@@ -190,6 +285,15 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     /// Fetches `/api/mobile/bootstrap` against an explicit URL and Bearer token (used by
     /// direct-token pairing and multi-endpoint failover probes).
     public func fetchBootstrap(at baseURL: URL, bearerToken: String) async throws -> BootstrapSnapshot {
+        try await fetchBootstrap(at: baseURL, bearerToken: bearerToken, pinnedCertSHA256: nil, timeout: nil)
+    }
+
+    public func fetchBootstrap(
+        at baseURL: URL,
+        bearerToken: String,
+        pinnedCertSHA256: String?,
+        timeout: TimeInterval? = nil
+    ) async throws -> BootstrapSnapshot {
         let normalized = try ServerProfile.validateAndNormalizeURL(baseURL)
         let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
@@ -197,38 +301,45 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         }
         var request = URLRequest(url: ServerProfile.endpointURL(baseURL: normalized, path: "/api/mobile/bootstrap"))
         request.httpMethod = "GET"
+        if let timeout, timeout > 0 {
+            request.timeoutInterval = timeout
+        }
         request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        return try await execute(request, expecting: BootstrapSnapshot.self)
+        return try await execute(
+            request,
+            expecting: BootstrapSnapshot.self,
+            pinnedCertSHA256: pinnedCertSHA256
+        )
     }
 
-    /// Probes `profile.candidateURLs` in order (primary first, then alternates), falling back
-    /// only on network/transport or 5xx errors and never swallowing 401/403 auth errors.
+    /// Probes `profile.endpoints` with direct-first routing on the current network interface.
     public func resolveReachableEndpoint(for profile: ServerProfile) async throws -> (url: URL, snapshot: BootstrapSnapshot) {
+        let resolved = try await resolveReachableEndpoint(for: profile, networkInterface: .wifi)
+        return (resolved.endpoint.url, resolved.snapshot)
+    }
+
+    /// Probes `profile.endpoints` using `ConnectionManager` (direct LAN first with 800ms timeout on Wi-Fi,
+    /// skipping LAN on cellular 5G, failing over on transport errors and `503 tunnel_offline`, never swallowing 401/403).
+    public func resolveReachableEndpoint(
+        for profile: ServerProfile,
+        networkInterface: NetworkInterfaceClass
+    ) async throws -> (endpoint: ServerEndpoint, snapshot: BootstrapSnapshot) {
         guard let token = try? tokenStore.load(forKey: profile.tokenKey), !token.isEmpty else {
             throw LooperAPIError.missingToken
         }
 
-        var lastError: (any Error)?
-        for candidate in profile.candidateURLs {
-            do {
-                let snapshot = try await fetchBootstrap(at: candidate, bearerToken: token)
-                return (candidate, snapshot)
-            } catch let apiError as LooperAPIError {
-                if apiError.isAuthOrPolicyError {
-                    throw apiError
-                }
-                if apiError.isRetryableEndpointError {
-                    lastError = apiError
-                    continue
-                }
-                throw apiError
-            } catch {
-                lastError = error
-                continue
-            }
+        return try await connectionManager.resolveReachableEndpoint(
+            for: profile,
+            network: networkInterface
+        ) { endpoint, timeout in
+            try await self.fetchBootstrap(
+                at: endpoint.url,
+                bearerToken: token,
+                pinnedCertSHA256: endpoint.pinnedCertSHA256,
+                timeout: timeout
+            )
         }
-        throw lastError ?? LooperAPIError.networkError("No reachable endpoint for \(profile.name).")
     }
 
     public func registerPushToken(_ registration: PushTokenRegistration) async throws {
@@ -489,9 +600,10 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     private func execute<T: Decodable & Sendable>(
         _ request: URLRequest,
         expecting type: T.Type,
-        isAuthenticated: Bool = true
+        isAuthenticated: Bool = true,
+        pinnedCertSHA256: String? = nil
     ) async throws -> T {
-        let (data, http) = try await performRaw(request)
+        let (data, http) = try await performRaw(request, pinnedCertSHA256: pinnedCertSHA256)
         try await checkStatus(http, data: data, isAuthenticated: isAuthenticated)
 
         let decoder = JSONDecoder()
@@ -559,11 +671,24 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         return EmptyResult()
     }
 
-    private func performRaw(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func performRaw(
+        _ request: URLRequest,
+        pinnedCertSHA256: String? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        let activeSession: any URLSessionProtocol
+        if let explicitSession {
+            activeSession = explicitSession
+        } else if let url = request.url {
+            let effectivePin = pinnedCertSHA256 ?? Self.resolvePinnedCertSHA256(for: url, in: profile)
+            activeSession = sessionProvider.dataSession(for: url, pinnedCertSHA256: effectivePin)
+        } else {
+            activeSession = URLSession.shared
+        }
+
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession.data(for: request)
         } catch {
             throw LooperAPIError.networkError(error.localizedDescription)
         }
@@ -571,6 +696,25 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             throw LooperAPIError.invalidResponse
         }
         return (data, http)
+    }
+
+    static func resolvePinnedCertSHA256(for requestURL: URL, in profile: ServerProfile?) -> String? {
+        guard let profile,
+              let reqScheme = requestURL.scheme?.lowercased(),
+              reqScheme == "https",
+              let reqHost = requestURL.host?.lowercased() else {
+            return nil
+        }
+        let reqPort = requestURL.port ?? 443
+        for endpoint in profile.endpoints {
+            guard endpoint.url.scheme?.lowercased() == "https",
+                  endpoint.url.host?.lowercased() == reqHost,
+                  (endpoint.url.port ?? 443) == reqPort else {
+                continue
+            }
+            return endpoint.pinnedCertSHA256
+        }
+        return nil
     }
 
     private func checkStatus(
@@ -599,6 +743,12 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                 reason: errorDetail?.details?.reason
             )
         }
+        if http.statusCode == 503 {
+            if let tunnelOffline = Self.decodeTunnelOffline(from: data) {
+                // Relay reports host offline: NEVER invoke onUnauthorized or clear device tokens.
+                throw tunnelOffline
+            }
+        }
         if http.statusCode == 202 {
             if let envelope = try? JSONDecoder().decode(APIEnvelope<EmptyResult>.self, from: data),
                envelope.status == "needs_confirmation",
@@ -621,6 +771,29 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             let rawText = String(data: data, encoding: .utf8) ?? ""
             throw LooperAPIError.httpError(statusCode: http.statusCode, message: rawText)
         }
+    }
+
+    /// Decodes a Relay `503 Service Unavailable` `{"error":"tunnel_offline","slug":"..."}` payload.
+    static func decodeTunnelOffline(from data: Data) -> LooperAPIError? {
+        guard !data.isEmpty else { return nil }
+        struct FlatTunnelOfflineDTO: Decodable {
+            let error: String?
+            let slug: String?
+        }
+        if let flat = try? JSONDecoder().decode(FlatTunnelOfflineDTO.self, from: data),
+           flat.error?.trimmingCharacters(in: .whitespacesAndNewlines) == "tunnel_offline" {
+            let cleanedSlug = flat.slug?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .tunnelOffline(slug: (cleanedSlug?.isEmpty == false) ? cleanedSlug : nil)
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errObj = json["error"] as? [String: Any],
+           (errObj["code"] as? String) == "tunnel_offline" {
+            let details = errObj["details"] as? [String: Any]
+            let slug = (details?["slug"] as? String ?? json["slug"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return .tunnelOffline(slug: (slug?.isEmpty == false) ? slug : nil)
+        }
+        return nil
     }
 
     static func decodeErrorDetail(from data: Data) -> APIErrorDetail? {

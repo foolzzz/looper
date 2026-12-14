@@ -123,9 +123,164 @@ struct PairingURITests {
             URL(string: "https://mac.tailnet.ts.net")!,
         ])
 
-        #expect(throws: ServerURLValidationError.insecureScheme("192.168.1.50")) {
-            try decoded.addAlternateURL(URL(string: "http://192.168.1.50:8767")!)
+        // Private LAN HTTP (RFC1918) is permitted for direct LAN access and classified as .directLAN.
+        try decoded.addAlternateURL(URL(string: "http://192.168.1.50:8767")!)
+        let lanEndpoint = try #require(decoded.endpoint(for: URL(string: "http://192.168.1.50:8767")!))
+        #expect(lanEndpoint.kind == .directLAN)
+        #expect(lanEndpoint.isPlaintextLAN == true)
+        #expect(lanEndpoint.transportLabel == "LAN HTTP")
+
+        // Public plaintext HTTP remains strictly rejected.
+        #expect(throws: ServerURLValidationError.insecureScheme("203.0.113.10")) {
+            try decoded.addAlternateURL(URL(string: "http://203.0.113.10:8767")!)
         }
+    }
+
+    @Test("Allows plaintext HTTP for loopback, RFC1918, CGNAT, IPv6 ULA/link-local, and .local while rejecting public HTTP")
+    func privateLANHTTPPolicyAndPublicRejection() throws {
+        let allowedPlaintext = [
+            "http://127.0.0.1:8767",
+            "http://localhost:8767",
+            "http://[::1]:8767",
+            "http://10.0.0.12:8767",
+            "http://172.16.0.1:8767",
+            "http://172.31.255.254:8767",
+            "http://192.168.1.50:8767",
+            "http://100.64.0.1:8767",
+            "http://100.100.42.9:8767",
+            "http://100.127.255.254:8767",
+            "http://[fc00::1]:8767",
+            "http://[fd12:3456:789a::1]:8767",
+            "http://[fe80::1]:8767",
+            "http://my-mac.local:8767",
+        ]
+        for raw in allowedPlaintext {
+            let url = try #require(URL(string: raw))
+            let normalized = try ServerProfile.validateAndNormalizeURL(url)
+            let endpoint = try ServerEndpoint(url: normalized)
+            #expect(endpoint.kind == .directLAN)
+        }
+
+        let rejectedPublicPlaintext: [(String, String)] = [
+            ("http://looper.example.com:8767", "looper.example.com"),
+            ("http://8.8.8.8:8767", "8.8.8.8"),
+            ("http://203.0.113.10:8767", "203.0.113.10"),
+            ("http://172.15.255.255:8767", "172.15.255.255"),
+            ("http://172.32.0.1:8767", "172.32.0.1"),
+            ("http://100.63.255.255:8767", "100.63.255.255"),
+            ("http://100.128.0.1:8767", "100.128.0.1"),
+            ("http://192.169.0.1:8767", "192.169.0.1"),
+            ("http://[2001:db8::1]:8767", "[2001:db8::1]"),
+            ("http://.local:8767", ".local"),
+        ]
+        for (raw, expectedHost) in rejectedPublicPlaintext {
+            let url = try #require(URL(string: raw))
+            #expect(throws: ServerURLValidationError.insecureScheme(expectedHost)) {
+                _ = try ServerProfile.validateAndNormalizeURL(url)
+            }
+        }
+    }
+
+    @Test("Parses looper://pair v1.1 repeatable alt= and fp= binding pin only to direct HTTPS endpoints")
+    func parsesV11MultiEndpointAndFingerprintPinning() throws {
+        let rawFP = "SHA256:AA:BB:CC:DD:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:01:23:45:67:89:ab:cd:ef:fe:dc:ba:98"
+        let expectedFP = "aabbccdd00112233445566778899aabbccddeeff0123456789abcdeffedcba98"
+
+        let uriString =
+            "looper://pair?url=https%3A%2F%2F192.168.1.50%3A8767"
+            + "&code=PAIR-V11"
+            + "&name=Studio%20Mac"
+            + "&alt=https%3A%2F%2Fstudio-mac.looper.example.com"
+            + "&alt=http%3A%2F%2Fstudio-mac.local%3A8767"
+            + "&fp=\(rawFP.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)"
+
+        let parsed = try PairingURI.parse(uriString)
+        #expect(parsed.serverURL.absoluteString == "https://192.168.1.50:8767")
+        #expect(parsed.alternateURLs.map(\.absoluteString) == [
+            "https://studio-mac.looper.example.com",
+            "http://studio-mac.local:8767",
+        ])
+        #expect(parsed.pinnedCertSHA256 == expectedFP)
+        #expect(parsed.endpoints.count == 3)
+
+        // Direct LAN HTTPS receives the self-signed pin.
+        #expect(parsed.endpoints[0].kind == .directLAN)
+        #expect(parsed.endpoints[0].pinnedCertSHA256 == expectedFP)
+        #expect(parsed.endpoints[0].fingerprintPrefix == "aabbccdd0011")
+
+        // Public Relay keeps standard CA verification (pin MUST NOT override Relay CA).
+        #expect(parsed.endpoints[1].kind == .relay)
+        #expect(parsed.endpoints[1].pinnedCertSHA256 == nil)
+
+        // Plaintext LAN HTTP cannot carry a TLS pin.
+        #expect(parsed.endpoints[2].kind == .directLAN)
+        #expect(parsed.endpoints[2].isPlaintextLAN == true)
+        #expect(parsed.endpoints[2].pinnedCertSHA256 == nil)
+
+        // Invalid fingerprint fails fast.
+        #expect(throws: PairingURIError.invalidFingerprint("not-hex-64")) {
+            _ = try PairingURI.parse("looper://pair?url=https%3A%2F%2F192.168.1.50%3A8767&code=PAIR-BADFP&fp=not-hex-64")
+        }
+    }
+
+    @Test("Parses JSON pairing payloads with endpoints, alt, and cert_sha256 / fp")
+    func parsesJSONPayloadWithEndpointsAndFingerprint() throws {
+        let validFP = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let json = """
+        {
+          "url": "https://192.168.1.50:8767",
+          "code": "JSON-V11",
+          "name": "Office Mac",
+          "alt": ["https://office.relay.example.com"],
+          "cert_sha256": "sha256:\(validFP)"
+        }
+        """
+        let parsed = try PairingURI.parse(json)
+        #expect(parsed.endpoints.count == 2)
+        #expect(parsed.endpoints[0].kind == .directLAN)
+        #expect(parsed.endpoints[0].pinnedCertSHA256 == validFP)
+        #expect(parsed.endpoints[1].kind == .relay)
+        #expect(parsed.endpoints[1].pinnedCertSHA256 == nil)
+
+        let richJSON = """
+        {
+          "code": "JSON-RICH",
+          "endpoints": [
+            {"url": "https://10.0.0.5:8767", "kind": "direct_lan", "fp": "\(validFP)"},
+            {"url": "https://direct.example.com", "kind": "direct_public"},
+            {"url": "https://host.relay.example.com", "kind": "relay"}
+          ]
+        }
+        """
+        let rich = try PairingURI.parse(richJSON)
+        #expect(rich.endpoints.count == 3)
+        #expect(rich.endpoints[0].kind == .directLAN)
+        #expect(rich.endpoints[0].pinnedCertSHA256 == validFP)
+        #expect(rich.endpoints[1].kind == .directPublic)
+        #expect(rich.endpoints[1].pinnedCertSHA256 == nil)
+        #expect(rich.endpoints[2].kind == .relay)
+        #expect(rich.endpoints[2].pinnedCertSHA256 == nil)
+    }
+
+    @Test("ServerProfile round-trips rich endpoints with kind and pinnedCertSHA256")
+    func serverProfileCodableRoundTripWithPins() throws {
+        let pin = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let lan = try ServerEndpoint(url: URL(string: "https://192.168.1.20:8767")!, kind: .directLAN, pinnedCertSHA256: pin)
+        let relay = try ServerEndpoint(url: URL(string: "https://alice.relay.example.com")!, kind: .relay)
+        let profile = try ServerProfile(name: "Alice Mac", endpoints: [lan, relay], deviceId: "dev-alice")
+
+        let data = try JSONEncoder().encode(profile)
+        let decoded = try JSONDecoder().decode(ServerProfile.self, from: data)
+        #expect(decoded == profile)
+        #expect(decoded.endpoints[0].pinnedCertSHA256 == pin)
+        #expect(decoded.endpoints[1].kind == .relay)
+        #expect(decoded.endpoints[1].pinnedCertSHA256 == nil)
+
+        // usingEndpoint preserves pin & kind metadata.
+        let switched = try decoded.usingEndpoint(relay.url)
+        #expect(switched.baseURL == relay.url)
+        #expect(switched.endpoint(for: lan.url)?.pinnedCertSHA256 == pin)
+        #expect(switched.endpoint(for: relay.url)?.kind == .relay)
     }
 
     @Test("Bonjour discovery builds suggested URLs from TXT records and streams results")
