@@ -28,7 +28,9 @@ from looper import __version__, ops_config
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # The agent system's own packages and the one helper it borrows.
-ALLOWED_MODULE = re.compile(r"looper(\.cli|\.env|\.paths|\.ops_config|\.child_env|\.agents(\.\w+)*|\.db(\.\w+)*)?")
+ALLOWED_MODULE = re.compile(
+    r"looper(\.cli|\.env|\.paths|\.ops_config|\.child_env|\.agents(\.\w+)*|\.db(\.\w+)*|\.relay(\.\w+)*)?"
+)
 
 _DRIVER = r"""
 import json, subprocess, sys, tomllib
@@ -189,6 +191,9 @@ def test_serve_starts_the_agent_system_without_upstream_modules(
             "work_dir": str(tmp_path.resolve()),
             "verbose": str(flags),
             "skip_backup": str(flags),
+            "tls_cert": "None",
+            "tls_key": "None",
+            "tls_self_signed": "False",
         }
     ]
     upstream = _upstream(result["modules"])
