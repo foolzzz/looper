@@ -12,11 +12,13 @@ from ..api_v1 import Operation, STATUS, _BOOL, _INT, _NULL_STR, _STR, _array, _o
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
 from ..projects import RequestError
+from .remote_access import ENDPOINT_SCHEMA
 
 _NULL_INT = {"type": ["integer", "null"]}
 
 _SCOPE_SCHEMA = {"type": "string", "enum": ["full", "read_only"]}
 _ENV_SCHEMA = {"type": "string", "enum": ["production", "sandbox"]}
+_PAIR_MODE_SCHEMA = {"type": "string", "enum": ["both", "direct", "relay"]}
 
 MOBILE_DEVICE = _object(
     {
@@ -88,6 +90,7 @@ OPERATIONS = (
                 "label": {"type": "string", "maxLength": 80},
                 "scope": _SCOPE_SCHEMA,
                 "public_url": {"type": "string", "maxLength": 512},
+                "mode": _PAIR_MODE_SCHEMA,
                 "ttl_seconds": {
                     "type": "integer",
                     "minimum": db_mobile_devices.MIN_PAIRING_TTL_SECONDS,
@@ -107,6 +110,8 @@ OPERATIONS = (
                 "label": _STR,
                 "expires_at": _STR,
                 "ttl_seconds": _INT,
+                "endpoints": _array(ENDPOINT_SCHEMA),
+                "cert_sha256": _NULL_STR,
             },
             closed=True,
         ),
@@ -271,6 +276,7 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
     if op_id == "mobile_devices.pair_create":
         scope = arguments.get("scope", "full")
         label = arguments.get("label", "")
+        mode = arguments.get("mode", "both")
         ttl = arguments.get("ttl_seconds", db_mobile_devices.DEFAULT_PAIRING_TTL_SECONDS)
         override_url = arguments.get("public_url")
         if override_url is not None:
@@ -279,14 +285,60 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 await mobile_push.save_public_url(server_url)
         else:
             server_url = ""
-        if not server_url:
-            stored = await mobile_push.load_public_url()
-            server_url = _default_server_url(server, stored)
+
+        stored = await mobile_push.load_public_url()
+        server_name = _server_name(server)
+        remote_access = getattr(server, "_remote_access", None) if server is not None else None
+
+        # Pre-validate mode/endpoints before consuming a pairing code row in the DB.
+        if remote_access is not None:
+            try:
+                preview = remote_access.build_pairing_uri(
+                    "placeholder",
+                    public_url=server_url or None,
+                    mode=mode,
+                    label=label,
+                    server_name=server_name,
+                    legacy_public_url=stored or None,
+                )
+            except ValueError as exc:
+                raise OpError(ErrorCode.INVALID, str(exc)) from None
+        else:
+            if mode == "relay":
+                raise OpError(ErrorCode.INVALID, "relay is not enabled or has no public URL")
+            preview = None
+
         try:
             created = await db_mobile_devices.create_pairing_code(scope=scope, label=label, ttl_seconds=ttl)
         except db_mobile_devices.MobileDeviceError as exc:
             raise OpError(ErrorCode.INVALID, str(exc)) from None
-        server_name = _server_name(server)
+
+        if remote_access is not None and preview is not None:
+            built = remote_access.build_pairing_uri(
+                created["code"],
+                public_url=server_url or None,
+                mode=mode,
+                label=label,
+                server_name=server_name,
+                legacy_public_url=stored or None,
+            )
+            return _plain(
+                {
+                    "code": created["code"],
+                    "pairing_uri": built["pairing_uri"],
+                    "server_url": built["server_url"],
+                    "server_name": built["server_name"],
+                    "scope": created["scope"],
+                    "label": created["label"],
+                    "expires_at": created["expires_at"],
+                    "ttl_seconds": created["ttl_seconds"],
+                    "endpoints": built["endpoints"],
+                    "cert_sha256": built["cert_sha256"],
+                }
+            )
+
+        if not server_url:
+            server_url = _default_server_url(server, stored)
         query = urllib.parse.urlencode(
             {"url": server_url, "code": created["code"], "name": server_name},
             quote_via=urllib.parse.quote,
@@ -301,6 +353,8 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 "label": created["label"],
                 "expires_at": created["expires_at"],
                 "ttl_seconds": created["ttl_seconds"],
+                "endpoints": [{"url": server_url, "kind": "direct_public", "tls_pinned": False}],
+                "cert_sha256": None,
             }
         )
 

@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import logging
 import random
+import ssl
 import urllib.parse
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -65,6 +66,8 @@ class RelayClientConfig:
     token: str
     local_port: int = 8767
     local_host: str = "127.0.0.1"
+    local_scheme: str = "http"
+    local_verify: bool | ssl.SSLContext = True
     public_url: str | None = None
     backoff_initial_s: float = 1.0
     backoff_max_s: float = 30.0
@@ -85,6 +88,8 @@ class RelayClientConfig:
             raise ValueError(f"relay_url must be a ws:// or wss:// URL, got {self.relay_url!r}")
         if not (1 <= self.local_port <= 65535):
             raise ValueError(f"local_port must be 1..65535, got {self.local_port}")
+        if self.local_scheme not in ("http", "https"):
+            raise ValueError(f"local_scheme must be 'http' or 'https', got {self.local_scheme!r}")
 
 
 @dataclass
@@ -188,7 +193,7 @@ class RelayClient:
         host = self.config.local_host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        return f"http://{host}:{self.config.local_port}"
+        return f"{self.config.local_scheme}://{host}:{self.config.local_port}"
 
     def status_snapshot(self) -> dict[str, Any]:
         """Read-only status dictionary suitable for ``remote_access.status`` (never contains secrets)."""
@@ -208,6 +213,7 @@ class RelayClient:
         self._connected_event.clear()
         self._http = httpx.AsyncClient(
             base_url=self.local_base_url,
+            verify=self.config.local_verify,
             follow_redirects=False,
             trust_env=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0),
