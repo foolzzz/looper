@@ -57,7 +57,7 @@ from .channels.startup_gate import OutboundStartupGate
 from .channels.chat_routing import ChatResolver, ChatStop
 from .channels.telegram import TelegramChannelAdapter
 from .channels.web import WebChannelAdapter
-from . import admission, db_backup, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
+from . import admission, db_backup, direct_tls, host_admission, keeper, output_gate, overload_recovery, self_check, task_containers
 from .kept_run import DetachKind, KeeperSettings
 from .gate_courier import GateCourier
 from .gate_service import GateReminders
@@ -941,6 +941,7 @@ async def stop_advisory_checks(task: asyncio.Task[Any] | None) -> None:
 async def _start_degraded_listener(
     *, ops: OpsConfig, host: str, port: int, runtime_root: Path,
     operator_token: str, dashboard_url: str, state: DatabaseDegraded,
+    tls_config: direct_tls.TLSConfig | None = None,
 ) -> AgentHTTPServer:
     """Open the HTTP listener in degraded mode while the database is still unreachable.
 
@@ -960,6 +961,7 @@ async def _start_degraded_listener(
         dashboard_url=dashboard_url,
         ops_config=ops,
         degraded=state,
+        tls_config=tls_config,
     )
     await server.start()
     return server
@@ -1012,10 +1014,12 @@ async def _run_agent_system(
     claude_bin: str = "claude",
     skip_backup: bool = False,
     runner_supervisor: RunnerSupervisor | None = None,
+    tls_config: direct_tls.TLSConfig | None = None,
 ) -> None:
     """Own an opted-in or supplied runner, including when startup only partly completes."""
     kwargs: dict[str, Any] = dict(ops=ops, runtime_root=runtime_root, work_dir=work_dir,
-                                  claude_bin=claude_bin, skip_backup=skip_backup)
+                                  claude_bin=claude_bin, skip_backup=skip_backup,
+                                  tls_config=tls_config)
     supervisors = [runner_supervisor] if runner_supervisor is not None else []
     sdk_manager = None
     runner_setup_seconds: float | None = None
@@ -1124,6 +1128,7 @@ async def _run_agent_system_owned(
     ownership: contextlib.AsyncExitStack | None = None,
     exit_now: Callable[[int], Any] = os._exit,
     runner_setup_seconds: float | None = None,
+    tls_config: direct_tls.TLSConfig | None = None,
 ) -> None:
     """Start the full agent system with the ops settings ``ops`` and run until interrupted."""
 
@@ -1139,7 +1144,8 @@ async def _run_agent_system_owned(
                                         claude_bin=claude_bin, skip_backup=skip_backup,
                                         runner_supervisors=runner_supervisors, ownership=ownership,
                                         exit_now=exit_now, loop_watch=loop_watch,
-                                        runner_setup_seconds=runner_setup_seconds)
+                                        runner_setup_seconds=runner_setup_seconds,
+                                        tls_config=tls_config)
     finally:
         # Startup loads process-wide routing settings; keep later serves independent, even after a failed start.
         lanes_settings.set_enabled(previous_lanes)
@@ -1153,6 +1159,7 @@ async def _run_agent_system_watched(
     skip_backup: bool, runner_supervisors: tuple[RunnerSupervisor, ...],
     ownership: contextlib.AsyncExitStack | None, exit_now: Callable[[int], Any],
     loop_watch: LoopWatch, runner_setup_seconds: float | None = None,
+    tls_config: direct_tls.TLSConfig | None = None,
 ) -> None:
     # --- Database (required) ---
     from ..db import init_pool, ensure_schema, close_pool
@@ -1222,7 +1229,8 @@ async def _run_agent_system_watched(
         outbound_gate = OutboundStartupGate()
         http_server = await _start_degraded_listener(
             ops=ops, host=host, port=port, runtime_root=runtime_root,
-            operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state)
+            operator_token=operator_token, dashboard_url=dashboard_url, state=degraded_state,
+            tls_config=tls_config)
         try:
             database_came_back = await _wait_for_database(dsn, degraded_state, degraded_stop)
             if not database_came_back:
@@ -1932,6 +1940,7 @@ async def _run_agent_system_watched(
                     channels=registry,
                     startup_steps=startup.steps,
                     loop_watch=loop_watch,
+                    tls_config=tls_config,
                 )
             else:
                 # The degraded start already opened this listener: hand it the fully started services on the
@@ -2079,9 +2088,10 @@ async def _run_agent_system_watched(
         await gate_courier.start()
         check_starting()
 
+        scheme = "https" if (tls_config is not None and tls_config.ssl_context is not None) else "http"
         logger.info(
-            "agent system running on http://%s:%d (channels=%s)",
-            host, port,
+            "agent system running on %s://%s:%d (channels=%s)",
+            scheme, host, port,
             ",".join(c["channel_id"] for c in registry.list_channels() if c.get("healthy")),
         )
 
@@ -2273,6 +2283,9 @@ def serve_agent(
     verbose: bool = False,
     skip_backup: bool = False,
     config: Path | None = None,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
+    tls_self_signed: bool = False,
 ) -> None:
     """Synchronous entry point for the agent system: ``host``, ``port``, ``runtime_root``, ``config`` and ``verbose``
     are the command line's flags (None and False: not given), read with the ops file (``ops_config.load``) before
@@ -2288,6 +2301,16 @@ def serve_agent(
     for warning in ops.warnings:
         logger.warning("%s", warning)
     _exposure_gate(ops)
+    try:
+        tls_config = direct_tls.prepare_tls(
+            runtime_root=ops.runtime_root,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            tls_self_signed=tls_self_signed,
+        )
+    except direct_tls.DirectTLSError as exc:
+        logger.error("looper serve cannot start: %s", exc)
+        raise SystemExit(1) from None
 
     resolved_work_dir = work_dir or Path.cwd()
 
@@ -2305,6 +2328,7 @@ def serve_agent(
                 work_dir=resolved_work_dir,
                 claude_bin=claude_bin,
                 skip_backup=skip_backup,
+                tls_config=tls_config,
             )
         )
     except StartupCheckFailed as exc:

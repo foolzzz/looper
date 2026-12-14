@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import time
 import uuid
 import urllib.parse
@@ -37,10 +38,11 @@ from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
 from ..ops_config import OpsConfig
 from . import (
-    api_v1, attention, config_imports, config_transfer, keeper, kept_dirs, knowledge,
+    api_v1, attention, config_imports, config_transfer, direct_tls, keeper, kept_dirs, knowledge,
     links, mobile_auth, mobile_push, operator_auth, overview, projects, request_guard,
     self_check,
 )
+from .remote_access import RemoteAccessController
 from .broadcast import Broadcaster
 from .chat_targets import ChatTargetError, resolve_chat_target
 from .message import AgentAddress
@@ -298,6 +300,9 @@ class AgentHTTPServer:
         startup_steps: dict[str, float] | None = None,
         loop_watch: LoopWatch | None = None,
         degraded: DatabaseDegraded | None = None,
+        tls_config: direct_tls.TLSConfig | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        remote_access: RemoteAccessController | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
@@ -383,6 +388,23 @@ class AgentHTTPServer:
         # Mobile device pairing rate limiter and active SSE streams indexed by device_id.
         self._pairing_limiter = mobile_auth.PairingRateLimiter(clock=clock)
         self._device_streams: dict[str, set[tuple[asyncio.Task[Any], asyncio.StreamWriter]]] = {}
+        # Optional native TLS and unified direct/Relay remote access controller.
+        self._tls_config = tls_config
+        self._ssl_context = ssl_context or (tls_config.ssl_context if tls_config is not None else None)
+        tls_mode: direct_tls.TLSMode = (
+            tls_config.mode if tls_config is not None else ("custom" if self._ssl_context is not None else "off")
+        )
+        self._remote_access = remote_access or RemoteAccessController(
+            runtime_root=runtime_root,
+            listen_host=host,
+            listen_port=port,
+            tls_mode=tls_mode,
+            cert_sha256=tls_config.cert_sha256 if tls_config is not None else None,
+            cert_path=tls_config.cert_path if tls_config is not None else None,
+            server_name=self._public_host or socket.gethostname() or "looper",
+            dashboard_url=dashboard_url,
+            clock=clock,
+        )
 
     @property
     def listening(self) -> bool:
@@ -446,7 +468,7 @@ class AgentHTTPServer:
             self._config_imports.clear()  # what a previous server left pending
         await asyncio.to_thread(self._sessions.prune)
         self._server = await asyncio.start_server(
-            self._handle_connection, self._host, self._port
+            self._handle_connection, self._host, self._port, ssl=self._ssl_context
         )
         if self._dashboard_assets_check is not None:
             self_check.log_problems([self._dashboard_assets_check])
@@ -454,6 +476,8 @@ class AgentHTTPServer:
         attention.use_status_checks(self._checks_now, catchup=catchup)
         if self._port == 0:
             self._port = self._server.sockets[0].getsockname()[1]
+        self._remote_access.update_listener(self._host, self._port)
+        await self._remote_access.start()
         if self._runtime_root is not None:
             mobile_push.set_runtime_root(self._runtime_root)
             from .server_address import Publication
@@ -465,8 +489,9 @@ class AgentHTTPServer:
                 logger.warning("Claude Code retrieval integration is unavailable: could not publish "
                                "the server address (%s); HTTP server will continue serving", exc)
         from .. import _PROCESS_STARTED_AT
-        logger.info("HTTP server listening on %s:%d (%.3f s since process start)",
-                    self._host, self._port, time.monotonic() - _PROCESS_STARTED_AT)
+        scheme = "https" if self._ssl_context is not None else "http"
+        logger.info("HTTP server listening on %s://%s:%d (%.3f s since process start)",
+                    scheme, self._host, self._port, time.monotonic() - _PROCESS_STARTED_AT)
 
         self._summary_started = self._clock()
         self._summary_task = asyncio.create_task(self._api_summary_loop(), name="api-latency-summary")
@@ -521,6 +546,7 @@ class AgentHTTPServer:
 
     async def stop(self) -> None:
         attention.use_status_checks(None, owner=self._checks_now)
+        await self._remote_access.stop()
         if self._summary_task is not None:
             await cancel_tasks([self._summary_task])
             self._summary_task = None
@@ -647,6 +673,8 @@ class AgentHTTPServer:
         peer_host = peer[0] if peer else None
         own = writer.get_extra_info("sockname")
         listen_host = own[0] if own else None
+        ssl_obj = writer.get_extra_info("ssl_object")
+        is_tls = isinstance(ssl_obj, (ssl.SSLObject, ssl.SSLSocket))
         sign_in_headers = None
         try:
             request_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
@@ -677,8 +705,12 @@ class AgentHTTPServer:
             sign_in_headers = SIGN_IN_HEADERS if area is operator_auth.Access.SIGN_IN else None
 
             # Refused before its body is read: another site's page cannot even upload.
+            effective_allowed_hosts = (
+                *self._allowed_hosts,
+                *(self._remote_access.extra_allowed_hosts() if self._remote_access is not None else ()),
+            )
             refused = request_guard.refusal(headers, bind_host=self._host, public_host=self._public_host,
-                                            allowed_hosts=self._allowed_hosts)
+                                            allowed_hosts=effective_allowed_hosts)
             if refused:
                 logger.warning("refused %s %s: %s", method, path, refused)
                 status, answer = (api_v1.error(ErrorCode.FORBIDDEN, refused) if streamed
@@ -722,8 +754,7 @@ class AgentHTTPServer:
                     token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
                     if mobile_auth.is_device_bearer(headers):
-                        if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
-                            mobile_auth.log_auth_rejected(reason="https_required", path=path, peer_host=peer_host)
+                        if not self._check_mobile_transport(headers, peer_host=peer_host, is_tls=is_tls, path=path):
                             status, answer = api_v1.error(
                                 ErrorCode.FORBIDDEN,
                                 "https_required: remote mobile device tokens require HTTPS",
@@ -833,7 +864,9 @@ class AgentHTTPServer:
             if area is operator_auth.Access.SIGN_IN:
                 await self._handle_sign_in(method, path, query, headers, body, peer_host, writer)
             elif area is operator_auth.Access.MOBILE:
-                await self._handle_mobile_api(method, path, query, headers, body, peer_host, local, reader, writer)
+                await self._handle_mobile_api(
+                    method, path, query, headers, body, peer_host, local, reader, writer, is_tls=is_tls
+                )
             elif area is operator_auth.Access.AGENT:
                 await self._handle_agent_api(method, path, headers, body, writer)
             elif area is operator_auth.Access.CLIENT:
@@ -1697,6 +1730,26 @@ class AgentHTTPServer:
     def _mobile_server_name(self) -> str:
         return self._public_host or socket.gethostname() or "looper"
 
+    def _check_mobile_transport(
+        self,
+        headers: Mapping[str, str],
+        *,
+        peer_host: str | None,
+        is_tls: bool,
+        path: str,
+    ) -> bool:
+        allow_lan = self._remote_access.allow_private_lan_http if self._remote_access is not None else False
+        reason = mobile_auth.mobile_transport_rejection_reason(
+            headers,
+            peer_host=peer_host,
+            is_tls=is_tls,
+            allow_private_lan_http=allow_lan,
+        )
+        if reason is not None:
+            mobile_auth.log_auth_rejected(reason=reason, path=path, peer_host=peer_host)
+            return False
+        return True
+
     async def _authenticate_mobile_request(
         self,
         path: str,
@@ -1704,6 +1757,7 @@ class AgentHTTPServer:
         *,
         peer_host: str | None,
         local: bool,
+        is_tls: bool = False,
         allow_operator: bool = False,
     ) -> tuple[dict[str, Any] | None, bool, tuple[str, dict[str, Any]] | None]:
         """Authenticate a ``/api/mobile/*`` request.
@@ -1711,8 +1765,7 @@ class AgentHTTPServer:
         Returns ``(device_or_none, is_operator, error_tuple_or_none)``.
         """
         if mobile_auth.is_device_bearer(headers):
-            if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
-                mobile_auth.log_auth_rejected(reason="https_required", path=path, peer_host=peer_host)
+            if not self._check_mobile_transport(headers, peer_host=peer_host, is_tls=is_tls, path=path):
                 return None, False, (HTTP_403, {"error": "https_required"})
             token = operator_auth.bearer(headers) or ""
             device, reason = await db_mobile_devices.lookup_device_token(
@@ -1740,13 +1793,15 @@ class AgentHTTPServer:
         local: bool,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        is_tls: bool = False,
     ) -> None:
         if path == "/api/mobile/pair/exchange":
             if method != "POST":
                 writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
                 await writer.drain()
                 return
-            await self._mobile_pair_exchange(headers, body, peer_host, writer)
+            await self._mobile_pair_exchange(headers, body, peer_host, writer, is_tls=is_tls)
             return
 
         if path == "/api/mobile/bootstrap":
@@ -1755,7 +1810,7 @@ class AgentHTTPServer:
                 await writer.drain()
                 return
             device, _is_op, err = await self._authenticate_mobile_request(
-                path, headers, peer_host=peer_host, local=local, allow_operator=True
+                path, headers, peer_host=peer_host, local=local, is_tls=is_tls, allow_operator=True
             )
             if err is not None:
                 status, payload = err
@@ -1775,7 +1830,7 @@ class AgentHTTPServer:
                 await writer.drain()
                 return
             device, _, err = await self._authenticate_mobile_request(
-                path, headers, peer_host=peer_host, local=local, allow_operator=False
+                path, headers, peer_host=peer_host, local=local, is_tls=is_tls, allow_operator=False
             )
             if err is not None or device is None:
                 status, payload = err or (HTTP_401, {"error": "unauthorized"})
@@ -1793,7 +1848,7 @@ class AgentHTTPServer:
                 await writer.drain()
                 return
             device, _, err = await self._authenticate_mobile_request(
-                path, headers, peer_host=peer_host, local=local, allow_operator=False
+                path, headers, peer_host=peer_host, local=local, is_tls=is_tls, allow_operator=False
             )
             if err is not None or device is None:
                 status, payload = err or (HTTP_401, {"error": "unauthorized"})
@@ -1817,7 +1872,7 @@ class AgentHTTPServer:
                 await writer.drain()
                 return
             device, _is_op, err = await self._authenticate_mobile_request(
-                path, headers, peer_host=peer_host, local=local, allow_operator=True
+                path, headers, peer_host=peer_host, local=local, is_tls=is_tls, allow_operator=True
             )
             if err is not None:
                 status, payload = err
@@ -1851,9 +1906,12 @@ class AgentHTTPServer:
         body: bytes,
         peer_host: str | None,
         writer: asyncio.StreamWriter,
+        *,
+        is_tls: bool = False,
     ) -> None:
-        if not mobile_auth.is_mobile_transport_allowed(headers, peer_host=peer_host):
-            mobile_auth.log_auth_rejected(reason="https_required", path="/api/mobile/pair/exchange", peer_host=peer_host)
+        if not self._check_mobile_transport(
+            headers, peer_host=peer_host, is_tls=is_tls, path="/api/mobile/pair/exchange"
+        ):
             writer.write(_json_response(HTTP_403, {"error": "https_required"}, headers=V1_HEADERS))
             await writer.drain()
             return
@@ -2439,6 +2497,9 @@ class AgentHTTPServer:
                             })
             except Exception:
                 pass
+        if (remote_access := getattr(self, "_remote_access", None)) is not None:
+            if (relay_check := remote_access.health_check()) is not None:
+                checks.append(relay_check)
         pool = self._worker_pool
         if pool is None or not (status := pool.keeper_status()):
             return checks

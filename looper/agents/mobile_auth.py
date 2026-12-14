@@ -14,6 +14,7 @@ Strict boundaries (RFC ``mobile-ios-v0`` §7):
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import time
@@ -53,7 +54,34 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "mobile_push.test",
     "clients.create",
     "clients.revoke",
+    "remote_access.configure_direct",
+    "remote_access.configure_relay",
+    "remote_access.relay_join",
 })
+
+# Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
+# explicitly enables ``allow_private_lan_http``. Loopback is handled separately; public IPs
+# are never included here.
+_PRIVATE_LAN_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def is_private_lan_ip(host: str | None) -> bool:
+    """True strictly for private LAN / CGNAT / IPv6 ULA or link-local IP addresses.
+
+    Excludes loopback (127.0.0.0/8, ::1), unspecified, multicast, link-local IPv4
+    (169.254.0.0/16), hostnames, and all public IP addresses.
+    """
+    addr = ip_address(host)
+    if addr is None or addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return False
+    return any(addr in net for net in _PRIVATE_LAN_NETWORKS if addr.version == net.version)
 
 
 def is_device_bearer(headers: Mapping[str, str]) -> bool:
@@ -78,23 +106,61 @@ def _forwarded_proto(headers: Mapping[str, str]) -> str | None:
     return None
 
 
-def is_mobile_transport_allowed(headers: Mapping[str, str], *, peer_host: str | None) -> bool:
-    """Enforce the remote HTTPS gate for mobile device tokens and pairing exchange.
+def mobile_transport_rejection_reason(
+    headers: Mapping[str, str],
+    *,
+    peer_host: str | None,
+    is_tls: bool = False,
+    allow_private_lan_http: bool = False,
+) -> str | None:
+    """Return ``None`` when the transport is allowed for mobile auth, else a structured log reason.
 
     Allowed:
+    - Native TLS directly on ``looper serve`` (``is_tls=True``).
     - Direct loopback peer (e.g. local dev / iOS Simulator) with no proxy headers.
-    - Loopback peer behind a local reverse proxy (e.g. cloudflared / tailscale serve)
-      whose forwarded protocol is ``https``.
-    Rejected:
-    - Any non-loopback peer (direct plaintext remote HTTP).
-    - Any proxied loopback request whose forwarded protocol is missing or not ``https``.
+    - Loopback peer behind a local reverse proxy or built-in RelayClient whose forwarded
+      protocol is ``https``.
+    - Direct private LAN peer (RFC1918 / CGNAT / IPv6 ULA / link-local, no proxy headers)
+      only when ``allow_private_lan_http=True``.
+
+    Rejected (client receives HTTP 403 ``https_required``):
+    - Proxied loopback request whose forwarded protocol is missing or not ``https``.
+    - Plaintext private LAN peer when ``allow_private_lan_http=False`` or proxy headers are present.
+    - Any plaintext public IP or unknown peer.
     """
-    if peer_host is None or not is_loopback(peer_host):
-        return False
+    if is_tls:
+        return None
+    if peer_host is None:
+        return "https_required"
     proxied = any(name in headers for name in operator_auth.PROXY_HEADERS)
-    if not proxied:
-        return True
-    return _forwarded_proto(headers) == "https"
+    if is_loopback(peer_host):
+        if not proxied:
+            return None
+        return None if _forwarded_proto(headers) == "https" else "https_required"
+    if is_private_lan_ip(peer_host):
+        if allow_private_lan_http and not proxied:
+            return None
+        return "private_lan_http_disabled" if not allow_private_lan_http else "https_required"
+    return "public_plaintext_denied"
+
+
+def is_mobile_transport_allowed(
+    headers: Mapping[str, str],
+    *,
+    peer_host: str | None,
+    is_tls: bool = False,
+    allow_private_lan_http: bool = False,
+) -> bool:
+    """Enforce the transport security gate for mobile device tokens and pairing exchange."""
+    return (
+        mobile_transport_rejection_reason(
+            headers,
+            peer_host=peer_host,
+            is_tls=is_tls,
+            allow_private_lan_http=allow_private_lan_http,
+        )
+        is None
+    )
 
 
 def client_ip_hint(headers: Mapping[str, str], *, peer_host: str | None) -> str:

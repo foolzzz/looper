@@ -159,6 +159,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Change the database schema without the pg_dump backup otherwise taken first into "
              "<runtime root>/backups (logged as a warning).",
     )
+    serve.add_argument(
+        "--tls-cert",
+        help="Path to a PEM certificate chain for native HTTPS on the HTTP listener.",
+    )
+    serve.add_argument(
+        "--tls-key",
+        help="Path to the PEM private key matching --tls-cert.",
+    )
+    serve.add_argument(
+        "--tls-self-signed", action="store_true",
+        help="Generate and use a local ECDSA P-256 self-signed TLS certificate under <runtime root>/tls/ "
+             "for direct LAN/private-network HTTPS (paired via QR SHA-256 fingerprint pin).",
+    )
     auth = commands.add_parser("auth", allow_abbrev=False, help="Manage the browser sign-in password and sessions.")
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     set_password = auth_commands.add_parser("set-password", allow_abbrev=False,
@@ -789,6 +802,9 @@ def main(argv: list[str] | None = None) -> int:
         work_dir=Path.cwd(),
         verbose=args.verbose,
         skip_backup=args.skip_backup,
+        tls_cert=Path(args.tls_cert) if args.tls_cert else None,
+        tls_key=Path(args.tls_key) if args.tls_key else None,
+        tls_self_signed=args.tls_self_signed,
     )
     return 0
 
