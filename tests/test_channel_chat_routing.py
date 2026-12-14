@@ -195,9 +195,9 @@ def test_lark_binding_cannot_bypass_native_eligibility(
             return RouteDecision(RouteAction.ADMIT, "manager-bound", True)
         adapter = _lark(tmp_path, bus, transport, resolve_chat=resolve)
         await adapter._handle_lark_event(event)
-        expected = [] if event.get("chat_type") == "group" and not event.get("mentions") else [("channel-lark", "oc_1")]
-        assert resolved == expected
+        assert resolved == [("channel-lark", "oc_1")]
         assert lark_observations == transport.calls == []
+        assert bus.journal.undelivered() == []
         await adapter.stop()
     asyncio.run(main())
 

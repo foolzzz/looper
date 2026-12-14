@@ -994,3 +994,34 @@ def test_lark_status_replace_limited_to_short_turns_without_intervening_activity
             await bus.shutdown()
 
     asyncio.run(main())
+
+
+def test_dismiss_retracts_status_message_and_falls_back_when_delete_fails(caplog: pytest.LogCaptureFixture) -> None:
+    chat = _Chat()
+    deleted: list[tuple[str, str]] = []
+
+    async def delete_ok(chat_id: str, message_id: str) -> None:
+        deleted.append((chat_id, message_id))
+
+    async def delete_fail(chat_id: str, message_id: str) -> None:
+        raise RuntimeError("recall window elapsed")
+
+    async def main() -> None:
+        lines = _lines(chat, interval=5.0)
+        await lines.update("c_retract", "oc_1", _phase(0))
+        await lines.dismiss("c_retract", delete_ok)
+        # Subsequent updates on a dismissed correlation_id are ignored.
+        await lines.update("c_retract", "oc_1", _phase(1))
+
+        await lines.update("c_fallback", "oc_1", _phase(0))
+        await lines.dismiss("c_fallback", delete_fail)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(main())
+
+    assert deleted == [("oc_1", "om_1")]
+    assert len(chat.sent) == 2
+    assert len(chat.edits) == 1
+    assert chat.edits[0].startswith("✅ 完成 · 用时 0s")
+    assert "could not retract status message om_2" in caplog.text
+
