@@ -392,3 +392,14 @@ looper/agents/
 - [ ] 中英文内容都可用。
 - [ ] 首屏或高保真的改动附了截图。
 - [ ] 界面和截图里没有私有数据或本机路径。
+
+---
+
+## 桌面交互与编排演进规划（对标桌面级 ADE）
+
+Looper 已具备 7×24 常驻数字员工后端、全局消息路由、PostgreSQL 持久化账本、Cost Guard、原生 iOS 端、Managed Browser（Mode A）与无打扰后台桌面服务（Mode C）。为进一步缩小与桌面级 Agent 工作站（如 Orca）在桌面白盒交互、多账号韧性与即兴编排上的体验差距，已将系统化差距盘点与 P0–P2 分期补齐路线沉淀至 [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)，核心方向包括：
+
+1. **P0-1 Provider 多账号凭证池与限流自动切换**：为 `claude_code`/`codex`/`agy` 提供托管多账号、5h/周额度监控与撞限流自动切池（优先通过文件级凭据隔离消除 `agy` 老进程覆写新凭证竞态）。
+2. **P0-2 白盒交互工作台与一键人工接管**：在 `web/` 补齐 Worktree 拓扑视图、Live Agent 实时流分屏、暂停接管/交还与跨会话全文检索。
+3. **P1-1 轻量即兴动态组队与围栏止损**：在三层重治理流水线之外补充轻量 `dispatch / mailbox / fence` 原语，支持任意 Manager 临时拉起异构子 Agent、休眠唤醒与分支原地续聊。
+4. **P1-2 / P2 移动端模拟器验收、弹性环境与工作台轻插件**：复用 Mode C 安全模型补齐 iOS/Android 模拟器验收，并演进跨机派单与声明式面板扩展。
