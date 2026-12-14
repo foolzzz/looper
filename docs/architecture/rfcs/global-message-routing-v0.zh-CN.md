@@ -370,7 +370,13 @@ Rules:
 #### Phase 2：确定性规则表 + 路由试算 UI + 统一机器人体验 + 路由可观测（已实现）
 - 新增 `routing_rules` 迁移（`global_message_routing_p2`）、ReDoS 安全正则校验、v1 CRUD API（`routing_rules.{list,create,update,delete}`）、CLI 与 Settings → Routing（含规则管理、交互式 `routing.simulate` Dry-Run 试算器与路由指标卡片）；
 - `channel_configs` 新增 `reply_attribution`（`prefix` / `explicit_only` / `hidden`）与 `handoff_context_turns`（`0–4`，同信任边界跨管家轻量交接，默认 `0` 无额外查询）；
-- 新增 `chat_routing_events` 观测表并在 `manager_metrics.get` 补充 `routing` 指标分组与 R4 失败率告警。
+- 新增 `chat_routing_events` 观测表并在 `manager_metrics.get` 补充 `routing` 指标分组与 R4 失败率告警；
+- **Lark 实时旁听与显式绑定群增强**：
+  - `LarkChannelAdapter._prepare_locked_lark_event` 仅对未开启 `ambient` 的群提前拦截非 `@bot` 消息，避免实时链路阻断 `AdmitMode.AMBIENT`；
+  - `admits_ambient_sender` 允许人类成员以及**当前群 `allowed_senders` 中显式列入的协作 bot** 进入 `ambient` 评估（开放 `sender_policy=chat` 下未列名的陌生 bot 仍保持拦截）；
+  - 显式绑定群（`manager_chat_bindings`）同步支持 R2 忽略规则（`action=ignore`）与本群专属 `route_to` 规则，并在 `admit_mode=ambient` 时对未命中规则的非 `@bot` 消息执行限流 + 话题亲和 + R4 相关性过滤（低置信度或无关消息 fail-closed 静默忽略，零表情、零回复），`routing.simulate` 保持同构；
+  - Lark 轮询循环将 `ambient` 群纳入 30s 快速轮询兜底（`bots_only=False` 且经 `inbox.processed` 去重），补齐平台未通过 WebSocket 推送的非 `@bot` 群消息及允许列表中的 bot 消息；`catchup_chats` 同步覆盖 `channel_chat_admissions`；
+  - 当 Manager 正常文本回复为精确标记 `[NO_REPLY]` 且无卡片/报错时，Lark 渠道跳过正文发送并撤回已打开的临时状态气泡，实现回合内按需静默。
 
 #### Phase 3：统一事件入站与数字员工自主运维
 - 将消息流（Message Stream）、Intents 与外部告警事件接入同一 `Global Message Router`，让数字员工在各自 Scope 内同时具备「按需接单响应」与「主动巡检运维」能力。
