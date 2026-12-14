@@ -234,9 +234,10 @@ class RelayClient:
 
     async def wait_connected(self, timeout: float = 10.0) -> bool:
         try:
-            await asyncio.wait_for(self._connected_event.wait(), timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self._connected_event.wait()
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return False
 
     def _set_state(self, new_state: str, *, error: str | None = None) -> None:
@@ -301,9 +302,10 @@ class RelayClient:
                     delay = base * random.uniform(0.7, 1.3)
 
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                    async with asyncio.timeout(delay):
+                        await self._stop_event.wait()
                     break
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
         except asyncio.CancelledError:
             raise
@@ -335,7 +337,8 @@ class RelayClient:
 
         async with websockets.asyncio.client.connect(self.config.relay_url, **connect_kwargs) as ws:
             # Expect initial `hello` control frame from relay server.
-            raw_hello = await asyncio.wait_for(ws.recv(), timeout=self.config.connect_timeout_s)
+            async with asyncio.timeout(self.config.connect_timeout_s):
+                raw_hello = await ws.recv()
             if not isinstance(raw_hello, str):
                 raise ProtocolError("expected text hello control frame")
             hello = decode_control(raw_hello)

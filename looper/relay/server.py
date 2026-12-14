@@ -580,8 +580,9 @@ class RelayServer:
             if remaining <= 0:
                 return None
             try:
-                chunk = await asyncio.wait_for(reader.read(8192), timeout=remaining)
-            except (asyncio.TimeoutError, ConnectionError, OSError):
+                async with asyncio.timeout(remaining):
+                    chunk = await reader.read(8192)
+            except (TimeoutError, ConnectionError, OSError):
                 return None
             if not chunk:
                 return None
@@ -791,8 +792,9 @@ class RelayServer:
                 nonce = f"ping-{session.generation}-{seq}".encode("ascii")
                 waiter = await session.send_ping(nonce)
                 try:
-                    await asyncio.wait_for(waiter.wait(), timeout=self.config.pong_timeout_s)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(self.config.pong_timeout_s):
+                        await waiter.wait()
+                except TimeoutError:
                     session.clear_pong_waiter(nonce)
                     logger.warning("relay_tunnel_pong_timeout slug=%s generation=%d", session.slug, session.generation)
                     await session.close(1001, "pong_timeout")
@@ -865,7 +867,8 @@ class RelayServer:
                     pending.clear()
                     continue
                 if timeout_s is not None:
-                    data = await asyncio.wait_for(reader.read(65536), timeout=timeout_s)
+                    async with asyncio.timeout(timeout_s):
+                        data = await reader.read(65536)
                 else:
                     data = await reader.read(65536)
                 if not data:
