@@ -546,7 +546,9 @@ class AgentHTTPServer:
 
     async def stop(self) -> None:
         attention.use_status_checks(None, owner=self._checks_now)
-        await self._remote_access.stop()
+        remote_access = getattr(self, "_remote_access", None)
+        if remote_access is not None:
+            await remote_access.stop()
         if self._summary_task is not None:
             await cancel_tasks([self._summary_task])
             self._summary_task = None
