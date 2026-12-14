@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, GitBranch, Loader2, Trash2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, FolderOpen, GitBranch, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ClampedText } from "@/components/clamped-text";
 import {
@@ -9,6 +9,7 @@ import {
   discardStepWorkspace,
   isActiveTask,
 } from "@/lib/api";
+import { type DesktopLocalOpener, useDesktopLocalOpener } from "@/lib/desktop-bridge";
 import { MERGE_ERRORS, shortCommit, workspaceState, workspaceTone } from "@/lib/workspaces";
 import { cn } from "@/lib/utils";
 
@@ -32,6 +33,7 @@ export function WorktreeMarker({ workspaces }: { workspaces: StepWorkspace[] | u
  * Discard while the task is not running), and the commands that undo the task's commits.
  */
 export function TaskWorkspaces({ task, onChanged }: { task: TaskDetail; onChanged: () => void }) {
+  const desktopOpener = useDesktopLocalOpener();
   const view = task.step_workspaces;
   if (!view || view.workspaces.length === 0) return null;
   const running = isActiveTask(task);
@@ -50,11 +52,73 @@ export function TaskWorkspaces({ task, onChanged }: { task: TaskDetail; onChange
       </p>
       <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {view.workspaces.map((w) => (
-          <WorkspaceRow key={w.id} taskId={task.task_id} workspace={w} running={running} onChanged={onChanged} />
+          <WorkspaceRow
+            key={w.id}
+            taskId={task.task_id}
+            workspace={w}
+            running={running}
+            onChanged={onChanged}
+            desktopOpener={desktopOpener}
+          />
         ))}
       </ul>
       {view.undo.length > 0 && <UndoCommands branch={branch} workDir={task.work_dir} commands={view.undo} />}
     </section>
+  );
+}
+
+function DesktopOpenAction({
+  opener,
+  dirPath,
+  labelPrefix,
+}: {
+  opener: DesktopLocalOpener | null;
+  dirPath: string;
+  labelPrefix: string;
+}) {
+  const [selectedApp, setSelectedApp] = useState<string>("");
+  const [error, setError] = useState<string>("");
+  if (!opener || opener.apps.length === 0 || !dirPath) return null;
+  const activeId = selectedApp && opener.apps.some((a) => a.id === selectedApp)
+    ? selectedApp
+    : opener.apps[0].id;
+  const activeApp = opener.apps.find((a) => a.id === activeId) ?? opener.apps[0];
+
+  const handleOpen = async () => {
+    setError("");
+    const res = await opener.openPath(dirPath, activeApp.id);
+    if (!res.ok) {
+      setError(res.error || "Could not open path");
+    }
+  };
+
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5 align-middle">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={handleOpen}
+        aria-label={`Open ${labelPrefix} in ${activeApp.label}`}
+        className="h-7 px-2 text-xs"
+      >
+        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+        Open in {activeApp.label}
+      </Button>
+      {opener.apps.length > 1 && (
+        <select
+          aria-label={`Choose application to open ${labelPrefix}`}
+          value={activeApp.id}
+          onChange={(e) => setSelectedApp(e.target.value)}
+          className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground"
+        >
+          {opener.apps.map((app) => (
+            <option key={app.id} value={app.id}>{app.label}</option>
+          ))}
+        </select>
+      )}
+      {error && <span role="alert" className="text-xs text-destructive">{error}</span>}
+    </span>
   );
 }
 
@@ -63,11 +127,13 @@ function WorkspaceRow({
   workspace: w,
   running,
   onChanged,
+  desktopOpener,
 }: {
   taskId: string;
   workspace: StepWorkspace;
   running: boolean;
   onChanged: () => void;
+  desktopOpener: DesktopLocalOpener | null;
 }) {
   const tone = workspaceTone(w);
   const Icon = tone === "done" ? CheckCircle2 : tone === "problem" ? AlertCircle : GitBranch;
@@ -94,10 +160,17 @@ function WorkspaceRow({
         </div>
       )}
       {!w.removed_at && (
-        <p className="mt-1.5 break-all pl-6 text-xs text-muted-foreground">
-          In <code className="font-mono">{w.path}</code>
-          {w.links.length > 0 && <>, linking {w.links.join(", ")}</>}
-        </p>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-6">
+          <p className="break-all text-xs text-muted-foreground">
+            In <code className="font-mono">{w.path}</code>
+            {w.links.length > 0 && <>, linking {w.links.join(", ")}</>}
+          </p>
+          <DesktopOpenAction
+            opener={desktopOpener}
+            dirPath={w.path}
+            labelPrefix={`worktree of step ${w.step_key || w.step_id}`}
+          />
+        </div>
       )}
       {w.discardable && !running && (
         <div className="mt-2 pl-6">
@@ -224,6 +297,7 @@ function UndoCommands({ branch, workDir, commands }: { branch: string; workDir: 
  * with the commands that take it over (run in the workspace). Looper never merges the branch.
  */
 export function TaskWorkspaceCard({ task }: { task: TaskDetail }) {
+  const desktopOpener = useDesktopLocalOpener();
   const view = task.task_workspace;
   if (!view) return null;
   const tree = view.worktree;
@@ -238,9 +312,13 @@ export function TaskWorkspaceCard({ task }: { task: TaskDetail }) {
   } else {
     runs = "In the directory itself";
   }
+  const openTargetDir = tree?.state === "active" && tree.path ? tree.path : view.workspace_dir;
   return (
     <section aria-labelledby="task-workspace-title" className="rounded-lg border border-border bg-card p-4">
-      <h3 id="task-workspace-title" className="text-sm font-semibold">Workspace</h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id="task-workspace-title" className="text-sm font-semibold">Workspace</h3>
+        <DesktopOpenAction opener={desktopOpener} dirPath={openTargetDir} labelPrefix="workspace" />
+      </div>
       <dl className="mt-2 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[max-content_1fr]">
         <dt className="text-muted-foreground">Directory</dt>
         <dd className="break-all font-mono">{view.workspace_dir}</dd>

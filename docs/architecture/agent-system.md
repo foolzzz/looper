@@ -13440,6 +13440,44 @@ byte-identical on the host's single runtime login.
   `looper provider-pool login` that never mutates the host Keychain), and the
   `Settings → LLM Providers → Accounts` panel.
 
+## Desktop Workstation Client (Looper Desktop)
+
+`desktop/` ships an Electron + TypeScript native workstation shell
+(`Looper.app`; design in
+[docs/architecture/rfcs/desktop-client-v0.zh-CN.md](rfcs/desktop-client-v0.zh-CN.md))
+that wraps the real Looper web workbench without duplicating frontend state or
+proxying SSE streams:
+
+- **Dual-`WebContentsView` Shell & Zero-Password Local Attach**: A macOS
+  hidden-titlebar `BaseWindow` hosts a 36px top chrome view (using native
+  `Menu.popup()` pickers and a modal pair window) above a workspace
+  `WebContentsView` running in an isolated per-server session partition
+  (`persist:looper-<serverId>`). For the built-in `local` server, the main
+  process reads `<runtime_root>/server-address.json` and validates
+  `<runtime_root>/operator-token` (`0600`, non-symlink, owner-matched), calls
+  `POST /api/sign_in_link` directly, and loads the one-time `/login?code=...`
+  URL to establish Looper's native HttpOnly session cookie without ever
+  exposing `operator-token` to renderer JavaScript.
+- **Multi-Server Pairing & DER SHA-256 Certificate Pinning**: Registers the
+  `looper://` URI scheme (`looper://pair?url=...&code=...&alt=...&fp=sha256:...`),
+  runs Direct-First 800ms endpoint probing with automatic Relay fallback, and
+  exchanges pairing codes with `platform: "macos" | "windows" | "linux"`
+  (enabled by `looper/db/migrations/desktop_paired_platforms.py`, migration
+  `2670`, and `looper/db/mobile_devices.py`). Remote self-signed TLS nodes are
+  authenticated fail-closed via `session.setCertificateVerifyProc` comparing
+  the leaf certificate's raw DER SHA-256 digest in constant time, and paired
+  `looper_dev_` tokens are stored with Electron `safeStorage` and attached only
+  to same-origin `/api/*` requests.
+- **Menu Bar Tray, Global Hotkeys & Local Worktree Opener**: Background 15s
+  polling of `/api/v1/system/overview` and `/api/v1/provider_pool/list` drives
+  the macOS Menu Bar `Tray`, Dock attention badge, native Gate notifications,
+  and 1-click local `looper service` recovery. Global shortcuts toggle the
+  workbench (`Cmd+Shift+L`) and a floating Quick-Ask Manager prompt
+  (`Option+Space`). When attached to the `local` server, `window.looperDesktop`
+  progressively enables `Open in Cursor / VS Code / Zed / Terminal / Finder`
+  buttons in `web/src/components/task-workspaces.tsx`, strictly validated and
+  launched via `execFile` with no shell interpolation.
+
 ## Remote Access and Desktop/Agent Ergonomics Roadmap
 
 - **Direct-First Mobile Access & Optional Zero-Config Docker Relay**

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Looper</title>
+    <style>
+      :root {
+        --bg: #0b0d12;
+        --surface: #141822;
+        --border: rgba(255, 255, 255, 0.08);
+        --fg: #e7ebf3;
+        --muted: #8c96ab;
+        --accent: #6366f1;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #ef4444;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 36px;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        font-size: 12px;
+        user-select: none;
+      }
+      .bar {
+        height: 36px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 10px 0 78px;
+        border-bottom: 1px solid var(--border);
+        -webkit-app-region: drag;
+        gap: 8px;
+      }
+      .group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        -webkit-app-region: no-drag;
+        min-width: 0;
+      }
+      button {
+        height: 24px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--fg);
+        font-size: 12px;
+        padding: 0 8px;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover {
+        background: #1c2230;
+        border-color: rgba(255, 255, 255, 0.16);
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--muted);
+        flex-shrink: 0;
+      }
+      .dot.ok { background: var(--ok); }
+      .dot.err { background: var(--err); }
+      .pill {
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+        font-size: 11px;
+      }
+      .pill.attention {
+        color: #fbbf24;
+        border-color: rgba(245, 158, 11, 0.35);
+        background: rgba(245, 158, 11, 0.1);
+      }
+      .kbd {
+        color: var(--muted);
+        font-size: 10px;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+      }
+      .title-text {
+        max-width: 190px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bar">
+      <div class="group">
+        <button id="btn-server" title="Switch Looper server">
+          <span id="status-dot" class="dot"></span>
+          <span id="server-name" class="title-text">Local Looper</span>
+          <span style="color: var(--muted)">▾</span>
+        </button>
+        <span id="pill-running" class="pill" style="display:none"></span>
+        <span id="pill-attention" class="pill attention" style="display:none"></span>
+        <span id="pill-quota" class="pill" style="display:none"></span>
+      </div>
+      <div class="group">
+        <button id="btn-quick-ask" title="Quick Ask Manager (Option+Space)">
+          Quick Ask <span class="kbd">⌥Space</span>
+        </button>
+        <button id="btn-pair" title="Add or Pair Remote Looper Server">+ Server</button>
+        <button id="btn-reload" title="Reload Workbench">↻</button>
+        <button id="btn-service" title="Service & Diagnostics">⋯</button>
+      </div>
+    </div>
+    <script>
+      const api = window.looperShell;
+      const dotEl = document.getElementById("status-dot");
+      const nameEl = document.getElementById("server-name");
+      const runningEl = document.getElementById("pill-running");
+      const attentionEl = document.getElementById("pill-attention");
+      const quotaEl = document.getElementById("pill-quota");
+
+      function render(state) {
+        if (!state) return;
+        nameEl.textContent = state.activeServer.name || state.activeServer.url;
+        dotEl.className = "dot " + (state.summary.reachable ? "ok" : "err");
+
+        if (state.summary.reachable) {
+          runningEl.style.display = "inline-flex";
+          runningEl.textContent = `Running ${state.summary.runningTasks}`;
+          if (state.summary.attentionTasks > 0) {
+            attentionEl.style.display = "inline-flex";
+            attentionEl.textContent = `Attention ${state.summary.attentionTasks}`;
+          } else {
+            attentionEl.style.display = "none";
+          }
+          const topPool = state.summary.poolProviders && state.summary.poolProviders[0];
+          if (topPool) {
+            const pct = topPool.highestUtilizationPct != null ? ` ${topPool.highestUtilizationPct}%` : "";
+            quotaEl.style.display = "inline-flex";
+            quotaEl.textContent = `${topPool.providerId}: ${topPool.activeCount}/${topPool.totalCount}${pct}`;
+          } else {
+            quotaEl.style.display = "none";
+          }
+        } else {
+          runningEl.style.display = "inline-flex";
+          runningEl.textContent = "Offline";
+          attentionEl.style.display = "none";
+          quotaEl.style.display = "none";
+        }
+      }
+
+      document.getElementById("btn-server").addEventListener("click", (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        api.openServerMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
+      });
+      document.getElementById("btn-service").addEventListener("click", (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        api.openServiceMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
+      });
+      document.getElementById("btn-pair").addEventListener("click", () => api.openPairDialog());
+      document.getElementById("btn-quick-ask").addEventListener("click", () => api.openQuickAsk());
+      document.getElementById("btn-reload").addEventListener("click", () => api.reloadWorkspace());
+
+      api.getState().then(render).catch(() => {});
+      api.onStateChanged(render);
+    </script>
+  </body>
+</html>

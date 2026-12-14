@@ -1,0 +1,19 @@
+appId: dev.looper.desktop
+productName: Looper
+asar: true
+directories:
+  output: release
+files:
+  - dist-cjs/**/*
+  - package.json
+protocols:
+  - name: Looper Pairing
+    schemes:
+      - looper
+mac:
+  category: public.app-category.developer-tools
+  identity: null
+  target:
+    - target: dir
+      arch:
+        - arm64

@@ -161,3 +161,31 @@ def test_mobile_v1_operations_are_operator_only(monkeypatch, tmp_path):
             assert status == 200 and push_st["result"]["enabled"] is False
 
     run_db(check, monkeypatch)
+
+
+def test_desktop_platforms_are_accepted_by_pairing_exchange(monkeypatch, tmp_path):
+    async def check(pool):
+        from looper.db.migrations import desktop_paired_platforms as desktop_migration
+
+        async with pool.acquire() as conn:
+            assert await desktop_migration.pending(conn) is False
+            assert await desktop_migration.apply(conn, sql="", state="") is False
+
+        for platform in ("macos", "windows", "linux"):
+            created = await db_mobile.create_pairing_code(
+                scope="full", label=f"Looper Desktop ({platform})", ttl_seconds=60, pool=pool
+            )
+            exchanged = await db_mobile.exchange_pairing_code(
+                created["code"],
+                name=f"Workstation {platform}",
+                platform=platform,
+                os_version="15.0",
+                app_version="0.1.0",
+                pool=pool,
+            )
+            assert exchanged is not None
+            device, token = exchanged
+            assert device["platform"] == platform
+            assert token.startswith("looper_dev_")
+
+    run_db(check, monkeypatch)

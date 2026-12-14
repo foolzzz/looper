@@ -1,0 +1,419 @@
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import os from "node:os";
+import path from "node:path";
+import type { PeerCertificate } from "node:tls";
+import { computeDerSha256Hex, normalizeCertFingerprint } from "./tls-pinning";
+
+export const DEFAULT_LOCAL_URL = "http://127.0.0.1:8767";
+
+export interface PoolProviderSummary {
+  providerId: string;
+  activeCount: number;
+  exhaustedCount: number;
+  totalCount: number;
+  highestUtilizationPct: number | null;
+}
+
+export interface ServerLiveSummary {
+  reachable: boolean;
+  version: string | null;
+  runningTasks: number;
+  attentionTasks: number;
+  readyTasks: number;
+  managerBusy: boolean;
+  poolProviders: PoolProviderSummary[];
+  error?: string;
+}
+
+export interface DirectHttpResponse {
+  statusCode: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+export function resolveRuntimeRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.LOOPER_RUNTIME_ROOT?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  return path.join(os.homedir(), ".looper");
+}
+
+function normalizeConnectHost(host: string): string {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed === "0.0.0.0" || trimmed === "*") {
+    return "127.0.0.1";
+  }
+  if (trimmed === "::" || trimmed === "[::]") {
+    return "[::1]";
+  }
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
+export function discoverLocalServerUrl(runtimeRoot: string = resolveRuntimeRoot()): string {
+  const addrFile = path.join(runtimeRoot, "server-address.json");
+  try {
+    const raw = fs.readFileSync(addrFile, "utf8");
+    const parsed = JSON.parse(raw) as { host?: unknown; port?: unknown; tls?: unknown };
+    const port = typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+      ? parsed.port
+      : 8767;
+    const host = typeof parsed.host === "string" ? normalizeConnectHost(parsed.host) : "127.0.0.1";
+    const scheme = parsed.tls === true ? "https" : "http";
+    return `${scheme}://${host}:${port}`;
+  } catch {
+    return DEFAULT_LOCAL_URL;
+  }
+}
+
+export function readOperatorToken(
+  runtimeRoot: string = resolveRuntimeRoot(),
+  expectedUid: number | undefined = typeof process.getuid === "function" ? process.getuid() : undefined,
+): string | null {
+  const tokenPath = path.join(runtimeRoot, "operator-token");
+  try {
+    const stat = fs.lstatSync(tokenPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    if (expectedUid !== undefined && stat.uid !== expectedUid) {
+      return null;
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      return null;
+    }
+    const token = fs.readFileSync(tokenPath, "utf8").trim();
+    return token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Direct Node HTTP/HTTPS request helper that bypasses system HTTP proxy env vars
+ * and enforces optional DER SHA-256 certificate pinning fail-closed for HTTPS.
+ */
+export function directHttpRequest(params: {
+  url: string;
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  pinnedSha256?: string | null;
+}): Promise<DirectHttpResponse> {
+  const { url, method = "GET", headers = {}, body, timeoutMs = 5000, pinnedSha256 } = params;
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return Promise.reject(new Error(`Unsupported protocol: ${parsed.protocol}`));
+  }
+
+  let normalizedPin: string | null = null;
+  if (pinnedSha256 && pinnedSha256.trim()) {
+    normalizedPin = normalizeCertFingerprint(pinnedSha256);
+  }
+
+  return new Promise((resolve, reject) => {
+    const reqHeaders: Record<string, string> = { ...headers };
+    if (body !== undefined && !("Content-Length" in reqHeaders)) {
+      reqHeaders["Content-Length"] = String(Buffer.byteLength(body, "utf8"));
+    }
+
+    const commonOpts: http.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method,
+      headers: reqHeaders,
+      timeout: timeoutMs,
+      agent: false,
+    };
+
+    const onResponse = (res: http.IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      });
+      res.on("end", () => {
+        resolve({
+          statusCode: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+      res.on("error", reject);
+    };
+
+    let req: http.ClientRequest;
+    if (parsed.protocol === "https:") {
+      const httpsOpts: https.RequestOptions = {
+        ...commonOpts,
+        rejectUnauthorized: normalizedPin ? false : true,
+        checkServerIdentity: normalizedPin
+          ? (_host: string, cert: PeerCertificate) => {
+              if (!cert || !cert.raw || cert.raw.length === 0) {
+                return new Error("Missing server certificate DER bytes");
+              }
+              const actual = computeDerSha256Hex(cert.raw);
+              if (actual !== normalizedPin) {
+                return new Error(`TLS certificate pin mismatch (got sha256:${actual})`);
+              }
+              return undefined;
+            }
+          : undefined,
+      };
+      req = https.request(httpsOpts, onResponse);
+      if (normalizedPin) {
+        req.on("socket", (socket) => {
+          socket.on("secureConnect", () => {
+            const tlsSocket = socket as import("node:tls").TLSSocket;
+            const peerCert = tlsSocket.getPeerCertificate(false);
+            if (!peerCert || !peerCert.raw || peerCert.raw.length === 0) {
+              req.destroy(new Error("Missing peer certificate for pinned TLS verification"));
+              return;
+            }
+            const actual = computeDerSha256Hex(peerCert.raw);
+            if (actual !== normalizedPin) {
+              req.destroy(new Error(`TLS certificate pin mismatch (got sha256:${actual})`));
+            }
+          });
+        });
+      }
+    } else {
+      req = http.request(commonOpts, onResponse);
+    }
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+
+    if (body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+export async function requestLocalSignInUrl(baseUrl: string, token: string): Promise<string> {
+  const origin = new URL(baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/sign_in_link`,
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+    body: "{}",
+    timeoutMs: 4000,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`sign_in_link failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+  const parsed = JSON.parse(res.body) as { path?: unknown };
+  if (typeof parsed.path !== "string" || !parsed.path.startsWith("/login?code=")) {
+    throw new Error("sign_in_link returned an unexpected login path");
+  }
+  return `${origin}${parsed.path}`;
+}
+
+function buildAuthHeaders(bearerToken?: string | null, cookieHeader?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (bearerToken && bearerToken.trim()) {
+    headers.Authorization = `Bearer ${bearerToken.trim()}`;
+  } else if (cookieHeader && cookieHeader.trim()) {
+    headers.Cookie = cookieHeader.trim();
+  }
+  return headers;
+}
+
+function parsePoolSummary(rawBody: string): PoolProviderSummary[] {
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      status?: string;
+      result?: {
+        providers?: Array<{
+          provider_id?: string;
+          accounts?: Array<{
+            status?: string;
+            cooldowns?: Array<{ active?: boolean }>;
+            windows?: Array<{ status?: string; utilization?: number | null }>;
+          }>;
+        }>;
+      };
+    };
+    if (parsed.status !== "ok" || !Array.isArray(parsed.result?.providers)) {
+      return [];
+    }
+    const summaries: PoolProviderSummary[] = [];
+    for (const provider of parsed.result.providers) {
+      const providerId = typeof provider.provider_id === "string" ? provider.provider_id : "";
+      const accounts = Array.isArray(provider.accounts) ? provider.accounts : [];
+      if (!providerId || accounts.length === 0) continue;
+      let activeCount = 0;
+      let exhaustedCount = 0;
+      let highestUtil: number | null = null;
+      for (const acct of accounts) {
+        if (acct.status === "active") {
+          activeCount += 1;
+        }
+        const hasActiveCooldown = Array.isArray(acct.cooldowns) && acct.cooldowns.some((c) => c?.active);
+        const windows = Array.isArray(acct.windows) ? acct.windows : [];
+        let rejected = false;
+        for (const win of windows) {
+          if (win?.status === "rejected") {
+            rejected = true;
+          }
+          if (typeof win?.utilization === "number" && Number.isFinite(win.utilization)) {
+            const pct = Math.round(win.utilization <= 1 ? win.utilization * 100 : win.utilization);
+            highestUtil = highestUtil === null ? pct : Math.max(highestUtil, pct);
+          }
+        }
+        if (hasActiveCooldown || rejected) {
+          exhaustedCount += 1;
+        }
+      }
+      summaries.push({
+        providerId,
+        activeCount,
+        exhaustedCount,
+        totalCount: accounts.length,
+        highestUtilizationPct: highestUtil,
+      });
+    }
+    return summaries;
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchServerSummary(params: {
+  baseUrl: string;
+  bearerToken?: string | null;
+  cookieHeader?: string | null;
+  pinnedSha256?: string | null;
+  timeoutMs?: number;
+}): Promise<ServerLiveSummary> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 4000 } = params;
+  const origin = new URL(baseUrl).origin;
+  const headers = buildAuthHeaders(bearerToken, cookieHeader);
+
+  try {
+    const overviewRes = await directHttpRequest({
+      url: `${origin}/api/v1/system/overview`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (overviewRes.statusCode < 200 || overviewRes.statusCode >= 300) {
+      return {
+        reachable: overviewRes.statusCode === 401 || overviewRes.statusCode === 403,
+        version: null,
+        runningTasks: 0,
+        attentionTasks: 0,
+        readyTasks: 0,
+        managerBusy: false,
+        poolProviders: [],
+        error: `HTTP ${overviewRes.statusCode}`,
+      };
+    }
+
+    const overviewData = JSON.parse(overviewRes.body) as {
+      status?: string;
+      result?: {
+        version?: string;
+        tasks?: Record<string, number>;
+        agents?: { manager?: { state?: string } | null };
+      };
+    };
+    const result = overviewData.result ?? {};
+    const tasks = result.tasks ?? {};
+
+    let poolProviders: PoolProviderSummary[] = [];
+    try {
+      const poolRes = await directHttpRequest({
+        url: `${origin}/api/v1/provider_pool/list`,
+        method: "POST",
+        headers,
+        body: "{}",
+        timeoutMs,
+        pinnedSha256,
+      });
+      if (poolRes.statusCode >= 200 && poolRes.statusCode < 300) {
+        poolProviders = parsePoolSummary(poolRes.body);
+      }
+    } catch {
+      // Older Looper servers without Phase E1 do not expose /api/v1/provider_pool/list.
+    }
+
+    return {
+      reachable: true,
+      version: typeof result.version === "string" ? result.version : null,
+      runningTasks: Number(tasks.in_progress ?? tasks.running ?? 0),
+      attentionTasks: Number(tasks.attention ?? 0),
+      readyTasks: Number(tasks.ready ?? 0),
+      managerBusy: result.agents?.manager?.state === "busy",
+      poolProviders,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      version: null,
+      runningTasks: 0,
+      attentionTasks: 0,
+      readyTasks: 0,
+      managerBusy: false,
+      poolProviders: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function sendQuickAskMessage(params: {
+  baseUrl: string;
+  text: string;
+  bearerToken?: string | null;
+  cookieHeader?: string | null;
+  pinnedSha256?: string | null;
+}): Promise<{ messageId?: string; sessionId?: string }> {
+  const { baseUrl, text, bearerToken, cookieHeader, pinnedSha256 } = params;
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error("Quick-Ask prompt must not be empty");
+  }
+  const origin = new URL(baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/operator_chat/send`,
+    method: "POST",
+    headers: buildAuthHeaders(bearerToken, cookieHeader),
+    body: JSON.stringify({ text: trimmed, target: { kind: "manager" } }),
+    timeoutMs: 8000,
+    pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Quick-Ask failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    result?: { message_id?: string; session_id?: string };
+    error?: { message?: string };
+  };
+  if (parsed.status !== "ok") {
+    throw new Error(parsed.error?.message || "Server rejected Quick-Ask request");
+  }
+  return {
+    messageId: parsed.result?.message_id,
+    sessionId: parsed.result?.session_id,
+  };
+}

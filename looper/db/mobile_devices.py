@@ -19,7 +19,7 @@ import asyncpg
 from .connection import get_pool
 
 TOKEN_PREFIX = "looper_dev_"
-VALID_PLATFORMS = frozenset({"ios", "android"})
+VALID_PLATFORMS = frozenset({"ios", "android", "macos", "windows", "linux"})
 VALID_SCOPES = frozenset({"full", "read_only"})
 VALID_PUSH_PROVIDERS = frozenset({"apns", "apns_sandbox", "fcm", "none"})
 VALID_PUSH_EVENTS = frozenset({
@@ -81,7 +81,7 @@ def _normalize_scope(scope: Any) -> str:
 
 def _normalize_platform(platform: Any) -> str:
     if not isinstance(platform, str) or platform not in VALID_PLATFORMS:
-        raise MobileDeviceError("platform must be 'ios' or 'android'")
+        raise MobileDeviceError("platform must be one of 'ios', 'android', 'macos', 'windows', 'linux'")
     return platform
 
 
