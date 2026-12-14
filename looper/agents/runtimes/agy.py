@@ -234,9 +234,9 @@ def _link_system_oauth_token(home: Path) -> None:
         link.unlink()
 
 
-def _write_empty_mcp_configs(home: Path) -> None:
+def _write_empty_mcp_configs(home: Path, *, link_system_token: bool = True) -> None:
     """Ensure ``config/mcp_config.json`` (and any top-level ``mcp_config.json``) is empty (0o600), and link
-    the system OAuth token file when present."""
+    the system OAuth token file when present (skipped when a pooled account stages its own token)."""
     config = home / "config"
     if config.is_symlink() or (config.exists() and not config.is_dir()):
         config.unlink()
@@ -250,10 +250,11 @@ def _write_empty_mcp_configs(home: Path) -> None:
                 path.unlink()
             path.write_text(empty, encoding="utf-8")
             os.chmod(path, 0o600)
-    _link_system_oauth_token(home)
+    if link_system_token:
+        _link_system_oauth_token(home)
 
 
-def write_gemini_dir(local: Path) -> Path:
+def write_gemini_dir(local: Path, *, pool_account: Any = None) -> Path:
     """A directory for one run, ``<local>/agy/runs/<random>``, readable by this user only: agy keeps its sessions and
     logs there. Its MCP configuration is written empty, so nothing the operator configured can appear in it; the
     run's own servers go to ``session/new``. Idle ones are removed (``RUN_HOME_IDLE_SEC``)."""
@@ -264,7 +265,11 @@ def write_gemini_dir(local: Path) -> Path:
     _remove_idle_homes(runs, time.time())
     home = runs / uuid.uuid4().hex
     (home / "config").mkdir(parents=True)
-    _write_empty_mcp_configs(home)
+    _write_empty_mcp_configs(home, link_system_token=pool_account is None)
+    if pool_account is not None:
+        from .. import account_pool
+
+        account_pool.stage_agy_gemini_dir(home, pool_account.account_dir(local.parent), pool_account.auth_slot)
     return home
 
 
@@ -298,20 +303,32 @@ def _sync_platform_tools_settings(home: Path, *, platform_tools_only: bool) -> N
         settings_path.unlink(missing_ok=True)
 
 
-def owner_gemini_dir(local: Path, label: str, *, platform_tools_only: bool = False) -> Path:
+def owner_gemini_dir(
+    local: Path,
+    label: str,
+    *,
+    platform_tools_only: bool = False,
+    pool_relpath: str | None = None,
+    pool_slot: str | None = None,
+) -> Path:
     """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
 
     Preserves saved agy ACP conversations across turns and server restarts while ensuring
     ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
-    linking the system OAuth token file when present, and syncing ``antigravity-cli/settings.json``
-    when ``platform_tools_only`` is toggled.
+    linking the system OAuth token file when present (or staging a pooled account token), and
+    syncing ``antigravity-cli/settings.json`` when ``platform_tools_only`` is toggled.
     """
     sessions = local / "agy" / "sessions"
     home = sessions / session_dir_name(label)
     home.mkdir(parents=True, exist_ok=True)
     for directory in (sessions.parent, sessions, home):
         os.chmod(directory, 0o700)
-    _write_empty_mcp_configs(home)
+    _write_empty_mcp_configs(home, link_system_token=pool_relpath is None)
+    if pool_relpath is not None:
+        from .. import account_pool
+
+        acct_dir = account_pool.resolve_account_dir(local.parent, pool_relpath)
+        account_pool.stage_agy_gemini_dir(home, acct_dir, pool_slot or "legacy")
     _sync_platform_tools_settings(home, platform_tools_only=platform_tools_only)
     return home
 
@@ -339,6 +356,8 @@ def parse_resident_command(
     platform_tools_only = False
     max_turns = 0
     session_id: str | None = None
+    pool_relpath: str | None = None
+    pool_slot: str | None = None
 
     args = command[2:]
     i = 0
@@ -352,7 +371,8 @@ def parse_resident_command(
         elif flag == "--platform-tools-only":
             platform_tools_only = True
             i += 1
-        elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume") and i + 1 < len(args):
+        elif flag in ("--prompt-file", "--model", "--mcp-config", "--add-dir", "--max-turns", "--resume",
+                      "--pool-relpath", "--pool-slot") and i + 1 < len(args):
             value = args[i + 1]
             if flag == "--prompt-file":
                 prompt_file = Path(value)
@@ -369,6 +389,10 @@ def parse_resident_command(
                     raise AcpUnavailable(f"--max-turns {value!r} is not a number") from None
             elif flag == "--resume":
                 session_id = value
+            elif flag == "--pool-relpath":
+                pool_relpath = value
+            elif flag == "--pool-slot":
+                pool_slot = value
             i += 2
         else:
             raise AcpUnavailable(f"unsupported Agy resident flag: {flag}")
@@ -416,7 +440,13 @@ def parse_resident_command(
         auto_approve_all=False,
         max_turns=max_turns,
         api_key_source="oauth",
-        prepare=lambda: owner_gemini_dir(local, label, platform_tools_only=platform_tools_only),
+        prepare=lambda: owner_gemini_dir(
+            local,
+            label,
+            platform_tools_only=platform_tools_only,
+            pool_relpath=pool_relpath,
+            pool_slot=pool_slot,
+        ),
         on_error_hook=classify_acp_error,
         on_success_hook=agy_login.note_run_succeeded,
     )
@@ -518,6 +548,26 @@ class AgyRuntime(RuntimeAdapter):
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
         from . import agy_usage
 
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None:
+            from .. import account_pool, pool_quota
+
+            try:
+                args = list(command)
+                if "--gemini-dir" in args:
+                    idx = args.index("--gemini-dir")
+                    if idx + 1 < len(args):
+                        await account_pool.sync_refreshed_agy_token(
+                            Path(args[idx + 1]),
+                            pool_acct.account_id,
+                            auth_slot=pool_acct.auth_slot,
+                            storage_relpath=pool_acct.storage_relpath,
+                        )
+            except Exception:
+                pass
+            pool_quota.schedule_poll_account(pool_acct.account_id)
+            return []
+
         executable = command[0] if command else launch.profile.runtime.executable
         if executable:
             agy_usage.schedule_observe(
@@ -559,7 +609,14 @@ class AgyRuntime(RuntimeAdapter):
 
     def environment(self, launch: Launch) -> dict[str, str]:
         self.bind_provider(launch.profile.provider, launch.model, launch.effort)
-        return _base_env(dict(launch.env))
+        env = _base_env(dict(launch.env))
+        if getattr(launch, "pool_account", None) is not None:
+            for key in list(env):
+                if key in ("AGY_ADC_AUTH", "AGY_ACCOUNT") or key.startswith(("AGY_LLM_GATEWAY_", "AGY_ACP_")):
+                    env.pop(key, None)
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        return env
 
     def prompt_blocks(self, launch: Launch, looper_prompt: str, *, cwd: str | Path | None = None) -> list[PromptBlock]:
         return [PromptBlock("Looper instructions", "looper", looper_prompt, "the first ACP prompt text part")]
@@ -586,6 +643,7 @@ class AgyRuntime(RuntimeAdapter):
         refusal = workspace_hooks_refusal([cwd, *directories])
         if refusal is not None:
             raise refusal
+        pool_acct = getattr(launch, "pool_account", None)
         return [
             executable,
             "acp",
@@ -598,6 +656,8 @@ class AgyRuntime(RuntimeAdapter):
             *(["--platform-tools-only"] if launch.platform_tools_only else []),
             *(["--read-only"] if launch.read_only else []),
             *(["--max-turns", str(max_turns)] if max_turns > 0 else []),
+            *(["--pool-relpath", pool_acct.storage_relpath, "--pool-slot", pool_acct.auth_slot]
+              if pool_acct is not None else []),
         ]
 
     def resume_args(self, session_id: str) -> list[str]:
@@ -613,15 +673,21 @@ class AgyRuntime(RuntimeAdapter):
         refusal = workspace_hooks_refusal([cwd, *launch.knowledge.add_dirs, *launch.read_dirs])
         if refusal is not None:
             raise refusal
+        pool_acct = getattr(launch, "pool_account", None)
+        local = _local_dir(prompt_file)
         if session_dir is not None:
             session_root = Path(session_dir)
             session_root.mkdir(parents=True, exist_ok=True)
             os.chmod(session_root, 0o700)
             home = session_root / "gemini"
             home.mkdir(parents=True, exist_ok=True)
-            _write_empty_mcp_configs(home)
+            _write_empty_mcp_configs(home, link_system_token=pool_acct is None)
+            if pool_acct is not None:
+                from .. import account_pool
+
+                account_pool.stage_agy_gemini_dir(home, pool_acct.account_dir(local.parent), pool_acct.auth_slot)
         else:
-            home = write_gemini_dir(_local_dir(prompt_file))
+            home = write_gemini_dir(local, pool_account=pool_acct)
         return [executable, args[0], "--gemini-dir", str(home), "--log-file", str(home / "cli.log"), *args[1:]]
 
     def kept_session_dir(self, command: Sequence[str]) -> Path | None:
@@ -761,7 +827,13 @@ class AgyRuntime(RuntimeAdapter):
                       if launch.role in (AgentType.MANAGER, AgentType.PLANNER, AgentType.TASK_MANAGER)
                       else "private (per run)")
         directories = 0 if launch.platform_tools_only else len([*launch.knowledge.add_dirs, *launch.read_dirs])
-        return {"agy": {"gemini_dir": gemini_dir, "login": "operator keychain through HOME",
+        pool_acct = getattr(launch, "pool_account", None)
+        login_desc = (
+            f"provider_pool:{pool_acct.account_id}"
+            if pool_acct is not None
+            else "operator keychain through HOME"
+        )
+        return {"agy": {"gemini_dir": gemini_dir, "login": login_desc,
                         "mcp_servers": [server["name"] for server in passed], "skipped": skipped,
                         "directories": directories}}
 

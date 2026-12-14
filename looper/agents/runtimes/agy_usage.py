@@ -106,6 +106,16 @@ def _build_fields(*, used: float, minutes: int, reset: datetime | None, now: dat
     return fields
 
 
+def window_quota_group(window_name: str) -> str:
+    """Map a parsed Agy window name to its quota group (``gemini``, ``3p`` or ``all``)."""
+    lowered = (window_name or "").lower()
+    if lowered.startswith(("agy_gemini", "agy_gemma")):
+        return "gemini"
+    if "claude" in lowered or "gpt" in lowered or "3p" in lowered:
+        return "3p"
+    return "all"
+
+
 def _parse_command_groups(command: Any, *, now: datetime) -> dict[str, dict[str, Any]]:
     if not isinstance(command, Mapping) or command.get("name") != "usage":
         logger.debug("agy usage: unexpected command payload; no limit signal")
@@ -128,6 +138,9 @@ def _parse_command_groups(command: Any, *, now: datetime) -> dict[str, dict[str,
         for bucket in buckets:
             if not isinstance(bucket, Mapping):
                 logger.debug("agy usage: group %s has a non-mapping bucket; ignored", slug)
+                continue
+            if bucket.get("disabled") is True:
+                logger.debug("agy usage: group %s has a disabled bucket; ignored", slug)
                 continue
             window_key = bucket.get("window")
             spec = BUCKET_WINDOWS.get(window_key) if isinstance(window_key, str) else None
@@ -199,8 +212,24 @@ def parse(text: str, *, now: datetime | None = None) -> list[tuple[str, dict[str
     return list(found.items())
 
 
+_EXACT_SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+def _verified_semver(version: str | None) -> tuple[int, int, int] | None:
+    extracted = _extract_version(version)
+    match = _EXACT_SEMVER.fullmatch(extracted)
+    if not match:
+        return None
+    parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    # 1.5.25 did not establish model-free usage; 1.5.29 and 1.5.30+ were empirically verified
+    # to exit 0 with num_turns=0 and zero tokens via ``agy usage --json``.
+    if parsed[0] == 1 and parsed[1] == 5 and parsed[2] >= 29:
+        return parsed
+    return None
+
+
 def _collect_v1_5_29(executable: str) -> str | None:
-    """Run ``agy usage --json`` for verified agy 1.5.29 (model-free, no --gemini-dir/--log-file flags)."""
+    """Run ``agy usage --json`` for verified agy 1.5.29+ (model-free, no --gemini-dir/--log-file flags)."""
     if not executable or not os.path.isabs(executable):
         logger.debug("agy usage: refusing non-absolute executable path")
         return None
@@ -228,14 +257,16 @@ def _collect_v1_5_29(executable: str) -> str | None:
 
 
 # 1.5.25 documents the usage command but does not establish that it is model-free.
-# 1.5.29 was empirically verified: ``agy usage --json`` exits 0 with num_turns=0 and zero tokens.
+# 1.5.29 and 1.5.30+ were empirically verified: ``agy usage --json`` exits 0 with num_turns=0 and zero tokens.
 _VERIFIED_COLLECTORS: dict[str, Callable[[str], str | None]] = {
     "1.5.29": _collect_v1_5_29,
+    "1.5.30": _collect_v1_5_29,
 }
 
 
 def has_verified_collector(version: str | None) -> bool:
-    return _extract_version(version) in _VERIFIED_COLLECTORS
+    extracted = _extract_version(version)
+    return extracted in _VERIFIED_COLLECTORS or _verified_semver(version) is not None
 
 
 def _within_interval(provider_id: str) -> bool:
@@ -261,7 +292,10 @@ async def drain() -> None:
 
 
 def run_usage(executable: str, version: str | None) -> str | None:
-    collector = _VERIFIED_COLLECTORS.get(_extract_version(version))
+    extracted = _extract_version(version)
+    collector = _VERIFIED_COLLECTORS.get(extracted)
+    if collector is None and _verified_semver(version) is not None:
+        collector = _collect_v1_5_29
     return collector(executable) if collector is not None else None
 
 

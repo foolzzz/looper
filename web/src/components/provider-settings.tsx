@@ -18,6 +18,7 @@ import { useSettingsTarget } from "@/lib/settings-target";
 import { ProviderModelPicker } from "@/components/provider-model-picker";
 import { ModelsSection } from "@/components/model-settings";
 import { ProviderQuota } from "@/components/provider-quota";
+import { ProviderLoginPool, supportsLoginPool } from "@/components/provider-login-pool";
 import { AdmissionSettings, ProviderAdmission } from "@/components/provider-admission";
 
 const usedBy = (count: number) =>
@@ -344,7 +345,9 @@ function ProviderRow({ provider, registry, admissionEnabled }: { provider: Provi
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [quota, setQuota] = useState(false);
+  const [poolOpen, setPoolOpen] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const canPool = supportsLoginPool(provider.auth, provider.oauth_runtime_type);
   const toggle = useAction();
   const setEnabled = (enabled: boolean) => {
     if (!enabled && provider.profile_count > 0 && !confirm(
@@ -388,6 +391,10 @@ function ProviderRow({ provider, registry, admissionEnabled }: { provider: Provi
             aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Models</Button>
           <Button type="button" size="sm" variant="ghost" aria-label={`Quota for provider ${provider.name}`}
             aria-expanded={quota} onClick={() => setQuota(!quota)}>Quota</Button>
+          {canPool && (
+            <Button type="button" size="sm" variant="ghost" aria-label={`Accounts for provider ${provider.name}`}
+              aria-expanded={poolOpen} onClick={() => setPoolOpen(!poolOpen)}>Accounts</Button>
+          )}
           {!provider.builtin && (
             <EditDelete what="provider" name={provider.name} editing={editing} busy={action.busy} onEdit={() => setEditing(!editing)} onDelete={remove} />
           )}
@@ -412,6 +419,7 @@ function ProviderRow({ provider, registry, admissionEnabled }: { provider: Provi
           {fetching && <div className={EDIT_BOX}><ProviderModelPicker provider={provider} registry={registry} onDone={() => setFetching(false)} /></div>}
           {expanded && <div className="pt-2"><ModelsSection provider={provider} registry={registry} /></div>}
           {quota && <ProviderQuota providerId={provider.provider_id} />}
+          {poolOpen && canPool && <ProviderLoginPool providerId={provider.provider_id} providerName={provider.name} />}
         </>
       }
     >

@@ -3278,6 +3278,13 @@ class ManagerAgent:
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
+        override = getattr(self, "_pool_account_override", None)
+        if (
+            override is not None
+            and override.provider_id == agent_settings.profile.provider.id
+            and agent_settings.pool_account is not None
+        ):
+            agent_settings = replace(agent_settings, pool_account=override)
         if own_thread:  # a view of another session must not replace the cache of the session that runs
             self._agent_settings = agent_settings
         return agent_settings
@@ -3820,6 +3827,40 @@ class ManagerAgent:
 
         if over_cap:
             raise OverCap(over_cap)
+        pool_acct = getattr(launch, "pool_account", None)
+        if not replied and not model_output and not retried and pool_acct is not None and not token.cancel.requested:
+            found = recorder.failure_signal()
+            if found is not None and found.cause in (failures.FailureCause.RATE_LIMIT, failures.FailureCause.LOGIN):
+                from .. import account_pool
+
+                next_acct = await account_pool.handle_account_failure_and_next(
+                    pool_acct,
+                    found,
+                    model=launch.model,
+                    exclude=(pool_acct.account_id,),
+                    resets_at=found.resets_at,
+                    record_id=recorder.record_id,
+                    runtime_root=self._runtime_root,
+                )
+                if next_acct is not None:
+                    logger.info(
+                        "%s: provider account failover %s -> %s (%s)",
+                        self._log,
+                        pool_acct.account_id,
+                        next_acct.account_id,
+                        found.cause.value,
+                    )
+                    self._pool_account_override = next_acct
+                    await self._claude.stop()
+                    return await self._run_turn(
+                        message,
+                        context_envelope,
+                        ops_turn=ops_turn,
+                        note=note,
+                        retried=True,
+                        token=token,
+                        quoted=prepared.quoted,
+                    )
         if not replied and await failures.typing_mode() is failures.FailureTyping.ACT:
             found = recorder.failure_signal()
             if reply := _typed_failure_reply(found):

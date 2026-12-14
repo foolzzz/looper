@@ -1,0 +1,3 @@
+### Added
+
+- **Provider multi-account login pool, real-time quota observability, and two-tier auto-failover**: OAuth CLI providers (`agy`, `claude-code`, `codex`, `grok`) now support isolated per-account credential vaults under `<runtime_root>/.local/accounts/` (migration `2660`), non-destructive host login import and isolated `looper provider-pool login`, model-free quota polling for `agy >= 1.5.29` (including `1.5.30+` unified slots) and Claude OAuth usage, per-`(account, quota_group)` cooldowns with thundering-herd-safe intra-pool failover across Workers, Reviewers, Planners, and Managers, operator-only `/api/v1/provider_pool/*` APIs, `looper provider-pool` CLI commands, and the `Settings → LLM Providers → Accounts` panel.

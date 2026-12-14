@@ -2628,8 +2628,24 @@ class ClaudeRunRecorder:
         self._admission_report_version += 1
         version = self._admission_report_version
         try:
-            await admission.recorded(self._provider().id, self._agent_id, self._record_id, found,
-                                     interrupted=interrupted)
+            pool_account = getattr(self._launch, "pool_account", None)
+            if pool_account is not None:
+                await admission.recorded(
+                    self._provider().id,
+                    self._agent_id,
+                    self._record_id,
+                    found,
+                    interrupted=interrupted,
+                    pool_account=pool_account,
+                )
+            else:
+                await admission.recorded(
+                    self._provider().id,
+                    self._agent_id,
+                    self._record_id,
+                    found,
+                    interrupted=interrupted,
+                )
         except BaseException:
             if self._admission_report_version == version:
                 self._admission_reported, self._admission_quota_reported = previous

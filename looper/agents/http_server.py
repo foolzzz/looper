@@ -405,6 +405,9 @@ class AgentHTTPServer:
             dashboard_url=dashboard_url,
             clock=clock,
         )
+        from .pool_quota import PoolQuotaPoller
+
+        self._pool_quota_poller = PoolQuotaPoller(runtime_root=runtime_root)
 
     @property
     def listening(self) -> bool:
@@ -478,6 +481,9 @@ class AgentHTTPServer:
             self._port = self._server.sockets[0].getsockname()[1]
         self._remote_access.update_listener(self._host, self._port)
         await self._remote_access.start()
+        pool_quota_poller = getattr(self, "_pool_quota_poller", None)
+        if pool_quota_poller is not None:
+            pool_quota_poller.start()
         if self._runtime_root is not None:
             mobile_push.set_runtime_root(self._runtime_root)
             from .server_address import Publication
@@ -549,6 +555,9 @@ class AgentHTTPServer:
         remote_access = getattr(self, "_remote_access", None)
         if remote_access is not None:
             await remote_access.stop()
+        pool_quota_poller = getattr(self, "_pool_quota_poller", None)
+        if pool_quota_poller is not None:
+            await pool_quota_poller.stop()
         if self._summary_task is not None:
             await cancel_tasks([self._summary_task])
             self._summary_task = None

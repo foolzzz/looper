@@ -57,6 +57,12 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "remote_access.configure_direct",
     "remote_access.configure_relay",
     "remote_access.relay_join",
+    "provider_pool.import_host",
+    "provider_pool.import_credential",
+    "provider_pool.update",
+    "provider_pool.remove",
+    "provider_pool.poll_usage",
+    "provider_pool.clear_cooldown",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
