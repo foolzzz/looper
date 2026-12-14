@@ -296,6 +296,20 @@ class AmbientRateLimiter:
 _DEFAULT_AMBIENT_LIMITER = AmbientRateLimiter()
 
 
+def admits_ambient_sender(decision: RouteDecision | None, sender_id: object, *, bot: bool) -> bool:
+    """Whether a non-@mentioned group message from ``sender_id`` may enter ambient routing.
+
+    Human senders are allowed whenever ``admit_mode`` is ``ambient``. Bot senders stay blocked
+    by default (including under open ``sender_policy=chat``) unless the operator explicitly
+    listed that bot's sender ID in the chat's ``allowed_senders`` (``decision.senders``).
+    """
+    if decision is None or decision.admit_mode is not AdmitMode.AMBIENT:
+        return False
+    if not bot:
+        return True
+    return isinstance(sender_id, str) and bool(sender_id) and sender_id in decision.senders
+
+
 ChatResolver = Callable[[str, str], RouteDecision]
 ChatStop = Callable[..., Awaitable[Any]]
 
@@ -1743,6 +1757,385 @@ async def resolve_global_route(
             auto_pool_ids=auto_ids,
             matched_rule_id=matched_rule_id,
             matched_rule_name=matched_rule_name,
+            r0_pruned_count=r0_pruned_count,
+        )
+    )
+
+
+async def resolve_bound_route(
+    *,
+    channel_id: str,
+    channel_type: str,
+    chat_id: str,
+    decision: RouteDecision,
+    text: str,
+    sender_id: str | None,
+    group: bool,
+    trigger_kind: TriggerKind | str,
+    person: bool = True,
+    reply_refs: Sequence[str] = (),
+    thread_id: str | None = None,
+    operator_id: str | None = None,
+    is_operator_override: bool | None = None,
+    managers_loader: Callable[[Sequence[str]], Awaitable[Mapping[str, ManagerRouteInfo]]] | None = None,
+    rules: Sequence[RoutingRuleInfo] | None = None,
+    rules_loader: Callable[[], Awaitable[Sequence[RoutingRuleInfo]]] | None = None,
+    route_lookup: Callable[..., Awaitable[str | None]] | None = None,
+    gate_lookup: Callable[..., Awaitable[str | None]] | None = None,
+    verdict_runner: Callable[[Sequence[RouterCandidate], str, TriggerKind], Awaitable[RouterVerdict | None]] | None = None,
+    ambient_rate_limiter: AmbientRateLimiter | None = _DEFAULT_AMBIENT_LIMITER,
+    event_recorder: Callable[..., Awaitable[None]] | None = None,
+    emit_log: bool = True,
+) -> RouteOutcome | None:
+    """Evaluate R2 rules and ambient relevance filtering on an explicitly bound chat.
+
+    Returns a ``RouteOutcome`` when a rule matches (``IGNORE`` or chat-scoped ``ROUTE_TO``) or when
+    ``trigger_kind`` is ``AMBIENT`` (always resolving to ``ROUTE`` or fail-closed ``IGNORE``).
+    Returns ``None`` for non-ambient turns that match no bound-chat rule, letting the caller keep
+    existing single-binding or multi-manager pool routing unchanged.
+    """
+    from .. import operator_identity
+
+    kind = TriggerKind(trigger_kind)
+    chat_kind = "group" if group else "direct"
+    if is_operator_override is not None:
+        sender_is_op = bool(is_operator_override)
+    elif group:
+        sender_is_op = (
+            operator_identity.group_sender(
+                channel=channel_type,
+                sender=sender_id,
+                operator_id=operator_id,
+                person=person,
+            )
+            is operator_identity.GroupSender.OPERATOR
+        )
+    else:
+        sender_is_op = operator_identity.is_operator(
+            channel=channel_type,
+            group=False,
+            sender=sender_id,
+            client_id=None,
+            operator_id=operator_id,
+        )
+    principal_kind = "operator" if sender_is_op else ("person" if person else "bot")
+
+    async def finish(outcome: RouteOutcome) -> RouteOutcome:
+        if emit_log:
+            log_global_route(
+                logger,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_kind=chat_kind,
+                trigger_kind=kind,
+                principal_kind=principal_kind,
+                outcome=outcome,
+            )
+        if event_recorder is not None:
+            try:
+                await event_recorder(
+                    channel_id=channel_id,
+                    chat_kind=chat_kind,
+                    trigger_kind=kind.value,
+                    principal_kind=principal_kind,
+                    action=outcome.action.value,
+                    route_layer=outcome.route_layer.value,
+                    manager_id=outcome.manager_id,
+                    matched_rule_id=outcome.matched_rule_id,
+                    confidence=outcome.confidence,
+                    router_latency_ms=outcome.router_latency_ms,
+                    r0_pruned_count=outcome.r0_pruned_count,
+                    reason=outcome.reason or outcome.route_layer.value,
+                )
+            except Exception:
+                logger.warning("routing event recorder failed for %s/%s", channel_id, chat_id, exc_info=True)
+        return outcome
+
+    active_rules: Sequence[RoutingRuleInfo] = ()
+    if rules is not None:
+        active_rules = rules
+    elif rules_loader is not None:
+        try:
+            active_rules = await rules_loader()
+        except Exception:
+            logger.warning("bound router could not load routing_rules for %s/%s", channel_id, chat_id, exc_info=True)
+
+    ordered_rules = sorted(
+        (rule for rule in active_rules if rule.enabled),
+        key=lambda rule: (rule.priority, rule.id),
+    )
+    if kind is not TriggerKind.AMBIENT and not ordered_rules:
+        return None
+
+    raw_pool = decision.pool or (
+        PoolMember(decision.manager_id, PoolAccessScope.ALL_ADMITTED, 0, is_default=True),
+    )
+    allowed_members = tuple(
+        member
+        for member in raw_pool
+        if member.is_default or member.access_scope is PoolAccessScope.ALL_ADMITTED or sender_is_op
+    )
+    r0_pruned_count = max(0, len(raw_pool) - len(allowed_members))
+    loader = managers_loader or load_manager_route_infos
+    info_map: Mapping[str, ManagerRouteInfo] = {}
+    try:
+        info_map = await loader([member.manager_id for member in allowed_members])
+    except Exception:
+        logger.warning("could not load manager route metadata for bound chat %s/%s", channel_id, chat_id, exc_info=True)
+
+    eligible_members = tuple(
+        member
+        for member in allowed_members
+        if member.is_default
+        or (
+            member.manager_id in info_map
+            and info_map[member.manager_id].enabled
+            and not info_map[member.manager_id].deleted
+        )
+    )
+    eligible_infos = tuple(
+        info_map.get(member.manager_id, ManagerRouteInfo(id=member.manager_id, name=member.manager_id))
+        for member in eligible_members
+    )
+    eligible_ids = frozenset(info.id for info in eligible_infos)
+    r0_ids = tuple(info.id for info in eligible_infos)
+
+    # L0: Explicit #alias or /as <alias> on eligible bound pool.
+    if kind is TriggerKind.AMBIENT and (matched := parse_explicit_tag(text, eligible_infos)):
+        target_info, remainder = matched
+        routed_text = remainder if remainder else text
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.ROUTE,
+                target_info.id,
+                RouteLayer.EXPLICIT_TAG,
+                routed_text,
+                reason="explicit_tag",
+                pool_size=len(eligible_infos),
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+
+    # R2: Deterministic rules scoped to this bound chat (or IGNORE rules).
+    for rule in ordered_rules:
+        # Global route_to/narrow_pool rules (chat_id=None) are meant for unbound global-router chats
+        # and must never hijack an explicitly bound chat; IGNORE rules and chat-pinned rules apply.
+        if rule.action is not RoutingRuleAction.IGNORE and rule.chat_id != chat_id:
+            continue
+        if not rule.matches(
+            channel_id=channel_id,
+            channel_type=channel_type,
+            chat_id=chat_id,
+            chat_kind=chat_kind,
+            trigger_kind=kind.value,
+            sender_kind=principal_kind,
+            text=text,
+        ):
+            continue
+        if rule.action is RoutingRuleAction.IGNORE:
+            return await finish(
+                RouteOutcome(
+                    RouteOutcomeAction.IGNORE,
+                    None,
+                    RouteLayer.RULE_IGNORE,
+                    text,
+                    reason=f"rule:{rule.id}",
+                    pool_size=len(eligible_infos),
+                    r0_eligible_ids=r0_ids,
+                    auto_pool_ids=r0_ids,
+                    matched_rule_id=rule.id,
+                    matched_rule_name=rule.name,
+                    r0_pruned_count=r0_pruned_count,
+                )
+            )
+        if rule.action is RoutingRuleAction.ROUTE_TO and rule.target_manager_id in eligible_ids:
+            return await finish(
+                RouteOutcome(
+                    RouteOutcomeAction.ROUTE,
+                    rule.target_manager_id,
+                    RouteLayer.RULE_ROUTE,
+                    text,
+                    reason=f"rule:{rule.id}",
+                    pool_size=len(eligible_infos),
+                    r0_eligible_ids=r0_ids,
+                    auto_pool_ids=r0_ids,
+                    matched_rule_id=rule.id,
+                    matched_rule_name=rule.name,
+                    r0_pruned_count=r0_pruned_count,
+                )
+            )
+
+    if kind is not TriggerKind.AMBIENT:
+        return None
+
+    # R3: Thread / reply / gate affinity for ambient follow-ups inside the bound pool.
+    cleaned_refs = tuple(ref for ref in reply_refs if isinstance(ref, str) and ref.strip())
+    if cleaned_refs or (isinstance(thread_id, str) and thread_id.strip()):
+        lookup = route_lookup or storage.lookup_message_route
+        try:
+            owner = await lookup(channel_id, chat_id, message_ids=cleaned_refs, thread_id=thread_id)
+        except Exception:
+            logger.warning("chat_message_routes lookup failed for %s/%s", channel_id, chat_id, exc_info=True)
+            owner = None
+        if owner in eligible_ids:
+            return await finish(
+                RouteOutcome(
+                    RouteOutcomeAction.ROUTE,
+                    owner,
+                    RouteLayer.THREAD_AFFINITY,
+                    text,
+                    reason="thread_affinity",
+                    pool_size=len(eligible_infos),
+                    r0_eligible_ids=r0_ids,
+                    auto_pool_ids=r0_ids,
+                    r0_pruned_count=r0_pruned_count,
+                )
+            )
+        if cleaned_refs:
+            g_lookup = gate_lookup or _default_gate_manager_lookup
+            gate_owner = await g_lookup(channel_id, channel_type, chat_id, cleaned_refs)
+            if gate_owner in eligible_ids:
+                return await finish(
+                    RouteOutcome(
+                        RouteOutcomeAction.ROUTE,
+                        gate_owner,
+                        RouteLayer.THREAD_AFFINITY,
+                        text,
+                        reason="gate_affinity",
+                        pool_size=len(eligible_infos),
+                        r0_eligible_ids=r0_ids,
+                        auto_pool_ids=r0_ids,
+                        r0_pruned_count=r0_pruned_count,
+                    )
+                )
+
+    # R4: Ambient rate limit + tool-less relevance verdict (fail-closed IGNORE).
+    if ambient_rate_limiter is not None:
+        if not ambient_rate_limiter.allow(channel_id, chat_id, decision.ambient_rate_limit):
+            return await finish(
+                RouteOutcome(
+                    RouteOutcomeAction.IGNORE,
+                    None,
+                    RouteLayer.AMBIENT_RATE_LIMITED,
+                    text,
+                    reason="ambient_rate_limited",
+                    pool_size=len(eligible_infos),
+                    r0_eligible_ids=r0_ids,
+                    auto_pool_ids=r0_ids,
+                    r0_pruned_count=r0_pruned_count,
+                )
+            )
+
+    if verdict_runner is None:
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.IGNORE,
+                None,
+                RouteLayer.AMBIENT_FALLBACK_IGNORE,
+                text,
+                reason="router_unavailable",
+                pool_size=len(eligible_infos),
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+
+    candidates = tuple(
+        RouterCandidate(
+            id=info.id,
+            name=info.name,
+            aliases=info.routing_aliases,
+            hint=info.routing_hint or info.description,
+            is_default=(info.id == decision.manager_id),
+        )
+        for info in eligible_infos
+    )
+    started = time.monotonic()
+    verdict: RouterVerdict | None = None
+    try:
+        verdict = await verdict_runner(candidates, text, TriggerKind.AMBIENT)
+    except Exception:
+        logger.warning("bound chat_router failed for %s/%s", channel_id, chat_id, exc_info=True)
+    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+
+    if verdict is None:
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.IGNORE,
+                None,
+                RouteLayer.AMBIENT_FALLBACK_IGNORE,
+                text,
+                reason="router_failed",
+                pool_size=len(eligible_infos),
+                router_latency_ms=latency_ms,
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+    if verdict.action is RouterAction.IGNORE:
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.IGNORE,
+                None,
+                RouteLayer.INTENT_IGNORE,
+                text,
+                reason=verdict.reason or "intent_ignore",
+                confidence=verdict.confidence,
+                pool_size=len(eligible_infos),
+                router_latency_ms=latency_ms,
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+    if not isinstance(verdict.manager_id, str) or verdict.manager_id not in eligible_ids:
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.IGNORE,
+                None,
+                RouteLayer.AMBIENT_FALLBACK_IGNORE,
+                text,
+                reason="invalid_manager_id",
+                confidence=verdict.confidence,
+                pool_size=len(eligible_infos),
+                router_latency_ms=latency_ms,
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+    if verdict.confidence < decision.ambient_min_conf:
+        return await finish(
+            RouteOutcome(
+                RouteOutcomeAction.IGNORE,
+                None,
+                RouteLayer.AMBIENT_FALLBACK_IGNORE,
+                text,
+                reason="below_confidence_threshold",
+                confidence=verdict.confidence,
+                pool_size=len(eligible_infos),
+                router_latency_ms=latency_ms,
+                r0_eligible_ids=r0_ids,
+                auto_pool_ids=r0_ids,
+                r0_pruned_count=r0_pruned_count,
+            )
+        )
+    return await finish(
+        RouteOutcome(
+            RouteOutcomeAction.ROUTE,
+            verdict.manager_id,
+            RouteLayer.INTENT_ROUTER,
+            text,
+            reason=verdict.reason or "intent_router",
+            confidence=verdict.confidence,
+            pool_size=len(eligible_infos),
+            router_latency_ms=latency_ms,
+            r0_eligible_ids=r0_ids,
+            auto_pool_ids=r0_ids,
             r0_pruned_count=r0_pruned_count,
         )
     )

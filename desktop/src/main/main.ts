@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -12,6 +13,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeImage,
+  nativeTheme,
   safeStorage,
   screen,
   session,
@@ -50,6 +52,19 @@ const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
 const OFFLINE_RETRY_MS = 3_000;
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
+const SCREENSHOT_DIR_INDEX = process.argv.indexOf("--capture-screenshots");
+const SCREENSHOT_DIR =
+  SCREENSHOT_DIR_INDEX >= 0 && process.argv[SCREENSHOT_DIR_INDEX + 1]
+    ? path.resolve(process.argv[SCREENSHOT_DIR_INDEX + 1])
+    : null;
+const IS_HEADLESS_MODE = IS_SMOKE_TEST || Boolean(SCREENSHOT_DIR);
+
+type ThemePreference = "dark" | "light" | "system";
+type ResolvedTheme = "dark" | "light";
+
+const SHELL_BG_DARK = "#161619";
+const SHELL_BG_LIGHT = "#f3f3f0";
+let themePreference: ThemePreference = "dark";
 
 const SHELL_DIR = path.resolve(__dirname, "..", "shell");
 const PRELOAD_SHELL = path.resolve(__dirname, "..", "preload", "preload-shell.js");
@@ -252,10 +267,60 @@ function pemOrRawToDer(pem: string): Buffer {
   return Buffer.from(cleaned, "base64");
 }
 
+function getResolvedTheme(): ResolvedTheme {
+  if (themePreference === "light" || themePreference === "dark") {
+    return themePreference;
+  }
+  return nativeTheme.shouldUseDarkColors ? "dark" : "light";
+}
+
+function getShellBgColor(): string {
+  return getResolvedTheme() === "light" ? SHELL_BG_LIGHT : SHELL_BG_DARK;
+}
+
+function loadThemePreference(filePath: string): ThemePreference {
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { themePreference?: unknown };
+    if (raw.themePreference === "light" || raw.themePreference === "dark" || raw.themePreference === "system") {
+      return raw.themePreference;
+    }
+  } catch {
+    // Default dark when unset.
+  }
+  return "dark";
+}
+
+function saveThemePreference(filePath: string, pref: ThemePreference): void {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(filePath, JSON.stringify({ themePreference: pref }, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal in ephemeral smoke runs.
+  }
+}
+
+function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
+  themePreference = pref;
+  nativeTheme.themeSource = pref;
+  if (persistPath && !IS_HEADLESS_MODE) {
+    saveThemePreference(persistPath, pref);
+  }
+  const bg = getShellBgColor();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(bg);
+  }
+  if (pairWindow && !pairWindow.isDestroyed()) {
+    pairWindow.setBackgroundColor(bg);
+  }
+  broadcastShellState();
+}
+
 function buildShellState() {
   const active = getActiveServer();
   const servers = serverStore!.list();
   return {
+    resolvedTheme: getResolvedTheme(),
+    themePreference,
     activeServer: {
       id: active.id,
       kind: active.kind,
@@ -274,9 +339,16 @@ function buildShellState() {
 }
 
 function broadcastShellState(): void {
+  if (!serverStore) return;
   const payload = buildShellState();
   if (chromeView && !chromeView.webContents.isDestroyed()) {
     chromeView.webContents.send("looper-shell:state", payload);
+  }
+  if (quickAskWindow && !quickAskWindow.isDestroyed()) {
+    quickAskWindow.webContents.send("looper-shell:state", payload);
+  }
+  if (pairWindow && !pairWindow.isDestroyed()) {
+    pairWindow.webContents.send("looper-shell:state", payload);
   }
   updateTrayMenu();
 }
@@ -383,7 +455,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
         broadcastShellState();
         if (!summary.reachable) {
           await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"));
-          if (!IS_SMOKE_TEST) {
+          if (!IS_HEADLESS_MODE) {
             offlineRetryTimer = setTimeout(() => {
               void attachActiveServer();
             }, OFFLINE_RETRY_MS);
@@ -398,7 +470,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       return { loadedUrl: view.webContents.getURL(), authenticated: false };
     } catch {
       await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"));
-      if (!IS_SMOKE_TEST) {
+      if (!IS_HEADLESS_MODE) {
         offlineRetryTimer = setTimeout(() => {
           void attachActiveServer();
         }, OFFLINE_RETRY_MS);
@@ -444,7 +516,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   }
 
   if (
-    !IS_SMOKE_TEST &&
+    !IS_HEADLESS_MODE &&
     summary.reachable &&
     summary.attentionTasks > previousAttention &&
     Notification.isSupported()
@@ -548,7 +620,7 @@ function openPairDialog(): void {
     resizable: false,
     minimizable: false,
     maximizable: false,
-    backgroundColor: "#0f121a",
+    backgroundColor: getShellBgColor(),
     title: "Add or Pair Looper Server",
     webPreferences: {
       preload: PRELOAD_SHELL,
@@ -694,7 +766,7 @@ function createMainWindow(): void {
     minWidth: 960,
     minHeight: 640,
     show: !IS_SMOKE_TEST,
-    backgroundColor: "#0b0d12",
+    backgroundColor: getShellBgColor(),
     title: "Looper",
     titleBarStyle: process.platform === "darwin" ? "hidden" : "default",
     trafficLightPosition: process.platform === "darwin" ? { x: 14, y: 11 } : undefined,
@@ -713,7 +785,7 @@ function createMainWindow(): void {
 
   mainWindow.on("resize", layoutViews);
   mainWindow.on("close", (event) => {
-    if (!isQuitting && !IS_SMOKE_TEST && process.platform === "darwin") {
+    if (!isQuitting && !IS_HEADLESS_MODE && process.platform === "darwin") {
       event.preventDefault();
       mainWindow?.hide();
     }
@@ -878,6 +950,12 @@ function registerIpcHandlers(): void {
       }
     },
   );
+
+  ipcMain.handle("looper-desktop:set-theme", (_event, pref: ThemePreference) => {
+    if (pref === "dark" || pref === "light" || pref === "system") {
+      applyNativeTheme(pref, path.join(app.getPath("userData"), "appearance.json"));
+    }
+  });
 }
 
 function extractPairingUriFromArgv(argv: string[]): string | null {
@@ -887,7 +965,7 @@ function extractPairingUriFromArgv(argv: string[]): string | null {
   return null;
 }
 
-if (!IS_SMOKE_TEST) {
+if (!IS_HEADLESS_MODE) {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
     app.quit();
@@ -926,10 +1004,51 @@ app.on("activate", () => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin" || IS_SMOKE_TEST) {
+  if (process.platform !== "darwin" || IS_HEADLESS_MODE) {
     app.quit();
   }
 });
+
+async function runScreenshotCaptureAndExit(outDir: string): Promise<void> {
+  const timer = setTimeout(() => {
+    console.error(JSON.stringify({ ok: false, error: "Screenshot capture timed out after 25s" }));
+    app.exit(1);
+  }, 25_000);
+
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+    await attachActiveServer();
+    if (!workspaceView) {
+      throw new Error("Workspace view not initialized");
+    }
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    await wait(1500);
+
+    const captured: string[] = [];
+    for (const mode of ["dark", "light"] as const) {
+      applyNativeTheme(mode);
+      await workspaceView.webContents.executeJavaScript(
+        `localStorage.setItem("looper.theme", ${JSON.stringify(mode)});` +
+          `document.documentElement.dataset.theme = ${JSON.stringify(mode)};` +
+          `document.documentElement.style.colorScheme = ${JSON.stringify(mode)};` +
+          `window.dispatchEvent(new CustomEvent("looper:theme-change", { detail: { preference: ${JSON.stringify(mode)}, resolved: ${JSON.stringify(mode)} } }));`,
+      );
+      await wait(700);
+      const img = await workspaceView.webContents.capturePage();
+      const target = path.join(outDir, `looper-desktop-${mode}.png`);
+      fs.writeFileSync(target, img.toPNG());
+      captured.push(target);
+    }
+
+    clearTimeout(timer);
+    console.log(JSON.stringify({ ok: true, captured }, null, 2));
+    app.exit(0);
+  } catch (err) {
+    clearTimeout(timer);
+    console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+    app.exit(1);
+  }
+}
 
 async function runSmokeTestAndExit(): Promise<void> {
   const timer = setTimeout(() => {
@@ -974,13 +1093,29 @@ app.whenReady().then(async () => {
   }
 
   const localUrl = discoverLocalServerUrl(resolveRuntimeRoot());
-  const storePath = IS_SMOKE_TEST
+  const appearancePath = path.join(app.getPath("userData"), "appearance.json");
+  if (!IS_HEADLESS_MODE) {
+    themePreference = loadThemePreference(appearancePath);
+    nativeTheme.themeSource = themePreference;
+  }
+  nativeTheme.on("updated", () => {
+    if (themePreference === "system") {
+      applyNativeTheme("system");
+    }
+  });
+
+  const storePath = IS_HEADLESS_MODE
     ? path.join(os.tmpdir(), `looper-desktop-smoke-${process.pid}.json`)
     : path.join(app.getPath("userData"), "servers.json");
   serverStore = new ServerStore(storePath, localUrl);
 
   registerIpcHandlers();
   createMainWindow();
+
+  if (SCREENSHOT_DIR) {
+    await runScreenshotCaptureAndExit(SCREENSHOT_DIR);
+    return;
+  }
 
   if (IS_SMOKE_TEST) {
     await runSmokeTestAndExit();

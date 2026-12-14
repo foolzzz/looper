@@ -1,28 +1,51 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
     <title>Quick Ask Looper</title>
     <style>
+      :root, :root[data-theme="dark"] {
+        --bg: rgba(24, 24, 28, 0.94);
+        --input-bg: #111114;
+        --border: rgba(255, 255, 255, 0.1);
+        --fg: #ebebef;
+        --muted: #9a9aa4;
+        --btn-bg: rgba(255, 255, 255, 0.06);
+        --accent: #7c85e6;
+        --ok: #34d399;
+        --err: #f06a6a;
+      }
+      :root[data-theme="light"] {
+        --bg: rgba(250, 250, 248, 0.96);
+        --input-bg: #ffffff;
+        --border: rgba(24, 24, 27, 0.1);
+        --fg: #1c1c20;
+        --muted: #686872;
+        --btn-bg: rgba(24, 24, 27, 0.055);
+        --accent: #4f58c8;
+        --ok: #16a34a;
+        --err: #dc3545;
+      }
       * { box-sizing: border-box; }
       html, body {
         margin: 0;
         padding: 0;
         height: 100%;
-        background: rgba(15, 18, 26, 0.96);
-        color: #e7ebf3;
+        background: var(--bg);
+        color: var(--fg);
         font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
-        border-radius: 12px;
+        border-radius: 14px;
         overflow: hidden;
+        -webkit-font-smoothing: antialiased;
       }
       .wrap {
         height: 100%;
         display: flex;
         flex-direction: column;
         padding: 14px 16px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 12px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
         gap: 10px;
       }
       .header {
@@ -30,48 +53,50 @@
         justify-content: space-between;
         align-items: center;
         font-size: 12px;
-        color: #9aa4ba;
+        color: var(--muted);
       }
       textarea {
         flex: 1;
         width: 100%;
         resize: none;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: #0b0d12;
-        color: #f8fafc;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
         padding: 10px 12px;
         font-size: 14px;
+        line-height: 1.5;
         font-family: inherit;
         outline: none;
       }
-      textarea:focus { border-color: #6366f1; }
+      textarea:focus { border-color: var(--accent); }
       .footer {
         display: flex;
         justify-content: space-between;
         align-items: center;
         font-size: 11px;
-        color: #8c96ab;
+        color: var(--muted);
       }
       .actions { display: flex; gap: 8px; }
       button {
         height: 28px;
         padding: 0 12px;
-        border-radius: 6px;
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        background: #1a2030;
-        color: #e7ebf3;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--btn-bg);
+        color: var(--fg);
         font-size: 12px;
+        font-weight: 500;
         cursor: pointer;
       }
       button.primary {
-        background: #6366f1;
-        border-color: #6366f1;
+        background: var(--accent);
+        border-color: var(--accent);
         color: #fff;
       }
-      .status { color: #9aa4ba; min-height: 16px; }
-      .status.error { color: #f87171; }
-      .status.ok { color: #4ade80; }
+      .status { color: var(--muted); min-height: 16px; }
+      .status.error { color: var(--err); }
+      .status.ok { color: var(--ok); }
     </style>
   </head>
   <body>
@@ -95,11 +120,17 @@
       const statusEl = document.getElementById("status");
       const labelEl = document.getElementById("target-label");
 
-      api.getState().then((s) => {
-        if (s && s.activeServer) {
+      function applyState(s) {
+        if (!s) return;
+        if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
+          document.documentElement.dataset.theme = s.resolvedTheme;
+        }
+        if (s.activeServer) {
           labelEl.textContent = `Quick Ask → ${s.activeServer.name} Manager`;
         }
-      }).catch(() => {});
+      }
+      api.getState().then(applyState).catch(() => {});
+      api.onStateChanged(applyState);
 
       async function send(openAfter) {
         const text = input.value.trim();

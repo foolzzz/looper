@@ -17,6 +17,7 @@ export interface LooperDesktopBridge {
   getContext(): Promise<DesktopBridgeContext>;
   listApps(): Promise<DesktopWorktreeApp[]>;
   openPath(dirPath: string, appId?: string): Promise<{ ok: boolean; error?: string }>;
+  setTheme?(preference: "dark" | "light" | "system"): Promise<void>;
 }
 
 declare global {

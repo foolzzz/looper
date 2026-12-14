@@ -244,7 +244,7 @@ export function ChatComposer(props: ChatComposerProps) {
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           aria-label={copy.message}
-          className="max-h-40 min-h-11 min-w-[12rem] flex-1 resize-none overflow-y-auto rounded-lg border border-input bg-background px-4 py-2.5 text-sm leading-5 text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-ring"
+          className="max-h-40 min-h-11 min-w-[12rem] flex-1 resize-none overflow-y-auto rounded-xl border border-input bg-card/75 px-4 py-2.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] outline-none transition-shadow focus:border-ring/50 focus:ring-2 focus:ring-ring/25"
           autoFocus
         />
         <div className="ml-auto flex shrink-0 items-center gap-2">

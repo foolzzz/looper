@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ...db import chat_admissions as admissions_storage
@@ -357,6 +358,71 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     if binding is not None:
         pool_ids = await bindings_storage.binding_pool_manager_ids(channel_id, chat_id)
         decision = _snapshot_decision(await chat_routing.load_snapshot(channel_id), chat_id)
+        if group and trigger_kind is TriggerKind.AMBIENT and not chat_routing.admits_ambient_sender(
+            decision, sender_id, bot=not person
+        ):
+            return {
+                "action": "ignore",
+                "manager_id": None,
+                "route_layer": chat_routing.RouteLayer.SILENT.value,
+                "matched_rule_id": None,
+                "matched_rule_name": None,
+                "confidence": None,
+                "reason": (
+                    "ambient_not_admitted"
+                    if decision.admit_mode is not AdmitMode.AMBIENT
+                    else "bot_sender_ambient_ignored"
+                ),
+                "r0_eligible_ids": list(pool_ids),
+                "auto_pool_ids": list(pool_ids),
+                "effective_scope_id": None,
+                "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+            }
+        verdict_runner = getattr(server._channels, "route_with_verdict", None) if use_llm else None
+        all_manager_map = {m.id: m for m in all_managers}
+
+        async def _bound_managers(ids: Sequence[str]) -> Mapping[str, chat_routing.ManagerRouteInfo]:
+            return {mid: all_manager_map[mid] for mid in ids if mid in all_manager_map}
+
+        bound_outcome = await chat_routing.resolve_bound_route(
+            channel_id=channel_id,
+            channel_type=kind,
+            chat_id=chat_id,
+            decision=decision,
+            text=text,
+            sender_id=sender_id,
+            group=group,
+            trigger_kind=trigger_kind,
+            person=person,
+            reply_refs=reply_refs,
+            thread_id=thread_id,
+            is_operator_override=is_operator,
+            managers_loader=_bound_managers,
+            rules=active_rules,
+            verdict_runner=verdict_runner,
+            ambient_rate_limiter=None,
+            event_recorder=None,
+            emit_log=False,
+        )
+        if bound_outcome is not None:
+            eff_scope = (
+                ("full" if is_operator else (binding["default_scope"] or "chat_only"))
+                if bound_outcome.action is chat_routing.RouteOutcomeAction.ROUTE
+                else None
+            )
+            return {
+                "action": bound_outcome.action.value,
+                "manager_id": bound_outcome.manager_id,
+                "route_layer": bound_outcome.route_layer.value,
+                "matched_rule_id": bound_outcome.matched_rule_id,
+                "matched_rule_name": bound_outcome.matched_rule_name,
+                "confidence": bound_outcome.confidence,
+                "reason": bound_outcome.reason,
+                "r0_eligible_ids": list(bound_outcome.r0_eligible_ids),
+                "auto_pool_ids": list(bound_outcome.auto_pool_ids),
+                "effective_scope_id": eff_scope,
+                "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+            }
         if len(decision.pool) > 1:
             llm_runner = server._channels.route_with_llm if (use_llm and server._channels is not None) else None
             resolved = await chat_routing.resolve_message_route(
@@ -442,7 +508,16 @@ async def _simulate(server: Any, arguments: dict[str, Any]) -> dict[str, Any]:
             "effective_scope_id": None,
             "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
         }
-    if group and trigger_kind is TriggerKind.AMBIENT and (eff_admit is not AdmitMode.AMBIENT or not person):
+    eff_senders = frozenset(admission["allowed_senders"]) if admission is not None else frozenset()
+    sim_decision = chat_routing.RouteDecision(
+        chat_routing.RouteAction.ADMIT,
+        bot_manager_id,
+        senders=eff_senders,
+        admit_mode=eff_admit,
+    )
+    if group and trigger_kind is TriggerKind.AMBIENT and not chat_routing.admits_ambient_sender(
+        sim_decision, sender_id, bot=not person
+    ):
         return {
             "action": "ignore",
             "manager_id": None,

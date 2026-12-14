@@ -1,0 +1,3 @@
+### Fixed
+
+- **Lark live `ambient` group monitoring, bound-chat routing rules, and silent `[NO_REPLY]` handling**: fix `_prepare_locked_lark_event` dropping non-`@mentioned` group messages before `admit_mode=ambient` is evaluated; evaluate `routing_rules` (`ignore` and chat-scoped `route_to`) plus `ambient` thread-affinity/rate-limit/relevance checks on explicitly bound chats (and mirror them in `routing.simulate`); allow explicitly allowlisted bots in `ambient` chats while keeping unlisted bots blocked; include `ambient` chats in the 30-second Lark history poll and catch-up list; and support silent `[NO_REPLY]` turns on Lark by retracting the temporary status message without posting a reply.

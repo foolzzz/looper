@@ -1,20 +1,35 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
     <title>Looper</title>
     <style>
-      :root {
-        --bg: #0b0d12;
-        --surface: #141822;
-        --border: rgba(255, 255, 255, 0.08);
-        --fg: #e7ebf3;
-        --muted: #8c96ab;
-        --accent: #6366f1;
-        --ok: #22c55e;
-        --warn: #f59e0b;
-        --err: #ef4444;
+      :root, :root[data-theme="dark"] {
+        --bg: #161619;
+        --btn-bg: rgba(255, 255, 255, 0.045);
+        --btn-hover: rgba(255, 255, 255, 0.085);
+        --border: rgba(255, 255, 255, 0.07);
+        --fg: #ebebef;
+        --muted: #9a9aa4;
+        --ok: #34d399;
+        --warn: #e5a93b;
+        --warn-bg: rgba(229, 169, 59, 0.12);
+        --warn-border: rgba(229, 169, 59, 0.25);
+        --err: #f06a6a;
+      }
+      :root[data-theme="light"] {
+        --bg: #f3f3f0;
+        --btn-bg: rgba(24, 24, 27, 0.045);
+        --btn-hover: rgba(24, 24, 27, 0.085);
+        --border: rgba(24, 24, 27, 0.08);
+        --fg: #1c1c20;
+        --muted: #686872;
+        --ok: #16a34a;
+        --warn: #b45309;
+        --warn-bg: rgba(200, 129, 26, 0.12);
+        --warn-border: rgba(200, 129, 26, 0.24);
+        --err: #dc3545;
       }
       * { box-sizing: border-box; }
       html, body {
@@ -26,15 +41,17 @@
         color: var(--fg);
         font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
         font-size: 12px;
+        letter-spacing: -0.006em;
         user-select: none;
+        -webkit-font-smoothing: antialiased;
+        transition: background-color 140ms ease, color 140ms ease;
       }
       .bar {
         height: 36px;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 0 10px 0 78px;
-        border-bottom: 1px solid var(--border);
+        padding: 2px 10px 0 78px;
         -webkit-app-region: drag;
         gap: 8px;
       }
@@ -47,21 +64,23 @@
       }
       button {
         height: 24px;
-        border-radius: 6px;
-        border: 1px solid var(--border);
-        background: var(--surface);
+        border-radius: 7px;
+        border: 1px solid transparent;
+        background: var(--btn-bg);
         color: var(--fg);
         font-size: 12px;
-        padding: 0 8px;
+        font-weight: 500;
+        padding: 0 9px;
         display: inline-flex;
         align-items: center;
         gap: 6px;
         cursor: pointer;
         white-space: nowrap;
+        transition: background-color 140ms ease, border-color 140ms ease;
       }
       button:hover {
-        background: #1c2230;
-        border-color: rgba(255, 255, 255, 0.16);
+        background: var(--btn-hover);
+        border-color: var(--border);
       }
       .dot {
         width: 7px;
@@ -74,26 +93,25 @@
       .dot.err { background: var(--err); }
       .pill {
         height: 22px;
-        padding: 0 7px;
+        padding: 0 8px;
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.04);
-        border: 1px solid var(--border);
+        background: var(--btn-bg);
         color: var(--muted);
         display: inline-flex;
         align-items: center;
         gap: 4px;
-        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+        font-family: "JetBrains Mono", "SF Mono", ui-monospace, monospace;
         font-size: 11px;
       }
       .pill.attention {
-        color: #fbbf24;
-        border-color: rgba(245, 158, 11, 0.35);
-        background: rgba(245, 158, 11, 0.1);
+        color: var(--warn);
+        border: 1px solid var(--warn-border);
+        background: var(--warn-bg);
       }
       .kbd {
         color: var(--muted);
         font-size: 10px;
-        font-family: ui-monospace, SFMono-Regular, monospace;
+        font-family: "SF Mono", ui-monospace, monospace;
       }
       .title-text {
         max-width: 190px;
@@ -133,6 +151,9 @@
 
       function render(state) {
         if (!state) return;
+        if (state.resolvedTheme === "light" || state.resolvedTheme === "dark") {
+          document.documentElement.dataset.theme = state.resolvedTheme;
+        }
         nameEl.textContent = state.activeServer.name || state.activeServer.url;
         dotEl.className = "dot " + (state.summary.reachable ? "ok" : "err");
 

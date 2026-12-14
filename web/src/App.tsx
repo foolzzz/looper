@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Menu } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
@@ -67,6 +69,7 @@ function readHash(): Route {
 }
 
 function App() {
+  useThemePreference();
   const [route, setRoute] = useState<Route>(readHash);
 
   useEffect(() => {
@@ -120,7 +123,7 @@ function App() {
   return (
     <WaitingGatesProvider>
     <LedgerProvider>
-    <div className="flex h-dvh w-screen overflow-hidden bg-background">
+    <div className="flex h-dvh w-screen overflow-hidden bg-[var(--surface-shell)]">
       <Sidebar
         activePage={route.page}
         activeSettingsPage={route.page === "settings" ? (route.sub.split("/")[0] as SettingsPageId) : null}
@@ -150,7 +153,13 @@ function App() {
       {navOpen && !hideChrome && (
         <div aria-hidden="true" onClick={() => setNavOpen(false)} className="fixed inset-0 z-30 bg-black/50 lg:hidden" />
       )}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className={cn("flex min-w-0 flex-1 flex-col", !hideChrome && "lg:py-1.5 lg:pr-1.5")}>
+      <div
+        className={cn(
+          "flex min-h-0 flex-1 flex-col overflow-hidden bg-background",
+          !hideChrome && "lg:rounded-xl lg:border lg:border-border lg:shadow-[0_1px_3px_rgba(0,0,0,0.08)]",
+        )}
+      >
         <header className={hideChrome ? "hidden" : "flex h-12 shrink-0 items-center gap-2 border-b border-border bg-card px-2 lg:hidden"}>
           <button
             type="button"
@@ -239,6 +248,7 @@ function App() {
             </div>
           )}
         </main>
+      </div>
       </div>
     </div>
     </LedgerProvider>
