@@ -392,3 +392,14 @@ looper/agents/
 - [ ] 中英文内容都可用。
 - [ ] 首屏或高保真的改动附了截图。
 - [ ] 界面和截图里没有私有数据或本机路径。
+
+---
+
+## 桌面交互与编排演进规划（对标 Orca 源码级差距）
+
+Looper 已具备三层强约束质量闭环（`Manager → Planner → Worker + 强制独立 Reviewer`）、PostgreSQL 持久化账本、`AgentRoom` 代码级防游说边界、Cost Guard、全局消息路由、原生 SwiftUI iOS 客户端与零配置可选 Docker Relay、Managed Browser（Mode A）与无打扰后台桌面服务（Mode C）。通过对标桌面级 Agent 工作站（Orca）的源码级对照，已将 8 大真实差距与 P0–P2 分期补齐路线（含明确不照搬的反模式边界）沉淀至 [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)：
+
+1. **Phase E1（P0-1）多账号凭证池、实时额度监控与限流自动切换**：为 `agy`（基于 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 文件级物理隔离与 `1.5.30` unified 槽位，根治老进程覆写新号并修复 `agy_usage.py`）、`claude_code`（`CLAUDE_CONFIG_DIR`）与 `codex`（`CODEX_HOME`）构建独立账号池、后台额度采集与防惊群 429 自动轮转。
+2. **Phase E2（P0-2 / P0-3）Webhook/工单事件驱动 + Web 工作台白盒评审升级**：复用 `looper/relay/` 落地带 `where/pick/subjectFrom` 主体折叠的通用 Webhook、定时任务无 LLM Precheck 与 Issue Tracker 闭环；在 `web/` 补齐 `WorkChanges` 轻量内联 Diff + 行内 Review Note 回传对话、全局 `Cmd/Ctrl+K` PG 全文检索、全局单点 Attention 胶囊与划词引用。
+3. **Phase E3（P1-1）单机引擎韧性与续做原语**：Worker 返工三级上下文复用（`steer → resume_session → fresh`）+ Turn-Only Interrupt、`unverifiable ≠ exited` 三段围栏止损、Awake-Only Clock 防合盖误超时与 `keeper` 原子发布/子进程风暴熔断。
+4. **Phase E4–E5（P1–P2）全端验证跃升与弹性联邦**：Mode A `ActionEffects` + 增量快照与受控 Cookie 导入、Mode C 后台无打扰事件投递与树 Diff、轻量 iOS Simulator 验收驱动、iOS 链路滞回防抖，以及弹性环境 `EnvironmentProviderDriver` 与轻量化远端执行节点 `looper-node`。
