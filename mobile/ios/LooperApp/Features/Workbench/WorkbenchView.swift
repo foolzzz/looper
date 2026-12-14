@@ -85,6 +85,32 @@ struct WorkbenchView: View {
                     .refreshable {
                         await store.refreshBootstrap()
                     }
+                } else if case .hostOffline(let slug, let message) = store.connectionState {
+                    ScrollView {
+                        ContentUnavailableView {
+                            Label(
+                                slug.map { "Host '\($0)' Offline" } ?? "Host Offline",
+                                systemImage: "desktopcomputer.trianglebadge.exclamationmark"
+                            )
+                        } description: {
+                            Text("\(message)\nYour pairing is preserved and will reconnect once your host is back online.")
+                        } actions: {
+                            Button("Retry") {
+                                Task {
+                                    await store.refreshBootstrap()
+                                    if store.connectionState == .connected {
+                                        store.startEventStream()
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LooperTheme.warning)
+                        }
+                        .padding(.top, 80)
+                    }
+                    .refreshable {
+                        await store.refreshBootstrap()
+                    }
                 } else if let error = activeErrorMessage {
                     ScrollView {
                         ContentUnavailableView {

@@ -14,8 +14,16 @@ public enum ConnectionState: Sendable, Equatable {
     case disconnected
     case connecting
     case connected
+    case hostOffline(slug: String?, message: String)
     case reauthRequired(String)
     case error(String)
+
+    public var isHostOffline: Bool {
+        if case .hostOffline = self {
+            return true
+        }
+        return false
+    }
 }
 
 /// Persists the list of paired `ServerProfile`s (tokens live separately in `TokenStore`).
@@ -146,12 +154,15 @@ public final class LooperStore {
     public var chatSessionId: String = "mobile-main"
     public var pendingPushRegistration: PushTokenRegistration?
     public private(set) var resolvedEndpointByServerId: [UUID: URL] = [:]
+    public private(set) var currentNetworkInterface: NetworkInterfaceClass
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
+    private let networkMonitor: any NetworkPathMonitoring
     private let clientFactory: ClientFactory
     private let activityDebounceNanoseconds: UInt64
     private var eventStreamTask: Task<Void, Never>?
+    private var networkMonitorTask: Task<Void, Never>?
     private var activityRefreshTask: Task<Void, Never>?
     private var sendMessageTask: Task<Void, Never>?
     private var inflightBootstrap: (token: UUID, serverId: UUID, task: Task<Void, Never>)?
@@ -160,6 +171,15 @@ public final class LooperStore {
     public var activeServer: ServerProfile? {
         guard let activeServerId else { return servers.first }
         return servers.first(where: { $0.id == activeServerId })
+    }
+
+    public var activeEndpoint: ServerEndpoint? {
+        guard let server = activeServer else { return nil }
+        if let resolved = resolvedEndpointByServerId[server.id],
+           let match = server.endpoint(for: resolved) {
+            return match
+        }
+        return server.endpoints.first
     }
 
     public var activeEndpointURL: URL? {
@@ -174,6 +194,29 @@ public final class LooperStore {
         return resolved != server.baseURL
     }
 
+    /// Human-readable label describing the active transport path:
+    /// `"Direct LAN"`, `"LAN HTTP"`, `"Direct HTTPS"`, `"Relay"`, or `"Host Offline"`.
+    public var activeTransportLabel: String {
+        if case .hostOffline = connectionState {
+            return "Host Offline"
+        }
+        guard let endpoint = activeEndpoint else {
+            return "Disconnected"
+        }
+        return endpoint.transportLabel
+    }
+
+    /// True when the active connection is using plaintext HTTP over a private LAN address.
+    public var isUsingPlaintextLAN: Bool {
+        guard !connectionState.isHostOffline else { return false }
+        return activeEndpoint?.isPlaintextLAN == true
+    }
+
+    /// First 12 hex characters of the active endpoint's pinned SHA-256 certificate digest, if any.
+    public var activePinnedFingerprintPrefix: String? {
+        activeEndpoint?.fingerprintPrefix
+    }
+
     public var inboxBadgeCount: Int {
         snapshot?.totalInboxCount ?? 0
     }
@@ -186,6 +229,7 @@ public final class LooperStore {
     public init(
         tokenStore: any TokenStore,
         profileStore: any ServerProfileStore = UserDefaultsServerProfileStore(),
+        networkMonitor: (any NetworkPathMonitoring)? = nil,
         activityDebounceNanoseconds: UInt64 = 450_000_000,
         clientFactory: @escaping ClientFactory = { profile, store in
             LooperAPIClient(profile: profile, tokenStore: store)
@@ -193,6 +237,13 @@ public final class LooperStore {
     ) {
         self.tokenStore = tokenStore
         self.profileStore = profileStore
+        #if canImport(Network)
+        let resolvedMonitor: any NetworkPathMonitoring = networkMonitor ?? NWPathMonitorAdapter()
+        #else
+        let resolvedMonitor: any NetworkPathMonitoring = networkMonitor ?? StubNetworkPathMonitor(initialInterface: .wifi)
+        #endif
+        self.networkMonitor = resolvedMonitor
+        self.currentNetworkInterface = resolvedMonitor.currentInterface
         self.activityDebounceNanoseconds = activityDebounceNanoseconds
         self.clientFactory = clientFactory
         let loaded = profileStore.loadProfiles()
@@ -231,10 +282,41 @@ public final class LooperStore {
             osVersion: osVersion,
             appVersion: appVersion
         )
-        let response = try await client.exchangePairingCode(
-            baseURL: uri.serverURL,
-            request: exchangeRequest
+
+        let candidates = ConnectionManager.orderedEndpoints(
+            from: uri.endpoints,
+            network: currentNetworkInterface
         )
+        var exchangeResult: (endpoint: ServerEndpoint, response: PairExchangeResponse)?
+        var lastError: (any Error)?
+
+        for candidate in candidates {
+            do {
+                let response = try await client.exchangePairingCode(
+                    baseURL: candidate.url,
+                    request: exchangeRequest,
+                    pinnedCertSHA256: candidate.pinnedCertSHA256
+                )
+                exchangeResult = (candidate, response)
+                break
+            } catch let apiError as LooperAPIError {
+                if apiError.isAuthOrPolicyError {
+                    throw apiError
+                }
+                if apiError.isRetryableEndpointError {
+                    lastError = apiError
+                    continue
+                }
+                throw apiError
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+
+        guard let (pairedEndpoint, response) = exchangeResult else {
+            throw lastError ?? LooperAPIError.networkError("Unable to reach any pairing endpoint.")
+        }
 
         let displayName = uri.suggestedName
             ?? response.serverName
@@ -243,7 +325,7 @@ public final class LooperStore {
 
         let profile = try ServerProfile(
             name: displayName,
-            baseURL: uri.serverURL,
+            endpoints: uri.endpoints,
             deviceId: response.deviceId,
             scope: response.scope
         )
@@ -253,7 +335,7 @@ public final class LooperStore {
         removeStaleProfiles(matchingDeviceId: profile.deviceId, keeping: profile.id)
         servers.append(profile)
         activeServerId = profile.id
-        resolvedEndpointByServerId[profile.id] = profile.baseURL
+        resolvedEndpointByServerId[profile.id] = pairedEndpoint.url
         pendingIncomingPairingURI = nil
         persistProfiles()
 
@@ -265,16 +347,23 @@ public final class LooperStore {
         return profile
     }
 
-    /// Direct Device Token connection mode: validates the URL (HTTPS remote / localhost dev) and
+    /// Direct Device Token connection mode: validates the URL (HTTPS remote or direct private LAN) and
     /// `looper_dev_` token via `GET /api/mobile/bootstrap`, saves credentials, and activates immediately.
     @discardableResult
     public func connectWithDirectToken(
         serverURL: URL,
         deviceToken: String,
         suggestedName: String? = nil,
-        alternateURLs: [URL] = []
+        alternateURLs: [URL] = [],
+        pinnedCertSHA256: String? = nil,
+        endpointKind: EndpointKind? = nil
     ) async throws -> ServerProfile {
         let normalizedURL = try ServerProfile.validateAndNormalizeURL(serverURL)
+        let primaryEndpoint = try ServerEndpoint(
+            url: normalizedURL,
+            kind: endpointKind,
+            pinnedCertSHA256: pinnedCertSHA256
+        )
         let trimmedToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
             throw DirectTokenError.emptyToken
@@ -284,7 +373,12 @@ public final class LooperStore {
         }
 
         let client = clientFactory(nil, tokenStore)
-        let verifiedSnapshot = try await client.fetchBootstrap(at: normalizedURL, bearerToken: trimmedToken)
+        let verifiedSnapshot = try await client.fetchBootstrap(
+            at: primaryEndpoint.url,
+            bearerToken: trimmedToken,
+            pinnedCertSHA256: primaryEndpoint.pinnedCertSHA256,
+            timeout: nil
+        )
 
         let derivedDeviceId: String
         if let serverDeviceId = verifiedSnapshot.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -301,10 +395,21 @@ public final class LooperStore {
             ?? normalizedURL.host
             ?? "Looper"
 
+        let hasDirectLAN = primaryEndpoint.kind == .directLAN
+            || alternateURLs.contains { ServerProfile.isDirectLANHost($0.host ?? "") }
+        var builtEndpoints: [ServerEndpoint] = [primaryEndpoint]
+        for alt in alternateURLs {
+            let normalizedAlt = try ServerProfile.validateAndNormalizeURL(alt)
+            let altKind = ServerEndpoint.inferKind(for: normalizedAlt, hasDirectLANPeer: hasDirectLAN)
+            let ep = try ServerEndpoint(url: normalizedAlt, kind: altKind)
+            if !builtEndpoints.contains(where: { $0.url == ep.url }) {
+                builtEndpoints.append(ep)
+            }
+        }
+
         let profile = try ServerProfile(
             name: displayName,
-            baseURL: normalizedURL,
-            alternateURLs: alternateURLs,
+            endpoints: builtEndpoints,
             deviceId: derivedDeviceId,
             scope: verifiedSnapshot.deviceScope ?? .full
         )
@@ -314,7 +419,7 @@ public final class LooperStore {
         removeStaleProfiles(matchingDeviceId: profile.deviceId, keeping: profile.id)
         servers.append(profile)
         activeServerId = profile.id
-        resolvedEndpointByServerId[profile.id] = normalizedURL
+        resolvedEndpointByServerId[profile.id] = primaryEndpoint.url
         persistProfiles()
 
         snapshot = verifiedSnapshot
@@ -343,6 +448,33 @@ public final class LooperStore {
         if resolvedEndpointByServerId[serverId] == url {
             resolvedEndpointByServerId[serverId] = servers[index].baseURL
         }
+        persistProfiles()
+    }
+
+    public func addEndpoint(_ endpoint: ServerEndpoint, to serverId: UUID) throws {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        try servers[index].addEndpoint(endpoint)
+        persistProfiles()
+    }
+
+    public func removeEndpoint(url: URL, from serverId: UUID) {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        servers[index].removeEndpoint(url: url)
+        if resolvedEndpointByServerId[serverId] == url {
+            resolvedEndpointByServerId[serverId] = servers[index].baseURL
+        }
+        persistProfiles()
+    }
+
+    public func updateEndpoint(_ endpoint: ServerEndpoint, in serverId: UUID) throws {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        try servers[index].updateEndpoint(endpoint)
+        persistProfiles()
+    }
+
+    public func moveEndpoints(fromOffsets source: IndexSet, toOffset destination: Int, in serverId: UUID) {
+        guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        servers[index].moveEndpoints(fromOffsets: source, toOffset: destination)
         persistProfiles()
     }
 
@@ -428,13 +560,16 @@ public final class LooperStore {
         do {
             let latest: BootstrapSnapshot
             let resolvedURL: URL
-            if server.alternateURLs.isEmpty {
+            if server.endpoints.count <= 1 {
                 latest = try await client.fetchBootstrap()
                 resolvedURL = server.baseURL
             } else {
-                let resolved = try await client.resolveReachableEndpoint(for: server)
+                let resolved = try await client.resolveReachableEndpoint(
+                    for: server,
+                    networkInterface: currentNetworkInterface
+                )
                 latest = resolved.snapshot
-                resolvedURL = resolved.url
+                resolvedURL = resolved.endpoint.url
             }
             guard activeServerId == server.id else { return }
             resolvedEndpointByServerId[server.id] = resolvedURL
@@ -493,6 +628,53 @@ public final class LooperStore {
         }
     }
 
+    /// Starts observing network interface transitions (e.g. Cellular 5G -> Wi-Fi) via `NWPathMonitor`.
+    /// When the interface changes, automatically re-probes with direct-first routing and seamlessly
+    /// reconnects SSE while preserving `deviceId`, Keychain token, and `lastEventId`.
+    public func startNetworkMonitoring() {
+        guard networkMonitorTask == nil else { return }
+        let monitor = networkMonitor
+        networkMonitorTask = Task { [weak self] in
+            var hasSeenFirst = false
+            for await newInterface in monitor.pathUpdates() {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                let previous = self.currentNetworkInterface
+                self.currentNetworkInterface = newInterface
+                if !hasSeenFirst {
+                    hasSeenFirst = true
+                    if newInterface == previous {
+                        continue
+                    }
+                } else if newInterface == previous {
+                    continue
+                }
+                guard newInterface != .offline, self.activeServer != nil else {
+                    continue
+                }
+                await self.reprobeAfterNetworkChange()
+            }
+        }
+    }
+
+    public func stopNetworkMonitoring() {
+        networkMonitorTask?.cancel()
+        networkMonitorTask = nil
+    }
+
+    private func reprobeAfterNetworkChange() async {
+        guard let server = activeServer else { return }
+        let previousEndpoint = resolvedEndpointByServerId[server.id] ?? server.baseURL
+        let wasConnected = connectionState == .connected
+        await refreshBootstrap()
+        guard activeServerId == server.id, connectionState == .connected else { return }
+        let currentEndpoint = resolvedEndpointByServerId[server.id] ?? server.baseURL
+        // Seamlessly restart SSE on the newly selected endpoint while keeping `lastEventId`.
+        if currentEndpoint != previousEndpoint || !wasConnected || eventStreamTask == nil {
+            startEventStream()
+        }
+    }
+
     /// Invoked whenever `scenePhase` becomes `.active` so iOS foreground resumes
     /// immediately recover missed events after iOS background socket suspension.
     public func handleForegroundResume() async {
@@ -548,6 +730,20 @@ public final class LooperStore {
                             break
                         }
                     }
+                } catch let error as LooperAPIError where error.isTunnelOffline {
+                    if self.activeServerId == serverId {
+                        if currentServer.endpoints.count > 1 {
+                            await self.refreshBootstrap()
+                            if !Task.isCancelled,
+                               self.activeServerId == serverId,
+                               self.connectionState == .connected {
+                                continue
+                            }
+                        } else {
+                            self.handleAPIError(error)
+                        }
+                    }
+                    break
                 } catch let error as LooperAPIError {
                     if self.activeServerId == serverId {
                         self.handleAPIError(error)
@@ -1006,13 +1202,19 @@ public final class LooperStore {
     }
 
     private func handleAPIError(_ error: LooperAPIError) {
-        lastErrorMessage = error.localizedDescription
         switch error {
         case .unauthorized, .missingToken:
+            lastErrorMessage = error.localizedDescription
             connectionState = .reauthRequired(error.localizedDescription)
+        case .tunnelOffline(let slug):
+            // Relay reports host offline: never clear tokens or force re-pairing.
+            lastErrorMessage = nil
+            connectionState = .hostOffline(slug: slug, message: error.localizedDescription)
         case .httpsRequired(let message):
+            lastErrorMessage = error.localizedDescription
             connectionState = .error(message.isEmpty ? error.localizedDescription : message)
         default:
+            lastErrorMessage = error.localizedDescription
             if connectionState != .connected {
                 connectionState = .error(error.localizedDescription)
             }

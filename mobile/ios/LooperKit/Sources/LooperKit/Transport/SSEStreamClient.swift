@@ -222,16 +222,38 @@ public protocol SSETransport: Sendable {
     func openStream(for request: URLRequest) async throws -> AsyncThrowingStream<Data, any Error>
 }
 
-/// Default `URLSession`-backed SSE transport.
+/// Default `URLSession`-backed SSE transport supporting per-endpoint SHA-256 certificate pinning.
 public struct URLSessionSSETransport: SSETransport, Sendable {
-    private let session: URLSession
+    private let explicitSession: URLSession?
+    private let sessionProvider: any EndpointSessionProvider
+    private let pinProvider: (@Sendable (URL) -> String?)?
 
     public init(session: URLSession = .shared) {
-        self.session = session
+        self.explicitSession = session
+        self.sessionProvider = PinnedCertSessionPool.shared
+        self.pinProvider = nil
+    }
+
+    public init(
+        sessionProvider: any EndpointSessionProvider = PinnedCertSessionPool.shared,
+        pinProvider: (@Sendable (URL) -> String?)? = nil
+    ) {
+        self.explicitSession = nil
+        self.sessionProvider = sessionProvider
+        self.pinProvider = pinProvider
     }
 
     public func openStream(for request: URLRequest) async throws -> AsyncThrowingStream<Data, any Error> {
-        let (bytes, response) = try await session.bytes(for: request)
+        let activeSession: URLSession
+        if let explicitSession {
+            activeSession = explicitSession
+        } else if let url = request.url {
+            activeSession = sessionProvider.urlSession(for: url, pinnedCertSHA256: pinProvider?(url))
+        } else {
+            activeSession = .shared
+        }
+
+        let (bytes, response) = try await activeSession.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw LooperAPIError.invalidResponse
         }
@@ -239,14 +261,7 @@ public struct URLSessionSSETransport: SSETransport, Sendable {
             throw LooperAPIError.unauthorized
         }
         if http.statusCode == 403 {
-            var errorBody = Data()
-            errorBody.reserveCapacity(512)
-            for try await byte in bytes {
-                errorBody.append(byte)
-                if errorBody.count >= 8192 {
-                    break
-                }
-            }
+            let errorBody = try await readErrorSnippet(from: bytes)
             if let detail = LooperAPIClient.decodeErrorDetail(from: errorBody) {
                 throw LooperAPIClient.mapAPIError(
                     code: detail.code,
@@ -260,6 +275,18 @@ public struct URLSessionSSETransport: SSETransport, Sendable {
             throw LooperAPIError.forbidden(
                 code: "forbidden",
                 message: rawText.isEmpty ? "SSE stream rejected (403)" : rawText
+            )
+        }
+        if http.statusCode == 503 {
+            let errorBody = try await readErrorSnippet(from: bytes)
+            if let tunnelOffline = LooperAPIClient.decodeTunnelOffline(from: errorBody) {
+                throw tunnelOffline
+            }
+            let rawText = String(data: errorBody, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw LooperAPIError.httpError(
+                statusCode: 503,
+                message: rawText.isEmpty ? "Service unavailable" : rawText
             )
         }
         guard (200 ..< 300).contains(http.statusCode) else {
@@ -290,6 +317,18 @@ public struct URLSessionSSETransport: SSETransport, Sendable {
                 task.cancel()
             }
         }
+    }
+
+    private func readErrorSnippet(from bytes: URLSession.AsyncBytes) async throws -> Data {
+        var errorBody = Data()
+        errorBody.reserveCapacity(512)
+        for try await byte in bytes {
+            errorBody.append(byte)
+            if errorBody.count >= 8192 {
+                break
+            }
+        }
+        return errorBody
     }
 }
 
@@ -374,6 +413,11 @@ public final class SSEStreamClient: Sendable {
                         continuation.yield(.reconnecting(attempt: attempt, delaySeconds: delay, lastEventId: lastEventId))
                         try await sleep(delay)
                     } catch let error as LooperAPIError where error.isFatalAuthError || error.isAuthOrPolicyError {
+                        continuation.finish(throwing: error)
+                        return
+                    } catch let error as LooperAPIError where error.isTunnelOffline {
+                        // Surface relay host-offline immediately so LooperStore can fail over
+                        // to a direct endpoint or display the host-offline banner without clearing tokens.
                         continuation.finish(throwing: error)
                         return
                     } catch is CancellationError {
