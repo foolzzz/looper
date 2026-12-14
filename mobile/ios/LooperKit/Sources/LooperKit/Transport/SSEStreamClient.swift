@@ -33,7 +33,7 @@ public enum SSEStreamOutput: Sendable, Equatable {
 /// Incremental RFC-compliant SSE parser that handles arbitrary chunk boundaries,
 /// `\r\n` / `\n` / `\r` line endings, comments (`: ...`), `id:`, `event:`, multi-line `data:`, and `retry:`.
 public struct SSEParser: Sendable {
-    private var lineBuffer: String = ""
+    private var lineBuffer: Data = Data()
     private var trailingCR: Bool = false
 
     private var currentEvent: String?
@@ -48,61 +48,70 @@ public struct SSEParser: Sendable {
         self.lastEventId = lastEventId
     }
 
-    /// Feeds raw UTF-8 bytes into the parser and returns any completed events.
+    /// Feeds raw UTF-8 bytes into the parser, buffering incomplete lines as raw `Data`
+    /// so multi-byte UTF-8 sequences split across arbitrary chunk boundaries never corrupt.
     public mutating func feed(_ bytes: Data) -> [SSEEvent] {
         guard !bytes.isEmpty else { return [] }
-        let chunk = String(decoding: bytes, as: UTF8.self)
-        return feed(chunk)
-    }
-
-    /// Feeds a string chunk into the parser and returns any completed events.
-    public mutating func feed(_ chunk: String) -> [SSEEvent] {
         var events: [SSEEvent] = []
-        var scalarIndex = chunk.unicodeScalars.startIndex
-        let endIndex = chunk.unicodeScalars.endIndex
+        var index = bytes.startIndex
+        let endIndex = bytes.endIndex
 
         if trailingCR {
             trailingCR = false
-            if scalarIndex < endIndex && chunk.unicodeScalars[scalarIndex] == "\n" {
-                scalarIndex = chunk.unicodeScalars.index(after: scalarIndex)
+            if index < endIndex && bytes[index] == 0x0A {
+                index = bytes.index(after: index)
             }
         }
 
-        while scalarIndex < endIndex {
-            let scalar = chunk.unicodeScalars[scalarIndex]
-            scalarIndex = chunk.unicodeScalars.index(after: scalarIndex)
-
-            if scalar == "\r" {
-                if scalarIndex < endIndex && chunk.unicodeScalars[scalarIndex] == "\n" {
-                    scalarIndex = chunk.unicodeScalars.index(after: scalarIndex)
-                } else if scalarIndex == endIndex {
-                    trailingCR = true
+        var segmentStart = index
+        while index < endIndex {
+            let byte = bytes[index]
+            if byte == 0x0D || byte == 0x0A {
+                if segmentStart < index {
+                    lineBuffer.append(bytes[segmentStart ..< index])
                 }
-                if let event = processLine(lineBuffer) {
+                index = bytes.index(after: index)
+                if byte == 0x0D {
+                    if index < endIndex && bytes[index] == 0x0A {
+                        index = bytes.index(after: index)
+                    } else if index == endIndex {
+                        trailingCR = true
+                    }
+                }
+                let line = String(decoding: lineBuffer, as: UTF8.self)
+                lineBuffer.removeAll(keepingCapacity: true)
+                if let event = processLine(line) {
                     events.append(event)
                 }
-                lineBuffer.removeAll(keepingCapacity: true)
-            } else if scalar == "\n" {
-                if let event = processLine(lineBuffer) {
-                    events.append(event)
-                }
-                lineBuffer.removeAll(keepingCapacity: true)
+                segmentStart = index
             } else {
-                lineBuffer.unicodeScalars.append(scalar)
+                index = bytes.index(after: index)
             }
+        }
+
+        if segmentStart < endIndex {
+            lineBuffer.append(bytes[segmentStart ..< endIndex])
         }
 
         return events
     }
 
+    /// Feeds a string chunk into the parser and returns any completed events.
+    public mutating func feed(_ chunk: String) -> [SSEEvent] {
+        guard !chunk.isEmpty else { return [] }
+        return feed(Data(chunk.utf8))
+    }
+
     /// Flushes any pending buffered frame when the stream reaches EOF.
     public mutating func finish() -> [SSEEvent] {
+        trailingCR = false
         var events: [SSEEvent] = []
         if !lineBuffer.isEmpty {
-            if let event = processLine(lineBuffer) {
+            let line = String(decoding: lineBuffer, as: UTF8.self)
+            lineBuffer.removeAll()
+            if let event = processLine(line) {
                 events.append(event)
             }
-            lineBuffer.removeAll()
         }
         if let event = dispatchCurrentEvent() {
             events.append(event)
@@ -230,7 +239,28 @@ public struct URLSessionSSETransport: SSETransport, Sendable {
             throw LooperAPIError.unauthorized
         }
         if http.statusCode == 403 {
-            throw LooperAPIError.forbidden(code: "forbidden", message: "SSE stream rejected (403)")
+            var errorBody = Data()
+            errorBody.reserveCapacity(512)
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 8192 {
+                    break
+                }
+            }
+            if let detail = LooperAPIClient.decodeErrorDetail(from: errorBody) {
+                throw LooperAPIClient.mapAPIError(
+                    code: detail.code,
+                    message: detail.message,
+                    statusCode: 403,
+                    reason: detail.details?.reason
+                )
+            }
+            let rawText = String(data: errorBody, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw LooperAPIError.forbidden(
+                code: "forbidden",
+                message: rawText.isEmpty ? "SSE stream rejected (403)" : rawText
+            )
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             throw LooperAPIError.httpError(statusCode: http.statusCode, message: "SSE stream failed")
@@ -343,7 +373,7 @@ public final class SSEStreamClient: Sendable {
                         let delay = reconnectPolicy.delay(forAttempt: attempt)
                         continuation.yield(.reconnecting(attempt: attempt, delaySeconds: delay, lastEventId: lastEventId))
                         try await sleep(delay)
-                    } catch let error as LooperAPIError where error.isFatalAuthError {
+                    } catch let error as LooperAPIError where error.isFatalAuthError || error.isAuthOrPolicyError {
                         continuation.finish(throwing: error)
                         return
                     } catch is CancellationError {

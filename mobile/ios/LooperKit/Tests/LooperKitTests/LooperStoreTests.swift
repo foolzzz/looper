@@ -8,17 +8,26 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
 
     let deviceId: String
     var bootstrapResult: Result<BootstrapSnapshot, any Error>
+    var scriptedBootstrapResults: [Result<BootstrapSnapshot, any Error>]?
     var resolvedEndpointResult: Result<(url: URL, snapshot: BootstrapSnapshot), any Error>?
     var replyGateError: (any Error)?
     var confirmRequestError: (any Error)?
     var streamedReplyEvents: [ManagerReplyEvent]
     var serverStreamOutputs: [SSEStreamOutput]
+    var scriptedServerStreams: [[SSEStreamOutput]]?
+    var chatHistoryResponse: ChatHistoryResponse = ChatHistoryResponse(messages: [], hasMore: false, nextBefore: nil)
+    var healthResponse: ServerHealthSummary = ServerHealthSummary(status: "ok", version: "0.18.0")
+    var bootstrapDelayNanoseconds: UInt64 = 0
+    var replyGateDelayNanoseconds: UInt64 = 0
 
     private(set) var bootstrapCallCount = 0
     private(set) var directBootstrapCalls: [(url: URL, token: String)] = []
     private(set) var replyGateCalls: [(taskId: String, gate: String, text: String)] = []
     private(set) var confirmedRequestIds: [String] = []
     private(set) var registeredPushTokens: [PushTokenRegistration] = []
+    private(set) var streamStartCursors: [String?] = []
+    private(set) var chatHistoryCallCount = 0
+    private(set) var healthCallCount = 0
     private(set) var disconnected = false
 
     init(
@@ -44,8 +53,17 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
     }
 
     func fetchBootstrap() async throws -> BootstrapSnapshot {
-        let result = lock.withLock {
+        let delay = lock.withLock { bootstrapDelayNanoseconds }
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
+        }
+        let result: Result<BootstrapSnapshot, any Error> = lock.withLock {
             bootstrapCallCount += 1
+            if var queue = scriptedBootstrapResults, !queue.isEmpty {
+                let next = queue.removeFirst()
+                scriptedBootstrapResults = queue
+                return next
+            }
             return bootstrapResult
         }
         return try result.get()
@@ -75,11 +93,17 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
     }
 
     func fetchChatHistory(sessionId: String, limit: Int) async throws -> ChatHistoryResponse {
-        ChatHistoryResponse(messages: [], hasMore: false, nextBefore: nil)
+        lock.withLock {
+            chatHistoryCallCount += 1
+            return chatHistoryResponse
+        }
     }
 
     func fetchHealth() async throws -> ServerHealthSummary {
-        ServerHealthSummary(status: "ok", version: "0.18.0")
+        lock.withLock {
+            healthCallCount += 1
+            return healthResponse
+        }
     }
 
     func sendManagerMessage(
@@ -112,6 +136,10 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
         agendaItem: String?,
         option: String?
     ) async throws -> GateReplyResponse {
+        let delay = lock.withLock { replyGateDelayNanoseconds }
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
+        }
         if let error = lock.withLock({ replyGateError }) {
             throw error
         }
@@ -152,7 +180,15 @@ final class StubLooperClient: LooperClientProtocol, @unchecked Sendable {
     }
 
     func streamServerEvents(lastEventId: String?) -> AsyncThrowingStream<SSEStreamOutput, any Error> {
-        let outputs = lock.withLock { serverStreamOutputs }
+        let outputs: [SSEStreamOutput] = lock.withLock {
+            streamStartCursors.append(lastEventId)
+            if var queue = scriptedServerStreams, !queue.isEmpty {
+                let next = queue.removeFirst()
+                scriptedServerStreams = queue
+                return next
+            }
+            return serverStreamOutputs
+        }
         return AsyncThrowingStream { continuation in
             for output in outputs {
                 continuation.yield(output)
@@ -490,5 +526,172 @@ struct LooperStoreTests {
         let parsed = try store.handleIncomingURL(url)
         #expect(parsed.code == "LINK-7777")
         #expect(store.pendingIncomingPairingURI == parsed)
+    }
+
+    @Test("SSE activity events debounce into one bootstrap refresh and resync_required restarts SSE with updated lastEventId")
+    func sseActivityDebounceAndResyncRestart() async throws {
+        let server = try ServerProfile(
+            name: "Work Mac",
+            baseURL: URL(string: "https://work.example.com")!,
+            deviceId: "dev-sse"
+        )
+        let stub = StubLooperClient(
+            deviceId: server.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "0.18.0", deviceId: "dev-sse", eventSeq: "e4:200")
+        )
+        stub.scriptedBootstrapResults = [
+            .success(BootstrapSnapshot(serverVersion: "0.18.0", deviceId: "dev-sse", eventSeq: "e4:200")),
+            .success(BootstrapSnapshot(serverVersion: "0.18.0", deviceId: "dev-sse", eventSeq: "e4:203")),
+        ]
+        stub.scriptedServerStreams = [
+            // Stream 1: resync_required -> refreshes bootstrap (lastEventId becomes "e4:200") and restarts stream.
+            [.resyncRequired(reason: "ring_buffer_overflow")],
+            // Stream 2: receives burst of 3 activity events -> debounced into a single bootstrap refresh.
+            [
+                .event(SSEEvent(id: "e4:201", event: "activity", data: #"{"task_id":"t-1"}"#)),
+                .event(SSEEvent(id: "e4:202", event: "activity", data: #"{"task_id":"t-1"}"#)),
+                .event(SSEEvent(id: "e4:203", event: "activity", data: #"{"task_id":"t-1"}"#)),
+            ],
+        ]
+
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [server.tokenKey: "looper_dev_sse"]),
+            profileStore: InMemoryServerProfileStore(profiles: [server], activeId: server.id),
+            activityDebounceNanoseconds: 40_000_000,
+            clientFactory: { _, _ in stub }
+        )
+
+        store.startEventStream()
+        try await Task.sleep(nanoseconds: 140_000_000)
+        store.stopEventStream()
+
+        #expect(stub.streamStartCursors.count == 2)
+        #expect(stub.streamStartCursors[0] == nil)
+        #expect(stub.streamStartCursors[1] == "e4:200")
+        #expect(store.lastEventId == "e4:203")
+        // 1 refresh from resync_required + 1 coalesced debounced refresh from the 3 activity events.
+        #expect(stub.bootstrapCallCount == 2)
+    }
+
+    @Test("Re-pairing same deviceId cleans old Keychain token and resolved endpoint, and copySnapshot preserves deviceId")
+    func repairCleanupAndCopySnapshotDeviceId() async throws {
+        let oldProfile = try ServerProfile(
+            name: "Old Name",
+            baseURL: URL(string: "https://old.example.com")!,
+            deviceId: "dev-same"
+        )
+        let tokenStore = InMemoryTokenStore(initial: [oldProfile.tokenKey: "looper_dev_old"])
+        let profileStore = InMemoryServerProfileStore(profiles: [oldProfile], activeId: oldProfile.id)
+        let gate = GateItem(taskId: "t-1", taskName: "Deploy", step: "approve", topic: "Ship?")
+        let stub = StubLooperClient(
+            deviceId: "dev-same",
+            bootstrapSnapshot: BootstrapSnapshot(
+                serverVersion: "0.18.0",
+                deviceId: "dev-same",
+                eventSeq: "e1:1",
+                pendingGates: [gate]
+            )
+        )
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            clientFactory: { _, _ in stub }
+        )
+        await store.refreshBootstrap()
+        #expect(store.resolvedEndpointByServerId[oldProfile.id] == oldProfile.baseURL)
+
+        let newProfile = try await store.connectWithDirectToken(
+            serverURL: URL(string: "https://new.example.com")!,
+            deviceToken: "looper_dev_fresh"
+        )
+        try await Task.sleep(nanoseconds: 20_000_000)
+        #expect(newProfile.id != oldProfile.id)
+        #expect(try tokenStore.load(forKey: oldProfile.tokenKey) == nil)
+        #expect(try tokenStore.load(forKey: newProfile.tokenKey) == "looper_dev_fresh")
+        #expect(store.resolvedEndpointByServerId[oldProfile.id] == nil)
+        #expect(store.resolvedEndpointByServerId[newProfile.id] == newProfile.baseURL)
+        #expect(stub.streamStartCursors.count == 1)
+
+        // Optimistic gate reply via copySnapshot must preserve deviceId.
+        await store.replyToGate(gate, text: "Approved")
+        #expect(store.snapshot?.deviceId == "dev-same")
+        #expect(store.snapshot?.pendingGates.isEmpty == true)
+        store.stopEventStream()
+    }
+
+    @Test("Concurrent refreshBootstrap calls deduplicate and server switch prevents stale rollback cross-talk")
+    func refreshDeduplicationAndCrossServerIsolation() async throws {
+        let serverA = try ServerProfile(
+            name: "Server A",
+            baseURL: URL(string: "https://a.example.com")!,
+            deviceId: "dev-a"
+        )
+        let serverB = try ServerProfile(
+            name: "Server B",
+            baseURL: URL(string: "https://b.example.com")!,
+            deviceId: "dev-b"
+        )
+        let gateA = GateItem(taskId: "t-a", taskName: "Task A", step: "s-a", topic: "Approve A")
+        let stubA = StubLooperClient(
+            deviceId: serverA.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "1.0", deviceId: "dev-a", eventSeq: "a:1", pendingGates: [gateA])
+        )
+        stubA.bootstrapDelayNanoseconds = 60_000_000
+        stubA.replyGateDelayNanoseconds = 80_000_000
+        stubA.replyGateError = LooperAPIError.networkError("timeout")
+
+        let stubB = StubLooperClient(
+            deviceId: serverB.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "1.0", deviceId: "dev-b", eventSeq: "b:1")
+        )
+        stubB.chatHistoryResponse = ChatHistoryResponse(
+            messages: [
+                ChatHistoryMessage(messageId: "m-1", role: "user", content: "Hi B", createdAt: "2026-12-14T08:00:00Z"),
+                ChatHistoryMessage(messageId: "m-2", role: "assistant", content: "Hello from B", createdAt: "2026-12-14T08:00:01Z"),
+            ],
+            hasMore: false,
+            nextBefore: nil
+        )
+        stubB.healthResponse = ServerHealthSummary(status: "ok", version: "2.15.80", schedulerRunning: true)
+
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [
+                serverA.tokenKey: "looper_dev_a",
+                serverB.tokenKey: "looper_dev_b",
+            ]),
+            profileStore: InMemoryServerProfileStore(profiles: [serverA, serverB], activeId: serverA.id),
+            clientFactory: { profile, _ in
+                profile?.deviceId == serverB.deviceId ? stubB : stubA
+            }
+        )
+
+        // Two overlapping refreshBootstrap() calls for serverA coalesce into 1 network request.
+        async let r1: Void = store.refreshBootstrap()
+        async let r2: Void = store.refreshBootstrap()
+        _ = await (r1, r2)
+        #expect(stubA.bootstrapCallCount == 1)
+
+        // Start a failing gate reply on Server A, immediately switch to Server B:
+        // Server A's failure must NOT roll back Server B's snapshot or set Server B's error.
+        let replyTask = Task { await store.replyToGate(gateA, text: "Approve") }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        await store.selectServer(serverB.id)
+        await replyTask.value
+
+        #expect(store.activeServerId == serverB.id)
+        #expect(store.snapshot?.deviceId == "dev-b")
+        #expect(store.lastErrorMessage == nil)
+
+        // Chat history & health load cleanly on Server B.
+        await store.loadChatHistoryIfNeeded()
+        #expect(store.messages.count == 2)
+        #expect(stubB.chatHistoryCallCount == 1)
+        await store.loadChatHistoryIfNeeded()
+        #expect(stubB.chatHistoryCallCount == 1)
+
+        await store.refreshHealth()
+        #expect(store.serverHealth?.schedulerRunning == true)
+        #expect(stubB.healthCallCount == 1)
+        store.stopEventStream()
     }
 }

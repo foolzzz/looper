@@ -2,16 +2,41 @@ import Foundation
 
 // MARK: - V1 Envelope & Errors
 
+/// Optional structured error details returned by `/api/v1/*` endpoints.
+public struct APIErrorDetails: Codable, Sendable, Equatable {
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case reason
+    }
+
+    public init(reason: String? = nil) {
+        self.reason = reason
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.reason = try? container.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
 /// Standard Looper `/api/v1/` & `/api/mobile/` error body.
 public struct APIErrorDetail: Codable, Sendable, Equatable {
     public let code: String
     public let message: String
     public let field: String?
+    public let details: APIErrorDetails?
 
-    public init(code: String, message: String, field: String? = nil) {
+    public init(
+        code: String,
+        message: String,
+        field: String? = nil,
+        details: APIErrorDetails? = nil
+    ) {
         self.code = code
         self.message = message
         self.field = field
+        self.details = details
     }
 }
 
@@ -319,13 +344,51 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         case requirement
         case resultSummary = "result_summary"
         case latestProgress = "latest_progress"
+        case progress
         case completedSteps = "completed_steps"
         case totalSteps = "total_steps"
         case costUsd = "cost_usd"
+        case cost
         case hasCostHold = "has_cost_hold"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case steps
+    }
+
+    private struct NestedCostPayload: Decodable {
+        let costUsd: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case costUsd = "cost_usd"
+        }
+    }
+
+    private struct ProgressEntryPayload: Decodable {
+        let done: String?
+        let now: String?
+        let next: String?
+        let risks: String?
+        let estimate: String?
+
+        var formattedSummary: String? {
+            var parts: [String] = []
+            if let now = now?.trimmingCharacters(in: .whitespacesAndNewlines), !now.isEmpty {
+                parts.append("Now: \(now)")
+            }
+            if let done = done?.trimmingCharacters(in: .whitespacesAndNewlines), !done.isEmpty {
+                parts.append("Done: \(done)")
+            }
+            if let next = next?.trimmingCharacters(in: .whitespacesAndNewlines), !next.isEmpty {
+                parts.append("Next: \(next)")
+            }
+            if let risks = risks?.trimmingCharacters(in: .whitespacesAndNewlines), !risks.isEmpty {
+                parts.append("Risks: \(risks)")
+            }
+            if let estimate = estimate?.trimmingCharacters(in: .whitespacesAndNewlines), !estimate.isEmpty {
+                parts.append("Estimate: \(estimate)")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
     }
 
     public init(
@@ -380,14 +443,51 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         self.managerName = try container.decodeIfPresent(String.self, forKey: .managerName)
         self.requirement = try container.decodeIfPresent(String.self, forKey: .requirement)
         self.resultSummary = try container.decodeIfPresent(String.self, forKey: .resultSummary)
-        self.latestProgress = try container.decodeIfPresent(String.self, forKey: .latestProgress)
+        let explicitProgress = try container.decodeIfPresent(String.self, forKey: .latestProgress)
+        if let explicitProgress, !explicitProgress.isEmpty {
+            self.latestProgress = explicitProgress
+        } else if let progressEntries = try? container.decodeIfPresent([ProgressEntryPayload].self, forKey: .progress),
+                  let firstSummary = progressEntries.first?.formattedSummary {
+            self.latestProgress = firstSummary
+        } else {
+            self.latestProgress = explicitProgress
+        }
         self.completedSteps = try container.decodeIfPresent(Int.self, forKey: .completedSteps)
         self.totalSteps = try container.decodeIfPresent(Int.self, forKey: .totalSteps)
-        self.costUsd = try container.decodeIfPresent(Double.self, forKey: .costUsd)
-        self.hasCostHold = try container.decodeIfPresent(Bool.self, forKey: .hasCostHold) ?? (status == "cost_hold")
+        if let directCost = try container.decodeIfPresent(Double.self, forKey: .costUsd) {
+            self.costUsd = directCost
+        } else if let nestedCost = try? container.decodeIfPresent(NestedCostPayload.self, forKey: .cost) {
+            self.costUsd = nestedCost.costUsd
+        } else {
+            self.costUsd = nil
+        }
+        let explicitCostHold = try container.decodeIfPresent(Bool.self, forKey: .hasCostHold)
+        self.hasCostHold = (explicitCostHold ?? false) || status == "awaiting_budget" || status == "cost_hold"
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
         self.steps = try container.decodeIfPresent([TaskStepSummary].self, forKey: .steps) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(taskId, forKey: .taskId)
+        try container.encode(name, forKey: .name)
+        try container.encode(status, forKey: .status)
+        try container.encode(group, forKey: .group)
+        try container.encodeIfPresent(phase, forKey: .phase)
+        try container.encodeIfPresent(projectName, forKey: .projectName)
+        try container.encodeIfPresent(managerId, forKey: .managerId)
+        try container.encodeIfPresent(managerName, forKey: .managerName)
+        try container.encodeIfPresent(requirement, forKey: .requirement)
+        try container.encodeIfPresent(resultSummary, forKey: .resultSummary)
+        try container.encodeIfPresent(latestProgress, forKey: .latestProgress)
+        try container.encodeIfPresent(completedSteps, forKey: .completedSteps)
+        try container.encodeIfPresent(totalSteps, forKey: .totalSteps)
+        try container.encodeIfPresent(costUsd, forKey: .costUsd)
+        try container.encode(hasCostHold, forKey: .hasCostHold)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try container.encode(steps, forKey: .steps)
     }
 
     public var progressFraction: Double? {
@@ -490,7 +590,22 @@ public struct GateItem: Identifiable, Codable, Sendable, Equatable {
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let taskId = try container.decode(String.self, forKey: .taskId)
-        let gateId = try container.decodeIfPresent(String.self, forKey: .gateId)
+        let gateId: String?
+        if let stringGateId = try? container.decodeIfPresent(String.self, forKey: .gateId) {
+            gateId = stringGateId
+        } else if let intGateId = try? container.decodeIfPresent(Int64.self, forKey: .gateId) {
+            gateId = String(intGateId)
+        } else {
+            gateId = nil
+        }
+        let rawId: String?
+        if let stringId = try? container.decodeIfPresent(String.self, forKey: .id) {
+            rawId = stringId
+        } else if let intId = try? container.decodeIfPresent(Int64.self, forKey: .id) {
+            rawId = String(intId)
+        } else {
+            rawId = nil
+        }
         let step = try container.decodeIfPresent(String.self, forKey: .step)
             ?? container.decodeIfPresent(String.self, forKey: .stepKey)
             ?? gateId
@@ -498,7 +613,7 @@ public struct GateItem: Identifiable, Codable, Sendable, Equatable {
         self.taskId = taskId
         self.step = step
         self.stepId = try container.decodeIfPresent(String.self, forKey: .stepId)
-        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? gateId ?? "\(taskId):\(step)"
+        self.id = rawId ?? gateId ?? "\(taskId):\(step)"
         self.taskName = try container.decodeIfPresent(String.self, forKey: .taskName) ?? taskId
         self.topic = try container.decodeIfPresent(String.self, forKey: .topic) ?? step
         self.findings = try container.decodeIfPresent(String.self, forKey: .findings) ?? ""
@@ -619,6 +734,9 @@ public struct ClientConfirmRequest: Identifiable, Codable, Sendable, Equatable {
 }
 
 public struct ChatAttachmentUpload: Codable, Sendable, Equatable {
+    public static let maxAttachmentsPerMessage = 10
+    public static let maxTotalBytes = 6_000_000
+
     public let filename: String
     public let contentBase64: String
 
@@ -635,6 +753,19 @@ public struct ChatAttachmentUpload: Codable, Sendable, Equatable {
     public init(filename: String, data: Data) {
         self.filename = filename
         self.contentBase64 = data.base64EncodedString()
+    }
+
+    /// Exact decoded payload size in bytes.
+    public var decodedByteCount: Int {
+        let length = contentBase64.utf8.count
+        guard length > 0 else { return 0 }
+        var padding = 0
+        if contentBase64.hasSuffix("==") {
+            padding = 2
+        } else if contentBase64.hasSuffix("=") {
+            padding = 1
+        }
+        return max(0, (length / 4) * 3 - padding)
     }
 }
 
