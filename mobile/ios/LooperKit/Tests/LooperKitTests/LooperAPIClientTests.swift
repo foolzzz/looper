@@ -357,4 +357,50 @@ struct LooperAPIClientTests {
         }
         #expect(mock.requests.count == 1)
     }
+
+    @Test("Matches live /api/mobile wire schema for pair/exchange, bootstrap, and push_token")
+    func matchesLiveMobileWireSchema() async throws {
+        let pairBody = try JSONEncoder().encode(
+            PairExchangeRequest(code: "ABCDEF", deviceName: "iPhone 16 Pro", platform: "ios", osVersion: "27.2", appVersion: "1.0")
+        )
+        let pairJSON = try #require(JSONSerialization.jsonObject(with: pairBody) as? [String: Any])
+        #expect(pairJSON["code"] as? String == "ABCDEF")
+        #expect(pairJSON["name"] as? String == "iPhone 16 Pro")
+        #expect(pairJSON["device_name"] == nil)
+
+        let pushBody = try JSONEncoder().encode(
+            PushTokenRegistration(pushProvider: .apns, pushToken: "deadbeef", taskId: "task-42", liveActivityToken: "live-tok")
+        )
+        let pushJSON = try #require(JSONSerialization.jsonObject(with: pushBody) as? [String: Any])
+        let liveTokens = try #require(pushJSON["live_activity_tokens"] as? [String: String])
+        #expect(liveTokens["task-42"] == "live-tok")
+
+        let liveBootstrapJSON = #"""
+        {
+          "server_version": "2.15.80",
+          "server_name": "looper-host",
+          "device_id": "dev-abc123",
+          "event_seq": "epoch1:7",
+          "active_tasks": [
+            {"task_id": "task-1", "name": "Build iOS", "status": "running", "group": "in_progress"}
+          ],
+          "pending_gates": [
+            {"task_id": "task-1", "step_id": "s1", "step_key": "review", "gate_id": "g-1", "topic": "Approve PR", "waiting_on": "user"}
+          ],
+          "pending_client_requests": [
+            {"request_id": "req-1", "client_name": "CLI Bot", "operation_id": "tasks.configure", "created_at": "2026-12-12T00:00:00Z", "expires_at": "2026-12-12T01:00:00Z"}
+          ],
+          "unread_attention": {"enabled": true, "total": 3, "counts": {"gates": 1}},
+          "managers_count": 6,
+          "routing_mode": "global"
+        }
+        """#
+        let snapshot = try JSONDecoder().decode(BootstrapSnapshot.self, from: Data(liveBootstrapJSON.utf8))
+        #expect(snapshot.serverVersion == "2.15.80")
+        #expect(snapshot.unreadAttention == 3)
+        #expect(snapshot.pendingGates.first?.id == "g-1")
+        #expect(snapshot.pendingGates.first?.step == "review")
+        #expect(snapshot.pendingClientRequests.first?.client.name == "CLI Bot")
+        #expect(snapshot.pendingClientRequests.first?.operation == "tasks.configure")
+    }
 }
