@@ -57,7 +57,7 @@ public enum LooperTheme {
             return info
         case "completed", "accepted", "applied", "done":
             return success
-        case "waiting", "needs_you", "pending", "cost_hold", "paused":
+        case "waiting", "waiting_user", "needs_you", "pending", "cost_hold", "awaiting_budget", "paused":
             return warning
         case "failed", "error", "revoked", "declined", "cancelled", "stopped":
             return danger

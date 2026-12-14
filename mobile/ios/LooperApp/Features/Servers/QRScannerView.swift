@@ -110,6 +110,7 @@ private final class QRCameraViewController: UIViewController {
     private let metadataProxy = QRMetadataProxy()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didEmitCode = false
+    private var isSessionConfigured = false
 
     private var session: AVCaptureSession { sessionBox.session }
 
@@ -119,7 +120,7 @@ private final class QRCameraViewController: UIViewController {
         metadataProxy.onValue = { [weak self] value in
             self?.handleScannedValue(value)
         }
-        configureCaptureSession()
+        checkCameraPermissionAndConfigure()
     }
 
     override func viewDidLayoutSubviews() {
@@ -137,7 +138,30 @@ private final class QRCameraViewController: UIViewController {
         }
     }
 
+    private func checkCameraPermissionAndConfigure() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureCaptureSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if granted {
+                        self.configureCaptureSession()
+                    } else {
+                        self.onFailure?("Camera permission was denied. Enable Camera access in Settings or use Manual Pairing.")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            onFailure?("Camera access is denied or restricted. Enable Camera access in Settings or use Manual Pairing.")
+        @unknown default:
+            onFailure?("Camera access is unavailable. Use Manual Pairing instead.")
+        }
+    }
+
     private func configureCaptureSession() {
+        guard !isSessionConfigured else { return }
         guard let device = AVCaptureDevice.default(for: .video) else {
             onFailure?("Camera is unavailable on this device. Use Manual Pairing instead.")
             return
@@ -165,6 +189,7 @@ private final class QRCameraViewController: UIViewController {
             preview.frame = view.bounds
             view.layer.addSublayer(preview)
             self.previewLayer = preview
+            self.isSessionConfigured = true
 
             let box = sessionBox
             DispatchQueue.global(qos: .userInitiated).async {

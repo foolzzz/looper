@@ -118,19 +118,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             title: "Open in Looper",
             options: [.foreground]
         )
-        let gateCategory = UNNotificationCategory(
-            identifier: "LOOPER_GATE",
-            actions: [openAction],
-            intentIdentifiers: [],
-            options: []
-        )
-        let confirmCategory = UNNotificationCategory(
-            identifier: "LOOPER_CONFIRM",
-            actions: [openAction],
-            intentIdentifiers: [],
-            options: []
-        )
-        center.setNotificationCategories([gateCategory, confirmCategory])
+        let eventKinds = ["gate_opened", "client_confirm", "cost_hold", "task_completed"]
+        let categories = Set(eventKinds.map { identifier in
+            UNNotificationCategory(
+                identifier: identifier,
+                actions: [openAction],
+                intentIdentifiers: [],
+                options: []
+            )
+        })
+        center.setNotificationCategories(categories)
     }
 }
 #endif

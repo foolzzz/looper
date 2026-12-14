@@ -9,6 +9,16 @@ struct WorkbenchView: View {
     @Bindable var store: LooperStore
     @State private var selectedTask: TaskSummary?
 
+    private var activeErrorMessage: String? {
+        if let message = store.lastErrorMessage, !message.isEmpty {
+            return message
+        }
+        if case .error(let message) = store.connectionState, !message.isEmpty {
+            return message
+        }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -18,6 +28,25 @@ struct WorkbenchView: View {
                     }
                 } else if let tasks = store.snapshot?.activeTasks, !tasks.isEmpty {
                     List {
+                        if let error = activeErrorMessage {
+                            Section {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(LooperTheme.danger)
+                                    Text(error)
+                                        .font(.footnote)
+                                        .foregroundStyle(LooperTheme.danger)
+                                    Spacer(minLength: 4)
+                                    Button("Retry") {
+                                        Task { await store.refreshBootstrap() }
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+
                         let attentionTasks = tasks.filter { $0.group == "needs_you" || $0.hasCostHold }
                         let runningTasks = tasks.filter { $0.group == "in_progress" && !$0.hasCostHold }
                         let otherTasks = tasks.filter { $0.group != "needs_you" && $0.group != "in_progress" && !$0.hasCostHold }
@@ -56,6 +85,26 @@ struct WorkbenchView: View {
                     .refreshable {
                         await store.refreshBootstrap()
                     }
+                } else if let error = activeErrorMessage {
+                    ScrollView {
+                        ContentUnavailableView {
+                            Label("Unable to Load Tasks", systemImage: "exclamationmark.triangle.fill")
+                        } description: {
+                            Text(error)
+                        } actions: {
+                            Button("Retry") {
+                                Task { await store.refreshBootstrap() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 80)
+                    }
+                    .refreshable {
+                        await store.refreshBootstrap()
+                    }
+                } else if store.snapshot == nil && (store.isRefreshing || store.connectionState == .connecting) {
+                    ProgressView("Loading tasks...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         ContentUnavailableView(
@@ -85,7 +134,7 @@ struct WorkbenchView: View {
                 }
             }
             .sheet(item: $selectedTask) { task in
-                TaskDetailSheet(task: task)
+                TaskDetailSheet(task: task, store: store)
             }
             .onChange(of: store.highlightedTaskId) { _, targetId in
                 openHighlightedTaskIfPresent(targetId)
@@ -97,11 +146,21 @@ struct WorkbenchView: View {
     }
 
     private func openHighlightedTaskIfPresent(_ targetId: String?) {
-        guard let targetId,
-              let match = store.snapshot?.activeTasks.first(where: { $0.taskId == targetId }) else {
+        guard let targetId, !targetId.isEmpty else { return }
+        if let match = store.snapshot?.activeTasks.first(where: { $0.taskId == targetId }) {
+            selectedTask = match
             return
         }
-        selectedTask = match
+        guard store.activeServer != nil else { return }
+        Task {
+            do {
+                let detail = try await store.fetchTaskDetail(taskId: targetId)
+                guard store.highlightedTaskId == targetId else { return }
+                selectedTask = detail
+            } catch {
+                // `store.fetchTaskDetail` records API errors on `store.lastErrorMessage`.
+            }
+        }
     }
 }
 
@@ -163,14 +222,45 @@ private struct TaskRowButton: View {
 }
 
 struct TaskDetailSheet: View {
-    let task: TaskSummary
+    let initialTask: TaskSummary
+    @Bindable var store: LooperStore
     @Environment(\.dismiss) private var dismiss
+    @State private var displayedTask: TaskSummary
+    @State private var isLoadingDetail = false
+    @State private var detailError: String?
     @State private var copiedResult = false
+
+    init(task: TaskSummary, store: LooperStore) {
+        self.initialTask = task
+        self.store = store
+        _displayedTask = State(initialValue: task)
+    }
+
+    private var task: TaskSummary { displayedTask }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let detailError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(LooperTheme.danger)
+                            Text(detailError)
+                                .font(.footnote)
+                                .foregroundStyle(LooperTheme.danger)
+                            Spacer()
+                            Button("Retry") {
+                                Task { await loadFullDetail() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(12)
+                        .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                    }
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             StatusPill(task.hasCostHold ? "cost_hold" : task.status)
@@ -180,7 +270,10 @@ struct TaskDetailSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if let cost = task.costUsd {
+                            if isLoadingDetail {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if let cost = task.costUsd {
                                 Text(String(format: "$%.2f", cost))
                                     .font(.footnote.monospacedDigit().weight(.medium))
                                     .foregroundStyle(.secondary)
@@ -261,6 +354,21 @@ struct TaskDetailSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .task(id: initialTask.taskId) {
+                await loadFullDetail()
+            }
+        }
+    }
+
+    private func loadFullDetail() async {
+        isLoadingDetail = true
+        detailError = nil
+        defer { isLoadingDetail = false }
+        do {
+            let full = try await store.fetchTaskDetail(taskId: initialTask.taskId)
+            displayedTask = full
+        } catch {
+            detailError = error.localizedDescription
         }
     }
 

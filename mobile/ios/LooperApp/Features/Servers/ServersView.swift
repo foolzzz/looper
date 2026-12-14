@@ -97,15 +97,19 @@ struct ServersView: View {
                                     .foregroundStyle(store.isUsingFallbackEndpoint ? LooperTheme.warning : .secondary)
                             }
                         }
+                        let resolvedHealth = store.serverHealth ?? store.snapshot?.health
                         if let snapshot = store.snapshot {
-                            LabeledContent("Server Version", value: snapshot.serverVersion.isEmpty ? "Unknown" : snapshot.serverVersion)
+                            let version = snapshot.serverVersion.isEmpty ? (resolvedHealth?.version ?? "") : snapshot.serverVersion
+                            LabeledContent("Server Version", value: version.isEmpty ? "Unknown" : version)
                             LabeledContent("Managers", value: "\(snapshot.managersCount)")
                             LabeledContent("Routing Mode", value: snapshot.routingMode.capitalized)
-                            if let health = snapshot.health {
-                                LabeledContent("Scheduler", value: health.schedulerRunning ? "Running" : "Stopped")
-                                if let spend = health.spendTodayUsd {
-                                    LabeledContent("Spend Today", value: String(format: "$%.2f", spend))
-                                }
+                        } else if let health = resolvedHealth, !health.version.isEmpty {
+                            LabeledContent("Server Version", value: health.version)
+                        }
+                        if let health = resolvedHealth {
+                            LabeledContent("Scheduler", value: health.schedulerRunning ? "Running" : "Stopped")
+                            if let spend = health.spendTodayUsd {
+                                LabeledContent("Spend Today", value: String(format: "$%.2f", spend))
                             }
                         }
                         LabeledContent("Device ID", value: active.deviceId)
@@ -182,6 +186,13 @@ struct ServersView: View {
                 }
             }
             .navigationTitle("Servers")
+            .task(id: store.activeServerId) {
+                await store.refreshHealth()
+            }
+            .refreshable {
+                await store.refreshBootstrap()
+                await store.refreshHealth()
+            }
             .overlay {
                 if isPairing {
                     ProgressView("Connecting...")
@@ -197,17 +208,15 @@ struct ServersView: View {
             .sheet(isPresented: $isShowingManualPair) {
                 ManualPairingSheet(
                     onSubmitPairingURI: { uri in
-                        Task { await pairFromParsedURI(uri) }
+                        try await pairFromParsedURIThrowing(uri)
                     },
                     onSubmitDirectToken: { url, token, name, alternateURLs in
-                        Task {
-                            await connectDirectToken(
-                                url: url,
-                                token: token,
-                                name: name,
-                                alternateURLs: alternateURLs
-                            )
-                        }
+                        try await connectDirectTokenThrowing(
+                            url: url,
+                            token: token,
+                            name: name,
+                            alternateURLs: alternateURLs
+                        )
                     }
                 )
             }
@@ -298,51 +307,48 @@ struct ServersView: View {
         isPairing = true
         defer { isPairing = false }
         do {
-            let deviceName: String
-            let osVersion: String
-            #if canImport(UIKit)
-            deviceName = UIDevice.current.name
-            osVersion = UIDevice.current.systemVersion
-            #else
-            deviceName = "iPhone"
-            osVersion = "17.0"
-            #endif
-            let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-            _ = try await store.pairServer(
-                uri: uri,
-                deviceName: deviceName,
-                osVersion: osVersion,
-                appVersion: appVersion
-            )
-            LooperHaptics.success()
-            store.selectedTab = .managerChat
+            try await pairFromParsedURIThrowing(uri)
         } catch {
             LooperHaptics.error()
             pairingError = error.localizedDescription
         }
     }
 
-    private func connectDirectToken(
+    private func pairFromParsedURIThrowing(_ uri: PairingURI) async throws {
+        let deviceName: String
+        let osVersion: String
+        #if canImport(UIKit)
+        deviceName = UIDevice.current.name
+        osVersion = UIDevice.current.systemVersion
+        #else
+        deviceName = "iPhone"
+        osVersion = "17.0"
+        #endif
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        _ = try await store.pairServer(
+            uri: uri,
+            deviceName: deviceName,
+            osVersion: osVersion,
+            appVersion: appVersion
+        )
+        LooperHaptics.success()
+        store.selectedTab = .managerChat
+    }
+
+    private func connectDirectTokenThrowing(
         url: URL,
         token: String,
         name: String?,
         alternateURLs: [URL]
-    ) async {
-        isPairing = true
-        defer { isPairing = false }
-        do {
-            _ = try await store.connectWithDirectToken(
-                serverURL: url,
-                deviceToken: token,
-                suggestedName: name,
-                alternateURLs: alternateURLs
-            )
-            LooperHaptics.success()
-            store.selectedTab = .managerChat
-        } catch {
-            LooperHaptics.error()
-            pairingError = error.localizedDescription
-        }
+    ) async throws {
+        _ = try await store.connectWithDirectToken(
+            serverURL: url,
+            deviceToken: token,
+            suggestedName: name,
+            alternateURLs: alternateURLs
+        )
+        LooperHaptics.success()
+        store.selectedTab = .managerChat
     }
 }
 
@@ -354,18 +360,19 @@ private enum ManualPairingMode: String, CaseIterable, Identifiable {
 }
 
 private struct ManualPairingSheet: View {
-    let onSubmitPairingURI: (PairingURI) -> Void
-    let onSubmitDirectToken: (URL, String, String?, [URL]) -> Void
+    let onSubmitPairingURI: (PairingURI) async throws -> Void
+    let onSubmitDirectToken: (URL, String, String?, [URL]) async throws -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: ManualPairingMode = .pairingCode
     @State private var rawURI: String = ""
-    @State private var serverURLText: String = "https://"
+    @State private var serverURLText: String = ""
     @State private var fallbackURLText: String = ""
     @State private var codeText: String = ""
     @State private var directTokenText: String = ""
     @State private var nameText: String = ""
     @State private var validationError: String?
+    @State private var isSubmitting: Bool = false
     @State private var discoveredServices: [DiscoveredLooperService] = []
     @FocusState private var isCodeFocused: Bool
 
@@ -476,11 +483,19 @@ private struct ManualPairingSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(mode == .pairingCode ? "Pair" : "Connect") { submit() }
+                    if isSubmitting {
+                        ProgressView()
+                    } else {
+                        Button(mode == .pairingCode ? "Pair" : "Connect") {
+                            Task { await submit() }
+                        }
+                    }
                 }
             }
+            .interactiveDismissDisabled(isSubmitting)
             .task {
                 #if canImport(Network)
                 let browser = NetworkBonjourBrowser()
@@ -492,11 +507,13 @@ private struct ManualPairingSheet: View {
         }
     }
 
-    private func submit() {
+    @MainActor
+    private func submit() async {
+        guard !isSubmitting else { return }
         validationError = nil
         if mode == .pairingCode {
+            let uri: PairingURI
             do {
-                let uri: PairingURI
                 let trimmedRaw = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedRaw.isEmpty {
                     uri = try PairingURI.parse(trimmedRaw)
@@ -507,9 +524,18 @@ private struct ManualPairingSheet: View {
                     }
                     uri = try PairingURI(serverURL: url, code: codeText, suggestedName: nameText)
                 }
-                onSubmitPairingURI(uri)
+            } catch {
+                validationError = error.localizedDescription
+                return
+            }
+
+            isSubmitting = true
+            defer { isSubmitting = false }
+            do {
+                try await onSubmitPairingURI(uri)
                 dismiss()
             } catch {
+                LooperHaptics.error()
                 validationError = error.localizedDescription
             }
         } else {
@@ -547,8 +573,15 @@ private struct ManualPairingSheet: View {
             }
 
             let trimmedName = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
-            onSubmitDirectToken(url, trimmedToken, trimmedName.isEmpty ? nil : trimmedName, alternates)
-            dismiss()
+            isSubmitting = true
+            defer { isSubmitting = false }
+            do {
+                try await onSubmitDirectToken(url, trimmedToken, trimmedName.isEmpty ? nil : trimmedName, alternates)
+                dismiss()
+            } catch {
+                LooperHaptics.error()
+                validationError = error.localizedDescription
+            }
         }
     }
 }

@@ -6,6 +6,16 @@ import SwiftUI
 struct InboxView: View {
     @Bindable var store: LooperStore
 
+    private var activeErrorMessage: String? {
+        if let message = store.lastErrorMessage, !message.isEmpty {
+            return message
+        }
+        if case .error(let message) = store.connectionState, !message.isEmpty {
+            return message
+        }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -17,13 +27,23 @@ struct InboxView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 14) {
-                                if let error = store.lastErrorMessage {
-                                    Text(error)
-                                        .font(.footnote)
-                                        .foregroundStyle(LooperTheme.danger)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(12)
-                                        .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                                if let error = activeErrorMessage {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(LooperTheme.danger)
+                                        Text(error)
+                                            .font(.footnote)
+                                            .foregroundStyle(LooperTheme.danger)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Button("Retry") {
+                                            Task { await store.refreshBootstrap() }
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    .padding(12)
+                                    .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                                 }
 
                                 if !snapshot.pendingGates.isEmpty {
@@ -94,6 +114,28 @@ struct InboxView: View {
                             }
                         }
                     }
+                } else if let error = activeErrorMessage {
+                    ScrollView {
+                        ContentUnavailableView {
+                            Label("Unable to Load Inbox", systemImage: "exclamationmark.triangle.fill")
+                        } description: {
+                            Text(error)
+                        } actions: {
+                            Button("Retry") {
+                                Task { await store.refreshBootstrap() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 80)
+                    }
+                    .background(LooperTheme.groupedBackground)
+                    .refreshable {
+                        await store.refreshBootstrap()
+                    }
+                } else if store.snapshot == nil && (store.isRefreshing || store.connectionState == .connecting) {
+                    ProgressView("Loading inbox...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(LooperTheme.groupedBackground)
                 } else {
                     ScrollView {
                         ContentUnavailableView(

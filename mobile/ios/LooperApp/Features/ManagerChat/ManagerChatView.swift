@@ -26,6 +26,28 @@ struct ManagerChatView: View {
                         store.selectedTab = .servers
                     }
                 } else {
+                    if let errorMessage = store.lastErrorMessage, !errorMessage.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(LooperTheme.danger)
+                            Text(errorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(LooperTheme.danger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(3)
+                            Button {
+                                store.lastErrorMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss error")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(LooperTheme.danger.opacity(0.1))
+                    }
                     chatTranscript
                     composerBar
                 }
@@ -33,6 +55,9 @@ struct ManagerChatView: View {
             .background(LooperTheme.background)
             .navigationTitle(store.activeServer?.name ?? "Looper")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: "\(store.activeServerId?.uuidString ?? "none"):\(store.chatSessionId)") {
+                await store.loadChatHistoryIfNeeded()
+            }
             .toolbar {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
@@ -53,8 +78,7 @@ struct ManagerChatView: View {
                     if !store.messages.isEmpty {
                         Button {
                             LooperHaptics.impactLight()
-                            store.messages.removeAll()
-                            store.chatSessionId = "mobile-\(UUID().uuidString.prefix(8).lowercased())"
+                            store.startNewConversation()
                         } label: {
                             Image(systemName: "square.and.pencil")
                         }
@@ -208,8 +232,11 @@ struct ManagerChatView: View {
                     } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(LooperTheme.danger)
+                            .foregroundStyle(
+                                store.canStopActiveTurn ? LooperTheme.danger : Color.secondary.opacity(0.4)
+                            )
                     }
+                    .disabled(!store.canStopActiveTurn)
                     .accessibilityLabel("Stop reply")
                 } else {
                     Button {
@@ -250,10 +277,23 @@ struct ManagerChatView: View {
     private func loadPhotoAttachment(_ item: PhotosPickerItem) async {
         defer { selectedPhotoItem = nil }
         do {
-            if let data = try await item.loadTransferable(type: Data.self) {
-                let name = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
-                stagedAttachments.append(ChatAttachmentUpload(filename: name, data: data))
+            guard let rawData = try await item.loadTransferable(type: Data.self) else {
+                attachmentError = "Unable to load the selected photo."
+                return
             }
+            let payloadData: Data
+            #if canImport(UIKit)
+            guard let image = UIImage(data: rawData),
+                  let jpegData = image.jpegData(compressionQuality: 0.85) else {
+                attachmentError = "Selected photo could not be converted to JPEG."
+                return
+            }
+            payloadData = jpegData
+            #else
+            payloadData = rawData
+            #endif
+            let name = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
+            appendValidatedAttachment(filename: name, data: payloadData)
         } catch {
             attachmentError = error.localizedDescription
         }
@@ -271,11 +311,24 @@ struct ManagerChatView: View {
             }
             do {
                 let data = try Data(contentsOf: url)
-                stagedAttachments.append(ChatAttachmentUpload(filename: url.lastPathComponent, data: data))
+                appendValidatedAttachment(filename: url.lastPathComponent, data: data)
             } catch {
                 attachmentError = error.localizedDescription
             }
         }
+    }
+
+    private func appendValidatedAttachment(filename: String, data: Data) {
+        if stagedAttachments.count >= ChatAttachmentUpload.maxAttachmentsPerMessage {
+            attachmentError = "You can attach at most \(ChatAttachmentUpload.maxAttachmentsPerMessage) files per message."
+            return
+        }
+        let existingBytes = stagedAttachments.reduce(0) { $0 + $1.decodedByteCount }
+        if existingBytes + data.count > ChatAttachmentUpload.maxTotalBytes {
+            attachmentError = "Total attachment size cannot exceed 6 MB."
+            return
+        }
+        stagedAttachments.append(ChatAttachmentUpload(filename: filename, data: data))
     }
 }
 
