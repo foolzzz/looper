@@ -763,9 +763,18 @@ class LarkChannelAdapter(ChannelAdapter):
         from ..operator_identity import operator_sender_id
 
         try:
-            return await operator_sender_id(self.channel_id)
+            return await asyncio.wait_for(operator_sender_id(self.channel_id), timeout=1.0)
         except Exception:
             return None
+
+    async def _load_bound_routing_rules(self) -> tuple[Any, ...]:
+        if self._routing_rules_loader is None:
+            return ()
+        try:
+            return tuple(await asyncio.wait_for(self._routing_rules_loader(), timeout=1.0))
+        except Exception:
+            logger.warning("%s: could not load routing_rules within timeout", self.channel_id, exc_info=True)
+            return ()
 
     async def deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         source = ("notice" if envelope.message_type is MessageType.CHAT_NOTICE else
@@ -2184,7 +2193,7 @@ class LarkChannelAdapter(ChannelAdapter):
 
         chats = list(await self._bound_chats())
         try:
-            admissions = await chat_admissions.list_admissions(self.channel_id)
+            admissions = await asyncio.wait_for(chat_admissions.list_admissions(self.channel_id), timeout=1.0)
         except Exception:
             admissions = []
         seen = set(chats)
@@ -3203,31 +3212,35 @@ class LarkChannelAdapter(ChannelAdapter):
             metadata["route_layer"] = resolved_global.route_layer.value
             metadata["global_routed"] = True
         elif decision is not None and decision.explicit:
-            if not operator_loaded:
-                operator_id = await self._load_operator_id()
-                operator_loaded = True
+            bound_rules = await self._load_bound_routing_rules()
+            resolved_bound = None
             reply_refs = [ref for ref in (event.get("reply_to"), event.get("root_id")) if isinstance(ref, str) and ref]
             thread_key = event.get("thread_id") or event.get("root_id")
-            resolved_bound = await resolve_bound_route(
-                channel_id=self.channel_id,
-                channel_type=self.channel_type,
-                chat_id=chat_id,
-                decision=decision,
-                text=text,
-                sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
-                group=group,
-                trigger_kind=trigger_kind,
-                person=not bot,
-                reply_refs=reply_refs,
-                thread_id=thread_key if isinstance(thread_key, str) else None,
-                operator_id=operator_id,
-                managers_loader=self._manager_info_loader,
-                rules_loader=self._routing_rules_loader,
-                route_lookup=self._route_lookup,
-                gate_lookup=self._gate_lookup,
-                verdict_runner=self._verdict_runner,
-                event_recorder=self._routing_event_recorder,
-            )
+            if trigger_kind is TriggerKind.AMBIENT or bound_rules:
+                if not operator_loaded:
+                    operator_id = await self._load_operator_id()
+                    operator_loaded = True
+                resolved_bound = await resolve_bound_route(
+                    channel_id=self.channel_id,
+                    channel_type=self.channel_type,
+                    chat_id=chat_id,
+                    decision=decision,
+                    text=text,
+                    sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
+                    group=group,
+                    trigger_kind=trigger_kind,
+                    person=not bot,
+                    reply_refs=reply_refs,
+                    thread_id=thread_key if isinstance(thread_key, str) else None,
+                    operator_id=operator_id,
+                    managers_loader=self._manager_info_loader,
+                    rules=bound_rules,
+                    rules_loader=None,
+                    route_lookup=self._route_lookup,
+                    gate_lookup=self._gate_lookup,
+                    verdict_runner=self._verdict_runner,
+                    event_recorder=self._routing_event_recorder,
+                )
             if resolved_bound is not None:
                 if resolved_bound.action is RouteOutcomeAction.IGNORE or resolved_bound.manager_id is None:
                     if ingress is not None:
@@ -3241,6 +3254,9 @@ class LarkChannelAdapter(ChannelAdapter):
                 metadata["channel_thread_id"] = channel_thread_id(self.channel_id, chat_id, manager_id, self._manager_id)
                 metadata["route_layer"] = resolved_bound.route_layer.value
             elif len(decision.pool) > 1:
+                if not operator_loaded:
+                    operator_id = await self._load_operator_id()
+                    operator_loaded = True
                 resolved_pool = await resolve_message_route(
                     channel_id=self.channel_id,
                     channel_type=self.channel_type,
