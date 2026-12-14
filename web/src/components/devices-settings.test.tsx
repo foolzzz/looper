@@ -5,14 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DevicesSettingsSection } from "@/components/devices-settings";
 import {
   configureMobilePush,
+  configureRemoteAccessDirect,
+  configureRemoteAccessRelay,
   createMobilePairingCode,
   fetchMobileDevices,
   fetchMobilePushStatus,
+  fetchRemoteAccessStatus,
+  joinRemoteAccessRelay,
   revokeMobileDevice,
   testMobilePush,
   updateMobileDevice,
   type MobileDevice,
   type MobilePushStatus,
+  type RemoteAccessStatus,
 } from "@/lib/api";
 import { encodeQrMatrix } from "@/lib/qr-svg";
 import { SETTINGS_PAGES, isSettingsPage } from "@/lib/settings-pages";
@@ -26,6 +31,10 @@ vi.mock("@/lib/api", async (original) => ({
   fetchMobilePushStatus: vi.fn(),
   configureMobilePush: vi.fn(),
   testMobilePush: vi.fn(),
+  fetchRemoteAccessStatus: vi.fn(),
+  configureRemoteAccessDirect: vi.fn(),
+  configureRemoteAccessRelay: vi.fn(),
+  joinRemoteAccessRelay: vi.fn(),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -71,6 +80,36 @@ const SAMPLE_PUSH: MobilePushStatus = {
   active_push_devices: 1,
 };
 
+const SAMPLE_REMOTE_ACCESS: RemoteAccessStatus = {
+  direct: {
+    listen_host: "0.0.0.0",
+    listen_port: 8767,
+    tls_mode: "self_signed",
+    cert_sha256: "a".repeat(64),
+    allow_private_lan_http: false,
+    public_url: "",
+    bonjour_enabled: true,
+    bonjour_active: true,
+    advertised_urls: ["https://192.168.1.50:8767"],
+  },
+  relay: {
+    enabled: true,
+    state: "connected",
+    url: "wss://relay.example.test/v1/tunnel",
+    slug: "alice-mac",
+    public_url: "https://alice-mac.example.test",
+    has_token: true,
+    connected_since: "2026-12-14T08:00:00Z",
+    active_streams: 2,
+    reconnect_count: 0,
+    last_error: null,
+  },
+  recommended_endpoints: [
+    { url: "https://192.168.1.50:8767", kind: "direct_lan", tls_pinned: true },
+    { url: "https://alice-mac.example.test", kind: "relay", tls_pinned: false },
+  ],
+};
+
 let root: Root;
 let host: HTMLElement;
 
@@ -80,21 +119,48 @@ async function render() {
   });
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 beforeEach(() => {
   vi.mocked(fetchMobileDevices).mockResolvedValue({
     devices: [SAMPLE_DEVICE],
     default_server_url: "https://looper.example.test",
   });
   vi.mocked(fetchMobilePushStatus).mockResolvedValue(SAMPLE_PUSH);
+  vi.mocked(fetchRemoteAccessStatus).mockResolvedValue(SAMPLE_REMOTE_ACCESS);
+  vi.mocked(configureRemoteAccessDirect).mockResolvedValue({
+    ...SAMPLE_REMOTE_ACCESS,
+    direct: {
+      ...SAMPLE_REMOTE_ACCESS.direct,
+      allow_private_lan_http: true,
+    },
+  });
+  vi.mocked(configureRemoteAccessRelay).mockResolvedValue({
+    ...SAMPLE_REMOTE_ACCESS,
+    relay: {
+      ...SAMPLE_REMOTE_ACCESS.relay,
+      enabled: false,
+      state: "disabled",
+    },
+  });
+  vi.mocked(joinRemoteAccessRelay).mockResolvedValue(SAMPLE_REMOTE_ACCESS);
   vi.mocked(createMobilePairingCode).mockResolvedValue({
     code: "pair-secret-code-1234",
-    pairing_uri: "looper://pair?url=https%3A%2F%2Flooper.example.test&code=pair-secret-code-1234&name=looper.example.test",
-    server_url: "https://looper.example.test",
-    server_name: "looper.example.test",
+    pairing_uri:
+      "looper://pair?url=https%3A%2F%2F192.168.1.50%3A8767&code=pair-secret-code-1234&name=alice-mac&alt=https%3A%2F%2Falice-mac.example.test&fp=" +
+      "a".repeat(64),
+    server_url: "https://192.168.1.50:8767",
+    server_name: "alice-mac",
     scope: "full",
     label: "Work iPhone",
     expires_at: new Date(Date.now() + 60_000).toISOString(),
     ttl_seconds: 60,
+    endpoints: SAMPLE_REMOTE_ACCESS.recommended_endpoints,
+    cert_sha256: "a".repeat(64),
   });
   vi.mocked(updateMobileDevice).mockResolvedValue({ ...SAMPLE_DEVICE, scope: "read_only" });
   vi.mocked(revokeMobileDevice).mockResolvedValue({ revoked: SAMPLE_DEVICE.device_id, closed_streams: 1 });
@@ -134,12 +200,22 @@ describe("Mobile Devices Settings", () => {
     expect(qr.svgPath).toContain("M");
   });
 
-  it("generates a 60s pairing code with local SVG QR and countdown", async () => {
+  it("renders Remote Access status, direct TLS fingerprint, Relay state and supports mode-based QR pairing", async () => {
     vi.useFakeTimers();
     await render();
+
     expect(host.textContent).toContain("iPhone 16 Pro");
+    expect(host.textContent).toContain("Remote Access (Direct-First & Optional Relay)");
+    expect(host.querySelector('[data-testid="direct-cert-fp"]')?.textContent).toBe("a".repeat(64));
+    expect(host.querySelector('[data-testid="relay-state-badge"]')?.textContent).toBe("Connected");
+    expect(host.querySelector('[data-testid="relay-public-url"]')?.textContent).toBe("https://alice-mac.example.test");
     expect(host.textContent).toContain("Cloudflare Tunnel");
     expect(host.textContent).toContain("Tailscale Serve");
+
+    const directOnlyBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Direct Only")!;
+    await act(async () => {
+      directOnlyBtn.click();
+    });
 
     const generateBtn = [...host.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("Generate pairing QR"),
@@ -151,16 +227,57 @@ describe("Mobile Devices Settings", () => {
     expect(createMobilePairingCode).toHaveBeenCalledWith({
       label: "",
       scope: "full",
-      public_url: "https://looper.example.test",
+      mode: "direct",
+      public_url: undefined,
     });
     const svg = host.querySelector('svg[aria-label="Mobile pairing QR code"]');
     expect(svg).not.toBeNull();
+    const endpointsEl = host.querySelector('[data-testid="pairing-endpoints-list"]');
+    expect(endpointsEl?.textContent).toContain("https://192.168.1.50:8767");
+    expect(endpointsEl?.textContent).toContain("TLS Pinned");
+    expect(endpointsEl?.textContent).toContain("https://alice-mac.example.test");
     expect(host.querySelector('[data-testid="pairing-qr-card"]')?.textContent).toContain("s left");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(61_000);
     });
     expect(host.querySelector('[data-testid="pairing-qr-card"]')?.textContent).toContain("Expired");
+  });
+
+  it("saves direct access settings, joins Relay, and disables Relay", async () => {
+    await render();
+
+    const saveDirectBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Save direct settings"),
+    )!;
+    await act(async () => {
+      saveDirectBtn.click();
+    });
+    expect(configureRemoteAccessDirect).toHaveBeenCalledWith({
+      allow_private_lan_http: false,
+      public_url: "",
+      bonjour_enabled: true,
+    });
+
+    const joinForm = host.querySelector('[data-testid="relay-join-form"]') as HTMLFormElement;
+    const secretInput = joinForm.querySelector('input[type="password"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(secretInput, "looper_join_secret_123");
+    });
+    await act(async () => {
+      joinForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(joinRemoteAccessRelay).toHaveBeenCalledWith({
+      relay_url: "wss://relay.example.test/v1/tunnel",
+      slug: "alice-mac",
+      join_secret: "looper_join_secret_123",
+    });
+
+    const disableBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Disable Relay")!;
+    await act(async () => {
+      disableBtn.click();
+    });
+    expect(configureRemoteAccessRelay).toHaveBeenCalledWith({ enabled: false });
   });
 
   it("toggles device scope and revokes a paired device", async () => {

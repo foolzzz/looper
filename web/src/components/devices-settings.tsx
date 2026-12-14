@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { Bell, Check, Copy, Loader2, QrCode, RefreshCw, ShieldAlert, Smartphone, Trash2 } from "lucide-react";
+import {
+  Bell,
+  Check,
+  Copy,
+  Globe,
+  Loader2,
+  QrCode,
+  Radio,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Trash2,
+  Wifi,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,20 +22,28 @@ import { Switch } from "@/components/ui/switch";
 import { LABEL, Row } from "@/components/registry-ui";
 import {
   configureMobilePush,
+  configureRemoteAccessDirect,
+  configureRemoteAccessRelay,
   createMobilePairingCode,
   fetchMobileDevices,
   fetchMobilePushStatus,
+  fetchRemoteAccessStatus,
+  joinRemoteAccessRelay,
   revokeMobileDevice,
   testMobilePush,
   updateMobileDevice,
   type MobileDevice,
   type MobileDeviceScope,
   type MobileDevicesList,
+  type MobilePairingMode,
   type MobilePairingPayload,
   type MobilePushEnvironment,
   type MobilePushEventKey,
   type MobilePushStatus,
   type MobilePushTestResult,
+  type RemoteAccessEndpointKind,
+  type RemoteAccessRelayState,
+  type RemoteAccessStatus,
 } from "@/lib/api";
 import { encodeQrMatrix } from "@/lib/qr-svg";
 import { errorText, useAction } from "@/lib/use-action";
@@ -38,6 +60,38 @@ function formatTimestamp(iso: string | null): string {
   if (!iso) return "never";
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+function endpointKindLabel(kind: RemoteAccessEndpointKind): string {
+  if (kind === "direct_lan") return "LAN Direct";
+  if (kind === "direct_public") return "Direct HTTPS";
+  return "Relay";
+}
+
+function relayStateBadge(state: RemoteAccessRelayState): {
+  label: string;
+  variant: "default" | "success" | "warning" | "destructive" | "outline";
+} {
+  switch (state) {
+    case "connected":
+      return { label: "Connected", variant: "success" };
+    case "connecting":
+      return { label: "Connecting", variant: "warning" };
+    case "reconnecting":
+      return { label: "Reconnecting", variant: "warning" };
+    case "auth_failed":
+      return { label: "Auth Failed", variant: "destructive" };
+    case "stopped":
+      return { label: "Stopped", variant: "outline" };
+    default:
+      return { label: "Disabled", variant: "outline" };
+  }
+}
+
+function tlsModeLabel(mode: RemoteAccessStatus["direct"]["tls_mode"]): string {
+  if (mode === "self_signed") return "Native TLS (Self-signed)";
+  if (mode === "custom") return "Native TLS (Custom)";
+  return "Plain HTTP";
 }
 
 function CopyButton({ value, what }: { value: string; what: string }) {
@@ -171,9 +225,35 @@ function PairingQrCard({
           </div>
 
           <p className="text-xs text-muted-foreground">
-            Target server: <code className="font-mono">{pairing.server_url}</code> ({pairing.server_name}).
+            Primary server: <code className="font-mono">{pairing.server_url}</code> ({pairing.server_name}).
             Single-use; expires automatically after {pairing.ttl_seconds}s.
           </p>
+
+          {pairing.endpoints && pairing.endpoints.length > 0 && (
+            <div className="space-y-1.5" data-testid="pairing-endpoints-list">
+              <span className={LABEL}>Embedded endpoints ({pairing.endpoints.length})</span>
+              <ul className="space-y-1">
+                {pairing.endpoints.map((ep, idx) => (
+                  <li
+                    key={`${ep.kind}-${ep.url}`}
+                    className="flex flex-wrap items-center gap-2 rounded border border-border bg-muted/30 px-2.5 py-1.5 text-xs"
+                  >
+                    <Badge variant={idx === 0 ? "default" : "outline"}>
+                      {idx === 0 ? "Primary" : `Fallback ${idx}`}
+                    </Badge>
+                    <Badge variant="outline">{endpointKindLabel(ep.kind)}</Badge>
+                    {ep.tls_pinned && <Badge variant="success">TLS Pinned</Badge>}
+                    <code className="min-w-0 break-all font-mono text-[11px]">{ep.url}</code>
+                  </li>
+                ))}
+              </ul>
+              {pairing.cert_sha256 && (
+                <p className="text-[11px] text-muted-foreground">
+                  Pinned cert SHA-256: <code className="font-mono">{pairing.cert_sha256.slice(0, 16)}…</code>
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -484,6 +564,424 @@ function ApnsPushCard({
   );
 }
 
+function RemoteAccessCard({
+  status,
+  onUpdated,
+  onRefresh,
+}: {
+  status: RemoteAccessStatus;
+  onUpdated: (next: RemoteAccessStatus) => void;
+  onRefresh: () => Promise<void>;
+}) {
+  const id = useId();
+  const [allowPrivateLanHttp, setAllowPrivateLanHttp] = useState(status.direct.allow_private_lan_http);
+  const [directPublicUrl, setDirectPublicUrl] = useState(status.direct.public_url);
+  const [bonjourEnabled, setBonjourEnabled] = useState(status.direct.bonjour_enabled);
+  const [directNotice, setDirectNotice] = useState("");
+  const directAction = useAction();
+
+  const [relayTab, setRelayTab] = useState<"join" | "manual">("join");
+  const [joinRelayUrl, setJoinRelayUrl] = useState(status.relay.url);
+  const [joinSlug, setJoinSlug] = useState(status.relay.slug);
+  const [joinSecret, setJoinSecret] = useState("");
+  const [manualRelayUrl, setManualRelayUrl] = useState(status.relay.url);
+  const [manualSlug, setManualSlug] = useState(status.relay.slug);
+  const [manualToken, setManualToken] = useState("");
+  const [manualPublicUrl, setManualPublicUrl] = useState(status.relay.public_url);
+  const [relayNotice, setRelayNotice] = useState("");
+  const relayAction = useAction();
+
+  useEffect(() => {
+    setAllowPrivateLanHttp(status.direct.allow_private_lan_http);
+    setDirectPublicUrl(status.direct.public_url);
+    setBonjourEnabled(status.direct.bonjour_enabled);
+  }, [status.direct.allow_private_lan_http, status.direct.public_url, status.direct.bonjour_enabled]);
+
+  useEffect(() => {
+    if (status.relay.url) {
+      setJoinRelayUrl((prev) => prev || status.relay.url);
+      setManualRelayUrl((prev) => prev || status.relay.url);
+    }
+    if (status.relay.slug) {
+      setJoinSlug((prev) => prev || status.relay.slug);
+      setManualSlug((prev) => prev || status.relay.slug);
+    }
+    if (status.relay.public_url) {
+      setManualPublicUrl((prev) => prev || status.relay.public_url);
+    }
+  }, [status.relay.url, status.relay.slug, status.relay.public_url]);
+
+  const saveDirect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDirectNotice("");
+    const ok = await directAction.run(async () => {
+      const updated = await configureRemoteAccessDirect({
+        allow_private_lan_http: allowPrivateLanHttp,
+        public_url: directPublicUrl.trim(),
+        bonjour_enabled: bonjourEnabled,
+      });
+      onUpdated(updated);
+      setDirectNotice("Direct access settings saved.");
+    });
+    if (!ok) setDirectNotice("");
+  };
+
+  const handleRelayJoin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRelayNotice("");
+    const ok = await relayAction.run(async () => {
+      const updated = await joinRemoteAccessRelay({
+        relay_url: joinRelayUrl.trim(),
+        slug: joinSlug.trim(),
+        join_secret: joinSecret.trim(),
+      });
+      onUpdated(updated);
+      setJoinSecret("");
+      setRelayNotice("Joined Relay node and started outbound tunnel.");
+    });
+    if (!ok) setRelayNotice("");
+  };
+
+  const handleManualRelaySave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRelayNotice("");
+    const ok = await relayAction.run(async () => {
+      const payload: { enabled: boolean; url: string; slug: string; token?: string; public_url?: string } = {
+        enabled: true,
+        url: manualRelayUrl.trim(),
+        slug: manualSlug.trim(),
+      };
+      if (manualToken.trim()) payload.token = manualToken.trim();
+      if (manualPublicUrl.trim()) payload.public_url = manualPublicUrl.trim();
+      const updated = await configureRemoteAccessRelay(payload);
+      onUpdated(updated);
+      setManualToken("");
+      setRelayNotice("Relay configuration saved and connecting.");
+    });
+    if (!ok) setRelayNotice("");
+  };
+
+  const handleDisableRelay = async () => {
+    setRelayNotice("");
+    const ok = await relayAction.run(async () => {
+      const updated = await configureRemoteAccessRelay({ enabled: false });
+      onUpdated(updated);
+      setRelayNotice("Optional Relay disabled.");
+    });
+    if (!ok) setRelayNotice("");
+  };
+
+  const relayBadge = relayStateBadge(status.relay.state);
+
+  return (
+    <Card data-testid="remote-access-card">
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-base text-foreground">
+              <Globe className="h-4 w-4 text-primary" />
+              Remote Access (Direct-First & Optional Relay)
+            </CardTitle>
+            <p className="text-xs text-muted-foreground">
+              Direct LAN or public HTTPS works with zero Relay server. Enable an optional self-hosted Relay only when you need NAT traversal over cellular networks.
+            </p>
+          </div>
+          <Button type="button" size="sm" variant="ghost" onClick={() => void onRefresh()}>
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="grid gap-6 lg:grid-cols-2">
+        {/* Direct Access (First-class) */}
+        <div className="space-y-4 rounded-md border border-border p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Wifi className="h-4 w-4 text-primary" />
+              <span className="text-sm font-medium">Direct Access</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant={status.direct.tls_mode === "off" ? "outline" : "success"}>
+                {status.direct.tls_mode !== "off" && <ShieldCheck className="mr-1 h-3 w-3" />}
+                {tlsModeLabel(status.direct.tls_mode)}
+              </Badge>
+              {status.direct.bonjour_active && (
+                <Badge variant="default">
+                  <Radio className="mr-1 h-3 w-3" /> Bonjour active
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-muted-foreground">Listener</span>
+              <code className="font-mono text-foreground">
+                {status.direct.listen_host}:{status.direct.listen_port}
+              </code>
+            </div>
+            {status.direct.cert_sha256 && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">TLS SHA-256 fingerprint</span>
+                  <CopyButton value={status.direct.cert_sha256} what="TLS certificate fingerprint" />
+                </div>
+                <code
+                  className="block break-all rounded bg-background px-2 py-1 font-mono text-[11px]"
+                  data-testid="direct-cert-fp"
+                >
+                  {status.direct.cert_sha256}
+                </code>
+              </div>
+            )}
+            {status.direct.advertised_urls.length > 0 && (
+              <div className="space-y-1">
+                <span className="text-muted-foreground">Advertised URLs</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {status.direct.advertised_urls.map((url) => (
+                    <code key={url} className="rounded bg-background px-2 py-0.5 font-mono text-[11px]">
+                      {url}
+                    </code>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={saveDirect} className="space-y-3">
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium">Allow Private LAN HTTP</p>
+                <p className="text-[11px] text-muted-foreground">
+                  Only RFC1918 / CGNAT / IPv6 ULA peers without proxy headers. Public plaintext HTTP is always rejected (403).
+                </p>
+              </div>
+              <Switch
+                checked={allowPrivateLanHttp}
+                onChange={setAllowPrivateLanHttp}
+                label="Allow Private LAN HTTP"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium">Bonjour LAN discovery (_looper._tcp)</p>
+                <p className="text-[11px] text-muted-foreground">
+                  Broadcast scheme, version, and short TLS fingerprint prefix on the local Wi-Fi (non-loopback bind required).
+                </p>
+              </div>
+              <Switch
+                checked={bonjourEnabled}
+                onChange={setBonjourEnabled}
+                label="Bonjour LAN discovery"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={`${id}-direct-public-url`} className={LABEL}>
+                Custom public direct URL (optional)
+              </label>
+              <Input
+                id={`${id}-direct-public-url`}
+                value={directPublicUrl}
+                onChange={(e) => setDirectPublicUrl(e.target.value)}
+                placeholder="https://looper.example.com"
+                className="font-mono text-xs"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button type="submit" size="sm" disabled={directAction.busy}>
+                {directAction.busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Save direct settings
+              </Button>
+            </div>
+            {directNotice && <p className="text-xs text-muted-foreground">{directNotice}</p>}
+            {directAction.error && <p role="alert" className="text-xs text-destructive">{directAction.error}</p>}
+          </form>
+        </div>
+
+        {/* Optional Relay */}
+        <div className="space-y-4 rounded-md border border-border p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-muted-foreground" />
+              <span className="text-sm font-medium">Optional Relay Tunnel</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Badge variant={relayBadge.variant} data-testid="relay-state-badge">
+                {relayBadge.label}
+              </Badge>
+              {status.relay.enabled && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void handleDisableRelay()}
+                  disabled={relayAction.busy}
+                >
+                  Disable Relay
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {status.relay.public_url && (
+            <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">Relay public URL</span>
+                <CopyButton value={status.relay.public_url} what="Relay public URL" />
+              </div>
+              <code className="block break-all rounded bg-background px-2 py-1 font-mono text-[11px]" data-testid="relay-public-url">
+                {status.relay.public_url}
+              </code>
+              {status.relay.enabled && (
+                <p className="text-[11px] text-muted-foreground">
+                  Slug <code className="font-mono">{status.relay.slug}</code>
+                  {" · "}streams: {status.relay.active_streams}
+                  {" · "}reconnects: {status.relay.reconnect_count}
+                  {status.relay.connected_since ? ` · since ${formatTimestamp(status.relay.connected_since)}` : ""}
+                </p>
+              )}
+            </div>
+          )}
+
+          {status.relay.last_error && (
+            <p role="alert" className="text-xs text-destructive">
+              Relay status detail: {status.relay.last_error}
+            </p>
+          )}
+
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant={relayTab === "join" ? "default" : "outline"}
+              onClick={() => setRelayTab("join")}
+            >
+              Join Relay
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={relayTab === "manual" ? "default" : "outline"}
+              onClick={() => setRelayTab("manual")}
+            >
+              Manual config
+            </Button>
+          </div>
+
+          {relayTab === "join" ? (
+            <form onSubmit={handleRelayJoin} className="space-y-3" data-testid="relay-join-form">
+              <p className="text-xs text-muted-foreground">
+                One-step enrollment against a self-hosted <code className="font-mono">looper relay serve</code> node. Saves the issued token with mode <code className="font-mono">0600</code> and opens the tunnel immediately.
+              </p>
+              <div className="space-y-1">
+                <label htmlFor={`${id}-join-url`} className={LABEL}>Relay URL</label>
+                <Input
+                  id={`${id}-join-url`}
+                  value={joinRelayUrl}
+                  onChange={(e) => setJoinRelayUrl(e.target.value)}
+                  placeholder="wss://relay.example.com/v1/tunnel"
+                  className="font-mono text-xs"
+                  required
+                />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label htmlFor={`${id}-join-slug`} className={LABEL}>Instance slug</label>
+                  <Input
+                    id={`${id}-join-slug`}
+                    value={joinSlug}
+                    onChange={(e) => setJoinSlug(e.target.value)}
+                    placeholder="alice-mac"
+                    className="font-mono text-xs"
+                    required
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`${id}-join-secret`} className={LABEL}>Join secret</label>
+                  <Input
+                    id={`${id}-join-secret`}
+                    type="password"
+                    value={joinSecret}
+                    onChange={(e) => setJoinSecret(e.target.value)}
+                    placeholder="looper_join_..."
+                    className="font-mono text-xs"
+                    autoComplete="off"
+                    required
+                  />
+                </div>
+              </div>
+              <Button type="submit" size="sm" disabled={relayAction.busy}>
+                {relayAction.busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Join Relay
+              </Button>
+            </form>
+          ) : (
+            <form onSubmit={handleManualRelaySave} className="space-y-3" data-testid="relay-manual-form">
+              <div className="space-y-1">
+                <label htmlFor={`${id}-manual-url`} className={LABEL}>Relay tunnel URL</label>
+                <Input
+                  id={`${id}-manual-url`}
+                  value={manualRelayUrl}
+                  onChange={(e) => setManualRelayUrl(e.target.value)}
+                  placeholder="wss://relay.example.com/v1/tunnel"
+                  className="font-mono text-xs"
+                  required
+                />
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <label htmlFor={`${id}-manual-slug`} className={LABEL}>Instance slug</label>
+                  <Input
+                    id={`${id}-manual-slug`}
+                    value={manualSlug}
+                    onChange={(e) => setManualSlug(e.target.value)}
+                    placeholder="alice-mac"
+                    className="font-mono text-xs"
+                    required
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor={`${id}-manual-token`} className={LABEL}>
+                    Relay token {status.relay.has_token ? "(leave blank to keep saved)" : ""}
+                  </label>
+                  <Input
+                    id={`${id}-manual-token`}
+                    type="password"
+                    value={manualToken}
+                    onChange={(e) => setManualToken(e.target.value)}
+                    placeholder="looper_rly_..."
+                    className="font-mono text-xs"
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor={`${id}-manual-pub`} className={LABEL}>Public URL (optional)</label>
+                <Input
+                  id={`${id}-manual-pub`}
+                  value={manualPublicUrl}
+                  onChange={(e) => setManualPublicUrl(e.target.value)}
+                  placeholder="https://alice-mac.example.com"
+                  className="font-mono text-xs"
+                />
+              </div>
+              <Button type="submit" size="sm" disabled={relayAction.busy}>
+                {relayAction.busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Save & Connect Relay
+              </Button>
+            </form>
+          )}
+
+          {relayNotice && <p className="text-xs text-muted-foreground">{relayNotice}</p>}
+          {relayAction.error && <p role="alert" className="text-xs text-destructive">{relayAction.error}</p>}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 function RemoteAccessGuideCard() {
   const cfCmd = "cloudflared tunnel --url http://127.0.0.1:8767";
   const tsCmd = "tailscale serve --bg 8767";
@@ -533,24 +1031,30 @@ function RemoteAccessGuideCard() {
   );
 }
 
-/** Settings → Mobile Devices: QR pairing, paired devices management, direct APNs push & HTTPS guide. */
+/** Settings → Mobile Devices: Remote Access (direct & optional Relay), QR pairing, paired devices & direct APNs push. */
 export function DevicesSettingsSection() {
   const id = useId();
   const [devicesList, setDevicesList] = useState<MobileDevicesList | null>(null);
   const [pushStatus, setPushStatus] = useState<MobilePushStatus | null>(null);
+  const [remoteAccess, setRemoteAccess] = useState<RemoteAccessStatus | null>(null);
   const [error, setError] = useState("");
   const [label, setLabel] = useState("");
   const [scope, setScope] = useState<MobileDeviceScope>("full");
+  const [pairMode, setPairMode] = useState<MobilePairingMode>("both");
   const [publicUrl, setPublicUrl] = useState("");
   const [pairing, setPairing] = useState<MobilePairingPayload | null>(null);
   const pairAction = useAction();
 
   const load = useCallback(async () => {
     try {
-      const [devRes, pushRes] = await Promise.all([fetchMobileDevices(true), fetchMobilePushStatus()]);
+      const [devRes, pushRes, raRes] = await Promise.all([
+        fetchMobileDevices(true),
+        fetchMobilePushStatus(),
+        fetchRemoteAccessStatus(),
+      ]);
       setDevicesList(devRes);
       setPushStatus(pushRes);
-      setPublicUrl((prev) => (prev ? prev : devRes.default_server_url));
+      setRemoteAccess(raRes);
       setError("");
     } catch (err) {
       setError(errorText(err));
@@ -566,7 +1070,8 @@ export function DevicesSettingsSection() {
       const created = await createMobilePairingCode({
         label,
         scope,
-        public_url: publicUrl,
+        mode: pairMode,
+        public_url: publicUrl.trim() ? publicUrl.trim() : undefined,
       });
       setPairing(created);
     });
@@ -577,7 +1082,7 @@ export function DevicesSettingsSection() {
     await generatePairing();
   };
 
-  if (!devicesList || !pushStatus) {
+  if (!devicesList || !pushStatus || !remoteAccess) {
     return error ? (
       <div className="space-y-3">
         <p role="alert" className="break-words text-sm text-destructive">{error}</p>
@@ -590,8 +1095,14 @@ export function DevicesSettingsSection() {
     );
   }
 
+  const relayAvailable = remoteAccess.relay.enabled && Boolean(remoteAccess.relay.public_url);
+  const autoPrimaryPlaceholder =
+    remoteAccess.recommended_endpoints[0]?.url || devicesList.default_server_url || "https://looper.example.com";
+
   return (
     <div className="space-y-6">
+      <RemoteAccessCard status={remoteAccess} onUpdated={setRemoteAccess} onRefresh={load} />
+
       <Card>
         <CardHeader>
           <CardTitle className="text-base text-foreground">Pair New Device</CardTitle>
@@ -634,16 +1145,49 @@ export function DevicesSettingsSection() {
                 </div>
               </div>
               <div className="space-y-1">
-                <label htmlFor={`${id}-url`} className={LABEL}>Public server URL</label>
+                <label htmlFor={`${id}-url`} className={LABEL}>Server URL override (optional)</label>
                 <Input
                   id={`${id}-url`}
                   value={publicUrl}
                   onChange={(e) => setPublicUrl(e.target.value)}
-                  placeholder="https://looper.example.com"
+                  placeholder={`Auto: ${autoPrimaryPlaceholder}`}
                   className="font-mono text-xs"
                 />
               </div>
             </div>
+
+            <div className="space-y-1">
+              <span className={LABEL}>QR endpoint mode</span>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={pairMode === "both" ? "default" : "outline"}
+                  onClick={() => setPairMode("both")}
+                >
+                  Both (Direct-First)
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={pairMode === "direct" ? "default" : "outline"}
+                  onClick={() => setPairMode("direct")}
+                >
+                  Direct Only
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={pairMode === "relay" ? "default" : "outline"}
+                  onClick={() => setPairMode("relay")}
+                  disabled={!relayAvailable}
+                  title={relayAvailable ? "Embed only the Relay endpoint" : "Enable and connect Relay first"}
+                >
+                  Relay Only
+                </Button>
+              </div>
+            </div>
+
             <div className="flex items-center gap-2">
               <Button type="submit" size="sm" disabled={pairAction.busy}>
                 {pairAction.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <QrCode className="h-3.5 w-3.5" />}

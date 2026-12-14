@@ -5931,6 +5931,54 @@ export interface MobileDevicesList {
   default_server_url: string;
 }
 
+export type MobilePairingMode = "both" | "direct" | "relay";
+export type RemoteAccessEndpointKind = "direct_lan" | "direct_public" | "relay";
+export type RemoteAccessTlsMode = "off" | "custom" | "self_signed";
+export type RemoteAccessRelayState =
+  | "disabled"
+  | "stopped"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "auth_failed";
+
+export interface RemoteAccessEndpoint {
+  url: string;
+  kind: RemoteAccessEndpointKind;
+  tls_pinned: boolean;
+}
+
+export interface RemoteAccessDirectStatus {
+  listen_host: string;
+  listen_port: number;
+  tls_mode: RemoteAccessTlsMode;
+  cert_sha256: string | null;
+  allow_private_lan_http: boolean;
+  public_url: string;
+  bonjour_enabled: boolean;
+  bonjour_active: boolean;
+  advertised_urls: string[];
+}
+
+export interface RemoteAccessRelayStatus {
+  enabled: boolean;
+  state: RemoteAccessRelayState;
+  url: string;
+  slug: string;
+  public_url: string;
+  has_token: boolean;
+  connected_since: string | null;
+  active_streams: number;
+  reconnect_count: number;
+  last_error: string | null;
+}
+
+export interface RemoteAccessStatus {
+  direct: RemoteAccessDirectStatus;
+  relay: RemoteAccessRelayStatus;
+  recommended_endpoints: RemoteAccessEndpoint[];
+}
+
 export interface MobilePairingPayload {
   code: string;
   pairing_uri: string;
@@ -5940,6 +5988,8 @@ export interface MobilePairingPayload {
   label: string;
   expires_at: string;
   ttl_seconds: number;
+  endpoints?: RemoteAccessEndpoint[];
+  cert_sha256?: string | null;
 }
 
 export interface MobilePushStatus {
@@ -5984,12 +6034,14 @@ export async function createMobilePairingCode(params: {
   label?: string;
   scope?: MobileDeviceScope;
   public_url?: string;
+  mode?: MobilePairingMode;
   ttl_seconds?: number;
 }): Promise<MobilePairingPayload> {
   const payload: Record<string, unknown> = {};
   if (params.label !== undefined && params.label.trim()) payload.label = params.label.trim();
   if (params.scope) payload.scope = params.scope;
   if (params.public_url !== undefined && params.public_url.trim()) payload.public_url = params.public_url.trim();
+  if (params.mode) payload.mode = params.mode;
   if (params.ttl_seconds !== undefined) payload.ttl_seconds = params.ttl_seconds;
   const result = await callV1<MobilePairingPayload>("/api/v1/mobile_devices/pair_create", payload);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
@@ -6042,6 +6094,44 @@ export async function testMobilePush(params: {
   body?: string;
 }): Promise<MobilePushTestResult> {
   const result = await callV1<MobilePushTestResult>("/api/v1/mobile_push/test", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchRemoteAccessStatus(): Promise<RemoteAccessStatus> {
+  const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/status", {});
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function configureRemoteAccessDirect(params: {
+  allow_private_lan_http?: boolean;
+  public_url?: string;
+  bonjour_enabled?: boolean;
+}): Promise<RemoteAccessStatus> {
+  const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/configure_direct", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function configureRemoteAccessRelay(params: {
+  enabled?: boolean;
+  url?: string;
+  slug?: string;
+  token?: string;
+  public_url?: string;
+}): Promise<RemoteAccessStatus> {
+  const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/configure_relay", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function joinRemoteAccessRelay(params: {
+  relay_url: string;
+  slug: string;
+  join_secret: string;
+}): Promise<RemoteAccessStatus> {
+  const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/relay_join", params);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
