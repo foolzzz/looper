@@ -87,6 +87,13 @@ TASK_MANAGER_SCOPE: Mapping[tuple[str, str | None], CommandScope] = {
     ("relay", "revoke"): CommandScope.REFUSE,
     ("relay", "rotate-join-secret"): CommandScope.REFUSE,
     ("relay", "join-command"): CommandScope.REFUSE,
+    ("provider-pool", "list"): CommandScope.REFUSE,
+    ("provider-pool", "import-host"): CommandScope.REFUSE,
+    ("provider-pool", "login"): CommandScope.REFUSE,
+    ("provider-pool", "poll"): CommandScope.REFUSE,
+    ("provider-pool", "update"): CommandScope.REFUSE,
+    ("provider-pool", "clear-cooldown"): CommandScope.REFUSE,
+    ("provider-pool", "remove"): CommandScope.REFUSE,
 }
 
 
@@ -227,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_service_parser(commands)
     _add_desktop_service_parser(commands)
     _add_relay_parser(commands)
+    _add_provider_pool_parser(commands)
     _add_msgflow_parser(commands)
     _add_ledger_parser(commands)
     _add_leads_parser(commands)
@@ -610,6 +618,64 @@ def _add_relay_parser(commands: argparse._SubParsersAction) -> None:
     join_cmd.add_argument("--json", action="store_true", help="Print JSON output.")
 
 
+def _add_provider_pool_parser(commands: argparse._SubParsersAction) -> None:
+    pool = commands.add_parser(
+        "provider-pool",
+        allow_abbrev=False,
+        help="Manage multi-account OAuth login pools for CLI runtimes (agy, claude-code, codex, grok).",
+    )
+    sub = pool.add_subparsers(dest="pool_command", required=True)
+
+    list_cmd = sub.add_parser("list", allow_abbrev=False, help="List pooled login accounts and quota status.")
+    list_cmd.add_argument("--provider", help="Filter by provider ID (e.g. prov-agy-login).")
+    list_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(list_cmd)
+
+    import_cmd = sub.add_parser("import-host", allow_abbrev=False, help="Import the host machine's active login.")
+    import_cmd.add_argument("--provider", required=True, help="OAuth provider ID (e.g. prov-agy-login).")
+    import_cmd.add_argument("--label", help="Display label for the account.")
+    import_cmd.add_argument("--priority", type=int, default=100, help="Selection priority (lower runs first).")
+    import_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(import_cmd)
+
+    login_cmd = sub.add_parser(
+        "login",
+        allow_abbrev=False,
+        help="Sign in an additional account in an isolated temp home without touching host Keychain.",
+    )
+    login_cmd.add_argument("--provider", required=True, help="OAuth provider ID (e.g. prov-agy-login).")
+    login_cmd.add_argument("--label", help="Display label for the account.")
+    login_cmd.add_argument("--priority", type=int, default=100, help="Selection priority (lower runs first).")
+    login_cmd.add_argument("--no-browser", action="store_true", help="Pass --no-browser when supported (agy).")
+    login_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(login_cmd)
+
+    poll_cmd = sub.add_parser("poll", allow_abbrev=False, help="Poll real-time quota windows for pooled accounts.")
+    poll_cmd.add_argument("--provider", help="Filter by provider ID.")
+    poll_cmd.add_argument("--account", help="Poll one account ID.")
+    poll_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(poll_cmd)
+
+    update_cmd = sub.add_parser("update", allow_abbrev=False, help="Update a pooled account's label, priority or status.")
+    update_cmd.add_argument("account_id", help="Pooled account ID.")
+    update_cmd.add_argument("--label", help="New display label.")
+    update_cmd.add_argument("--priority", type=int, help="New priority (lower runs first).")
+    update_cmd.add_argument("--status", choices=("active", "paused"), help="New status.")
+    update_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(update_cmd)
+
+    clear_cmd = sub.add_parser("clear-cooldown", allow_abbrev=False, help="Clear rate-limit cooldowns for an account.")
+    clear_cmd.add_argument("account_id", help="Pooled account ID.")
+    clear_cmd.add_argument("--quota-group", choices=("all", "gemini", "3p"), help="Optional single quota group.")
+    clear_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(clear_cmd)
+
+    remove_cmd = sub.add_parser("remove", allow_abbrev=False, help="Remove a pooled account and wipe its credentials.")
+    remove_cmd.add_argument("account_id", help="Pooled account ID.")
+    remove_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+    _add_location_flags(remove_cmd)
+
+
 def _add_service_parser(commands: argparse._SubParsersAction) -> None:
     service = commands.add_parser(
         "service",
@@ -755,6 +821,10 @@ def main(argv: list[str] | None = None) -> int:
         from .relay import cli_commands as relay_commands
 
         return relay_commands.run(args)
+    if args.command == "provider-pool":
+        from .agents import pool_cli
+
+        return pool_cli.run(args)
     if args.command == "msgflow":
         from .agents import msgflow_commands
 

@@ -6613,6 +6613,14 @@ class PlannerAgent:
             library = await self._ops.library_with_server(library, self._runtime_root, self._token)
             self._token_files.add(library.mcp_config)
         agent_settings = await self._load_agent_settings(plan)
+        override = getattr(self, "_pool_account_override", None)
+        if (
+            override is not None
+            and agent_settings.error is None
+            and override.provider_id == agent_settings.profile.provider.id
+            and agent_settings.pool_account is not None
+        ):
+            agent_settings = replace(agent_settings, pool_account=override)
         if agent_settings.error is None:
             from ..mode_selection import ChoiceSource, OutsideModelMode, check_choice, source_for
 
@@ -6917,6 +6925,39 @@ class PlannerAgent:
             if retried:
                 raise PlannerTurnError(detail, failure=failures.Failure(failures.FailureCause.CONTEXT)) from None
             return await self._run_turn(message, retried=True)
+        except PlannerTurnError as exc:
+            pool_acct = getattr(launch, "pool_account", None)
+            if (
+                not retried
+                and pool_acct is not None
+                and exc.failure is not None
+                and exc.failure.cause in (failures.FailureCause.RATE_LIMIT, failures.FailureCause.LOGIN)
+            ):
+                from .. import account_pool
+
+                next_acct = await account_pool.handle_account_failure_and_next(
+                    pool_acct,
+                    exc.failure,
+                    model=launch.model,
+                    exclude=(pool_acct.account_id,),
+                    resets_at=exc.failure.resets_at,
+                    runtime_root=self._runtime_root,
+                )
+                if next_acct is not None:
+                    if gate_notes:
+                        self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+                    await self._activity(
+                        "phase",
+                        f"Provider account failover: {pool_acct.label} → {next_acct.label} "
+                        f"({next_acct.quota_group} {exc.failure.cause.value})",
+                        category=db_activity.ActivityCategory.PROGRESS,
+                    )
+                    self._pool_account_override = next_acct
+                    await self._claude.stop()
+                    return await self._run_turn(message, retried=True)
+            if gate_notes:
+                self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]
+            raise
         except BaseException:
             if gate_notes:
                 self._gate_side_run_notes = [*gate_notes, *self._gate_side_run_notes][-5:]

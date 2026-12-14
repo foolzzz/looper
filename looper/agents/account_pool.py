@@ -1,0 +1,1180 @@
+"""Provider Multi-Account Login Pool (Phase E1): file-isolated credential vault,
+non-destructive host import, per-runtime staging, CAS token refresh write-back,
+quota-group selection and thundering-herd-safe intra-pool failover.
+
+Security invariants:
+- Raw OAuth tokens, refresh tokens and API keys are NEVER persisted in PostgreSQL,
+  logged, returned by HTTP APIs, or stored inside git worktrees.
+- Credentials live only under ``<runtime_root>/.local/accounts/<runtime>/<account_id>/``
+  with mode ``0700`` directories and ``0600`` regular files written atomically via
+  ``O_NOFOLLOW`` temporary files + ``os.replace``.
+- When a provider has 0 rows in ``provider_pool_accounts``, selection returns
+  ``None`` and runtimes stay byte-identical on the host's single runtime login.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from ..db import profile_registry as db_registry
+from ..db import provider_pool as db_pool
+from .failures import Failure, FailureCause
+from .runtimes import instructions
+
+logger = logging.getLogger(__name__)
+
+ACCOUNTS_SUBDIR = Path(".local") / "accounts"
+SUPPORTED_RUNTIMES = frozenset({"agy", "claude-code", "codex", "grok"})
+
+AGY_LEGACY_TOKEN_FILE = "antigravity-oauth-token"
+AGY_UNIFIED_TOKEN_FILE = "antigravity-oauth-token-unified"
+AGY_UNIFIED_SESSION_FILE = "antigravity-oauth-token-unified-session"
+AGY_DESKTOP_UNIFIED_SESSION_FILE = "antigravity-unified-session"
+AGY_INSTALLATION_ID_FILE = "installation_id"
+AGY_LOGIN_ARTIFACTS = frozenset({
+    AGY_LEGACY_TOKEN_FILE,
+    AGY_UNIFIED_TOKEN_FILE,
+    AGY_UNIFIED_SESSION_FILE,
+})
+AGY_TEMP_RE = re.compile(r"^antigravity-oauth-token(?:-unified(?:-session)?)?\..+\.tmp$")
+
+CLAUDE_CREDENTIALS_FILE = ".credentials.json"
+CODEX_CREDENTIALS_FILE = "auth.json"
+GROK_CREDENTIALS_FILE = "auth.json"
+
+MAX_CREDENTIAL_BYTES = 64 * 1024
+MAX_INSTALLATION_ID_BYTES = 4096
+MAX_POOL_HOPS = 3
+FRESH_WINDOW_MAX_AGE = timedelta(minutes=20)
+BACKOFF_MINUTES = (5, 10, 20, 40, 60)
+
+_GEMINI_MODEL_RE = re.compile(r"^(?:google/)?(?:gemini|gemma)-|^tab_", re.IGNORECASE)
+_THIRD_PARTY_MODEL_RE = re.compile(r"^(?:anthropic/|openai/)?(?:claude-|gpt-|o[134](?:-|$))", re.IGNORECASE)
+_ACCOUNT_ID_RE = re.compile(r"^acct_[0-9a-f]{12,32}$")
+_HEX_RE = re.compile(r"^(?:[0-9a-f]{2})+$", re.IGNORECASE)
+
+_KEYCHAIN_UNLOCK_JXA = (
+    'ObjC.import("Security");'
+    "function run(argv) {"
+    "  var status = Ref();"
+    "  var err = $.SecKeychainGetStatus(null, status);"
+    '  if (err !== 0) return "error";'
+    '  return (status[0] & 1) ? "unlocked" : "locked";'
+    "}"
+)
+
+# Per-(provider_id, account_id, quota_group) locks prevent concurrent 429s from
+# triggering cascading skips across multiple healthy backup accounts.
+_failover_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+_refresh_locks: dict[str, asyncio.Lock] = {}
+
+
+class AccountPoolError(ValueError):
+    """Safe, credential-free error raised for pool configuration or import failures."""
+
+
+@dataclass(frozen=True)
+class PoolAccountSelection:
+    """Resolved pooled OAuth account attached to a Launch for one attempt."""
+
+    account_id: str
+    provider_id: str
+    runtime_type: str
+    label: str
+    auth_slot: str
+    storage_relpath: str
+    quota_group: str = "all"
+
+    def account_dir(self, runtime_root: Path | None = None) -> Path:
+        root = runtime_root if runtime_root is not None else instructions.runtime_root()
+        return resolve_account_dir(root, self.storage_relpath)
+
+
+@dataclass(frozen=True)
+class ParsedAgyCredential:
+    """Parsed structure of an Agy OAuth token file or Keychain entry."""
+
+    raw_json: str
+    auth_slot: str  # "legacy" | "unified"
+    auth_method: str
+    access_token: str
+    refresh_token: str | None
+    expiry: datetime | None
+    email_hint: str
+    subject_hash: str
+
+
+def _failover_lock(provider_id: str, account_id: str, quota_group: str) -> asyncio.Lock:
+    key = (provider_id, account_id, quota_group)
+    lock = _failover_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _failover_locks[key] = lock
+    return lock
+
+
+def _refresh_lock(account_id: str) -> asyncio.Lock:
+    lock = _refresh_locks.get(account_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _refresh_locks[account_id] = lock
+    return lock
+
+
+def reset_locks() -> None:
+    """Clear in-process locks (tests only)."""
+    _failover_locks.clear()
+    _refresh_locks.clear()
+
+
+def quota_group_for_model(runtime_type: str, model: str | None) -> str:
+    """Map a runtime + model id to its shared quota group (``gemini``, ``3p`` or ``all``)."""
+    if runtime_type != "agy":
+        return "all"
+    cleaned = (model or "").strip()
+    if not cleaned:
+        return "all"
+    if _GEMINI_MODEL_RE.match(cleaned):
+        return "gemini"
+    if _THIRD_PARTY_MODEL_RE.match(cleaned):
+        return "3p"
+    return "all"
+
+
+def agy_token_filename(auth_slot: str) -> str:
+    return AGY_UNIFIED_TOKEN_FILE if auth_slot == "unified" else AGY_LEGACY_TOKEN_FILE
+
+
+def accounts_root(runtime_root: Path | None = None) -> Path:
+    root = (runtime_root if runtime_root is not None else instructions.runtime_root()).absolute()
+    return root / ACCOUNTS_SUBDIR
+
+
+def resolve_account_dir(runtime_root: Path, storage_relpath: str) -> Path:
+    """Resolve and verify ``storage_relpath`` stays strictly inside ``<runtime_root>/.local/accounts``."""
+    if not isinstance(storage_relpath, str) or not storage_relpath.strip():
+        raise AccountPoolError("invalid account storage path")
+    rel = Path(storage_relpath)
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) != 2:
+        raise AccountPoolError("account storage path must be <runtime>/<account_id>")
+    runtime_part, acct_part = rel.parts
+    if runtime_part not in SUPPORTED_RUNTIMES or not _ACCOUNT_ID_RE.fullmatch(acct_part):
+        raise AccountPoolError("account storage path contains invalid segments")
+    base = accounts_root(runtime_root)
+    resolved_base = Path(os.path.realpath(base))
+    candidate = base / runtime_part / acct_part
+    resolved_candidate = Path(os.path.realpath(candidate))
+    if resolved_base not in resolved_candidate.parents:
+        raise AccountPoolError("account storage path escapes vault root")
+    return candidate
+
+
+def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise AccountPoolError("refusing symlinked credential directory")
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def _atomic_write_private(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` (0o600) via an ``O_NOFOLLOW`` temp file + ``os.replace``."""
+    _ensure_private_dir(path.parent)
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    tmp = path.parent / f".{path.name}.{os.getpid()}-{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_bounded_regular(path: Path, max_bytes: int = MAX_CREDENTIAL_BYTES) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not os.path.isfile(path) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        raw = os.read(fd, max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return None
+        return raw
+    finally:
+        os.close(fd)
+
+
+# --- Credential decoding & parsing ---
+
+
+def decode_keyring_value(raw: str) -> str:
+    """Decode Go keyring encodings (``go-keyring-base64:`` / ``go-keyring-encoded:``)."""
+    if len(raw.encode("utf-8", errors="ignore")) > MAX_CREDENTIAL_BYTES:
+        raise AccountPoolError("credential exceeds maximum allowed size")
+    trimmed = raw.strip()
+    if trimmed.startswith("go-keyring-base64:"):
+        encoded = trimmed[len("go-keyring-base64:"):]
+        if not encoded:
+            raise AccountPoolError("empty base64 credential")
+        try:
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        except Exception as exc:
+            raise AccountPoolError("invalid base64 keyring credential") from exc
+        return decoded
+    if trimmed.startswith("go-keyring-encoded:"):
+        encoded = trimmed[len("go-keyring-encoded:"):]
+        if not _HEX_RE.fullmatch(encoded):
+            raise AccountPoolError("invalid hex keyring credential")
+        try:
+            return bytes.fromhex(encoded).decode("utf-8")
+        except Exception as exc:
+            raise AccountPoolError("invalid hex UTF-8 keyring credential") from exc
+    return trimmed
+
+
+def _parse_iso_expiry(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.startswith("0001-01-01"):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _decode_jwt_claims(token: Any) -> dict[str, Any]:
+    if not isinstance(token, str):
+        return {}
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return {}
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8")
+        data = json.loads(decoded)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parse_agy_credential(raw_text: str) -> ParsedAgyCredential:
+    """Validate and extract non-secret metadata from an Agy OAuth credential JSON."""
+    decoded = decode_keyring_value(raw_text)
+    if len(decoded.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
+        raise AccountPoolError("agy credential exceeds 64 KiB limit")
+    try:
+        payload = json.loads(decoded)
+    except ValueError as exc:
+        raise AccountPoolError("agy credential is not valid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise AccountPoolError("agy credential must be a JSON object")
+
+    legacy_flat = (
+        "token" not in payload
+        and "auth_method" not in payload
+        and payload.get("unified") is not True
+    )
+    token_obj = payload if legacy_flat else payload.get("token")
+    if not isinstance(token_obj, Mapping):
+        raise AccountPoolError("agy credential is missing token object")
+    access_token = token_obj.get("access_token")
+    if not isinstance(access_token, str) or not access_token.strip():
+        raise AccountPoolError("agy credential is missing access_token")
+    refresh_raw = token_obj.get("refresh_token")
+    refresh_token = refresh_raw.strip() if isinstance(refresh_raw, str) and refresh_raw.strip() else None
+    auth_method = payload.get("auth_method") if isinstance(payload.get("auth_method"), str) else ""
+    unified = payload.get("unified") is True
+    auth_slot = "unified" if unified else "legacy"
+    expiry = _parse_iso_expiry(token_obj.get("expiry"))
+
+    id_token = payload.get("id_token") or token_obj.get("id_token")
+    claims = _decode_jwt_claims(id_token)
+    email = ""
+    if isinstance(claims.get("email"), str) and "@" in claims["email"]:
+        email = claims["email"].strip()[:320]
+    else:
+        raw_email = payload.get("id_token_email") or token_obj.get("id_token_email")
+        if isinstance(raw_email, str) and "@" in raw_email:
+            email = raw_email.strip()[:320]
+
+    sub = claims.get("sub") if isinstance(claims.get("sub"), str) and claims.get("sub").strip() else ""
+    if sub:
+        subject_hash = _sha256_hex(f"agy:google:{sub}")
+    elif refresh_token:
+        subject_hash = _sha256_hex(f"agy:refresh:{auth_method}:{refresh_token}")
+    else:
+        subject_hash = _sha256_hex(f"agy:access:{access_token}")
+
+    return ParsedAgyCredential(
+        raw_json=decoded,
+        auth_slot=auth_slot,
+        auth_method=auth_method,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expiry=expiry,
+        email_hint=email,
+        subject_hash=subject_hash,
+    )
+
+
+def _parse_claude_credential(raw_text: str) -> tuple[str, str, str]:
+    """Validate Claude ``.credentials.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+    if len(raw_text.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
+        raise AccountPoolError("claude credential exceeds 64 KiB limit")
+    try:
+        payload = json.loads(raw_text)
+    except ValueError as exc:
+        raise AccountPoolError("claude credential is not valid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise AccountPoolError("claude credential must be a JSON object")
+    oauth = payload.get("claudeAiOauth")
+    if not isinstance(oauth, Mapping) or not isinstance(oauth.get("accessToken"), str) or not oauth["accessToken"].strip():
+        raise AccountPoolError("claude credential is missing claudeAiOauth.accessToken")
+    email = ""
+    for candidate in (oauth.get("email"), payload.get("email")):
+        if isinstance(candidate, str) and "@" in candidate:
+            email = candidate.strip()[:320]
+            break
+    grant = oauth.get("refreshToken") or oauth.get("accessToken")
+    subject_hash = _sha256_hex(f"claude:{grant}")
+    return raw_text, email, subject_hash
+
+
+def _parse_codex_family_credential(runtime_type: str, raw_text: str) -> tuple[str, str, str]:
+    """Validate Codex/Grok ``auth.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+    if len(raw_text.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
+        raise AccountPoolError(f"{runtime_type} credential exceeds 64 KiB limit")
+    try:
+        payload = json.loads(raw_text)
+    except ValueError as exc:
+        raise AccountPoolError(f"{runtime_type} credential is not valid JSON") from exc
+    if not isinstance(payload, Mapping):
+        raise AccountPoolError(f"{runtime_type} credential must be a JSON object")
+    tokens = payload.get("tokens")
+    token_map = tokens if isinstance(tokens, Mapping) else payload
+    access = token_map.get("access_token") or payload.get("OPENAI_API_KEY")
+    if not isinstance(access, str) or not access.strip():
+        raise AccountPoolError(f"{runtime_type} auth.json is missing access_token")
+    claims = _decode_jwt_claims(token_map.get("id_token"))
+    email = claims.get("email", "") if isinstance(claims.get("email"), str) else ""
+    account_id = token_map.get("account_id") if isinstance(token_map.get("account_id"), str) else ""
+    refresh = token_map.get("refresh_token") if isinstance(token_map.get("refresh_token"), str) else ""
+    key_material = account_id or claims.get("sub") or refresh or access
+    subject_hash = _sha256_hex(f"{runtime_type}:{key_material}")
+    return raw_text, email[:320], subject_hash
+
+
+# --- Host credential readers (read-only, non-hanging) ---
+
+
+def _macos_keychain_unlocked() -> bool:
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", _KEYCHAIN_UNLOCK_JXA],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0 and proc.stdout.strip() == "unlocked"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_macos_keychain_password(service: str, account: str | None = None) -> str | None:
+    if sys.platform != "darwin":
+        return None
+    check_cmd = ["/usr/bin/security", "find-generic-password", "-s", service]
+    if account:
+        check_cmd.extend(["-a", account])
+    try:
+        probe = subprocess.run(
+            check_cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if probe.returncode != 0:
+        return None
+    if not _macos_keychain_unlocked():
+        raise AccountPoolError("macOS Login Keychain is locked; unlock it before importing the host login")
+    read_cmd = [*check_cmd, "-w"]
+    try:
+        secret = subprocess.run(
+            read_cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AccountPoolError("macOS Keychain read timed out; approve Keychain access or import via CLI") from exc
+    except OSError as exc:
+        raise AccountPoolError("could not access macOS Keychain") from exc
+    if secret.returncode != 0 or not secret.stdout.strip():
+        return None
+    return secret.stdout.strip()
+
+
+def _read_host_agy_credential(operator_home: Path) -> tuple[ParsedAgyCredential, bytes, str]:
+    """Read the host machine's currently active Agy OAuth login without mutating it."""
+    gemini_dir = operator_home / ".gemini"
+    cli_dir = gemini_dir / "antigravity-cli"
+    desktop_unified = (gemini_dir / AGY_DESKTOP_UNIFIED_SESSION_FILE).exists()
+    file_unified = (cli_dir / AGY_UNIFIED_SESSION_FILE).exists()
+    slot_order = ("unified", "legacy") if (desktop_unified or file_unified) else ("legacy", "unified")
+
+    install_bytes = _read_bounded_regular(cli_dir / AGY_INSTALLATION_ID_FILE, MAX_INSTALLATION_ID_BYTES)
+    if not install_bytes:
+        install_bytes = (str(uuid.uuid4()) + "\n").encode("utf-8")
+
+    # 1. File-mode token takes precedence when present as a regular file for the active slot.
+    for slot in slot_order:
+        file_path = cli_dir / agy_token_filename(slot)
+        raw_bytes = _read_bounded_regular(file_path, MAX_CREDENTIAL_BYTES)
+        if raw_bytes:
+            parsed = parse_agy_credential(raw_bytes.decode("utf-8"))
+            return parsed, install_bytes, f"file:{slot}"
+
+    # 2. macOS Login Keychain (service="gemini", account="antigravity[-unified]").
+    if sys.platform == "darwin":
+        for slot in slot_order:
+            acct = "antigravity-unified" if slot == "unified" else "antigravity"
+            raw = _read_macos_keychain_password("gemini", acct)
+            if raw:
+                parsed = parse_agy_credential(raw)
+                return parsed, install_bytes, f"keychain:{slot}"
+
+    raise AccountPoolError(
+        "no host Agy OAuth login found; run `agy login` or `looper provider-pool login --provider prov-agy-login`"
+    )
+
+
+def _read_host_claude_credential(operator_home: Path) -> tuple[str, str, str, str]:
+    cred_path = operator_home / ".claude" / CLAUDE_CREDENTIALS_FILE
+    raw_bytes = _read_bounded_regular(cred_path, MAX_CREDENTIAL_BYTES)
+    if raw_bytes:
+        canonical, email, subject_hash = _parse_claude_credential(raw_bytes.decode("utf-8"))
+        return canonical, email, subject_hash, "file"
+    if sys.platform == "darwin":
+        raw = _read_macos_keychain_password("Claude Code-credentials")
+        if raw:
+            canonical, email, subject_hash = _parse_claude_credential(raw)
+            return canonical, email, subject_hash, "keychain"
+    raise AccountPoolError("no host Claude Code OAuth credentials found")
+
+
+def _read_host_codex_family_credential(runtime_type: str) -> tuple[str, str, str, str]:
+    if runtime_type == "codex":
+        from .runtimes import codex_login
+
+        target = codex_login.login_file()
+    else:
+        from .runtimes import grok_login
+
+        target = grok_login.login_file()
+    raw_bytes = _read_bounded_regular(target, MAX_CREDENTIAL_BYTES)
+    if not raw_bytes:
+        raise AccountPoolError(f"no host {runtime_type} auth.json found")
+    canonical, email, subject_hash = _parse_codex_family_credential(runtime_type, raw_bytes.decode("utf-8"))
+    return canonical, email, subject_hash, "file"
+
+
+# --- Per-run staging & CAS token refresh write-back (Agy) ---
+
+
+def stage_agy_gemini_dir(gemini_dir: Path, account_dir: Path, auth_slot: str) -> None:
+    """Atomically copy (never symlink) the pooled Agy account token into ``<gemini_dir>/antigravity-cli/``."""
+    cli_dir = gemini_dir / "antigravity-cli"
+    if cli_dir.is_symlink() or (cli_dir.exists() and not cli_dir.is_dir()):
+        cli_dir.unlink()
+    _ensure_private_dir(cli_dir)
+
+    # Sweep any stale temp or opposite-slot artifacts/symlinks first.
+    token_name = agy_token_filename(auth_slot)
+    src_token = account_dir / token_name
+    token_bytes = _read_bounded_regular(src_token, MAX_CREDENTIAL_BYTES)
+    if not token_bytes:
+        raise AccountPoolError(f"pooled Agy credential file is missing for slot {auth_slot}")
+
+    for existing in list(cli_dir.iterdir()):
+        if existing.name in AGY_LOGIN_ARTIFACTS or AGY_TEMP_RE.match(existing.name):
+            if existing.name != token_name:
+                if existing.is_dir() and not existing.is_symlink():
+                    shutil.rmtree(existing, ignore_errors=True)
+                else:
+                    existing.unlink(missing_ok=True)
+        elif existing.name == token_name and existing.is_symlink():
+            existing.unlink(missing_ok=True)
+
+    _atomic_write_private(cli_dir / token_name, token_bytes)
+
+    flag_path = cli_dir / AGY_UNIFIED_SESSION_FILE
+    if auth_slot == "unified":
+        _atomic_write_private(flag_path, b"")
+    elif flag_path.exists() or flag_path.is_symlink():
+        flag_path.unlink(missing_ok=True)
+
+    install_bytes = _read_bounded_regular(account_dir / AGY_INSTALLATION_ID_FILE, MAX_INSTALLATION_ID_BYTES)
+    if install_bytes:
+        _atomic_write_private(cli_dir / AGY_INSTALLATION_ID_FILE, install_bytes)
+
+
+def _should_accept_refreshed_agy(current: ParsedAgyCredential, candidate: ParsedAgyCredential) -> bool:
+    if candidate.raw_json == current.raw_json:
+        return False
+    if candidate.auth_slot != current.auth_slot or candidate.auth_method != current.auth_method:
+        return False
+    if current.refresh_token and candidate.refresh_token != current.refresh_token:
+        return False
+    if current.subject_hash and candidate.subject_hash and candidate.subject_hash != current.subject_hash:
+        return False
+    if current.expiry is not None and candidate.expiry is not None and candidate.expiry < current.expiry:
+        return False
+    return candidate.access_token != current.access_token or (
+        candidate.expiry is not None and (current.expiry is None or candidate.expiry > current.expiry)
+    )
+
+
+async def sync_refreshed_agy_token(
+    gemini_dir: Path,
+    account_id: str,
+    *,
+    auth_slot: str,
+    storage_relpath: str,
+    runtime_root: Path | None = None,
+) -> bool:
+    """CAS-write a refreshed Agy OAuth token from a run/probe dir back to the account vault."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    async with _refresh_lock(account_id):
+        def _sync() -> bool:
+            account_dir = resolve_account_dir(root, storage_relpath)
+            token_name = agy_token_filename(auth_slot)
+            staged_bytes = _read_bounded_regular(gemini_dir / "antigravity-cli" / token_name, MAX_CREDENTIAL_BYTES)
+            vault_bytes = _read_bounded_regular(account_dir / token_name, MAX_CREDENTIAL_BYTES)
+            if not staged_bytes or not vault_bytes:
+                return False
+            try:
+                current = parse_agy_credential(vault_bytes.decode("utf-8"))
+                candidate = parse_agy_credential(staged_bytes.decode("utf-8"))
+            except (AccountPoolError, UnicodeDecodeError):
+                return False
+            if not _should_accept_refreshed_agy(current, candidate):
+                return False
+            _atomic_write_private(account_dir / token_name, staged_bytes)
+            return True
+
+        return await asyncio.to_thread(_sync)
+
+
+# --- Account enrollment & management ---
+
+
+async def _resolve_oauth_provider(provider_id: str) -> tuple[dict[str, Any], str]:
+    provider = await db_registry.get_provider(provider_id)
+    if provider is None:
+        raise AccountPoolError(f"provider {provider_id!r} not found")
+    if provider.get("auth") != "oauth":
+        raise AccountPoolError(f"provider {provider_id!r} is not an OAuth provider")
+    runtime_type = provider.get("oauth_runtime_type") or ""
+    if runtime_type not in SUPPORTED_RUNTIMES:
+        raise AccountPoolError(f"runtime {runtime_type!r} does not support login pooling")
+    return provider, runtime_type
+
+
+async def _upsert_account_vault(
+    *,
+    provider_id: str,
+    runtime_type: str,
+    label: str,
+    priority: int,
+    auth_slot: str,
+    email_hint: str,
+    subject_hash: str,
+    files: Mapping[str, bytes],
+    runtime_root: Path,
+) -> dict[str, Any]:
+    existing = await db_pool.find_by_subject(provider_id, subject_hash) if subject_hash else None
+    if existing is not None:
+        account_id = existing["account_id"]
+        storage_relpath = existing["storage_relpath"]
+        account_dir = resolve_account_dir(runtime_root, storage_relpath)
+        for name, data in files.items():
+            await asyncio.to_thread(_atomic_write_private, account_dir / name, data)
+        updated = await db_pool.update_account(
+            account_id,
+            label=label or existing["label"],
+            priority=priority,
+            status="active",
+            email_hint=email_hint or existing["email_hint"],
+            auth_slot=auth_slot,
+            last_error="",
+        )
+        assert updated is not None
+        return updated
+
+    account_id = f"acct_{uuid.uuid4().hex[:12]}"
+    storage_relpath = f"{runtime_type}/{account_id}"
+    account_dir = resolve_account_dir(runtime_root, storage_relpath)
+    await asyncio.to_thread(_ensure_private_dir, account_dir)
+    for name, data in files.items():
+        await asyncio.to_thread(_atomic_write_private, account_dir / name, data)
+
+    effective_label = label.strip() if label and label.strip() else (email_hint or f"{runtime_type}-{account_id[-6:]}")
+    return await db_pool.insert_account(
+        account_id=account_id,
+        provider_id=provider_id,
+        runtime_type=runtime_type,
+        label=effective_label[:120],
+        storage_relpath=storage_relpath,
+        email_hint=email_hint,
+        subject_hash=subject_hash,
+        auth_slot=auth_slot,
+        status="active",
+        priority=priority,
+    )
+
+
+async def import_host_credential(
+    provider_id: str,
+    *,
+    label: str | None = None,
+    priority: int = 100,
+    runtime_root: Path | None = None,
+    operator_home: Path | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Import the host machine's currently signed-in OAuth credential into the pool."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    home = operator_home if operator_home is not None else Path.home()
+    _, runtime_type = await _resolve_oauth_provider(provider_id)
+
+    if runtime_type == "agy":
+        parsed, install_bytes, source = await asyncio.to_thread(_read_host_agy_credential, home)
+        files = {
+            agy_token_filename(parsed.auth_slot): parsed.raw_json.encode("utf-8"),
+            AGY_INSTALLATION_ID_FILE: install_bytes,
+        }
+        if parsed.auth_slot == "unified":
+            files[AGY_UNIFIED_SESSION_FILE] = b""
+        row = await _upsert_account_vault(
+            provider_id=provider_id,
+            runtime_type=runtime_type,
+            label=(label or "").strip() or parsed.email_hint or "Agy host login",
+            priority=priority,
+            auth_slot=parsed.auth_slot,
+            email_hint=parsed.email_hint,
+            subject_hash=parsed.subject_hash,
+            files=files,
+            runtime_root=root,
+        )
+        return row, source
+
+    if runtime_type == "claude-code":
+        canonical, email, subject_hash, source = await asyncio.to_thread(_read_host_claude_credential, home)
+        row = await _upsert_account_vault(
+            provider_id=provider_id,
+            runtime_type=runtime_type,
+            label=(label or "").strip() or email or "Claude host login",
+            priority=priority,
+            auth_slot="default",
+            email_hint=email,
+            subject_hash=subject_hash,
+            files={CLAUDE_CREDENTIALS_FILE: canonical.encode("utf-8")},
+            runtime_root=root,
+        )
+        return row, source
+
+    canonical, email, subject_hash, source = await asyncio.to_thread(
+        _read_host_codex_family_credential, runtime_type
+    )
+    filename = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+    row = await _upsert_account_vault(
+        provider_id=provider_id,
+        runtime_type=runtime_type,
+        label=(label or "").strip() or email or f"{runtime_type} host login",
+        priority=priority,
+        auth_slot="default",
+        email_hint=email,
+        subject_hash=subject_hash,
+        files={filename: canonical.encode("utf-8")},
+        runtime_root=root,
+    )
+    return row, source
+
+
+async def import_raw_credential(
+    provider_id: str,
+    credential_json: str,
+    *,
+    label: str,
+    priority: int = 100,
+    runtime_root: Path | None = None,
+    operator_home: Path | None = None,
+) -> dict[str, Any]:
+    """Enroll a pooled account from an explicit ``writeOnly`` credential JSON string."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    home = operator_home if operator_home is not None else Path.home()
+    _, runtime_type = await _resolve_oauth_provider(provider_id)
+
+    if runtime_type == "agy":
+        parsed = parse_agy_credential(credential_json)
+        install_bytes = _read_bounded_regular(
+            home / ".gemini" / "antigravity-cli" / AGY_INSTALLATION_ID_FILE, MAX_INSTALLATION_ID_BYTES
+        ) or (str(uuid.uuid4()) + "\n").encode("utf-8")
+        files = {
+            agy_token_filename(parsed.auth_slot): parsed.raw_json.encode("utf-8"),
+            AGY_INSTALLATION_ID_FILE: install_bytes,
+        }
+        if parsed.auth_slot == "unified":
+            files[AGY_UNIFIED_SESSION_FILE] = b""
+        return await _upsert_account_vault(
+            provider_id=provider_id,
+            runtime_type=runtime_type,
+            label=label,
+            priority=priority,
+            auth_slot=parsed.auth_slot,
+            email_hint=parsed.email_hint,
+            subject_hash=parsed.subject_hash,
+            files=files,
+            runtime_root=root,
+        )
+
+    if runtime_type == "claude-code":
+        canonical, email, subject_hash = _parse_claude_credential(credential_json)
+        return await _upsert_account_vault(
+            provider_id=provider_id,
+            runtime_type=runtime_type,
+            label=label,
+            priority=priority,
+            auth_slot="default",
+            email_hint=email,
+            subject_hash=subject_hash,
+            files={CLAUDE_CREDENTIALS_FILE: canonical.encode("utf-8")},
+            runtime_root=root,
+        )
+
+    canonical, email, subject_hash = _parse_codex_family_credential(runtime_type, credential_json)
+    filename = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+    return await _upsert_account_vault(
+        provider_id=provider_id,
+        runtime_type=runtime_type,
+        label=label,
+        priority=priority,
+        auth_slot="default",
+        email_hint=email,
+        subject_hash=subject_hash,
+        files={filename: canonical.encode("utf-8")},
+        runtime_root=root,
+    )
+
+
+async def remove_account(account_id: str, *, runtime_root: Path | None = None) -> dict[str, Any]:
+    """Delete a pooled account row and wipe its private credential directory."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    deleted = await db_pool.delete_account(account_id)
+    if deleted is None:
+        raise AccountPoolError(f"pool account {account_id!r} not found")
+    try:
+        account_dir = resolve_account_dir(root, deleted["storage_relpath"])
+        await asyncio.to_thread(shutil.rmtree, account_dir, True)
+    except AccountPoolError:
+        pass
+    return deleted
+
+
+def run_isolated_cli_login(
+    runtime_type: str,
+    *,
+    executable: str | None = None,
+    no_browser: bool = False,
+) -> tuple[str, bytes | None]:
+    """Run the vendor CLI's login flow in an isolated temp dir without touching host Keychain.
+
+    Returns ``(credential_json, optional_installation_id_bytes)``.
+    """
+    if runtime_type not in SUPPORTED_RUNTIMES:
+        raise AccountPoolError(f"isolated login is unsupported for runtime {runtime_type!r}")
+    with tempfile.TemporaryDirectory(prefix=f"looper-pool-login-{runtime_type}-") as td:
+        tmp = Path(td)
+        os.chmod(tmp, 0o700)
+        if runtime_type == "agy":
+            from .runtimes import agy
+
+            exe = executable or agy.DEFAULT_EXECUTABLE
+            cli_dir = tmp / ".gemini" / "antigravity-cli"
+            _ensure_private_dir(cli_dir)
+            host_install = _read_bounded_regular(
+                Path.home() / ".gemini" / "antigravity-cli" / AGY_INSTALLATION_ID_FILE,
+                MAX_INSTALLATION_ID_BYTES,
+            ) or (str(uuid.uuid4()) + "\n").encode("utf-8")
+            _atomic_write_private(cli_dir / AGY_INSTALLATION_ID_FILE, host_install)
+            env = {
+                **os.environ,
+                "HOME": str(tmp),
+                "USERPROFILE": str(tmp),
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            }
+            cmd = [exe, "login", *(["--no-browser"] if no_browser else [])]
+            proc = subprocess.run(cmd, env=env, cwd=str(tmp), check=False)
+            if proc.returncode != 0:
+                raise AccountPoolError(f"`agy login` exited with status {proc.returncode}")
+            unified_flag = (cli_dir / AGY_UNIFIED_SESSION_FILE).exists()
+            order = (AGY_UNIFIED_TOKEN_FILE, AGY_LEGACY_TOKEN_FILE) if unified_flag else (AGY_LEGACY_TOKEN_FILE, AGY_UNIFIED_TOKEN_FILE)
+            for fname in order:
+                raw = _read_bounded_regular(cli_dir / fname, MAX_CREDENTIAL_BYTES)
+                if raw:
+                    return raw.decode("utf-8"), host_install
+            raise AccountPoolError("agy login finished without creating a token file")
+
+        if runtime_type == "claude-code":
+            exe = executable or "claude"
+            env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp)}
+            proc = subprocess.run([exe, "auth", "login"], env=env, cwd=str(tmp), check=False)
+            if proc.returncode != 0:
+                raise AccountPoolError(f"`claude auth login` exited with status {proc.returncode}")
+            raw = _read_bounded_regular(tmp / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+            if not raw:
+                raise AccountPoolError("claude auth login did not create .credentials.json in isolated dir")
+            return raw.decode("utf-8"), None
+
+        exe = executable or runtime_type
+        env_key = "CODEX_HOME" if runtime_type == "codex" else "GROK_HOME"
+        env = {**os.environ, env_key: str(tmp)}
+        cmd = [exe, "-c", 'cli_auth_credentials_store="file"', "login"]
+        proc = subprocess.run(cmd, env=env, cwd=str(tmp), check=False)
+        if proc.returncode != 0:
+            raise AccountPoolError(f"`{runtime_type} login` exited with status {proc.returncode}")
+        raw = _read_bounded_regular(tmp / "auth.json", MAX_CREDENTIAL_BYTES)
+        if not raw:
+            raise AccountPoolError(f"{runtime_type} login did not create auth.json in isolated home")
+        return raw.decode("utf-8"), None
+
+
+# --- Selection & two-tier failover ---
+
+
+def _is_cooling_down(
+    cooldowns: list[dict[str, Any]], account_id: str, quota_group: str, now: datetime
+) -> bool:
+    for row in cooldowns:
+        if row["account_id"] != account_id:
+            continue
+        until = row.get("cooldown_until")
+        if until is None or until <= now:
+            continue
+        group = row.get("quota_group") or "all"
+        if group == "all" or quota_group == "all" or group == quota_group:
+            return True
+    return False
+
+
+def _window_vetoes_group(
+    windows: list[dict[str, Any]], account_id: str, quota_group: str, now: datetime
+) -> bool:
+    for row in windows:
+        if row["account_id"] != account_id:
+            continue
+        observed_at = row.get("observed_at")
+        if observed_at is None or (now - observed_at) > FRESH_WINDOW_MAX_AGE:
+            continue
+        group = row.get("quota_group") or "all"
+        if group != "all" and quota_group != "all" and group != quota_group:
+            continue
+        resets_at = row.get("resets_at")
+        if resets_at is not None and resets_at <= now:
+            continue
+        utilization = row.get("utilization")
+        if row.get("status") == "rejected" or (utilization is not None and float(utilization) >= 1.0):
+            return True
+    return False
+
+
+async def has_pooled_accounts(provider_id: str) -> bool:
+    try:
+        return await db_pool.count_accounts(provider_id) > 0
+    except Exception:
+        return False
+
+
+async def pool_launch_problem(provider_id: str) -> str | None:
+    """Return a clear error if a provider has pooled accounts and none are active; None otherwise."""
+    try:
+        accounts = await db_pool.list_accounts(provider_id)
+    except Exception:
+        return None
+    if not accounts:
+        return None
+    if any(row["status"] == "active" for row in accounts):
+        return None
+    return (
+        f"all {len(accounts)} pooled login account(s) for provider {provider_id!r} are paused or signed out; "
+        "resume or re-import an account in Settings → LLM Providers → Accounts"
+    )
+
+
+async def select_account_for_launch(
+    provider_id: str,
+    runtime_type: str,
+    model: str | None = None,
+    *,
+    exclude: Collection[str] = (),
+    now: datetime | None = None,
+    touch: bool = True,
+) -> PoolAccountSelection | None:
+    """Pick the best healthy active pooled account for ``provider_id``, or ``None`` if unpooled/exhausted."""
+    if runtime_type not in SUPPORTED_RUNTIMES:
+        return None
+    try:
+        accounts = await db_pool.list_accounts(provider_id)
+    except Exception:
+        logger.debug("could not list pooled accounts for %s", provider_id, exc_info=True)
+        return None
+    if not accounts:
+        return None
+    current_time = now or datetime.now(timezone.utc)
+    quota_group = quota_group_for_model(runtime_type, model)
+    cooldowns = await db_pool.list_cooldowns(provider_id=provider_id)
+    windows = await db_pool.list_windows(provider_id=provider_id)
+    excluded = set(exclude)
+
+    for row in accounts:
+        acct_id = row["account_id"]
+        if acct_id in excluded or row["status"] != "active":
+            continue
+        if _is_cooling_down(cooldowns, acct_id, quota_group, current_time):
+            continue
+        if _window_vetoes_group(windows, acct_id, quota_group, current_time):
+            continue
+        if touch:
+            try:
+                await db_pool.touch_account_used(acct_id, used_at=current_time)
+            except Exception:
+                logger.debug("could not touch last_used_at for %s", acct_id, exc_info=True)
+        return PoolAccountSelection(
+            account_id=acct_id,
+            provider_id=provider_id,
+            runtime_type=row["runtime_type"],
+            label=row["label"],
+            auth_slot=row["auth_slot"],
+            storage_relpath=row["storage_relpath"],
+            quota_group=quota_group,
+        )
+    return None
+
+
+async def earliest_pool_reset(provider_id: str, quota_group: str = "all") -> datetime | None:
+    """Earliest future cooldown reset across active accounts (for logical admission freeze)."""
+    now = datetime.now(timezone.utc)
+    cooldowns = await db_pool.list_cooldowns(provider_id=provider_id)
+    candidates = [
+        row["cooldown_until"]
+        for row in cooldowns
+        if row.get("cooldown_until") is not None
+        and row["cooldown_until"] > now
+        and (row.get("quota_group") in ("all", quota_group) or quota_group == "all")
+    ]
+    return min(candidates) if candidates else None
+
+
+async def handle_account_failure_and_next(
+    selection: PoolAccountSelection,
+    failure: Failure | None,
+    *,
+    model: str | None = None,
+    exclude: Collection[str] = (),
+    resets_at: datetime | None = None,
+    record_id: int | None = None,
+    runtime_root: Path | None = None,
+    now: datetime | None = None,
+) -> PoolAccountSelection | None:
+    """Record a rate-limit cooldown or signed-out state under a per-account lock and select the next backup.
+
+    Concurrent failures on the same ``(provider_id, account_id, quota_group)`` serialize
+    through a single lock so simultaneous 429s do not cascade across multiple healthy accounts.
+    """
+    if failure is None or failure.cause not in (FailureCause.RATE_LIMIT, FailureCause.LOGIN):
+        return None
+    quota_group = selection.quota_group or quota_group_for_model(selection.runtime_type, model)
+    current_time = now or datetime.now(timezone.utc)
+
+    async with _failover_lock(selection.provider_id, selection.account_id, quota_group):
+        if failure.cause is FailureCause.LOGIN:
+            await db_pool.mark_account_status(
+                selection.account_id, "signed_out", last_error="authentication required"
+            )
+        else:
+            existing = await db_pool.get_cooldown(selection.account_id, quota_group)
+            already_cooled = (
+                existing is not None
+                and existing.get("cooldown_until") is not None
+                and existing["cooldown_until"] > current_time
+            )
+            if not already_cooled:
+                # Prefer explicit reset time, else fresh window reset time, else exponential backoff.
+                effective_reset = resets_at
+                if effective_reset is None:
+                    acct_windows = await db_pool.list_windows(account_id=selection.account_id)
+                    future_resets = [
+                        w["resets_at"]
+                        for w in acct_windows
+                        if w.get("resets_at") is not None
+                        and w["resets_at"] > current_time
+                        and (w.get("quota_group") in ("all", quota_group) or quota_group == "all")
+                        and w.get("observed_at") is not None
+                        and (current_time - w["observed_at"]) <= FRESH_WINDOW_MAX_AGE
+                    ]
+                    if future_resets:
+                        effective_reset = min(future_resets)
+                valid_reset = (
+                    effective_reset is not None
+                    and current_time < effective_reset <= current_time + timedelta(days=8)
+                )
+                prior_step = int(existing["backoff_step"]) if existing else 0
+                if valid_reset:
+                    assert effective_reset is not None
+                    until = effective_reset + timedelta(seconds=60)
+                    next_step = 0
+                else:
+                    minutes = BACKOFF_MINUTES[min(prior_step, len(BACKOFF_MINUTES) - 1)]
+                    until = current_time + timedelta(minutes=minutes)
+                    next_step = prior_step + 1
+                await db_pool.upsert_cooldown(
+                    selection.account_id,
+                    quota_group,
+                    reason="rate_limit",
+                    cooldown_until=until,
+                    until_known=valid_reset,
+                    backoff_step=next_step,
+                    record_id=record_id,
+                )
+                try:
+                    from . import pool_quota
+
+                    pool_quota.schedule_poll_account(
+                        selection.account_id,
+                        runtime_root=runtime_root,
+                        record_id=record_id,
+                        force=True,
+                    )
+                except Exception:
+                    logger.debug("could not schedule post-429 quota poll", exc_info=True)
+
+    return await select_account_for_launch(
+        selection.provider_id,
+        selection.runtime_type,
+        model,
+        exclude={*exclude, selection.account_id},
+        now=current_time,
+    )
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.astimezone(timezone.utc).isoformat() if isinstance(value, datetime) else None
+
+
+async def build_account_views(
+    *, provider_id: str | None = None, account_id: str | None = None, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Build credential-free API views of pooled accounts with windows and active cooldowns."""
+    current_time = now or datetime.now(timezone.utc)
+    if account_id is not None:
+        one = await db_pool.get_account(account_id)
+        accounts = [one] if one is not None else []
+    else:
+        accounts = await db_pool.list_accounts(provider_id)
+    if not accounts:
+        return []
+    cooldowns = await db_pool.list_cooldowns(provider_id=provider_id, account_id=account_id)
+    windows = await db_pool.list_windows(provider_id=provider_id, account_id=account_id)
+
+    cooldowns_by_acct: dict[str, list[dict[str, Any]]] = {}
+    for row in cooldowns:
+        if row["cooldown_until"] > current_time:
+            cooldowns_by_acct.setdefault(row["account_id"], []).append({
+                "quota_group": row["quota_group"],
+                "reason": row["reason"],
+                "cooldown_until": _iso(row["cooldown_until"]),
+                "until_known": bool(row["until_known"]),
+                "backoff_step": int(row["backoff_step"]),
+            })
+
+    windows_by_acct: dict[str, list[dict[str, Any]]] = {}
+    for row in windows:
+        windows_by_acct.setdefault(row["account_id"], []).append({
+            "window_name": row["window_name"],
+            "quota_group": row["quota_group"],
+            "status": row["status"],
+            "utilization": row["utilization"],
+            "resets_at": _iso(row["resets_at"]),
+            "window_minutes": row["window_minutes"],
+            "source": row["source"],
+            "observed_at": _iso(row["observed_at"]),
+        })
+
+    views: list[dict[str, Any]] = []
+    for row in accounts:
+        acct_id = row["account_id"]
+        views.append({
+            "account_id": acct_id,
+            "provider_id": row["provider_id"],
+            "runtime_type": row["runtime_type"],
+            "label": row["label"],
+            "email_hint": row["email_hint"],
+            "auth_slot": row["auth_slot"],
+            "status": row["status"],
+            "priority": int(row["priority"]),
+            "last_used_at": _iso(row["last_used_at"]),
+            "last_quota_polled_at": _iso(row["last_quota_polled_at"]),
+            "last_error": row["last_error"],
+            "created_at": _iso(row["created_at"]),
+            "cooldowns": cooldowns_by_acct.get(acct_id, []),
+            "windows": windows_by_acct.get(acct_id, []),
+        })
+    return views

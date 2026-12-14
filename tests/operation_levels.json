@@ -557,5 +557,12 @@
  "tasks.task_manager_ref_report_resolve": "inside",
  "intents.research": "inside",
  "intents.research_settings_get": "inside",
- "intents.research_settings_put": "inside"
+ "intents.research_settings_put": "inside",
+ "provider_pool.list": "inside",
+ "provider_pool.import_host": "inside",
+ "provider_pool.import_credential": "inside",
+ "provider_pool.update": "inside",
+ "provider_pool.remove": "inside",
+ "provider_pool.poll_usage": "inside",
+ "provider_pool.clear_cooldown": "inside"
 }

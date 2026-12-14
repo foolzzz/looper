@@ -1,0 +1,461 @@
+import { useEffect, useId, useState } from "react";
+import { AlertTriangle, CheckCircle2, Clock, Copy, PauseCircle, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  clearPoolCooldown,
+  fetchProviderPoolAccounts,
+  importCredentialPoolAccount,
+  importHostPoolAccount,
+  pollPoolUsage,
+  removePoolAccount,
+  updatePoolAccount,
+  type ProviderPoolAccount,
+  type ProviderPoolWindow,
+} from "@/lib/api";
+import { errorText } from "@/lib/use-action";
+
+const POOL_RUNTIMES = new Set(["agy", "claude-code", "codex", "grok"]);
+
+export function supportsLoginPool(auth: string, oauthRuntimeType?: string | null): boolean {
+  return auth === "oauth" && !!oauthRuntimeType && POOL_RUNTIMES.has(oauthRuntimeType);
+}
+
+const formatTime = (value: string | null) => (value ? new Date(value).toLocaleString() : "—");
+
+function formatWindowName(window: ProviderPoolWindow): string {
+  return window.window_name
+    .replace(/^agy_/, "")
+    .replace(/^claude_/, "")
+    .replaceAll("_", " ");
+}
+
+function PoolQuotaBar({ window }: { window: ProviderPoolWindow }) {
+  const pct = window.utilization === null ? null : Math.max(0, Math.min(100, Math.round(window.utilization * 100)));
+  const barTone =
+    window.status === "rejected" || (pct !== null && pct >= 100)
+      ? "bg-destructive"
+      : window.status === "warning" || (pct !== null && pct >= 90)
+        ? "bg-warning"
+        : "bg-primary";
+
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-medium capitalize">{formatWindowName(window)}</span>
+        <span className="tabular-nums text-muted-foreground">
+          {pct === null ? "Unknown" : `${pct}% used`}
+          {window.resets_at ? ` · resets ${formatTime(window.resets_at)}` : ""}
+        </span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={formatWindowName(window)}
+        aria-valuenow={pct ?? 0}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+      >
+        <div className={`h-full transition-all duration-200 ${barTone}`} style={{ width: `${pct ?? 0}%` }} />
+      </div>
+    </div>
+  );
+}
+
+function AccountStatusBadge({ account }: { account: ProviderPoolAccount }) {
+  if (account.status === "signed_out") {
+    return (
+      <Badge variant="destructive" className="gap-1">
+        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+        Sign-in required
+      </Badge>
+    );
+  }
+  if (account.status === "paused") {
+    return (
+      <Badge variant="outline" className="gap-1">
+        <PauseCircle className="h-3 w-3" aria-hidden="true" />
+        Paused
+      </Badge>
+    );
+  }
+  if (account.cooldowns.length > 0) {
+    return (
+      <Badge variant="warning" className="gap-1">
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        Cooling down
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="gap-1 text-foreground">
+      <CheckCircle2 className="h-3 w-3 text-primary" aria-hidden="true" />
+      Active
+    </Badge>
+  );
+}
+
+function PoolAccountRow({
+  account,
+  busy,
+  onPoll,
+  onTogglePause,
+  onSavePriority,
+  onClearCooldown,
+  onRemove,
+}: {
+  account: ProviderPoolAccount;
+  busy: boolean;
+  onPoll: () => void;
+  onTogglePause: () => void;
+  onSavePriority: (priority: number) => void;
+  onClearCooldown: () => void;
+  onRemove: () => void;
+}) {
+  const priorityId = useId();
+  const [priorityText, setPriorityText] = useState(String(account.priority));
+  useEffect(() => setPriorityText(String(account.priority)), [account.priority]);
+  const parsedPriority = Number(priorityText.trim());
+  const priorityChanged = Number.isInteger(parsedPriority) && parsedPriority !== account.priority;
+
+  return (
+    <li className="space-y-2.5 rounded-md border border-border bg-background/60 p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="truncate text-sm font-medium">{account.label}</span>
+            <AccountStatusBadge account={account} />
+            {account.auth_slot !== "default" && (
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {account.auth_slot}
+              </Badge>
+            )}
+          </div>
+          <p className="break-words text-xs text-muted-foreground">
+            {account.email_hint ? `${account.email_hint} · ` : ""}
+            <span className="font-mono">{account.account_id}</span>
+            {account.last_used_at ? ` · last used ${formatTime(account.last_used_at)}` : " · unused"}
+          </p>
+          {account.last_error && (
+            <p className="break-words text-xs text-warning">{account.last_error}</p>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <label htmlFor={priorityId} className="text-xs text-muted-foreground">
+            Priority
+          </label>
+          <Input
+            id={priorityId}
+            inputMode="numeric"
+            value={priorityText}
+            onChange={(e) => setPriorityText(e.target.value)}
+            className="h-8 w-16 font-mono text-xs"
+            aria-label={`Priority for ${account.label}`}
+          />
+          {priorityChanged && (
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onSavePriority(parsedPriority)}>
+              Save
+            </Button>
+          )}
+          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onPoll}>
+            <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            Poll
+          </Button>
+          {account.status !== "signed_out" && (
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onTogglePause}>
+              {account.status === "paused" ? "Resume" : "Pause"}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            aria-label={`Remove ${account.label}`}
+            onClick={onRemove}
+          >
+            <Trash2 className="h-3.5 w-3.5 text-destructive" aria-hidden="true" />
+          </Button>
+        </div>
+      </div>
+
+      {account.cooldowns.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs">
+          <div className="space-y-0.5">
+            {account.cooldowns.map((cd) => (
+              <p key={cd.quota_group}>
+                <span className="font-medium">{cd.quota_group}</span> cooling down until{" "}
+                <span className="tabular-nums">{formatTime(cd.cooldown_until)}</span> ({cd.reason})
+              </p>
+            ))}
+          </div>
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onClearCooldown}>
+            Clear cooldown
+          </Button>
+        </div>
+      )}
+
+      {account.windows.length > 0 ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {account.windows.map((win) => (
+            <PoolQuotaBar key={win.window_name} window={win} />
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          No quota windows recorded yet. Click Poll to query live remaining quota.
+        </p>
+      )}
+    </li>
+  );
+}
+
+/** Multi-account OAuth login pool manager expanded inside an OAuth Provider row. */
+export function ProviderLoginPool({ providerId, providerName }: { providerId: string; providerName: string }) {
+  const formId = useId();
+  const [accounts, setAccounts] = useState<ProviderPoolAccount[] | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [label, setLabel] = useState("");
+  const [priority, setPriority] = useState("100");
+  const [credentialJson, setCredentialJson] = useState("");
+  const [copiedCli, setCopiedCli] = useState(false);
+
+  const cliCommand = `looper provider-pool login --provider ${providerId}`;
+
+  const reload = async (signal?: AbortSignal) => {
+    setError("");
+    try {
+      const rows = await fetchProviderPoolAccounts(providerId, signal);
+      if (!signal?.aborted) setAccounts(rows);
+    } catch (err) {
+      if (!signal?.aborted) setError(errorText(err));
+    }
+  };
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void reload(controller.signal);
+    return () => controller.abort();
+  }, [providerId]);
+
+  const runAction = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await fn();
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportHost = () =>
+    void runAction(async () => {
+      const res = await importHostPoolAccount(providerId);
+      setNotice(`Imported host login (${res.imported_from}) as "${res.account.label}".`);
+      await reload();
+    });
+
+  const handlePollAll = () =>
+    void runAction(async () => {
+      const updated = await pollPoolUsage({ provider_id: providerId });
+      setAccounts(updated);
+      setNotice("Quota windows refreshed.");
+    });
+
+  const handleAddCredential = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!label.trim() || !credentialJson.trim()) {
+      setError("Provide both an account label and a credential JSON payload.");
+      return;
+    }
+    const parsedPriority = Number(priority.trim());
+    void runAction(async () => {
+      const created = await importCredentialPoolAccount(
+        providerId,
+        label.trim(),
+        credentialJson,
+        Number.isInteger(parsedPriority) ? parsedPriority : 100,
+      );
+      setLabel("");
+      setPriority("100");
+      setCredentialJson("");
+      setAdding(false);
+      setNotice(`Added pooled account "${created.label}".`);
+      await reload();
+    });
+  };
+
+  const handleCopyCli = async () => {
+    try {
+      await navigator.clipboard.writeText(cliCommand);
+      setCopiedCli(true);
+      setTimeout(() => setCopiedCli(false), 1800);
+    } catch {
+      setCopiedCli(false);
+    }
+  };
+
+  return (
+    <section
+      aria-label={`Login pool for ${providerName}`}
+      className="mt-2 space-y-3 rounded-md border border-border bg-muted/20 p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="text-sm font-medium">Login pool ({accounts ? accounts.length : "…"})</h4>
+          <p className="text-xs text-muted-foreground">
+            Isolated per-account credentials with automatic 429 failover. Empty pool falls back to the host login.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={handleImportHost}>
+            Import host login
+          </Button>
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setAdding((v) => !v)}>
+            <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            Add credential
+          </Button>
+          <Button type="button" size="sm" variant="ghost" disabled={busy || !accounts?.length} onClick={handlePollAll}>
+            <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            Refresh all
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/50 px-2.5 py-1.5 text-xs">
+        <span className="text-muted-foreground">
+          Sign in another account in isolation:{" "}
+          <code className="font-mono text-foreground">{cliCommand}</code>
+        </span>
+        <Button type="button" size="sm" variant="ghost" onClick={() => void handleCopyCli()}>
+          <Copy className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+          {copiedCli ? "Copied" : "Copy"}
+        </Button>
+      </div>
+
+      {notice && (
+        <p role="status" className="text-xs text-foreground">
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="break-words text-xs text-destructive">
+          {error}
+        </p>
+      )}
+
+      {adding && (
+        <form onSubmit={handleAddCredential} className="space-y-2.5 rounded-md border border-border bg-background p-3">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <div className="space-y-1 sm:col-span-2">
+              <label htmlFor={`${formId}-label`} className="block text-xs font-medium">
+                Label *
+              </label>
+              <Input
+                id={`${formId}-label`}
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="Work backup account"
+                autoFocus
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor={`${formId}-priority`} className="block text-xs font-medium">
+                Priority
+              </label>
+              <Input
+                id={`${formId}-priority`}
+                inputMode="numeric"
+                value={priority}
+                onChange={(e) => setPriority(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor={`${formId}-json`} className="block text-xs font-medium">
+              Credential JSON *
+            </label>
+            <textarea
+              id={`${formId}-json`}
+              value={credentialJson}
+              onChange={(e) => setCredentialJson(e.target.value)}
+              rows={3}
+              spellCheck={false}
+              placeholder='Paste isolated OAuth token JSON (stored only on disk with mode 0600, never shown again)'
+              className="w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm" disabled={busy}>
+              Save account
+            </Button>
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setAdding(false)}>
+              Cancel
+            </Button>
+          </div>
+        </form>
+      )}
+
+      {accounts === null ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          Loading login pool…
+        </p>
+      ) : accounts.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No pooled accounts yet. Import the current host login or enroll an additional account via CLI to enable automatic 429 failover.
+        </p>
+      ) : (
+        <ul className="space-y-2">
+          {accounts.map((account) => (
+            <PoolAccountRow
+              key={account.account_id}
+              account={account}
+              busy={busy}
+              onPoll={() =>
+                void runAction(async () => {
+                  await pollPoolUsage({ account_id: account.account_id });
+                  await reload();
+                })
+              }
+              onTogglePause={() =>
+                void runAction(async () => {
+                  await updatePoolAccount(account.account_id, {
+                    status: account.status === "paused" ? "active" : "paused",
+                  });
+                  await reload();
+                })
+              }
+              onSavePriority={(nextPriority) =>
+                void runAction(async () => {
+                  await updatePoolAccount(account.account_id, { priority: nextPriority });
+                  await reload();
+                })
+              }
+              onClearCooldown={() =>
+                void runAction(async () => {
+                  await clearPoolCooldown(account.account_id);
+                  await reload();
+                })
+              }
+              onRemove={() => {
+                if (!confirm(`Remove pooled account "${account.label}" and wipe its local credentials?`)) return;
+                void runAction(async () => {
+                  await removePoolAccount(account.account_id);
+                  await reload();
+                });
+              }}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}

@@ -1123,6 +1123,7 @@ async def recorded(
     failure,
     *,
     interrupted: bool = False,
+    pool_account=None,
 ) -> None:
     if not enabled():
         return
@@ -1134,7 +1135,25 @@ async def recorded(
         )
         quota = failure is not None and failure.cls is FailureClass.QUOTA
         if quota:
-            await transition(provider_id, QuotaFailure(failure.resets_at, record_id))
+            skip_freeze = False
+            freeze_reset = failure.resets_at
+            if pool_account is not None:
+                from . import account_pool
+
+                backup = await account_pool.select_account_for_launch(
+                    provider_id,
+                    pool_account.runtime_type,
+                    exclude=(pool_account.account_id,),
+                    touch=False,
+                )
+                if backup is not None:
+                    skip_freeze = True
+                elif freeze_reset is None:
+                    freeze_reset = await account_pool.earliest_pool_reset(
+                        provider_id, getattr(pool_account, "quota_group", "all")
+                    )
+            if not skip_freeze:
+                await transition(provider_id, QuotaFailure(freeze_reset, record_id))
         elif grant is not None and grant.probe:
             await transition(
                 provider_id, ProbeEnded(False, interrupted or failure is not None)

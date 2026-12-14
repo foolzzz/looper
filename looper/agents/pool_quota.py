@@ -1,0 +1,451 @@
+"""Per-account real-time quota polling for pooled OAuth accounts (Phase E1).
+
+Polls both active and inactive pooled accounts without mutating the operator's
+host Keychain or interrupting running sessions:
+- ``agy``: stages an isolated temporary ``HOME`` with
+  ``AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`` and executes model-free
+  ``agy usage --json`` (with CAS write-back if ``agy`` refreshes an expired
+  access token).
+- ``claude-code``: calls ``GET https://api.anthropic.com/api/oauth/usage`` with
+  the pooled account's ``claudeAiOauth.accessToken``.
+- ``codex``: probes login health via ``codex_login.probe_login(target=...)``.
+
+Never uses ``asyncio.wait_for`` (uses ``asyncio.timeout`` where needed).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ..db import profile_registry as db_registry
+from ..db import provider_limits as db_limits
+from ..db import provider_pool as db_pool
+from . import account_pool, limit_signals
+from .runtimes import agy, agy_usage, codex_login, instructions
+
+logger = logging.getLogger(__name__)
+
+POLL_INTERVAL_SECONDS = 15 * 60.0
+POLL_STAGGER_SECONDS = 1.5
+MIN_POLL_INTERVAL_SECONDS = 60.0
+CLAUDE_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+_CLAUDE_USAGE_TIMEOUT_SECONDS = 10.0
+_AGY_USAGE_TIMEOUT_SECONDS = 15.0
+
+_last_polled: dict[str, float] = {}
+_in_flight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+_tasks: set[asyncio.Task[dict[str, Any]]] = set()
+
+
+def reset_state() -> None:
+    _last_polled.clear()
+    for task in tuple(_tasks):
+        if not task.done():
+            task.cancel()
+    _tasks.clear()
+    _in_flight.clear()
+
+
+async def drain() -> None:
+    pending = tuple(_tasks)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _signed_out_stderr(stderr: str) -> bool:
+    lowered = (stderr or "").lower()
+    return any(
+        needle in lowered
+        for needle in (
+            "please sign in",
+            "not logged in",
+            "authentication required",
+            "invalid_grant",
+            "sign in to view",
+        )
+    )
+
+
+def _run_isolated_agy_usage(
+    executable: str,
+    account_dir: Path,
+    auth_slot: str,
+    probe_root: Path,
+) -> tuple[int, str, str, Path]:
+    """Run ``agy usage --json`` in an isolated ``HOME`` using the pooled account's file token."""
+    probe_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(probe_root, 0o700)
+    probe_home = Path(tempfile.mkdtemp(prefix="agy-quota-", dir=str(probe_root)))
+    os.chmod(probe_home, 0o700)
+    gemini_dir = probe_home / ".gemini"
+    gemini_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    account_pool.stage_agy_gemini_dir(gemini_dir, account_dir, auth_slot)
+
+    env = agy._base_env()
+    for key in list(env):
+        if key in ("AGY_ADC_AUTH", "AGY_ACCOUNT") or key.startswith(("AGY_LLM_GATEWAY_", "AGY_ACP_")):
+            env.pop(key, None)
+    env["HOME"] = str(probe_home)
+    env["USERPROFILE"] = str(probe_home)
+    env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
+    proc = subprocess.run(
+        [executable, "usage", "--json"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_AGY_USAGE_TIMEOUT_SECONDS,
+        check=False,
+        env=env,
+        cwd=str(probe_home),
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or "", probe_home
+
+
+def _fetch_claude_oauth_usage(access_token: str) -> tuple[int, dict[str, Any] | None]:
+    req = urllib.request.Request(
+        CLAUDE_OAUTH_USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-code/2.1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_CLAUDE_USAGE_TIMEOUT_SECONDS) as resp:
+            body = resp.read(64 * 1024).decode("utf-8", errors="replace")
+            data = json.loads(body)
+            return resp.status, data if isinstance(data, dict) else None
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def _parse_claude_windows(payload: dict[str, Any], *, now: datetime) -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    for key, (window_name, minutes) in (
+        ("five_hour", ("claude_5h", 300)),
+        ("seven_day", ("claude_weekly", 7 * 24 * 60)),
+    ):
+        raw = payload.get(key)
+        if not isinstance(raw, dict):
+            continue
+        util_raw = raw.get("utilization")
+        if util_raw is None:
+            util_raw = raw.get("used_percentage")
+        if isinstance(util_raw, bool) or not isinstance(util_raw, (int, float)):
+            continue
+        util = float(util_raw)
+        if util > 1.0:
+            util = util / 100.0
+        util = max(0.0, min(1.0, util))
+        reset = None
+        reset_raw = raw.get("resets_at")
+        if isinstance(reset_raw, str) and reset_raw.strip():
+            try:
+                dt = datetime.fromisoformat(reset_raw.replace("Z", "+00:00"))
+                if dt.tzinfo is not None and dt.astimezone(timezone.utc) > now:
+                    reset = dt.astimezone(timezone.utc)
+            except ValueError:
+                pass
+        fields: dict[str, Any] = {
+            "quota_group": "all",
+            "status": "rejected" if util >= 1.0 else "warning" if util >= 0.9 else "allowed",
+            "utilization": util,
+            "window_minutes": minutes,
+            "source": "claude_oauth_usage",
+            "observed_at": now,
+        }
+        if reset is not None:
+            fields["resets_at"] = reset
+        found.append((window_name, fields))
+    return found
+
+
+async def _resolve_runtime_executable(runtime_type: str) -> str:
+    try:
+        runtimes = await db_registry.list_runtimes()
+        for rt in runtimes:
+            if rt.get("type") == runtime_type and rt.get("executable"):
+                return str(rt["executable"])
+    except Exception:
+        pass
+    if runtime_type == "agy":
+        return agy.DEFAULT_EXECUTABLE
+    return runtime_type
+
+
+async def _mirror_primary_windows(
+    provider_id: str,
+    account_id: str,
+    windows: list[tuple[str, dict[str, Any]]],
+    *,
+    record_id: int | None = None,
+) -> None:
+    """Keep legacy ``provider_limit_windows`` up to date from the top active pooled account."""
+    if not windows:
+        return
+    try:
+        if not await limit_signals.enabled():
+            return
+        accounts = await db_pool.list_accounts(provider_id)
+        active = [row for row in accounts if row["status"] == "active"]
+        if not active or active[0]["account_id"] != account_id:
+            return
+        for name, fields in windows:
+            legacy_fields = {k: v for k, v in fields.items() if k != "quota_group"}
+            legacy_fields["record_id"] = record_id
+            await db_limits.upsert(provider_id, name, legacy_fields)
+    except Exception:
+        logger.debug("could not mirror pooled windows into provider_limit_windows", exc_info=True)
+
+
+async def poll_account_usage(
+    account_id: str,
+    *,
+    runtime_root: Path | None = None,
+    executable: str | None = None,
+    record_id: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Poll one pooled account's quota/login health and persist windows."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    row = await db_pool.get_account(account_id)
+    if row is None:
+        return {"account_id": account_id, "ok": False, "error": "account not found", "windows": []}
+    runtime_type = row["runtime_type"]
+    provider_id = row["provider_id"]
+    current_time = now or datetime.now(timezone.utc)
+    account_dir = account_pool.resolve_account_dir(root, row["storage_relpath"])
+
+    if runtime_type == "agy":
+        exe = executable or await _resolve_runtime_executable("agy")
+        if not exe or not os.path.isabs(exe) or not Path(exe).exists():
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="agy executable not found")
+            return {"account_id": account_id, "ok": False, "error": "agy executable not found", "windows": []}
+        probe_root = root.absolute() / ".local" / "agy" / "usage-probes"
+        probe_home: Path | None = None
+        try:
+            rc, stdout, stderr, probe_home = await asyncio.to_thread(
+                _run_isolated_agy_usage, exe, account_dir, row["auth_slot"], probe_root
+            )
+            await account_pool.sync_refreshed_agy_token(
+                probe_home / ".gemini",
+                account_id,
+                auth_slot=row["auth_slot"],
+                storage_relpath=row["storage_relpath"],
+                runtime_root=root,
+            )
+            if rc != 0 and _signed_out_stderr(stderr):
+                await db_pool.mark_account_status(account_id, "signed_out", last_error="sign-in required")
+                await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+                return {"account_id": account_id, "ok": False, "error": "sign-in required", "windows": []}
+            if rc != 0:
+                await db_pool.touch_quota_polled(
+                    account_id, polled_at=current_time, last_error=f"agy usage exited {rc}"
+                )
+                return {"account_id": account_id, "ok": False, "error": f"agy usage exited {rc}", "windows": []}
+            parsed = agy_usage.parse(stdout, now=current_time)
+            enriched: list[tuple[str, dict[str, Any]]] = []
+            for win_name, fields in parsed:
+                group = agy_usage.window_quota_group(win_name)
+                full_fields = {**fields, "quota_group": group, "record_id": record_id}
+                await db_pool.upsert_window(account_id, provider_id, win_name, full_fields)
+                enriched.append((win_name, full_fields))
+            if row["status"] == "signed_out" and enriched:
+                await db_pool.mark_account_status(account_id, "active", last_error="")
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+            await _mirror_primary_windows(provider_id, account_id, enriched, record_id=record_id)
+            return {"account_id": account_id, "ok": True, "windows": [name for name, _ in enriched]}
+        except Exception as exc:
+            err = f"agy usage poll failed: {type(exc).__name__}"
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error=err)
+            return {"account_id": account_id, "ok": False, "error": err, "windows": []}
+        finally:
+            if probe_home is not None:
+                await asyncio.to_thread(shutil.rmtree, probe_home, True)
+
+    if runtime_type == "claude-code":
+        raw_bytes = account_pool._read_bounded_regular(account_dir / account_pool.CLAUDE_CREDENTIALS_FILE)
+        if not raw_bytes:
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="credentials missing")
+            return {"account_id": account_id, "ok": False, "error": "credentials missing", "windows": []}
+        try:
+            cred = json.loads(raw_bytes.decode("utf-8"))
+            token = ((cred.get("claudeAiOauth") or {}) if isinstance(cred, dict) else {}).get("accessToken")
+        except (ValueError, UnicodeDecodeError):
+            token = None
+        if not isinstance(token, str) or not token.strip():
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="accessToken missing")
+            return {"account_id": account_id, "ok": False, "error": "accessToken missing", "windows": []}
+        status_code, payload = await asyncio.to_thread(_fetch_claude_oauth_usage, token)
+        if status_code == 401:
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="OAuth token expired (401)")
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+            return {"account_id": account_id, "ok": False, "error": "OAuth token expired (401)", "windows": []}
+        if status_code != 200 or payload is None:
+            err = f"claude usage request failed (status {status_code})"
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error=err)
+            return {"account_id": account_id, "ok": False, "error": err, "windows": []}
+        windows = _parse_claude_windows(payload, now=current_time)
+        for win_name, fields in windows:
+            await db_pool.upsert_window(account_id, provider_id, win_name, {**fields, "record_id": record_id})
+        await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+        await _mirror_primary_windows(provider_id, account_id, windows, record_id=record_id)
+        return {"account_id": account_id, "ok": True, "windows": [name for name, _ in windows]}
+
+    if runtime_type == "codex":
+        exe = executable or await _resolve_runtime_executable("codex")
+        target = account_dir / account_pool.CODEX_CREDENTIALS_FILE
+        status = await asyncio.to_thread(codex_login.probe_login, exe, target)
+        if status.state is codex_login.LoginState.NOT_LOGGED_IN:
+            await db_pool.mark_account_status(account_id, "signed_out", last_error=status.detail)
+        elif status.state is codex_login.LoginState.CHATGPT:
+            if row["status"] == "signed_out":
+                await db_pool.mark_account_status(account_id, "active", last_error="")
+        await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+        return {"account_id": account_id, "ok": True, "windows": [], "login_state": status.state.value}
+
+    await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+    return {"account_id": account_id, "ok": True, "windows": []}
+
+
+def schedule_poll_account(
+    account_id: str,
+    *,
+    runtime_root: Path | None = None,
+    record_id: int | None = None,
+    force: bool = False,
+) -> asyncio.Task[dict[str, Any]] | None:
+    """Schedule a debounced non-blocking background quota poll for one pooled account."""
+    now_mono = time.monotonic()
+    last = _last_polled.get(account_id)
+    if not force and (account_id in _in_flight or (last is not None and (now_mono - last) < MIN_POLL_INTERVAL_SECONDS)):
+        return None
+    _last_polled[account_id] = now_mono
+    task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
+        poll_account_usage(account_id, runtime_root=runtime_root, record_id=record_id)
+    )
+    _tasks.add(task)
+    _in_flight[account_id] = task
+
+    def _cleanup(done: asyncio.Task[dict[str, Any]]) -> None:
+        _tasks.discard(done)
+        if _in_flight.get(account_id) is done:
+            _in_flight.pop(account_id, None)
+        if not done.cancelled():
+            exc = done.exception()
+            if exc is not None:
+                logger.debug("pool quota background poll failed for %s", account_id, exc_info=exc)
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
+async def poll_provider_accounts(
+    *,
+    provider_id: str | None = None,
+    account_id: str | None = None,
+    runtime_root: Path | None = None,
+    stagger_seconds: float = 0.0,
+) -> list[dict[str, Any]]:
+    if account_id is not None:
+        return [await poll_account_usage(account_id, runtime_root=runtime_root)]
+    accounts = await db_pool.list_accounts(provider_id)
+    results: list[dict[str, Any]] = []
+    for idx, row in enumerate(accounts):
+        if row["status"] == "paused":
+            continue
+        if idx > 0 and stagger_seconds > 0:
+            await asyncio.sleep(stagger_seconds)
+        results.append(await poll_account_usage(row["account_id"], runtime_root=runtime_root))
+    return results
+
+
+class PoolQuotaPoller:
+    """Periodic background quota poller for pooled OAuth accounts (no-op when pool is empty)."""
+
+    def __init__(
+        self,
+        *,
+        runtime_root: Path | None = None,
+        interval_seconds: float = POLL_INTERVAL_SECONDS,
+        stagger_seconds: float = POLL_STAGGER_SECONDS,
+    ) -> None:
+        self._runtime_root = runtime_root
+        self._interval = max(30.0, float(interval_seconds))
+        self._stagger = max(0.0, float(stagger_seconds))
+        self._stop_event = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._loop(), name="looper-pool-quota-poller")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                async with asyncio.timeout(5.0):
+                    await asyncio.gather(task, return_exceptions=True)
+            except TimeoutError:
+                pass
+        await drain()
+
+    async def _loop(self) -> None:
+        # Initial slight delay so startup stays snappy.
+        try:
+            async with asyncio.timeout(15.0):
+                await self._stop_event.wait()
+                return
+        except TimeoutError:
+            pass
+        while not self._stop_event.is_set():
+            try:
+                accounts = await db_pool.list_accounts()
+                active = [row for row in accounts if row["status"] == "active"]
+                for idx, row in enumerate(active):
+                    if self._stop_event.is_set():
+                        return
+                    if idx > 0 and self._stagger > 0:
+                        try:
+                            async with asyncio.timeout(self._stagger):
+                                await self._stop_event.wait()
+                                return
+                        except TimeoutError:
+                            pass
+                    try:
+                        async with asyncio.timeout(30.0):
+                            await poll_account_usage(row["account_id"], runtime_root=self._runtime_root)
+                    except (TimeoutError, Exception):
+                        logger.debug("periodic pool quota poll failed for %s", row["account_id"], exc_info=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("periodic pool quota sweep failed", exc_info=True)
+            try:
+                async with asyncio.timeout(self._interval):
+                    await self._stop_event.wait()
+                    return
+            except TimeoutError:
+                pass

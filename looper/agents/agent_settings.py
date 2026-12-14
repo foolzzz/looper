@@ -578,6 +578,8 @@ class AgentSettings:
     # Raw model settings for this run; effective fallback prices are never saved as overrides.
     pricing_catalog: tuple[ModelSpec, ...] = ()
     profile_chosen_by: str | None = field(default=None, compare=False)
+    # Selected pooled OAuth account (``account_pool.PoolAccountSelection``) for this launch, if any.
+    pool_account: Any = None
 
     @property
     def resolved_model(self) -> ResolvedModel:
@@ -985,7 +987,20 @@ async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, w
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
         settings, problem = await _with_api_key(settings)
     elif problem is None:
-        problem = await _login_problem(settings.profile, wait=wait)
+        from . import account_pool
+
+        provider = settings.profile.provider
+        runtime_type = settings.profile.runtime.type
+        if runtime_type in account_pool.SUPPORTED_RUNTIMES and await account_pool.has_pooled_accounts(provider.id):
+            problem = await account_pool.pool_launch_problem(provider.id)
+            if problem is None and settings.pool_account is None:
+                selected = await account_pool.select_account_for_launch(
+                    provider.id, runtime_type, settings.profile.model
+                )
+                if selected is not None:
+                    settings = replace(settings, pool_account=selected)
+        else:
+            problem = await _login_problem(settings.profile, wait=wait)
     if (problem is None and isinstance(settings.profile, ResolvedAgentProfile)
             and _profile_cost_source(settings.profile) is CostSource.PROVIDER_PRICE):
         from ..db import profile_registry
@@ -1195,6 +1210,11 @@ class Launch:
         extra = [item.name for item in self.library.items if not (item.kind is ItemKind.MCP and item.name == "looper")]
         if extra or self.library.plugin_dirs:
             raise RuntimeUnsupported("a research task runs with Looper's own server only")
+
+    @property
+    def pool_account(self) -> Any:
+        """Selected pooled OAuth account for this launch, or None for host-login / API-key runs."""
+        return self.settings.pool_account
 
     @property
     def no_web(self) -> bool:

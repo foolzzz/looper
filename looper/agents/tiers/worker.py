@@ -60,6 +60,7 @@ from .. import fallback_policy
 from ..agent_settings import AgentSettings, AgentType, Launch, Layer, fallback_settings, load_agent_settings, load_task_limit
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
+from .. import account_pool
 from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
 from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
@@ -866,6 +867,8 @@ class RunContext:
     # The places of the git directory this step has already warned about.
     git_warnings: tuple[ref_links.Finding, ...] = ()
     hosted_confinement: dict[str, str] | None = None
+    last_failure: failures.Failure | None = None
+    last_record_id: int | None = None
 
 
 @git_safe.cached_operation
@@ -2894,6 +2897,7 @@ class WorkerPool:
     async def _execute(self, envelope: MessageEnvelope, *, is_verify: bool = False,
                        started_at: datetime | None = None) -> dict[str, Any]:
         fallbacks: list[dict[str, str]] = []
+        tried_pool_accounts: set[str] = set()
         missed_input: list[str] = []
         settings = None
         verification = None
@@ -2976,6 +2980,66 @@ class WorkerPool:
                 break
             if self._engine_runs.get(ctx.worker_id, {}).get('network_unavailable') is not None:
                 break  # Network recovery must run before any profile fallback can spend another model call.
+            # Tier 1 failover: rotate to another healthy pooled OAuth account within the same Agent Profile
+            # before freezing the logical provider or crossing to a fallback Agent Profile.
+            pool_acct = getattr(ctx.launch, "pool_account", None)
+            if (
+                pool_acct is not None
+                and ctx.last_failure is not None
+                and ctx.last_failure.cause in (failures.FailureCause.RATE_LIMIT, failures.FailureCause.LOGIN)
+                and len(tried_pool_accounts) < account_pool.MAX_POOL_HOPS
+            ):
+                tried_pool_accounts.add(pool_acct.account_id)
+                next_acct = await account_pool.handle_account_failure_and_next(
+                    pool_acct,
+                    ctx.last_failure,
+                    model=ctx.launch.model,
+                    exclude=tried_pool_accounts,
+                    resets_at=ctx.last_failure.resets_at,
+                    record_id=ctx.last_record_id,
+                    runtime_root=self._runtime_root,
+                )
+                if next_acct is not None:
+                    if ctx.parent_task_id:
+                        await self._activity(
+                            ctx.parent_task_id,
+                            ctx.worker_id,
+                            "phase",
+                            f"Provider account failover: {pool_acct.label} → {next_acct.label} "
+                            f"({next_acct.quota_group} {ctx.last_failure.cause.value})",
+                            metadata={
+                                "event": "provider_pool_failover",
+                                "provider_id": pool_acct.provider_id,
+                                "from_account_id": pool_acct.account_id,
+                                "to_account_id": next_acct.account_id,
+                                "quota_group": next_acct.quota_group,
+                                "cause": ctx.last_failure.cause.value,
+                            },
+                            category=db_activity.ActivityCategory.PROGRESS,
+                        )
+                    settings = replace(ctx.launch.settings, pool_account=next_acct)
+                    self._clear_launching_kept(ctx.worker_id, ctx.handle)
+                    if (wp := self._active.get(ctx.worker_id)) is not None:
+                        wp.keepable = False
+                        if wp.handle is ctx.handle:
+                            wp.handle = None
+                        wp.process = None
+                    self._inputs.pop(ctx.worker_id, None)
+                    if (ready := self._input_ready.get(ctx.worker_id)) is not None:
+                        ready.clear()
+                    if isinstance(ctx.handle, KeptRun):
+                        await asyncio.to_thread(ctx.handle.release)
+                    if ctx.handle is not None:
+                        missed_input.extend(ctx.handle.dropped_input())
+                    self._drop_reminders(ctx.worker_id)
+                    await self._end_room_run(ctx.worker_id)
+                    continue
+                if admission.enabled() and ctx.last_failure.cause is failures.FailureCause.RATE_LIMIT:
+                    earliest = await account_pool.earliest_pool_reset(pool_acct.provider_id, pool_acct.quota_group)
+                    await admission.transition(
+                        pool_acct.provider_id,
+                        admission.QuotaFailure(earliest or ctx.last_failure.resets_at, ctx.last_record_id),
+                    )
             if ctx.fallback_reason is None:
                 if timeout is not None:
                     if not fallbacks:
@@ -3877,6 +3941,8 @@ class WorkerPool:
                 error += f": {stderr.strip()[:500]}"
             await recorder.finish(output_text=final_text, result_event=recorded, error=error,
                                   outcome=RunOutcome.RUN_FAILED.value)
+            ctx.last_failure = recorder.failure_signal()
+            ctx.last_record_id = recorder.record_id
             return {"status": "failed", "error": error,
                     "stderr": stderr[:500] if launch.exit_code_reliable and len(attempt_stderr) <= 1 else stderr}
         if return_code != 0 and result_ok:
@@ -3925,6 +3991,8 @@ class WorkerPool:
         ctx.outcome = run_outcome(result_event, outcome, is_verify=is_verify, diagnostics=diagnostics)
         await recorder.finish(output_text=final_text, result_event=recorded, error=error,
                               outcome=ctx.outcome.value)
+        ctx.last_failure = recorder.failure_signal()
+        ctx.last_record_id = recorder.record_id
         if diagnostics.repaired:
             await recorder.annotate({"report_repaired": True})
         return outcome

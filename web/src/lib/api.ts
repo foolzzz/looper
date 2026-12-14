@@ -123,6 +123,117 @@ export function updateLimitSignalsSettings(enabled: boolean, confirmation?: V1Pe
     : callV1<{ enabled: boolean }>("/api/v1/limit_signals_settings/update", { enabled });
 }
 
+export type PoolQuotaGroup = "all" | "gemini" | "3p";
+
+export interface ProviderPoolCooldown {
+  quota_group: PoolQuotaGroup;
+  reason: string;
+  cooldown_until: string | null;
+  until_known: boolean;
+  backoff_step: number;
+}
+
+export interface ProviderPoolWindow {
+  window_name: string;
+  quota_group: PoolQuotaGroup;
+  status: "allowed" | "warning" | "rejected";
+  utilization: number | null;
+  resets_at: string | null;
+  window_minutes: number | null;
+  source: string;
+  observed_at: string | null;
+}
+
+export interface ProviderPoolAccount {
+  account_id: string;
+  provider_id: string;
+  runtime_type: "agy" | "claude-code" | "codex" | "grok";
+  label: string;
+  email_hint: string;
+  auth_slot: "default" | "legacy" | "unified";
+  status: "active" | "paused" | "signed_out";
+  priority: number;
+  last_used_at: string | null;
+  last_quota_polled_at: string | null;
+  last_error: string;
+  created_at: string | null;
+  cooldowns: ProviderPoolCooldown[];
+  windows: ProviderPoolWindow[];
+}
+
+export async function fetchProviderPoolAccounts(providerId?: string, signal?: AbortSignal): Promise<ProviderPoolAccount[]> {
+  const result = await callV1<{ accounts: ProviderPoolAccount[] }>(
+    "/api/v1/provider_pool/list",
+    providerId ? { provider_id: providerId } : {},
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.accounts;
+}
+
+export async function importHostPoolAccount(
+  providerId: string,
+  options?: { label?: string | null; priority?: number },
+): Promise<{ account: ProviderPoolAccount; imported_from: string }> {
+  const body: Record<string, unknown> = { provider_id: providerId };
+  if (options?.label !== undefined) body.label = options.label;
+  if (options?.priority !== undefined) body.priority = options.priority;
+  const result = await callV1<{ account: ProviderPoolAccount; imported_from: string }>(
+    "/api/v1/provider_pool/import_host",
+    body,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function importCredentialPoolAccount(
+  providerId: string,
+  label: string,
+  credentialJson: string,
+  priority = 100,
+): Promise<ProviderPoolAccount> {
+  const result = await callV1<{ account: ProviderPoolAccount }>("/api/v1/provider_pool/import_credential", {
+    provider_id: providerId,
+    label,
+    priority,
+    credential_json: credentialJson,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.account;
+}
+
+export async function updatePoolAccount(
+  accountId: string,
+  fields: { label?: string; priority?: number; status?: "active" | "paused" },
+): Promise<ProviderPoolAccount> {
+  const result = await callV1<{ account: ProviderPoolAccount }>("/api/v1/provider_pool/update", {
+    account_id: accountId,
+    ...fields,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.account;
+}
+
+export async function removePoolAccount(accountId: string): Promise<string> {
+  const result = await callV1<{ deleted: string }>("/api/v1/provider_pool/remove", { account_id: accountId });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.deleted;
+}
+
+export async function pollPoolUsage(params: { provider_id?: string; account_id?: string }): Promise<ProviderPoolAccount[]> {
+  const result = await callV1<{ accounts: ProviderPoolAccount[] }>("/api/v1/provider_pool/poll_usage", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.accounts;
+}
+
+export async function clearPoolCooldown(accountId: string, quotaGroup?: PoolQuotaGroup): Promise<ProviderPoolAccount> {
+  const body: Record<string, unknown> = { account_id: accountId };
+  if (quotaGroup) body.quota_group = quotaGroup;
+  const result = await callV1<{ account: ProviderPoolAccount }>("/api/v1/provider_pool/clear_cooldown", body);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.account;
+}
+
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */
 export const READY_STATUS = "init";
 export const READY_LABEL = "Ready — not started";

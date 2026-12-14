@@ -393,6 +393,9 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         if launch.agent_teams:
             added[AGENT_TEAMS] = "1"
         env = {**{k: v for k, v in child_env.inherited().items() if k not in binding.unset and k != AGENT_TEAMS}, **added}
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None and launch.profile.provider.auth is AuthKind.OAUTH:
+            env["CLAUDE_CONFIG_DIR"] = str(pool_acct.account_dir())
         from ..llmrec import LlmrecRoute, RouteKind, no_proxy
         from ..llmrec.gateway import gateway_refusal, translated
 

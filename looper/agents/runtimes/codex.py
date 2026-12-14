@@ -282,7 +282,13 @@ class CodexRuntime(RuntimeAdapter):
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch) -> list[str]:
         local = _local_dir(prompt_file)
-        login = self.home.login.login_file() if launch.profile.provider.auth is AuthKind.OAUTH else None
+        login = None
+        if launch.profile.provider.auth is AuthKind.OAUTH:
+            pool_acct = getattr(launch, "pool_account", None)
+            if pool_acct is not None:
+                login = pool_acct.account_dir(local.parent) / self.home.login.LOGIN_FILE
+            else:
+                login = self.home.login.login_file()
         agents = agents_md(prompt_file, launch, home=self.home)
         instructions = None
         if launch.system_prompt_mode is SystemPromptMode.REPLACE:
@@ -425,6 +431,9 @@ class CodexRuntime(RuntimeAdapter):
         not intact, its copy removed and the problem recorded (``codex_login.inspect_homes``)."""
         if launch.profile.provider.auth is not AuthKind.OAUTH:
             return []
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None:
+            return []
         home = next((arg.partition("=")[2] for arg in command[:2] if arg.startswith(f"{self.home.env}=")), "")
         if not home:
             return []
@@ -456,6 +465,9 @@ class CodexRuntime(RuntimeAdapter):
         if launch.profile.runtime.launcher is Launcher.TTADK:
             record["launcher"] = {"kind": "ttadk", "version": launch.profile.runtime.version,
                                   "tool": "codex", "mode": "mixed"}
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None:
+            record["pool_account"] = {"account_id": pool_acct.account_id, "label": pool_acct.label}
         return record
 
 

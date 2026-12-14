@@ -13389,3 +13389,73 @@ arguments, and OpenAPI operations remain unchanged.
   `serve` (refusing non-socket paths and handling `SIGUSR1` emergency stops),
   `status`, `stop` (signaling the live daemon PID), and `print-launchd-plist`
   (all refused inside a task Manager).
+
+## Provider Login Pool and Two-Tier Quota Failover
+
+OAuth CLI providers (`agy`, `claude-code`, `codex`, `grok`) optionally support
+a multi-account login pool (`looper/db/migrations/provider_login_pool.py`,
+migration `2660`; design in
+[docs/architecture/rfcs/provider-account-pool-v0.zh-CN.md](rfcs/provider-account-pool-v0.zh-CN.md)).
+When a provider has zero rows in `provider_pool_accounts`, launches stay
+byte-identical on the host's single runtime login.
+
+- **File-Level Credential Isolation** (`looper/agents/account_pool.py`,
+  `looper/db/provider_pool.py`): PostgreSQL stores only non-secret account
+  metadata (`provider_pool_accounts`), per-group cooldowns
+  (`provider_pool_cooldowns`), and per-account quota windows
+  (`provider_pool_limit_windows`). Credentials live under
+  `<runtime_root>/.local/accounts/<runtime_type>/<account_id>/` (`0700`/`0600`,
+  `O_NOFOLLOW` atomic writes, path-traversal guarded). For `agy`, runs keep the
+  operator's real `HOME` while setting `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`,
+  atomically copying (never symlinking) the active `legacy` or `unified` slot
+  token and `installation_id` into `<gemini_dir>/antigravity-cli/`, and
+  CAS-writing refreshed tokens back to the account vault after each run or
+  probe. For `claude-code`, runs inject `CLAUDE_CONFIG_DIR=<account_dir>`; for
+  `codex` and `grok`, each isolated home links `auth.json` to
+  `<account_dir>/auth.json`.
+- **Quota Observability and Quota Groups** (`looper/agents/runtimes/agy_usage.py`,
+  `looper/agents/pool_quota.py`): `agy_usage` supports `agy >= 1.5.22` (including
+  `1.5.30+`) with model-free invariants (`num_turns == 0`, zero token usage) and
+  filters `disabled: true` buckets. `PoolQuotaPoller` periodically probes active
+  pooled accounts in isolated homes (15-minute interval, 1.5s stagger; Agy via
+  `agy usage --json`, Claude via `GET /api/oauth/usage`, Codex via
+  `codex login status`) and mirrors the primary active account's windows into
+  `provider_limit_windows` when limit signal collection is enabled. Agy models
+  map to `gemini` vs `3p` quota groups so exhausting one group does not cool
+  down the other on the same account.
+- **Two-Tier Auto-Failover**: Before `admission.py` freezes a logical provider
+  or `fallback_policy.py` switches to another Agent Profile, runs select active
+  accounts by `(priority, last_used_at)` excluding cooled-down or exhausted
+  `(account_id, quota_group)` pairs. On `RATE_LIMIT` or `LOGIN` failures, a
+  per-`(provider_id, account_id, quota_group)` lock prevents thundering-herd
+  cascades and rotates to the next healthy account within the same profile (up
+  to 3 hops, restarting resident ACP/CLI processes cleanly when switching
+  Manager/Planner sessions). Only when the pool is exhausted does logical
+  admission freeze and cross-profile fallback run.
+- **Management Surfaces** (`looper/agents/v1_domains/provider_pool.py`,
+  `looper/agents/pool_cli.py`, `web/src/components/provider-login-pool.tsx`):
+  Operator-only `/api/v1/provider_pool/{list,import_host,import_credential,update,remove,poll_usage,clear_cooldown}`
+  endpoints (mutating operations denied to `read_only` paired devices),
+  `looper provider-pool` CLI commands (including isolated
+  `looper provider-pool login` that never mutates the host Keychain), and the
+  `Settings → LLM Providers → Accounts` panel.
+
+## Remote Access and Desktop/Agent Ergonomics Roadmap
+
+- **Direct-First Mobile Access & Optional Zero-Config Docker Relay**
+  ([docs/architecture/rfcs/looper-remote-access-v0.zh-CN.md](rfcs/looper-remote-access-v0.zh-CN.md)):
+  Native iOS pairing (`looper://pair` v1.1) prefers direct LAN/Tailscale HTTPS
+  (`--tls-self-signed` ECDSA P-256 with SHA-256 certificate pinning and Bonjour
+  `_looper._tcp` discovery) and optionally attaches an outbound WebSocket
+  reverse tunnel (`looper/relay/`) to a self-hosted zero-config Docker + Caddy
+  On-Demand TLS relay (`deploy/relay/`), keeping `operator-token` local-only.
+- **Desktop UX & Agent Ergonomics Evolution (Phase E1–E5)**
+  ([docs/architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md](rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)):
+  Structured five-phase roadmap covering Phase E1 (Provider Login Pool,
+  real-time quota observability & two-tier auto-failover, shipped), Phase E2
+  (Webhook/issue-tracker event triggers & Web Workbench inline diff / review
+  notes / Cmd+K search / unified Attention pill), Phase E3 (single-host engine
+  resilience, three-tier rework continuation & awake-only clock), Phase E4
+  (Mode A ActionEffects / Mode C quiet background delivery / iOS Simulator
+  verification & link hysteresis), and Phase E5 (elastic
+  `EnvironmentProviderDriver` & lightweight remote execution node).
