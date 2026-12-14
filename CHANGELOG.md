@@ -24,8 +24,15 @@ How the agent system works today is described in
 
 - **Looper Desktop workstation client (`desktop/`)**: Added an Electron + TypeScript native desktop shell (`Looper.app`) with zero-password local `/api/sign_in_link` cookie sign-in, isolated per-server `persist:looper-<id>` partitions, `looper://pair` Direct-First/Relay pairing with fail-closed DER SHA-256 self-signed certificate pinning, macOS Menu Bar `Tray` live task/attention & provider login pool quota summary, Dock badges and native notifications, `Cmd+Shift+L` / `Option+Space` Quick-Ask global hotkeys, and progressive `Open in Cursor / VS Code / Zed / Terminal / Finder` worktree actions in `web/src/components/task-workspaces.tsx`.
 - **Desktop paired device platforms**: Expanded `mobile_devices.platform` (migration `2670`) to accept `macos`, `windows`, and `linux` alongside `ios` and `android` so paired desktop clients are recorded accurately in Settings → Paired Devices.
-
 - **Provider multi-account login pool, real-time quota observability, and two-tier auto-failover**: OAuth CLI providers (`agy`, `claude-code`, `codex`, `grok`) now support isolated per-account credential vaults under `<runtime_root>/.local/accounts/` (migration `2660`), non-destructive host login import and isolated `looper provider-pool login`, model-free quota polling for `agy >= 1.5.29` (including `1.5.30+` unified slots) and Claude OAuth usage, per-`(account, quota_group)` cooldowns with thundering-herd-safe intra-pool failover across Workers, Reviewers, Planners, and Managers, operator-only `/api/v1/provider_pool/*` APIs, `looper provider-pool` CLI commands, and the `Settings → LLM Providers → Accounts` panel.
+
+### Changed
+
+- **Orca-inspired soft desktop visual system & Light/Dark/System themes (`web/`, `desktop/`)**: Softened the workbench and `Looper.app` palette into low-glare matte warm dark (default) and warm paper light themes with translucent hairline borders, unified the Electron top bar and desktop sidebar onto one borderless `--surface-shell` frame around a floating rounded workspace sheet, added a sidebar theme switcher synchronized with `Looper.app` (`window.looperDesktop.setTheme` + Electron `nativeTheme`), and calmed conversation bubbles, collapsed activity/tool rows, and the message composer.
+
+### Fixed
+
+- **Lark live `ambient` group monitoring, bound-chat routing rules, and silent `[NO_REPLY]` handling**: fix `_prepare_locked_lark_event` dropping non-`@mentioned` group messages before `admit_mode=ambient` is evaluated; evaluate `routing_rules` (`ignore` and chat-scoped `route_to`) plus `ambient` thread-affinity/rate-limit/relevance checks on explicitly bound chats (and mirror them in `routing.simulate`); allow explicitly allowlisted bots in `ambient` chats while keeping unlisted bots blocked; include `ambient` chats in the 30-second Lark history poll and catch-up list; and support silent `[NO_REPLY]` turns on Lark by retracting the temporary status message without posting a reply.
 
 ## [2.15.81] - 2026-12-14
 
