@@ -763,7 +763,8 @@ class LarkChannelAdapter(ChannelAdapter):
         from ..operator_identity import operator_sender_id
 
         try:
-            return await asyncio.wait_for(operator_sender_id(self.channel_id), timeout=1.0)
+            async with asyncio.timeout(1.0):
+                return await operator_sender_id(self.channel_id)
         except Exception:
             return None
 
@@ -771,7 +772,8 @@ class LarkChannelAdapter(ChannelAdapter):
         if self._routing_rules_loader is None:
             return ()
         try:
-            return tuple(await asyncio.wait_for(self._routing_rules_loader(), timeout=1.0))
+            async with asyncio.timeout(1.0):
+                return tuple(await self._routing_rules_loader())
         except Exception:
             logger.warning("%s: could not load routing_rules within timeout", self.channel_id, exc_info=True)
             return ()
@@ -2193,7 +2195,8 @@ class LarkChannelAdapter(ChannelAdapter):
 
         chats = list(await self._bound_chats())
         try:
-            admissions = await asyncio.wait_for(chat_admissions.list_admissions(self.channel_id), timeout=1.0)
+            async with asyncio.timeout(1.0):
+                admissions = await chat_admissions.list_admissions(self.channel_id)
         except Exception:
             admissions = []
         seen = set(chats)
