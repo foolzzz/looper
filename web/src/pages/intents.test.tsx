@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IntentsPage } from "@/pages/intents";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 import { fetchProjectsList, fetchWorkflows, type Project, type Workflow } from "@/lib/api";
 import {
   intentTypesHistory, intentTypesList, intentTypesRollback, intentTypesSave,
@@ -74,6 +75,7 @@ describe("Intents page", () => {
   let container: HTMLDivElement;
   let root: Root;
   beforeEach(() => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
     vi.mocked(intentsSettingsGet).mockResolvedValue({ enabled: true, subscriptions: [] });
     vi.mocked(intentsList).mockResolvedValue({ intents: [intent()], more: false });
     vi.mocked(intentsStats).mockResolvedValue({ days: 7, types: [{
@@ -108,6 +110,7 @@ describe("Intents page", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     vi.clearAllMocks();
     vi.useRealTimers();
   });
@@ -355,5 +358,45 @@ describe("Intents page", () => {
     await show();
     expect(container.textContent).toContain("意图识别已关闭。建任务和驳回要等它打开");
     expect(container.querySelector('[data-state="conflict"]')?.textContent).toContain("意图识别已关闭");
+  });
+
+  it("renders complete English UI in en locale and switches reactively between zh and en", async () => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    vi.mocked(intentsList).mockResolvedValue({
+      intents: [intent({
+        type: { key: "request", name: "Request" },
+        title: "Add dashboard panel",
+        summary: "Line 1\nLine 2",
+        sources: [],
+        sources_total: 0,
+      })],
+      more: false,
+    });
+    vi.mocked(intentTypesList).mockResolvedValue({
+      types: [{ ...builtin, name: "Request" }, { ...custom, name: "Custom" }],
+    });
+    vi.mocked(intentsStats).mockResolvedValue({
+      days: 7,
+      types: [{ key: "request", name: "Request", recognized: 4, tasked: 0, rejected: 0, expired: 0, merged: 0, adoption_rate: null, rejection_rate: null }],
+    });
+    await show();
+    expect(container.textContent).toContain("Intents");
+    expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual([
+      "Intents", "Types", "Chat bindings", "Alert bots", "Group requests",
+    ]);
+    expect(container.textContent).toContain("Pending");
+    expect(container.textContent).toContain("Create task");
+    expect(container.textContent).toContain("Reject");
+    expect(container.textContent).toContain("Needs review");
+    expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+
+    await act(async () => { applyLocale("zh"); });
+    expect([...container.querySelectorAll('[role="tab"]')].map((el) => el.textContent)).toEqual([
+      "意图", "类型", "会话绑定", "告警机器人", "群需求",
+    ]);
+    expect(container.textContent).toContain("待处理");
+    expect(container.textContent).toContain("建任务");
+    expect(container.textContent).toContain("驳回");
+    expect(container.textContent).toContain("需核对");
   });
 });
