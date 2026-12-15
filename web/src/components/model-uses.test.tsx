@@ -282,7 +282,7 @@ describe("Settings → 模型使用", () => {
     vi.mocked(fetchModelUses).mockResolvedValue(sampleList());
     const container = await renderComponent(<SettingsPage sub="models" />);
     expect(fetchModelUses).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("h1")?.textContent).toBe("模型使用");
+    expect(container.querySelector("h1")?.textContent).toBe("Model Usage");
 
     // Every follows-free row in this fixture gets an editor; the registry-wide coverage lives below.
     const switchable = sampleList().uses.filter((item) => item.follows === null);
