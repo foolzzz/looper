@@ -29,6 +29,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       web: ${{ steps.filter.outputs.web }}
+      darwin: ${{ steps.filter.outputs.darwin }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,16 +42,25 @@ jobs:
         run: |
           docs_only=false
           web=true
+          darwin=true
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             web=false
             # Disable rename detection so moving code into docs still runs tests.
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths"
             if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
               docs_only=true
+              darwin=false
               while IFS= read -r -d '' path; do
                 case "$path" in
                   docs/*|*.md) ;;
                   *) docs_only=false ;;
+                esac
+                # Skip the macOS kernel sandbox job when a PR only changes docs,
+                # changelog fragments, frontend/desktop/mobile clients, packaging/deploy
+                # assets, or DB/v1-domain modules that do not exercise macOS kernel paths.
+                case "$path" in
+                  docs/*|*.md|changes/*|web/*|desktop/*|mobile/*|ios/*|.npmrc|docker/*|deploy/*|examples/*|rfc/*|looper/db/*|looper/agents/v1_domains/*) ;;
+                  *) darwin=true ;;
                 esac
                 # Include staging and source-fingerprint inputs outside web/.
                 case "$path" in
@@ -61,6 +71,7 @@ jobs:
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "darwin=$darwin" >> "$GITHUB_OUTPUT"
 
   changelog-fragment:
     # Hosted and cheap: a pull request that changes looper/ or web/src/ must add a fragment under changes/.
@@ -99,6 +110,7 @@ jobs:
       matrix: ${{ steps.route.outputs.matrix }}
       summary_runner: ${{ steps.route.outputs.summary_runner }}
       pool: ${{ steps.route.outputs.pool }}
+      darwin_runner: ${{ steps.route.outputs.darwin_runner }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -116,6 +128,9 @@ jobs:
           ACTOR: ${{ github.actor }}
           PHY_POD_CAP: ${{ vars.PHY_POD_CAP }}
           PHY_RUN_PODS: ${{ vars.PHY_RUN_PODS }}
+          MAC_RUNNER_CAP: ${{ vars.MAC_RUNNER_CAP }}
+          MAC_RUNNER_ONLINE: ${{ vars.MAC_RUNNER_ONLINE }}
+          MAC_HOSTED_FALLBACK: ${{ vars.MAC_HOSTED_FALLBACK }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/ci/phy_route.py route
 
@@ -656,13 +671,14 @@ jobs:
         run: uv run --extra test python -m pytest -q -s tests/test_ci_shards.py::test_collection_time_assignment_matches_post_collection_on_real_tree
 
   darwin-kernel:
-    # GitHub-hosted macOS runner for tests that exercise macOS kernel enforcement (Seatbelt / sandbox-exec,
+    # macOS runner for tests that exercise macOS kernel enforcement (Seatbelt / sandbox-exec,
     # libproc, BSD file flags). Linux shards and nested sandboxes skip these tests. Runs in parallel with
-    # the Linux shards (needs only `changes`, never `agent-system` or `route`) without PostgreSQL.
+    # the Linux shards without PostgreSQL; `route` sends it to the self-hosted `mac-looper` runner when
+    # online and healthy for same-repo runs, falling back to `macos-15-intel` otherwise.
     name: macOS kernel sandbox tests
-    needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
-    runs-on: macos-latest
+    needs: [changes, route]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.darwin == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-'))) }}
+    runs-on: ${{ needs.route.outputs.darwin_runner || 'macos-15-intel' }}
     timeout-minutes: 45
     outputs:
       tests_started: ${{ steps.mark-tests-started.outputs.started }}

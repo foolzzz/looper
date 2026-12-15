@@ -7,7 +7,7 @@ This is a scheduling rule for our own runs, not an access boundary: a pull reque
 carries, so who may run code on the pool is decided by the repository's approval setting for outside contributors
 (see docs/ci-runner-pool.md, "Who can run code on the pool").
 
-    phy_route.py route   -> GITHUB_OUTPUT lines (matrix=..., reason=...)
+    phy_route.py route   -> GITHUB_OUTPUT lines (matrix=..., reason=..., darwin_runner=..., darwin_reason=...)
     phy_route.py workers -> pytest worker count for the current runner, from the cgroup CPU limit
     phy_route.py watchdog -> (hosted job of a pool run) exit 1 when a pool job is stuck queued or never finishes
 """
@@ -26,6 +26,14 @@ from typing import Callable
 
 HOSTED = "ubuntu-24.04"
 PHY = "phy-looper"
+MAC_RUNNER = "mac-looper"
+DEFAULT_MAC_HOSTED = "macos-15-intel"
+MAC_HOSTED_RE = re.compile(r"^macos-[\w.-]+$")
+MAX_MAC_RUNNER_CAP = 8
+MAC_RUNNER_CAP_DEFAULT = 0
+MAC_UNHEALTHY_WAIT_MIN = 2  # fast fallback when a local Mac runner goes offline or sleeps
+DARWIN_JOB_NAME = "macOS kernel sandbox tests"
+DARWIN_TIMEOUT_MIN = 45  # timeout-minutes of the darwin-kernel job
 SHARDS = 8  # shards of a hosted run: split by 8, pytest -n auto
 # A pool run is split by PER_RUN (default 4): fewer pods, each with -n 12. Measured on one branch head, the pool's
 # node limit is the disk the databases write to, not CPU; with the database data directory in memory (the pool's
@@ -135,11 +143,8 @@ def int_setting(raw: str | None, default: int, name: str, warnings: list[str], l
     return default
 
 
-def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
-               per_run: int = PER_RUN) -> tuple[int, int, float, int]:
-    """(pool jobs queued or running, slots reserved by runs that routed but have no shards yet (per_run each) and by
-    runs whose summary job is due on the pool but not created yet (1 each), longest start wait in minutes within the
-    lookback, pool shards that timed out within the lookback)."""
+def _fetch_runs(fetch: Fetch, repo: str, now: dt.datetime) -> dict[int, str]:
+    """Active and recent workflow runs within LOOKBACK_MIN (run id -> status)."""
     since = (now - dt.timedelta(minutes=LOOKBACK_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ")
     runs: dict[int, str] = {}  # run id -> the run's status ("" when the API gave none)
     for status in ("queued", "in_progress"):
@@ -149,6 +154,36 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
         runs.setdefault(run["id"], run.get("status") or "")
     if len(runs) > MAX_RUNS:
         raise RuntimeError(f"{len(runs)} active runs; not scanning them all")
+    return runs
+
+
+def _cached_fetch(fetch: Fetch) -> Fetch:
+    """Memoize API responses (and errors) for one `route` invocation so pool and Mac checks share one scan."""
+    cache: dict[str, tuple[bool, object]] = {}
+
+    def cached(path: str) -> dict:
+        if path in cache:
+            ok, payload = cache[path]
+            if ok:
+                return payload  # type: ignore[return-value]
+            raise payload  # type: ignore[misc]
+        try:
+            data = fetch(path)
+        except Exception as exc:
+            cache[path] = (False, exc)
+            raise
+        cache[path] = (True, data)
+        return data
+
+    return cached
+
+
+def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
+               per_run: int = PER_RUN) -> tuple[int, int, float, int]:
+    """(pool jobs queued or running, slots reserved by runs that routed but have no shards yet (per_run each) and by
+    runs whose summary job is due on the pool but not created yet (1 each), longest start wait in minutes within the
+    lookback, pool shards that timed out within the lookback)."""
+    runs = _fetch_runs(fetch, repo, now)
     in_flight, reserved, longest, timed_out = 0, 0, 0.0, 0
     own_run_id = int(own_run) if str(own_run).isdigit() else None
     window = now - dt.timedelta(minutes=LOOKBACK_MIN)
@@ -220,6 +255,108 @@ def decide(event: str, head_repo: str, base_repo: str, requested: str, fetch: Fe
     if room >= per_run:  # all or nothing: a run never mixes the two splits
         return pool_matrix(per_run), f"{detail}: whole run on the pool ({per_run} shards)"
     return hosted_matrix(), f"{detail}: room for {max(room, 0)}, run needs {per_run}: whole run hosted"
+
+
+def mac_hosted_fallback(raw: str | None, warnings: list[str] | None = None) -> str:
+    """Validate MAC_HOSTED_FALLBACK against `^macos-[\\w.-]+$`, falling back to DEFAULT_MAC_HOSTED."""
+    text = (raw or "").strip()
+    if not text:
+        return DEFAULT_MAC_HOSTED
+    if MAC_HOSTED_RE.fullmatch(text):
+        return text
+    if warnings is not None:
+        warnings.append(f"MAC_HOSTED_FALLBACK={text[:30]!r} does not match ^macos-[\\w.-]+$; using {DEFAULT_MAC_HOSTED}")
+    return DEFAULT_MAC_HOSTED
+
+
+def _is_mac_job(job: dict) -> bool:
+    """True when a job targets the self-hosted `mac-looper` runner."""
+    labels = job.get("labels") or []
+    if MAC_RUNNER in labels:
+        return True
+    runner_name = str(job.get("runner_name") or "")
+    return runner_name.startswith(MAC_RUNNER)
+
+
+def _mac_hit_timeout(job: dict, started: dt.datetime | None) -> bool:
+    """True when a `mac-looper` job timed out (including GitHub's `cancelled` conclusion at `timeout-minutes`)."""
+    conclusion = job.get("conclusion")
+    if conclusion == "timed_out":
+        return True
+    done = _parse(job.get("completed_at"))
+    return (conclusion == "cancelled" and started is not None and done is not None
+            and (done - started).total_seconds() >= (DARWIN_TIMEOUT_MIN - 1) * 60)
+
+
+def mac_state(fetch: Fetch, repo: str, now: dt.datetime) -> tuple[int, float, int]:
+    """(mac-looper jobs queued or running, longest start wait in minutes within lookback, timed out within lookback)."""
+    runs = _fetch_runs(fetch, repo, now)
+    in_flight, longest, timed_out = 0, 0.0, 0
+    window = now - dt.timedelta(minutes=LOOKBACK_MIN)
+    for run_id in runs:
+        jobs = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
+        for job in jobs:
+            if not _is_mac_job(job):
+                continue
+            status = job.get("status")
+            created = _parse(job.get("created_at"))
+            started = _started(job)
+            finished = _parse(job.get("completed_at"))
+            active = status in ("queued", "in_progress", "waiting", "pending")
+            if active:
+                in_flight += 1
+            if _mac_hit_timeout(job, started) and ((finished is not None and finished >= window) or (
+                    finished is None and created is not None and created >= window)):
+                timed_out += 1
+            if created is None:
+                continue
+            if created < window and not (active and started is None):
+                continue
+            end = started or (finished if status == "completed" else None) or now
+            longest = max(longest, (end - created).total_seconds() / 60)
+    return in_flight, longest, timed_out
+
+
+def pick_darwin_runner(
+    event: str,
+    head_repo: str,
+    base_repo: str,
+    requested: str,
+    fetch: Fetch | None,
+    now: dt.datetime | None = None,
+    *,
+    actor: str = "",
+    mac_cap: int = MAC_RUNNER_CAP_DEFAULT,
+    mac_online: str = "",
+    hosted_fallback: str | None = None,
+) -> tuple[str, str]:
+    """Return (darwin_runner, reason) for `darwin-kernel`. `fetch` is only called when `mac-looper` is eligible."""
+    fallback = mac_hosted_fallback(hosted_fallback)
+    if event == "pull_request" and head_repo != base_repo:
+        return fallback, f"fork pull request: {fallback}"
+    if event not in ("pull_request", "workflow_dispatch"):
+        return fallback, f"event {event}: {fallback}"
+    if actor.endswith("[bot]"):
+        return fallback, f"bot actor: {fallback}"
+    if requested == "hosted":
+        return fallback, f"dispatch runner=hosted: {fallback}"
+    online = (mac_online or "").strip().lower()
+    if online in ("0", "false"):
+        return fallback, f"{MAC_RUNNER} offline (MAC_RUNNER_ONLINE={mac_online.strip()}): {fallback}"
+    if mac_cap <= 0:
+        return fallback, f"{MAC_RUNNER} cap is {mac_cap}: {fallback}"
+    try:
+        in_flight, longest, timed_out = mac_state(
+            fetch, base_repo, now or dt.datetime.now(dt.timezone.utc))
+    except Exception as exc:
+        return fallback, f"{MAC_RUNNER} state unavailable ({type(exc).__name__}): {fallback}"
+    if longest > MAC_UNHEALTHY_WAIT_MIN:
+        return fallback, f"{MAC_RUNNER} unhealthy (a job waited {longest:.1f} min > {MAC_UNHEALTHY_WAIT_MIN}): {fallback}"
+    if timed_out:
+        return fallback, f"{MAC_RUNNER} unhealthy ({timed_out} job(s) timed out in the last {LOOKBACK_MIN} min): {fallback}"
+    if in_flight < mac_cap:
+        return MAC_RUNNER, f"{MAC_RUNNER} available (in flight {in_flight}, cap {mac_cap}, longest wait {longest:.1f} min)"
+    return fallback, f"{MAC_RUNNER} full (in flight {in_flight}, cap {mac_cap}): {fallback}"
 
 
 def _is_shard(job: dict) -> bool:
@@ -344,20 +481,34 @@ def main(argv: list[str]) -> int:
     event = os.environ.get("EVENT_NAME", "")
     token = os.environ.get("GITHUB_TOKEN", "")
     base = os.environ.get("BASE_REPO", "")
-    fetch = github_fetch(token) if token and base else None
+    fetch = _cached_fetch(github_fetch(token)) if token and base else None
+    now = dt.datetime.now(dt.timezone.utc)
     warnings: list[str] = []
     pod_cap = int_setting(os.environ.get("PHY_POD_CAP"), POD_CAP, "PHY_POD_CAP", warnings, 0, MAX_POD_CAP)
     per_run = int_setting(os.environ.get("PHY_RUN_PODS"), PER_RUN, "PHY_RUN_PODS", warnings, 1, SHARDS)
+    mac_cap = int_setting(os.environ.get("MAC_RUNNER_CAP"), MAC_RUNNER_CAP_DEFAULT, "MAC_RUNNER_CAP",
+                          warnings, 0, MAX_MAC_RUNNER_CAP)
+    fallback_mac = mac_hosted_fallback(os.environ.get("MAC_HOSTED_FALLBACK"), warnings)
     for line in warnings:
         print(f"route: warning: {line}", file=sys.stderr)
-    matrix, reason = decide(event, os.environ.get("HEAD_REPO", ""), base,
-                            os.environ.get("REQUESTED_RUNNER", "auto"), fetch,
-                            actor=os.environ.get("ACTOR", ""), own_run=os.environ.get("GITHUB_RUN_ID", ""),
+    head_repo = os.environ.get("HEAD_REPO", "")
+    requested = os.environ.get("REQUESTED_RUNNER", "auto")
+    actor = os.environ.get("ACTOR", "")
+    matrix, reason = decide(event, head_repo, base, requested, fetch, now,
+                            actor=actor, own_run=os.environ.get("GITHUB_RUN_ID", ""),
                             per_run=per_run, pod_cap=pod_cap)
+    darwin_runner, darwin_reason = pick_darwin_runner(
+        event, head_repo, base, requested, fetch, now,
+        actor=actor, mac_cap=mac_cap,
+        mac_online=os.environ.get("MAC_RUNNER_ONLINE", ""),
+        hosted_fallback=fallback_mac,
+    )
     print(f"route: {reason}", file=sys.stderr)
+    print(f"route: darwin: {darwin_reason}", file=sys.stderr)
     out = os.environ.get("GITHUB_OUTPUT")
     lines = (f"matrix={json.dumps(matrix, separators=(',', ':'))}\nreason={reason}\n"
-             f"summary_runner={summary_runner(matrix)}\npool={'true' if summary_runner(matrix) == PHY else 'false'}\n")
+             f"summary_runner={summary_runner(matrix)}\npool={'true' if summary_runner(matrix) == PHY else 'false'}\n"
+             f"darwin_runner={darwin_runner}\ndarwin_reason={darwin_reason}\n")
     if out:
         with open(out, "a", encoding="utf-8") as fh:
             fh.write(lines)
@@ -373,7 +524,8 @@ if __name__ == "__main__":
         print(f"route: unexpected {type(exc).__name__}: hosted", file=sys.stderr)
         if sys.argv[1:2] == ["route"]:
             line = (f"matrix={json.dumps(hosted_matrix(), separators=(',', ':'))}\nreason=unexpected error: hosted\n"
-                    f"summary_runner={HOSTED}\npool=false\n")
+                    f"summary_runner={HOSTED}\npool=false\n"
+                    f"darwin_runner={DEFAULT_MAC_HOSTED}\ndarwin_reason=unexpected error: {DEFAULT_MAC_HOSTED}\n")
             out = os.environ.get("GITHUB_OUTPUT")
             if out:
                 with open(out, "a", encoding="utf-8") as fh:

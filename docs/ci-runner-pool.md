@@ -114,8 +114,30 @@ If a run is stuck behind pool shards, "Re-run all jobs" runs the route job again
 sends everything to hosted runners. Do not use "Re-run failed jobs": it reuses the earlier route output, so the
 shards go back to the pool.
 
-Only the long test shards, and the summary after successful pool shards, can move. `changes`, `route`, the
+Only the long test shards, the summary after successful pool shards, and `darwin-kernel` (below) can move to self-hosted runners. `changes`, `route`, the
 watchdog, the dashboard, provenance and bridge jobs stay hosted.
+
+### macOS kernel runner routing (`mac-looper`)
+
+`darwin-kernel` (`macOS kernel sandbox tests`) is skipped on pull requests whose changed files stay inside the
+non-kernel allowlist in `jobs.changes` (docs, changelog fragments, web/desktop/mobile clients, packaging/deploy assets,
+`looper/db/*`, and `looper/agents/v1_domains/*`), and always runs on `workflow_dispatch` and `codex/release-*` pull
+requests. When it runs, `route` chooses its runner and writes `darwin_runner` and `darwin_reason`:
+
+- **Default / fallback (`MAC_HOSTED_FALLBACK`).** Defaults to `macos-15-intel` (avoiding GitHub's congested arm64
+  `macos-latest` pool). Any repository variable value matching `^macos-[\w.-]+$` overrides the fallback; invalid values
+  warn once and fall back to `macos-15-intel`.
+- **Self-hosted routing (`mac-looper`).** Controlled by two repository variables:
+  - `MAC_RUNNER_CAP`: integer `0..8`, default `0`. When unset or `0`, `darwin-kernel` always uses the hosted fallback
+    without querying the API.
+  - `MAC_RUNNER_ONLINE`: set to `0` (or `false`) to immediately drain `mac-looper` to the hosted fallback with no code
+    change; unset or `1` allows routing when `MAC_RUNNER_CAP >= 1`.
+- **Safety and health gates.** Fork pull requests, bot actors (`*[bot]`), events other than `pull_request` and
+  `workflow_dispatch`, and `workflow_dispatch` runs with `runner=hosted` always get the hosted fallback. Otherwise
+  `phy_route.py` reuses the cached active/recent runs scan from the same `route` step: if any `mac-looper` job in the
+  last 30 minutes waited more than 2 minutes (`MAC_UNHEALTHY_WAIT_MIN`) to start or timed out, or if active/queued
+  `mac-looper` jobs have reached `MAC_RUNNER_CAP`, or if the API query fails, the job falls back to
+  `MAC_HOSTED_FALLBACK`.
 
 ### Rerunning failed tests once (pool shards only)
 
