@@ -64,6 +64,14 @@ async function show(node: ReactNode) {
 }
 
 beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  localStorage.setItem("looper.work.right-collapsed", "false");
+  localStorage.setItem("looper.work.section.detail-steps", "true");
+  localStorage.setItem("looper.work.section.detail-gates", "true");
+  localStorage.setItem("looper.work.section.detail-controls", "true");
+  localStorage.setItem("looper.work.section.detail-changes", "true");
+  localStorage.setItem("looper.work.section.detail-cost", "true");
   api.fetchTaskDetail.mockReset();
   api.fetchChatMessages.mockReset();
   api.fetchChatTargets.mockReset();
@@ -149,7 +157,7 @@ describe("Work plan on the page", () => {
     expect(list.style.width).toBe("20rem");
     expect(host.querySelector("#work-steps-title")).toBeNull();
     const opener = host.querySelector('[aria-haspopup="dialog"]') as HTMLButtonElement;
-    expect(opener.textContent).toBe("任务详情");
+    expect(opener.getAttribute("aria-label")).toBe("展开任务详情");
     await act(async () => opener.click());
     const panel = host.querySelector('[role="dialog"]') as HTMLElement;
     const title = panel.querySelector("#work-steps-title") as HTMLElement;
@@ -184,7 +192,7 @@ describe("Work plan on the page", () => {
     expect(host.querySelectorAll('aside[aria-label="任务详情"]')).toHaveLength(1);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
     expect(host.querySelectorAll('[role="separator"]')).toHaveLength(2);
-    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "收起")).toBe(true);
-    expect([...host.querySelectorAll("button")].some((button) => button.textContent === "任务详情")).toBe(false);
+    expect([...host.querySelectorAll("button")].some((button) => button.getAttribute("aria-label") === "收起任务详情")).toBe(true);
+    expect([...host.querySelectorAll("button")].some((button) => button.getAttribute("aria-label") === "展开任务详情")).toBe(false);
   });
 });

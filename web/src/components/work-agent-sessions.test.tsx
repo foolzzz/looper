@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkAgentSessions } from "@/components/work-agent-sessions";
+import { digitalEmployeeDisplayName, WorkAgentSessions } from "@/components/work-agent-sessions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -14,6 +14,7 @@ async function settle() {
 }
 
 beforeEach(() => {
+  window.localStorage.clear();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -27,7 +28,15 @@ afterEach(() => {
 });
 
 describe("WorkAgentSessions", () => {
-  it("lists fleet managers and their sessions, switches sessions, creates a new session and restores archived ones", async () => {
+  it("retires default 管家 label to 数字员工 while preserving explicit custom names", () => {
+    expect(digitalEmployeeDisplayName(undefined)).toBe("数字员工");
+    expect(digitalEmployeeDisplayName("")).toBe("数字员工");
+    expect(digitalEmployeeDisplayName("管家")).toBe("数字员工");
+    expect(digitalEmployeeDisplayName("Manager")).toBe("数字员工");
+    expect(digitalEmployeeDisplayName("研发搭档")).toBe("研发搭档");
+  });
+
+  it("shows one unified 会话 list without 其他数字员工, creates sessions via icon-only +, and restores archived sessions", async () => {
     const calls: { url: string; body: Record<string, unknown> }[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
@@ -48,25 +57,6 @@ describe("WorkAgentSessions", () => {
         return Response.json({ status: "ok", result: { targets: [] } });
       }
       if (String(url).includes("/operator_chat/sessions")) {
-        if (body.manager === "manager-ops") {
-          return Response.json({
-            status: "ok",
-            result: {
-              sessions: [
-                {
-                  session_id: "lark:oc_ops_1",
-                  client: null,
-                  channel: "lark",
-                  message_count: 14,
-                  first_message_at: "2026-12-14T10:00:00Z",
-                  last_message_at: "2026-12-14T12:00:00Z",
-                  last_role: "assistant",
-                  last_content: "告警已自动止损并生成复盘",
-                },
-              ],
-            },
-          });
-        }
         return Response.json({
           status: "ok",
           result: {
@@ -81,14 +71,21 @@ describe("WorkAgentSessions", () => {
                 last_role: "user",
                 last_content: "帮我检查昨天的构建",
               },
+              {
+                session_id: "lark:oc_unified_1",
+                client: null,
+                channel: "lark",
+                message_count: 14,
+                first_message_at: "2026-12-14T10:00:00Z",
+                last_message_at: "2026-12-14T12:00:00Z",
+                last_role: "assistant",
+                last_content: "告警已自动止损并生成复盘",
+              },
             ],
           },
         });
       }
       if (String(url).includes("/manager_sessions/list")) {
-        if (body.manager_id === "manager-ops") {
-          return Response.json({ status: "ok", result: { sessions: [] } });
-        }
         return Response.json({
           status: "ok",
           result: {
@@ -135,15 +132,17 @@ describe("WorkAgentSessions", () => {
     });
     await settle();
 
-    // Default manager link preserves exact anchor contract for WorkList tests.
-    const links = [...host.querySelectorAll("a")];
-    expect(links).toHaveLength(1);
-    expect(links[0].textContent?.trim()).toBe("管家");
-    expect(links[0].getAttribute("href")).toBe("#work/manager");
+    // Multi-manager roster is retired; unified 会话 section is rendered.
+    expect(host.querySelector('[aria-label="其他数字员工"]')).toBeNull();
+    expect(host.textContent).not.toContain("运维助手");
+    expect(host.textContent).not.toContain("管家");
+    expect(host.querySelector('section[aria-label="会话"]')).not.toBeNull();
 
-    // Named operator session with archived badge appears.
+    // Named operator session with archived badge and unified Lark session appear together.
     expect(host.textContent).toContain("发布排障");
     expect(host.textContent).toContain("已归档");
+    expect(host.textContent).toContain("告警已自动止损并生成复盘");
+    expect(host.textContent).toContain("飞书");
 
     // Restore archived session works.
     const restoreBtn = host.querySelector<HTMLButtonElement>('button[aria-label="恢复会话 发布排障"]')!;
@@ -152,24 +151,36 @@ describe("WorkAgentSessions", () => {
     expect(calls.some((c) => c.url.includes("/manager_sessions/restore"))).toBe(true);
     expect(onSelectSession).toHaveBeenCalledWith("manager", "op-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
-    // Create new session for default manager uses manager_sessions/create.
-    const createBtn = host.querySelector<HTMLButtonElement>('button[aria-label="新建管家会话"]')!;
+    // Icon-only `+` button creates a new session and selects it immediately.
+    const createBtn = host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]')!;
+    expect(createBtn.getAttribute("title")).toBe("新建会话 (N)");
+    expect(createBtn.textContent?.trim()).toBe("");
     await act(async () => { createBtn.click(); });
     await settle();
     expect(calls.some((c) => c.url.includes("/manager_sessions/create"))).toBe(true);
     expect(onSelectSession).toHaveBeenCalledWith("manager", "op-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
-    // Switch to another fleet manager and select its Lark session.
-    const opsBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("运维助手"))!;
-    await act(async () => { opsBtn.click(); });
-    await settle();
-    expect(onOpenManager).toHaveBeenCalledWith("manager-ops");
-    expect(host.textContent).toContain("告警已自动止损并生成复盘");
-    expect(host.textContent).toContain("飞书");
-
-    const larkSessionBtn = host.querySelector<HTMLButtonElement>('button[data-session-id="lark:oc_ops_1"]')!;
+    // Selecting a Lark session in the unified list selects it on manager.
+    const larkSessionBtn = host.querySelector<HTMLButtonElement>('button[data-session-id="lark:oc_unified_1"]')!;
     await act(async () => { larkSessionBtn.click(); });
     await settle();
-    expect(onSelectSession).toHaveBeenCalledWith("manager-ops", "lark:oc_ops_1");
+    expect(onSelectSession).toHaveBeenCalledWith("manager", "lark:oc_unified_1");
+  });
+
+  it("shows 数字员工 primary link when no sessions exist yet", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: {} })));
+    await act(async () => {
+      root.render(
+        <WorkAgentSessions
+          selection={{ kind: "manager" }}
+          onOpenManager={vi.fn()}
+          onSelectSession={vi.fn()}
+        />,
+      );
+    });
+    await settle();
+    const link = host.querySelector<HTMLAnchorElement>('a[href="#work/manager"]')!;
+    expect(link).not.toBeNull();
+    expect(link.textContent?.trim()).toBe("数字员工");
   });
 });

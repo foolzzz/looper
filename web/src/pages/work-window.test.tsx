@@ -54,7 +54,7 @@ async function reopen(width = window.innerWidth) {
 }
 
 function button(label: string): HTMLButtonElement | undefined {
-  return [...host.querySelectorAll("button")].find((item) => item.textContent === label);
+  return [...host.querySelectorAll("button")].find((item) => item.textContent === label || item.getAttribute("aria-label") === label);
 }
 
 function page(): HTMLElement {
@@ -100,17 +100,40 @@ afterEach(() => {
 });
 
 describe("work window columns", () => {
+  it("hides right detail panel by default and toggles Work left pane via button and Cmd/Ctrl+\\", async () => {
+    await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
+    expect(button("展开任务详情")).toBeTruthy();
+
+    const leftPane = host.querySelector('aside[data-work-list-pane]') as HTMLElement;
+    expect(leftPane.hidden).toBe(false);
+
+    // Collapse Work left pane via icon button.
+    await act(async () => { button("收起左栏")?.click(); });
+    expect(leftPane.hidden).toBe(true);
+    expect(localStorage.getItem("looper.work.leftCollapsed")).toBe("true");
+    expect(host.querySelector('[aria-label="调整左栏宽度"]')).toBeNull();
+
+    // Expand again via Cmd+\ shortcut.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "\\", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(leftPane.hidden).toBe(false);
+    expect(localStorage.getItem("looper.work.leftCollapsed")).toBe("false");
+  });
+
   it("restores clamped column widths and a separate collapsed state", async () => {
     localStorage.setItem("looper.work.col-left", "24");
     localStorage.setItem("looper.work.col-right", "30");
+    localStorage.setItem("looper.work.right-collapsed", "false");
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
     const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
     const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
     expect(list.style.width).toBe("24rem");
     expect(panel.style.width).toBe("30rem");
     expect(panel.getAttribute("role")).toBeNull();
-    expect(button("收起")).toBeTruthy();
-    expect(button("任务详情")).toBeUndefined();
+    expect(button("收起任务详情")).toBeTruthy();
+    expect(button("展开任务详情")).toBeUndefined();
 
     localStorage.setItem("looper.work.col-left", "abc");
     localStorage.setItem("looper.work.col-right", "");
@@ -118,8 +141,8 @@ describe("work window columns", () => {
     await reopen();
     expect((host.querySelector('aside[aria-label="任务列表"]') as HTMLElement).style.width).toBe("20rem");
     expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
-    expect(button("任务详情")?.getAttribute("aria-haspopup")).toBeNull();
-    expect(button("收起")).toBeUndefined();
+    expect(button("展开任务详情")?.getAttribute("aria-haspopup")).toBeNull();
+    expect(button("收起任务详情")).toBeUndefined();
 
     localStorage.setItem("looper.work.col-left", "100");
     localStorage.setItem("looper.work.col-right", "1");
@@ -133,6 +156,7 @@ describe("work window columns", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("denied"); });
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("denied"); });
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    await act(async () => { button("展开任务详情")?.click(); });
     const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
     const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
     expect(list.style.width).toBe("20rem");
@@ -148,6 +172,7 @@ describe("work window columns", () => {
   });
 
   it("remembers a drag and arrow-key width for this browser", async () => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
     const list = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
     const handle = host.querySelector('[aria-label="调整左栏宽度"]') as HTMLElement;
@@ -161,18 +186,20 @@ describe("work window columns", () => {
     });
     expect(list.style.width).toBe("22rem");
     expect(localStorage.getItem("looper.work.col-left")).toBe("22");
-    await act(async () => { button("收起")?.click(); });
+    await act(async () => { button("收起任务详情")?.click(); });
     expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
     expect(localStorage.getItem("looper.work.right-collapsed")).toBe("true");
     expect(localStorage.getItem("looper.work.col-right")).toBeNull();
-    await act(async () => { button("任务详情")?.click(); });
+    await act(async () => { button("展开任务详情")?.click(); });
     expect((host.querySelector('aside[aria-label="任务详情"]') as HTMLElement).style.width).toBe("18rem");
     expect(localStorage.getItem("looper.work.right-collapsed")).toBe("false");
   });
 });
 
 describe("work window breakpoints and drawers", () => {
-  it("keeps three columns at 1440 and a fixed left column with a right drawer at 900", async () => {
+  it("keeps three columns at 1440 when right panel is open and a fixed left column with a right drawer at 900", async () => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
+    localStorage.setItem("looper.work.section.detail-changes", "true");
     window.innerWidth = 1440;
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
     const panel = host.querySelector('aside[aria-label="任务详情"]') as HTMLElement;
@@ -187,7 +214,7 @@ describe("work window breakpoints and drawers", () => {
     expect(list.className).not.toContain("fixed");
     expect(host.querySelectorAll('[role="separator"]')).toHaveLength(0);
     expect(host.querySelector('aside[aria-label="任务详情"]')).toBeNull();
-    await act(async () => { button("任务详情")?.click(); });
+    await act(async () => { button("展开任务详情")?.click(); });
     await settle();
     const drawer = host.querySelector('[role="dialog"]') as HTMLElement;
     expect(drawer.getAttribute("aria-modal")).toBe("true");
@@ -232,8 +259,8 @@ describe("work window breakpoints and drawers", () => {
     expect(list.getAttribute("role")).toBeNull();
     expect(list.textContent).toContain("Tasks");
 
-    const listOpener = button("任务列表") as HTMLButtonElement;
-    const detailOpener = button("任务详情") as HTMLButtonElement;
+    const listOpener = button("打开任务列表") as HTMLButtonElement;
+    const detailOpener = button("展开任务详情") as HTMLButtonElement;
     await act(async () => { listOpener.click(); });
     expect(list.getAttribute("role")).toBe("dialog");
     expect(list.getAttribute("aria-modal")).toBe("true");
@@ -379,6 +406,7 @@ describe("work window viewport clamp", () => {
   }
 
   it("stops drags at 1280 and at 1100 before the conversation is under 480px", async () => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
     window.innerWidth = 1280;
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
     await drag("调整右栏宽度", -4000);
@@ -415,6 +443,7 @@ describe("work window viewport clamp", () => {
   });
 
   it("re-clamps stored widths on load and on resize, and restores them when the viewport grows", async () => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
     localStorage.setItem("looper.work.col-left", "28");
     localStorage.setItem("looper.work.col-right", "32");
     window.innerWidth = 1100;

@@ -1,4 +1,4 @@
-import { FileText, Paperclip, Send, Square, X } from "lucide-react";
+import { ArrowUp, FileText, Plus, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   ComposerAutocomplete,
@@ -471,34 +471,8 @@ export function ChatComposer(props: ChatComposerProps) {
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={handleDrop}
-        className={`flex flex-wrap items-end gap-2 rounded-xl transition-colors ${dragging ? "ring-2 ring-primary/40 bg-primary/5 p-1" : ""}`}
+        className={`flex flex-col rounded-2xl border bg-card shadow-sm transition-all focus-within:border-ring/50 focus-within:ring-2 focus-within:ring-ring/20 ${dragging ? "border-primary/50 ring-2 ring-primary/40 bg-primary/5" : "border-border/70"}`}
       >
-        {attachmentsEnabled && (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              hidden
-              onChange={(e) => {
-                if (e.target.files) void addFiles(e.target.files);
-                e.target.value = "";
-              }}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              disabled={disabled || replying}
-              aria-label="添加附件"
-              title="添加图片或文件（也支持 ⌘V 粘贴截图或拖放）"
-              onClick={() => fileInputRef.current?.click()}
-              className="h-11 w-10 shrink-0 text-muted-foreground hover:text-foreground"
-            >
-              <Paperclip className="h-4 w-4" aria-hidden="true" />
-            </Button>
-          </>
-        )}
         <textarea
           ref={inputRef}
           rows={1}
@@ -516,72 +490,102 @@ export function ChatComposer(props: ChatComposerProps) {
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           aria-label={copy.message}
-          className="max-h-40 min-h-11 min-w-[12rem] flex-1 resize-none overflow-y-auto rounded-xl border border-input bg-card/75 px-4 py-2.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)] outline-none transition-shadow focus:border-ring/50 focus:ring-2 focus:ring-ring/25"
+          className="max-h-40 min-h-11 w-full resize-none overflow-y-auto bg-transparent px-4 pt-3 pb-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground outline-none disabled:opacity-60"
           autoFocus
         />
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-        {voiceDictationEnabled && (
-          <VoiceDictationButton
-            disabled={disabled}
-            onTranscript={(text, { isFinal }) => {
-              if (!isFinal) return;
-              const trimmed = text.trim();
-              if (!trimmed) return;
-              onDraft(draft ? `${draft.trimEnd()} ${trimmed}` : trimmed);
-            }}
-          />
-        )}
-        {replying ? (
-          <>
-            {canStop ? (
-              <Button type="button" variant="destructive" className="h-11 w-11 shrink-0 p-0" aria-label={copy.stop} onClick={onStop}>
-                <Square className="h-4 w-4 fill-current" aria-hidden="true" />
-              </Button>
-            ) : (
-              stopRefusal && (
-                // A disabled button gets no pointer events: the wrapper carries the tooltip.
-                <span title={stopRefusal} className="shrink-0">
-                  <Button type="button" variant="destructive" className="h-11 w-11 p-0" aria-label={`${copy.stopReason}: ${stopRefusal}`} disabled>
-                    <Square className="h-4 w-4 fill-current" aria-hidden="true" />
+        <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {attachmentsEnabled && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files) void addFiles(e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={disabled || replying}
+                  aria-label="添加附件"
+                  title="添加图片或文件（也支持 ⌘V 粘贴截图或拖放）"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </>
+            )}
+            {footerLeft && <div className="min-w-0">{footerLeft}</div>}
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {voiceDictationEnabled && (
+              <VoiceDictationButton
+                disabled={disabled}
+                onTranscript={(text, { isFinal }) => {
+                  if (!isFinal) return;
+                  const trimmed = text.trim();
+                  if (!trimmed) return;
+                  onDraft(draft ? `${draft.trimEnd()} ${trimmed}` : trimmed);
+                }}
+              />
+            )}
+            {replying ? (
+              <>
+                {canStop ? (
+                  <Button type="button" variant="destructive" className="h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 rounded-full p-0" aria-label={copy.stop} onClick={onStop}>
+                    <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                   </Button>
-                </span>
-              )
-            )}
-            <Button type="submit" variant={submitVariant} className="h-11 min-w-11 shrink-0" aria-label={copy.queue} disabled={disabled || !hasDraft || full}>
-              {copy.queueButton}
-            </Button>
-            {steerReady && (
-              <Button
-                type="button"
-                variant="outline"
-                className="h-11 min-w-11 shrink-0"
-                aria-label={(copy.steer ?? DEFAULT_COPY.steer!)(shortcut)}
-                disabled={disabled || steerText === ""}
-                onClick={() => steerNow(steerText)}
+                ) : (
+                  stopRefusal && (
+                    // A disabled button gets no pointer events: the wrapper carries the tooltip.
+                    <span title={stopRefusal} className="shrink-0">
+                      <Button type="button" variant="destructive" className="h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 rounded-full p-0" aria-label={`${copy.stopReason}: ${stopRefusal}`} disabled>
+                        <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                      </Button>
+                    </span>
+                  )
+                )}
+                <Button type="submit" variant={submitVariant} size="sm" className="h-8 pointer-coarse:h-11 shrink-0 rounded-full px-3 text-xs" aria-label={copy.queue} disabled={disabled || !hasDraft || full}>
+                  {copy.queueButton}
+                </Button>
+                {steerReady && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 min-w-11 pointer-coarse:h-11 shrink-0 rounded-full px-3 text-xs"
+                    aria-label={(copy.steer ?? DEFAULT_COPY.steer!)(shortcut)}
+                    disabled={disabled || steerText === ""}
+                    onClick={() => steerNow(steerText)}
+                  >
+                    {copy.steerButton ?? DEFAULT_COPY.steerButton}
+                  </Button>
+                )}
+              </>
+            ) : (
+              <button
+                type="submit"
+                aria-label={copy.send}
+                title={copy.send}
+                disabled={disabled || !canSubmitIdle}
+                className={`flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  !disabled && canSubmitIdle
+                    ? "bg-foreground text-background hover:bg-foreground/90"
+                    : "bg-muted text-muted-foreground/60 cursor-not-allowed"
+                }`}
               >
-                {copy.steerButton ?? DEFAULT_COPY.steerButton}
-              </Button>
+                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              </button>
             )}
-          </>
-        ) : (
-          <Button type="submit" variant={submitVariant} className="h-11 w-11 p-0" aria-label={copy.send} disabled={disabled || !canSubmitIdle}>
-            <Send className="h-4 w-4" aria-hidden="true" />
-          </Button>
-        )}
+          </div>
         </div>
       </form>
-      {(footerLeft || attachmentsEnabled) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-          <div className="min-w-0">{footerLeft}</div>
-          {attachmentsEnabled && (
-            <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
-              / 指令 · @ 提及 · ⌘V 粘贴截图
-            </span>
-          )}
-        </div>
-      )}
       {shownNotice && (
-        <p role="status" className="text-xs text-muted-foreground">
+        <p role="status" className="px-1 text-xs text-muted-foreground">
           {shownNotice}
         </p>
       )}

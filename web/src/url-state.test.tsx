@@ -99,7 +99,7 @@ describe("the dashboard keeps its place in the URL", () => {
     await act(async () => el!.click());
     await settle();
   };
-  const selectedTab = () => container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
+  const selectedTab = () => container.querySelector('main [role="tab"][aria-selected="true"]')?.textContent?.trim();
   const hash = () => window.location.hash;
 
   it("pauses app-wide project, gate and task list timers in a hidden tab", async () => {

@@ -129,7 +129,7 @@ describe("Work quick switcher", () => {
   it("quick switcher", async () => {
     await act(async () => { root.render(<Harness />); });
     await settle();
-    const opener = [...host.querySelectorAll("button")].find((item) => item.textContent === "新建任务") as HTMLButtonElement;
+    const opener = host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]')!;
     opener.focus();
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true })); });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });

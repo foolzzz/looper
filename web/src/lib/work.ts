@@ -83,6 +83,7 @@ const SCROLL_KEY = "looper.work.scroll";
 const SELECTION_KEY = "looper.work.selection";
 const COL_LEFT = "looper.work.col-left";
 const COL_RIGHT = "looper.work.col-right";
+const LEFT_COLLAPSED = "looper.work.leftCollapsed";
 const RIGHT_COLLAPSED = "looper.work.right-collapsed";
 const ATTENTION_COLLAPSED = "looper.work.attention-collapsed";
 
@@ -108,6 +109,8 @@ export interface FitWorkColumnsInput {
   rootPx: number;
   leftRem: number;
   rightRem: number;
+  /** The left list column is in the row (default true). */
+  leftOpen?: boolean;
   /** The right detail column is in the row (three columns, a task is open, and it is not collapsed). */
   rightOpen: boolean;
   /**
@@ -144,10 +147,13 @@ export function fitWorkColumns(input: FitWorkColumnsInput): { leftRem: number; r
   const root = finiteNumber(input.rootPx, 16) > 0 ? finiteNumber(input.rootPx, 16) : 16;
   const viewport = Math.max(0, finiteNumber(input.viewportPx, 0));
   const reserved = Math.max(0, finiteNumber(input.reservedPx ?? 0, 0));
+  const leftOpen = input.leftOpen !== false;
   const handlePx = COLUMN_HANDLE_REM * root;
-  const handles = (input.rightOpen ? 2 : 1) * handlePx;
+  const handles = ((leftOpen ? 1 : 0) + (input.rightOpen ? 1 : 0)) * handlePx;
   const budget = Math.max(0, viewport - WORK_CONVERSATION_MIN_PX - handles - reserved);
-  const leftWant = clampRem(input.leftRem, WORK_LEFT_COLUMN.min, WORK_LEFT_COLUMN.max, WORK_LEFT_COLUMN.fallback);
+  const leftWant = leftOpen
+    ? clampRem(input.leftRem, WORK_LEFT_COLUMN.min, WORK_LEFT_COLUMN.max, WORK_LEFT_COLUMN.fallback)
+    : 0;
   const rightWant = input.rightOpen
     ? clampRem(input.rightRem, WORK_RIGHT_COLUMN.min, WORK_RIGHT_COLUMN.max, WORK_RIGHT_COLUMN.fallback)
     : 0;
@@ -162,15 +168,15 @@ export function fitWorkColumns(input: FitWorkColumnsInput): { leftRem: number; r
     return px - taken;
   };
   if (input.rightOpen) rightPx = shrinkToMin(rightPx, WORK_RIGHT_COLUMN.min);
-  leftPx = shrinkToMin(leftPx, input.rightOpen ? WORK_LEFT_COLUMN.min : 0);
+  if (leftOpen) leftPx = shrinkToMin(leftPx, input.rightOpen ? WORK_LEFT_COLUMN.min : 0);
   if (overflow > 0 && input.rightOpen) {
     const taken = Math.min(overflow, rightPx);
     rightPx -= taken;
     overflow -= taken;
   }
-  if (overflow > 0) leftPx = Math.max(0, leftPx - overflow);
+  if (overflow > 0 && leftOpen) leftPx = Math.max(0, leftPx - overflow);
   return {
-    leftRem: floorTenthRem(leftPx, root),
+    leftRem: leftOpen ? floorTenthRem(leftPx, root) : 0,
     rightRem: input.rightOpen ? floorTenthRem(rightPx, root) : 0,
   };
 }
@@ -181,14 +187,16 @@ export function workColumnDragMax(input: {
   viewportPx: number;
   rootPx: number;
   otherRem: number;
+  leftOpen?: boolean;
   rightOpen: boolean;
   reservedPx?: number;
 }): number {
   const root = finiteNumber(input.rootPx, 16) > 0 ? finiteNumber(input.rootPx, 16) : 16;
   const viewport = Math.max(0, finiteNumber(input.viewportPx, 0));
   const reserved = Math.max(0, finiteNumber(input.reservedPx ?? 0, 0));
+  const leftOpen = input.leftOpen !== false;
   const handlePx = COLUMN_HANDLE_REM * root;
-  const handles = (input.rightOpen ? 2 : 1) * handlePx;
+  const handles = ((leftOpen ? 1 : 0) + (input.rightOpen ? 1 : 0)) * handlePx;
   const budget = Math.max(0, viewport - WORK_CONVERSATION_MIN_PX - handles - reserved);
   const bounds = input.side === "left" ? WORK_LEFT_COLUMN : WORK_RIGHT_COLUMN;
   const otherPx = Math.max(0, finiteNumber(input.otherRem, 0)) * root;
@@ -251,9 +259,11 @@ export const workStorage = {
   setColLeft: (rem: number) => writeStore(localStorage, COL_LEFT, String(rem)),
   colRight: () => columnRem(readStore(localStorage, COL_RIGHT), 18, 16, 32),
   setColRight: (rem: number) => writeStore(localStorage, COL_RIGHT, String(rem)),
-  rightCollapsed: () => readStore(localStorage, RIGHT_COLLAPSED) === "true",
+  leftCollapsed: () => readStore(localStorage, LEFT_COLLAPSED) === "true",
+  setLeftCollapsed: (collapsed: boolean) => writeStore(localStorage, LEFT_COLLAPSED, collapsed ? "true" : "false"),
+  rightCollapsed: () => readStore(localStorage, RIGHT_COLLAPSED) !== "false",
   setRightCollapsed: (collapsed: boolean) => writeStore(localStorage, RIGHT_COLLAPSED, collapsed ? "true" : "false"),
-  attentionCollapsed: () => readStore(localStorage, ATTENTION_COLLAPSED) === "true",
+  attentionCollapsed: () => readStore(localStorage, ATTENTION_COLLAPSED) !== "false",
   setAttentionCollapsed: (collapsed: boolean) => writeStore(localStorage, ATTENTION_COLLAPSED, collapsed ? "true" : "false"),
   managerSession: (managerId = "manager") => readStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`),
   setManagerSession: (managerId: string, sessionId: string) =>
@@ -356,7 +366,11 @@ export type WorkSelection =
 
 export function workManagerSub(managerId = "manager", sessionId?: string): string {
   const id = managerId || "manager";
-  if (sessionId) return `manager/${encodeURIComponent(id)}/session/${encodeURIComponent(sessionId)}`;
+  if (sessionId) {
+    return id === "manager"
+      ? `manager/session/${encodeURIComponent(sessionId)}`
+      : `manager/${encodeURIComponent(id)}/session/${encodeURIComponent(sessionId)}`;
+  }
   return id === "manager" ? "manager" : `manager/${encodeURIComponent(id)}`;
 }
 
@@ -369,6 +383,14 @@ export function workTaskSub(taskId: string, agentId?: string): string {
 export function workSelection(sub: string): WorkSelection | null {
   if (sub === "") return null;
   if (sub === "manager") return { kind: "manager" };
+  const directSession = /^manager\/session\/([^?#]+)$/.exec(sub);
+  if (directSession) {
+    return {
+      kind: "manager",
+      managerId: "manager",
+      sessionId: decodeURIComponent(directSession[1]),
+    };
+  }
   const managerSession = /^manager\/([^/?#]+)\/session\/([^?#]+)$/.exec(sub);
   if (managerSession) {
     return {

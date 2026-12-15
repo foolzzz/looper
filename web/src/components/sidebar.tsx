@@ -1,23 +1,16 @@
-import { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   LayoutDashboard,
-  ListTodo,
-  BookOpen,
   MessageCircleQuestion,
   Bot,
-  CalendarClock,
   Radio,
   Layers,
   ListChecks,
   BrainCircuit,
   ChevronDown,
   Sliders,
-  Folder,
-  Loader2,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
   Search,
   Sun,
   Moon,
@@ -25,29 +18,29 @@ import {
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
-import { ProjectDialog } from "@/components/project-dialog";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
 import { intentsSettingsGet } from "@/lib/api-leads";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
-import { useProjects } from "@/lib/use-projects";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
-import { useLedger } from "@/lib/use-ledger";
 import { cn } from "@/lib/utils";
 
-/** "history" is one agent's session, or every run of one role; "projects" is one project, from the
- * sidebar's project list; "settings" is one of the Settings pages, from the group at the bottom. */
+/** "history" is one agent's session, or every run of one role; "projects" is one project;
+ * "settings" is one of the Settings pages, from the group at the bottom. */
 export type Page = "dashboard" | "work" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
 
+export const WORK_FAMILY_PAGES = new Set<Page>(["work", "tasks", "ledger", "schedules"]);
+
+export function isWorkFamilyPage(page: Page): boolean {
+  return WORK_FAMILY_PAGES.has(page);
+}
+
 const NAV_ITEMS: { page: Page; label: string; icon: React.ElementType }[] = [
-  { page: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { page: "work", label: "Work 工作台", icon: Layers },
-  { page: "tasks", label: "Tasks", icon: ListTodo },
   { page: "gates", label: "User Gates", icon: MessageCircleQuestion },
-  { page: "schedules", label: "Schedules", icon: CalendarClock },
+  { page: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { page: "messages", label: "Message stream", icon: Radio },
   { page: "memory", label: "Memory 记忆", icon: BrainCircuit },
 ];
@@ -56,10 +49,11 @@ interface SidebarProps {
   activePage: Page;
   /** The Settings page open in the current route, if any. */
   activeSettingsPage: SettingsPageId | null;
-  /** The project open in the current route (its page, or the Tasks list filtered by it), if any. */
-  activeProjectId: string | null;
+  /** Retained as optional for caller compatibility; projects now live inside Work. */
+  activeProjectId?: string | null;
   onNavigate: (page: Page) => void;
-  onOpenProject: (projectId: string) => void;
+  /** Retained as optional for caller compatibility; projects now live inside Work. */
+  onOpenProject?: (projectId: string) => void;
   onOpenSettings: (page: SettingsPageId) => void;
   /** Optional trigger for the global Cmd+K command palette. */
   onOpenCommandPalette?: () => void;
@@ -71,42 +65,106 @@ interface SidebarProps {
 }
 
 export const SIDEBAR_ID = "app-sidebar";
-const COLLAPSED_KEY = "looper.sidebar.collapsed";
+export const SIDEBAR_COLLAPSED_KEY = "looper.sidebar.collapsed";
+export const SIDEBAR_WIDTH_KEY = "looper.sidebar.width";
+export const SIDEBAR_MIN_WIDTH = 168;
+export const SIDEBAR_MAX_WIDTH = 300;
+export const SIDEBAR_DEFAULT_WIDTH = 224;
+export const SIDEBAR_COLLAPSE_THRESHOLD = 112;
+export const SIDEBAR_RAIL_WIDTH = 48;
 
-function storedCollapsed(): boolean {
+function clampSidebarWidth(value: number): number {
+  if (!Number.isFinite(value)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(value)));
+}
+
+function storedCollapsedPref(): boolean | null {
   try {
-    return window.localStorage.getItem(COLLAPSED_KEY) === "true";
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+function storedSidebarWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_KEY);
+    if (raw === null || raw.trim() === "") return SIDEBAR_DEFAULT_WIDTH;
+    return clampSidebarWidth(Number(raw));
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function persistCollapsed(next: boolean): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+  } catch {
+    // Without storage the sidebar still toggles for this session.
+  }
+}
+
+function persistWidth(width: number): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
+  } catch {
+    // Without storage the sidebar still resizes for this session.
   }
 }
 
 export function Sidebar({
   activePage,
   activeSettingsPage,
-  activeProjectId,
   onNavigate,
-  onOpenProject,
   onOpenSettings,
   onOpenCommandPalette,
   open,
   onClose,
   hidden = false,
 }: SidebarProps) {
-  const [collapsed, setCollapsed] = useState(storedCollapsed);
-  const toggleCollapsed = () => {
-    setCollapsed((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(COLLAPSED_KEY, String(next));
-      } catch {
-        // Without storage the sidebar still toggles for this session.
-      }
-      return next;
-    });
-  };
+  const [collapsedPref, setCollapsedPref] = useState<boolean | null>(storedCollapsedPref);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(storedSidebarWidth);
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
+
+  const collapsed = collapsedPref !== null ? collapsedPref : isWorkFamilyPage(activePage);
+
+  const applyCollapsed = useCallback((next: boolean) => {
+    setCollapsedPref(next);
+    persistCollapsed(next);
+  }, []);
+
+  const toggleCollapsed = useCallback(() => {
+    applyCollapsed(!collapsed);
+  }, [applyCollapsed, collapsed]);
+
+  const applyWidth = useCallback((rawWidth: number) => {
+    if (rawWidth < SIDEBAR_COLLAPSE_THRESHOLD) {
+      applyCollapsed(true);
+      return;
+    }
+    const clamped = clampSidebarWidth(rawWidth);
+    setSidebarWidth(clamped);
+    persistWidth(clamped);
+    applyCollapsed(false);
+  }, [applyCollapsed]);
+
+  useEffect(() => {
+    if (hidden) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "b") return;
+      event.preventDefault();
+      toggleCollapsed();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hidden, toggleCollapsed]);
+
   const waitingGates = useWaitingGates();
-  const ledger = useLedger();
   const [version, setVersion] = useState<string | null>(null);
   const [intentsOn, setIntentsOn] = useState(false);
   useEffect(() => {
@@ -118,9 +176,7 @@ export function Sidebar({
     return () => { live = false; };
   }, []);
   const navItems = [
-    ...NAV_ITEMS.slice(0, 3),
-    ...(ledger.enabled ? [{ page: "ledger" as const, label: "Ledger 账本", icon: BookOpen }] : []),
-    ...NAV_ITEMS.slice(3),
+    ...NAV_ITEMS,
     ...(intentsOn ? [{ page: "intents" as const, label: "Intents 意图", icon: ListChecks }] : []),
   ];
   useEffect(() => {
@@ -136,140 +192,203 @@ export function Sidebar({
   }, []);
 
   const cornerBadge = collapsed
-    ? "lg:absolute lg:right-0.5 lg:top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[10px] lg:leading-none"
+    ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
     : undefined;
-  const cornerUnknown = collapsed
-    ? "lg:absolute lg:right-1 lg:top-0.5 lg:ml-0 lg:text-[10px] lg:leading-tight"
+
+  const isNavItemActive = (page: Page) =>
+    page === "work" ? isWorkFamilyPage(activePage) : activePage === page;
+
+  const asideStyle: CSSProperties | undefined = !collapsed
+    ? ({ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties)
     : undefined;
 
   return (
-    <aside
-      id={SIDEBAR_ID}
-      aria-label="Navigation"
-      hidden={hidden || undefined}
-      inert={hidden || undefined}
-      data-collapsed={collapsed ? "true" : undefined}
-      className={cn(
-        // The whole column scrolls when it is taller than the screen (a phone on its side, Settings open).
-        "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card shadow-xl",
-        "transition-[transform,visibility,width] duration-200 motion-reduce:transition-none",
-        "lg:visible lg:static lg:z-auto lg:translate-x-0 lg:border-r-0 lg:bg-[var(--surface-shell)] lg:shadow-none",
-        open ? "visible translate-x-0" : "invisible -translate-x-full",
-        collapsed && "lg:w-16 lg:overflow-x-hidden",
-        hidden && "hidden lg:hidden",
-      )}
-    >
-      <div className={cn("flex h-13 shrink-0 items-center gap-2 px-4 border-b border-border/50 lg:border-b-0", collapsed && "lg:justify-center lg:px-2")}>
-        <Bot className={cn("h-6 w-6 text-primary", collapsed && "lg:hidden")} />
-        <span className={cn("text-lg font-semibold tracking-tight", collapsed && "lg:hidden")}>Looper</span>
-        {version && (
-          <span title={version} className={cn("whitespace-nowrap text-xs text-muted-foreground", collapsed && "lg:hidden")}>
-            v{version}
-          </span>
+    <>
+      <aside
+        id={SIDEBAR_ID}
+        aria-label="Navigation"
+        hidden={hidden || undefined}
+        inert={hidden || undefined}
+        data-collapsed={collapsed ? "true" : undefined}
+        data-sidebar-width={collapsed ? String(SIDEBAR_RAIL_WIDTH) : String(sidebarWidth)}
+        style={asideStyle}
+        className={cn(
+          // The whole column scrolls when it is taller than the screen (a phone on its side, Settings open).
+          "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 shrink-0 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card shadow-xl",
+          !dragging && "transition-[transform,visibility,width] duration-200 motion-reduce:transition-none",
+          "lg:visible lg:static lg:z-auto lg:translate-x-0 lg:border-r-0 lg:bg-[var(--surface-shell)] lg:shadow-none",
+          open ? "visible translate-x-0" : "invisible -translate-x-full",
+          collapsed ? "lg:w-12 lg:overflow-x-hidden" : "lg:w-[var(--sidebar-w,224px)]",
+          hidden && "hidden lg:hidden",
         )}
-        <span className={cn("flex-1", collapsed && "lg:hidden")} />
-        <button
-          type="button"
-          data-sidebar-collapse=""
-          onClick={toggleCollapsed}
-          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-          aria-expanded={!collapsed}
-          className="hidden lg:flex h-8 w-8 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <div
+          className={cn(
+            "flex h-12 shrink-0 items-center gap-2 border-b border-border/50 px-3 lg:border-b-0",
+            collapsed && "lg:justify-center lg:px-0",
+          )}
         >
-          {collapsed ? <PanelLeftOpen className="h-4 w-4" aria-hidden="true" /> : <PanelLeftClose className="h-4 w-4" aria-hidden="true" />}
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close navigation"
-          className="-mr-2 flex h-9 w-9 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring lg:hidden"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      {onOpenCommandPalette && (
-        <div className={cn("shrink-0 px-2 pt-2", collapsed && "lg:px-2")}>
+          <Bot className={cn("h-5 w-5 shrink-0 text-primary", collapsed && "lg:hidden")} />
+          <span className={cn("truncate text-base font-semibold tracking-tight", collapsed && "lg:hidden")}>Looper</span>
+          {version && (
+            <span title={version} className={cn("whitespace-nowrap text-[11px] text-muted-foreground", collapsed && "lg:hidden")}>
+              v{version}
+            </span>
+          )}
+          <span className={cn("flex-1", collapsed && "lg:hidden")} />
           <button
             type="button"
-            onClick={onOpenCommandPalette}
-            aria-label="打开命令面板"
-            title={collapsed ? "搜索智能体、会话与任务 (⌘K)" : "搜索智能体、会话与任务"}
-            className={cn(
-              "flex w-full items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              collapsed && "lg:justify-center lg:px-0 lg:py-2",
-            )}
+            data-sidebar-collapse=""
+            onClick={toggleCollapsed}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
+            aria-expanded={!collapsed}
+            className="hidden lg:flex h-8 w-8 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>搜索 / 跳转…</span>
-            <kbd className={cn("shrink-0 rounded bg-muted/70 px-1 py-0.5 font-mono text-[10px]", collapsed && "lg:hidden")}>⌘K</kbd>
+            {collapsed ? <PanelLeftOpen className="h-4 w-4" aria-hidden="true" /> : <PanelLeftClose className="h-4 w-4" aria-hidden="true" />}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close navigation"
+            className="-mr-1 flex h-9 w-9 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring lg:hidden"
+          >
+            <X className="h-4 w-4" />
           </button>
         </div>
-      )}
 
-      <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
-
-      <nav className="shrink-0 px-2 py-3 space-y-0.5">
-        {navItems.map(({ page, label, icon: Icon }) => {
-          const badgeNote = page === "ledger"
-            ? (ledger.count === null ? "待处理数量未知" : ledger.count > 0 ? `${ledger.count} 项待你处理` : "")
-            : page === "gates" && waitingGates !== null && waitingGates > 0
-              ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
-              : "";
-          return (
+        {onOpenCommandPalette && (
+          <div className={cn("shrink-0 px-2 pt-1", collapsed && "lg:px-1.5")}>
             <button
-              key={page}
               type="button"
-              onClick={() => onNavigate(page)}
-              title={collapsed ? label : undefined}
-              aria-label={collapsed ? (badgeNote ? `${label}, ${badgeNote}` : label) : undefined}
-              aria-current={collapsed && activePage === page ? "page" : undefined}
+              onClick={onOpenCommandPalette}
+              aria-label="打开命令面板"
+              title={collapsed ? "搜索智能体、会话与任务 (⌘K)" : "搜索智能体、会话与任务"}
               className={cn(
-                "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors",
-                page === "work" && "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                collapsed && "relative lg:justify-center lg:px-0 lg:py-2.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                activePage === page
-                  ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
-                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                "flex w-full items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:border-transparent lg:bg-transparent lg:px-0 lg:py-0",
               )}
             >
-              <Icon className="h-4 w-4" />
-              <span className={cn("min-w-0 text-left", collapsed && "lg:hidden")}>{label}
-                {page === "ledger" && ledger.stale && <span className="block text-xs">暂无法刷新</span>}
-              </span>
-              {page === "ledger" && ledger.count === null && (
-                <span className={cn("ml-auto", cornerUnknown)} aria-label="待处理数量未知">?</span>
-              )}
-              {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
-                <Badge variant="warning" aria-label={`${ledger.count} 项待你处理`} className={cn("ml-auto tabular-nums", cornerBadge)}>
-                  {ledger.count > 99 ? "99+" : ledger.count}
-                </Badge>
-              )}
-              {page === "gates" && waitingGates !== null && waitingGates > 0 && (
-                <Badge
-                  variant="warning"
-                  aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
-                  className={cn("ml-auto tabular-nums", cornerBadge)}
-                >
-                  {waitingGates > 99 ? "99+" : waitingGates}
-                </Badge>
-              )}
+              <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>搜索 / 跳转…</span>
+              <kbd className={cn("shrink-0 rounded bg-muted/70 px-1 py-0.5 font-mono text-[10px]", collapsed && "lg:hidden")}>⌘K</kbd>
             </button>
-          );
-        })}
-      </nav>
+          </div>
+        )}
 
-      <ProjectsSection activeProjectId={activeProjectId} onOpenProject={onOpenProject} collapsed={collapsed} />
+        <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
 
-      <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
+        <nav className={cn("shrink-0 space-y-0.5 px-2 py-2.5", collapsed && "lg:px-1.5")}>
+          {navItems.map(({ page, label, icon: Icon }) => {
+            const active = isNavItemActive(page);
+            const badgeNote = page === "gates" && waitingGates !== null && waitingGates > 0
+              ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
+              : "";
+            return (
+              <button
+                key={page}
+                type="button"
+                onClick={() => onNavigate(page)}
+                title={collapsed ? label : undefined}
+                aria-label={collapsed ? (badgeNote ? `${label}, ${badgeNote}` : label) : undefined}
+                aria-current={active ? "page" : undefined}
+                className={cn(
+                  "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  collapsed && "relative lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
+                  active
+                    ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground")
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{label}</span>
+                {page === "gates" && waitingGates !== null && waitingGates > 0 && (
+                  <Badge
+                    variant="warning"
+                    aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
+                    className={cn("ml-auto tabular-nums", cornerBadge)}
+                  >
+                    {waitingGates > 99 ? "99+" : waitingGates}
+                  </Badge>
+                )}
+              </button>
+            );
+          })}
+        </nav>
 
-      <div className="shrink-0 space-y-1.5 border-t border-border/60 px-2 py-2.5">
-        <ThemeSwitcher collapsed={collapsed} />
-        <SignOut collapsed={collapsed} />
-        <p className={cn("px-2 text-[11px] text-muted-foreground/80", collapsed && "lg:hidden")}>Looper Agent System</p>
-      </div>
-    </aside>
+        <div className="flex-1" aria-hidden="true" />
+
+        <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
+
+        <div className={cn("shrink-0 space-y-1.5 border-t border-border/60 px-2 py-2.5", collapsed && "lg:px-1.5")}>
+          <ThemeSwitcher collapsed={collapsed} />
+          <SignOut collapsed={collapsed} />
+          <p className={cn("px-2 text-[11px] text-muted-foreground/80", collapsed && "lg:hidden")}>Looper Agent System</p>
+        </div>
+      </aside>
+
+      {!hidden && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整导航栏宽度"
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={collapsed ? SIDEBAR_RAIL_WIDTH : sidebarWidth}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            const startWidth = collapsed ? SIDEBAR_RAIL_WIDTH : sidebarWidth;
+            dragRef.current = { startX: event.clientX, startWidth, pointerId: event.pointerId };
+            setDragging(true);
+            try {
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+            } catch {
+              // Handle still tracks pointermove when pointer capture is unavailable.
+            }
+          }}
+          onPointerMove={(event) => {
+            const start = dragRef.current;
+            if (!start || event.pointerId !== start.pointerId) return;
+            applyWidth(start.startWidth + (event.clientX - start.startX));
+          }}
+          onPointerUp={(event) => {
+            if (dragRef.current?.pointerId === event.pointerId) {
+              dragRef.current = null;
+              setDragging(false);
+            }
+          }}
+          onPointerCancel={() => {
+            dragRef.current = null;
+            setDragging(false);
+          }}
+          onKeyDown={(event) => {
+            const current = collapsed ? SIDEBAR_MIN_WIDTH : sidebarWidth;
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              if (collapsed) return;
+              const next = current - 16;
+              if (next < SIDEBAR_MIN_WIDTH) applyCollapsed(true);
+              else applyWidth(next);
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              applyWidth(collapsed ? SIDEBAR_MIN_WIDTH : current + 16);
+            } else if (event.key === "Home") {
+              event.preventDefault();
+              applyWidth(SIDEBAR_MIN_WIDTH);
+            } else if (event.key === "End") {
+              event.preventDefault();
+              applyWidth(SIDEBAR_MAX_WIDTH);
+            }
+          }}
+          className={cn(
+            "hidden lg:block w-1 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/25 focus-visible:bg-primary/35 focus-visible:outline-none",
+            dragging && "bg-primary/30",
+          )}
+        />
+      )}
+    </>
   );
 }
 
@@ -293,7 +412,7 @@ function ThemeSwitcher({ collapsed }: { collapsed: boolean }) {
         onClick={() => setPreference(next.value)}
         aria-label={`外观主题：${current.label}，点击切换至${next.label}`}
         title={`外观：${current.label}（点击切换）`}
-        className="flex h-8 w-full items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="mx-auto flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <Icon className="h-4 w-4" aria-hidden="true" />
       </button>
@@ -353,7 +472,6 @@ function SettingsGroup({
   collapsed?: boolean;
 }) {
   const [expanded, setExpanded] = useState(() => storedOpen() ?? activePage !== null);
-  // Opening a Settings page (from a link too) opens the group, so the page's item shows.
   const [shownFor, setShownFor] = useState(activePage);
   if (activePage !== shownFor) {
     setShownFor(activePage);
@@ -370,7 +488,7 @@ function SettingsGroup({
   };
 
   return (
-    <nav aria-label="Settings" className="shrink-0 border-t border-border px-2 py-2">
+    <nav aria-label="Settings" className={cn("shrink-0 border-t border-border/60 px-2 py-2", collapsed && "lg:px-1.5")}>
       <button
         type="button"
         onClick={toggle}
@@ -379,18 +497,18 @@ function SettingsGroup({
         title={collapsed ? "Settings" : undefined}
         aria-label={collapsed ? "Settings" : undefined}
         className={cn(
-          "flex w-full items-center gap-3 rounded-md px-3 py-2 pointer-coarse:py-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          collapsed && "lg:justify-center lg:px-0 lg:py-2.5",
+          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
           activePage !== null && !expanded
-            ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
+            ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
       >
-        <Sliders className="h-4 w-4" />
+        <Sliders className="h-4 w-4 shrink-0" aria-hidden="true" />
         <span className={cn("flex-1 text-left", collapsed && "lg:hidden")}>Settings</span>
         <ChevronDown
           aria-hidden="true"
-          className={cn("h-4 w-4 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90", collapsed && "lg:hidden")}
+          className={cn("h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90", collapsed && "lg:hidden")}
         />
       </button>
       <ul id={SETTINGS_LIST_ID} hidden={!expanded} className="mt-0.5 space-y-0.5">
@@ -405,9 +523,9 @@ function SettingsGroup({
                 title={collapsed ? label : undefined}
                 aria-label={collapsed ? label : undefined}
                 className={cn(
-                  "flex w-full items-center gap-2.5 rounded-md py-1.5 pointer-coarse:py-3 pl-9 pr-3 text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  collapsed && "lg:justify-center lg:px-0 lg:py-2",
-                  active ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30") : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                  "flex w-full items-center gap-2.5 rounded-md py-1.5 pointer-coarse:py-3 pl-8 pr-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  collapsed && "lg:mx-auto lg:h-7 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
+                  active ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground") : "text-muted-foreground hover:bg-accent hover:text-foreground",
                 )}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -418,97 +536,5 @@ function SettingsGroup({
         })}
       </ul>
     </nav>
-  );
-}
-
-function ProjectsSection({
-  activeProjectId,
-  onOpenProject,
-  collapsed = false,
-}: {
-  activeProjectId: string | null;
-  onOpenProject: (projectId: string) => void;
-  collapsed?: boolean;
-}) {
-  const { projects, projectsRoot, error } = useProjects();
-  const [creating, setCreating] = useState(false);
-
-  return (
-    // Below lg the list grows with its projects and the drawer scrolls; from lg up it scrolls on its own, and keeps
-    // a few rows when the window is short.
-    <section aria-label="Projects" className="flex flex-1 flex-col border-t border-border lg:min-h-32">
-      <div className={cn("flex shrink-0 items-center justify-between pl-5 pr-3 pt-3 pb-1", collapsed && "lg:justify-center lg:px-0 lg:py-2")}>
-        <span className={cn("font-mono text-xs font-medium uppercase tracking-wider text-muted-foreground", collapsed && "lg:hidden")}>
-          Projects
-        </span>
-        <button
-          type="button"
-          onClick={() => setCreating(true)}
-          aria-label="New project"
-          title="New project"
-          className="flex h-6 w-6 pointer-coarse:-my-2.5 pointer-coarse:-mr-2.5 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      <div className="space-y-0.5 px-2 pb-3 lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:overscroll-contain">
-        {projects === null ? (
-          error && <p className={cn("px-3 py-1.5 text-xs text-destructive", collapsed && "lg:hidden")}>{error}</p>
-        ) : projects.length === 0 ? (
-          <p className={cn("px-3 py-1.5 text-xs text-muted-foreground", collapsed && "lg:hidden")}>No projects yet</p>
-        ) : (
-          projects.map((p) => {
-            const active = p.project_id === activeProjectId;
-            return (
-              <button
-                key={p.project_id}
-                type="button"
-                onClick={() => onOpenProject(p.project_id)}
-                aria-current={active ? "page" : undefined}
-                aria-label={collapsed ? p.name : undefined}
-                title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
-                className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-3 py-1.5 pointer-coarse:py-3 text-sm transition-colors",
-                  collapsed && "relative lg:justify-center lg:px-0 lg:py-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  active
-                    ? cn("bg-primary/10 text-primary", collapsed && "lg:ring-1 lg:ring-primary/30")
-                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                )}
-              >
-                <Folder className="h-4 w-4 shrink-0" />
-                <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>{p.name}</span>
-                <SandboxExemptBadge project={p} className={cn("shrink-0", collapsed && "lg:hidden")} />
-                {p.active_count > 0 ? (
-                  <span className={cn("flex shrink-0 items-center gap-1 text-xs tabular-nums text-primary", collapsed && "lg:absolute lg:right-0.5 lg:top-0.5 lg:gap-0 lg:rounded-full lg:bg-primary/15 lg:px-1 lg:text-[10px] lg:leading-tight")}>
-                    <Loader2 className={cn("h-3 w-3 motion-safe:animate-spin", collapsed && "lg:hidden")} />
-                    {p.active_count}
-                    <span className="sr-only"> active</span>
-                  </span>
-                ) : (
-                  <span className={cn("shrink-0 text-xs tabular-nums text-muted-foreground", collapsed && "lg:hidden")}>
-                    {p.task_count}
-                    <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
-                  </span>
-                )}
-              </button>
-            );
-          })
-        )}
-      </div>
-
-      {/* On document.body: the sidebar's translate would otherwise confine the fixed dialog to the sidebar. */}
-      {creating && createPortal(
-        <ProjectDialog
-          projectsRoot={projectsRoot}
-          onClose={() => setCreating(false)}
-          onCreated={(project) => {
-            setCreating(false);
-            onOpenProject(project.project_id);
-          }}
-        />,
-        document.body,
-      )}
-    </section>
   );
 }

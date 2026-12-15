@@ -13,9 +13,9 @@
         --fg: #ebebef;
         --muted: #9a9aa4;
         --ok: #34d399;
-        --warn: #e5a93b;
-        --warn-bg: rgba(229, 169, 59, 0.12);
-        --warn-border: rgba(229, 169, 59, 0.25);
+        --warn: #d4a348;
+        --warn-bg: rgba(212, 163, 72, 0.08);
+        --warn-border: rgba(212, 163, 72, 0.2);
         --err: #f06a6a;
       }
       :root[data-theme="light"] {
@@ -26,9 +26,9 @@
         --fg: #1c1c20;
         --muted: #686872;
         --ok: #16a34a;
-        --warn: #b45309;
-        --warn-bg: rgba(200, 129, 26, 0.12);
-        --warn-border: rgba(200, 129, 26, 0.24);
+        --warn: #a16207;
+        --warn-bg: rgba(161, 98, 7, 0.08);
+        --warn-border: rgba(161, 98, 7, 0.18);
         --err: #dc3545;
       }
       * { box-sizing: border-box; }
@@ -158,11 +158,17 @@
         dotEl.className = "dot " + (state.summary.reachable ? "ok" : "err");
 
         if (state.summary.reachable) {
-          runningEl.style.display = "inline-flex";
-          runningEl.textContent = `Running ${state.summary.runningTasks}`;
-          if (state.summary.attentionTasks > 0) {
+          if (state.summary.runningTasks > 0) {
+            runningEl.style.display = "inline-flex";
+            runningEl.textContent = `Running ${state.summary.runningTasks}`;
+          } else {
+            runningEl.style.display = "none";
+          }
+          const waitingGates = typeof state.waitingUserGatesTotal === "number" ? state.waitingUserGatesTotal : 0;
+          if (waitingGates > 0) {
             attentionEl.style.display = "inline-flex";
-            attentionEl.textContent = `Attention ${state.summary.attentionTasks}`;
+            attentionEl.textContent = waitingGates === 1 ? "1 Gate" : `${waitingGates} Gates`;
+            attentionEl.title = `${waitingGates} waiting user gate${waitingGates === 1 ? "" : "s"}`;
           } else {
             attentionEl.style.display = "none";
           }

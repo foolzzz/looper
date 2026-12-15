@@ -412,6 +412,24 @@ function stubFetch() {
 }
 
 describe("Work attention on the manager column", () => {
+  beforeEach(() => {
+    window.localStorage.setItem("looper.work.attention-collapsed", "false");
+  });
+
+  it("hides WorkAttention by default when attention-collapsed is unset and toggles on icon click", async () => {
+    window.localStorage.removeItem("looper.work.attention-collapsed");
+    stubFetch();
+    vi.mocked(fetchAttention).mockResolvedValue(summary([]));
+    await render(<WorkPage sub="manager" onNavigate={() => {}} />);
+    expect(host.querySelector('aside[aria-label="需要你处理"]')).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>('button[aria-label="展开待关注栏"]')!;
+    expect(toggle).not.toBeNull();
+    await act(async () => { toggle.click(); });
+    for (let i = 0; i < 6; i += 1) await act(async () => { await Promise.resolve(); });
+    expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
+    expect(window.localStorage.getItem("looper.work.attention-collapsed")).toBe("false");
+  });
+
   it("drops a late manager summary when a task is selected and aborts the poll", async () => {
     stubFetch();
     let release: ((value: AttentionSummary) => void) | undefined;
@@ -553,7 +571,7 @@ describe("Work attention narrow column", () => {
     });
     await render(<WorkPage sub="manager" onNavigate={() => {}} />);
     expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();
-    const opener = [...host.querySelectorAll("button")].find((button) => button.textContent === "任务列表");
+    const opener = host.querySelector<HTMLButtonElement>('button[aria-label="打开任务列表"]');
     await act(async () => { opener?.click(); });
     expect(signal?.aborted).toBe(false);
     expect(host.querySelector('aside[aria-label="需要你处理"]')).not.toBeNull();

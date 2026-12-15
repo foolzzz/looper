@@ -29,8 +29,9 @@ const click = async (el: Element | null) => { expect(el).toBeTruthy(); await act
 const key = async (el: Element, value: string) => { await act(async () => {
   el.dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true }));
 }); };
-const button = (text: string) => [...host.querySelectorAll("button")].find(el => el.textContent === text)!;
+const button = (text: string) => [...host.querySelectorAll("button")].find(el => el.textContent === text || el.getAttribute("aria-label") === text)!;
 beforeEach(() => {
+  localStorage.clear();
   vi.resetAllMocks();
   api.fetchTaskDetail.mockResolvedValue(task());
   api.fetchTaskActivityWindow.mockResolvedValue({ events: [], hasMore: false });
@@ -99,12 +100,13 @@ describe("Work gate summaries", () => {
     const foreign = document.createElement("details"); foreign.id = gateAnchor("decision");
     foreign.innerHTML = "<summary>Another conversation</summary>"; document.body.prepend(foreign);
     try {
+      localStorage.setItem("looper.work.section.detail-gates", "true");
       await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
       const anchor = host.querySelector(`[id="${gateAnchor("decision")}"]`) as HTMLDetailsElement;
       expect(anchor).toBeInstanceOf(HTMLDetailsElement);
       expect(anchor.open).toBe(false);
       expect((host.querySelector("#gate-later") as HTMLDetailsElement).open).toBe(true);
-      await click(button("任务详情")); scroll.mockClear();
+      await click(button("展开任务详情")); scroll.mockClear();
       await click(host.querySelector('[aria-label="关卡"] button'));
       expect(anchor.open).toBe(true);
       expect(scroll.mock.contexts).toEqual([anchor]);
@@ -118,7 +120,7 @@ describe("Work gate summaries", () => {
     vi.useFakeTimers();
     api.fetchTaskDetail.mockResolvedValue(task({ gates: [gate({ state: "discussing", waiting_on: "planner" })] }));
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
-    const opener = button("任务详情"); opener.focus(); await click(opener);
+    const opener = button("展开任务详情"); opener.focus(); await click(opener);
     expect(host.querySelector('[role="dialog"]')?.contains(document.activeElement)).toBe(true);
     expect(host.querySelectorAll("#gate-decision")).toHaveLength(1);
     expect(host.querySelectorAll("#gate-decision-text")).toHaveLength(1);
@@ -136,10 +138,11 @@ describe("Work gate summaries", () => {
     expect(api.sendChat).not.toHaveBeenCalled();
   });
   it("shows one desktop summary and focuses the existing editor without mounting a dialog", async () => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
     vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
-    expect(button("任务详情")).toBeUndefined();
+    expect(button("展开任务详情")).toBeUndefined();
     await key(host.querySelector('[aria-label="关卡"] button')!, "Enter");
     expect(document.activeElement?.id).toBe("gate-decision-text");
     expect(host.querySelectorAll("#gate-decision")).toHaveLength(1);
@@ -148,8 +151,9 @@ describe("Work gate summaries", () => {
   it.each(["passed", "cancelled", "completed"])("locates a read-only %s gate/task without posting", async state => {
     api.fetchTaskDetail.mockResolvedValue(task(state === "completed" ? { status: state, group: "completed" }
       : { gates: [gate({ state: state as "passed" | "cancelled" })] }));
+    localStorage.setItem("looper.work.section.detail-gates", "true");
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
-    await click(button("任务详情")); await click(host.querySelector('[aria-label="关卡"] button'));
+    await click(button("展开任务详情")); await click(host.querySelector('[aria-label="关卡"] button'));
     const anchor = host.querySelector("#gate-decision")!;
     expect(anchor.contains(document.activeElement) || anchor === document.activeElement).toBe(true);
     expect(anchor.querySelector("textarea, form")).toBeNull();
@@ -157,14 +161,14 @@ describe("Work gate summaries", () => {
   });
   it("does not locate another task's same-named step when the current target is removed", async () => {
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
-    await click(button("任务详情"));
+    await click(button("展开任务详情"));
     host.querySelector("#gate-decision")!.removeAttribute("id");
     const foreign = document.createElement("textarea"); foreign.id = "gate-decision"; document.body.append(foreign);
     try {
       await click(host.querySelector('[aria-label="关卡"] button'));
       expect(host.textContent).toContain("关卡已更新，请刷新"); expect(document.activeElement).not.toBe(foreign);
       expect(host.querySelector('[role="dialog"]')).toBeNull();
-      expect(document.activeElement).toBe(button("任务详情"));
+      expect(document.activeElement).toBe(button("展开任务详情"));
     } finally { foreign.remove(); }
   });
   it.each(["pending", "skipped"])("gives truthful feedback and restores focus for a %s step entry", async state => {
@@ -176,11 +180,11 @@ describe("Work gate summaries", () => {
         completed_at: null, started_at: null },
     ] }));
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
-    await click(button("任务详情"));
+    await click(button("展开任务详情"));
     await click(host.querySelector('[data-step-key="decision"] button'));
     expect(host.textContent).toContain("没有对话卡片");
     expect(host.textContent).not.toContain("关卡已更新，请刷新");
-    expect(document.activeElement).toBe(button("任务详情"));
+    expect(document.activeElement).toBe(button("展开任务详情"));
     expect(host.querySelector('[role="dialog"]')).toBeNull();
   });
   it("rejects a detail response for another task before showing its gates", async () => {

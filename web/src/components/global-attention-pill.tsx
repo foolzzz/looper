@@ -67,7 +67,7 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
   };
 
   return (
-    <div className={cn("shrink-0 px-2 pt-2", collapsed && "lg:px-2")}>
+    <div className={cn("shrink-0 px-2 pt-2", collapsed && "lg:px-1.5")}>
       <button
         type="button"
         data-global-attention-pill=""
@@ -76,7 +76,7 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
         title={label}
         className={cn(
           "relative flex w-full items-center gap-2 rounded-full border border-warning/35 bg-warning/15 px-2.5 py-1.5 text-xs font-medium text-warning transition-colors hover:bg-warning/25 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          collapsed && "lg:justify-center lg:px-0 lg:py-2",
+          collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:rounded-lg lg:border-transparent lg:bg-warning/12 lg:px-0 lg:py-0",
         )}
       >
         <BellRing className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -84,7 +84,7 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
         <span
           className={cn(
             "shrink-0 rounded-full bg-warning/20 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-none",
-            collapsed && "lg:absolute lg:right-0.5 lg:top-0.5 lg:px-1 lg:text-[10px]",
+            collapsed && "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:bg-warning lg:px-1 lg:py-0.5 lg:text-[9px] lg:text-background",
           )}
         >
           {badgeText}

@@ -258,9 +258,14 @@ export function WorkMessageRow({
   return (
     <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
       className={cn("group flex flex-col", message.role === "user" ? "items-end" : "items-start")}>
-      <div className={cn("min-w-0 max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed [overflow-wrap:anywhere]",
-        message.role === "user" ? "border border-border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
-          : known ? "bg-muted/55 text-foreground" : "text-muted-foreground")}>
+      <div className={cn(
+        "min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere]",
+        message.role === "user"
+          ? "max-w-[82%] rounded-2xl bg-muted/70 px-4 py-2.5 text-foreground"
+          : known
+            ? "w-full py-1 text-foreground"
+            : "text-xs text-muted-foreground",
+      )}>
         {message.role === "assistant" ? <Markdown>{message.content}</Markdown>
           : <p className="whitespace-pre-wrap">{message.content}</p>}
         {message.steerState && (
@@ -426,8 +431,8 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
           const key = `activity:${phaseRunAnchor(entry.seqs, phaseKeys.current)}`;
           return <div key={key} data-feed-key={key} data-phase-count={entry.shown.length} data-row-time={timestamp(entry.latest.created_at)} className="relative min-w-0 shrink-0">
             {dividerBefore === key && <WorkSinceAway />}
-            <details className="rounded-lg border border-border/60 bg-card/40 text-xs text-muted-foreground transition-colors hover:bg-accent/60">
-              <summary className="min-h-11 cursor-pointer px-3 py-2 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
+            <details className="rounded-lg border border-border/50 bg-transparent text-xs text-muted-foreground transition-colors hover:bg-accent/45">
+              <summary className="min-h-8 pointer-coarse:min-h-11 cursor-pointer px-3 py-1.5 [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-ring">
                 {entry.latest.summary || "活动事件"} · {formatWhen(entry.latest.created_at)} · 共 {entry.shown.length} 条
               </summary>
               <ul className="space-y-2 border-t border-border py-2">
@@ -443,8 +448,8 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
           {dividerBefore === row.key && <WorkSinceAway />}
           <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
             className={cn("shrink-0 rounded-lg border text-xs transition-colors",
-              row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/60 bg-card/40 hover:bg-accent/50")}>
-          <summary className={cn("flex min-h-11 cursor-pointer flex-wrap items-center gap-2 break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring",
+              row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/50 bg-transparent hover:bg-accent/45")}>
+          <summary className={cn("flex min-h-8 pointer-coarse:min-h-11 cursor-pointer flex-wrap items-center gap-2 break-words px-3 py-1.5 focus-visible:ring-2 focus-visible:ring-ring",
             row.isError && "font-medium text-destructive")}>
             <span>工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}</span>
             {badge.tag && (

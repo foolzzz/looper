@@ -118,7 +118,7 @@ function aborted(): Error {
 }
 const field = (name: string) => host.querySelector(`[data-field="${name}"]`)?.textContent ?? "";
 const choice = (id: string) => host.querySelector(`[data-choice="${id}"]`) as HTMLElement;
-const button = (text: string) => [...host.querySelectorAll("button")].find((el) => el.textContent === text);
+const button = (text: string) => [...host.querySelectorAll("button")].find((el) => el.textContent === text || el.getAttribute("aria-label") === text);
 const sets = () => calls.filter((call) => call.url.includes(TASK_MANAGER_PROFILE_SET_PATH));
 const radios = () => [...host.querySelectorAll("input[type='radio']")] as HTMLInputElement[];
 
@@ -172,13 +172,13 @@ afterEach(() => {
 describe("task manager model choices", () => {
   it("hides the unavailable model section without requesting or polling", async () => {
     await show(<TaskBox taskId="A" snapshot={null} onReread={vi.fn()} />);
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(calls).toHaveLength(0);
   });
 
   it("shows the profiles passed in, and does not read", async () => {
     await show(<TaskBox taskId="A" snapshot={snap()} onReread={async () => snap()} />);
-    expect(host.textContent).toContain("任务管家模型");
+    expect(host.textContent).toContain("数字员工模型");
     for (const profile of [SONNET, OPUS]) {
       const row = choice(profile.profile_id);
       expect(row.textContent).toContain(profile.profile_id);
@@ -233,7 +233,7 @@ describe("task manager model choices", () => {
 
   it("disables switching when there are no choices", async () => {
     await show(<TaskBox taskId="A" snapshot={snap({ choices: [] })} onReread={async () => snap()} />);
-    expect(host.textContent).toContain("没有可用的任务管家模型");
+    expect(host.textContent).toContain("没有可用的数字员工模型");
     expect(host.querySelector("input[type='radio']")).toBeNull();
     expect((button("切换模型") as HTMLButtonElement).disabled).toBe(true);
     expect(field("model")).toBe(SONNET.model);
@@ -519,7 +519,7 @@ describe("task manager model writes", () => {
     await show(<TaskBox taskId="A" snapshot={snap()} onReread={async () => snap()} />);
     await choose(OPUS.profile_id);
     await click("切换模型");
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(button("切换模型")).toBeUndefined();
     expect(sets()).toHaveLength(1);
     expect(calls.every((call) => !call.url.includes("task_manager_profile_get"))).toBe(true);
@@ -541,13 +541,13 @@ describe("Work panel mount", () => {
     api.fetchTaskDetail.mockImplementation(async (id: string) => task(id));
     handle = () => ok({ activity: [], seq: 0 });
     await show(<WorkPage sub="manager" onNavigate={vi.fn()} />);
-    expect(host.textContent).not.toContain("任务管家模型");
+    expect(host.textContent).not.toContain("数字员工模型");
     expect(sets()).toHaveLength(0);
 
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
     expect(calls.some((call) => call.url.includes("task_manager_profile"))).toBe(false);
-    await click("任务详情");
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    await click("展开任务详情");
+    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(calls.some((call) => call.url.includes("task_manager_profile"))).toBe(false);
     vi.useFakeTimers();
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
@@ -561,7 +561,7 @@ describe("Work panel mount", () => {
     })));
     calls.length = 0;
     await show(<WorkPage sub="task/A" onNavigate={vi.fn()} />);
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(calls.some((call) => call.url.includes("task_manager_profile"))).toBe(false);
     expect(sets()).toHaveLength(0);
   });

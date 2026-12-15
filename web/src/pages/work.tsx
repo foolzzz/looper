@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Columns2, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
+import { Columns2, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
+import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
   channelBadgeLabel,
   createNewAgentSession,
+  digitalEmployeeDisplayName,
   fetchManagerRoster,
   fetchUnifiedManagerSessions,
   restoreOperatorSession,
@@ -53,9 +55,13 @@ import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-m
 import { isGateShown } from "@/lib/gates";
 import { useFullScreen } from "@/lib/full-screen";
 import { useProjects } from "@/lib/use-projects";
+import { formatUsd } from "@/lib/usage";
+import { cn } from "@/lib/utils";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
-const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const LINK = "text-xs text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const ICON_BTN = "flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45";
+const ICON_BTN_ACTIVE = "bg-accent text-foreground";
 const MARK_SEEN_GAP_MS = 5000;
 const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
 
@@ -121,15 +127,12 @@ function WorkFullScreenButton({ full, onToggle }: { full: boolean; onToggle: () 
       // Keep textarea focus and active IME composition undisturbed when toggled with a pointer.
       onMouseDown={(event) => event.preventDefault()}
       aria-label={full ? "退出全屏" : "全屏显示对话"}
-      title={full ? "退出全屏" : "全屏显示对话"}
+      title={full ? "退出全屏 (Esc)" : "全屏显示对话"}
       aria-pressed={full}
-      className="flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className={cn(ICON_BTN, full && ICON_BTN_ACTIVE)}
     >
       {full ? (
-        <>
-          <Minimize2 className="h-4 w-4" aria-hidden="true" />
-          <span>退出全屏</span>
-        </>
+        <Minimize2 className="h-4 w-4" aria-hidden="true" />
       ) : (
         <Maximize2 className="h-4 w-4" aria-hidden="true" />
       )}
@@ -189,17 +192,18 @@ function ColumnHandle({ label, edge, value, min, max, onChange }: {
         else if (event.key === "Home") { event.preventDefault(); onChange(min); }
         else if (event.key === "End") { event.preventDefault(); onChange(max); }
       }}
-      className="w-2 shrink-0 cursor-col-resize touch-none bg-border focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="w-1.5 shrink-0 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/25 focus-visible:bg-primary/35 focus-visible:outline-none"
     />
   );
 }
 
-/** Centre shows Manager, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
+/** Centre shows the Digital Employee, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
 export function WorkPage({
-  sub, onNavigate, onFullScreenChange, commandPaletteManaged = false,
+  sub, onNavigate, onOpenProject, onFullScreenChange, commandPaletteManaged = false,
 }: {
   sub: string;
   onNavigate: (sub: string, replace?: boolean) => void;
+  onOpenProject?: (projectId: string) => void;
   onFullScreenChange?: (full: boolean) => void;
   commandPaletteManaged?: boolean;
 }) {
@@ -208,6 +212,7 @@ export function WorkPage({
       <WorkPageContent
         sub={sub}
         onNavigate={onNavigate}
+        onOpenProject={onOpenProject}
         onFullScreenChange={onFullScreenChange}
         commandPaletteManaged={commandPaletteManaged}
       />
@@ -218,11 +223,13 @@ export function WorkPage({
 function WorkPageContent({
   sub,
   onNavigate,
+  onOpenProject,
   onFullScreenChange,
   commandPaletteManaged,
 }: {
   sub: string;
   onNavigate: (sub: string, replace?: boolean) => void;
+  onOpenProject?: (projectId: string) => void;
   onFullScreenChange?: (full: boolean) => void;
   commandPaletteManaged: boolean;
 }) {
@@ -242,6 +249,7 @@ function WorkPageContent({
   const [drawers, setDrawers] = useState<Drawer[]>([]);
   const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
   const [rightPref, setRightPref] = useState(() => workStorage.colRight());
+  const [leftCollapsed, setLeftCollapsed] = useState(() => workStorage.leftCollapsed());
   const [rightCollapsed, setRightCollapsed] = useState(() => workStorage.rightCollapsed());
   const [attentionCollapsed, setAttentionCollapsed] = useState(() => workStorage.attentionCollapsed());
   const [sessionRefreshToken, setSessionRefreshToken] = useState(0);
@@ -736,6 +744,26 @@ function WorkPageContent({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [hasDesktopTerminal, taskId, taskTerminalCwd]);
+  const toggleLeftPane = useCallback(() => {
+    setLeftCollapsed((prev) => {
+      const next = !prev;
+      workStorage.setLeftCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isFull) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key !== "\\" && event.code !== "Backslash") return;
+      event.preventDefault();
+      toggleLeftPane();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isFull, toggleLeftPane]);
+
   const toggleAttention = () => {
     setAttentionCollapsed((prev) => {
       const next = !prev;
@@ -744,7 +772,9 @@ function WorkPageContent({
     });
   };
   const activeManagerInfo = managerRoster.find((m) => m.id === activeManagerId);
-  const activeManagerLabel = activeManagerInfo?.name || (activeManagerId === "manager" ? "管家" : activeManagerId);
+  const activeManagerLabel = activeManagerId === "manager"
+    ? digitalEmployeeDisplayName(activeManagerInfo?.name)
+    : (activeManagerInfo?.name || activeManagerId);
   const currentSessionMeta = activeSessions.find((s) => s.sessionId === activeManagerSessionId);
   const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
   const plannerAgent = taskAgents.find((t) => t.kind === "planner");
@@ -753,15 +783,16 @@ function WorkPageContent({
   // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
   const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
   const reservedPx = attentionBeside ? 20 * rootPx : 0;
+  const leftInFlowOpen = listInFlow && !leftCollapsed;
   const rightOpen = threeColumns && Boolean(selected) && !rightCollapsed;
   const fitted = fitWorkColumns({
-    viewportPx, rootPx, leftRem: leftPref, rightRem: rightPref, rightOpen, reservedPx,
+    viewportPx, rootPx, leftRem: leftPref, rightRem: rightPref, leftOpen: leftInFlowOpen, rightOpen, reservedPx,
   });
   const leftMax = workColumnDragMax({
-    side: "left", viewportPx, rootPx, otherRem: rightOpen ? fitted.rightRem : 0, rightOpen, reservedPx,
+    side: "left", viewportPx, rootPx, otherRem: rightOpen ? fitted.rightRem : 0, leftOpen: true, rightOpen, reservedPx,
   });
   const rightMax = workColumnDragMax({
-    side: "right", viewportPx, rootPx, otherRem: fitted.leftRem, rightOpen: true, reservedPx: 0,
+    side: "right", viewportPx, rootPx, otherRem: leftInFlowOpen ? fitted.leftRem : 0, leftOpen: leftInFlowOpen, rightOpen: true, reservedPx: 0,
   });
   const remember = (next: number) => Math.round(next * 10) / 10;
   // A drag that cannot grow past the width already on screen must not replace a wider stored preference.
@@ -780,9 +811,34 @@ function WorkPageContent({
     return index === visible.length - 1 ? 50 : 40;
   };
   const heading = selected ? taskTitle(selected.title, selected.created_at, selected.task_id) : "";
-  const listButton = !listInFlow ? (
-    <Button ref={listOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={listOpen}
-      onClick={() => openDrawer("list")}>任务列表</Button>
+  const listButton = !isFull ? (
+    !listInFlow ? (
+      <button
+        ref={listOpener}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={listOpen}
+        aria-label="打开任务列表"
+        title="任务列表"
+        onClick={() => openDrawer("list")}
+        className={ICON_BTN}
+      >
+        <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+      </button>
+    ) : (
+      <button
+        type="button"
+        onClick={toggleLeftPane}
+        aria-label={leftCollapsed ? "展开左栏" : "收起左栏"}
+        title={leftCollapsed ? "展开左栏 (⌘\\)" : "收起左栏 (⌘\\)"}
+        aria-pressed={!leftCollapsed}
+        className={ICON_BTN}
+      >
+        {leftCollapsed
+          ? <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+          : <PanelLeftClose className="h-4 w-4" aria-hidden="true" />}
+      </button>
+    )
   ) : null;
 
   const [profileState, setProfileState] = useState<{ taskId: string; snapshot: TaskManagerSnapshot } | null>(null);
@@ -803,7 +859,7 @@ function WorkPageContent({
   const profileSnapshot = loadTaskProfile && profileState?.taskId === taskId ? profileState.snapshot : null;
   const rereadTaskProfile = useCallback(async () => {
     const view = await getTaskManagerProfile(taskId);
-    if (!view) throw new Error("任务管家模型读取失败");
+    if (!view) throw new Error("数字员工模型读取失败");
     const next = profileSnapshotFrom(view);
     if (pageLive.current && selectionRef.current === taskId) {
       setProfileState({ taskId, snapshot: next });
@@ -860,35 +916,134 @@ function WorkPageContent({
     }
   }, [splitOpen, taskId]);
 
-  const detailBody = selected ? (
-    <>
-      <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
-      {!draftControls && <WorkControls task={selected} onRefresh={refreshDetail} />}
-      <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
-      {profileSnapshot && (
-        <WorkTaskManagerModel
-          mode="task"
-          taskId={taskId}
-          snapshot={profileSnapshot}
-          onReread={rereadTaskProfile}
-        />
-      )}
-      <WorkTaskSandbox projectId={selected.project_id ?? null} />
-      <WorkGates task={selected} onOpenGate={openGate} />
-      <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
-        awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
-        onSelectFile={(path) => {
-          setDiffFocusPath(path);
-          if (splitOpen) {
-            setSplitTab("diff");
-            if (taskId) writeWorkSplitState(taskId, { tab: "diff" });
-          } else {
-            setTaskCenterTab("diff");
-          }
-        }} /></div>
-      <WorkCost task={selected} />
-    </>
-  ) : null;
+  const detailBody = selected ? (() => {
+    const steps = selected.steps ?? [];
+    const verifiedSteps = steps.filter((s) => s.status === "verified").length;
+    const stepsSummary = steps.length > 0 ? `${verifiedSteps}/${steps.length}` : "0 步";
+    const gates = selected.gates ?? [];
+    const openGatesCount = gates.filter((g) => g.state === "open" || g.state === "discussing").length;
+    const gatesSummary = openGatesCount > 0 ? `${openGatesCount} 待处理` : `${gates.length} 个`;
+    const reqVersions = selected.requirement_versions ?? [];
+    const reqVersion = reqVersions.length > 0 ? Math.max(...reqVersions.map((v) => v.version)) : (selected.requirement ? 1 : null);
+    const reqSummary = reqVersion !== null ? `v${reqVersion}` : "未填写";
+    const modelSummary = profileSnapshot?.effective?.model || profileSnapshot?.effective?.name || null;
+    const costSummary = selected.cost && selected.cost.runs > 0 && Number.isFinite(selected.cost.cost_usd)
+      ? formatUsd(selected.cost.cost_usd)
+      : null;
+
+    return (
+      <div className="divide-y divide-border/60">
+        <WorkCollapsibleSection
+          id="detail-steps"
+          title="执行步骤"
+          summary={stepsSummary}
+          defaultOpen={isActiveTask(selected) || steps.length > 0}
+          className="border-b-0"
+        >
+          <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
+        </WorkCollapsibleSection>
+
+        <WorkCollapsibleSection
+          id="detail-gates"
+          title="审批关卡"
+          summary={gatesSummary}
+          defaultOpen={openGatesCount > 0}
+          className="border-b-0"
+        >
+          <WorkGates task={selected} onOpenGate={openGate} />
+        </WorkCollapsibleSection>
+
+        {!draftControls && (
+          <WorkCollapsibleSection
+            id="detail-controls"
+            title="控制操作"
+            summary={workStatusLabel(selected.status)}
+            defaultOpen={false}
+            className="border-b-0"
+          >
+            <WorkControls task={selected} onRefresh={refreshDetail} />
+          </WorkCollapsibleSection>
+        )}
+
+        <WorkCollapsibleSection
+          id="detail-requirement"
+          title="需求说明"
+          summary={reqSummary}
+          defaultOpen={false}
+          className="border-b-0"
+        >
+          <WorkRequirement task={selected} onRefresh={async () => { await refreshDetail(); }} />
+        </WorkCollapsibleSection>
+
+        {profileSnapshot && (
+          <WorkCollapsibleSection
+            id="detail-model"
+            title="执行模型"
+            summary={modelSummary}
+            defaultOpen={false}
+            className="border-b-0"
+          >
+            <WorkTaskManagerModel
+              mode="task"
+              taskId={taskId}
+              snapshot={profileSnapshot}
+              onReread={rereadTaskProfile}
+            />
+          </WorkCollapsibleSection>
+        )}
+
+        {selected.project_id && (
+          <WorkCollapsibleSection
+            id="detail-sandbox"
+            title="沙盒环境"
+            summary="网络白名单"
+            defaultOpen={false}
+            className="border-b-0"
+          >
+            <WorkTaskSandbox projectId={selected.project_id ?? null} />
+          </WorkCollapsibleSection>
+        )}
+
+        <WorkCollapsibleSection
+          id="detail-changes"
+          title="文件改动"
+          summary={isUnstartedTask(selected.status) ? "未开始" : undefined}
+          defaultOpen={false}
+          className="border-b-0"
+        >
+          <div className="p-4">
+            <WorkChanges
+              taskId={taskId}
+              visible
+              pendingWorkspace={isUnstartedTask(selected.status)}
+              awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
+              onSelectFile={(path) => {
+                setDiffFocusPath(path);
+                if (splitOpen) {
+                  setSplitTab("diff");
+                  if (taskId) writeWorkSplitState(taskId, { tab: "diff" });
+                } else {
+                  setTaskCenterTab("diff");
+                }
+              }}
+            />
+          </div>
+        </WorkCollapsibleSection>
+
+        <WorkCollapsibleSection
+          id="detail-cost"
+          title="花费统计"
+          summary={costSummary}
+          defaultOpen={false}
+          className="border-b-0"
+        >
+          <WorkCost task={selected} />
+        </WorkCollapsibleSection>
+      </div>
+    );
+  })() : null;
+
+  const hideListAside = isFull || (listInFlow ? leftCollapsed : !listOpen);
 
   return (
     <div className="flex h-full min-h-0 w-full min-w-0 overflow-x-hidden">
@@ -896,19 +1051,21 @@ function WorkPageContent({
         ref={listRef}
         data-work-list-pane=""
         aria-label="任务列表"
-        inert={isFull || (listInFlow && detailOpen) || (!listInFlow && !listOpen) ? true : undefined}
-        hidden={isFull || (!listInFlow && !listOpen) ? true : undefined}
+        inert={hideListAside || (listInFlow && detailOpen) ? true : undefined}
+        hidden={hideListAside ? true : undefined}
         role={listOpen && !isFull ? "dialog" : undefined}
         aria-modal={listOpen && !isFull ? true : undefined}
         onKeyDown={event => { if (listOpen && !isFull && topDrawer === "list") trapTab(event, listRef.current); }}
-        className={isFull
+        className={hideListAside
           ? "hidden"
           : listInFlow
-            ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border"
+            ? "flex h-full min-h-0 shrink-0 flex-col border-r border-border/70"
             : "fixed inset-y-0 left-0 flex min-h-0 w-[min(20rem,calc(100vw-3rem))] flex-col overflow-y-auto border-r border-border bg-background"}
-        style={listInFlow
+        style={listInFlow && !leftCollapsed
           ? { width: threeColumns ? `${fitted.leftRem}rem` : "20rem" }
-          : { zIndex: drawerZ("list") }}
+          : !listInFlow
+            ? { zIndex: drawerZ("list") }
+            : undefined}
       >
         {listOpen && !isFull && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
         <div className="min-h-0 flex-1">
@@ -920,12 +1077,13 @@ function WorkPageContent({
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
+          onOpenProject={onOpenProject}
           onFinder={onFinder}
           onFind={openSwitcher}
         />
         </div>
       </aside>
-      {threeColumns && !isFull && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
+      {threeColumns && !isFull && !leftCollapsed && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
       <div inert={!isFull && topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
         <div
           ref={conversationColumn}
@@ -939,14 +1097,14 @@ function WorkPageContent({
           <DesktopApprovalBanner />
           {selection.kind === "manager" ? (
             <>
-              <header aria-label="当前任务" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-                {!isFull && listButton}
+              <header aria-label="当前任务" className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
+                {listButton}
                 <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <h1 className="truncate text-lg font-semibold" title={activeManagerLabel}>{activeManagerLabel}</h1>
+                  <h1 className="truncate text-sm font-semibold text-foreground" title={activeManagerLabel}>{activeManagerLabel}</h1>
                   {currentSessionMeta && (
-                    <span className="hidden items-center gap-1.5 truncate rounded-md border border-border/80 bg-muted/45 px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex">
+                    <span className="hidden items-center gap-1.5 truncate rounded-md bg-muted/55 px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex">
                       <span className="truncate max-w-[14rem]">{currentSessionMeta.title}</span>
-                      <span className="shrink-0 text-[10px] opacity-80">{channelBadgeLabel(currentSessionMeta.channel)}</span>
+                      <span className="shrink-0 text-[10px] opacity-75">{channelBadgeLabel(currentSessionMeta.channel)}</span>
                     </span>
                   )}
                   {currentSessionMeta?.state === "archived" && activeManagerId === "manager" && (
@@ -956,51 +1114,49 @@ function WorkPageContent({
                       size="sm"
                       disabled={restoringSession}
                       onClick={() => void handleRestoreHeaderSession(currentSessionMeta.sessionId)}
-                      className="h-7 gap-1 px-2 text-xs"
+                      className="h-6 gap-1 px-2 text-[11px]"
                     >
                       <RotateCcw className="h-3 w-3" aria-hidden="true" />
                       恢复会话
                     </Button>
                   )}
                 </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setQuickSquadOpen(true)}
-                  title="3 项新建自定义 Agent 或快速组建协作小队"
-                  className="h-8 gap-1 px-2.5 text-xs"
-                >
-                  <Users className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>快速组队</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={creatingSession}
-                  onClick={() => void handleCreateHeaderSession()}
-                  title="与当前智能体新建会话"
-                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">新建会话</span>
-                </Button>
-                {!isFull && (
+                <div className="flex shrink-0 items-center gap-0.5">
                   <button
                     type="button"
-                    onClick={toggleAttention}
-                    aria-label={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
-                    title={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
-                    aria-pressed={!attentionCollapsed}
-                    className="hidden xl:flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    disabled={creatingSession}
+                    onClick={() => void handleCreateHeaderSession()}
+                    aria-label="新建会话"
+                    title="新建会话 (N)"
+                    className={ICON_BTN}
                   >
-                    {attentionCollapsed
-                      ? <PanelRightOpen className="h-4 w-4" aria-hidden="true" />
-                      : <PanelRightClose className="h-4 w-4" aria-hidden="true" />}
+                    <Plus className="h-4 w-4" aria-hidden="true" />
                   </button>
-                )}
-                <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                  <button
+                    type="button"
+                    onClick={() => setQuickSquadOpen(true)}
+                    aria-label="快速组队"
+                    title="快速组队"
+                    className={ICON_BTN}
+                  >
+                    <Users className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  {!isFull && (
+                    <button
+                      type="button"
+                      onClick={toggleAttention}
+                      aria-label={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
+                      title={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
+                      aria-pressed={!attentionCollapsed}
+                      className={cn("hidden xl:flex", ICON_BTN, !attentionCollapsed && ICON_BTN_ACTIVE)}
+                    >
+                      {attentionCollapsed
+                        ? <PanelRightOpen className="h-4 w-4" aria-hidden="true" />
+                        : <PanelRightClose className="h-4 w-4" aria-hidden="true" />}
+                    </button>
+                  )}
+                  <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                </div>
               </header>
               <ManagerWorkConversation
                 managerId={activeManagerId}
@@ -1013,7 +1169,7 @@ function WorkPageContent({
             </>
           ) : !selected ? (
             <div className="flex min-h-0 flex-1 flex-col">
-              {!isFull && listButton && <div className="shrink-0 border-b border-border p-3">{listButton}</div>}
+              {listButton && <div className="flex h-11 shrink-0 items-center border-b border-border/70 px-3">{listButton}</div>}
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
                 <header aria-label="当前任务" className="space-y-3">
                   {isFull && (
@@ -1029,67 +1185,90 @@ function WorkPageContent({
             </div>
           ) : (
             <>
-              <header aria-label="当前任务" className="shrink-0 space-y-2 border-b border-border p-4">
-                <div className="flex min-w-0 items-center gap-2">
-                  {!isFull && listButton}
-                  <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title={heading}>{heading}</h1>
+              <header aria-label="当前任务" className="shrink-0 space-y-1.5 border-b border-border/70 px-3 py-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {listButton}
+                  <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={heading}>{heading}</h1>
                   <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
-                  {!isFull && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setQuickSquadOpen(true)}
-                      title="3 项新建自定义 Agent 或快速组建协作小队"
-                      className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-                    >
-                      <Users className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span className="hidden sm:inline">快速组队</span>
-                    </Button>
-                  )}
-                  {!threeColumns && !isFull && <Button ref={panelOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={detailOpen}
-                    onClick={() => openDrawer("detail")}>任务详情</Button>}
-                  <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {!isFull && (
+                      <button
+                        type="button"
+                        onClick={() => setQuickSquadOpen(true)}
+                        aria-label="快速组队"
+                        title="快速组队"
+                        className={ICON_BTN}
+                      >
+                        <Users className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    )}
+                    {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
+                      <>
+                        {hasDesktopTerminal && taskTerminalCwd && (
+                          <button
+                            type="button"
+                            aria-label="内置终端"
+                            title="内置终端 (⌘J)"
+                            aria-pressed={terminalOpen}
+                            onClick={() => setTerminalOpen((prev) => !prev)}
+                            className={cn(ICON_BTN, terminalOpen && ICON_BTN_ACTIVE)}
+                          >
+                            <Terminal className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={splitOpen ? "关闭双栏分屏" : "双栏分屏检查器"}
+                          title={splitOpen ? "关闭双栏分屏" : "双栏分屏检查器"}
+                          aria-pressed={splitOpen}
+                          onClick={toggleSplitMode}
+                          className={cn(ICON_BTN, splitOpen && ICON_BTN_ACTIVE)}
+                        >
+                          <Columns2 className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+                    {!isFull && (threeColumns ? (
+                      <button
+                        type="button"
+                        aria-label={rightCollapsed ? "展开任务详情" : "收起任务详情"}
+                        title={rightCollapsed ? "展开任务详情" : "收起任务详情"}
+                        aria-expanded={!rightCollapsed}
+                        onClick={() => collapseRight(!rightCollapsed)}
+                        className={cn(ICON_BTN, !rightCollapsed && ICON_BTN_ACTIVE)}
+                      >
+                        {rightCollapsed
+                          ? <PanelRightOpen className="h-4 w-4" aria-hidden="true" />
+                          : <PanelRightClose className="h-4 w-4" aria-hidden="true" />}
+                      </button>
+                    ) : (
+                      <button
+                        ref={panelOpener}
+                        type="button"
+                        aria-haspopup="dialog"
+                        aria-expanded={detailOpen}
+                        aria-label="展开任务详情"
+                        title="任务详情"
+                        onClick={() => openDrawer("detail")}
+                        className={cn(ICON_BTN, detailOpen && ICON_BTN_ACTIVE)}
+                      >
+                        <PanelRightOpen className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    ))}
+                    <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
+                  </div>
                 </div>
-                {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
+                {selected.project_name && <p className="truncate text-xs text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                    {hasDesktopTerminal && taskTerminalCwd && (
-                      <Button
-                        type="button"
-                        variant={terminalOpen ? "outline" : "ghost"}
-                        size="sm"
-                        aria-pressed={terminalOpen}
-                        onClick={() => setTerminalOpen((prev) => !prev)}
-                        title="切换内置工作区终端 (⌘J)"
-                        className="h-7 gap-1 px-2 text-xs"
-                      >
-                        <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>终端</span>
-                        <kbd className="hidden rounded bg-muted/70 px-1 font-mono text-[10px] sm:inline">⌘J</kbd>
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant={splitOpen ? "outline" : "ghost"}
-                      size="sm"
-                      aria-pressed={splitOpen}
-                      onClick={toggleSplitMode}
-                      title={splitOpen ? "关闭双栏分屏" : "开启双栏分屏（对话 + 检查器）"}
-                      className="h-7 gap-1 px-2 text-xs"
-                    >
-                      <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>分屏</span>
-                    </Button>
-                    <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/80 bg-muted/40 p-0.5">
+                    <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
                       <button
                         type="button"
                         role="tab"
                         aria-selected={!splitOpen && taskCenterTab === "conversation"}
                         onClick={() => selectCenterView("conversation")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         对话
                       </button>
@@ -1098,7 +1277,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "diff" : taskCenterTab === "diff"}
                         onClick={() => selectCenterView("diff")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         代码改动
                       </button>
@@ -1107,7 +1286,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "files" : taskCenterTab === "files"}
                         onClick={() => selectCenterView("files")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         文件
                       </button>
@@ -1116,7 +1295,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "preview" : taskCenterTab === "preview"}
                         onClick={() => selectCenterView("preview")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         预览
                       </button>
@@ -1125,7 +1304,7 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr"}
                         onClick={() => selectCenterView("git_pr")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         Git &amp; PR
                       </button>
@@ -1134,11 +1313,10 @@ function WorkPageContent({
                         role="tab"
                         aria-selected={splitOpen ? splitTab === "room" : taskCenterTab === "room"}
                         onClick={() => selectCenterView("room")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         协作室
                       </button>
-                    </div>
                     </div>
                   )}
                 </div>
@@ -1266,21 +1444,26 @@ function WorkPageContent({
       {threeColumns && selected && !rightCollapsed && !isFull && (
         <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
       )}
-      {threeColumns && selected && rightCollapsed && !isFull && (
-        <div className="flex shrink-0 items-start border-l border-border p-2">
-          <Button type="button" variant="outline" aria-expanded={false} onClick={() => collapseRight(false)}>任务详情</Button>
-        </div>
-      )}
       {threeColumns && selected && !rightCollapsed && (
         <aside
           aria-label="任务详情"
           hidden={isFull || undefined}
           inert={isFull || undefined}
-          className={isFull ? "hidden" : "flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border"}
+          className={isFull ? "hidden" : "flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border/70"}
           style={{ width: `${fitted.rightRem}rem` }}
         >
-          <div className="shrink-0 border-b border-border p-3">
-            <Button type="button" variant="outline" aria-expanded={true} onClick={() => collapseRight(true)}>收起</Button>
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-border/70 px-3">
+            <span className="text-xs font-medium text-muted-foreground">任务详情</span>
+            <button
+              type="button"
+              aria-expanded={true}
+              aria-label="收起任务详情"
+              title="收起任务详情"
+              onClick={() => collapseRight(true)}
+              className={ICON_BTN}
+            >
+              <PanelRightClose className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
           {detailBody}
         </aside>

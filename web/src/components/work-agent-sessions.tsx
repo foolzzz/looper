@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
-import { Bot, ChevronDown, ChevronRight, MessageSquare, Plus, RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useState, type RefObject } from "react";
+import { MessageSquare, Plus, RotateCcw, Search, Sparkles } from "lucide-react";
 import { isPlainClick } from "@/components/work-row";
+import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
   fetchChatSessions,
   fetchChatTargets,
@@ -9,10 +10,22 @@ import {
 } from "@/lib/api";
 import { newManagerSessionId } from "@/lib/use-work-manager-conversation";
 import { callV1 } from "@/lib/v1";
-import { formatWhen, type WorkSelection } from "@/lib/work";
+import { FIND_UNAVAILABLE, formatWhen, type WorkSelection } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
+
+export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "数字员工";
+
+/** Resolves the primary Digital Employee display name: respects custom names, retires default "管家". */
+export function digitalEmployeeDisplayName(rawName?: string | null): string {
+  const trimmed = rawName?.trim();
+  if (!trimmed || trimmed === "管家" || trimmed.toLowerCase() === "manager") {
+    return DEFAULT_DIGITAL_EMPLOYEE_NAME;
+  }
+  return trimmed;
+}
 
 export interface ManagerRosterItem {
   id: string;
@@ -65,7 +78,7 @@ export function channelBadgeLabel(channel: string): string {
 
 export async function fetchManagerRoster(signal?: AbortSignal): Promise<ManagerRosterItem[]> {
   const byId = new Map<string, ManagerRosterItem>();
-  byId.set("manager", { id: "manager", name: "管家", enabled: true });
+  byId.set("manager", { id: "manager", name: DEFAULT_DIGITAL_EMPLOYEE_NAME, enabled: true });
 
   const [managersRes, targetsRes] = await Promise.allSettled([
     fetchManagers(),
@@ -79,7 +92,7 @@ export async function fetchManagerRoster(signal?: AbortSignal): Promise<ManagerR
       const busy = m.state?.busy === true;
       byId.set(m.id, {
         id: m.id,
-        name: m.id === "manager" ? (m.name?.trim() || "管家") : (m.name?.trim() || m.id),
+        name: m.id === "manager" ? digitalEmployeeDisplayName(m.name) : (m.name?.trim() || m.id),
         enabled: m.enabled !== false,
         busy,
       });
@@ -92,7 +105,7 @@ export async function fetchManagerRoster(signal?: AbortSignal): Promise<ManagerR
       if (!byId.has(target.id)) {
         byId.set(target.id, {
           id: target.id,
-          name: target.id === "manager" ? (target.name?.trim() || "管家") : (target.name?.trim() || target.id),
+          name: target.id === "manager" ? digitalEmployeeDisplayName(target.name) : (target.name?.trim() || target.id),
           enabled: true,
         });
       }
@@ -217,6 +230,9 @@ export function WorkAgentSessions({
   selection,
   activeManagerSessionId,
   refreshToken = 0,
+  finderAvailable,
+  newSessionButtonRef,
+  onFind,
   onOpenManager,
   onSelectSession,
   onBeforeNavigate,
@@ -224,237 +240,172 @@ export function WorkAgentSessions({
   selection: WorkSelection;
   activeManagerSessionId?: string;
   refreshToken?: number;
+  finderAvailable?: boolean;
+  newSessionButtonRef?: RefObject<HTMLButtonElement | null>;
+  onFind?: () => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
   onBeforeNavigate?: () => void;
 }) {
-  const selectedManagerId = selection.kind === "manager" ? (selection.managerId || "manager") : null;
   const selectedSessionId = selection.kind === "manager" ? (selection.sessionId || activeManagerSessionId || "") : "";
-  const [managers, setManagers] = useState<ManagerRosterItem[]>([{ id: "manager", name: "管家", enabled: true }]);
-  const [expandedManagerId, setExpandedManagerId] = useState<string>("manager");
-  const [sessionsOpen, setSessionsOpen] = useState<boolean>(true);
-  const [sessionsByManager, setSessionsByManager] = useState<Record<string, UnifiedManagerSession[]>>({});
-  const [creatingFor, setCreatingFor] = useState<string | null>(null);
+  const [employeeName, setEmployeeName] = useState<string>(DEFAULT_DIGITAL_EMPLOYEE_NAME);
+  const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
+  const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
+  const [creating, setCreating] = useState<boolean>(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (selectedManagerId) setExpandedManagerId(selectedManagerId);
-  }, [selectedManagerId]);
 
   useEffect(() => {
     const ctrl = new AbortController();
     let live = true;
     fetchManagerRoster(ctrl.signal).then((items) => {
-      if (live && items.length > 0) setManagers(items);
+      if (!live) return;
+      const primary = items.find((m) => m.id === "manager");
+      if (primary) {
+        setEmployeeName(digitalEmployeeDisplayName(primary.name));
+        setEmployeeBusy(primary.busy === true);
+      }
     }).catch(() => {});
     return () => { live = false; ctrl.abort(); };
   }, [refreshToken]);
 
-  const loadSessions = useCallback((managerId: string, signal?: AbortSignal) => {
-    fetchUnifiedManagerSessions(managerId, signal).then((rows) => {
+  const loadSessions = useCallback((signal?: AbortSignal) => {
+    fetchUnifiedManagerSessions("manager", signal).then((rows) => {
       if (signal?.aborted) return;
-      setSessionsByManager((prev) => ({ ...prev, [managerId]: rows }));
+      setSessions(rows);
     }).catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (!sessionsOpen) return;
     const ctrl = new AbortController();
-    loadSessions(expandedManagerId, ctrl.signal);
+    loadSessions(ctrl.signal);
     return () => ctrl.abort();
-  }, [expandedManagerId, sessionsOpen, refreshToken, loadSessions]);
+  }, [refreshToken, loadSessions]);
 
-  const handleNewSession = async (managerId: string) => {
-    if (creatingFor) return;
-    setCreatingFor(managerId);
+  const handleNewSession = async () => {
+    if (creating) return;
+    setCreating(true);
     try {
-      const nextId = await createNewAgentSession(managerId);
+      const nextId = await createNewAgentSession("manager");
       onBeforeNavigate?.();
-      if (onSelectSession) onSelectSession(managerId, nextId);
-      else onOpenManager(managerId);
-      setExpandedManagerId(managerId);
-      setSessionsOpen(true);
-      loadSessions(managerId);
+      if (onSelectSession) onSelectSession("manager", nextId);
+      else onOpenManager("manager");
+      loadSessions();
     } finally {
-      setCreatingFor(null);
+      setCreating(false);
     }
   };
 
-  const handleRestore = async (managerId: string, sessionId: string) => {
+  const handleRestore = async (sessionId: string) => {
     setRestoringId(sessionId);
     try {
       const ok = await restoreOperatorSession(sessionId);
       if (ok) {
-        loadSessions(managerId);
+        loadSessions();
         onBeforeNavigate?.();
-        onSelectSession?.(managerId, sessionId);
+        onSelectSession?.("manager", sessionId);
       }
     } finally {
       setRestoringId(null);
     }
   };
 
-  const sessions = sessionsByManager[expandedManagerId] ?? [];
-  const hasMultipleManagers = managers.length > 1;
-  const hasSessions = sessions.length > 0;
+  const isPrimarySelected = selection.kind === "manager" && !sessions.some((s) => s.sessionId === selectedSessionId);
 
   return (
-    <div data-work-agents="" className="space-y-1">
-      <div className="flex items-center gap-1">
-        <a
-          href="#work/manager"
-          aria-current={selection.kind === "manager" && (selection.managerId ?? "manager") === "manager" ? "page" : undefined}
-          onClick={(event) => {
-            if (!isPlainClick(event)) return;
-            event.preventDefault();
-            onBeforeNavigate?.();
-            setExpandedManagerId("manager");
-            onOpenManager("manager");
-          }}
-          className={cn(
-            "flex min-w-0 flex-1 items-center rounded-md px-3 py-2 text-sm font-medium pointer-coarse:min-h-11",
-            FOCUS,
-            selection.kind === "manager" && (selection.managerId ?? "manager") === "manager"
-              ? "bg-primary/10 text-primary"
-              : "hover:bg-accent",
-          )}
-        >
-          管家
-        </a>
-        <button
-          type="button"
-          aria-label="新建管家会话"
-          title="新建会话"
-          disabled={creatingFor === "manager"}
-          onClick={() => void handleNewSession("manager")}
-          className={cn(
-            "flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-            FOCUS,
-          )}
-        >
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-        {hasSessions && (
-          <button
-            type="button"
-            aria-label={sessionsOpen && expandedManagerId === "manager" ? "收起会话列表" : "展开会话列表"}
-            aria-expanded={sessionsOpen && expandedManagerId === "manager"}
-            onClick={() => {
-              if (expandedManagerId !== "manager") {
-                setExpandedManagerId("manager");
-                setSessionsOpen(true);
-              } else {
-                setSessionsOpen((open) => !open);
-              }
+    <div data-work-agents="">
+      <WorkCollapsibleSection
+        id="sessions"
+        title="会话"
+        count={sessions.length > 0 ? sessions.length : undefined}
+        defaultOpen={true}
+        bodyClassName="px-2 pb-2"
+        actions={
+          <>
+            {onFind && (
+              <button
+                type="button"
+                aria-label="查找会话或任务"
+                title={finderAvailable === false ? FIND_UNAVAILABLE : "查找会话或任务 (⌘K)"}
+                disabled={finderAvailable === false}
+                aria-describedby={finderAvailable === false ? "work-find-reason" : undefined}
+                onClick={() => { if (finderAvailable !== false) onFind(); }}
+                className={HEADER_ICON_BTN}
+              >
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+            <button
+              ref={newSessionButtonRef}
+              type="button"
+              aria-label="新建会话"
+              title="新建会话 (N)"
+              disabled={creating}
+              onClick={() => void handleNewSession()}
+              className={HEADER_ICON_BTN}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </>
+        }
+      >
+        {finderAvailable === false && (
+          <p id="work-find-reason" className="px-2 pb-1 text-[11px] text-muted-foreground">
+            {FIND_UNAVAILABLE}
+          </p>
+        )}
+
+        {sessions.length === 0 ? (
+          <a
+            href="#work/manager"
+            aria-current={selection.kind === "manager" ? "page" : undefined}
+            onClick={(event) => {
+              if (!isPlainClick(event)) return;
+              event.preventDefault();
+              onBeforeNavigate?.();
+              onOpenManager("manager");
             }}
             className={cn(
-              "flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+              "flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-sm transition-colors pointer-coarse:min-h-11",
               FOCUS,
+              selection.kind === "manager"
+                ? "bg-muted/80 font-medium text-foreground"
+                : "text-foreground/85 hover:bg-accent/75",
             )}
           >
-            {sessionsOpen && expandedManagerId === "manager"
-              ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-              : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
-          </button>
-        )}
-      </div>
-
-      {hasMultipleManagers && (
-        <div role="list" aria-label="其他数字员工" className="space-y-0.5 pl-1">
-          {managers.filter((item) => item.id !== "manager").map((agent) => {
-            const isCurrent = selection.kind === "manager" && selection.managerId === agent.id;
-            const isExpanded = sessionsOpen && expandedManagerId === agent.id;
-            return (
-              <div key={agent.id} role="listitem" className="flex items-center gap-1">
-                <button
-                  type="button"
-                  aria-current={isCurrent ? "page" : undefined}
-                  onClick={() => {
-                    onBeforeNavigate?.();
-                    setExpandedManagerId(agent.id);
-                    setSessionsOpen(true);
-                    onOpenManager(agent.id);
-                  }}
-                  className={cn(
-                    "flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors",
-                    FOCUS,
-                    isCurrent ? "bg-primary/10 font-medium text-primary" : "text-foreground/90 hover:bg-accent",
-                  )}
-                >
-                  <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-                  {agent.busy && (
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-label="处理中" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`新建 ${agent.name} 会话`}
-                  title="新建会话"
-                  disabled={creatingFor === agent.id}
-                  onClick={() => void handleNewSession(agent.id)}
-                  className={cn(
-                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-                    FOCUS,
-                  )}
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={isExpanded ? `收起 ${agent.name} 会话` : `展开 ${agent.name} 会话`}
-                  aria-expanded={isExpanded}
-                  onClick={() => {
-                    if (expandedManagerId !== agent.id) {
-                      setExpandedManagerId(agent.id);
-                      setSessionsOpen(true);
-                    } else {
-                      setSessionsOpen((open) => !open);
-                    }
-                  }}
-                  className={cn(
-                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-                    FOCUS,
-                  )}
-                >
-                  {isExpanded
-                    ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                    : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {sessionsOpen && hasSessions && (
-        <div
-          data-agent-sessions={expandedManagerId}
-          aria-label="会话记录"
-          className="ml-2 space-y-0.5 border-l border-border/70 pl-2 pt-0.5"
-        >
-          <div className="flex items-center justify-between px-1.5 py-0.5">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              会话记录（{sessions.length}）
-            </span>
-            <button
-              type="button"
-              disabled={creatingFor === expandedManagerId}
-              onClick={() => void handleNewSession(expandedManagerId)}
-              className={cn(
-                "rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
-                FOCUS,
-              )}
-            >
-              {creatingFor === expandedManagerId ? "创建中…" : "新建会话"}
-            </button>
-          </div>
-          <div className="max-h-48 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate">{employeeName}</span>
+            {employeeBusy && (
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-label="处理中" />
+            )}
+          </a>
+        ) : (
+          <div
+            data-agent-sessions="manager"
+            aria-label="会话记录"
+            className="max-h-56 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5"
+          >
+            {isPrimarySelected && (
+              <a
+                href="#work/manager"
+                aria-current="page"
+                onClick={(event) => {
+                  if (!isPlainClick(event)) return;
+                  event.preventDefault();
+                  onBeforeNavigate?.();
+                  onOpenManager("manager");
+                }}
+                className={cn(
+                  "flex min-w-0 items-center gap-2 rounded-lg bg-muted/80 px-2 py-1.5 text-xs font-medium text-foreground transition-colors",
+                  FOCUS,
+                )}
+              >
+                <Sparkles className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{employeeName}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">新对话</span>
+              </a>
+            )}
             {sessions.slice(0, 30).map((item) => {
-              const isCurrent =
-                selection.kind === "manager"
-                && (selection.managerId ?? "manager") === expandedManagerId
-                && selectedSessionId === item.sessionId;
+              const isCurrent = selection.kind === "manager" && selectedSessionId === item.sessionId;
               return (
                 <div key={item.sessionId} className="group flex items-center gap-1">
                   <button
@@ -463,21 +414,21 @@ export function WorkAgentSessions({
                     aria-current={isCurrent ? "true" : undefined}
                     onClick={() => {
                       onBeforeNavigate?.();
-                      if (onSelectSession) onSelectSession(expandedManagerId, item.sessionId);
-                      else onOpenManager(expandedManagerId);
+                      if (onSelectSession) onSelectSession("manager", item.sessionId);
+                      else onOpenManager("manager");
                     }}
                     className={cn(
-                      "flex min-w-0 flex-1 flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors",
+                      "flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left transition-colors",
                       FOCUS,
                       isCurrent
-                        ? "bg-primary/10 text-primary"
-                        : "text-foreground/85 hover:bg-accent/80",
+                        ? "bg-muted/80 text-foreground"
+                        : "text-foreground/85 hover:bg-accent/75",
                     )}
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <MessageSquare className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
+                      <MessageSquare className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
                       <span className="min-w-0 flex-1 truncate text-xs font-medium">{item.title}</span>
-                      <span className="shrink-0 rounded bg-muted/80 px-1 py-0 text-[10px] text-muted-foreground">
+                      <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
                         {channelBadgeLabel(item.channel)}
                       </span>
                       {item.state === "archived" && (
@@ -493,13 +444,13 @@ export function WorkAgentSessions({
                       )}
                     </div>
                   </button>
-                  {item.state === "archived" && expandedManagerId === "manager" && (
+                  {item.state === "archived" && (
                     <button
                       type="button"
                       aria-label={`恢复会话 ${item.title}`}
                       title="恢复会话"
                       disabled={restoringId === item.sessionId}
-                      onClick={() => void handleRestore(expandedManagerId, item.sessionId)}
+                      onClick={() => void handleRestore(item.sessionId)}
                       className={cn(
                         "flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground",
                         FOCUS,
@@ -512,8 +463,8 @@ export function WorkAgentSessions({
               );
             })}
           </div>
-        </div>
-      )}
+        )}
+      </WorkCollapsibleSection>
     </div>
   );
 }

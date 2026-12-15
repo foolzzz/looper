@@ -35,6 +35,7 @@ beforeEach(() => {
     if (path.includes("tasks/page")) result = { tasks: Array.from({ length: body.before ? 2 : 10 }, (_, i) => ({ task_id: `run-${i + (body.before ? 10 : 0)}`, name: `Run ${i + (body.before ? 10 : 0)}`, status: "completed" })), next_before: body.before ? null : "older" };
     if (path.includes("tasks/detail")) result = { ...row(String(body.task_id)), title: "Outside first screen" };
     if (path.includes("tasks/activity")) result = { activity: [{ seq: 1501 }], has_more: true };
+    if (path.includes("manager_sessions/create")) result = { session_id: "op-new", name: body.name, state: "active" };
     if (path.includes("create_draft")) result = { task_id: "new", project_id: "p" };
     const status = init?.method === "GET" ? 405 : path.includes("tasks/detail") ? detailStatus : 200;
     return new Response(JSON.stringify(status === 200 ? { status: "ok", result } : { status: "error", error: { code: "not_found", message: "read failed" } }), { status });
@@ -43,13 +44,9 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-it("links scheduled work to the schedules page instead of listing its runs", async () => {
+it("does not query tasks/page when rendering WorkList", async () => {
   await show();
-  const schedules = host.querySelector('[aria-label="定时任务"]')!;
-  const entry = schedules.querySelector("[data-schedules-entry]") as HTMLAnchorElement;
-  expect(entry.getAttribute("href")).toBe("#schedules");
-  expect(entry.textContent).toContain("定时任务");
-  expect(schedules.querySelector('a[href="#work/task/run-11"]')).toBeNull();
+  expect(host.querySelector('a[href="#work/task/run-11"]')).toBeNull();
   expect(calls.some(call => call.path.includes("tasks/page"))).toBe(false);
 });
 
@@ -75,6 +72,7 @@ it("distinguishes selected task loading, missing and error states without markin
 });
 
 it("rebuilds loaded ended pages before restoring a delayed list", async () => {
+  localStorage.setItem("looper.work.section.ended", "true");
   await show();
   const ended = host.querySelector('[aria-label="最近完成"]')!;
   await act(async () => { [...ended.querySelectorAll("button")].find(el => el.textContent === "加载更多")!.click(); }); await settle();
@@ -86,13 +84,11 @@ it("rebuilds loaded ended pages before restoring a delayed list", async () => {
   expect(sessionStorage.getItem("looper.work.scroll")).toBe("600");
   held = false; await act(async () => { releases.splice(0).forEach(resolve => resolve()); }); await settle();
   expect(host.querySelector('[aria-label="最近完成"] a[href="#work/task/later"]')).not.toBeNull();
-  expect(host.querySelector('[aria-label="定时任务"] a[href="#work/task/run-9"]')).toBeNull();
-  expect(host.querySelector("[data-schedules-entry]")?.getAttribute("href")).toBe("#schedules");
   expect(reloaded.scrollTop).toBe(600);
 });
 
-it("returns search focus on Escape without reopening, leaving Manager and task links reachable", async () => {
-  await show(); const search = host.querySelector('input[aria-label="查找任务"]') as HTMLInputElement;
+it("returns search focus on Escape without reopening, leaving Digital Employee and task links reachable", async () => {
+  await show(); const search = host.querySelector('button[aria-label="查找会话或任务"]') as HTMLButtonElement;
   await act(async () => { search.focus(); search.click(); }); await settle();
   expect(host.querySelector('[role="dialog"]')).not.toBeNull();
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 1)); });
@@ -105,12 +101,12 @@ it("returns search focus on Escape without reopening, leaving Manager and task l
   task.focus(); expect(document.activeElement).toBe(task);
 });
 
-it("creates a draft with N only outside editable controls", async () => {
-  await show(); const search = host.querySelector("input")!;
-  await act(async () => { search.focus(); }); await act(async () => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true })); }); await settle();
-  expect(calls.filter(c => c.path.includes("create_draft") && Object.keys(c.body).length)).toHaveLength(0);
-  search.blur(); await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true })); }); await settle();
-  expect(calls.filter(c => c.path.includes("create_draft") && c.body.project_id === "p")).toHaveLength(1);
+it("creates a new session with N only outside editable controls", async () => {
+  await show(); const composer = host.querySelector('textarea[aria-label="消息"]') as HTMLTextAreaElement;
+  await act(async () => { composer.focus(); }); await act(async () => { composer.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true })); }); await settle();
+  expect(calls.filter(c => c.path.includes("manager_sessions/create"))).toHaveLength(0);
+  composer.blur(); await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true })); }); await settle();
+  expect(calls.filter(c => c.path.includes("manager_sessions/create"))).toHaveLength(1);
 });
 
 it("waits for a hidden narrow-screen list to have layout before restoring", async () => {

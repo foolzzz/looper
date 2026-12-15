@@ -174,6 +174,7 @@ describe("Work conversation full screen", () => {
     const api = installFullscreenApi("grants");
     window.localStorage.setItem("looper.work.col-left", "24");
     window.localStorage.setItem("looper.work.col-right", "22");
+    window.localStorage.setItem("looper.work.right-collapsed", "false");
     try {
       await render(<App />);
       const sidebar = host.querySelector<HTMLElement>('aside[aria-label="Navigation"]')!;
@@ -183,7 +184,8 @@ describe("Work conversation full screen", () => {
       const rightClassBefore = rightAside.className;
       expect(taskListPane.style.width).toBe("24rem");
       expect(rightAside.style.width).toBe("22rem");
-      expect(host.querySelectorAll('[role="separator"]').length).toBe(2);
+      // 1 sidebar resize handle + 2 Work column handles = 3 separators
+      expect(host.querySelectorAll('[role="separator"]').length).toBe(3);
 
       const enterBtn = host.querySelector<HTMLButtonElement>('button[aria-label="全屏显示对话"]')!;
       expect(enterBtn).not.toBeNull();
@@ -236,9 +238,10 @@ describe("Work conversation full screen", () => {
       await settle();
       expect(fullCol.querySelector("[data-now]")?.textContent).toContain("Should we keep the legacy column?");
 
-      // Exit via the exit button restores sidebar, task list, drag handles and right column widths/classes.
+      // Exit via the icon-only exit button restores sidebar, task list, drag handles and right column widths/classes.
       const exitBtn = fullCol.querySelector<HTMLButtonElement>('button[aria-label="退出全屏"]')!;
-      expect(exitBtn.textContent).toContain("退出全屏");
+      expect(exitBtn).not.toBeNull();
+      expect(exitBtn.getAttribute("aria-pressed")).toBe("true");
       await act(async () => { exitBtn.click(); });
       await settle();
 
@@ -249,7 +252,7 @@ describe("Work conversation full screen", () => {
       expect(rightAside.className).toBe(rightClassBefore);
       expect(taskListPane.style.width).toBe("24rem");
       expect(rightAside.style.width).toBe("22rem");
-      expect(host.querySelectorAll('[role="separator"]').length).toBe(2);
+      expect(host.querySelectorAll('[role="separator"]').length).toBe(3);
     } finally {
       vi.useRealTimers();
     }
@@ -287,8 +290,9 @@ describe("Work conversation full screen", () => {
     expect(host.querySelector('[data-work-fullscreen="overlay"]')!.contains(finder)).toBe(false);
   });
 
-  it("works for the Manager conversation and hides the right attention column", async () => {
+  it("works for the Digital Employee conversation and hides the right attention column when open", async () => {
     installFullscreenApi("grants");
+    window.localStorage.setItem("looper.work.attention-collapsed", "false");
     await render(<WorkPage sub="manager" onNavigate={vi.fn()} />);
 
     const attention = host.querySelector<HTMLElement>('aside[aria-label="需要你处理"]')!;
@@ -301,7 +305,7 @@ describe("Work conversation full screen", () => {
 
     const fullCol = host.querySelector<HTMLElement>('[data-work-fullscreen="api"]')!;
     expect(fullCol).not.toBeNull();
-    expect(fullCol.querySelector("h1")?.textContent).toBe("管家");
+    expect(fullCol.querySelector("h1")?.textContent).toBe("数字员工");
     expect(fullCol.querySelector('[aria-label="对话历史"]')).not.toBeNull();
     expect(fullCol.querySelector('textarea[aria-label="消息"]')).not.toBeNull();
     expect(attention.closest("[hidden]")).not.toBeNull();
@@ -409,14 +413,14 @@ describe("Work conversation full screen", () => {
     expect(scroller.scrollTop).toBe(240);
   });
 
-  it("preserves collapsed global sidebar state across full screen enter and exit", async () => {
+  it("preserves collapsed 48px global sidebar state across full screen enter and exit", async () => {
     installFullscreenApi("refuses");
     window.localStorage.setItem("looper.sidebar.collapsed", "true");
     await render(<App />);
 
     const sidebar = host.querySelector<HTMLElement>('aside[aria-label="Navigation"]')!;
     expect(sidebar.getAttribute("data-collapsed")).toBe("true");
-    expect(sidebar.className).toContain("lg:w-16");
+    expect(sidebar.className).toContain("lg:w-12");
 
     await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="全屏显示对话"]')!.click(); });
     await settle();
@@ -426,6 +430,6 @@ describe("Work conversation full screen", () => {
     await settle();
     expect(sidebar.hidden).toBe(false);
     expect(sidebar.getAttribute("data-collapsed")).toBe("true");
-    expect(sidebar.className).toContain("lg:w-16");
+    expect(sidebar.className).toContain("lg:w-12");
   });
 });
