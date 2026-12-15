@@ -427,17 +427,21 @@ def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
 
 async def _terminate_subprocess_group(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
     """Terminate an entire process group cleanly: SIGTERM, brief grace, then SIGKILL."""
-    _kill_process_group(proc.pid, signal.SIGTERM)
+    pgid = proc.pid
+    _kill_process_group(pgid, signal.SIGTERM)
     try:
         async with asyncio.timeout(_KILL_GRACE_SECONDS):
-            return await proc.communicate()
+            result = await proc.communicate()
     except TimeoutError:
-        _kill_process_group(proc.pid, signal.SIGKILL)
+        _kill_process_group(pgid, signal.SIGKILL)
         try:
             async with asyncio.timeout(_KILL_GRACE_SECONDS):
-                return await proc.communicate()
+                result = await proc.communicate()
         except TimeoutError:
-            return b"", b""
+            result = (b"", b"")
+    # Ensure no lingering background descendants survive if the shell leader exited fast on SIGTERM.
+    _kill_process_group(pgid, signal.SIGKILL)
+    return result
 
 
 async def run_hook_command(
