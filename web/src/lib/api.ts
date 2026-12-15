@@ -234,6 +234,73 @@ export async function clearPoolCooldown(accountId: string, quotaGroup?: PoolQuot
   return result.account;
 }
 
+export type PoolOAuthJobState = "pending" | "awaiting_auth" | "completed" | "failed";
+
+export interface PoolOAuthStartResult {
+  job_id: string;
+  provider_id: string;
+  runtime_type: "agy" | "claude-code" | "codex" | "grok";
+  state: PoolOAuthJobState;
+  auth_url: string | null;
+  message: string;
+}
+
+export interface PoolOAuthPollResult {
+  job_id: string;
+  state: PoolOAuthJobState;
+  auth_url: string | null;
+  account_id: string | null;
+  message: string;
+  error: string | null;
+}
+
+export async function startPoolOAuthLogin(
+  providerId: string,
+  options?: { label?: string | null; priority?: number },
+): Promise<PoolOAuthStartResult> {
+  const body: Record<string, unknown> = { provider_id: providerId };
+  if (options?.label !== undefined) body.label = options.label;
+  if (options?.priority !== undefined) body.priority = options.priority;
+  const result = await callV1<PoolOAuthStartResult>("/api/v1/provider_pool/oauth_start", body);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function pollPoolOAuthLogin(jobId: string, signal?: AbortSignal): Promise<PoolOAuthPollResult> {
+  const result = await callV1<PoolOAuthPollResult>(
+    "/api/v1/provider_pool/oauth_poll",
+    { job_id: jobId },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function pinSessionPoolAccount(
+  sessionKey: string,
+  accountId: string | null,
+): Promise<{ session_key: string; account_id: string | null }> {
+  const result = await callV1<{ session_key: string; account_id: string | null }>(
+    "/api/v1/provider_pool/pin_session_account",
+    { session_key: sessionKey, account_id: accountId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function getSessionPoolAccount(
+  sessionKey: string,
+  signal?: AbortSignal,
+): Promise<{ session_key: string; account_id: string | null }> {
+  const result = await callV1<{ session_key: string; account_id: string | null }>(
+    "/api/v1/provider_pool/get_session_account",
+    { session_key: sessionKey },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */
 export const READY_STATUS = "init";
 export const READY_LABEL = "Ready — not started";
@@ -1090,6 +1157,32 @@ export class ForeignConversationError extends Error {
 function foreignConversation(error: unknown): ForeignConversationError | null {
   if (!(error instanceof V1Error) || error.status !== 409 || typeof error.details?.manager_id !== "string") return null;
   return new ForeignConversationError(error.message, error.details.manager_id);
+}
+
+export interface ForkSessionResult {
+  session_id: string;
+  manager: string;
+  source_session_id: string;
+  copied_count: number;
+  title: string;
+}
+
+/** Fork a Manager conversation from any message into a new session with copied history (up to 200 messages). */
+export async function forkOperatorSession(params: {
+  session_id: string;
+  manager?: string;
+  up_to_message_id?: number | string | null;
+  title?: string | null;
+}): Promise<ForkSessionResult> {
+  const body: Record<string, unknown> = { session_id: params.session_id };
+  if (params.manager) body.manager = params.manager;
+  if (params.up_to_message_id !== undefined && params.up_to_message_id !== null) {
+    body.up_to_message_id = params.up_to_message_id;
+  }
+  if (params.title !== undefined && params.title !== null) body.title = params.title;
+  const result = await callV1<ForkSessionResult>("/api/v1/operator_chat/fork_session", body);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
 }
 
 /** A session's newest messages (up to 200), oldest first. With `managerId`, a session of another Manager is a

@@ -8,14 +8,18 @@ Client-owned ``chat.*`` operations and channel delivery are unchanged.
 import base64
 import hashlib
 import json
+import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from ...db import chat, managers as db_managers, task_chat
+from ...db import chat, managers as db_managers, operator_sessions as db_operator_sessions, task_chat
+from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..chat_targets import list_chat_targets
+from ..operator_sessions import MAX_ACTIVE_OPERATOR_SESSIONS, MAX_NAME_LENGTH, InvalidName, normalize_name
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
+from ..session_routing import new_operator_thread_id
 
 
 _ID = {"type": "string", "minLength": 1}
@@ -43,7 +47,7 @@ def _op(action, fields, result, required=None, risk="read"):
     description = f"Operator chat: {action.replace('_', ' ')}."
     return Operation(f"operator_chat.{action}", "POST", f"/api/v1/operator_chat/{action}",
                      description, description, _object(fields, required, closed=True), result,
-                     risk=risk, operator_only=True)
+                     risk=risk, operator_only=True, level=ActionLevel.INSIDE)
 
 
 OPERATIONS = (
@@ -57,6 +61,18 @@ OPERATIONS = (
         ["session_id"]),
     _op("save_message", {"session_id": _ID, "message_id": _ID, "role": _ID, "content": _STR},
         _object({"ok": _BOOL}), risk="write"),
+    _op("fork_session", {
+        "session_id": _ID,
+        "manager": _STR,
+        "up_to_message_id": {"type": ["integer", "string", "null"]},
+        "title": _NULL_STR,
+    }, _object({
+        "session_id": _STR,
+        "manager": _STR,
+        "source_session_id": _STR,
+        "copied_count": _INT,
+        "title": _STR,
+    }, closed=True), ["session_id"], risk="write"),
 )
 RESULTS = {}
 
@@ -88,6 +104,96 @@ def _read_cursor(server, cursor, session_id):
     return data["id"]
 
 
+def _build_fork_name(raw_title: str | None, source_session_id: str, source_name: str | None = None) -> tuple[str, str]:
+    if raw_title is not None and raw_title.strip():
+        try:
+            return normalize_name(raw_title)
+        except InvalidName as exc:
+            raise OpError(ErrorCode.INVALID, f"invalid fork title ({exc.reason.value})", field="title") from None
+    base = f"{source_name} 分叉" if source_name else f"分叉 {source_session_id[-6:]}"
+    trimmed = base[:MAX_NAME_LENGTH].strip()
+    try:
+        return normalize_name(trimmed)
+    except InvalidName:
+        return normalize_name(f"分叉 {uuid.uuid4().hex[:6]}")
+
+
+def _with_unique_suffix(name: str) -> tuple[str, str]:
+    suffix = f" {uuid.uuid4().hex[:4]}"
+    stem = name[: MAX_NAME_LENGTH - len(suffix)].rstrip()
+    return normalize_name(f"{stem}{suffix}")
+
+
+async def _fork_session(server, arguments):
+    manager_id = (arguments.get("manager") or "manager").strip() or "manager"
+    source_session_id = arguments["session_id"]
+    if (source_session_id.startswith(chat.TASK_THREAD_PREFIX)
+            or source_session_id.startswith(chat.PLANNER_THREAD_PREFIX)):
+        raise OpError(ErrorCode.INVALID, "cannot fork a task or planner thread", field="session_id")
+    if manager_id != "manager" and await db_managers.get_manager(manager_id) is None:
+        raise OpError(ErrorCode.NOT_FOUND, f"no Manager '{manager_id}'")
+    if (server is not None and hasattr(server, "_thread_owner_elsewhere")
+            and (owner := await server._thread_owner_elsewhere(source_session_id, manager_id))):
+        raise await server._foreign_thread_error(owner)
+
+    up_to = arguments.get("up_to_message_id")
+    cutoff_id = None
+    if up_to is not None:
+        try:
+            cutoff_id = await chat.resolve_message_row_id(source_session_id, up_to)
+        except chat.UnknownCursor:
+            raise OpError(ErrorCode.NOT_FOUND, "message not found in source session", field="up_to_message_id") from None
+        except ValueError as exc:
+            raise OpError(ErrorCode.INVALID, str(exc), field="up_to_message_id") from None
+
+    source_name = None
+    if manager_id == "manager":
+        source_row = await db_operator_sessions.get(manager_id, source_session_id)
+        if source_row is not None:
+            source_name = source_row.get("name")
+    title, title_key = _build_fork_name(arguments.get("title"), source_session_id, source_name)
+
+    if manager_id == "manager":
+        new_session_id = new_operator_thread_id()
+        try:
+            created = await db_operator_sessions.create(
+                manager_id, new_session_id, title, title_key, None, limit=MAX_ACTIVE_OPERATOR_SESSIONS
+            )
+            new_session_id = created["thread_id"]
+            title = created["name"]
+        except db_operator_sessions.NameTaken:
+            title, title_key = _with_unique_suffix(title)
+            try:
+                created = await db_operator_sessions.create(
+                    manager_id, new_session_id, title, title_key, None, limit=MAX_ACTIVE_OPERATOR_SESSIONS
+                )
+                new_session_id = created["thread_id"]
+                title = created["name"]
+            except db_operator_sessions.ActiveLimitReached:
+                new_session_id = f"fork-{uuid.uuid4().hex[:12]}"
+                await chat.claim_thread(new_session_id, manager_id)
+        except db_operator_sessions.ActiveLimitReached:
+            new_session_id = f"fork-{uuid.uuid4().hex[:12]}"
+            await chat.claim_thread(new_session_id, manager_id)
+    else:
+        new_session_id = f"fork-{uuid.uuid4().hex[:12]}"
+        await chat.claim_thread(new_session_id, manager_id)
+
+    copied_count = await chat.copy_session_messages(
+        source_session_id,
+        new_session_id,
+        up_to_message_id=cutoff_id,
+        limit=200,
+    )
+    return _plain({
+        "session_id": new_session_id,
+        "manager": manager_id,
+        "source_session_id": source_session_id,
+        "copied_count": copied_count,
+        "title": title,
+    })
+
+
 async def run(server, operation, arguments, principal, headers):
     action = operation.operation_id.removeprefix("operator_chat.")
     if action == "targets":
@@ -97,6 +203,8 @@ async def run(server, operation, arguments, principal, headers):
     if action == "save_message":
         await chat.save_message(**arguments)
         return {"ok": True}
+    if action == "fork_session":
+        return await _fork_session(server, arguments)
     manager_id = arguments.get("manager") or "manager"
     session_id = arguments.get("session_id") or None
     if action == "sessions" and manager_id != "manager" and await db_managers.get_manager(manager_id) is None:

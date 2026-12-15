@@ -25,6 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -83,6 +85,35 @@ _KEYCHAIN_UNLOCK_JXA = (
 # triggering cascading skips across multiple healthy backup accounts.
 _failover_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _refresh_locks: dict[str, asyncio.Lock] = {}
+_session_account_pins_lock = threading.Lock()
+_session_account_pins: dict[str, str] = {}
+_AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
+_OAUTH_JOB_TTL_SECONDS = 1800.0
+
+
+@dataclass
+class OAuthLoginJob:
+    """In-memory background isolated OAuth login session."""
+
+    job_id: str
+    provider_id: str
+    runtime_type: str
+    label: str
+    priority: int
+    runtime_root: Path
+    state: str = "pending"  # "pending" | "awaiting_auth" | "completed" | "failed"
+    auth_url: str | None = None
+    account_id: str | None = None
+    message: str = "正在启动隔离登录流程…"
+    error: str | None = None
+    created_at: float = 0.0
+    finished_at: float | None = None
+    temp_dir: Path | None = None
+    task: asyncio.Task[None] | None = None
+    process: asyncio.subprocess.Process | None = None
+
+
+_oauth_jobs: dict[str, OAuthLoginJob] = {}
 
 
 class AccountPoolError(ValueError):
@@ -138,9 +169,38 @@ def _refresh_lock(account_id: str) -> asyncio.Lock:
 
 
 def reset_locks() -> None:
-    """Clear in-process locks (tests only)."""
+    """Clear in-process locks, pins and background OAuth jobs (tests only)."""
     _failover_locks.clear()
     _refresh_locks.clear()
+    with _session_account_pins_lock:
+        _session_account_pins.clear()
+    for job in list(_oauth_jobs.values()):
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
+    _oauth_jobs.clear()
+
+
+def pin_session_account(session_key: str, account_id: str | None) -> str | None:
+    """Pin a preferred pooled account for ``session_key`` (or clear when ``account_id`` is None/empty)."""
+    key = (session_key or "").strip()
+    if not key:
+        raise AccountPoolError("session_key must not be empty")
+    cleaned = (account_id or "").strip() or None
+    with _session_account_pins_lock:
+        if cleaned is None:
+            _session_account_pins.pop(key, None)
+            return None
+        _session_account_pins[key] = cleaned
+        return cleaned
+
+
+def get_pinned_account(session_key: str) -> str | None:
+    """Return the pinned pooled account id for ``session_key``, or ``None`` for automatic rotation."""
+    key = (session_key or "").strip()
+    if not key:
+        return None
+    with _session_account_pins_lock:
+        return _session_account_pins.get(key)
 
 
 def quota_group_for_model(runtime_type: str, model: str | None) -> str:
@@ -897,6 +957,274 @@ def run_isolated_cli_login(
         return raw.decode("utf-8"), None
 
 
+# --- Background isolated OAuth login jobs (UI 1-click enrollment) ---
+
+
+def _extract_auth_url(line: str) -> str | None:
+    match = _AUTH_URL_RE.search(line)
+    if not match:
+        return None
+    return match.group(0).rstrip(".,;:!?)]}")
+
+
+def _prepare_isolated_oauth_dir(
+    runtime_type: str,
+    executable: str | None = None,
+) -> tuple[Path, list[str], dict[str, str], bytes | None]:
+    """Create a mode-0700 isolated temp home and command/env that never touches host Keychain."""
+    tmp = Path(tempfile.mkdtemp(prefix=f"looper-pool-oauth-{runtime_type}-"))
+    os.chmod(tmp, 0o700)
+    if runtime_type == "agy":
+        from .runtimes import agy
+
+        exe = executable or agy.DEFAULT_EXECUTABLE
+        cli_dir = tmp / ".gemini" / "antigravity-cli"
+        _ensure_private_dir(cli_dir)
+        host_install = _read_bounded_regular(
+            Path.home() / ".gemini" / "antigravity-cli" / AGY_INSTALLATION_ID_FILE,
+            MAX_INSTALLATION_ID_BYTES,
+        ) or (str(uuid.uuid4()) + "\n").encode("utf-8")
+        _atomic_write_private(cli_dir / AGY_INSTALLATION_ID_FILE, host_install)
+        env = {
+            **os.environ,
+            "HOME": str(tmp),
+            "USERPROFILE": str(tmp),
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+        }
+        return tmp, [exe, "login", "--no-browser"], env, host_install
+
+    if runtime_type == "claude-code":
+        exe = executable or "claude"
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp), "BROWSER": "true"}
+        return tmp, [exe, "auth", "login"], env, None
+
+    exe = executable or runtime_type
+    env_key = "CODEX_HOME" if runtime_type == "codex" else "GROK_HOME"
+    env = {**os.environ, env_key: str(tmp), "BROWSER": "true"}
+    return tmp, [exe, "-c", 'cli_auth_credentials_store="file"', "login"], env, None
+
+
+def _read_isolated_oauth_result(
+    runtime_type: str,
+    tmp: Path,
+    host_install: bytes | None,
+) -> tuple[str, bytes | None]:
+    """Read the isolated credential file produced by the background OAuth CLI."""
+    if runtime_type == "agy":
+        cli_dir = tmp / ".gemini" / "antigravity-cli"
+        unified_flag = (cli_dir / AGY_UNIFIED_SESSION_FILE).exists()
+        order = (
+            (AGY_UNIFIED_TOKEN_FILE, AGY_LEGACY_TOKEN_FILE)
+            if unified_flag
+            else (AGY_LEGACY_TOKEN_FILE, AGY_UNIFIED_TOKEN_FILE)
+        )
+        for fname in order:
+            raw = _read_bounded_regular(cli_dir / fname, MAX_CREDENTIAL_BYTES)
+            if raw:
+                return raw.decode("utf-8"), host_install
+        raise AccountPoolError("agy login finished without creating a token file")
+
+    if runtime_type == "claude-code":
+        raw = _read_bounded_regular(tmp / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+        if not raw:
+            raise AccountPoolError("claude auth login did not create .credentials.json in isolated dir")
+        return raw.decode("utf-8"), None
+
+    raw = _read_bounded_regular(tmp / "auth.json", MAX_CREDENTIAL_BYTES)
+    if not raw:
+        raise AccountPoolError(f"{runtime_type} login did not create auth.json in isolated home")
+    return raw.decode("utf-8"), None
+
+
+def _write_agy_install_file(runtime_root: Path, storage_relpath: str, install_bytes: bytes) -> None:
+    acct_dir = resolve_account_dir(runtime_root, storage_relpath)
+    _atomic_write_private(acct_dir / AGY_INSTALLATION_ID_FILE, install_bytes)
+
+
+def _cleanup_isolated_dir(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _prune_old_oauth_jobs() -> None:
+    now = time.monotonic()
+    stale = [
+        job_id
+        for job_id, job in _oauth_jobs.items()
+        if job.finished_at is not None and (now - job.finished_at) > _OAUTH_JOB_TTL_SECONDS
+    ]
+    for job_id in stale:
+        _oauth_jobs.pop(job_id, None)
+
+
+async def _run_oauth_login_job(
+    job: OAuthLoginJob,
+    *,
+    executable: str | None = None,
+    timeout_seconds: float = 300.0,
+) -> None:
+    tmp: Path | None = None
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        tmp, cmd, env, host_install = await asyncio.to_thread(
+            _prepare_isolated_oauth_dir, job.runtime_type, executable
+        )
+        job.temp_dir = tmp
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                stdin=asyncio.subprocess.DEVNULL,
+                env=env,
+                cwd=str(tmp),
+            )
+        except FileNotFoundError:
+            job.state = "failed"
+            job.error = f"CLI executable for {job.runtime_type!r} was not found"
+            job.message = "未找到对应的 CLI 可执行文件"
+            return
+        except OSError as exc:
+            job.state = "failed"
+            job.error = f"failed to start {job.runtime_type} login process: {exc.strerror or type(exc).__name__}"
+            job.message = "启动登录进程失败"
+            return
+
+        job.process = proc
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                assert proc.stdout is not None
+                while True:
+                    raw_line = await proc.stdout.readline()
+                    if not raw_line:
+                        break
+                    decoded = raw_line.decode("utf-8", errors="replace").strip()
+                    if not job.auth_url:
+                        url = _extract_auth_url(decoded)
+                        if url:
+                            job.auth_url = url
+                            job.state = "awaiting_auth"
+                            job.message = "请打开下方授权链接完成登录"
+                returncode = await proc.wait()
+        except TimeoutError:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    async with asyncio.timeout(5.0):
+                        await proc.wait()
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            job.state = "failed"
+            job.error = f"{job.runtime_type} login timed out after {int(timeout_seconds)}s"
+            job.message = "OAuth 登录超时，请重试"
+            return
+
+        if returncode != 0:
+            job.state = "failed"
+            job.error = f"`{job.runtime_type}` login exited with status {returncode}"
+            job.message = "隔离登录未成功完成"
+            return
+
+        cred_json, install_bytes = await asyncio.to_thread(
+            _read_isolated_oauth_result, job.runtime_type, tmp, host_install
+        )
+        row = await import_raw_credential(
+            job.provider_id,
+            cred_json,
+            label=job.label or f"{job.runtime_type} pooled account",
+            priority=job.priority,
+            runtime_root=job.runtime_root,
+        )
+        if job.runtime_type == "agy" and install_bytes:
+            await asyncio.to_thread(
+                _write_agy_install_file, job.runtime_root, row["storage_relpath"], install_bytes
+            )
+        job.account_id = row["account_id"]
+        job.state = "completed"
+        job.error = None
+        job.message = f"已成功导入账号「{row['label']}」"
+    except asyncio.CancelledError:
+        job.state = "failed"
+        job.error = "oauth login job cancelled"
+        job.message = "登录任务已取消"
+        raise
+    except AccountPoolError as exc:
+        job.state = "failed"
+        job.error = str(exc)
+        job.message = "导入凭证失败"
+    except Exception as exc:
+        logger.debug("background oauth login failed for %s", job.provider_id, exc_info=True)
+        job.state = "failed"
+        job.error = f"isolated oauth login failed ({type(exc).__name__})"
+        job.message = "隔离登录过程中发生错误"
+    finally:
+        job.finished_at = time.monotonic()
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        if tmp is not None:
+            await asyncio.to_thread(_cleanup_isolated_dir, tmp)
+            job.temp_dir = None
+
+
+async def start_oauth_login(
+    provider_id: str,
+    *,
+    label: str | None = None,
+    priority: int = 100,
+    runtime_root: Path | None = None,
+    executable: str | None = None,
+    timeout_seconds: float = 300.0,
+) -> dict[str, Any]:
+    """Start an isolated background OAuth login flow for ``provider_id``."""
+    _prune_old_oauth_jobs()
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    _, runtime_type = await _resolve_oauth_provider(provider_id)
+    job_id = f"oauth_{uuid.uuid4().hex[:12]}"
+    job = OAuthLoginJob(
+        job_id=job_id,
+        provider_id=provider_id,
+        runtime_type=runtime_type,
+        label=(label or "").strip(),
+        priority=int(priority),
+        runtime_root=root,
+        created_at=time.monotonic(),
+    )
+    _oauth_jobs[job_id] = job
+    job.task = asyncio.create_task(
+        _run_oauth_login_job(job, executable=executable, timeout_seconds=timeout_seconds),
+        name=f"pool-oauth-{job_id}",
+    )
+    # Give the spawned process a tiny scheduling slice to emit an immediate URL or fast error.
+    await asyncio.sleep(0.05)
+    return {
+        "job_id": job.job_id,
+        "provider_id": job.provider_id,
+        "runtime_type": job.runtime_type,
+        "state": job.state,
+        "auth_url": job.auth_url,
+        "message": job.message,
+    }
+
+
+def poll_oauth_login(job_id: str) -> dict[str, Any]:
+    """Return latest status of a background isolated OAuth login job."""
+    job = _oauth_jobs.get(job_id)
+    if job is None:
+        raise AccountPoolError(f"oauth login job {job_id!r} not found")
+    return {
+        "job_id": job.job_id,
+        "state": job.state,
+        "auth_url": job.auth_url,
+        "account_id": job.account_id,
+        "message": job.message,
+        "error": job.error,
+    }
+
+
 # --- Selection & two-tier failover ---
 
 
@@ -967,8 +1295,14 @@ async def select_account_for_launch(
     exclude: Collection[str] = (),
     now: datetime | None = None,
     touch: bool = True,
+    preferred_account_id: str | None = None,
+    session_key: str | None = None,
 ) -> PoolAccountSelection | None:
-    """Pick the best healthy active pooled account for ``provider_id``, or ``None`` if unpooled/exhausted."""
+    """Pick the best healthy active pooled account for ``provider_id``, or ``None`` if unpooled/exhausted.
+
+    When ``preferred_account_id`` (or a pinned account for ``session_key``) is set, that account is tried
+    first and automatically falls back to the remaining healthy accounts if paused, signed out, or cooling down.
+    """
     if runtime_type not in SUPPORTED_RUNTIMES:
         return None
     try:
@@ -984,7 +1318,16 @@ async def select_account_for_launch(
     windows = await db_pool.list_windows(provider_id=provider_id)
     excluded = set(exclude)
 
-    for row in accounts:
+    preferred = (preferred_account_id or "").strip() or (
+        get_pinned_account(session_key) if session_key else None
+    )
+    ordered = accounts
+    if preferred:
+        pinned_rows = [row for row in accounts if row["account_id"] == preferred]
+        if pinned_rows:
+            ordered = [*pinned_rows, *(row for row in accounts if row["account_id"] != preferred)]
+
+    for row in ordered:
         acct_id = row["account_id"]
         if acct_id in excluded or row["status"] != "active":
             continue

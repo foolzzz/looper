@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Columns2, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
+import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
 import {
   channelBadgeLabel,
@@ -17,7 +17,7 @@ import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkLivePreview } from "@/components/work-live-preview";
 import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
-import { WorkTerminalDrawer, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
@@ -31,7 +31,7 @@ import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
-import { fetchChatTargets, fetchTaskDetail, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
+import { fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
@@ -246,6 +246,8 @@ function WorkPageContent({
   const [splitTab, setSplitTab] = useState<WorkSplitInspectorTab>("files");
   const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [taskResumeCommand, setTaskResumeCommand] = useState<string | null>(null);
+  const [forkingSession, setForkingSession] = useState(false);
   const hasDesktopTerminal = Boolean(getDesktopTerminalBridge());
   const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
@@ -612,6 +614,21 @@ function WorkPageContent({
       setRestoringSession(false);
     }
   }, [restoringSession, bumpSessions]);
+  const handleForkManagerMessage = useCallback(async (message: WorkPaneMessage, sessionId: string) => {
+    if (forkingSession || !sessionId) return;
+    setForkingSession(true);
+    try {
+      const result = await forkOperatorSession({
+        session_id: sessionId,
+        manager: activeManagerId,
+        up_to_message_id: message.id,
+      });
+      openManagerSession(result.manager || activeManagerId, result.session_id);
+      bumpSessions();
+    } finally {
+      setForkingSession(false);
+    }
+  }, [activeManagerId, forkingSession, openManagerSession, bumpSessions]);
 
   const openSwitcher = useCallback(() => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -660,6 +677,37 @@ function WorkPageContent({
     || selected?.task_workspace?.workspace_dir
     || selected?.work_dir
     || "";
+  useEffect(() => {
+    if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) {
+      setTaskResumeCommand(null);
+      return;
+    }
+    let alive = true;
+    fetchLlmRecords({
+      task_id: taskId,
+      ...(selectedTaskAgentId ? { agent_id: selectedTaskAgentId } : {}),
+      limit: 10,
+    }).then((records) => {
+      if (!alive) return;
+      let derived: string | null = null;
+      for (const rec of records) {
+        const meta = (rec.metadata ?? {}) as Record<string, unknown>;
+        const profile = (meta.profile ?? meta.agent ?? {}) as Record<string, unknown>;
+        const runtime = (profile.runtime ?? {}) as Record<string, unknown>;
+        const runtimeType = typeof runtime.type === "string" ? runtime.type : null;
+        const candidate = buildCliResumeCommand(runtimeType, rec.session_id);
+        if (candidate) {
+          derived = candidate;
+          break;
+        }
+      }
+      setTaskResumeCommand(derived);
+    }).catch(() => {
+      if (alive) setTaskResumeCommand(null);
+    });
+    return () => { alive = false; };
+  }, [hasDesktopTerminal, taskId, taskTerminalCwd, selectedTaskAgentId, selected?.status]);
+
   useEffect(() => {
     if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) return;
     const onKey = (event: KeyboardEvent) => {
@@ -921,6 +969,7 @@ function WorkPageContent({
                 mentions={projectMentions}
                 onSessionChange={(nextSid) => openManagerSession(activeManagerId, nextSid)}
                 onMessageActivity={bumpSessions}
+                onForkFromMessage={handleForkManagerMessage}
               />
             </>
           ) : !selected ? (
@@ -1113,7 +1162,12 @@ function WorkPageContent({
                 })()}
               </div>
               {hasDesktopTerminal && taskTerminalCwd && (
-                <WorkTerminalDrawer cwd={taskTerminalCwd} open={terminalOpen} onClose={() => setTerminalOpen(false)} />
+                <WorkTerminalDrawer
+                  cwd={taskTerminalCwd}
+                  open={terminalOpen}
+                  onClose={() => setTerminalOpen(false)}
+                  resumeCommand={taskResumeCommand || buildCliResumeCommand(profileSnapshot?.effective?.runtime, null)}
+                />
               )}
             </>
           )}
