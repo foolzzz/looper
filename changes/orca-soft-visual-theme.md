@@ -1,3 +1,0 @@
-### Changed
-
-- **Orca-inspired soft desktop visual system & Light/Dark/System themes (`web/`, `desktop/`)**: Softened the workbench and `Looper.app` palette into low-glare matte warm dark (default) and warm paper light themes with translucent hairline borders, unified the Electron top bar and desktop sidebar onto one borderless `--surface-shell` frame around a floating rounded workspace sheet, added a sidebar theme switcher synchronized with `Looper.app` (`window.looperDesktop.setTheme` + Electron `nativeTheme`), and calmed conversation bubbles, collapsed activity/tool rows, and the message composer.
