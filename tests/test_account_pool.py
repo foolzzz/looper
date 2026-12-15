@@ -219,10 +219,14 @@ def test_runtime_adapters_inject_pool_isolation(tmp_path: Path, monkeypatch):
     assert "AGY_ACCOUNT" not in env
     assert "HOME" in env
 
-    # Claude Code injects CLAUDE_CONFIG_DIR when pool_account is set.
+    # Claude Code injects an isolated CLAUDE_CONFIG_DIR staging dir seeded from the account vault.
     c_rel = "claude-code/acct_112233445566"
     c_dir = account_pool.resolve_account_dir(tmp_path, c_rel)
     c_dir.mkdir(parents=True, mode=0o700)
+    account_pool._atomic_write_private(
+        c_dir / account_pool.CLAUDE_CREDENTIALS_FILE,
+        json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat-1", "refreshToken": "rt-1"}}).encode("utf-8"),
+    )
     c_sel = account_pool.PoolAccountSelection(
         account_id="acct_112233445566",
         provider_id="prov-claude-subscription",
@@ -257,7 +261,12 @@ def test_runtime_adapters_inject_pool_isolation(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(rt_instructions, "_runtime_root", tmp_path)
     c_env = c_runtime.environment(c_launch)
-    assert c_env["CLAUDE_CONFIG_DIR"] == str(c_dir)
+    staged_dir = Path(c_env["CLAUDE_CONFIG_DIR"])
+    assert staged_dir == c_sel.staging_dir(tmp_path)
+    assert staged_dir != c_dir
+    staged_cred = staged_dir / account_pool.CLAUDE_CREDENTIALS_FILE
+    assert staged_cred.is_file() and not staged_cred.is_symlink()
+    assert (staged_cred.stat().st_mode & 0o777) == 0o600
 
 
 def test_thundering_herd_429_rotates_once_and_respects_quota_group_isolation(monkeypatch):

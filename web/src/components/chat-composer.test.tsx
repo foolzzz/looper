@@ -221,4 +221,83 @@ describe("ChatComposer", () => {
     key("Enter", { ctrlKey: true });
     expect(onSend).toHaveBeenCalledWith("hello");
   });
+
+  it("mounts WorkAccountSwitcher pill only when sessionKey is supplied and pool accounts exist", async () => {
+    mount({ draft: "" });
+    expect(container.querySelector('button[aria-label="切换当前会话 OAuth 账号"]')).toBeNull();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/api/v1/provider_pool/list") {
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                accounts: [
+                  {
+                    account_id: "acct_aaaaaaaaaaaa",
+                    provider_id: "prov-agy-login",
+                    runtime_type: "agy",
+                    label: "Work Agy",
+                    email_hint: "work@example.com",
+                    auth_slot: "unified",
+                    status: "active",
+                    priority: 10,
+                    last_used_at: null,
+                    last_quota_polled_at: null,
+                    last_error: "",
+                    created_at: null,
+                    cooldowns: [],
+                    windows: [],
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === "/api/v1/provider_pool/get_session_account") {
+          return new Response(
+            JSON.stringify({ status: "ok", result: { session_key: "manager:main", account_id: null } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ status: "ok", result: {} }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    try {
+      await act(async () => {
+        root.render(
+          <ChatComposer
+            draft=""
+            onDraft={() => {}}
+            staged={[]}
+            onStaged={() => {}}
+            history={[]}
+            replying={false}
+            canStop={false}
+            onSend={onSend as (t: string) => void}
+            onStop={onStop as () => void}
+            sessionKey="manager:main"
+            providerId="prov-agy-login"
+            runtimeType="agy"
+          />,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.querySelector('button[aria-label="切换当前会话 OAuth 账号"]')).not.toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });
