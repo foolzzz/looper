@@ -150,4 +150,47 @@ describe("tray-controller", () => {
       }),
     ).toBe(0);
   });
+
+  it("localizes tray menu labels and default server name in zh while keeping custom server names", () => {
+    const zh = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer, remoteServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 2,
+      readyTasksCount: 1,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      desktopServiceRunning: false,
+      locale: "zh",
+    });
+
+    expect(zh.items[0].label).toBe("本地服务 (v2.16.0)");
+    expect(zh.tooltip).toContain("Looper (本地服务)");
+    expect(zh.items.some((item) => item.label === "快速提问…")).toBe(true);
+    expect(zh.items.some((item) => item.label === "运行中任务: 2")).toBe(true);
+    expect(zh.items.some((item) => item.label === "退出 Looper")).toBe(true);
+
+    const switcher = zh.items.find((item) => item.label === "切换服务器");
+    expect(switcher?.submenu?.[0].label).toBe("本地服务 (http://127.0.0.1:8767)");
+    expect(switcher?.submenu?.[1].label).toBe("Studio Mac (https://studio.example.test)");
+
+    const langMenu = zh.items.find((item) => item.label === "语言 / Language");
+    expect(langMenu?.submenu).toEqual([
+      {
+        label: "中文 (简体)",
+        type: "radio",
+        checked: true,
+        action: { type: "set-locale", locale: "zh" },
+      },
+      {
+        label: "English",
+        type: "radio",
+        checked: false,
+        action: { type: "set-locale", locale: "en" },
+      },
+    ]);
+  });
 });

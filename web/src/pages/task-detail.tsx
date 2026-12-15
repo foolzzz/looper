@@ -33,6 +33,8 @@ import {
   Pencil,
   Lightbulb,
   Download,
+  Archive,
+  ArchiveRestore,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -72,6 +74,7 @@ import { workspacesByStep } from "@/lib/workspaces";
 import { type RoomFilter, roomNote } from "@/lib/room";
 import { costBasis, costCaveats, formatUsd } from "@/lib/usage";
 import { cn } from "@/lib/utils";
+import { callV1 } from "@/lib/v1";
 import {
   ReactFlow,
   Background,
@@ -2004,6 +2007,8 @@ interface TaskDetailPageProps {
 type Restart = { phase: "requesting"; controller: AbortController } |
   { phase: "accepted"; controller: AbortController; before: TaskDetail; terminal?: string };
 
+const ARCHIVABLE_STATUSES = new Set(["stopped", "draft", "init", "failed", "cancelled", "completed"]);
+
 /** A task's page, new for each task: when the hash moves to another task, its page opens as a fresh load opens it,
  * on its Overview, without the previous task's data, tab, start error or open confirmation. */
 export function TaskDetailRoute(props: TaskDetailPageProps) {
@@ -2031,10 +2036,14 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
   const [restartPending, setRestartPending] = useState(false);
   const stopInFlight = useRef(false);
   const [stopPending, setStopPending] = useState(false);
+  const [archived, setArchived] = useState(false);
+  const [archivePending, setArchivePending] = useState(false);
+  const archiveProbed = useRef(false);
   const activeTaskId = useRef(taskId);
   const [activityGeneration, setActivityGeneration] = useState(0);
   useEffect(() => {
     activeTaskId.current = taskId;
+    archiveProbed.current = false;
     return () => {
       activeTaskId.current = "";
       restart.current?.controller.abort();
@@ -2043,6 +2052,27 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
       setStopPending(false);
     };
   }, [taskId]);
+
+  const isArchivable = task != null && ARCHIVABLE_STATUSES.has(task.status);
+  useEffect(() => {
+    if (!isArchivable || archiveProbed.current) return;
+    archiveProbed.current = true;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const res = await callV1<{ items?: { task_id: string }[] }>(
+          "/api/v1/tasks/archived_list",
+          {},
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || !res || !("items" in res) || !Array.isArray(res.items)) return;
+        setArchived(res.items.some((item) => item.task_id === taskId));
+      } catch {
+        // Silently ignore when archived_list is unavailable or unmocked.
+      }
+    })();
+    return () => controller.abort();
+  }, [isArchivable, taskId]);
   // The gate step a Pipeline node asked to show on the Overview tab, until it is shown.
   const [gateFocus, setGateFocus] = useState<TaskStep | null>(null);
   const openGate = useCallback((step: TaskStep) => {
@@ -2117,6 +2147,50 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
     }
   };
 
+  const handleArchive = async () => {
+    if (!task || archivePending) return;
+    const targetTaskId = taskId;
+    setArchivePending(true);
+    setActionError("");
+    try {
+      const res = await callV1<{ task_id: string; status: string; archived: boolean }>(
+        "/api/v1/tasks/archive",
+        { task_id: targetTaskId },
+      );
+      if (activeTaskId.current === targetTaskId && res && "archived" in res) {
+        setArchived(Boolean(res.archived));
+      }
+    } catch (err) {
+      if (activeTaskId.current === targetTaskId) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (activeTaskId.current === targetTaskId) setArchivePending(false);
+    }
+  };
+
+  const handleUnarchive = async () => {
+    if (!task || archivePending) return;
+    const targetTaskId = taskId;
+    setArchivePending(true);
+    setActionError("");
+    try {
+      const res = await callV1<{ task_id: string; status: string; archived: boolean }>(
+        "/api/v1/tasks/unarchive",
+        { task_id: targetTaskId },
+      );
+      if (activeTaskId.current === targetTaskId && res && "archived" in res) {
+        setArchived(Boolean(res.archived));
+      }
+    } catch (err) {
+      if (activeTaskId.current === targetTaskId) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (activeTaskId.current === targetTaskId) setArchivePending(false);
+    }
+  };
+
   // A ready task is started; a stopped, failed or cancelled one goes on from its saved plan, or is planned anew.
   const start = async (startOver: boolean) => {
     if (!task || restart.current) return;
@@ -2177,6 +2251,7 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
             <div className="flex items-center gap-2 mt-0.5 flex-wrap max-lg:mt-0 max-sm:min-w-0 max-sm:flex-1">
               <span className={cn("text-xs text-muted-foreground", folded)}>{taskId}</span>
               {task && taskStatusBadge(task.status)}
+              {task && archived && <Badge variant="outline" className="text-sm">已归档</Badge>}
               {task && <span className={cn("contents", folded)}><ScheduledBadge task={task} /></span>}
               {task?.continues_schedule_session && (
                 <span className={cn("text-xs text-muted-foreground", folded)}>continues the schedule&apos;s Planner session</span>
@@ -2265,6 +2340,33 @@ function TaskDetailPage({ taskId, gateStep, tab: tabParam, focusStep, onTab, roo
                 </button>
               )}
             </>
+          )}
+          {task && !confirmStartOver && isArchivable && (
+            archived ? (
+              <button
+                type="button"
+                onClick={() => void handleUnarchive()}
+                disabled={archivePending || restartPending}
+                aria-label="恢复归档"
+                title="恢复归档（重新显示在活跃列表和待关注计数中）"
+                className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50 pointer-coarse:-my-2 pointer-coarse:min-h-11"
+              >
+                {archivePending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />}
+                <span>恢复归档</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleArchive()}
+                disabled={archivePending || restartPending}
+                aria-label="归档"
+                title="归档任务（保留状态与历史，从活跃列表和待关注计数中隐藏）"
+                className="flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground transition-colors disabled:opacity-50 pointer-coarse:-my-2 pointer-coarse:min-h-11"
+              >
+                {archivePending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Archive className="h-3.5 w-3.5" aria-hidden="true" />}
+                <span>归档</span>
+              </button>
+            )
           )}
         </div>
         {actionError && <p role="alert" className="mt-1 text-xs text-destructive">{actionError}</p>}

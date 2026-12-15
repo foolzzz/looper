@@ -1,6 +1,7 @@
 // What a schedule's row shows the same way wherever it is listed: its project's Schedules tab and the Schedules
 // page; and how the schedule form sends the task limits.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { resolveLocale, type Locale } from "@/lib/i18n";
 import type {
   ScheduleFields,
   ScheduleKind,
@@ -17,7 +18,7 @@ const NOTICE_MS = 10_000;
 
 type Variant = "default" | "success" | "warning" | "destructive" | "outline";
 
-/** Each run status's label and badge. */
+/** Each run status's label and badge (English default kept for static callers). */
 export const RUN_STATUS: Record<ScheduleRunStatus, { label: string; variant: Variant }> = {
   queued: { label: "Queued", variant: "warning" },
   gating: { label: "Checking", variant: "default" },
@@ -37,8 +38,61 @@ export const RUN_STATUS: Record<ScheduleRunStatus, { label: string; variant: Var
   skipped_busy: { label: "Skipped: Manager busy", variant: "outline" },
 };
 
+const RUN_STATUS_ZH: Record<ScheduleRunStatus, string> = {
+  queued: "排队中",
+  gating: "前置检查中",
+  running: "运行中",
+  succeeded: "成功",
+  interrupted: "已中断",
+  completed: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+  cancelled: "已取消",
+  timed_out: "已超时",
+  skipped_overlap: "已跳过：与上次重叠",
+  skipped_missed: "已跳过：已错过",
+  skipped_gate: "已跳过：无新内容",
+  gate_failed: "前置检查失败",
+  skipped_budget: "已跳过：超出每日预算",
+  skipped_busy: "已跳过：系统繁忙",
+};
+
+/** Localized run status label and badge variant. */
+export function runStatusInfo(
+  status: ScheduleRunStatus,
+  locale: Locale = resolveLocale(),
+): { label: string; variant: Variant } {
+  const base = RUN_STATUS[status];
+  if (!base) return { label: status, variant: "outline" };
+  return locale === "zh" ? { label: RUN_STATUS_ZH[status] ?? base.label, variant: base.variant } : base;
+}
+
 /** What each `notify` choice sends. */
-export function scheduleNotifyOptions(kind: ScheduleKind = "agent", failures = 3): { value: ScheduleNotify; label: string; hint: string }[] {
+export function scheduleNotifyOptions(
+  kind: ScheduleKind = "agent",
+  failures = 3,
+  locale: Locale = resolveLocale(),
+): { value: ScheduleNotify; label: string; hint: string }[] {
+  if (locale === "zh") {
+    return [
+      {
+        value: "failures",
+        label: "仅失败时",
+        hint: `运行失败时发送，以及告警通知（连续失败 ${failures} 次、长时间无成功）及其恢复通知。`,
+      },
+      {
+        value: "alerts",
+        label: "仅告警",
+        hint: `仅发送告警通知（连续失败 ${failures} 次、长时间无成功）及其恢复通知；不逐次发送运行消息。`,
+      },
+      {
+        value: "always",
+        label: "每次运行",
+        hint: `每次实际执行了${kind === "command" ? "命令" : "任务"}的运行都会通知，并包含告警通知。`,
+      },
+      { value: "never", label: "从不", hint: "不发送外部通知；控制台仍会展示失败的定时任务。" },
+    ];
+  }
   return [
     {
       value: "failures",
@@ -116,27 +170,45 @@ export interface Notice {
 }
 
 /** What "Run now" answered, in words. */
-export function runNotice(run: ScheduleRunInfo): Notice {
+export function runNotice(run: ScheduleRunInfo, locale: Locale = resolveLocale()): Notice {
+  const isZh = locale === "zh";
   switch (run.status) {
     case "running":
-      return { text: "Started", tone: "ok" };
+      return { text: isZh ? "已启动" : "Started", tone: "ok" };
     case "queued":
-      return { text: "Queued behind the running task", tone: "ok" };
+      return { text: isZh ? "已加入队列，等待当前任务结束" : "Queued behind the running task", tone: "ok" };
     case "gating":
-      return { text: "Checking: the gate is running", tone: "ok" };
+      return { text: isZh ? "检查中：前置命令正在运行" : "Checking: the gate is running", tone: "ok" };
     case "skipped_overlap":
-      return { text: "Skipped: the previous run is still in progress", tone: "warn" };
+      return { text: isZh ? "已跳过：上一次运行仍在进行中" : "Skipped: the previous run is still in progress", tone: "warn" };
     case "skipped_budget":
-      return { text: "Skipped: today's spend reached the daily budget", tone: "warn" };
+      return { text: isZh ? "已跳过：今日花费已达到每日预算上限" : "Skipped: today's spend reached the daily budget", tone: "warn" };
     case "skipped_busy":
-      return { text: "Skipped: its Manager was answering a message (runs only when idle)", tone: "warn" };
+      return {
+        text: isZh
+          ? "已跳过：所属管家正在回复消息（仅在空闲时运行）"
+          : "Skipped: its Manager was answering a message (runs only when idle)",
+        tone: "warn",
+      };
     case "skipped_gate":
-      return { text: "Skipped: the gate printed nothing, so there is nothing new", tone: "warn" };
+      return {
+        text: isZh
+          ? "已跳过：前置命令无输出，暂无新内容"
+          : "Skipped: the gate printed nothing, so there is nothing new",
+        tone: "warn",
+      };
     case "gate_failed":
-      return { text: run.error ? `Gate failed: ${run.error}` : "Gate failed", tone: "error" };
+      return {
+        text: run.error
+          ? isZh ? `前置检查失败：${run.error}` : `Gate failed: ${run.error}`
+          : isZh ? "前置检查失败" : "Gate failed",
+        tone: "error",
+      };
     default:
       return {
-        text: run.error ? `Not started: ${run.error}` : RUN_STATUS[run.status]?.label ?? run.status,
+        text: run.error
+          ? isZh ? `未启动：${run.error}` : `Not started: ${run.error}`
+          : runStatusInfo(run.status, locale).label,
         tone: run.status === "failed" || run.status === "timed_out" ? "error" : "warn",
       };
   }

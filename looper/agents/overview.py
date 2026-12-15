@@ -30,7 +30,8 @@ from datetime import date, datetime, time, timezone
 from typing import Any
 
 from .. import __version__
-from ..db import llm_records as db_llm_records, tasks as db_tasks
+from ..db import llm_records as db_llm_records, task_archive as db_task_archive, tasks as db_tasks
+from ..db.connection import PoolNotInitializedError
 from ..db.tasks import TaskGroup
 from . import live_runs
 from .agent_settings import AgentType
@@ -43,6 +44,8 @@ from .tiers.worker import WorkerPool
 
 # A project with a task in one of these groups is shown; the others are idle.
 _ACTIVE_GROUPS = (TaskGroup.NEEDS_YOU, TaskGroup.IN_PROGRESS, TaskGroup.READY)
+# Archived tasks in these statuses are hidden from attention/ready/draft counts without removing historical completed counts.
+_ARCHIVED_OVERVIEW_STATUSES = ("stopped", "failed", db_tasks.READY, db_tasks.DRAFT)
 # The order of the processes: by role, then running before waiting, the longest first.
 _ROLE_ORDER = {role: index for index, role in enumerate(("manager", "planner", "worker", "reviewer", "consult"))}
 
@@ -134,8 +137,22 @@ async def build_overview(
 ) -> dict[str, Any]:
     """The overview, read now; raises when the database cannot be read. With ``manager_id``, the same keys for that
     Manager's tasks, its and its tasks' spend, and its own component only (no schedules)."""
-    rows = await db_tasks.status_counts(manager_id=None if project_ids is not None else manager_id,
-                                       project_ids=project_ids)
+    try:
+        archived = await db_task_archive.archived_ids()
+    except PoolNotInitializedError:
+        archived = set()
+    if archived:
+        rows = await db_tasks.status_counts(
+            manager_id=None if project_ids is not None else manager_id,
+            project_ids=project_ids,
+            exclude_ids=sorted(archived),
+            exclude_statuses=_ARCHIVED_OVERVIEW_STATUSES,
+        )
+    else:
+        rows = await db_tasks.status_counts(
+            manager_id=None if project_ids is not None else manager_id,
+            project_ids=project_ids,
+        )
     since = local_midnight()
     spend = await db_llm_records.spend_since(since, manager_id=manager_id, project_ids=project_ids)
 

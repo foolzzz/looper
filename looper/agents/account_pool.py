@@ -29,13 +29,14 @@ import threading
 import time
 import uuid
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from ..db import profile_registry as db_registry
 from ..db import provider_pool as db_pool
+from ..db import system_settings as db_system_settings
 from .failures import Failure, FailureCause
 from .runtimes import instructions
 
@@ -69,7 +70,12 @@ BACKOFF_MINUTES = (5, 10, 20, 40, 60)
 _GEMINI_MODEL_RE = re.compile(r"^(?:google/)?(?:gemini|gemma)-|^tab_", re.IGNORECASE)
 _THIRD_PARTY_MODEL_RE = re.compile(r"^(?:anthropic/|openai/)?(?:claude-|gpt-|o[134](?:-|$))", re.IGNORECASE)
 _ACCOUNT_ID_RE = re.compile(r"^acct_[0-9a-f]{12,32}$")
+_STAGE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,64}$")
 _HEX_RE = re.compile(r"^(?:[0-9a-f]{2})+$", re.IGNORECASE)
+
+PROFILE_BINDINGS_SETTING_KEY = "provider_pool.profile_bindings"
+SESSION_PINS_SETTING_KEY = "provider_pool.session_pins"
+STAGING_IDLE_SEC = 24 * 3600
 
 _KEYCHAIN_UNLOCK_JXA = (
     'ObjC.import("Security");'
@@ -87,6 +93,10 @@ _failover_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 _refresh_locks: dict[str, asyncio.Lock] = {}
 _session_account_pins_lock = threading.Lock()
 _session_account_pins: dict[str, str] = {}
+_profile_account_bindings: dict[str, str] = {}
+_bindings_hydrated = False
+_bindings_dirty_sessions: set[str] = set()
+_bindings_dirty_profiles: set[str] = set()
 _AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
 _OAUTH_JOB_TTL_SECONDS = 1800.0
 
@@ -131,10 +141,48 @@ class PoolAccountSelection:
     auth_slot: str
     storage_relpath: str
     quota_group: str = "all"
+    stage_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12], compare=False)
+    selection_source: str = field(default="pool", compare=False)
+    fallback_note: str | None = field(default=None, compare=False)
 
     def account_dir(self, runtime_root: Path | None = None) -> Path:
         root = runtime_root if runtime_root is not None else instructions.runtime_root()
-        return resolve_account_dir(root, self.storage_relpath)
+        vault_dir = resolve_account_dir(root, self.storage_relpath)
+        if runtime_root is None and self.runtime_type == "claude-code":
+            return stage_claude_config_dir(self.staging_dir(root), vault_dir, allow_missing=True)
+        return vault_dir
+
+    def staging_dir(self, runtime_root: Path | None = None) -> Path:
+        root = runtime_root if runtime_root is not None else instructions.runtime_root()
+        return resolve_staging_dir(root, self.runtime_type, self.account_id, self.stage_id)
+
+
+@dataclass(frozen=True)
+class ParsedClaudeCredential:
+    """Parsed structure of a Claude Code ``.credentials.json`` payload."""
+
+    raw_json: str
+    access_token: str
+    refresh_token: str | None
+    expires_at: datetime | None
+    email_hint: str
+    subject_hash: str
+
+
+@dataclass(frozen=True)
+class ParsedCodexFamilyCredential:
+    """Parsed structure of a Codex or Grok ``auth.json`` payload."""
+
+    runtime_type: str
+    raw_json: str
+    access_token: str
+    refresh_token: str | None
+    account_claim: str
+    sub: str
+    email_hint: str
+    expiry: datetime | None
+    last_refresh: datetime | None
+    subject_hash: str
 
 
 @dataclass(frozen=True)
@@ -169,38 +217,177 @@ def _refresh_lock(account_id: str) -> asyncio.Lock:
 
 
 def reset_locks() -> None:
-    """Clear in-process locks, pins and background OAuth jobs (tests only)."""
+    """Clear in-process locks, pins, profile bindings and background OAuth jobs (tests only)."""
+    global _bindings_hydrated
     _failover_locks.clear()
     _refresh_locks.clear()
     with _session_account_pins_lock:
         _session_account_pins.clear()
+        _profile_account_bindings.clear()
+        _bindings_dirty_sessions.clear()
+        _bindings_dirty_profiles.clear()
+        _bindings_hydrated = False
     for job in list(_oauth_jobs.values()):
         if job.task is not None and not job.task.done():
             job.task.cancel()
     _oauth_jobs.clear()
 
 
-def pin_session_account(session_key: str, account_id: str | None) -> str | None:
-    """Pin a preferred pooled account for ``session_key`` (or clear when ``account_id`` is None/empty)."""
+def _parse_binding_map(raw: str | None) -> dict[str, str]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    cleaned: dict[str, str] = {}
+    for k, v in parsed.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip():
+            cleaned[k.strip()] = v.strip()
+    return cleaned
+
+
+async def hydrate_bindings(*, force: bool = False) -> None:
+    """Load persisted session pins and profile bindings from ``system_settings`` into memory.
+
+    Safe to call in pure unit tests without a PostgreSQL pool: when the DB pool is unavailable,
+    hydration silently keeps the in-memory caches intact.
+    """
+    global _bindings_hydrated
+    if _bindings_hydrated and not force:
+        return
+    try:
+        rows = await db_system_settings.get_settings([PROFILE_BINDINGS_SETTING_KEY, SESSION_PINS_SETTING_KEY])
+    except Exception:
+        logger.debug("system_settings unavailable while hydrating provider_pool bindings", exc_info=True)
+        return
+    persisted_profiles = _parse_binding_map(rows.get(PROFILE_BINDINGS_SETTING_KEY))
+    persisted_sessions = _parse_binding_map(rows.get(SESSION_PINS_SETTING_KEY))
+    with _session_account_pins_lock:
+        if force:
+            _profile_account_bindings.clear()
+            _session_account_pins.clear()
+            _profile_account_bindings.update(persisted_profiles)
+            _session_account_pins.update(persisted_sessions)
+            _bindings_dirty_profiles.clear()
+            _bindings_dirty_sessions.clear()
+        else:
+            for k, v in persisted_profiles.items():
+                if k not in _bindings_dirty_profiles:
+                    _profile_account_bindings[k] = v
+            for k, v in persisted_sessions.items():
+                if k not in _bindings_dirty_sessions:
+                    _session_account_pins[k] = v
+        _bindings_hydrated = True
+
+
+async def _persist_binding_map(setting_key: str, snapshot: Mapping[str, str]) -> None:
+    payload = json.dumps(dict(sorted(snapshot.items())), ensure_ascii=False, separators=(",", ":")) if snapshot else None
+    try:
+        await db_system_settings.put_settings({setting_key: payload})
+    except Exception:
+        logger.debug("system_settings unavailable while persisting %s", setting_key, exc_info=True)
+
+
+async def bind_profile_account(profile_id: str, account_id: str | None) -> str | None:
+    """Persistently bind a preferred pooled account to ``profile_id`` (or clear when ``account_id`` is None/empty)."""
+    key = (profile_id or "").strip()
+    if not key:
+        raise AccountPoolError("profile_id must not be empty")
+    cleaned = (account_id or "").strip() or None
+    await hydrate_bindings()
+    with _session_account_pins_lock:
+        _bindings_dirty_profiles.add(key)
+        if cleaned is None:
+            _profile_account_bindings.pop(key, None)
+        else:
+            _profile_account_bindings[key] = cleaned
+        snapshot = dict(_profile_account_bindings)
+    await _persist_binding_map(PROFILE_BINDINGS_SETTING_KEY, snapshot)
+    return cleaned
+
+
+def get_profile_bindings() -> dict[str, str]:
+    """Return the cached map of ``profile_id -> account_id`` bindings."""
+    with _session_account_pins_lock:
+        return dict(_profile_account_bindings)
+
+
+def get_profile_account(profile_id: str) -> str | None:
+    """Return the cached bound pooled account id for ``profile_id``, or ``None``."""
+    key = (profile_id or "").strip()
+    if not key:
+        return None
+    with _session_account_pins_lock:
+        return _profile_account_bindings.get(key)
+
+
+async def load_profile_bindings() -> dict[str, str]:
+    """Hydrate from ``system_settings`` if needed and return all ``profile_id -> account_id`` bindings."""
+    await hydrate_bindings()
+    return get_profile_bindings()
+
+
+async def load_profile_account(profile_id: str) -> str | None:
+    """Hydrate from ``system_settings`` if needed and return the bound account for ``profile_id``."""
+    await hydrate_bindings()
+    return get_profile_account(profile_id)
+
+
+async def pin_session_account(session_key: str, account_id: str | None) -> str | None:
+    """Persistently pin a preferred pooled account for ``session_key`` (or clear when ``account_id`` is None/empty)."""
     key = (session_key or "").strip()
     if not key:
         raise AccountPoolError("session_key must not be empty")
     cleaned = (account_id or "").strip() or None
+    await hydrate_bindings()
     with _session_account_pins_lock:
+        _bindings_dirty_sessions.add(key)
         if cleaned is None:
             _session_account_pins.pop(key, None)
-            return None
-        _session_account_pins[key] = cleaned
-        return cleaned
+        else:
+            _session_account_pins[key] = cleaned
+        snapshot = dict(_session_account_pins)
+    await _persist_binding_map(SESSION_PINS_SETTING_KEY, snapshot)
+    return cleaned
 
 
 def get_pinned_account(session_key: str) -> str | None:
-    """Return the pinned pooled account id for ``session_key``, or ``None`` for automatic rotation."""
+    """Return the cached pinned pooled account id for ``session_key``, or ``None`` for automatic rotation."""
     key = (session_key or "").strip()
     if not key:
         return None
     with _session_account_pins_lock:
         return _session_account_pins.get(key)
+
+
+async def load_pinned_account(session_key: str) -> str | None:
+    """Hydrate from ``system_settings`` if needed and return the pinned account id for ``session_key``."""
+    await hydrate_bindings()
+    return get_pinned_account(session_key)
+
+
+async def _prune_bindings_for_account(account_id: str) -> None:
+    await hydrate_bindings()
+    profiles_changed = False
+    sessions_changed = False
+    with _session_account_pins_lock:
+        for pid in [k for k, v in _profile_account_bindings.items() if v == account_id]:
+            _profile_account_bindings.pop(pid, None)
+            _bindings_dirty_profiles.add(pid)
+            profiles_changed = True
+        for sk in [k for k, v in _session_account_pins.items() if v == account_id]:
+            _session_account_pins.pop(sk, None)
+            _bindings_dirty_sessions.add(sk)
+            sessions_changed = True
+        profile_snap = dict(_profile_account_bindings)
+        session_snap = dict(_session_account_pins)
+    if profiles_changed:
+        await _persist_binding_map(PROFILE_BINDINGS_SETTING_KEY, profile_snap)
+    if sessions_changed:
+        await _persist_binding_map(SESSION_PINS_SETTING_KEY, session_snap)
 
 
 def quota_group_for_model(runtime_type: str, model: str | None) -> str:
@@ -243,6 +430,46 @@ def resolve_account_dir(runtime_root: Path, storage_relpath: str) -> Path:
     if resolved_base not in resolved_candidate.parents:
         raise AccountPoolError("account storage path escapes vault root")
     return candidate
+
+
+def resolve_staging_dir(runtime_root: Path, runtime_type: str, account_id: str, stage_id: str) -> Path:
+    """Resolve an isolated per-account staging directory strictly inside ``<runtime_root>/.local``."""
+    if runtime_type not in SUPPORTED_RUNTIMES:
+        raise AccountPoolError(f"unsupported runtime for staging: {runtime_type!r}")
+    if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
+        raise AccountPoolError("invalid account id for staging")
+    if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
+        raise AccountPoolError("invalid stage id for staging")
+    local_root = runtime_root.absolute() / ".local"
+    base = local_root / runtime_type / "pool-staging"
+    candidate = base / account_id / stage_id
+    resolved_base = Path(os.path.realpath(base))
+    resolved_candidate = Path(os.path.realpath(candidate))
+    if resolved_base not in resolved_candidate.parents:
+        raise AccountPoolError("staging directory escapes runtime root")
+    return candidate
+
+
+def _prune_idle_staging(base_dir: Path, now: float | None = None) -> None:
+    """Best-effort cleanup of stale per-run staging directories older than ``STAGING_IDLE_SEC``."""
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return
+    cutoff = (time.time() if now is None else now) - STAGING_IDLE_SEC
+    try:
+        for acct_dir in base_dir.iterdir():
+            if not acct_dir.is_dir() or acct_dir.is_symlink():
+                continue
+            for stage_dir in acct_dir.iterdir():
+                if not stage_dir.is_dir() or stage_dir.is_symlink():
+                    continue
+                try:
+                    newest = max([stage_dir.stat().st_mtime, *(p.lstat().st_mtime for p in stage_dir.rglob("*"))])
+                except OSError:
+                    continue
+                if newest < cutoff:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+    except OSError:
+        return
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -415,8 +642,25 @@ def parse_agy_credential(raw_text: str) -> ParsedAgyCredential:
     )
 
 
-def _parse_claude_credential(raw_text: str) -> tuple[str, str, str]:
-    """Validate Claude ``.credentials.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+def _parse_epoch_expiry(value: Any) -> datetime | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num <= 0:
+            return None
+        # Heuristic: > 1e12 is milliseconds (Claude expiresAt uses epoch ms).
+        if num > 1e12:
+            num /= 1000.0
+        try:
+            return datetime.fromtimestamp(num, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    return _parse_iso_expiry(value)
+
+
+def parse_claude_credential(raw_text: str) -> ParsedClaudeCredential:
+    """Validate and extract non-secret metadata from a Claude Code ``.credentials.json`` payload."""
     if len(raw_text.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
         raise AccountPoolError("claude credential exceeds 64 KiB limit")
     try:
@@ -428,18 +672,35 @@ def _parse_claude_credential(raw_text: str) -> tuple[str, str, str]:
     oauth = payload.get("claudeAiOauth")
     if not isinstance(oauth, Mapping) or not isinstance(oauth.get("accessToken"), str) or not oauth["accessToken"].strip():
         raise AccountPoolError("claude credential is missing claudeAiOauth.accessToken")
+    access_token = oauth["accessToken"].strip()
+    refresh_raw = oauth.get("refreshToken")
+    refresh_token = refresh_raw.strip() if isinstance(refresh_raw, str) and refresh_raw.strip() else None
+    expires_at = _parse_epoch_expiry(oauth.get("expiresAt"))
     email = ""
     for candidate in (oauth.get("email"), payload.get("email")):
         if isinstance(candidate, str) and "@" in candidate:
             email = candidate.strip()[:320]
             break
-    grant = oauth.get("refreshToken") or oauth.get("accessToken")
+    grant = refresh_token or access_token
     subject_hash = _sha256_hex(f"claude:{grant}")
-    return raw_text, email, subject_hash
+    return ParsedClaudeCredential(
+        raw_json=raw_text,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+        email_hint=email,
+        subject_hash=subject_hash,
+    )
 
 
-def _parse_codex_family_credential(runtime_type: str, raw_text: str) -> tuple[str, str, str]:
-    """Validate Codex/Grok ``auth.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+def _parse_claude_credential(raw_text: str) -> tuple[str, str, str]:
+    """Validate Claude ``.credentials.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+    parsed = parse_claude_credential(raw_text)
+    return parsed.raw_json, parsed.email_hint, parsed.subject_hash
+
+
+def parse_codex_family_credential(runtime_type: str, raw_text: str) -> ParsedCodexFamilyCredential:
+    """Validate and extract non-secret metadata from a Codex/Grok ``auth.json`` payload."""
     if len(raw_text.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
         raise AccountPoolError(f"{runtime_type} credential exceeds 64 KiB limit")
     try:
@@ -453,13 +714,45 @@ def _parse_codex_family_credential(runtime_type: str, raw_text: str) -> tuple[st
     access = token_map.get("access_token") or payload.get("OPENAI_API_KEY")
     if not isinstance(access, str) or not access.strip():
         raise AccountPoolError(f"{runtime_type} auth.json is missing access_token")
-    claims = _decode_jwt_claims(token_map.get("id_token"))
-    email = claims.get("email", "") if isinstance(claims.get("email"), str) else ""
-    account_id = token_map.get("account_id") if isinstance(token_map.get("account_id"), str) else ""
-    refresh = token_map.get("refresh_token") if isinstance(token_map.get("refresh_token"), str) else ""
-    key_material = account_id or claims.get("sub") or refresh or access
+    access_token = access.strip()
+    id_claims = _decode_jwt_claims(token_map.get("id_token"))
+    access_claims = _decode_jwt_claims(access_token)
+    email = id_claims.get("email", "") if isinstance(id_claims.get("email"), str) else ""
+    if not email and isinstance(access_claims.get("email"), str):
+        email = access_claims["email"]
+    sub = id_claims.get("sub", "") if isinstance(id_claims.get("sub"), str) else ""
+    if not sub and isinstance(access_claims.get("sub"), str):
+        sub = access_claims["sub"]
+    account_claim = token_map.get("account_id") if isinstance(token_map.get("account_id"), str) else ""
+    refresh_raw = token_map.get("refresh_token")
+    refresh_token = refresh_raw.strip() if isinstance(refresh_raw, str) and refresh_raw.strip() else None
+    expiry = (
+        _parse_epoch_expiry(token_map.get("expires_at"))
+        or _parse_epoch_expiry(token_map.get("expiry"))
+        or _parse_epoch_expiry(access_claims.get("exp"))
+        or _parse_epoch_expiry(id_claims.get("exp"))
+    )
+    last_refresh = _parse_iso_expiry(payload.get("last_refresh") or token_map.get("last_refresh"))
+    key_material = account_claim or sub or refresh_token or access_token
     subject_hash = _sha256_hex(f"{runtime_type}:{key_material}")
-    return raw_text, email[:320], subject_hash
+    return ParsedCodexFamilyCredential(
+        runtime_type=runtime_type,
+        raw_json=raw_text,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        account_claim=account_claim.strip(),
+        sub=sub.strip(),
+        email_hint=email.strip()[:320],
+        expiry=expiry,
+        last_refresh=last_refresh,
+        subject_hash=subject_hash,
+    )
+
+
+def _parse_codex_family_credential(runtime_type: str, raw_text: str) -> tuple[str, str, str]:
+    """Validate Codex/Grok ``auth.json`` and return ``(canonical_json, email_hint, subject_hash)``."""
+    parsed = parse_codex_family_credential(runtime_type, raw_text)
+    return parsed.raw_json, parsed.email_hint, parsed.subject_hash
 
 
 # --- Host credential readers (read-only, non-hanging) ---
@@ -642,6 +935,32 @@ def _should_accept_refreshed_agy(current: ParsedAgyCredential, candidate: Parsed
     )
 
 
+def sync_refreshed_agy_token_sync(
+    gemini_dir: Path,
+    *,
+    auth_slot: str,
+    storage_relpath: str,
+    runtime_root: Path | None = None,
+) -> bool:
+    """Synchronous CAS write-back for Agy tokens (safe to invoke from resident turn completion hooks)."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    account_dir = resolve_account_dir(root, storage_relpath)
+    token_name = agy_token_filename(auth_slot)
+    staged_bytes = _read_bounded_regular(gemini_dir / "antigravity-cli" / token_name, MAX_CREDENTIAL_BYTES)
+    vault_bytes = _read_bounded_regular(account_dir / token_name, MAX_CREDENTIAL_BYTES)
+    if not staged_bytes or not vault_bytes:
+        return False
+    try:
+        current = parse_agy_credential(vault_bytes.decode("utf-8"))
+        candidate = parse_agy_credential(staged_bytes.decode("utf-8"))
+    except (AccountPoolError, UnicodeDecodeError):
+        return False
+    if not _should_accept_refreshed_agy(current, candidate):
+        return False
+    _atomic_write_private(account_dir / token_name, staged_bytes)
+    return True
+
+
 async def sync_refreshed_agy_token(
     gemini_dir: Path,
     account_id: str,
@@ -653,21 +972,199 @@ async def sync_refreshed_agy_token(
     """CAS-write a refreshed Agy OAuth token from a run/probe dir back to the account vault."""
     root = runtime_root if runtime_root is not None else instructions.runtime_root()
     async with _refresh_lock(account_id):
+        return await asyncio.to_thread(
+            sync_refreshed_agy_token_sync,
+            gemini_dir,
+            auth_slot=auth_slot,
+            storage_relpath=storage_relpath,
+            runtime_root=root,
+        )
+
+
+# --- Per-run staging & CAS token refresh write-back (Claude Code, Codex, Grok) ---
+
+
+def stage_claude_config_dir(
+    staging_dir: Path,
+    account_dir: Path,
+    *,
+    allow_missing: bool = False,
+) -> Path:
+    """Atomically copy (never symlink) the pooled Claude ``.credentials.json`` into an isolated ``CLAUDE_CONFIG_DIR``."""
+    if staging_dir.is_symlink() or (staging_dir.exists() and not staging_dir.is_dir()):
+        staging_dir.unlink()
+    _ensure_private_dir(staging_dir)
+    _prune_idle_staging(staging_dir.parent.parent)
+
+    dst = staging_dir / CLAUDE_CREDENTIALS_FILE
+    if dst.is_symlink():
+        dst.unlink(missing_ok=True)
+    src = account_dir / CLAUDE_CREDENTIALS_FILE
+    cred_bytes = _read_bounded_regular(src, MAX_CREDENTIAL_BYTES)
+    if not cred_bytes:
+        if allow_missing:
+            return staging_dir
+        raise AccountPoolError("pooled Claude Code credential file is missing")
+    existing = _read_bounded_regular(dst, MAX_CREDENTIAL_BYTES)
+    if existing is None:
+        _atomic_write_private(dst, cred_bytes)
+    else:
+        # Refresh staged copy only if vault holds a newer credential; never overwrite an in-flight newer refresh.
+        try:
+            cur_staged = parse_claude_credential(existing.decode("utf-8"))
+            vault_cred = parse_claude_credential(cred_bytes.decode("utf-8"))
+            if _should_accept_refreshed_claude(cur_staged, vault_cred):
+                _atomic_write_private(dst, cred_bytes)
+        except (AccountPoolError, UnicodeDecodeError):
+            _atomic_write_private(dst, cred_bytes)
+    return staging_dir
+
+
+def _should_accept_refreshed_claude(
+    current: ParsedClaudeCredential,
+    candidate: ParsedClaudeCredential,
+) -> bool:
+    if candidate.raw_json == current.raw_json:
+        return False
+    if current.email_hint and candidate.email_hint and candidate.email_hint != current.email_hint:
+        return False
+    if current.refresh_token and not candidate.refresh_token:
+        return False
+    if current.expires_at is not None and candidate.expires_at is None:
+        return False
+    if current.expires_at is not None and candidate.expires_at is not None and candidate.expires_at < current.expires_at:
+        return False
+    if current.refresh_token and candidate.refresh_token != current.refresh_token:
+        # Allow refresh-token rotation only when expiry strictly advances (same account, newer grant).
+        return candidate.expires_at is not None and (
+            current.expires_at is None or candidate.expires_at > current.expires_at
+        )
+    return candidate.access_token != current.access_token or (
+        candidate.expires_at is not None and (current.expires_at is None or candidate.expires_at > current.expires_at)
+    )
+
+
+async def sync_refreshed_claude_token(
+    staging_dir: Path,
+    account_id: str,
+    *,
+    storage_relpath: str,
+    runtime_root: Path | None = None,
+) -> bool:
+    """CAS-write a refreshed Claude Code ``.credentials.json`` from an isolated staging dir back to its vault slot."""
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    async with _refresh_lock(account_id):
         def _sync() -> bool:
             account_dir = resolve_account_dir(root, storage_relpath)
-            token_name = agy_token_filename(auth_slot)
-            staged_bytes = _read_bounded_regular(gemini_dir / "antigravity-cli" / token_name, MAX_CREDENTIAL_BYTES)
-            vault_bytes = _read_bounded_regular(account_dir / token_name, MAX_CREDENTIAL_BYTES)
+            staged_bytes = _read_bounded_regular(staging_dir / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+            vault_bytes = _read_bounded_regular(account_dir / CLAUDE_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
             if not staged_bytes or not vault_bytes:
                 return False
             try:
-                current = parse_agy_credential(vault_bytes.decode("utf-8"))
-                candidate = parse_agy_credential(staged_bytes.decode("utf-8"))
+                current = parse_claude_credential(vault_bytes.decode("utf-8"))
+                candidate = parse_claude_credential(staged_bytes.decode("utf-8"))
             except (AccountPoolError, UnicodeDecodeError):
                 return False
-            if not _should_accept_refreshed_agy(current, candidate):
+            if not _should_accept_refreshed_claude(current, candidate):
                 return False
-            _atomic_write_private(account_dir / token_name, staged_bytes)
+            _atomic_write_private(account_dir / CLAUDE_CREDENTIALS_FILE, staged_bytes)
+            return True
+
+        return await asyncio.to_thread(_sync)
+
+
+def stage_codex_family_home(
+    staging_dir: Path,
+    account_dir: Path,
+    runtime_type: str,
+    *,
+    allow_missing: bool = False,
+) -> Path:
+    """Atomically copy (never symlink) the pooled Codex/Grok ``auth.json`` into an isolated home directory."""
+    if runtime_type not in ("codex", "grok"):
+        raise AccountPoolError(f"unsupported codex-family runtime: {runtime_type!r}")
+    if staging_dir.is_symlink() or (staging_dir.exists() and not staging_dir.is_dir()):
+        staging_dir.unlink()
+    _ensure_private_dir(staging_dir)
+
+    filename = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+    dst = staging_dir / filename
+    if dst.is_symlink():
+        dst.unlink(missing_ok=True)
+    src = account_dir / filename
+    cred_bytes = _read_bounded_regular(src, MAX_CREDENTIAL_BYTES)
+    if not cred_bytes:
+        if allow_missing:
+            return staging_dir
+        raise AccountPoolError(f"pooled {runtime_type} credential file is missing")
+    _atomic_write_private(dst, cred_bytes)
+    return staging_dir
+
+
+def _should_accept_refreshed_codex_family(
+    current: ParsedCodexFamilyCredential,
+    candidate: ParsedCodexFamilyCredential,
+) -> bool:
+    if candidate.raw_json == current.raw_json:
+        return False
+    if current.account_claim and candidate.account_claim and candidate.account_claim != current.account_claim:
+        return False
+    if current.sub and candidate.sub and candidate.sub != current.sub:
+        return False
+    if current.email_hint and candidate.email_hint and candidate.email_hint != current.email_hint:
+        return False
+    if current.refresh_token and not candidate.refresh_token:
+        return False
+    if current.expiry is not None and candidate.expiry is not None and candidate.expiry < current.expiry:
+        return False
+    if (
+        current.last_refresh is not None
+        and candidate.last_refresh is not None
+        and candidate.last_refresh < current.last_refresh
+    ):
+        return False
+    has_identity_match = bool(
+        (current.account_claim and candidate.account_claim == current.account_claim)
+        or (current.sub and candidate.sub == current.sub)
+        or (current.email_hint and candidate.email_hint == current.email_hint)
+    )
+    if current.refresh_token and candidate.refresh_token != current.refresh_token and not has_identity_match:
+        return False
+    advanced_expiry = candidate.expiry is not None and (current.expiry is None or candidate.expiry > current.expiry)
+    advanced_refresh = candidate.last_refresh is not None and (
+        current.last_refresh is None or candidate.last_refresh > current.last_refresh
+    )
+    return candidate.access_token != current.access_token or advanced_expiry or advanced_refresh
+
+
+async def sync_refreshed_codex_family_token(
+    staging_dir: Path,
+    account_id: str,
+    *,
+    runtime_type: str,
+    storage_relpath: str,
+    runtime_root: Path | None = None,
+) -> bool:
+    """CAS-write a refreshed Codex/Grok ``auth.json`` from an isolated home back to its own vault slot."""
+    if runtime_type not in ("codex", "grok"):
+        raise AccountPoolError(f"unsupported codex-family runtime: {runtime_type!r}")
+    root = runtime_root if runtime_root is not None else instructions.runtime_root()
+    filename = CODEX_CREDENTIALS_FILE if runtime_type == "codex" else GROK_CREDENTIALS_FILE
+    async with _refresh_lock(account_id):
+        def _sync() -> bool:
+            account_dir = resolve_account_dir(root, storage_relpath)
+            staged_bytes = _read_bounded_regular(staging_dir / filename, MAX_CREDENTIAL_BYTES)
+            vault_bytes = _read_bounded_regular(account_dir / filename, MAX_CREDENTIAL_BYTES)
+            if not staged_bytes or not vault_bytes:
+                return False
+            try:
+                current = parse_codex_family_credential(runtime_type, vault_bytes.decode("utf-8"))
+                candidate = parse_codex_family_credential(runtime_type, staged_bytes.decode("utf-8"))
+            except (AccountPoolError, UnicodeDecodeError):
+                return False
+            if not _should_accept_refreshed_codex_family(current, candidate):
+                return False
+            _atomic_write_private(account_dir / filename, staged_bytes)
             return True
 
         return await asyncio.to_thread(_sync)
@@ -875,11 +1372,12 @@ async def import_raw_credential(
 
 
 async def remove_account(account_id: str, *, runtime_root: Path | None = None) -> dict[str, Any]:
-    """Delete a pooled account row and wipe its private credential directory."""
+    """Delete a pooled account row, prune dangling bindings/pins, and wipe its private credential directory."""
     root = runtime_root if runtime_root is not None else instructions.runtime_root()
     deleted = await db_pool.delete_account(account_id)
     if deleted is None:
         raise AccountPoolError(f"pool account {account_id!r} not found")
+    await _prune_bindings_for_account(account_id)
     try:
         account_dir = resolve_account_dir(root, deleted["storage_relpath"])
         await asyncio.to_thread(shutil.rmtree, account_dir, True)
@@ -1287,6 +1785,27 @@ async def pool_launch_problem(provider_id: str) -> str | None:
     )
 
 
+def _account_unavailability_reason(
+    row: Mapping[str, Any],
+    *,
+    excluded: Collection[str],
+    cooldowns: list[dict[str, Any]],
+    windows: list[dict[str, Any]],
+    quota_group: str,
+    now: datetime,
+) -> str | None:
+    acct_id = row["account_id"]
+    if acct_id in excluded:
+        return "excluded"
+    if row["status"] != "active":
+        return str(row["status"])
+    if _is_cooling_down(cooldowns, acct_id, quota_group, now):
+        return "cooling_down"
+    if _window_vetoes_group(windows, acct_id, quota_group, now):
+        return "quota_exhausted"
+    return None
+
+
 async def select_account_for_launch(
     provider_id: str,
     runtime_type: str,
@@ -1297,14 +1816,21 @@ async def select_account_for_launch(
     touch: bool = True,
     preferred_account_id: str | None = None,
     session_key: str | None = None,
+    profile_id: str | None = None,
 ) -> PoolAccountSelection | None:
     """Pick the best healthy active pooled account for ``provider_id``, or ``None`` if unpooled/exhausted.
 
-    When ``preferred_account_id`` (or a pinned account for ``session_key``) is set, that account is tried
-    first and automatically falls back to the remaining healthy accounts if paused, signed out, or cooling down.
+    Selection precedence is strictly:
+    1. ``session_pin`` (``preferred_account_id`` or durable session pin for ``session_key``)
+    2. ``profile_binding`` (durable per-Agent-Profile preferred account for ``profile_id``)
+    3. ``pool`` (automatic quota-aware priority + LRU pool selection)
+
+    When a pinned or profile-bound account is unavailable (paused, signed out, cooling down, or quota-exhausted),
+    selection falls through cleanly to the next tier and records ``fallback_note`` on the returned selection.
     """
     if runtime_type not in SUPPORTED_RUNTIMES:
         return None
+    await hydrate_bindings()
     try:
         accounts = await db_pool.list_accounts(provider_id)
     except Exception:
@@ -1318,28 +1844,60 @@ async def select_account_for_launch(
     windows = await db_pool.list_windows(provider_id=provider_id)
     excluded = set(exclude)
 
-    preferred = (preferred_account_id or "").strip() or (
+    session_pin = (preferred_account_id or "").strip() or (
         get_pinned_account(session_key) if session_key else None
     )
-    ordered = accounts
-    if preferred:
-        pinned_rows = [row for row in accounts if row["account_id"] == preferred]
-        if pinned_rows:
-            ordered = [*pinned_rows, *(row for row in accounts if row["account_id"] != preferred)]
+    profile_binding = get_profile_account(profile_id) if profile_id else None
 
-    for row in ordered:
+    accounts_by_id = {row["account_id"]: row for row in accounts}
+    candidates: list[tuple[dict[str, Any], str]] = []
+    seen_ids: set[str] = set()
+    unavailable_notes: list[str] = []
+
+    for tier_name, tier_acct_id in (("session_pin", session_pin), ("profile_binding", profile_binding)):
+        if not tier_acct_id or tier_acct_id in seen_ids:
+            continue
+        row = accounts_by_id.get(tier_acct_id)
+        if row is None:
+            unavailable_notes.append(f"{tier_name}:{tier_acct_id}=not_in_provider_pool")
+            continue
+        seen_ids.add(tier_acct_id)
+        candidates.append((row, tier_name))
+
+    for row in accounts:
         acct_id = row["account_id"]
-        if acct_id in excluded or row["status"] != "active":
-            continue
-        if _is_cooling_down(cooldowns, acct_id, quota_group, current_time):
-            continue
-        if _window_vetoes_group(windows, acct_id, quota_group, current_time):
+        if acct_id not in seen_ids:
+            seen_ids.add(acct_id)
+            candidates.append((row, "pool"))
+
+    for row, source in candidates:
+        acct_id = row["account_id"]
+        reason = _account_unavailability_reason(
+            row,
+            excluded=excluded,
+            cooldowns=cooldowns,
+            windows=windows,
+            quota_group=quota_group,
+            now=current_time,
+        )
+        if reason is not None:
+            if source in ("session_pin", "profile_binding"):
+                unavailable_notes.append(f"{source}:{row['label']}({acct_id})={reason}")
             continue
         if touch:
             try:
                 await db_pool.touch_account_used(acct_id, used_at=current_time)
             except Exception:
                 logger.debug("could not touch last_used_at for %s", acct_id, exc_info=True)
+        fallback_note = "; ".join(unavailable_notes) if unavailable_notes else None
+        if fallback_note:
+            logger.info(
+                "provider_pool selection fell back to %s (%s) via %s: %s",
+                row["label"],
+                acct_id,
+                source,
+                fallback_note,
+            )
         return PoolAccountSelection(
             account_id=acct_id,
             provider_id=provider_id,
@@ -1348,6 +1906,8 @@ async def select_account_for_launch(
             auth_slot=row["auth_slot"],
             storage_relpath=row["storage_relpath"],
             quota_group=quota_group,
+            selection_source=source,
+            fallback_note=fallback_note,
         )
     return None
 

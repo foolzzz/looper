@@ -1,3 +1,5 @@
+import { type DesktopLocale, localizeServerDisplayName } from "./appearance-store";
+
 export interface TrayGateAgendaItem {
   id?: string;
   question?: string;
@@ -64,6 +66,7 @@ export interface TrayStatusInput {
   waitingUserGatesTotal: number;
   poolProviders?: TrayPoolProviderSummary[];
   desktopServiceRunning?: boolean;
+  locale?: DesktopLocale;
 }
 
 export type TrayMenuAction =
@@ -84,6 +87,7 @@ export type TrayMenuAction =
   | { type: "open-serve-log" }
   | { type: "toggle-desktop-service" }
   | { type: "refresh-desktop-service" }
+  | { type: "set-locale"; locale: DesktopLocale }
   | { type: "check-updates" }
   | { type: "quit" };
 
@@ -209,32 +213,43 @@ export function computeNeedsYouCount(input: Pick<
  * Pure presentation builder for the macOS Menu Bar Tray icon, title, tooltip and menu tree.
  */
 export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation {
+  const locale: DesktopLocale = input.locale === "zh" ? "zh" : "en";
+  const isZh = locale === "zh";
+  const tx = (zh: string, en: string) => (isZh ? zh : en);
+
   const needsYouCount = computeNeedsYouCount(input);
   const hasAttention = input.reachable && needsYouCount > 0;
   const iconVariant: "normal" | "attention" = hasAttention ? "attention" : "normal";
   const title = hasAttention ? ` ${needsYouCount}` : "";
 
+  const activeServerLabel = localizeServerDisplayName(input.activeServer.name, locale);
   const statusLine = input.reachable
-    ? `Running: ${input.runningTasksCount} · Needs You: ${needsYouCount} · Ready: ${input.readyTasksCount}`
-    : `Offline (${input.error || "unreachable"})`;
+    ? tx(
+        `运行中: ${input.runningTasksCount} · 待处理: ${needsYouCount} · 就绪: ${input.readyTasksCount}`,
+        `Running: ${input.runningTasksCount} · Needs You: ${needsYouCount} · Ready: ${input.readyTasksCount}`,
+      )
+    : tx(
+        `已离线（${input.error || "无法连接"}）`,
+        `Offline (${input.error || "unreachable"})`,
+      );
 
   const topGates = input.waitingUserGates.slice(0, 3);
   const gatesTotal = Math.max(input.waitingUserGatesTotal, topGates.length);
 
   const items: TrayMenuNode[] = [
     {
-      label: `${input.activeServer.name}${input.version ? ` (v${input.version})` : ""}`,
+      label: `${activeServerLabel}${input.version ? ` (v${input.version})` : ""}`,
       enabled: false,
     },
     { label: statusLine, enabled: false },
     { type: "separator" },
     {
-      label: "Quick Ask…",
+      label: tx("快速提问…", "Quick Ask…"),
       accelerator: "Alt+Space",
       action: { type: "open-quick-ask" },
     },
     {
-      label: "Open Workbench",
+      label: tx("打开工作台", "Open Workbench"),
       accelerator: "CommandOrControl+Shift+L",
       action: { type: "open-workbench" },
     },
@@ -243,7 +258,10 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   // Actionable Pending Gates section
   items.push({ type: "separator" });
   if (input.reachable && topGates.length > 0) {
-    items.push({ label: `Pending Gates (${gatesTotal})`, enabled: false });
+    items.push({
+      label: tx(`待确认门禁 (${gatesTotal})`, `Pending Gates (${gatesTotal})`),
+      enabled: false,
+    });
     for (const gate of topGates) {
       const gateHash = `#tasks/${encodeURIComponent(gate.taskId)}`;
       const submenu: TrayMenuNode[] = [];
@@ -252,8 +270,9 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
         submenu.push({ type: "separator" });
       }
       if (gate.quickApproveOption) {
+        const optLabel = truncateLabel(gate.quickApproveOption, 28);
         submenu.push({
-          label: `Approve (${truncateLabel(gate.quickApproveOption, 28)})`,
+          label: tx(`批准 (${optLabel})`, `Approve (${optLabel})`),
           action: {
             type: "approve-gate",
             taskId: gate.taskId,
@@ -265,7 +284,7 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
         });
       }
       submenu.push({
-        label: "Open in Looper",
+        label: tx("在 Looper 中打开", "Open in Looper"),
         action: {
           type: "open-gate",
           taskId: gate.taskId,
@@ -279,19 +298,24 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
       });
     }
     items.push({
-      label: "View All Gates…",
+      label: tx("查看全部门禁…", "View All Gates…"),
       action: { type: "open-workbench", hash: "#gates" },
     });
   } else {
     items.push({
-      label: input.reachable ? "Pending Gates: 0" : "Pending Gates: unavailable",
+      label: input.reachable
+        ? tx("待确认门禁: 0", "Pending Gates: 0")
+        : tx("待确认门禁: 不可用", "Pending Gates: unavailable"),
       enabled: false,
     });
   }
 
   // Running Tasks indicator
   items.push({
-    label: `Running Tasks: ${input.reachable ? input.runningTasksCount : 0}`,
+    label: tx(
+      `运行中任务: ${input.reachable ? input.runningTasksCount : 0}`,
+      `Running Tasks: ${input.reachable ? input.runningTasksCount : 0}`,
+    ),
     enabled: input.reachable,
     action: { type: "open-workbench", hash: "#work" },
   });
@@ -300,12 +324,21 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   const poolProviders = input.poolProviders ?? [];
   if (poolProviders.length > 0) {
     items.push({ type: "separator" });
-    items.push({ label: "Provider Account Pools", enabled: false });
+    items.push({ label: tx("账号池状态", "Provider Account Pools"), enabled: false });
     for (const provider of poolProviders) {
-      const pct = provider.highestUtilizationPct !== null ? ` · max ${provider.highestUtilizationPct}%` : "";
-      const cool = provider.exhaustedCount > 0 ? ` (${provider.exhaustedCount} cooling)` : "";
+      const pct =
+        provider.highestUtilizationPct !== null
+          ? tx(` · 最高 ${provider.highestUtilizationPct}%`, ` · max ${provider.highestUtilizationPct}%`)
+          : "";
+      const cool =
+        provider.exhaustedCount > 0
+          ? tx(`（${provider.exhaustedCount} 冷却中）`, ` (${provider.exhaustedCount} cooling)`)
+          : "";
       items.push({
-        label: `  ${provider.providerId}: ${provider.activeCount}/${provider.totalCount} active${pct}${cool}`,
+        label: tx(
+          `  ${provider.providerId}: ${provider.activeCount}/${provider.totalCount} 可用${pct}${cool}`,
+          `  ${provider.providerId}: ${provider.activeCount}/${provider.totalCount} active${pct}${cool}`,
+        ),
         enabled: false,
       });
     }
@@ -314,17 +347,17 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   // Server Switcher
   items.push({ type: "separator" });
   items.push({
-    label: "Switch Server",
+    label: tx("切换服务器", "Switch Server"),
     submenu: [
       ...input.servers.map<TrayMenuNode>((srv) => ({
-        label: `${srv.name} (${srv.url})`,
+        label: `${localizeServerDisplayName(srv.name, locale)} (${srv.url})`,
         type: "radio",
         checked: srv.id === input.activeServer.id,
         action: { type: "switch-server", serverId: srv.id },
       })),
       { type: "separator" },
       {
-        label: "+ Add / Pair Remote Server…",
+        label: tx("+ 添加 / 配对远程服务器…", "+ Add / Pair Remote Server…"),
         action: { type: "open-pair-dialog" },
       },
     ],
@@ -333,30 +366,35 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
   // Local Service controls
   const dsRunning = Boolean(input.desktopServiceRunning);
   items.push({
-    label: "Local Service",
+    label: tx("本地服务控制", "Local Service"),
     submenu: [
       {
-        label: "Start Local Looper Service",
+        label: tx("启动本地 Looper 服务", "Start Local Looper Service"),
         action: { type: "service-action", action: "start" },
       },
       {
-        label: "Restart Local Looper Service",
+        label: tx("重启本地 Looper 服务", "Restart Local Looper Service"),
         action: { type: "service-action", action: "restart" },
       },
       {
-        label: "Open serve.log",
+        label: tx("打开 serve.log", "Open serve.log"),
         action: { type: "open-serve-log" },
       },
       { type: "separator" },
       {
-        label: `Desktop Control Service: ${dsRunning ? "Running" : "Stopped"}`,
+        label: tx(
+          `桌面控制服务：${dsRunning ? "运行中" : "已停止"}`,
+          `Desktop Control Service: ${dsRunning ? "Running" : "Stopped"}`,
+        ),
         submenu: [
           {
-            label: dsRunning ? "Stop Desktop Control Service" : "Start Desktop Control Service",
+            label: dsRunning
+              ? tx("停止桌面控制服务", "Stop Desktop Control Service")
+              : tx("启动桌面控制服务", "Start Desktop Control Service"),
             action: { type: "toggle-desktop-service" },
           },
           {
-            label: "Refresh Desktop Service Status",
+            label: tx("刷新桌面服务状态", "Refresh Desktop Service Status"),
             action: { type: "refresh-desktop-service" },
           },
         ],
@@ -364,14 +402,33 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
     ],
   });
 
+  // Language switcher
+  items.push({
+    label: "语言 / Language",
+    submenu: [
+      {
+        label: "中文 (简体)",
+        type: "radio",
+        checked: locale === "zh",
+        action: { type: "set-locale", locale: "zh" },
+      },
+      {
+        label: "English",
+        type: "radio",
+        checked: locale === "en",
+        action: { type: "set-locale", locale: "en" },
+      },
+    ],
+  });
+
   items.push({ type: "separator" });
   items.push({
-    label: "Check for Updates…",
+    label: tx("检查更新…", "Check for Updates…"),
     action: { type: "check-updates" },
   });
   items.push({ type: "separator" });
   items.push({
-    label: "Quit Looper",
+    label: tx("退出 Looper", "Quit Looper"),
     accelerator: "CommandOrControl+Q",
     action: { type: "quit" },
   });
@@ -381,7 +438,7 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
     hasAttention,
     iconVariant,
     title,
-    tooltip: `Looper (${input.activeServer.name}) — ${statusLine}`,
+    tooltip: `Looper (${activeServerLabel}) — ${statusLine}`,
     items,
   };
 }

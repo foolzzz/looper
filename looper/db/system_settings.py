@@ -7,7 +7,7 @@ built-in default. Agent settings live in ``agent_setting_layers``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import asyncpg
 
@@ -37,6 +37,31 @@ async def put_settings(values: Mapping[str, str | None], *, pool: asyncpg.Pool |
                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                     key, value,
                 )
+
+
+async def update_setting(
+    key: str,
+    updater: Callable[[str | None], str | None],
+    *,
+    pool: asyncpg.Pool | None = None,
+) -> str | None:
+    """Atomically read-modify-write one ``system_settings`` key inside a single transaction."""
+    pool = pool or get_pool()
+    async with pool.acquire() as conn, conn.transaction():
+        current = await conn.fetchval(
+            "SELECT value FROM system_settings WHERE key = $1 FOR UPDATE",
+            key,
+        )
+        next_value = updater(current)
+        if next_value is None:
+            await conn.execute("DELETE FROM system_settings WHERE key = $1", key)
+        else:
+            await conn.execute(
+                "INSERT INTO system_settings (key, value) VALUES ($1, $2) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                key, next_value,
+            )
+        return next_value
 
 
 async def claim(key: str, value: str, *, pool: asyncpg.Pool | None = None) -> bool:
