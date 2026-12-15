@@ -1,20 +1,24 @@
-"""Read-only task workspace file tree, bounded file content preview, and local port discovery."""
+"""Task workspace file tree, bounded file preview, optimistic-lock file writes, and local port discovery."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import errno
+import hashlib
+import hmac
 import mimetypes
 import os
 import re
 import stat
 import subprocess
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..db import task_worktrees, tasks
+from .ops import ErrorCode, OpError
 from .projects import HTTP_404, RequestError
 
 EXCLUDED_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist", "target"})
@@ -269,6 +273,7 @@ def _read_file_content_sync(
                 "size": 0,
                 "truncated": False,
                 "binary": False,
+                "sha256": None,
                 "reason": "not_found",
             }
         return {
@@ -281,6 +286,7 @@ def _read_file_content_sync(
             "size": 0,
             "truncated": False,
             "binary": False,
+            "sha256": None,
             "reason": "io_error",
         }
 
@@ -303,10 +309,23 @@ def _read_file_content_sync(
                 "size": 0,
                 "truncated": False,
                 "binary": False,
+                "sha256": None,
                 "reason": "not_a_file",
             }
+        total_size = int(st.st_size)
         with os.fdopen(fd, "rb") as handle:
             raw = handle.read(max_bytes + 1)
+            truncated = len(raw) > max_bytes
+            hasher = hashlib.sha256(raw)
+            if truncated:
+                if total_size <= HARD_MAX_BYTES:
+                    while chunk := handle.read(65_536):
+                        hasher.update(chunk)
+                    file_sha256: str | None = hasher.hexdigest()
+                else:
+                    file_sha256 = None
+            else:
+                file_sha256 = hasher.hexdigest()
     except ValueError:
         raise
     except OSError:
@@ -320,13 +339,12 @@ def _read_file_content_sync(
             "size": 0,
             "truncated": False,
             "binary": False,
+            "sha256": None,
             "reason": "io_error",
         }
 
-    truncated = len(raw) > max_bytes
     if truncated:
         raw = raw[:max_bytes]
-    total_size = int(st.st_size)
     suffix = PurePosixPath(rel_path).suffix.lower()
 
     if suffix in IMAGE_MIME_TYPES:
@@ -342,6 +360,7 @@ def _read_file_content_sync(
             "size": total_size,
             "truncated": truncated,
             "binary": False,
+            "sha256": file_sha256,
             "reason": None,
         }
 
@@ -357,6 +376,7 @@ def _read_file_content_sync(
             "size": total_size,
             "truncated": truncated,
             "binary": True,
+            "sha256": file_sha256,
             "reason": None,
         }
 
@@ -373,6 +393,7 @@ def _read_file_content_sync(
         "size": total_size,
         "truncated": truncated,
         "binary": False,
+        "sha256": file_sha256,
         "reason": None,
     }
 
@@ -398,9 +419,137 @@ async def read_file_content(
             "size": 0,
             "truncated": False,
             "binary": False,
+            "sha256": None,
             "reason": reason or "workspace_missing",
         }
     return await asyncio.to_thread(_read_file_content_sync, task_id, root, normalized, max_bytes)
+
+
+def _write_file_content_sync(
+    root: Path, rel_path: str, content: str, expected_sha256: str,
+) -> dict[str, Any]:
+    if not isinstance(content, str):
+        raise OpError(ErrorCode.INVALID, "content must be a UTF-8 string", field="content")
+    if "\x00" in content:
+        raise OpError(ErrorCode.INVALID, "binary or NUL content is not allowed", field="content")
+    encoded = content.encode("utf-8")
+    if len(encoded) > HARD_MAX_BYTES:
+        raise OpError(
+            ErrorCode.INVALID,
+            f"content exceeds maximum size of {HARD_MAX_BYTES} bytes",
+            field="content",
+        )
+
+    parts = PurePosixPath(rel_path).parts
+    if ".git" in parts:
+        raise OpError(ErrorCode.INVALID_PATH, "cannot write files inside .git directory", field="path")
+
+    resolved_root = root.resolve(strict=True)
+    candidate = resolved_root / rel_path
+
+    try:
+        fd = _open_confined_file_fd(resolved_root, parts)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OpError(ErrorCode.INVALID_PATH, "path must not traverse or target symlinks", field="path") from None
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise OpError(ErrorCode.NOT_FOUND, f"file not found: {rel_path}") from None
+        raise OpError(ErrorCode.UNAVAILABLE, f"unable to open file: {exc}") from None
+
+    try:
+        resolved_candidate = candidate.resolve(strict=True)
+        if not resolved_candidate.is_relative_to(resolved_root):
+            os.close(fd)
+            raise OpError(ErrorCode.INVALID_PATH, "path escapes task workspace", field="path")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise OpError(ErrorCode.INVALID_PATH, "target path is not a regular file", field="path")
+
+        suffix = PurePosixPath(rel_path).suffix.lower()
+        with os.fdopen(fd, "rb") as handle:
+            existing = handle.read(HARD_MAX_BYTES + 1)
+            hasher = hashlib.sha256(existing)
+            oversized = len(existing) > HARD_MAX_BYTES
+            if oversized:
+                while chunk := handle.read(65_536):
+                    hasher.update(chunk)
+            current_sha256 = hasher.hexdigest()
+    except OpError:
+        raise
+    except OSError as exc:
+        raise OpError(ErrorCode.UNAVAILABLE, f"unable to read file: {exc}") from None
+
+    if suffix in IMAGE_MIME_TYPES or b"\x00" in existing[:8192]:
+        raise OpError(ErrorCode.INVALID, "binary files cannot be edited as text", field="path")
+    sample = existing[:8192] if oversized else existing
+    if _decode_utf8_text(sample, truncated=oversized) is None:
+        raise OpError(ErrorCode.INVALID, "binary or non-UTF-8 files cannot be edited as text", field="path")
+
+    expected_norm = expected_sha256.strip().lower()
+    if not hmac.compare_digest(current_sha256, expected_norm):
+        raise OpError(
+            ErrorCode.CONFLICT,
+            "file has changed since it was loaded; reload before saving",
+            details={"reason": "sha256_mismatch", "state": current_sha256},
+        )
+
+    tmp_path: str | None = None
+    try:
+        fd_tmp, tmp_path = tempfile.mkstemp(prefix=".looper-edit-", suffix=".tmp", dir=resolved_candidate.parent)
+        try:
+            with os.fdopen(fd_tmp, "wb") as tmp_handle:
+                tmp_handle.write(encoded)
+                tmp_handle.flush()
+                os.fsync(tmp_handle.fileno())
+        except BaseException:
+            raise
+        os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
+        if candidate.is_symlink() or not resolved_candidate.parent.resolve(strict=True).is_relative_to(resolved_root):
+            raise OpError(ErrorCode.INVALID_PATH, "path escapes task workspace", field="path")
+        os.replace(tmp_path, resolved_candidate)
+        tmp_path = None
+    except OpError:
+        raise
+    except OSError as exc:
+        raise OpError(ErrorCode.UNAVAILABLE, f"unable to write file: {exc}") from None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return {
+        "path": rel_path,
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "bytes_written": len(encoded),
+    }
+
+
+async def write_file_content(
+    task_id: str,
+    path: str,
+    content: str,
+    expected_sha256: str,
+) -> dict[str, Any]:
+    """Atomically write UTF-8 text to an existing confined file in a task's workspace."""
+    normalized = _normalize_rel_path(path)
+    if normalized is None:
+        raise OpError(
+            ErrorCode.INVALID_PATH,
+            "path must be a relative path inside the task workspace",
+            field="path",
+        )
+    if not isinstance(expected_sha256, str) or not expected_sha256.strip():
+        raise OpError(ErrorCode.INVALID, "expected_sha256 is required", field="expected_sha256")
+    root, reason = await _resolve_task_root(task_id)
+    if root is None:
+        raise OpError(
+            ErrorCode.CONFLICT,
+            f"task workspace is unavailable ({reason or 'workspace_missing'})",
+        )
+    return await asyncio.to_thread(_write_file_content_sync, root, normalized, content, expected_sha256)
 
 
 def _parse_lsof_local_ports(
