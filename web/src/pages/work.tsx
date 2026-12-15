@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Trash2, Users } from "lucide-react";
+import { Archive, ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -19,6 +19,7 @@ import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
+import { WorkBrainstormModal } from "@/components/work-brainstorm-modal";
 import { WorkQuickSquadModal } from "@/components/work-quick-squad-modal";
 import { WorkRoomPanel } from "@/components/work-room-panel";
 import {
@@ -272,6 +273,7 @@ function WorkPageContent({
   const [retry, setRetry] = useState(0);
   const [switcher, setSwitcher] = useState(false);
   const [quickSquadOpen, setQuickSquadOpen] = useState(false);
+  const [brainstormOpen, setBrainstormOpen] = useState(false);
   const [finder, setFinder] = useState(true);
   const [drawers, setDrawers] = useState<Drawer[]>([]);
   const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
@@ -1283,6 +1285,15 @@ function WorkPageContent({
                   >
                     <Users className="h-4 w-4" aria-hidden="true" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setBrainstormOpen(true)}
+                    aria-label="多模型脑暴圆桌"
+                    title="多模型脑暴圆桌"
+                    className={ICON_BTN}
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  </button>
                   {!isFull && (
                     <button
                       type="button"
@@ -1432,15 +1443,26 @@ function WorkPageContent({
                   <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status, locale)} />
                   <div className="flex shrink-0 items-center gap-0.5">
                     {!isFull && (
-                      <button
-                        type="button"
-                        onClick={() => setQuickSquadOpen(true)}
-                        aria-label={tx("快速组队", "Quick squad")}
-                        title={tx("快速组队", "Quick squad")}
-                        className={ICON_BTN}
-                      >
-                        <Users className="h-4 w-4" aria-hidden="true" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setQuickSquadOpen(true)}
+                          aria-label={tx("快速组队", "Quick squad")}
+                          title={tx("快速组队", "Quick squad")}
+                          className={ICON_BTN}
+                        >
+                          <Users className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBrainstormOpen(true)}
+                          aria-label={tx("多模型脑暴圆桌", "Multi-model brainstorm room")}
+                          title={tx("多模型脑暴圆桌", "Multi-model brainstorm room")}
+                          className={ICON_BTN}
+                        >
+                          <Sparkles className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </>
                     )}
                     {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
                       <>
@@ -1807,6 +1829,16 @@ function WorkPageContent({
         preferredProjectId={preferredProjectId}
         onLaunched={(newTaskId) => {
           setQuickSquadOpen(false);
+          openTask(newTaskId);
+        }}
+      />
+      <WorkBrainstormModal
+        open={brainstormOpen}
+        onClose={() => setBrainstormOpen(false)}
+        projects={projects ?? []}
+        preferredProjectId={selected?.project_id ?? null}
+        onOpenTask={(newTaskId) => {
+          setBrainstormOpen(false);
           openTask(newTaskId);
         }}
       />

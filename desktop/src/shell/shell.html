@@ -148,27 +148,57 @@
       const runningEl = document.getElementById("pill-running");
       const attentionEl = document.getElementById("pill-attention");
       const quotaEl = document.getElementById("pill-quota");
+      const btnServer = document.getElementById("btn-server");
+      const btnQuickAsk = document.getElementById("btn-quick-ask");
+      const btnPair = document.getElementById("btn-pair");
+      const btnReload = document.getElementById("btn-reload");
+      const btnService = document.getElementById("btn-service");
+
+      function localizeServerName(rawName, isZh) {
+        if (isZh && rawName === "Local Looper") return "本地服务";
+        return rawName;
+      }
 
       function render(state) {
         if (!state) return;
+        const isZh = state.locale === "zh";
+        document.documentElement.lang = isZh ? "zh-CN" : "en";
         if (state.resolvedTheme === "light" || state.resolvedTheme === "dark") {
           document.documentElement.dataset.theme = state.resolvedTheme;
         }
-        nameEl.textContent = state.activeServer.name || state.activeServer.url;
+
+        btnServer.title = isZh ? "切换 Looper 服务器" : "Switch Looper server";
+        btnQuickAsk.title = isZh ? "快速提问管家 (Option+Space)" : "Quick Ask Manager (Option+Space)";
+        btnQuickAsk.innerHTML = `${isZh ? "快速提问" : "Quick Ask"} <span class="kbd">⌥Space</span>`;
+        btnPair.textContent = isZh ? "+ 服务器" : "+ Server";
+        btnPair.title = isZh ? "添加或配对远程 Looper 服务器" : "Add or Pair Remote Looper Server";
+        btnReload.title = isZh ? "重新加载工作台" : "Reload Workbench";
+        btnService.title = isZh ? "服务与诊断" : "Service & Diagnostics";
+
+        const rawName = state.activeServer.name || state.activeServer.url;
+        nameEl.textContent = localizeServerName(rawName, isZh);
         dotEl.className = "dot " + (state.summary.reachable ? "ok" : "err");
 
         if (state.summary.reachable) {
           if (state.summary.runningTasks > 0) {
             runningEl.style.display = "inline-flex";
-            runningEl.textContent = `Running ${state.summary.runningTasks}`;
+            runningEl.textContent = isZh
+              ? `运行中 ${state.summary.runningTasks}`
+              : `Running ${state.summary.runningTasks}`;
           } else {
             runningEl.style.display = "none";
           }
           const waitingGates = typeof state.waitingUserGatesTotal === "number" ? state.waitingUserGatesTotal : 0;
           if (waitingGates > 0) {
             attentionEl.style.display = "inline-flex";
-            attentionEl.textContent = waitingGates === 1 ? "1 Gate" : `${waitingGates} Gates`;
-            attentionEl.title = `${waitingGates} waiting user gate${waitingGates === 1 ? "" : "s"}`;
+            attentionEl.textContent = isZh
+              ? `${waitingGates} 个待确认门禁`
+              : waitingGates === 1
+                ? "1 Gate"
+                : `${waitingGates} Gates`;
+            attentionEl.title = isZh
+              ? `${waitingGates} 个待确认门禁`
+              : `${waitingGates} waiting user gate${waitingGates === 1 ? "" : "s"}`;
           } else {
             attentionEl.style.display = "none";
           }
@@ -182,23 +212,23 @@
           }
         } else {
           runningEl.style.display = "inline-flex";
-          runningEl.textContent = "Offline";
+          runningEl.textContent = isZh ? "已离线" : "Offline";
           attentionEl.style.display = "none";
           quotaEl.style.display = "none";
         }
       }
 
-      document.getElementById("btn-server").addEventListener("click", (e) => {
+      btnServer.addEventListener("click", (e) => {
         const rect = e.currentTarget.getBoundingClientRect();
         api.openServerMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
       });
-      document.getElementById("btn-service").addEventListener("click", (e) => {
+      btnService.addEventListener("click", (e) => {
         const rect = e.currentTarget.getBoundingClientRect();
         api.openServiceMenu(Math.round(rect.left), Math.round(rect.bottom + 4));
       });
-      document.getElementById("btn-pair").addEventListener("click", () => api.openPairDialog());
-      document.getElementById("btn-quick-ask").addEventListener("click", () => api.openQuickAsk());
-      document.getElementById("btn-reload").addEventListener("click", () => api.reloadWorkspace());
+      btnPair.addEventListener("click", () => api.openPairDialog());
+      btnQuickAsk.addEventListener("click", () => api.openQuickAsk());
+      btnReload.addEventListener("click", () => api.reloadWorkspace());
 
       api.getState().then(render).catch(() => {});
       api.onStateChanged(render);

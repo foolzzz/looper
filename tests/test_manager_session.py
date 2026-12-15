@@ -39,6 +39,7 @@ def test_a_new_manager_has_only_main_with_the_old_defaults(tmp_path: Path) -> No
         "last_user_turn_ended_at": None, "last_background_turn_ended_at": None,
         "running_token": None, "research": None, "agent_settings": None, "last_activity": 7.0,
         "turn_ended_at": None, "budget": None,
+        "pool_account_override": None, "account_rotation_pending": False,
         "scope": None, "retired": None, "activity_cursor": None}  # chat-scope routing members: None on the unscoped main session
     assert not main.lifecycle_gate.locked() and main.lifecycle_gate is not main.turn_lock
 

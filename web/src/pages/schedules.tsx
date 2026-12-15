@@ -7,6 +7,7 @@ import { DeleteSchedule, LastRun, NoticeText, ScheduleTime, listNextRun } from "
 import { ScheduleDetail } from "@/components/schedule-detail";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import { fetchAllSchedules, fetchSchedule, runSchedule, updateSchedule, type ScheduleInfo } from "@/lib/api";
+import { useLocale } from "@/lib/i18n";
 import { lastFiredAt, omit, runNotice, useNotices, type Notice } from "@/lib/schedules";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
@@ -61,12 +62,14 @@ const byLowerName = (a: { name: string }, b: { name: string }) => a.name.toLower
 
 /** When it runs next, in its own zone; a disabled one does not. */
 function NextRun({ schedule }: { schedule: ScheduleInfo }) {
-  const label = listNextRun(schedule);
+  const { locale, tx } = useLocale();
+  const label = listNextRun(schedule, locale);
   const when = schedule.next_fire_at;
-  if (label || !when) return <span>{label ?? "No next run"}</span>;
+  if (label || !when) return <span>{label ?? tx("无下次执行", "No next run")}</span>;
   return (
     <span>
-      Next <ScheduleTime iso={when} timeZone={schedule.timezone} className="tabular-nums text-foreground/90" />
+      {tx("下次执行", "Next")}{" "}
+      <ScheduleTime iso={when} timeZone={schedule.timezone} className="tabular-nums text-foreground/90" />
     </span>
   );
 }
@@ -93,6 +96,7 @@ function ScheduleRow({
   onRunNow: () => void;
   onDeleted: () => void;
 }) {
+  const { tx, isZh } = useLocale();
   const run = schedule.last_run;
   const off = !schedule.enabled;
   return (
@@ -110,11 +114,13 @@ function ScheduleRow({
             className={cn("block truncate text-sm font-semibold", off && "text-muted-foreground", linkClass)}
           >
             {schedule.name}
-            {schedule.kind === "command" && <Badge variant="outline" className="ml-2">Command</Badge>}
+            {schedule.kind === "command" && <Badge variant="outline" className="ml-2">{tx("命令", "Command")}</Badge>}
           </a>
           <p className="truncate text-xs text-muted-foreground">{schedule.description}</p>
           {schedule.manager_id !== "manager" && (
-            <p className="text-xs text-muted-foreground">Owner: {schedule.manager_name || schedule.manager_id}</p>
+            <p className="text-xs text-muted-foreground">
+              {tx("负责人：", "Owner: ")}{schedule.manager_name || schedule.manager_id}
+            </p>
           )}
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <NextRun schedule={schedule} />
@@ -127,7 +133,7 @@ function ScheduleRow({
                   <>
                     {" · "}
                     <a href={`#tasks/${encodeURIComponent(run.task_id)}`} className={cn("text-foreground/90", linkClass)}>
-                      its task
+                      {tx("查看任务", "its task")}
                     </a>
                   </>
                 )}
@@ -135,16 +141,24 @@ function ScheduleRow({
             )}
             {schedule.spent_today_usd > 0 && (
               <span className="tabular-nums">
-                {formatUsd(schedule.spent_today_usd)} today
-                {schedule.daily_budget_usd != null && ` of ${formatUsd(schedule.daily_budget_usd)}`}
+                {isZh
+                  ? `今日已花费 ${formatUsd(schedule.spent_today_usd)}${schedule.daily_budget_usd != null ? ` / 上限 ${formatUsd(schedule.daily_budget_usd)}` : ""}`
+                  : `${formatUsd(schedule.spent_today_usd)} today${schedule.daily_budget_usd != null ? ` of ${formatUsd(schedule.daily_budget_usd)}` : ""}`}
               </span>
             )}
           </div>
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           <label className="flex h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:h-9">
-            <Switch checked={enabled} onChange={onToggle} disabled={switching} label={`Enable ${schedule.name}`} />
-            <span className="w-6" aria-hidden="true">{enabled ? "On" : "Off"}</span>
+            <Switch
+              checked={enabled}
+              onChange={onToggle}
+              disabled={switching}
+              label={isZh ? `启用 ${schedule.name}` : `Enable ${schedule.name}`}
+            />
+            <span className={cn(isZh ? "min-w-9" : "w-6")} aria-hidden="true">
+              {enabled ? tx("已开启", "On") : tx("已关闭", "Off")}
+            </span>
           </label>
           <Button
             type="button"
@@ -152,7 +166,7 @@ function ScheduleRow({
             size="sm"
             onClick={onRunNow}
             disabled={starting}
-            aria-label={`Run now: ${schedule.name}`}
+            aria-label={isZh ? `立即运行：${schedule.name}` : `Run now: ${schedule.name}`}
             className="h-11 sm:h-8"
           >
             {starting ? (
@@ -160,7 +174,7 @@ function ScheduleRow({
             ) : (
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            Run now
+            {tx("立即运行", "Run now")}
           </Button>
           <DeleteSchedule schedule={schedule} onDeleted={onDeleted} />
         </div>
@@ -196,6 +210,7 @@ export function SchedulesPage({
  */
 function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: string) => void }) {
   const id = useId();
+  const { locale, tx, isZh } = useLocale();
   const [schedules, setSchedules] = useState<ScheduleInfo[] | null>(null);
   const [error, setError] = useState("");
   const { projects } = useProjects();
@@ -236,9 +251,14 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
     notify(sid, null);
     try {
       put(await updateSchedule(sid, { enabled }));
-      notify(sid, { text: enabled ? "Turned on" : "Turned off", tone: "ok" });
+      notify(sid, { text: enabled ? tx("已开启", "Turned on") : tx("已关闭", "Turned off"), tone: "ok" });
     } catch (err) {
-      notify(sid, { text: `Could not turn it ${enabled ? "on" : "off"}: ${errorText(err)}`, tone: "error" });
+      notify(sid, {
+        text: isZh
+          ? `无法${enabled ? "开启" : "关闭"}：${errorText(err)}`
+          : `Could not turn it ${enabled ? "on" : "off"}: ${errorText(err)}`,
+        tone: "error",
+      });
     } finally {
       setSwitching((s) => omit(s, sid));
     }
@@ -255,7 +275,7 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
     setStarting((s) => ({ ...s, [sid]: true }));
     notify(sid, null);
     try {
-      notify(sid, runNotice(await runSchedule(sid)));
+      notify(sid, runNotice(await runSchedule(sid), locale));
       fetchSchedule(sid).then(put, () => {});
     } catch (err) {
       notify(sid, { text: errorText(err), tone: "error" });
@@ -286,20 +306,29 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
     <div className="space-y-6 p-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold">Schedules</h1>
+          <h1 className="text-2xl font-bold">{tx("定时调度", "Schedules")}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {total > 0 &&
-              `${onCount(schedules ?? [])} of ${total} on, across ${groups.length} ${groups.length === 1 ? "project" : "projects"}. `}
-            Turn a schedule on or off or run it now; open one to see the runs it fired.
+            {isZh ? (
+              <>
+                {total > 0 && `共 ${total} 个定时任务（已启用 ${onCount(schedules ?? [])} 个），分布于 ${groups.length} 个项目。`}
+                可随时启停或立即触发，点开查看历次执行记录。
+              </>
+            ) : (
+              <>
+                {total > 0 &&
+                  `${onCount(schedules ?? [])} of ${total} on, across ${groups.length} ${groups.length === 1 ? "project" : "projects"}. `}
+                Turn a schedule on or off or run it now; open one to see the runs it fired.
+              </>
+            )}
           </p>
         </div>
       </div>
 
       {schedules && (
-        <div role="group" aria-label="Filters" className="flex flex-wrap items-end gap-3">
+        <div role="group" aria-label={tx("筛选条件", "Filters")} className="flex flex-wrap items-end gap-3">
           <div className="w-full space-y-1 sm:w-56">
             <label htmlFor={`${id}-project`} className={LABEL}>
-              Project
+              {tx("项目", "Project")}
             </label>
             <select
               id={`${id}-project`}
@@ -307,7 +336,7 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
               onChange={(e) => onFilter(filterQuery(e.target.value, status))}
               className={SELECT}
             >
-              <option value="">All projects</option>
+              <option value="">{tx("全部项目", "All projects")}</option>
               {options.map((o) => (
                 <option key={o.projectId} value={o.projectId}>
                   {o.name}
@@ -317,7 +346,7 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
           </div>
           <div className="w-full space-y-1 sm:w-44">
             <label htmlFor={`${id}-status`} className={LABEL}>
-              Status
+              {tx("状态", "Status")}
             </label>
             <select
               id={`${id}-status`}
@@ -325,18 +354,18 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
               onChange={(e) => onFilter(filterQuery(project, e.target.value as Status))}
               className={SELECT}
             >
-              <option value="all">All</option>
-              <option value="enabled">Enabled</option>
-              <option value="disabled">Disabled</option>
+              <option value="all">{tx("全部状态", "All")}</option>
+              <option value="enabled">{tx("已开启", "Enabled")}</option>
+              <option value="disabled">{tx("已关闭", "Disabled")}</option>
             </select>
           </div>
           {filtered && (
             <div className="flex min-h-9 items-center gap-3 text-xs text-muted-foreground">
               <span>
-                Showing {shownCount} of {total}
+                {isZh ? `当前显示 ${shownCount} / ${total}` : `Showing ${shownCount} of ${total}`}
               </span>
               <Button type="button" variant="ghost" size="sm" onClick={() => onFilter("")} className="h-11 sm:h-8">
-                Clear filters
+                {tx("清空筛选", "Clear filters")}
               </Button>
             </div>
           )}
@@ -346,29 +375,38 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
       {!schedules ? (
         error ? (
           <div className="flex flex-wrap items-center gap-3">
-            <p role="alert" className="text-sm text-destructive">Could not load the schedules: {error}</p>
+            <p role="alert" className="text-sm text-destructive">
+              {isZh ? `无法加载定时任务：${error}` : `Could not load the schedules: ${error}`}
+            </p>
             <Button type="button" variant="outline" size="sm" onClick={load}>
-              Retry
+              {tx("重试", "Retry")}
             </Button>
           </div>
         ) : (
           <div className="flex h-24 items-center justify-center">
-            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-label="Loading" />
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-label={tx("加载中", "Loading")} />
           </div>
         )
       ) : (
         <div className="space-y-6">
-          {error && <p role="alert" className="text-xs text-destructive">Could not refresh the schedules: {error}</p>}
+          {error && (
+            <p role="alert" className="text-xs text-destructive">
+              {isZh ? `无法刷新定时任务：${error}` : `Could not refresh the schedules: ${error}`}
+            </p>
+          )}
           {total === 0 && (
             <p className="rounded-lg border border-dashed border-border px-5 py-6 text-center text-sm text-muted-foreground">
-              No schedules yet. A schedule belongs to a project: add one on the project&apos;s Schedules tab.
+              {tx(
+                "暂无定时任务。定时任务归属于具体项目，请前往项目的「定时调度」标签页添加。",
+                "No schedules yet. A schedule belongs to a project: add one on the project's Schedules tab.",
+              )}
             </p>
           )}
           {total > 0 && shownCount === 0 && (
             <div className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-border px-5 py-6 text-center text-sm text-muted-foreground">
-              <p>No schedules match these filters.</p>
+              <p>{tx("没有符合当前筛选条件的定时任务。", "No schedules match these filters.")}</p>
               <Button type="button" variant="outline" size="sm" onClick={() => onFilter("")}>
-                Clear filters
+                {tx("清空筛选", "Clear filters")}
               </Button>
             </div>
           )}
@@ -379,12 +417,14 @@ function ScheduleList({ query, onFilter }: { query: string; onFilter: (query: st
                   {group.name}
                 </h2>
                 <span className="flex items-center gap-3 text-xs text-muted-foreground">
-                  {onCount(group.schedules)} of {group.schedules.length} on
+                  {isZh
+                    ? `已启用 ${onCount(group.schedules)} / ${group.schedules.length}`
+                    : `${onCount(group.schedules)} of ${group.schedules.length} on`}
                   <a
                     href={projectHref(group.projectId)}
                     className={cn("flex min-h-11 items-center gap-1 text-primary sm:min-h-0", linkClass)}
                   >
-                    Add or edit on the project
+                    {tx("前往项目配置", "Add or edit on the project")}
                     <ArrowRight className="h-3 w-3" aria-hidden="true" />
                   </a>
                 </span>

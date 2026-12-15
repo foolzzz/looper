@@ -1,10 +1,13 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, Copy, ExternalLink, Loader2, LogIn, PauseCircle, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { AlertTriangle, Camera, CheckCircle2, Clock, Copy, ExternalLink, Link2, Loader2, LogIn, PauseCircle, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  bindProfilePoolAccount,
   clearPoolCooldown,
+  fetchProfilePoolBindings,
+  fetchProfilesList,
   fetchProviderPoolAccounts,
   importCredentialPoolAccount,
   importHostPoolAccount,
@@ -13,6 +16,7 @@ import {
   removePoolAccount,
   startPoolOAuthLogin,
   updatePoolAccount,
+  type AgentProfile,
   type PoolOAuthJobState,
   type ProviderPoolAccount,
   type ProviderPoolWindow,
@@ -235,17 +239,39 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
     error: string | null;
   } | null>(null);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const [profiles, setProfiles] = useState<AgentProfile[]>([]);
+  const [profileBindings, setProfileBindings] = useState<Record<string, string>>({});
   const reloadRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
 
   const cliCommand = `looper provider-pool login --provider ${providerId}`;
 
   const reload = async (signal?: AbortSignal) => {
     setError("");
+    let rows: ProviderPoolAccount[] = [];
     try {
-      const rows = await fetchProviderPoolAccounts(providerId, signal);
+      rows = await fetchProviderPoolAccounts(providerId, signal);
       if (!signal?.aborted) setAccounts(rows);
     } catch (err) {
       if (!signal?.aborted) setError(errorText(err));
+      return;
+    }
+    if (rows.length === 0) {
+      if (!signal?.aborted) {
+        setProfiles([]);
+        setProfileBindings({});
+      }
+      return;
+    }
+    const [profilesRes, bindingsRes] = await Promise.allSettled([
+      fetchProfilesList(signal),
+      fetchProfilePoolBindings(signal),
+    ]);
+    if (signal?.aborted) return;
+    if (profilesRes.status === "fulfilled" && Array.isArray(profilesRes.value?.profiles)) {
+      setProfiles(profilesRes.value.profiles.filter((p) => p.provider?.provider_id === providerId));
+    }
+    if (bindingsRes.status === "fulfilled" && bindingsRes.value && typeof bindingsRes.value === "object") {
+      setProfileBindings(bindingsRes.value);
     }
   };
   reloadRef.current = reload;
@@ -339,8 +365,26 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
   const handleImportHost = () =>
     void runAction(async () => {
       const res = await importHostPoolAccount(providerId);
-      setNotice(`Imported host login (${res.imported_from}) as "${res.account.label}".`);
+      setNotice(`已保存当前本机登录快照 (${res.imported_from}) 为「${res.account.label}」— 独立隔离目录存储，不干扰其他进程。`);
       await reload();
+    });
+
+  const handleBindProfile = (profile: AgentProfile, nextAccountId: string) =>
+    void runAction(async () => {
+      const target = nextAccountId.trim() || null;
+      const res = await bindProfilePoolAccount(profile.profile_id, target);
+      setProfileBindings((prev) => {
+        const next = { ...prev };
+        if (res.account_id) next[profile.profile_id] = res.account_id;
+        else delete next[profile.profile_id];
+        return next;
+      });
+      const boundAcct = (accounts ?? []).find((a) => a.account_id === res.account_id);
+      setNotice(
+        boundAcct
+          ? `已将 Profile「${profile.name}」默认绑定至「${boundAcct.label}」（重启后持久保留）。`
+          : `已清除 Profile「${profile.name}」的默认账号绑定，恢复自动轮转。`,
+      );
     });
 
   const handlePollAll = () =>
@@ -406,8 +450,18 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
             <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
             + OAuth 登录新账号
           </Button>
-          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={handleImportHost}>
-            Import host login
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="border-primary/40"
+            disabled={busy}
+            onClick={handleImportHost}
+            title="从本机 CLI 登录状态原子复制快照到独立隔离目录，无需 kill 运行中的进程"
+          >
+            <Camera className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            保存当前本机登录快照
+            <span className="sr-only">Import host login</span>
           </Button>
           <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setAdding((v) => !v)}>
             <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
@@ -418,6 +472,15 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
             Refresh all
           </Button>
         </div>
+      </div>
+
+      <div className="flex items-start gap-2 rounded border border-border/80 bg-background/60 px-2.5 py-2 text-xs text-muted-foreground">
+        <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+        <p>
+          <span className="font-medium text-foreground">进程级隔离热切换（无需 Kill 运行中进程）：</span>
+          每个池账号在独立的 <code className="font-mono">0700/0600</code> Staging 目录中运行并通过 CAS 仅回写自身槽位，
+          绝不覆写宿主机全局登录态，也不会互相覆盖 token 或中断并发会话。
+        </p>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background/50 px-2.5 py-1.5 text-xs">
@@ -597,6 +660,58 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
             />
           ))}
         </ul>
+      )}
+
+      {accounts && accounts.length > 0 && profiles.length > 0 && (
+        <div
+          aria-label={`Agent Profile 默认账号绑定 (${providerName})`}
+          className="space-y-2 rounded-md border border-border bg-background/60 p-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+              <Link2 className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+              <span>Agent Profile 默认账号绑定</span>
+            </div>
+            <span className="text-[11px] text-muted-foreground">
+              优先级：会话固定 &gt; Profile 绑定 &gt; 配额池自动轮转
+            </span>
+          </div>
+          <ul className="space-y-1.5">
+            {profiles.map((profile) => {
+              const boundId = profileBindings[profile.profile_id] ?? "";
+              return (
+                <li
+                  key={profile.profile_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/70 bg-muted/20 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">{profile.name}</span>
+                    {profile.model?.name && (
+                      <span className="ml-1.5 font-mono text-[11px] text-muted-foreground">
+                        {profile.model.name}
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    aria-label={`为 ${profile.name} 绑定默认账号`}
+                    disabled={busy}
+                    value={boundId}
+                    onChange={(e) => handleBindProfile(profile, e.target.value)}
+                    className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                  >
+                    <option value="">自动轮转 (Auto Pool)</option>
+                    {accounts.map((acct) => (
+                      <option key={acct.account_id} value={acct.account_id}>
+                        {acct.label}
+                        {acct.email_hint ? ` (${acct.email_hint})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
     </section>
   );

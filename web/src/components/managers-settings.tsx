@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Plus, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -48,7 +49,7 @@ import { settingsHref } from "@/lib/settings-pages";
 import { errorText, useAction } from "@/lib/use-action";
 import { profileLabel, useRegistry } from "@/lib/use-registry";
 import { formatUsd } from "@/lib/usage";
-import type { V1PendingConfirmation } from "@/lib/v1";
+import { callV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
 
 const TEXTAREA =
   "w-full rounded-md border border-input bg-transparent p-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -857,6 +858,7 @@ export function ManagersSection() {
     group.push(binding);
     grouped.set(binding.manager_id, group);
   }
+  const hasScenarios = managers.some((m) => !m.builtin);
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -866,6 +868,7 @@ export function ManagersSection() {
         {snapshot.loading && <span role="status" className="text-xs text-muted-foreground">Loading chats…</span>}
         {snapshot.error && <p role="alert" className="break-words text-xs text-destructive">{snapshot.error}</p>}
       </div>
+      {hasScenarios && <ManagerConsolidationPanel reload={load} />}
       <RegistryList
         title="Managers"
         hint="Each Manager has its own prompt, tools and task visibility."
@@ -879,6 +882,264 @@ export function ManagersSection() {
       <ManagerCleanup />
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
     </div>
+  );
+}
+
+interface ConsolidationPreviewResult {
+  dry_run: boolean;
+  applied: boolean;
+  target_manager_id: string;
+  sources_to_consolidate: {
+    manager_id: string;
+    name: string;
+    routing_mode: string;
+    enabled: boolean;
+    already_retired: boolean;
+  }[];
+  skipped_sources: {
+    manager_id: string;
+    name: string;
+    routing_mode: string;
+    enabled: boolean;
+    reason: "explicit_only" | "disabled" | "not_selected";
+  }[];
+  playbooks_to_upsert: {
+    source_manager_id: string;
+    slug: string;
+    title: string;
+    trigger_keywords: string[];
+    sop_markdown: string;
+    action: "create" | "update" | "unchanged";
+  }[];
+  templates_to_migrate: {
+    source_manager_id: string;
+    source_key: string;
+    target_key: string;
+    name: string;
+    action: "create" | "update" | "unchanged";
+  }[];
+  routing_updates: {
+    kind: "routing_rule" | "chat_binding" | "chat_binding_pool";
+    ref: string;
+    source_manager_id: string;
+    target_manager_id: string;
+    detail: string;
+  }[];
+  trigger_updates: {
+    binding_id: string;
+    trigger_kind: string;
+    trigger_id: string;
+    source_manager_id: string;
+    target_manager_id: string;
+  }[];
+  ledger_items_to_merge: {
+    item_id: string;
+    number: number;
+    title: string;
+    bucket: "open" | "blocked" | "waiting_external";
+    source_manager_id: string;
+    target_scope: string;
+  }[];
+  aliases_to_add: string[];
+  aliases_overflow: string[];
+  rename_default: {
+    from: string;
+    to: string;
+    will_rename: boolean;
+    skipped_reason: string | null;
+  } | null;
+  retired_manager_ids: string[];
+}
+
+function skipReasonLabel(reason: string): string {
+  if (reason === "explicit_only") return "仅显式调用 (explicit_only)";
+  if (reason === "disabled") return "已停用";
+  return "未选中";
+}
+
+function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
+  const id = useId();
+  const [includeExplicitOnly, setIncludeExplicitOnly] = useState(false);
+  const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<ConsolidationPreviewResult | null>(null);
+
+  const runConsolidation = async (dryRun: boolean) => {
+    if (busy) return;
+    setBusy(dryRun ? "preview" : "apply");
+    setError("");
+    try {
+      const response = await callV1<ConsolidationPreviewResult>(
+        "/api/v1/digital_employees/consolidate_managers",
+        {
+          dry_run: dryRun,
+          include_explicit_only: includeExplicitOnly,
+        },
+      );
+      if ("status" in response) {
+        throw new V1Error(202, "unavailable", response.impact);
+      }
+      setResult(response);
+      if (!dryRun) {
+        await reload();
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const hasChanges = Boolean(
+    result && (
+      result.sources_to_consolidate.length > 0
+      || result.rename_default?.will_rename
+    ),
+  );
+
+  return (
+    <Card data-manager-consolidation="">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm font-semibold">归并至唯一数字员工</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <p className="text-xs text-muted-foreground">
+          将现有场景 Manager 的职责 Prompt、任务模板、路由规则、群聊绑定、触发器与活跃工作账本平滑收拢至主数字员工，并将原实例设为停用（不删除任何历史对话与任务）。
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <label htmlFor={`${id}-include-explicit`} className="flex min-h-8 items-center gap-2 text-xs">
+            <input
+              id={`${id}-include-explicit`}
+              type="checkbox"
+              checked={includeExplicitOnly}
+              disabled={busy !== null}
+              onChange={(event) => {
+                setIncludeExplicitOnly(event.target.checked);
+                setResult(null);
+                setError("");
+              }}
+            />
+            同时归并仅显式调用 (explicit_only) 实例
+          </label>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy !== null}
+            onClick={() => void runConsolidation(true)}
+          >
+            {busy === "preview" ? "正在生成预览…" : "预览归并方案"}
+          </Button>
+          {result?.dry_run && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy !== null || !hasChanges}
+              onClick={() => void runConsolidation(false)}
+            >
+              {busy === "apply" ? "正在执行归并…" : "确认执行归并"}
+            </Button>
+          )}
+        </div>
+
+        {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+
+        {result && (
+          <div className="space-y-2 rounded-md border border-border bg-muted/30 p-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span role="status" className="font-medium text-foreground">
+                {result.dry_run ? "归并预览（未写入）" : "归并已完成"}
+              </span>
+              <Badge variant={result.dry_run ? "outline" : "default"}>
+                {result.dry_run ? "Dry-Run" : "已应用"}
+              </Badge>
+            </div>
+
+            <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">待归并实例</dt>
+                <dd className="font-mono">{result.sources_to_consolidate.length}</dd>
+              </div>
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">跳过实例</dt>
+                <dd className="font-mono">{result.skipped_sources.length}</dd>
+              </div>
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">Playbooks</dt>
+                <dd className="font-mono">{result.playbooks_to_upsert.length}</dd>
+              </div>
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">任务模板</dt>
+                <dd className="font-mono">{result.templates_to_migrate.length}</dd>
+              </div>
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">路由与绑定</dt>
+                <dd className="font-mono">{result.routing_updates.length}</dd>
+              </div>
+              <div className="flex justify-between gap-2 rounded bg-background/60 px-2 py-1">
+                <dt className="text-muted-foreground">触发器 / 账本</dt>
+                <dd className="font-mono">
+                  {result.trigger_updates.length} / {result.ledger_items_to_merge.length}
+                </dd>
+              </div>
+            </dl>
+
+            {result.sources_to_consolidate.length > 0 && (
+              <div className="space-y-1">
+                <p className="font-medium text-foreground">
+                  {result.dry_run ? "将归并的场景实例" : "已归并的场景实例"}：
+                </p>
+                <ul className="list-inside list-disc space-y-0.5 text-muted-foreground">
+                  {result.sources_to_consolidate.map((src) => (
+                    <li key={src.manager_id}>
+                      {src.name} (<span className="font-mono">{src.manager_id}</span>)
+                      {src.already_retired ? " · 已停用" : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {result.skipped_sources.length > 0 && (
+              <div className="space-y-1">
+                <p className="font-medium text-foreground">保留未归并的实例：</p>
+                <ul className="list-inside list-disc space-y-0.5 text-muted-foreground">
+                  {result.skipped_sources.map((src) => (
+                    <li key={src.manager_id}>
+                      {src.name} (<span className="font-mono">{src.manager_id}</span>) · {skipReasonLabel(src.reason)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {result.aliases_to_add.length > 0 && (
+              <p className="text-muted-foreground">
+                合并路由别名：<span className="font-mono">{result.aliases_to_add.join(", ")}</span>
+                {result.aliases_overflow.length > 0 && (
+                  <span>（超出上限未合并：{result.aliases_overflow.join(", ")}）</span>
+                )}
+              </p>
+            )}
+
+            {result.rename_default && (
+              <p className="text-muted-foreground">
+                主数字员工名称：{result.rename_default.from || "（空）"} → {result.rename_default.to}
+                {!result.rename_default.will_rename && result.rename_default.skipped_reason
+                  ? `（已跳过：${result.rename_default.skipped_reason}）`
+                  : ""}
+              </p>
+            )}
+
+            {result.dry_run && !hasChanges && (
+              <p className="text-muted-foreground">
+                当前无可归并的场景实例。如需一并归并仅显式调用实例，请勾选上方选项后重新预览。
+              </p>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 

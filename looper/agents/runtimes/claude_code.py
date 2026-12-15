@@ -418,6 +418,24 @@ class ClaudeCodeRuntime(RuntimeAdapter):
             no_proxy(env)
         return env
 
+    async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
+        """CAS-write refreshed Claude Code credentials back to the isolated pooled account vault slot."""
+        del command
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None and launch.profile.provider.auth is AuthKind.OAUTH:
+            from .. import account_pool, pool_quota
+
+            try:
+                await account_pool.sync_refreshed_claude_token(
+                    pool_acct.staging_dir(),
+                    pool_acct.account_id,
+                    storage_relpath=pool_acct.storage_relpath,
+                )
+            except Exception:
+                logger.debug("could not CAS-sync refreshed Claude token for %s", pool_acct.account_id, exc_info=True)
+            pool_quota.schedule_poll_account(pool_acct.account_id)
+        return []
+
     def loaded_sources(self, launch: Launch) -> LoadedSources:
         """Every plugin directory and every server of the ``--mcp-config`` file (``claude_cli.library_args``)."""
         return LoadedSources(tuple(sorted(library_mcp_servers(launch.library))),

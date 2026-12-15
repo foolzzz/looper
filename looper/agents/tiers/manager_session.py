@@ -138,6 +138,9 @@ class ManagerSession:
     last_activity: float
     turn_ended_at: float | None = None  # this session's own worker/loop end, for main's idle-check clock
     budget: BudgetTurn | None = None  # enabled turn only; retained through reply and session maintenance
+    # Per-session pooled account failover override and deferred zero-kill hot-switch marker.
+    pool_account_override: Any = None
+    account_rotation_pending: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.route, SessionKey) or self.route.text != self.key:

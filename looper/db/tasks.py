@@ -1056,20 +1056,29 @@ async def task_exists(task_id: str, *, pool: asyncpg.Pool | None = None) -> bool
 
 
 async def status_counts(*, manager_id: str | None = None, project_ids: Sequence[str] | None = None,
+                        exclude_ids: Sequence[str] | None = None,
+                        exclude_statuses: Sequence[str] | None = None,
                         pool: asyncpg.Pool | None = None) -> list[dict[str, Any]]:
     """How many tasks are in each status, every task counted (with ``manager_id``, that Manager's only): one row
     per project and status (``project_id``, ``project_name``, ``status``, ``count``). A project without tasks has
-    one row with ``status`` None and ``count`` 0; tasks of no project have ``project_id`` None."""
+    one row with ``status`` None and ``count`` 0; tasks of no project have ``project_id`` None.
+    When ``exclude_ids`` is given, matching task rows (optionally restricted to ``exclude_statuses``) are excluded."""
     pool = pool or get_pool()
+    excluded = list(exclude_ids) if exclude_ids else None
+    excluded_statuses = list(exclude_statuses) if exclude_statuses else None
     rows = await pool.fetch(
         """
         SELECT p.id AS project_id, p.name AS project_name, t.status, count(t.id) AS count
-        FROM projects p FULL JOIN (SELECT * FROM tasks WHERE ($1::text IS NULL OR manager_id = $1)
-             AND ($2::text[] IS NULL OR project_id = ANY($2))) t ON t.project_id = p.id
+        FROM projects p FULL JOIN (
+             SELECT * FROM tasks
+             WHERE ($1::text IS NULL OR manager_id = $1)
+               AND ($2::text[] IS NULL OR project_id = ANY($2))
+               AND ($3::text[] IS NULL OR NOT (id = ANY($3) AND ($4::text[] IS NULL OR status = ANY($4))))
+        ) t ON t.project_id = p.id
         WHERE ($2::text[] IS NULL OR p.id = ANY($2))
         GROUP BY p.id, p.name, t.status
         """,
-        manager_id, project_ids,
+        manager_id, project_ids, excluded, excluded_statuses,
     )
     return [dict(r) for r in rows]
 

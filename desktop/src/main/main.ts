@@ -79,6 +79,14 @@ import {
 import { DesktopTerminalManager } from "../core/terminal-manager";
 import { DesktopServiceManager } from "../core/desktop-service-manager";
 import { checkForUpdates, isTrustedReleaseUrl } from "../core/update-checker";
+import {
+  type DesktopLocale,
+  type ThemePreference,
+  loadAppearanceConfig,
+  localizeServerDisplayName,
+  resolveDefaultDesktopLocale,
+  saveAppearanceConfig,
+} from "../core/appearance-store";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -96,12 +104,21 @@ const SCREENSHOT_DIR =
     : null;
 const IS_HEADLESS_MODE = IS_SMOKE_TEST || Boolean(SCREENSHOT_DIR);
 
-type ThemePreference = "dark" | "light" | "system";
 type ResolvedTheme = "dark" | "light";
 
 const SHELL_BG_DARK = "#151518";
 const SHELL_BG_LIGHT = "#f1f0ec";
 let themePreference: ThemePreference = "light";
+let currentLocale: DesktopLocale = "en";
+let persistedLocale: DesktopLocale | undefined;
+
+function tx(zh: string, en: string): string {
+  return currentLocale === "zh" ? zh : en;
+}
+
+function getAppearanceFilePath(): string {
+  return path.join(app.getPath("userData"), "appearance.json");
+}
 
 const SHELL_DIR = path.resolve(__dirname, "..", "shell");
 const PRELOAD_SHELL = path.resolve(__dirname, "..", "preload", "preload-shell.js");
@@ -346,22 +363,12 @@ function getShellBgColor(): string {
   return getResolvedTheme() === "light" ? SHELL_BG_LIGHT : SHELL_BG_DARK;
 }
 
-function loadThemePreference(filePath: string): ThemePreference {
+function saveAppearanceSafely(filePath: string): void {
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { themePreference?: unknown };
-    if (raw.themePreference === "light" || raw.themePreference === "dark" || raw.themePreference === "system") {
-      return raw.themePreference;
-    }
-  } catch {
-    // Default light when unset.
-  }
-  return "light";
-}
-
-function saveThemePreference(filePath: string, pref: ThemePreference): void {
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(filePath, JSON.stringify({ themePreference: pref }, null, 2) + "\n", { mode: 0o600 });
+    saveAppearanceConfig(filePath, {
+      themePreference,
+      ...(persistedLocale ? { locale: persistedLocale } : {}),
+    });
   } catch {
     // Non-fatal in ephemeral smoke runs.
   }
@@ -371,7 +378,7 @@ function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
   themePreference = pref;
   nativeTheme.themeSource = pref;
   if (persistPath && !IS_HEADLESS_MODE) {
-    saveThemePreference(persistPath, pref);
+    saveAppearanceSafely(persistPath);
   }
   const bg = getShellBgColor();
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -391,6 +398,69 @@ function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
   broadcastShellState();
 }
 
+function syncLocaleToWebContents(wc: Electron.WebContents, next: DesktopLocale): void {
+  if (wc.isDestroyed()) return;
+  const htmlLang = next === "zh" ? "zh-CN" : "en";
+  const script =
+    `(() => {` +
+    `try { window.localStorage.setItem("looper.locale", ${JSON.stringify(next)}); } catch {}` +
+    `if (typeof document !== "undefined") { document.documentElement.lang = ${JSON.stringify(htmlLang)}; }` +
+    `window.dispatchEvent(new CustomEvent("looper:locale-change", { detail: { locale: ${JSON.stringify(next)} } }));` +
+    `})();`;
+  void wc.executeJavaScript(script).catch(() => {});
+}
+
+function applyDesktopLocale(
+  next: DesktopLocale,
+  options?: { persistPath?: string; syncWorkspace?: boolean },
+): void {
+  currentLocale = next;
+  if (options?.persistPath && !IS_HEADLESS_MODE) {
+    persistedLocale = next;
+    saveAppearanceSafely(options.persistPath);
+  }
+  if (pairWindow && !pairWindow.isDestroyed()) {
+    pairWindow.setTitle(tx("添加或配对 Looper 服务器", "Add or Pair Looper Server"));
+  }
+  setupApplicationMenu();
+  broadcastShellState();
+  if (options?.syncWorkspace !== false) {
+    if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+      syncLocaleToWebContents(workspaceView.webContents, next);
+    }
+    for (const win of popOutWindows) {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        syncLocaleToWebContents(win.webContents, next);
+      }
+    }
+  }
+}
+
+function buildLanguageSubmenu(): Electron.MenuItemConstructorOptions[] {
+  return [
+    {
+      label: "中文 (简体)",
+      type: "radio",
+      checked: currentLocale === "zh",
+      click: () =>
+        applyDesktopLocale("zh", {
+          persistPath: getAppearanceFilePath(),
+          syncWorkspace: true,
+        }),
+    },
+    {
+      label: "English",
+      type: "radio",
+      checked: currentLocale === "en",
+      click: () =>
+        applyDesktopLocale("en", {
+          persistPath: getAppearanceFilePath(),
+          syncWorkspace: true,
+        }),
+    },
+  ];
+}
+
 function getCurrentNeedsYouCount(): number {
   return computeNeedsYouCount({
     reachable: latestSummary.reachable,
@@ -406,6 +476,7 @@ function buildShellState() {
   return {
     resolvedTheme: getResolvedTheme(),
     themePreference,
+    locale: currentLocale,
     activeServer: {
       id: active.id,
       kind: active.kind,
@@ -551,7 +622,9 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
         latestSummary = summary;
         broadcastShellState();
         if (!summary.reachable) {
-          await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"));
+          await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
+            query: { locale: currentLocale, theme: getResolvedTheme() },
+          });
           if (!IS_HEADLESS_MODE) {
             offlineRetryTimer = setTimeout(() => {
               void attachActiveServer();
@@ -566,7 +639,9 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       await pollSummaryNow();
       return { loadedUrl: view.webContents.getURL(), authenticated: false };
     } catch {
-      await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"));
+      await view.webContents.loadFile(path.join(SHELL_DIR, "offline.html"), {
+        query: { locale: currentLocale, theme: getResolvedTheme() },
+      });
       if (!IS_HEADLESS_MODE) {
         offlineRetryTimer = setTimeout(() => {
           void attachActiveServer();
@@ -716,6 +791,7 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   }
 
   if (summary.reachable) {
+    const serverDisplayName = localizeServerDisplayName(server.name, currentLocale);
     if (newlyAddedGates.length > 0 && previousNeedsYou >= 0) {
       const firstGate = newlyAddedGates[0];
       const targetHash =
@@ -723,22 +799,34 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
           ? `#tasks/${encodeURIComponent(firstGate.taskId)}`
           : "#gates";
       dispatchQuietAwareNotification({
-        title: `Looper · ${server.name}`,
+        title: `Looper · ${serverDisplayName}`,
         body:
           newlyAddedGates.length === 1
-            ? `Gate waiting: ${firstGate.taskName} — ${firstGate.topic}`
-            : `${newlyAddedGates.length} new gates waiting for your input (${latestWaitingUserGatesTotal} total).`,
+            ? tx(
+                `待确认门禁：${firstGate.taskName} — ${firstGate.topic}`,
+                `Gate waiting: ${firstGate.taskName} — ${firstGate.topic}`,
+              )
+            : tx(
+                `${newlyAddedGates.length} 个新门禁等待你的输入（共 ${latestWaitingUserGatesTotal} 个）。`,
+                `${newlyAddedGates.length} new gates waiting for your input (${latestWaitingUserGatesTotal} total).`,
+              ),
         eventKind: "gate",
         targetHash,
       });
     } else if (nextNeedsYou > previousNeedsYou) {
       const diff = nextNeedsYou - previousNeedsYou;
       dispatchQuietAwareNotification({
-        title: `Looper · ${server.name}`,
+        title: `Looper · ${serverDisplayName}`,
         body:
           diff === 1
-            ? `1 item needs your attention (${nextNeedsYou} total).`
-            : `${diff} items need your attention (${nextNeedsYou} total).`,
+            ? tx(
+                `有 1 项需要你关注（共 ${nextNeedsYou} 项）。`,
+                `1 item needs your attention (${nextNeedsYou} total).`,
+              )
+            : tx(
+                `有 ${diff} 项需要你关注（共 ${nextNeedsYou} 项）。`,
+                `${diff} items need your attention (${nextNeedsYou} total).`,
+              ),
         eventKind: "attention",
         targetHash: "#work",
       });
@@ -822,7 +910,7 @@ async function openPopOutWindow(options?: {
       x,
       y,
       backgroundColor: getShellBgColor(),
-      title: options?.title?.trim() || `Looper · ${server.name}`,
+      title: options?.title?.trim() || `Looper · ${localizeServerDisplayName(server.name, currentLocale)}`,
       webPreferences: {
         partition: partitionName,
         preload: PRELOAD_WORKSPACE,
@@ -999,7 +1087,7 @@ function openPairDialog(): void {
     minimizable: false,
     maximizable: false,
     backgroundColor: getShellBgColor(),
-    title: "Add or Pair Looper Server",
+    title: tx("添加或配对 Looper 服务器", "Add or Pair Looper Server"),
     webPreferences: {
       preload: PRELOAD_SHELL,
       contextIsolation: true,
@@ -1066,18 +1154,18 @@ async function handleCheckForUpdates(): Promise<void> {
       const notesPreview =
         result.notes.length > 600 ? `${result.notes.slice(0, 600).trimEnd()}…` : result.notes;
       const detailLines = [
-        `当前版本：v${result.currentVersion}`,
-        `最新版本：v${result.latestVersion}`,
+        tx(`当前版本：v${result.currentVersion}`, `Current version: v${result.currentVersion}`),
+        tx(`最新版本：v${result.latestVersion}`, `Latest version: v${result.latestVersion}`),
       ];
       if (notesPreview) {
         detailLines.push("", notesPreview);
       }
       const choice = await showMessageDialog({
         type: "info",
-        title: "发现新版本",
-        message: `Looper v${result.latestVersion} 已发布`,
+        title: tx("发现新版本", "Update Available"),
+        message: tx(`Looper v${result.latestVersion} 已发布`, `Looper v${result.latestVersion} is available`),
         detail: detailLines.join("\n"),
-        buttons: ["前往发布页", "稍后再说"],
+        buttons: [tx("前往发布页", "Open Release Page"), tx("稍后再说", "Later")],
         defaultId: 0,
         cancelId: 1,
       });
@@ -1087,10 +1175,13 @@ async function handleCheckForUpdates(): Promise<void> {
     } else {
       await showMessageDialog({
         type: "info",
-        title: "检查更新",
-        message: "当前已是最新版本",
-        detail: `当前版本：v${result.currentVersion}（最新发布：v${result.latestVersion}）`,
-        buttons: ["好"],
+        title: tx("检查更新", "Check for Updates"),
+        message: tx("当前已是最新版本", "You are up to date"),
+        detail: tx(
+          `当前版本：v${result.currentVersion}（最新发布：v${result.latestVersion}）`,
+          `Current version: v${result.currentVersion} (latest release: v${result.latestVersion})`,
+        ),
+        buttons: [tx("好", "OK")],
         defaultId: 0,
       });
     }
@@ -1098,10 +1189,10 @@ async function handleCheckForUpdates(): Promise<void> {
     const message = err instanceof Error ? err.message : String(err);
     await showMessageDialog({
       type: "warning",
-      title: "检查更新失败",
-      message: "暂时无法获取最新版本信息",
+      title: tx("检查更新失败", "Update Check Failed"),
+      message: tx("暂时无法获取最新版本信息", "Unable to check for the latest release right now"),
       detail: message,
-      buttons: ["好"],
+      buttons: [tx("好", "OK")],
       defaultId: 0,
     });
   } finally {
@@ -1170,6 +1261,12 @@ function executeTrayAction(action: TrayMenuAction): void {
         updateTrayMenu();
       });
       return;
+    case "set-locale":
+      applyDesktopLocale(action.locale, {
+        persistPath: getAppearanceFilePath(),
+        syncWorkspace: true,
+      });
+      return;
     case "check-updates":
       void handleCheckForUpdates();
       return;
@@ -1232,6 +1329,7 @@ function updateTrayMenu(): void {
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
+    locale: currentLocale,
   });
 
   if (currentTrayIconVariant !== presentation.iconVariant) {
@@ -1297,26 +1395,27 @@ function getActiveViewWebContents(): Electron.WebContents | null {
 
 function setupApplicationMenu(): void {
   const isMac = process.platform === "darwin";
+  const isZh = currentLocale === "zh";
   const template: Electron.MenuItemConstructorOptions[] = [
     ...(isMac
       ? [
           {
             label: app.name || "Looper",
             submenu: [
-              { role: "about" as const },
+              { role: "about" as const, ...(isZh ? { label: "关于 Looper" } : {}) },
               { type: "separator" as const },
-              { label: "Check for Updates…", click: () => void handleCheckForUpdates() },
+              { label: tx("检查更新…", "Check for Updates…"), click: () => void handleCheckForUpdates() },
               { type: "separator" as const },
-              { label: "Quick Ask…", accelerator: "Alt+Space", click: () => openQuickAskWindow() },
+              { label: tx("快速提问…", "Quick Ask…"), accelerator: "Alt+Space", click: () => openQuickAskWindow() },
               { type: "separator" as const },
-              { role: "services" as const },
+              { role: "services" as const, ...(isZh ? { label: "服务" } : {}) },
               { type: "separator" as const },
-              { role: "hide" as const },
-              { role: "hideOthers" as const },
-              { role: "unhide" as const },
+              { role: "hide" as const, ...(isZh ? { label: "隐藏 Looper" } : {}) },
+              { role: "hideOthers" as const, ...(isZh ? { label: "隐藏其他" } : {}) },
+              { role: "unhide" as const, ...(isZh ? { label: "全部显示" } : {}) },
               { type: "separator" as const },
               {
-                label: "Quit Looper",
+                label: tx("退出 Looper", "Quit Looper"),
                 accelerator: "CommandOrControl+Q",
                 click: () => {
                   isQuitting = true;
@@ -1328,35 +1427,35 @@ function setupApplicationMenu(): void {
         ]
       : []),
     {
-      label: "Edit",
+      label: tx("编辑", "Edit"),
       submenu: [
-        { role: "undo" },
-        { role: "redo" },
+        { role: "undo", ...(isZh ? { label: "撤销" } : {}) },
+        { role: "redo", ...(isZh ? { label: "重做" } : {}) },
         { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        ...(isMac ? [{ role: "pasteAndMatchStyle" as const }] : []),
-        { role: "delete" },
+        { role: "cut", ...(isZh ? { label: "剪切" } : {}) },
+        { role: "copy", ...(isZh ? { label: "拷贝" } : {}) },
+        { role: "paste", ...(isZh ? { label: "粘贴" } : {}) },
+        ...(isMac ? [{ role: "pasteAndMatchStyle" as const, ...(isZh ? { label: "粘贴并匹配样式" } : {}) }] : []),
+        { role: "delete", ...(isZh ? { label: "删除" } : {}) },
         { type: "separator" },
-        { role: "selectAll" },
+        { role: "selectAll", ...(isZh ? { label: "全选" } : {}) },
       ],
     },
     {
-      label: "View",
+      label: tx("视图", "View"),
       submenu: [
         {
-          label: "Reload",
+          label: tx("重新加载", "Reload"),
           accelerator: "CommandOrControl+R",
           click: () => getActiveViewWebContents()?.reload(),
         },
         {
-          label: "Force Reload",
+          label: tx("强制重新加载", "Force Reload"),
           accelerator: "CommandOrControl+Shift+R",
           click: () => getActiveViewWebContents()?.reloadIgnoringCache(),
         },
         {
-          label: "Toggle Developer Tools",
+          label: tx("切换开发者工具", "Toggle Developer Tools"),
           accelerator: isMac ? "Alt+Command+I" : "Ctrl+Shift+I",
           click: () => {
             const wc = getActiveViewWebContents();
@@ -1368,12 +1467,12 @@ function setupApplicationMenu(): void {
         },
         { type: "separator" },
         {
-          label: "Actual Size",
+          label: tx("实际大小", "Actual Size"),
           accelerator: "CommandOrControl+0",
           click: () => getActiveViewWebContents()?.setZoomLevel(0),
         },
         {
-          label: "Zoom In",
+          label: tx("放大", "Zoom In"),
           accelerator: "CommandOrControl+Plus",
           click: () => {
             const wc = getActiveViewWebContents();
@@ -1381,7 +1480,7 @@ function setupApplicationMenu(): void {
           },
         },
         {
-          label: "Zoom Out",
+          label: tx("缩小", "Zoom Out"),
           accelerator: "CommandOrControl+-",
           click: () => {
             const wc = getActiveViewWebContents();
@@ -1389,29 +1488,39 @@ function setupApplicationMenu(): void {
           },
         },
         { type: "separator" },
-        { role: "togglefullscreen" },
+        {
+          label: "语言 / Language",
+          submenu: buildLanguageSubmenu(),
+        },
+        { type: "separator" },
+        { role: "togglefullscreen", ...(isZh ? { label: "切换全屏" } : {}) },
       ],
     },
     {
-      label: "Window",
+      label: tx("窗口", "Window"),
       submenu: [
         {
-          label: "New Pop-out Window",
+          label: tx("新建独立窗口", "New Pop-out Window"),
           accelerator: "CommandOrControl+Shift+N",
           click: () => {
             void openPopOutWindow();
           },
         },
         {
-          label: "Quick Ask",
+          label: tx("快速提问", "Quick Ask"),
           accelerator: "Alt+Space",
           click: () => openQuickAskWindow(),
         },
         { type: "separator" },
-        { role: "minimize" },
-        ...(isMac ? [{ role: "zoom" as const }] : []),
-        { role: "close" },
-        ...(isMac ? [{ type: "separator" as const }, { role: "front" as const }] : []),
+        { role: "minimize", ...(isZh ? { label: "最小化" } : {}) },
+        ...(isMac ? [{ role: "zoom" as const, ...(isZh ? { label: "缩放" } : {}) }] : []),
+        { role: "close", ...(isZh ? { label: "关闭窗口" } : {}) },
+        ...(isMac
+          ? [
+              { type: "separator" as const },
+              { role: "front" as const, ...(isZh ? { label: "前置全部窗口" } : {}) },
+            ]
+          : []),
       ],
     },
   ];
@@ -1488,7 +1597,7 @@ function registerIpcHandlers(): void {
     const active = getActiveServer();
     const servers = serverStore.list();
     const items: Electron.MenuItemConstructorOptions[] = servers.map((s) => ({
-      label: `${s.name} — ${s.url}`,
+      label: `${localizeServerDisplayName(s.name, currentLocale)} — ${s.url}`,
       type: "radio",
       checked: s.id === active.id,
       click: () => {
@@ -1501,7 +1610,7 @@ function registerIpcHandlers(): void {
       items.push(
         { type: "separator" },
         {
-          label: "Remove Remote Server",
+          label: tx("移除远程服务器", "Remove Remote Server"),
           submenu: removable.map((s) => ({
             label: s.name,
             click: () => {
@@ -1516,7 +1625,7 @@ function registerIpcHandlers(): void {
     }
     items.push(
       { type: "separator" },
-      { label: "+ Add / Pair Remote Server…", click: () => openPairDialog() },
+      { label: tx("+ 添加 / 配对远程服务器…", "+ Add / Pair Remote Server…"), click: () => openPairDialog() },
     );
     Menu.buildFromTemplate(items).popup({ window: mainWindow, x, y });
   });
@@ -1524,12 +1633,26 @@ function registerIpcHandlers(): void {
   ipcMain.handle("looper-shell:open-service-menu", (_event, x: number, y: number) => {
     if (!mainWindow) return;
     const menu = Menu.buildFromTemplate([
-      { label: "Start Local Looper Service", click: () => void runLooperServiceAction("start").then(() => attachActiveServer()) },
-      { label: "Restart Local Looper Service", click: () => void runLooperServiceAction("restart").then(() => attachActiveServer()) },
-      { label: "Open serve.log", click: () => void shell.openPath(resolveServeLogPath(resolveRuntimeRoot())) },
+      {
+        label: tx("启动本地 Looper 服务", "Start Local Looper Service"),
+        click: () => void runLooperServiceAction("start").then(() => attachActiveServer()),
+      },
+      {
+        label: tx("重启本地 Looper 服务", "Restart Local Looper Service"),
+        click: () => void runLooperServiceAction("restart").then(() => attachActiveServer()),
+      },
+      {
+        label: tx("打开 serve.log", "Open serve.log"),
+        click: () => void shell.openPath(resolveServeLogPath(resolveRuntimeRoot())),
+      },
       { type: "separator" },
-      { label: "Refresh Status Now", click: () => void pollSummaryNow() },
-      { label: "Re-authenticate Local Session", click: () => void attachActiveServer() },
+      { label: tx("立即刷新状态", "Refresh Status Now"), click: () => void pollSummaryNow() },
+      { label: tx("重新认证本地会话", "Re-authenticate Local Session"), click: () => void attachActiveServer() },
+      { type: "separator" },
+      {
+        label: "语言 / Language",
+        submenu: buildLanguageSubmenu(),
+      },
     ]);
     menu.popup({ window: mainWindow, x, y });
   });
@@ -1760,7 +1883,16 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("looper-desktop:set-theme", (_event, pref: ThemePreference) => {
     if (pref === "dark" || pref === "light" || pref === "system") {
-      applyNativeTheme(pref, path.join(app.getPath("userData"), "appearance.json"));
+      applyNativeTheme(pref, getAppearanceFilePath());
+    }
+  });
+
+  ipcMain.handle("looper-desktop:set-locale", (_event, next: DesktopLocale) => {
+    if (next === "zh" || next === "en") {
+      applyDesktopLocale(next, {
+        persistPath: getAppearanceFilePath(),
+        syncWorkspace: true,
+      });
     }
   });
 
@@ -1990,10 +2122,15 @@ app.whenReady().then(async () => {
   }
 
   const localUrl = discoverLocalServerUrl(resolveRuntimeRoot());
-  const appearancePath = path.join(app.getPath("userData"), "appearance.json");
+  const appearancePath = getAppearanceFilePath();
   if (!IS_HEADLESS_MODE) {
-    themePreference = loadThemePreference(appearancePath);
+    const appearance = loadAppearanceConfig(appearancePath);
+    themePreference = appearance.themePreference;
     nativeTheme.themeSource = themePreference;
+    persistedLocale = appearance.locale;
+    currentLocale = appearance.locale ?? resolveDefaultDesktopLocale(app.getLocale());
+  } else {
+    currentLocale = resolveDefaultDesktopLocale(app.getLocale());
   }
   nativeTheme.on("updated", () => {
     if (themePreference === "system") {

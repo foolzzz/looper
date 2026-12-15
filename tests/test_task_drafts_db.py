@@ -416,8 +416,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.clear_cooldown",
         "provider_pool.oauth_start", "provider_pool.oauth_poll",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
-        # Operator session forking: operator-only message snapshot copy; no Manager tool.
-        "operator_chat.fork_session",
+        "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
+        # Operator session forking and session rename/archive prefs: operator-only; no Manager tool.
+        "operator_chat.fork_session", "operator_chat.update_session",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
         "tasks.diff",
         # Declarative worktree lifecycle hooks & pluggable remote env provider (Phase E5): operator-only, no Manager tool.
@@ -440,6 +441,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.trust_set", "digital_employees.trust_record_outcome",
         "digital_employees.role_templates_list", "digital_employees.apply_role_template",
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
+        "digital_employees.consolidate_managers",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
@@ -453,11 +455,16 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
         "ledger_heartbeat.run", "ledger_heartbeat.history",
         "learning_proposals.rule_of_three",
-        # Task multimodal workspace attachments: operator-only; no Manager tool.
+        # Task multimodal workspace attachments & non-active task archival: operator-only; no Manager tool.
         "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
+        "tasks.archive", "tasks.unarchive", "tasks.archived_list",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
-        "quick_squad.presets_delete", "tasks.room_post"}
+        "quick_squad.presets_delete", "tasks.room_post",
+        # Multi-Model Brainstorm Room: operator-only blind proposals, critique, synthesis & exports; no Manager tool.
+        "brainstorm.list", "brainstorm.get", "brainstorm.create",
+        "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
+        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

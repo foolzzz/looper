@@ -5,11 +5,14 @@ export type Locale = "zh" | "en";
 export const LOCALE_STORAGE_KEY = "looper.locale";
 export const LOCALE_EVENT = "looper:locale-change";
 
-function isLocale(value: string | null | undefined): value is Locale {
+function isLocale(value: unknown): value is Locale {
   return value === "zh" || value === "en";
 }
 
 export function getStoredLocale(): Locale | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
   try {
     const raw = window.localStorage.getItem(LOCALE_STORAGE_KEY);
     return isLocale(raw) ? raw : null;
@@ -23,27 +26,44 @@ export function isExplicitEnglish(): boolean {
 }
 
 export function resolveLocale(stored: Locale | null = getStoredLocale()): Locale {
-  if (isLocale(stored)) return stored;
-  if (typeof navigator !== "undefined" && typeof navigator.language === "string") {
-    return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+  if (stored === "zh" || stored === "en") {
+    return stored;
   }
-  return "zh";
+  if (
+    typeof navigator !== "undefined" &&
+    typeof navigator.language === "string" &&
+    navigator.language.toLowerCase().startsWith("zh")
+  ) {
+    return "zh";
+  }
+  return "en";
 }
 
-export function applyLocale(locale: Locale): Locale {
+export function applyLocale(next: Locale): Locale {
   try {
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, next);
+    }
   } catch {
     // Storage unavailable (private mode / sandbox): still apply for this session.
   }
   if (typeof document !== "undefined") {
-    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
-    document.documentElement.dataset.locale = locale;
+    document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+    document.documentElement.dataset.locale = next;
   }
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(LOCALE_EVENT, { detail: { locale } }));
+    try {
+      void (
+        window as unknown as {
+          looperDesktop?: { setLocale?: (locale: Locale) => unknown };
+        }
+      ).looperDesktop?.setLocale?.(next);
+    } catch {
+      // Ignore bridge failures outside desktop environments.
+    }
+    window.dispatchEvent(new CustomEvent(LOCALE_EVENT, { detail: { locale: next } }));
   }
-  return locale;
+  return next;
 }
 
 export function txStatic(zh: string, en: string, locale: Locale = resolveLocale()): string {
@@ -53,6 +73,7 @@ export function txStatic(zh: string, en: string, locale: Locale = resolveLocale(
 export function useLocale(): {
   locale: Locale;
   storedLocale: Locale | null;
+  isZh: boolean;
   setLocale: (next: Locale) => void;
   tx: (zh: string, en: string) => string;
 } {
@@ -60,8 +81,17 @@ export function useLocale(): {
   const locale = resolveLocale(storedLocale);
 
   useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+    }
+  }, [locale]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
     const onLocaleEvent = (event: Event) => {
-      const detail = (event as CustomEvent<{ locale?: Locale }>).detail;
+      const detail = (event as CustomEvent<{ locale?: unknown }>).detail;
       if (isLocale(detail?.locale)) {
         setStoredLocale(detail.locale);
       } else {
@@ -82,13 +112,22 @@ export function useLocale(): {
   }, []);
 
   const setLocale = useCallback((next: Locale) => {
-    applyLocale(next);
     setStoredLocale(next);
+    applyLocale(next);
   }, []);
 
-  const tx = useCallback((zh: string, en: string) => (locale === "zh" ? zh : en), [locale]);
+  const tx = useCallback(
+    (zh: string, en: string) => (locale === "zh" ? zh : en),
+    [locale],
+  );
 
-  return { locale, storedLocale, setLocale, tx };
+  return {
+    locale,
+    storedLocale,
+    isZh: locale === "zh",
+    setLocale,
+    tx,
+  };
 }
 
 /**
@@ -99,11 +138,12 @@ export function useLocale(): {
 export function useWorkLocale(): {
   locale: Locale;
   explicitLocale: Locale | null;
+  isZh: boolean;
   setLocale: (next: Locale) => void;
   tx: (zh: string, en: string) => string;
 } {
   const { storedLocale, setLocale } = useLocale();
   const locale: Locale = storedLocale === "en" ? "en" : "zh";
   const tx = useCallback((zh: string, en: string) => (locale === "zh" ? zh : en), [locale]);
-  return { locale, explicitLocale: storedLocale, setLocale, tx };
+  return { locale, explicitLocale: storedLocale, isZh: locale === "zh", setLocale, tx };
 }

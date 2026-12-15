@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatSettingsSection } from "@/components/chat-settings";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -12,8 +13,8 @@ const SUMMARY = {
   oldest_pending_seconds: null, failing: false,
 };
 
-const ROUTING_NOTICE = "这些机器人的私聊暂时留在主会话里，直到你在 Settings → Channels 填上『我的 ID』";
-const LEDGER_NOTICE = "这些机器人的私聊里，你做的决定会记成转述，直到你在 Settings → Channels 填上『我的 ID』";
+const ROUTING_NOTICE = "Direct chats with these bots stay in the main session until you set \"My ID\" in Settings → Channels";
+const LEDGER_NOTICE = "In direct chats with these bots, your decisions are recorded as relayed until you set \"My ID\" in Settings → Channels";
 const RESTRICTED_WARNING = {
   reason: "restricted_sessions_unsupported",
   message: "Restricted sessions can occur now, but this runtime does not declare the platform-tools launch mode.",
@@ -184,6 +185,7 @@ describe("Chat settings", () => {
   });
 
   afterEach(() => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     act(() => root.unmount());
     container.remove();
     vi.unstubAllGlobals();
@@ -200,7 +202,7 @@ describe("Chat settings", () => {
     await act(async () => (container.querySelector("input[id$='-stop']") as HTMLInputElement).click());
     expect(puts).toEqual([{ stop_enabled: true }]);
     expect(box.checked).toBe(true);
-    await act(async () => (container.querySelector("input[aria-label='每轮上下文']") as HTMLInputElement).click());
+    await act(async () => (container.querySelector("input[aria-label='Per-turn context']") as HTMLInputElement).click());
     expect(puts).toEqual([{ stop_enabled: true }, { turn_context_enabled: true }]);
     expect(box.checked).toBe(true);
     expect(metricsPuts).toEqual([{ enabled: true }]);
@@ -209,6 +211,8 @@ describe("Chat settings", () => {
   it("names the metrics switch the way the dashboard's off line points to it", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const box = container.querySelector("input[id$='-metrics']") as HTMLInputElement;
+    expect(box.closest("label")!.textContent).toBe("Record Manager experience metrics");
+    await act(async () => { applyLocale("zh"); });
     expect(box.closest("label")!.textContent).toBe("记录管家体验指标");
   });
 
@@ -241,7 +245,7 @@ describe("Chat settings", () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const box = container.querySelector("input[id$=-outbound]") as HTMLInputElement;
     expect(box.checked).toBe(false);
-    expect(container.textContent).toContain("出站统一限流和重试（飞书、Telegram）");
+    expect(container.textContent).toContain("Unified outbound rate limiting and retries (Lark, Telegram)");
     await act(async () => box.click());
     expect(puts).toEqual([{ operation: "outbound_gateway.update", outbound_enabled: true }]);
     expect(stored).not.toHaveProperty("outbound_enabled");
@@ -272,11 +276,11 @@ describe("Chat settings", () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const gateway = container.querySelector("input[id$=-outbound]") as HTMLInputElement;
     const metricsBox = container.querySelector("input[id$=-metrics]") as HTMLInputElement;
-    const contextBox = container.querySelector("input[aria-label='每轮上下文']") as HTMLInputElement;
+    const contextBox = container.querySelector("input[aria-label='Per-turn context']") as HTMLInputElement;
     await act(async () => metricsBox.click());
     await act(async () => contextBox.click());
     await act(async () => gateway.click());
-    const language = container.querySelector("select[aria-label='回复语言']") as HTMLSelectElement;
+    const language = container.querySelector("select[aria-label='Reply language']") as HTMLSelectElement;
     await act(async () => {
       language.value = "en";
       language.dispatchEvent(new Event("change", { bubbles: true }));
@@ -299,17 +303,17 @@ describe("Chat settings", () => {
     outboundError = true;
     await act(async () => root.render(<ChatSettingsSection />));
     const metricsBox = container.querySelector("input[id$=-metrics]") as HTMLInputElement;
-    const contextBox = container.querySelector("input[aria-label='每轮上下文']") as HTMLInputElement;
+    const contextBox = container.querySelector("input[aria-label='Per-turn context']") as HTMLInputElement;
     await act(async () => metricsBox.click());
     await act(async () => contextBox.click());
-    const zone = container.querySelector("input[aria-label='时区']") as HTMLInputElement;
+    const zone = container.querySelector("input[aria-label='Time zone']") as HTMLInputElement;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(zone, "Asia/Shanghai");
       zone.dispatchEvent(new Event("input", { bubbles: true }));
     });
     const before = vi.mocked(fetch).mock.calls.length;
     outboundError = false;
-    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "重试出站设置")!;
+    const retry = [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry outbound settings")!;
     await act(async () => retry.click());
     expect(vi.mocked(fetch).mock.calls.slice(before).map(([url]) => String(url)))
       .toEqual(["/api/v1/outbound_gateway/get"]);
@@ -351,26 +355,31 @@ describe("Chat settings", () => {
   it("says the ledger, metrics and turn context ship on", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
     const text = container.textContent ?? "";
-    expect(text).toContain("默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。");
-    expect(text).toContain("默认打开。没有存过这一项时是开的。每轮记下回执");
-    expect(text).toContain("默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。");
-    expect(text).not.toContain("每轮上下文功能接入后");
-    expect(text).not.toContain("默认关闭。打开后开始登记");
+    expect(text).toContain("On by default when unset. Turning it off stops recording new entries");
+    expect(text).toContain("On by default when unset. Records ack latency");
+    expect(text).toContain("On by default. Attaches local time, speaker, and reply language");
+    await act(async () => { applyLocale("zh"); });
+    const zhText = container.textContent ?? "";
+    expect(zhText).toContain("默认打开。没有存过这一项时是开的；关掉后不再登记新的，已经记下的还在。显式关掉的安装升级后仍是关。");
+    expect(zhText).toContain("默认打开。没有存过这一项时是开的。每轮记下回执");
+    expect(zhText).toContain("默认打开。每条用户消息带上本地时间、说话人和回复语言。关掉后模型看不到这段，但代码仍按说话人拒绝非操作者的高风险确认。显式关掉的安装升级后仍是关。");
+    expect(zhText).not.toContain("每轮上下文功能接入后");
+    expect(zhText).not.toContain("默认关闭。打开后开始登记");
   });
 
   it("enables turn context alone and lists bots that cannot identify the operator", async () => {
     context.missing_operator_ids = [{ channel_id: "channel-example", name: "Example bot", channel_type: "lark" }];
     await act(async () => root.render(<ChatSettingsSection />));
-    const box = container.querySelector("input[aria-label='每轮上下文']") as HTMLInputElement;
+    const box = container.querySelector("input[aria-label='Per-turn context']") as HTMLInputElement;
     expect(box.checked).toBe(false);
     await act(async () => box.click());
     expect(puts).toEqual([{ turn_context_enabled: true }]);
     expect(container.textContent).toContain("Example bot");
-    expect(container.textContent).toContain("需要操作者授权的动作会被拒绝");
+    expect(container.textContent).toContain("actions requiring operator approval will be rejected");
     const ledger = container.querySelector("input[aria-describedby$='-ledger-help']") as HTMLInputElement;
     await act(async () => ledger.click());
     expect(box.checked).toBe(true);
-    const language = container.querySelector("select[aria-label='回复语言']") as HTMLSelectElement;
+    const language = container.querySelector("select[aria-label='Reply language']") as HTMLSelectElement;
     await act(async () => {
       language.value = "en";
       language.dispatchEvent(new Event("change", { bubbles: true }));
@@ -383,7 +392,7 @@ describe("Chat settings", () => {
 
   it("saves the time zone, clears it to the server default, and saves the reply language alone", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
-    const zone = container.querySelector("input[aria-label='时区']") as HTMLInputElement;
+    const zone = container.querySelector("input[aria-label='Time zone']") as HTMLInputElement;
     expect(zone.placeholder).toBe("America/Los_Angeles");
     const setInput = (value: string) => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(zone, value);
@@ -395,7 +404,7 @@ describe("Chat settings", () => {
     await act(async () => setInput(""));
     await act(async () => (container.querySelector("button[type=submit]") as HTMLButtonElement).click());
     expect(puts.at(-1)).toEqual({ timezone: null });
-    const language = container.querySelector("select[aria-label='回复语言']") as HTMLSelectElement;
+    const language = container.querySelector("select[aria-label='Reply language']") as HTMLSelectElement;
     await act(async () => {
       language.value = "en";
       language.dispatchEvent(new Event("change", { bubbles: true }));
@@ -432,7 +441,7 @@ describe("Chat settings", () => {
   it("saves turn context independently while keeping the ledger enabled", async () => {
     stored.ledger_enabled = true;
     await act(async () => root.render(<ChatSettingsSection />));
-    const context = container.querySelector("input[aria-label='每轮上下文']") as HTMLInputElement;
+    const context = container.querySelector("input[aria-label='Per-turn context']") as HTMLInputElement;
     await act(async () => context.click());
     expect(puts).toEqual([{ turn_context_enabled: true }]);
     expect((container.querySelector("input[aria-describedby$='-ledger-help']") as HTMLInputElement).checked).toBe(true);
@@ -459,26 +468,25 @@ describe("Chat settings", () => {
 
   it("counts a persona as it is typed, saves it, and shows a refusal", async () => {
     await act(async () => root.render(<ChatSettingsSection />));
-    const name = container.querySelector('input[placeholder="管家"]') as HTMLInputElement;
-    expect(container.textContent).toContain("管家人格");
-    expect(container.textContent).toContain("合计 0/600");
-    expect(container.textContent).toContain("设置默认管家的称呼、语气与备注；保存后会随对话上下文生效");
-    expect(container.textContent).not.toContain("目前尚未用于提示词");
+    const name = container.querySelector('input[placeholder="Manager"]') as HTMLInputElement;
+    expect(container.textContent).toContain("Manager persona");
+    expect(container.textContent).toContain("Total 0/600");
+    expect(container.textContent).toContain("Set the default Manager's name, how it addresses you, tone, and notes.");
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "管家");
       name.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(container.textContent).toContain("2/20");
-    expect(container.textContent).toContain("合计 2/600");
+    expect(container.textContent).toContain("Total 2/600");
     const save = [...container.querySelectorAll("button")].find((button) =>
-      button.type === "button" && button.textContent === "保存")!;
+      button.type === "button" && button.textContent === "Save")!;
     await act(async () => save.click());
     expect(personaPuts).toEqual([{ name: "管家", address: "", tone: "", notes: "" }]);
 
     refusePersona = "manager.persona is 601 characters; the limit is 600";
     await act(async () => save.click());
     expect(container.textContent).toContain("manager.persona is 601 characters; the limit is 600");
-    expect((container.querySelector('input[placeholder="管家"]') as HTMLInputElement).value).toBe("管家");
+    expect((container.querySelector('input[placeholder="Manager"]') as HTMLInputElement).value).toBe("管家");
   });
 
   it("turns session routing on, names the bots whose direct chats stay in the main session", async () => {
@@ -535,7 +543,7 @@ describe("Chat settings", () => {
     for (const bad of ["0", "17", "1.5", ""]) {
       await type(bad);
       await act(async () => button("Save").click());
-      expect(container.querySelector("[role=alert]")?.textContent).toContain("1 到 16");
+      expect(container.querySelector("[role=alert]")?.textContent).toContain("1 to 16");
     }
     expect(puts).toEqual([]);
     await type("5");
@@ -604,5 +612,33 @@ describe("Chat settings", () => {
     expect(midTurnInput).toBe(true);
     expect(select().value).toBe("all");
     expect(container.querySelector("[role=alert]")?.textContent).toContain("input save failed");
+  });
+
+  it("renders all sections consistently in zh and switches live between zh and en", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+    await act(async () => root.render(<ChatSettingsSection />));
+    const zh = container.textContent ?? "";
+    expect(zh).toContain("允许停止回复");
+    expect(zh).toContain("任务结束时的通知方式");
+    expect(zh).toContain("最近 24 小时：");
+    expect(zh).toContain("账本：登记等你确认的事、决定和谁在做什么");
+    expect(zh).toContain("分会话：群和其他人的私聊各用一个会话");
+    expect(zh).toContain("记录管家体验指标");
+    expect(zh).toContain("每轮上下文");
+    expect(zh).toContain("时区");
+    expect(zh).toContain("回复语言");
+    expect(zh).toContain("出站统一限流和重试（飞书、Telegram）");
+    expect(zh).toContain("回复中途输入");
+    expect(zh).toContain("管家人格");
+    expect(zh).toContain("合计 0/600");
+
+    await act(async () => { applyLocale("en"); });
+    const en = container.textContent ?? "";
+    expect(en).toContain("Allow stopping a reply");
+    expect(en).toContain("When a task ends");
+    expect(en).toContain("Last 24 hours:");
+    expect(en).toContain("Mid-turn input");
+    expect(en).toContain("Manager persona");
+    expect(en).toContain("Total 0/600");
   });
 });
