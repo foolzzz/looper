@@ -58,11 +58,12 @@ import { MessageStreamPage } from "@/pages/message-stream";
 import { MemoryPage } from "@/pages/memory";
 import { IntentsPage } from "@/pages/intents";
 import {
-  archiveTask, awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
+  archiveManagerSession, archiveTask, awaitingTaskWorkspace, fitWorkColumns, isArchivableTaskStatus, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
   workProjectSub, workSelection, workStatusLabel, workStorage, workSubFromHash, workTaskSub, workViewSub,
   type WorkEmbeddedViewPage,
 } from "@/lib/work";
+import { useWorkLocale } from "@/lib/i18n";
 import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { isGateShown } from "@/lib/gates";
 import { useFullScreen } from "@/lib/full-screen";
@@ -76,17 +77,17 @@ const ICON_BTN = "flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 
 const ICON_BTN_ACTIVE = "bg-accent text-foreground";
 const MARK_SEEN_GAP_MS = 5000;
 const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
-const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, string> = {
-  tasks: "任务",
-  ledger: "账本",
-  schedules: "定时任务",
-  gates: "审批关卡",
-  history: "执行历史",
-  settings: "系统设置",
-  dashboard: "概览",
-  messages: "消息流",
-  memory: "记忆",
-  intents: "意图",
+const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, { zh: string; en: string }> = {
+  tasks: { zh: "任务", en: "Tasks" },
+  ledger: { zh: "账本", en: "Ledger" },
+  schedules: { zh: "定时任务", en: "Schedules" },
+  gates: { zh: "审批关卡", en: "User Gates" },
+  history: { zh: "执行历史", en: "History" },
+  settings: { zh: "系统设置", en: "Settings" },
+  dashboard: { zh: "概览", en: "Overview" },
+  messages: { zh: "消息流", en: "Messages" },
+  memory: { zh: "记忆", en: "Memory" },
+  intents: { zh: "意图", en: "Intents" },
 };
 
 function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
@@ -144,14 +145,15 @@ function useMedia(query: string): boolean {
 }
 
 function WorkFullScreenButton({ full, onToggle }: { full: boolean; onToggle: () => void }) {
+  const { tx } = useWorkLocale();
   return (
     <button
       type="button"
       onClick={onToggle}
       // Keep textarea focus and active IME composition undisturbed when toggled with a pointer.
       onMouseDown={(event) => event.preventDefault()}
-      aria-label={full ? "退出全屏" : "全屏显示对话"}
-      title={full ? "退出全屏 (Esc)" : "全屏显示对话"}
+      aria-label={full ? tx("退出全屏", "Exit full screen") : tx("全屏显示对话", "Full screen conversation")}
+      title={full ? tx("退出全屏 (Esc)", "Exit full screen (Esc)") : tx("全屏显示对话", "Full screen conversation")}
       aria-pressed={full}
       className={cn(ICON_BTN, full && ICON_BTN_ACTIVE)}
     >
@@ -257,13 +259,14 @@ function WorkPageContent({
   onFullScreenChange?: (full: boolean) => void;
   commandPaletteManaged: boolean;
 }) {
+  const { locale, tx } = useWorkLocale();
   const conversations = useWorkConversationStore();
   const { projects } = useProjects();
   const projectMentions = (projects ?? []).map((p) => ({
     id: `project:${p.project_id}`,
     label: p.name,
     insertText: `@${p.name}`,
-    description: p.work_dir || "项目",
+    description: p.work_dir || tx("项目", "Project"),
   }));
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
   const [retry, setRetry] = useState(0);
@@ -279,11 +282,14 @@ function WorkPageContent({
   const [sessionRefreshToken, setSessionRefreshToken] = useState(0);
   const [taskRefreshToken, setTaskRefreshToken] = useState(0);
   const [draftActionBusy, setDraftActionBusy] = useState<"archive" | "delete" | null>(null);
+  const [confirmingHeaderDelete, setConfirmingHeaderDelete] = useState(false);
   const [draftActionError, setDraftActionError] = useState<string | null>(null);
   const [managerRoster, setManagerRoster] = useState<ManagerRosterItem[]>([]);
   const [activeSessions, setActiveSessions] = useState<UnifiedManagerSession[]>([]);
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
+  const [archivingSession, setArchivingSession] = useState(false);
+  const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
   const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | WorkSplitInspectorTab>("conversation");
   const [splitOpen, setSplitOpen] = useState(false);
@@ -408,6 +414,7 @@ function WorkPageContent({
     setControlBusy(false);
     setDraftSaving(false);
     setDraftActionBusy(null);
+    setConfirmingHeaderDelete(false);
     setDraftActionError(null);
     setTaskCenterTab("conversation");
     const persisted = readWorkSplitState(taskId);
@@ -441,7 +448,8 @@ function WorkPageContent({
       const gate = selected.gates?.find(gate => gate.step === gateTarget.step);
       const located = gate && isGateShown(gate) && conversation.current && openWorkGate(gateTarget.step, conversation.current);
       setGateError(located ? "" : gate && !isGateShown(gate)
-        ? "此状态没有对话卡片，无法定位" : "关卡已更新，请刷新");
+        ? tx("此状态没有对话卡片，无法定位", "No conversation card for this gate state")
+        : tx("关卡已更新，请刷新", "Gate has changed; please refresh"));
       if (!located && !threeColumns) panelOpener.current?.focus();
     }
     setGateTarget(null);
@@ -483,7 +491,7 @@ function WorkPageContent({
     const token = takeDetailEpoch(detailEpoch.current, id);
     const task = await (signal ? fetchTaskDetail(id, signal) : fetchTaskDetail(id));
     if (signal?.aborted || !pageLive.current || selectionRef.current !== id || detailEpochOf(detailEpoch.current, id) !== token) return;
-    if (task.task_id !== id) throw new Error("任务详情与当前任务不匹配，请刷新");
+    if (task.task_id !== id) throw new Error(tx("任务详情与当前任务不匹配，请刷新", "Task details do not match current task; please refresh"));
     conversations.cache(workConversationKey({ kind: "planner", taskId: id }), { task });
     setDetail(current => (
       current.id === id && detailEpochOf(detailEpoch.current, id) === token ? { id, task } : current
@@ -499,7 +507,7 @@ function WorkPageContent({
       try {
         const task = await fetchTaskDetail(taskId, signal);
         if (signal.aborted || detailEpochOf(detailEpoch.current, taskId) !== revision) return;
-        if (task.task_id !== taskId) throw new Error("任务详情与当前任务不匹配，请刷新");
+        if (task.task_id !== taskId) throw new Error(tx("任务详情与当前任务不匹配，请刷新", "Task details do not match current task; please refresh"));
         conversations.cache(cacheKey, { task });
         setDetail(current => (
           current.id === taskId && detailEpochOf(detailEpoch.current, taskId) === revision ? { id: taskId, task } : current
@@ -523,7 +531,7 @@ function WorkPageContent({
       callV1<{ activity: { seq: number }[] }>("/api/v1/tasks/activity", { task_id: taskId, limit: 1 }, { signal: ctrl.signal }),
     ]).then(([task, activity]) => {
       if (ctrl.signal.aborted) return;
-      if (task.task_id !== taskId) throw new Error("任务详情与当前任务不匹配，请刷新");
+      if (task.task_id !== taskId) throw new Error(tx("任务详情与当前任务不匹配，请刷新", "Task details do not match current task; please refresh"));
       if ("status" in activity) throw new Error("Task activity is unavailable");
       const seq = Math.max(0, ...activity.activity.map(event => event.seq));
       rememberSeen(taskId, seq);
@@ -720,6 +728,7 @@ function WorkPageContent({
   const handleRestoreHeaderSession = useCallback(async (sid: string) => {
     if (restoringSession) return;
     setRestoringSession(true);
+    setSessionActionError(null);
     try {
       const ok = await restoreOperatorSession(sid);
       if (ok) bumpSessions();
@@ -727,6 +736,26 @@ function WorkPageContent({
       setRestoringSession(false);
     }
   }, [restoringSession, bumpSessions]);
+  const handleArchiveHeaderSession = useCallback(async (sid: string) => {
+    if (archivingSession || !sid) return;
+    setArchivingSession(true);
+    setSessionActionError(null);
+    try {
+      await archiveManagerSession(sid, activeManagerId);
+      bumpSessions();
+      const nextActive = activeSessions.find((s) => s.sessionId !== sid && s.state !== "archived");
+      if (nextActive) {
+        openManagerSession(activeManagerId, nextActive.sessionId);
+      } else {
+        workStorage.clearManagerSession(activeManagerId);
+        openManager("manager");
+      }
+    } catch (err) {
+      setSessionActionError(errorText(err));
+    } finally {
+      setArchivingSession(false);
+    }
+  }, [archivingSession, activeManagerId, activeSessions, bumpSessions, openManagerSession, openManager]);
   const handleForkManagerMessage = useCallback(async (message: WorkPaneMessage, sessionId: string) => {
     if (forkingSession || !sessionId) return;
     setForkingSession(true);
@@ -864,9 +893,13 @@ function WorkPageContent({
   };
   const activeManagerInfo = managerRoster.find((m) => m.id === activeManagerId);
   const activeManagerLabel = activeManagerId === "manager"
-    ? digitalEmployeeDisplayName(activeManagerInfo?.name)
+    ? (locale === "en" && (!activeManagerInfo?.name?.trim() || activeManagerInfo.name.trim() === "管家" || activeManagerInfo.name.trim().toLowerCase() === "manager")
+      ? "Digital Employee"
+      : digitalEmployeeDisplayName(activeManagerInfo?.name))
     : (activeManagerInfo?.name || activeManagerId);
   const currentSessionMeta = activeSessions.find((s) => s.sessionId === activeManagerSessionId);
+  const currentManagerSessionId = activeManagerSessionId || currentSessionMeta?.sessionId || "";
+  const canArchiveCurrentSession = Boolean(currentManagerSessionId && currentSessionMeta?.state !== "archived");
   const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
   const plannerAgent = taskAgents.find((t) => t.kind === "planner");
   const selectedStepAgent = selectedTaskAgentId ? stepAgents.find((t) => t.id === selectedTaskAgentId) : undefined;
@@ -901,7 +934,7 @@ function WorkPageContent({
     const index = visible.lastIndexOf(which);
     return index === visible.length - 1 ? 50 : 40;
   };
-  const heading = selected ? taskTitle(selected.title, selected.created_at, selected.task_id) : "";
+  const heading = selected ? taskTitle(selected.title, selected.created_at, selected.task_id, locale) : "";
   const listButton = !isFull ? (
     !listInFlow ? (
       <button
@@ -909,8 +942,8 @@ function WorkPageContent({
         type="button"
         aria-haspopup="dialog"
         aria-expanded={listOpen}
-        aria-label="打开任务列表"
-        title="任务列表"
+        aria-label={tx("打开任务列表", "Open task list")}
+        title={tx("任务列表", "Task list")}
         onClick={() => openDrawer("list")}
         className={ICON_BTN}
       >
@@ -920,8 +953,8 @@ function WorkPageContent({
       <button
         type="button"
         onClick={() => collapseLeft(false)}
-        aria-label="展开左栏"
-        title="展开左栏 (⌘\)"
+        aria-label={tx("展开左栏", "Expand left pane")}
+        title={tx("展开左栏 (⌘\\)", "Expand left pane (⌘\\)")}
         aria-pressed={false}
         className={ICON_BTN}
       >
@@ -948,13 +981,13 @@ function WorkPageContent({
   const profileSnapshot = loadTaskProfile && profileState?.taskId === taskId ? profileState.snapshot : null;
   const rereadTaskProfile = useCallback(async () => {
     const view = await getTaskManagerProfile(taskId);
-    if (!view) throw new Error("数字员工模型读取失败");
+    if (!view) throw new Error(tx("数字员工模型读取失败", "Failed to load execution model"));
     const next = profileSnapshotFrom(view);
     if (pageLive.current && selectionRef.current === taskId) {
       setProfileState({ taskId, snapshot: next });
     }
     return next;
-  }, [taskId]);
+  }, [taskId, tx]);
 
   const appendToTaskComposer = useCallback((snippet: string) => {
     if (!taskId || !snippet.trim()) return;
@@ -1008,13 +1041,13 @@ function WorkPageContent({
   const detailBody = selected ? (() => {
     const steps = selected.steps ?? [];
     const verifiedSteps = steps.filter((s) => s.status === "verified").length;
-    const stepsSummary = steps.length > 0 ? `${verifiedSteps}/${steps.length}` : "0 步";
+    const stepsSummary = steps.length > 0 ? `${verifiedSteps}/${steps.length}` : tx("0 步", "0 steps");
     const gates = selected.gates ?? [];
     const openGatesCount = gates.filter((g) => g.state === "open" || g.state === "discussing").length;
-    const gatesSummary = openGatesCount > 0 ? `${openGatesCount} 待处理` : `${gates.length} 个`;
+    const gatesSummary = openGatesCount > 0 ? tx(`${openGatesCount} 待处理`, `${openGatesCount} open`) : tx(`${gates.length} 个`, `${gates.length}`);
     const reqVersions = selected.requirement_versions ?? [];
     const reqVersion = reqVersions.length > 0 ? Math.max(...reqVersions.map((v) => v.version)) : (selected.requirement ? 1 : null);
-    const reqSummary = reqVersion !== null ? `v${reqVersion}` : "未填写";
+    const reqSummary = reqVersion !== null ? `v${reqVersion}` : tx("未填写", "Empty");
     const modelSummary = profileSnapshot?.effective?.model || profileSnapshot?.effective?.name || null;
     const costSummary = selected.cost && selected.cost.runs > 0 && Number.isFinite(selected.cost.cost_usd)
       ? formatUsd(selected.cost.cost_usd)
@@ -1024,7 +1057,7 @@ function WorkPageContent({
       <div className="divide-y divide-border/60">
         <WorkCollapsibleSection
           id="detail-steps"
-          title="执行步骤"
+          title={tx("执行步骤", "Steps")}
           summary={stepsSummary}
           defaultOpen={isActiveTask(selected) || steps.length > 0}
           className="border-b-0"
@@ -1034,7 +1067,7 @@ function WorkPageContent({
 
         <WorkCollapsibleSection
           id="detail-gates"
-          title="审批关卡"
+          title={tx("审批关卡", "User Gates")}
           summary={gatesSummary}
           defaultOpen={openGatesCount > 0}
           className="border-b-0"
@@ -1045,8 +1078,8 @@ function WorkPageContent({
         {!draftControls && (
           <WorkCollapsibleSection
             id="detail-controls"
-            title="控制操作"
-            summary={workStatusLabel(selected.status)}
+            title={tx("控制操作", "Controls")}
+            summary={workStatusLabel(selected.status, locale)}
             defaultOpen={false}
             className="border-b-0"
           >
@@ -1060,7 +1093,7 @@ function WorkPageContent({
 
         <WorkCollapsibleSection
           id="detail-requirement"
-          title="需求说明"
+          title={tx("需求说明", "Requirement")}
           summary={reqSummary}
           defaultOpen={false}
           className="border-b-0"
@@ -1071,7 +1104,7 @@ function WorkPageContent({
         {profileSnapshot && (
           <WorkCollapsibleSection
             id="detail-model"
-            title="执行模型"
+            title={tx("执行模型", "Execution model")}
             summary={modelSummary}
             defaultOpen={false}
             className="border-b-0"
@@ -1088,8 +1121,8 @@ function WorkPageContent({
         {selected.project_id && (
           <WorkCollapsibleSection
             id="detail-sandbox"
-            title="沙盒环境"
-            summary="网络白名单"
+            title={tx("沙盒环境", "Sandbox")}
+            summary={tx("网络白名单", "Network allowlist")}
             defaultOpen={false}
             className="border-b-0"
           >
@@ -1099,8 +1132,8 @@ function WorkPageContent({
 
         <WorkCollapsibleSection
           id="detail-changes"
-          title="文件改动"
-          summary={isUnstartedTask(selected.status) ? "未开始" : undefined}
+          title={tx("文件改动", "Changed files")}
+          summary={isUnstartedTask(selected.status) ? tx("未开始", "Not started") : undefined}
           defaultOpen={false}
           className="border-b-0"
         >
@@ -1125,7 +1158,7 @@ function WorkPageContent({
 
         <WorkCollapsibleSection
           id="detail-cost"
-          title="花费统计"
+          title={tx("花费统计", "Cost")}
           summary={costSummary}
           defaultOpen={false}
           className="border-b-0"
@@ -1144,7 +1177,7 @@ function WorkPageContent({
       <aside
         ref={listRef}
         data-work-list-pane=""
-        aria-label="任务列表"
+        aria-label={tx("任务列表", "Task list")}
         inert={hideListAside || (listInFlow && detailOpen) ? true : undefined}
         hidden={hideListAside ? true : undefined}
         role={listOpen && !isFull ? "dialog" : undefined}
@@ -1161,7 +1194,7 @@ function WorkPageContent({
             ? { zIndex: drawerZ("list") }
             : undefined}
       >
-        {listOpen && !isFull && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>关闭</Button></div>}
+        {listOpen && !isFull && <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("list")}>{tx("关闭", "Close")}</Button></div>}
         <div className="min-h-0 flex-1">
         <WorkList
           selection={selection}
@@ -1180,7 +1213,7 @@ function WorkPageContent({
         />
         </div>
       </aside>
-      {threeColumns && !isFull && !leftCollapsed && <ColumnHandle label="调整左栏宽度" edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
+      {threeColumns && !isFull && !leftCollapsed && <ColumnHandle label={tx("调整左栏宽度", "Resize left pane")} edge="left" value={fitted.leftRem} min={Math.min(WORK_LEFT_COLUMN.min, leftMax)} max={leftMax} onChange={next => commitColumn("left", next)} />}
       <div inert={!isFull && topDrawer ? true : undefined} className="flex h-full min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
         <div
           ref={conversationColumn}
@@ -1194,7 +1227,7 @@ function WorkPageContent({
           <DesktopApprovalBanner />
           {selection.kind === "manager" ? (
             <>
-              <header aria-label="当前任务" className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
+              <header aria-label={tx("当前任务", "Current work")} className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
                 {listButton}
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <h1 className="truncate text-sm font-semibold text-foreground" title={activeManagerLabel}>{activeManagerLabel}</h1>
@@ -1214,17 +1247,29 @@ function WorkPageContent({
                       className="h-6 gap-1 px-2 text-[11px]"
                     >
                       <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                      恢复会话
+                      {tx("恢复会话", "Restore session")}
                     </Button>
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-0.5">
+                  {canArchiveCurrentSession && (
+                    <button
+                      type="button"
+                      disabled={archivingSession}
+                      onClick={() => void handleArchiveHeaderSession(currentManagerSessionId)}
+                      aria-label={tx("归档会话", "Archive session")}
+                      title={tx("归档会话", "Archive session")}
+                      className={ICON_BTN}
+                    >
+                      <Archive className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={creatingSession}
                     onClick={() => void handleCreateHeaderSession()}
-                    aria-label="新建会话"
-                    title="新建会话 (N)"
+                    aria-label={tx("新建会话", "New session")}
+                    title={tx("新建会话 (N)", "New session (N)")}
                     className={ICON_BTN}
                   >
                     <Plus className="h-4 w-4" aria-hidden="true" />
@@ -1232,8 +1277,8 @@ function WorkPageContent({
                   <button
                     type="button"
                     onClick={() => setQuickSquadOpen(true)}
-                    aria-label="快速组队"
-                    title="快速组队"
+                    aria-label={tx("快速组队", "Quick squad")}
+                    title={tx("快速组队", "Quick squad")}
                     className={ICON_BTN}
                   >
                     <Users className="h-4 w-4" aria-hidden="true" />
@@ -1242,8 +1287,8 @@ function WorkPageContent({
                     <button
                       type="button"
                       onClick={toggleAttention}
-                      aria-label={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
-                      title={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
+                      aria-label={attentionCollapsed ? tx("展开待关注栏", "Show attention pane") : tx("收起待关注栏", "Hide attention pane")}
+                      title={attentionCollapsed ? tx("展开待关注栏", "Show attention pane") : tx("收起待关注栏", "Hide attention pane")}
                       aria-pressed={!attentionCollapsed}
                       className={cn("hidden xl:flex", ICON_BTN, !attentionCollapsed && ICON_BTN_ACTIVE)}
                     >
@@ -1255,6 +1300,9 @@ function WorkPageContent({
                   <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                 </div>
               </header>
+              {sessionActionError && (
+                <p role="alert" className="border-b border-border/70 px-3 py-1 text-xs text-destructive [overflow-wrap:anywhere]">{sessionActionError}</p>
+              )}
               <ManagerWorkConversation
                 managerId={activeManagerId}
                 sessionId={selection.sessionId}
@@ -1268,10 +1316,10 @@ function WorkPageContent({
             const activeProjectName = projects?.find((p) => p.project_id === selection.projectId)?.name ?? selection.projectId;
             return (
               <>
-                <header aria-label="当前项目" className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
+                <header aria-label={tx("当前项目", "Current project")} className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
                   {listButton}
-                  <nav aria-label="项目路径" className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
-                    <span className="shrink-0 text-xs text-muted-foreground">项目</span>
+                  <nav aria-label={tx("项目路径", "Project breadcrumb")} className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
+                    <span className="shrink-0 text-xs text-muted-foreground">{tx("项目", "Projects")}</span>
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
                     <span className="min-w-0 truncate font-semibold text-foreground" title={activeProjectName}>{activeProjectName}</span>
                   </nav>
@@ -1289,9 +1337,10 @@ function WorkPageContent({
             const embeddedTaskId = selection.page === "tasks" && selection.sub
               ? decodeURIComponent(selection.sub.split("/")[0] ?? "")
               : "";
+            const embeddedLabel = EMBEDDED_VIEW_LABELS[selection.page];
             return (
               <>
-                <header aria-label="工作台内嵌视图" className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-3">
+                <header aria-label={tx("工作台内嵌视图", "Embedded Work view")} className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-3">
                   {listButton}
                   {embeddedTaskId && (
                     <Button
@@ -1301,11 +1350,11 @@ function WorkPageContent({
                       onClick={() => openTask(embeddedTaskId)}
                       className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                     >
-                      ← 返回任务对话
+                      {tx("← 返回任务对话", "← Back to task conversation")}
                     </Button>
                   )}
                   <span className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
-                    {EMBEDDED_VIEW_LABELS[selection.page]}
+                    {tx(embeddedLabel.zh, embeddedLabel.en)}
                   </span>
                 </header>
                 <div data-work-embedded={selection.page} className="min-h-0 flex-1 overflow-y-auto">
@@ -1362,32 +1411,32 @@ function WorkPageContent({
             <div className="flex min-h-0 flex-1 flex-col">
               {listButton && <div className="flex h-11 shrink-0 items-center border-b border-border/70 px-3">{listButton}</div>}
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
-                <header aria-label="当前任务" className="space-y-3">
+                <header aria-label={tx("当前任务", "Current task")} className="space-y-3">
                   {isFull && (
                     <div className="flex justify-end">
                       <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                     </div>
                   )}
-                  {detail.id !== taskId || !detail.error ? <p role="status">正在加载任务…</p>
+                  {detail.id !== taskId || !detail.error ? <p role="status">{tx("正在加载任务…", "Loading task…")}</p>
                     : detail.missing ? <PlannerWorkConversation taskId={taskId} missing />
-                      : <div role="alert"><p className="[overflow-wrap:anywhere]">{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>重试</Button></div>}
+                      : <div role="alert"><p className="[overflow-wrap:anywhere]">{detail.error}</p><Button variant="outline" onClick={() => setRetry(n => n + 1)}>{tx("重试", "Retry")}</Button></div>}
                 </header>
               </div>
             </div>
           ) : (
             <>
-              <header aria-label="当前任务" className="shrink-0 space-y-1.5 border-b border-border/70 px-3 py-2">
+              <header aria-label={tx("当前任务", "Current task")} className="shrink-0 space-y-1.5 border-b border-border/70 px-3 py-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {listButton}
                   <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={heading}>{heading}</h1>
-                  <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
+                  <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status, locale)} />
                   <div className="flex shrink-0 items-center gap-0.5">
                     {!isFull && (
                       <button
                         type="button"
                         onClick={() => setQuickSquadOpen(true)}
-                        aria-label="快速组队"
-                        title="快速组队"
+                        aria-label={tx("快速组队", "Quick squad")}
+                        title={tx("快速组队", "Quick squad")}
                         className={ICON_BTN}
                       >
                         <Users className="h-4 w-4" aria-hidden="true" />
@@ -1398,8 +1447,8 @@ function WorkPageContent({
                         {hasDesktopTerminal && taskTerminalCwd && (
                           <button
                             type="button"
-                            aria-label="内置终端"
-                            title="内置终端 (⌘J)"
+                            aria-label={tx("内置终端", "Built-in terminal")}
+                            title={tx("内置终端 (⌘J)", "Built-in terminal (⌘J)")}
                             aria-pressed={terminalOpen}
                             onClick={() => setTerminalOpen((prev) => !prev)}
                             className={cn(ICON_BTN, terminalOpen && ICON_BTN_ACTIVE)}
@@ -1409,8 +1458,8 @@ function WorkPageContent({
                         )}
                         <button
                           type="button"
-                          aria-label={splitOpen ? "关闭双栏分屏" : "双栏分屏检查器"}
-                          title={splitOpen ? "关闭双栏分屏" : "双栏分屏检查器"}
+                          aria-label={splitOpen ? tx("关闭双栏分屏", "Close split inspector") : tx("双栏分屏检查器", "Split inspector")}
+                          title={splitOpen ? tx("关闭双栏分屏", "Close split inspector") : tx("双栏分屏检查器", "Split inspector")}
                           aria-pressed={splitOpen}
                           onClick={toggleSplitMode}
                           className={cn(ICON_BTN, splitOpen && ICON_BTN_ACTIVE)}
@@ -1422,8 +1471,8 @@ function WorkPageContent({
                     {!isFull && (threeColumns ? (
                       <button
                         type="button"
-                        aria-label={rightCollapsed ? "展开任务详情" : "收起任务详情"}
-                        title={rightCollapsed ? "展开任务详情" : "收起任务详情"}
+                        aria-label={rightCollapsed ? tx("展开任务详情", "Show task details") : tx("收起任务详情", "Hide task details")}
+                        title={rightCollapsed ? tx("展开任务详情", "Show task details") : tx("收起任务详情", "Hide task details")}
                         aria-expanded={!rightCollapsed}
                         onClick={() => collapseRight(!rightCollapsed)}
                         className={cn(ICON_BTN, !rightCollapsed && ICON_BTN_ACTIVE)}
@@ -1438,8 +1487,8 @@ function WorkPageContent({
                         type="button"
                         aria-haspopup="dialog"
                         aria-expanded={detailOpen}
-                        aria-label="展开任务详情"
-                        title="任务详情"
+                        aria-label={tx("展开任务详情", "Show task details")}
+                        title={tx("任务详情", "Task details")}
                         onClick={() => openDrawer("detail")}
                         className={cn(ICON_BTN, detailOpen && ICON_BTN_ACTIVE)}
                       >
@@ -1463,13 +1512,15 @@ function WorkPageContent({
                         onNavigate(workViewSub("tasks", encodeURIComponent(taskId)));
                       }}
                     >
-                      打开任务页面
+                      {tx("打开任务页面", "Open task page")}
                     </a>
-                    {isUnstartedTask(selected.status) && (
+                    {isArchivableTaskStatus(selected.status) && (
                       <div className="inline-flex flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                          未启动草稿
-                        </span>
+                        {isUnstartedTask(selected.status) && (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            {tx("未启动草稿", "Unstarted draft")}
+                          </span>
+                        )}
                         <Button
                           type="button"
                           variant="outline"
@@ -1479,24 +1530,60 @@ function WorkPageContent({
                           className="h-6 gap-1 px-2 text-[11px]"
                         >
                           <Archive className="h-3 w-3" aria-hidden="true" />
-                          {draftActionBusy === "archive" ? "归档中…" : "归档"}
+                          {draftActionBusy === "archive" ? tx("归档中…", "Archiving…") : tx("归档", "Archive")}
                         </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={draftActionBusy !== null || controlBusy}
-                          onClick={() => void handleDeleteSelectedDraft()}
-                          className="h-6 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
-                        >
-                          <Trash2 className="h-3 w-3" aria-hidden="true" />
-                          {draftActionBusy === "delete" ? "删除中…" : "删除草稿"}
-                        </Button>
+                        {confirmingHeaderDelete && !isUnstartedTask(selected.status) ? (
+                          <>
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="sm"
+                              disabled={draftActionBusy !== null || controlBusy}
+                              onClick={() => void handleDeleteSelectedDraft()}
+                              className="h-6 px-2 text-[11px]"
+                            >
+                              {draftActionBusy === "delete" ? tx("删除中…", "Deleting…") : tx("确认删除", "Confirm delete")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              disabled={draftActionBusy !== null}
+                              onClick={() => setConfirmingHeaderDelete(false)}
+                              className="h-6 px-2 text-[11px]"
+                            >
+                              {tx("取消", "Cancel")}
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={draftActionBusy !== null || controlBusy}
+                            onClick={() => {
+                              if (isUnstartedTask(selected.status)) {
+                                void handleDeleteSelectedDraft();
+                              } else {
+                                setDraftActionError(null);
+                                setConfirmingHeaderDelete(true);
+                              }
+                            }}
+                            className="h-6 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            {draftActionBusy === "delete"
+                              ? tx("删除中…", "Deleting…")
+                              : isUnstartedTask(selected.status)
+                                ? tx("删除草稿", "Delete draft")
+                                : tx("删除", "Delete")}
+                          </Button>
+                        )}
                       </div>
                     )}
                   </div>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
-                    <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
+                    <div role="tablist" aria-label={tx("任务工作区视图", "Task workspace views")} className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
                       <button
                         type="button"
                         role="tab"
@@ -1504,7 +1591,7 @@ function WorkPageContent({
                         onClick={() => selectCenterView("conversation")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
-                        对话
+                        {tx("对话", "Conversation")}
                       </button>
                       <button
                         type="button"
@@ -1513,7 +1600,7 @@ function WorkPageContent({
                         onClick={() => selectCenterView("diff")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
-                        代码改动
+                        {tx("代码改动", "Diff")}
                       </button>
                       <button
                         type="button"
@@ -1522,7 +1609,7 @@ function WorkPageContent({
                         onClick={() => selectCenterView("files")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
-                        文件
+                        {tx("文件", "Files")}
                       </button>
                       <button
                         type="button"
@@ -1531,7 +1618,7 @@ function WorkPageContent({
                         onClick={() => selectCenterView("preview")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
-                        预览
+                        {tx("预览", "Preview")}
                       </button>
                       <button
                         type="button"
@@ -1549,13 +1636,13 @@ function WorkPageContent({
                         onClick={() => selectCenterView("room")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
-                        协作室
+                        {tx("协作室", "Room")}
                       </button>
                     </div>
                   )}
                 </div>
                 {stepAgents.length > 0 && (splitOpen || taskCenterTab === "conversation") && (
-                  <div role="tablist" aria-label="任务智能体会话" className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <div role="tablist" aria-label={tx("任务智能体会话", "Task agent sessions")} className="flex flex-wrap items-center gap-1.5 pt-1">
                     <button
                       type="button"
                       role="tab"
@@ -1563,7 +1650,7 @@ function WorkPageContent({
                       onClick={() => openTaskAgent(taskId)}
                       className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
                     >
-                      规划者会话
+                      {tx("规划者会话", "Planner session")}
                     </button>
                     {stepAgents.map((agent) => {
                       const activeTab = selectedStepAgent?.id === agent.id;
@@ -1584,7 +1671,7 @@ function WorkPageContent({
                 )}
                 {gateError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{gateError}</p>}
                 {draftActionError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{draftActionError}</p>}
-                {detail.error && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">任务刷新失败： {detail.error}</p>}
+                {detail.error && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{tx("任务刷新失败：", "Failed to refresh task:")} {detail.error}</p>}
               </header>
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
                 disabled={draftSaving} compact onResult={onControlResult} onDeleted={() => { bumpTasks(); openManager("manager"); }} />}
@@ -1603,7 +1690,7 @@ function WorkPageContent({
                       <WorkDraft key={taskId} task={selected} onRefresh={refreshDetail} disabled={controlBusy} onBusy={setDraftSaving} />
                     </div>
                   ) : !globalMode ? (
-                    <p role="status" className="p-4">正在检查对话可用性</p>
+                    <p role="status" className="p-4">{tx("正在检查对话可用性", "Checking conversation availability…")}</p>
                   ) : globalMode === "task" ? (
                     <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
                   ) : (
@@ -1677,23 +1764,23 @@ function WorkPageContent({
         {showAttention && <WorkAttention hidden={isFull} />}
       </div>
       {threeColumns && selected && !rightCollapsed && !isFull && (
-        <ColumnHandle label="调整右栏宽度" edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
+        <ColumnHandle label={tx("调整右栏宽度", "Resize right pane")} edge="right" value={fitted.rightRem} min={Math.min(WORK_RIGHT_COLUMN.min, rightMax)} max={rightMax} onChange={next => commitColumn("right", next)} />
       )}
       {threeColumns && selected && !rightCollapsed && (
         <aside
-          aria-label="任务详情"
+          aria-label={tx("任务详情", "Task details")}
           hidden={isFull || undefined}
           inert={isFull || undefined}
           className={isFull ? "hidden" : "flex min-h-0 shrink-0 flex-col overflow-y-auto border-l border-border/70"}
           style={{ width: `${fitted.rightRem}rem` }}
         >
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-border/70 px-3">
-            <span className="text-xs font-medium text-muted-foreground">任务详情</span>
+            <span className="text-xs font-medium text-muted-foreground">{tx("任务详情", "Task details")}</span>
             <button
               type="button"
               aria-expanded={true}
-              aria-label="收起任务详情"
-              title="收起任务详情"
+              aria-label={tx("收起任务详情", "Hide task details")}
+              title={tx("收起任务详情", "Hide task details")}
               onClick={() => collapseRight(true)}
               className={ICON_BTN}
             >
@@ -1704,11 +1791,11 @@ function WorkPageContent({
         </aside>
       )}
       {detailOpen && selected && !isFull && (
-        <aside ref={panelRef} aria-label="任务详情" role="dialog" aria-modal="true"
+        <aside ref={panelRef} aria-label={tx("任务详情", "Task details")} role="dialog" aria-modal="true"
           onKeyDown={event => trapTab(event, panelRef.current)}
           className={`fixed inset-y-0 right-0 flex min-h-0 flex-col overflow-y-auto border-l border-border bg-background ${listInFlow ? "w-[min(24rem,calc(100vw-3rem))]" : "w-[min(20rem,calc(100vw-3rem))]"}`}
           style={{ zIndex: drawerZ("detail") }}>
-          <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("detail")}>关闭任务详情</Button></div>
+          <div className="shrink-0 border-b border-border p-3"><Button type="button" variant="outline" onClick={() => closeDrawer("detail")}>{tx("关闭任务详情", "Close task details")}</Button></div>
           {detailBody}
         </aside>
       )}

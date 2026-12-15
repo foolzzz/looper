@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Menu, MessageSquare, Radio } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
 import { Badge } from "@/components/ui/badge";
@@ -62,15 +63,15 @@ function retiredHash(shown: string): string {
 
 type WorkTopTabId = "work" | "dashboard" | "tasks" | "ledger" | "schedules" | "messages" | "memory" | "intents";
 
-const WORK_TABS: { page: WorkTopTabId; label: string; icon: React.ElementType }[] = [
-  { page: "work", label: "会话", icon: MessageSquare },
-  { page: "dashboard", label: "概览", icon: LayoutDashboard },
-  { page: "tasks", label: "任务", icon: ListTodo },
-  { page: "ledger", label: "账本", icon: BookOpen },
-  { page: "schedules", label: "定时", icon: CalendarClock },
-  { page: "messages", label: "消息流", icon: Radio },
-  { page: "memory", label: "记忆", icon: BrainCircuit },
-  { page: "intents", label: "意图", icon: ListChecks },
+const WORK_TABS: { page: WorkTopTabId; zh: string; en: string; icon: React.ElementType }[] = [
+  { page: "work", zh: "会话", en: "Sessions", icon: MessageSquare },
+  { page: "dashboard", zh: "概览", en: "Overview", icon: LayoutDashboard },
+  { page: "tasks", zh: "任务", en: "Tasks", icon: ListTodo },
+  { page: "ledger", zh: "账本", en: "Ledger", icon: BookOpen },
+  { page: "schedules", zh: "定时", en: "Schedules", icon: CalendarClock },
+  { page: "messages", zh: "消息流", en: "Messages", icon: Radio },
+  { page: "memory", zh: "记忆", en: "Memory", icon: BrainCircuit },
+  { page: "intents", zh: "意图", en: "Intents", icon: ListChecks },
 ];
 
 const WORK_TAB_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
@@ -96,6 +97,7 @@ function WorkTopTabs({
   activePage: WorkTopTabId;
   onSelect: (page: WorkTopTabId) => void;
 }) {
+  const { tx } = useWorkLocale();
   const ledger = typeof useLedger === "function"
     ? useLedger()
     : { enabled: false, count: null, stale: false, error: null, revision: 0, refresh: () => {}, changed: () => {} };
@@ -118,11 +120,12 @@ function WorkTopTabs({
   return (
     <div
       role="tablist"
-      aria-label="工作台视图"
+      aria-label={tx("工作台视图", "Work views")}
       className="flex h-10 min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap border-b border-border/70 bg-background/90 px-3"
     >
-      {visibleTabs.map(({ page, label, icon: Icon }) => {
+      {visibleTabs.map(({ page, zh, en, icon: Icon }) => {
         const active = activePage === page;
+        const label = tx(zh, en);
         return (
           <button
             key={page}
@@ -140,19 +143,19 @@ function WorkTopTabs({
             <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
             <span>{label}</span>
             {page === "ledger" && ledger.count === null && (
-              <span aria-label="待处理数量未知" className="text-[11px] text-muted-foreground">?</span>
+              <span aria-label={tx("待处理数量未知", "Pending count unknown")} className="text-[11px] text-muted-foreground">?</span>
             )}
             {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
               <Badge
                 variant="warning"
-                aria-label={`${ledger.count} 项待你处理`}
+                aria-label={tx(`${ledger.count} 项待你处理`, `${ledger.count} items need your attention`)}
                 className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
               >
                 {ledger.count > 99 ? "99+" : ledger.count}
               </Badge>
             )}
             {page === "ledger" && ledger.stale && (
-              <span className="text-[10px] text-muted-foreground">暂无法刷新</span>
+              <span className="text-[10px] text-muted-foreground">{tx("暂无法刷新", "Unable to refresh")}</span>
             )}
           </button>
         );
@@ -175,6 +178,7 @@ function readHash(): Route {
 
 function App() {
   useThemePreference();
+  const { tx } = useWorkLocale();
   const [route, setRoute] = useState<Route>(readHash);
 
   useEffect(() => {
@@ -301,7 +305,7 @@ function App() {
           <button
             type="button"
             onClick={() => setNavOpen(true)}
-            aria-label="Open navigation"
+            aria-label={tx("打开导航", "Open navigation")}
             aria-controls={SIDEBAR_ID}
             aria-expanded={navOpen}
             className="flex h-11 w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey } from "react";
 import {
   Bot,
+  Languages,
   LayoutDashboard,
   Layers,
   ListTodo,
@@ -22,14 +23,18 @@ import {
   type ManagerRosterItem,
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
+import { useWorkLocale } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { taskTitle, tasksSelect, workManagerSub, workStatusLabel, type SelectCandidate } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
+type PaletteGroupId = "agents" | "sessions" | "tasks" | "navigation" | "theme" | "language";
+
 interface PaletteItem {
   id: string;
-  group: "智能体" | "最近会话" | "任务" | "导航与设置" | "外观主题";
+  groupId: PaletteGroupId;
+  group: string;
   title: string;
   subtitle?: string;
   keywords: string;
@@ -52,6 +57,7 @@ export function CommandPalette({
   onNavigateWork: (sub: string) => void;
   onOpenSettings: (page: SettingsPageId) => void;
 }) {
+  const { locale, explicitLocale, setLocale, tx } = useWorkLocale();
   const { setPreference } = useThemePreference();
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
@@ -124,23 +130,33 @@ export function CommandPalette({
 
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [];
-    const roster = managers.length > 0 ? managers : [{ id: "manager", name: "管家", enabled: true }];
+    const roster = managers.length > 0 ? managers : [{ id: "manager", name: tx("管家", "Manager"), enabled: true }];
+    const groupAgents = tx("智能体", "Agents");
+    const groupSessions = tx("最近会话", "Recent sessions");
+    const groupTasks = tx("任务", "Tasks");
+    const groupNav = tx("导航与设置", "Navigation & settings");
+    const groupTheme = tx("外观主题", "Appearance");
+    const groupLanguage = tx("界面语言", "Language");
 
     for (const agent of roster) {
       out.push({
         id: `agent:${agent.id}`,
-        group: "智能体",
+        groupId: "agents",
+        group: groupAgents,
         title: agent.name,
-        subtitle: agent.id === "manager" ? "默认数字员工 · 打开当前会话" : `${agent.id} · 打开当前会话`,
+        subtitle: agent.id === "manager"
+          ? tx("默认数字员工 · 打开当前会话", "Default agent · Open current session")
+          : tx(`${agent.id} · 打开当前会话`, `${agent.id} · Open current session`),
         keywords: `${agent.name} ${agent.id} agent manager 管家 智能体`,
         icon: Bot,
         run: () => onNavigateWork(workManagerSub(agent.id)),
       });
       out.push({
         id: `agent-new:${agent.id}`,
-        group: "智能体",
-        title: `与「${agent.name}」新建会话`,
-        subtitle: "创建全新对话并立即输入",
+        groupId: "agents",
+        group: groupAgents,
+        title: tx(`与「${agent.name}」新建会话`, `New session with ${agent.name}`),
+        subtitle: tx("创建全新对话并立即输入", "Start a fresh conversation"),
         keywords: `new session 新建会话 ${agent.name} ${agent.id}`,
         icon: Plus,
         run: async () => {
@@ -153,9 +169,13 @@ export function CommandPalette({
     for (const entry of sessions) {
       out.push({
         id: `session:${entry.managerId}:${entry.session.sessionId}`,
-        group: "最近会话",
+        groupId: "sessions",
+        group: groupSessions,
         title: entry.session.title,
-        subtitle: `${entry.managerName} · ${channelBadgeLabel(entry.session.channel)} · ${entry.session.messageCount} 条`,
+        subtitle: `${entry.managerName} · ${channelBadgeLabel(entry.session.channel)} · ${tx(
+          `${entry.session.messageCount} 条`,
+          `${entry.session.messageCount} ${entry.session.messageCount === 1 ? "msg" : "msgs"}`,
+        )}`,
         keywords: `${entry.session.title} ${entry.session.preview} ${entry.managerName} ${entry.session.sessionId} ${entry.session.channel}`,
         icon: MessageSquare,
         run: () => onNavigateWork(workManagerSub(entry.managerId, entry.session.sessionId)),
@@ -165,9 +185,10 @@ export function CommandPalette({
     for (const task of taskMatches) {
       out.push({
         id: `task:${task.task_id}`,
-        group: "任务",
-        title: taskTitle(task.title, undefined, task.task_id),
-        subtitle: `${task.project_name ? `${task.project_name} · ` : ""}${workStatusLabel(task.status)}`,
+        groupId: "tasks",
+        group: groupTasks,
+        title: taskTitle(task.title, undefined, task.task_id, locale),
+        subtitle: `${task.project_name ? `${task.project_name} · ` : ""}${workStatusLabel(task.status, locale)}`,
         keywords: `${task.title ?? ""} ${task.task_id} ${task.project_name ?? ""} ${task.status}`,
         icon: ListTodo,
         run: () => onNavigateWork(`task/${encodeURIComponent(task.task_id)}`),
@@ -175,15 +196,36 @@ export function CommandPalette({
     }
 
     const pages: { page: Page; label: string; icon: React.ElementType; kw: string }[] = [
-      { page: "work", label: "Work 工作台", icon: Layers, kw: "work 工作台 agent session" },
-      { page: "dashboard", label: "Dashboard 概览", icon: LayoutDashboard, kw: "dashboard 概览 首页" },
-      { page: "tasks", label: "Tasks 任务列表", icon: ListTodo, kw: "tasks 任务" },
-      { page: "gates", label: "User Gates 人工审批", icon: MessageCircleQuestion, kw: "gates 审批 关卡" },
+      {
+        page: "work",
+        label: explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台",
+        icon: Layers,
+        kw: "work 工作台 agent session",
+      },
+      {
+        page: "dashboard",
+        label: explicitLocale === "en" ? "Dashboard" : explicitLocale === "zh" ? "概览" : "Dashboard 概览",
+        icon: LayoutDashboard,
+        kw: "dashboard 概览 首页 overview",
+      },
+      {
+        page: "tasks",
+        label: explicitLocale === "en" ? "Tasks" : explicitLocale === "zh" ? "任务列表" : "Tasks 任务列表",
+        icon: ListTodo,
+        kw: "tasks 任务",
+      },
+      {
+        page: "gates",
+        label: explicitLocale === "en" ? "User Gates" : explicitLocale === "zh" ? "人工审批" : "User Gates 人工审批",
+        icon: MessageCircleQuestion,
+        kw: "gates 审批 关卡 门禁",
+      },
     ];
     for (const p of pages) {
       out.push({
         id: `page:${p.page}`,
-        group: "导航与设置",
+        groupId: "navigation",
+        group: groupNav,
         title: p.label,
         keywords: `${p.label} ${p.kw}`,
         icon: p.icon,
@@ -194,8 +236,9 @@ export function CommandPalette({
     for (const sp of SETTINGS_PAGES) {
       out.push({
         id: `settings:${sp.id}`,
-        group: "导航与设置",
-        title: `设置 · ${sp.label}`,
+        groupId: "navigation",
+        group: groupNav,
+        title: `${tx("设置", "Settings")} · ${sp.label}`,
         keywords: `settings 设置 ${sp.id} ${sp.label}`,
         icon: Sliders,
         run: () => onOpenSettings(sp.id),
@@ -203,30 +246,54 @@ export function CommandPalette({
     }
 
     const themes: { value: ThemePreference; label: string; icon: React.ElementType }[] = [
-      { value: "light", label: "切换到浅色主题", icon: Sun },
-      { value: "dark", label: "切换到柔深色主题", icon: Moon },
-      { value: "system", label: "跟随系统外观主题", icon: Monitor },
+      { value: "light", label: tx("切换到浅色主题", "Switch to Light theme"), icon: Sun },
+      { value: "dark", label: tx("切换到柔深色主题", "Switch to Dark theme"), icon: Moon },
+      { value: "system", label: tx("跟随系统外观主题", "Follow system appearance"), icon: Monitor },
     ];
     for (const t of themes) {
       out.push({
         id: `theme:${t.value}`,
-        group: "外观主题",
+        groupId: "theme",
+        group: groupTheme,
         title: t.label,
-        keywords: `theme 主题 外观 ${t.value} ${t.label}`,
+        keywords: `theme 主题 外观 light dark system ${t.value} ${t.label}`,
         icon: t.icon,
         run: () => setPreference(t.value),
       });
     }
 
+    out.push(
+      {
+        id: "locale:zh",
+        groupId: "language",
+        group: groupLanguage,
+        title: tx("切换界面语言：中文", "Switch language: 中文 (Chinese)"),
+        subtitle: locale === "zh" ? tx("当前语言", "Current language") : undefined,
+        keywords: "language locale i18n zh chinese 中文 语言 切换语言",
+        icon: Languages,
+        run: () => setLocale("zh"),
+      },
+      {
+        id: "locale:en",
+        groupId: "language",
+        group: groupLanguage,
+        title: tx("切换界面语言：English", "Switch language: English"),
+        subtitle: locale === "en" ? tx("当前语言", "Current language") : undefined,
+        keywords: "language locale i18n en english 英文 语言 切换语言",
+        icon: Languages,
+        run: () => setLocale("en"),
+      },
+    );
+
     const q = query.trim().toLowerCase();
-    if (!q) return out.slice(0, 24);
+    if (!q) return out.slice(0, 40);
     const tokens = q.split(/\s+/).filter(Boolean);
     return out.filter((item) => {
-      if (item.group === "任务") return true;
+      if (item.groupId === "tasks") return true;
       const haystack = `${item.title} ${item.subtitle ?? ""} ${item.keywords}`.toLowerCase();
       return tokens.every((tok) => haystack.includes(tok));
     });
-  }, [managers, sessions, taskMatches, query, onNavigatePage, onNavigateWork, onOpenSettings, setPreference]);
+  }, [managers, sessions, taskMatches, query, locale, explicitLocale, tx, setLocale, onNavigatePage, onNavigateWork, onOpenSettings, setPreference]);
 
   const safeIndex = items.length === 0 ? 0 : Math.min(index, items.length - 1);
 
@@ -269,7 +336,7 @@ export function CommandPalette({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="全局命令面板"
+        aria-label={tx("全局命令面板", "Command palette")}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
         className="flex max-h-[68dvh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
@@ -281,8 +348,8 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => { setQuery(e.target.value); setIndex(0); }}
-            placeholder="搜索智能体、会话、任务、设置或操作…"
-            aria-label="搜索命令、智能体、会话或任务"
+            placeholder={tx("搜索智能体、会话、任务、设置或操作…", "Search agents, sessions, tasks, settings, or actions…")}
+            aria-label={tx("搜索命令、智能体、会话或任务", "Search commands, agents, sessions, or tasks")}
             className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none"
           />
           <kbd className="rounded border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
@@ -290,12 +357,12 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div role="listbox" aria-label="匹配结果" className="min-h-0 flex-1 overflow-y-auto p-1.5">
+        <div role="listbox" aria-label={tx("匹配结果", "Matching results")} className="min-h-0 flex-1 overflow-y-auto p-1.5">
           {searchingTasks && query.trim() && (
-            <p role="status" className="px-2.5 py-1.5 text-xs text-muted-foreground">正在检索任务…</p>
+            <p role="status" className="px-2.5 py-1.5 text-xs text-muted-foreground">{tx("正在检索任务…", "Searching tasks…")}</p>
           )}
           {items.length === 0 && !searchingTasks && (
-            <p className="px-3 py-6 text-center text-sm text-muted-foreground">没有找到匹配项</p>
+            <p className="px-3 py-6 text-center text-sm text-muted-foreground">{tx("没有找到匹配项", "No matching results")}</p>
           )}
           {items.map((item, rowIndex) => {
             const Icon = item.icon;
@@ -334,8 +401,8 @@ export function CommandPalette({
         </div>
 
         <div className="flex items-center justify-between border-t border-border/70 bg-muted/25 px-3.5 py-1.5 text-[11px] text-muted-foreground">
-          <span>↑↓ 选择 · Enter 打开</span>
-          <span>⌘K 命令面板 · ⌘, 设置</span>
+          <span>{tx("↑↓ 选择 · Enter 打开", "↑↓ Navigate · Enter Open")}</span>
+          <span>{tx("⌘K 命令面板 · ⌘, 设置", "⌘K Palette · ⌘, Settings")}</span>
         </div>
       </div>
     </div>

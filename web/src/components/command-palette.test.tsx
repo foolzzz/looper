@@ -129,4 +129,39 @@ describe("CommandPalette", () => {
     expect(onClose).toHaveBeenCalled();
     expect(onNavigateWork).toHaveBeenCalledWith("manager/manager-qa/session/session-qa-42");
   });
+
+  it("supports switching interface language via quick commands and renders English palette copy", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { managers: [], sessions: [], targets: [] } })));
+
+    const onClose = vi.fn();
+    await act(async () => {
+      root.render(
+        <CommandPalette
+          open
+          onClose={onClose}
+          onNavigatePage={vi.fn()}
+          onNavigateWork={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    await settle();
+
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="搜索命令、智能体、会话或任务"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "English");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await settle();
+
+    const enOpt = [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) =>
+      b.textContent?.includes("切换界面语言：English"),
+    )!;
+    expect(enOpt).not.toBeNull();
+    await act(async () => { enOpt.click(); });
+    expect(window.localStorage.getItem("looper.locale")).toBe("en");
+    expect(host.querySelector('[role="dialog"][aria-label="Command palette"]')).not.toBeNull();
+    expect(host.querySelector('input[aria-label="Search commands, agents, sessions, or tasks"]')).not.toBeNull();
+  });
 });

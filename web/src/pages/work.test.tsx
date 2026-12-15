@@ -660,5 +660,127 @@ describe("Work page shell", () => {
     expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-draft")).toBe(true);
     expect(window.location.hash).toBe("#work/manager");
   });
+
+  it("switches WorkTopTabs, Sidebar, WorkList, and task header between pure English and pure Chinese via LocaleSwitcher", async () => {
+    vi.mocked(useLedger).mockReturnValue({
+      enabled: true, count: 2, stale: false, error: null, revision: 0, refresh: vi.fn(), changed: vi.fn(),
+    });
+    vi.mocked(intentsSettingsGet).mockResolvedValue({ enabled: true, subscriptions: [] });
+    window.localStorage.setItem("looper.sidebar.collapsed", "false");
+    window.history.replaceState(null, "", "#work/manager");
+    await render(<App />);
+
+    // Default unset locale renders Chinese tabs and WorkList copy.
+    expect(host.querySelector('[role="tablist"][aria-label="工作台视图"]')?.textContent).toContain("会话");
+    expect(host.textContent).toContain("前台协同");
+
+    // Click EN in Sidebar LocaleSwitcher -> switches everything to pure English and persists looper.locale.
+    const enBtn = host.querySelector<HTMLButtonElement>('button[data-locale-option="en"]')!;
+    await act(async () => { enBtn.click(); });
+    await settle();
+    expect(window.localStorage.getItem("looper.locale")).toBe("en");
+
+    const enTablist = host.querySelector('[role="tablist"][aria-label="Work views"]')!;
+    expect(enTablist).not.toBeNull();
+    const enTabLabels = [...enTablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) =>
+      b.textContent?.replace(/\d+$/, "").trim(),
+    );
+    expect(enTabLabels).toEqual(["Sessions", "Overview", "Tasks", "Ledger", "Schedules", "Messages", "Memory", "Intents"]);
+    expect(host.textContent).toContain("Collaboration");
+    expect(host.textContent).toContain("Background");
+    expect(host.textContent).toContain("Background tasks");
+    expect(host.querySelector('aside[aria-label="Navigation"] nav button')?.textContent?.trim()).toBe("Work");
+
+    // Click 中文 in Sidebar LocaleSwitcher -> switches back to pure Chinese and persists looper.locale.
+    const zhBtn = host.querySelector<HTMLButtonElement>('button[data-locale-option="zh"]')!;
+    await act(async () => { zhBtn.click(); });
+    await settle();
+    expect(window.localStorage.getItem("looper.locale")).toBe("zh");
+    expect(host.querySelector('[role="tablist"][aria-label="工作台视图"]')).not.toBeNull();
+    expect(host.textContent).toContain("前台协同");
+    expect(host.querySelector('aside[aria-label="Navigation"] nav button')?.textContent?.trim()).toBe("工作台");
+  });
+
+  it("supports one-click archive from manager header (named op session and generic session) and stopped task center header", async () => {
+    const namedSessionId = "op-0123456789abcdef0123456789abcdef";
+    const fallbackSessionId = "web-session-2";
+    const stoppedDetail = { ...OPEN[0], task_id: "t-stop", title: "Stopped deploy", status: "stopped", group: "attention" };
+
+    handler = (url, method, body) => {
+      if (url.includes("/managers/list")) {
+        return { status: 200, body: { status: "ok", result: { max_enabled: 4, managers: [{ id: "manager", name: "管家", enabled: true }] } } };
+      }
+      if (url.includes("/operator_chat/targets")) {
+        return { status: 200, body: { status: "ok", result: { targets: [] } } };
+      }
+      if (url.includes("/operator_chat/sessions")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              sessions: [
+                { session_id: namedSessionId, client: null, channel: "web", message_count: 3, last_content: "Named op", last_message_at: "2026-12-15T10:00:00Z" },
+                { session_id: fallbackSessionId, client: null, channel: "web", message_count: 1, last_content: "Second chat", last_message_at: "2026-12-15T09:00:00Z" },
+              ],
+            },
+          },
+        };
+      }
+      if (url.includes("/manager_sessions/list")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              sessions: [
+                { key: "k1", kind: "operator", name: "Named op", session_id: namedSessionId, state: "active" },
+              ],
+            },
+          },
+        };
+      }
+      if (url.includes("tasks/detail") && body.task_id === "t-stop") {
+        return { status: 200, body: { status: "ok", result: stoppedDetail } };
+      }
+      return workHandler(url, method, body);
+    };
+
+    // 1. Named op-<32hex> manager session archives via /api/v1/manager_sessions/archive and switches to next active session.
+    window.history.replaceState(null, "", `#work/manager/session/${namedSessionId}`);
+    await render(<App />);
+
+    const archiveSessionBtn = host.querySelector<HTMLButtonElement>('button[aria-label="归档会话"]')!;
+    expect(archiveSessionBtn).not.toBeNull();
+    await act(async () => { archiveSessionBtn.click(); });
+    await settle();
+    expect(calls.some((c) => c.url.includes("/api/v1/manager_sessions/archive") && c.body.session_id === namedSessionId)).toBe(true);
+    expect(window.location.hash).toBe(`#work/manager/session/${fallbackSessionId}`);
+
+    // 2. Non-op session archives via /api/v1/operator_chat/update_session with state="archived".
+    calls.length = 0;
+    const archiveSecondBtn = host.querySelector<HTMLButtonElement>('button[aria-label="归档会话"]')!;
+    expect(archiveSecondBtn).not.toBeNull();
+    await act(async () => { archiveSecondBtn.click(); });
+    await settle();
+    expect(
+      calls.some((c) => c.url.includes("/api/v1/operator_chat/update_session") && c.body.session_id === fallbackSessionId && c.body.state === "archived"),
+    ).toBe(true);
+
+    // 3. Stopped task shows Archive and Delete directly in task center header and calls /api/v1/tasks/archive.
+    calls.length = 0;
+    window.history.replaceState(null, "", "#work/task/t-stop");
+    await act(async () => { window.dispatchEvent(new Event("hashchange")); });
+    await settle();
+
+    const taskHeader = host.querySelector('header[aria-label="当前任务"]')!;
+    const archiveTaskBtn = [...taskHeader.querySelectorAll("button")].find((b) => b.textContent?.includes("归档"))!;
+    expect(archiveTaskBtn).not.toBeNull();
+    expect([...taskHeader.querySelectorAll("button")].some((b) => b.textContent?.includes("删除"))).toBe(true);
+    await act(async () => { archiveTaskBtn.click(); });
+    await settle();
+    expect(calls.some((c) => c.url.includes("/api/v1/tasks/archive") && c.body.task_id === "t-stop")).toBe(true);
+    expect(window.location.hash).toBe("#work/manager");
+  });
 });
 

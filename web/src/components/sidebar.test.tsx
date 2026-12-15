@@ -144,14 +144,14 @@ describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
     expect(aside.getAttribute("data-collapsed")).toBeNull();
     expect(aside.className).toContain("w-56");
     expect(aside.className).not.toContain("lg:w-12");
-    expect(collapseButton()?.getAttribute("aria-label")).toBe("Collapse sidebar");
+    expect(collapseButton()?.getAttribute("aria-label")).toBe("收起侧栏");
     expect(collapseButton()?.getAttribute("aria-expanded")).toBe("true");
 
     await act(async () => { collapseButton()!.click(); });
     expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("true");
     expect(aside.getAttribute("data-collapsed")).toBe("true");
     expect(aside.className).toContain("lg:w-12");
-    expect(collapseButton()?.getAttribute("aria-label")).toBe("Expand sidebar");
+    expect(collapseButton()?.getAttribute("aria-label")).toBe("展开侧栏");
     expect(collapseButton()?.getAttribute("aria-expanded")).toBe("false");
 
     const navButtons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
@@ -160,9 +160,9 @@ describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
     expect(navButtons[0].getAttribute("aria-label")).toBe("Work 工作台");
     expect(navButtons[0].querySelector("span")?.className).toContain("lg:hidden");
 
-    const settingsButton = host.querySelector<HTMLButtonElement>('nav[aria-label="Settings"] > button')!;
-    expect(settingsButton.getAttribute("title")).toBe("Settings");
-    expect(settingsButton.getAttribute("aria-label")).toBe("Settings");
+    const settingsButton = host.querySelector<HTMLButtonElement>('nav[aria-label="设置"] > button')!;
+    expect(settingsButton.getAttribute("title")).toBe("设置");
+    expect(settingsButton.getAttribute("aria-label")).toBe("设置");
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true }));
@@ -279,11 +279,83 @@ describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
     expect(openAside.className).toContain("w-56");
     expect(openAside.className).toContain("visible");
     expect(openAside.className).toContain("translate-x-0");
-    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Close navigation"]')!;
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭导航"]')!;
     expect(closeBtn.className).toContain("lg:hidden");
     act(() => { closeBtn.click(); });
     expect(onClose).toHaveBeenCalledOnce();
     expect(collapseButton()?.className).toContain("hidden");
     expect(collapseButton()?.className).toContain("lg:flex");
+  });
+});
+
+describe("Sidebar locale switcher", () => {
+  it("switches between pure English and pure Chinese and persists looper.locale", async () => {
+    activePage = "settings";
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar
+            activePage="settings"
+            activeSettingsPage="roles"
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenCommandPalette={vi.fn()}
+            open
+            onClose={vi.fn()}
+          />
+        </WaitingGatesProvider>,
+      );
+    });
+
+    const enBtn = host.querySelector<HTMLButtonElement>('button[data-locale-option="en"]')!;
+    const zhBtn = host.querySelector<HTMLButtonElement>('button[data-locale-option="zh"]')!;
+    expect(zhBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(enBtn.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => { enBtn.click(); });
+    expect(window.localStorage.getItem("looper.locale")).toBe("en");
+    expect(enBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelectorAll("nav")[0].querySelector("button")?.textContent?.trim()).toBe("Work");
+    expect(host.querySelector('button[data-sidebar-collapse]')?.getAttribute("aria-label")).toBe("Collapse sidebar");
+    expect(host.querySelector('nav[aria-label="Settings"] > button')?.textContent).toContain("Settings");
+    expect(host.querySelector('button[aria-label="Close navigation"]')).not.toBeNull();
+    expect(host.textContent).toContain("Search / Jump…");
+    expect(host.textContent).toContain("Light");
+    expect(host.textContent).toContain("Dark");
+    expect(host.textContent).toContain("Auto");
+    expect(host.textContent).toContain("Looper Agent System");
+
+    await act(async () => { zhBtn.click(); });
+    expect(window.localStorage.getItem("looper.locale")).toBe("zh");
+    expect(zhBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelectorAll("nav")[0].querySelector("button")?.textContent?.trim()).toBe("工作台");
+    expect(host.querySelector('button[data-sidebar-collapse]')?.getAttribute("aria-label")).toBe("收起侧栏");
+    expect(host.querySelector('nav[aria-label="设置"] > button')?.textContent).toContain("设置");
+    expect(host.querySelector('button[aria-label="关闭导航"]')).not.toBeNull();
+    expect(host.textContent).toContain("搜索 / 跳转…");
+    expect(host.textContent).toContain("浅色");
+    expect(host.textContent).toContain("深色");
+    expect(host.textContent).toContain("自动");
+    expect(host.textContent).toContain("Looper 智能体系统");
+  });
+
+  it("renders a single compact toggle button in collapsed rail mode", async () => {
+    activePage = "work";
+    await render();
+    const toggle = host.querySelector<HTMLButtonElement>("button[data-locale-toggle]")!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.textContent?.trim()).toBe("中");
+
+    await act(async () => { toggle.click(); });
+    expect(window.localStorage.getItem("looper.locale")).toBe("en");
+    expect(toggle.textContent?.trim()).toBe("EN");
+    expect(host.querySelectorAll("nav")[0].querySelector("button")?.getAttribute("aria-label")).toBe("Work");
+
+    await act(async () => { toggle.click(); });
+    expect(window.localStorage.getItem("looper.locale")).toBe("zh");
+    expect(toggle.textContent?.trim()).toBe("中");
+    expect(host.querySelectorAll("nav")[0].querySelector("button")?.getAttribute("aria-label")).toBe("工作台");
   });
 });
