@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useId, useState } from "react";
-import { ChevronDown, ChevronRight, Pause, Play, RotateCcw, Shield, Sparkles, Trash2 } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -8,8 +20,12 @@ import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   applyRoleTemplate,
   bindOwnedTrigger,
+  createLearningProposal,
+  decideLearningProposal,
   deletePlaybook,
   listEntityWatches,
+  listInboundEvents,
+  listLearningProposals,
   listOwnedTriggers,
   listPlaybooks,
   listRoleTemplates,
@@ -26,6 +42,11 @@ import {
   type AutonomyLevel,
   type DigitalEmployeePlaybook,
   type EntityWatchRecord,
+  type InboundEventDecision,
+  type InboundEventLogRecord,
+  type LearningProposalRecord,
+  type LearningProposalStatus,
+  type LearningTargetKind,
   type MatchedPlaybook,
   type OwnedTriggerBinding,
   type RoleTemplateRecord,
@@ -37,7 +58,15 @@ import {
 } from "@/lib/api-digital-employees";
 import { errorText } from "@/lib/use-action";
 
-type StudioTab = "playbooks" | "triggers" | "watches" | "trust" | "templates" | "scratchpad";
+type StudioTab =
+  | "playbooks"
+  | "triggers"
+  | "watches"
+  | "trust"
+  | "templates"
+  | "scratchpad"
+  | "events"
+  | "learning";
 
 const AUTONOMY_LEVELS: AutonomyLevel[] = ["L0_suggest", "L1_confirm", "L2_act_notify", "L3_silent"];
 const STAKES_LEVELS: StakesLevel[] = ["low", "medium", "high", "critical"];
@@ -60,6 +89,19 @@ function stakesVariant(stakes: StakesLevel): "outline" | "warning" | "destructiv
   if (stakes === "critical") return "destructive";
   if (stakes === "high") return "warning";
   return "outline";
+}
+
+function decisionVariant(decision: InboundEventDecision): "outline" | "warning" | "destructive" | "success" {
+  if (decision === "dispatched") return "success";
+  if (decision === "human_takeover_paused" || decision === "bot_filtered") return "warning";
+  if (decision === "self_loop_ignored") return "destructive";
+  return "outline";
+}
+
+function proposalStatusVariant(status: LearningProposalStatus): "outline" | "warning" | "destructive" | "success" {
+  if (status === "applied" || status === "approved") return "success";
+  if (status === "rejected") return "destructive";
+  return "warning";
 }
 
 /** Compact Studio panel for a Digital Employee's Playbooks, Owned Triggers,
@@ -118,6 +160,16 @@ export function DigitalEmployeeStudio({
   const [staleDays, setStaleDays] = useState("14");
   const [lastTidy, setLastTidy] = useState<ScratchpadTidyResult | null>(null);
 
+  // Lazy-loaded Event Bus & Learning Proposals state
+  const [events, setEvents] = useState<InboundEventLogRecord[] | null>(null);
+  const [proposals, setProposals] = useState<LearningProposalRecord[] | null>(null);
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
+  const [lpKind, setLpKind] = useState<LearningTargetKind>("playbook");
+  const [lpRef, setLpRef] = useState("");
+  const [lpTitle, setLpTitle] = useState("");
+  const [lpRationale, setLpRationale] = useState("");
+  const [lpProposed, setLpProposed] = useState("");
+
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
@@ -143,12 +195,56 @@ export function DigitalEmployeeStudio({
     }
   }, [managerId]);
 
+  const loadEvents = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setError("");
+    try {
+      const rows = await listInboundEvents(managerId, signal, { limit: 50 });
+      if (signal?.aborted) return;
+      setEvents(rows);
+    } catch (caught) {
+      if (signal?.aborted) return;
+      setError(errorText(caught));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [managerId]);
+
+  const loadProposals = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setError("");
+    try {
+      const rows = await listLearningProposals(managerId, signal, { limit: 100 });
+      if (signal?.aborted) return;
+      setProposals(rows);
+    } catch (caught) {
+      if (signal?.aborted) return;
+      setError(errorText(caught));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [managerId]);
+
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [open, loadAll]);
+
+  useEffect(() => {
+    if (!open || tab !== "events" || events !== null) return;
+    const controller = new AbortController();
+    void loadEvents(controller.signal);
+    return () => controller.abort();
+  }, [open, tab, events, loadEvents]);
+
+  useEffect(() => {
+    if (!open || tab !== "learning" || proposals !== null) return;
+    const controller = new AbortController();
+    void loadProposals(controller.signal);
+    return () => controller.abort();
+  }, [open, tab, proposals, loadProposals]);
 
   const runMutation = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -340,6 +436,48 @@ export function DigitalEmployeeStudio({
     });
   };
 
+  const handleCreateProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!lpRef.trim() || !lpTitle.trim() || !lpProposed.trim()) return;
+    await runMutation(async () => {
+      await createLearningProposal({
+        manager_id: managerId,
+        target_kind: lpKind,
+        target_ref: lpRef.trim(),
+        title: lpTitle.trim(),
+        rationale: lpRationale.trim(),
+        proposed_content: lpProposed,
+      });
+      setLpRef("");
+      setLpTitle("");
+      setLpRationale("");
+      setLpProposed("");
+      setNotice("Learning proposal queued for Diff review.");
+      await loadProposals();
+    });
+  };
+
+  const handleDecideProposal = async (proposalId: string, decision: "approve" | "reject") => {
+    await runMutation(async () => {
+      const res = await decideLearningProposal({
+        proposal_id: proposalId,
+        decision,
+        reviewer_note: (reviewNotes[proposalId] || "").trim(),
+      });
+      if (res.applied_playbook) {
+        setNotice(
+          `Approved & applied Playbook "${res.applied_playbook.slug}" (v${res.applied_playbook.version}).`,
+        );
+        await loadAll();
+      } else if (res.ready_for_vault_apply) {
+        setNotice(`Approved knowledge-note proposal ${proposalId} (ready for vault Diff apply).`);
+      } else {
+        setNotice(`Proposal ${proposalId} marked ${res.proposal.status}.`);
+      }
+      await loadProposals();
+    });
+  };
+
   const tabs: Array<{ key: StudioTab; label: string; count?: number }> = [
     { key: "playbooks", label: "Playbooks", count: playbooks.length },
     { key: "triggers", label: "Triggers", count: triggers.length },
@@ -347,6 +485,8 @@ export function DigitalEmployeeStudio({
     { key: "trust", label: "Trust Matrix", count: policies.length },
     { key: "templates", label: "Role Templates", count: templates.length },
     { key: "scratchpad", label: "Scratchpad Tidy" },
+    { key: "events", label: "事件总线 (Event Bus)", count: events?.length },
+    { key: "learning", label: "学习提案 (Diff 审批)", count: proposals?.length },
   ];
 
   return (
@@ -734,6 +874,170 @@ export function DigitalEmployeeStudio({
                     Batch {lastTidy.batch_id}: archived {lastTidy.archived_count} ({lastTidy.total_active_before} → {lastTidy.total_active_after} active)
                   </p>
                 )}
+              </div>
+            )}
+
+            {tab === "events" && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    Unified InboundEvent audit log across channels, webhooks, GitHub, schedules, and message streams.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loading || busy}
+                    onClick={() => void loadEvents()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                  </Button>
+                </div>
+                {!events || events.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No inbound events recorded for this Digital Employee yet.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {events.map((ev) => (
+                      <li key={ev.event_id} className="space-y-1 rounded-md border border-border p-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="outline">{ev.source_kind}</Badge>
+                          <Badge variant={decisionVariant(ev.decision)}>{ev.decision}</Badge>
+                          {ev.subject_key && <code className="text-xs font-medium">{ev.subject_key}</code>}
+                          {ev.is_self_bot && <Badge variant="destructive">self-bot</Badge>}
+                          {ev.author_id && (
+                            <span className="text-xs text-muted-foreground">by {ev.author_id}</span>
+                          )}
+                        </div>
+                        <p className="font-mono text-[11px] text-muted-foreground">
+                          dedupe: {ev.dedupe_key}
+                          {ev.watch_id ? ` · watch: ${ev.watch_id}` : ""}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {tab === "learning" && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    Diff-gated self-learning proposals. Playbook changes verify base SHA-256 before applying; knowledge notes never bypass vault Diff review.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loading || busy}
+                    onClick={() => void loadProposals()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                  </Button>
+                </div>
+                {!proposals || proposals.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No learning proposals yet.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {proposals.map((prop) => (
+                      <li key={prop.proposal_id} className="space-y-2 rounded-md border border-border p-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-medium">{prop.title}</span>
+                            <Badge variant="outline">{prop.target_kind}</Badge>
+                            <code className="text-xs text-muted-foreground">{prop.target_ref}</code>
+                            <Badge variant={proposalStatusVariant(prop.status)}>{prop.status}</Badge>
+                          </div>
+                          {prop.base_sha256 && (
+                            <code className="text-[11px] text-muted-foreground">
+                              base: {prop.base_sha256.slice(0, 12)}
+                            </code>
+                          )}
+                        </div>
+                        {prop.rationale && (
+                          <p className="text-xs text-muted-foreground">{prop.rationale}</p>
+                        )}
+                        {prop.proposed_diff && (
+                          <pre className="max-h-40 overflow-auto rounded bg-muted/50 p-2 font-mono text-[11px] leading-snug">
+                            {prop.proposed_diff}
+                          </pre>
+                        )}
+                        {prop.reviewer_note && prop.status !== "pending" && (
+                          <p className="text-xs text-muted-foreground">Reviewer note: {prop.reviewer_note}</p>
+                        )}
+                        {prop.status === "pending" && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Input
+                              aria-label={`Reviewer note for ${prop.proposal_id}`}
+                              value={reviewNotes[prop.proposal_id] || ""}
+                              onChange={(e) =>
+                                setReviewNotes((prev) => ({ ...prev, [prop.proposal_id]: e.target.value }))
+                              }
+                              placeholder="Optional reviewer note…"
+                              className="h-8 min-w-[12rem] flex-1 text-xs"
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void handleDecideProposal(prop.proposal_id, "approve")}
+                            >
+                              <Check className="h-3.5 w-3.5" /> Approve
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => void handleDecideProposal(prop.proposal_id, "reject")}
+                            >
+                              <X className="h-3.5 w-3.5" /> Reject
+                            </Button>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleCreateProposal(e)}>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-lp-kind`}>Target kind</label>
+                    <select id={`${id}-lp-kind`} className={SELECT} value={lpKind} onChange={(e) => setLpKind(e.target.value as LearningTargetKind)}>
+                      <option value="playbook">playbook</option>
+                      <option value="knowledge_note">knowledge_note</option>
+                      <option value="routing_rule">routing_rule</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-lp-ref`}>Target ref (slug or note path)</label>
+                    <Input id={`${id}-lp-ref`} value={lpRef} onChange={(e) => setLpRef(e.target.value)} placeholder="incident-triage or notes/oncall.md" />
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-lp-title`}>Proposal title</label>
+                    <Input id={`${id}-lp-title`} value={lpTitle} onChange={(e) => setLpTitle(e.target.value)} placeholder="Add timeout check step" />
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-lp-rationale`}>Rationale</label>
+                    <Input id={`${id}-lp-rationale`} value={lpRationale} onChange={(e) => setLpRationale(e.target.value)} placeholder="Operator feedback from incident review" />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={LABEL} htmlFor={`${id}-lp-content`}>Proposed content</label>
+                    <textarea
+                      id={`${id}-lp-content`}
+                      rows={3}
+                      className="w-full rounded-md border border-input bg-transparent p-2 text-xs text-foreground"
+                      value={lpProposed}
+                      onChange={(e) => setLpProposed(e.target.value)}
+                      placeholder="Proposed SOP markdown or note content…"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Button type="submit" size="sm" disabled={busy || !lpRef.trim() || !lpTitle.trim() || !lpProposed.trim()}>
+                      Propose Diff
+                    </Button>
+                  </div>
+                </form>
               </div>
             )}
           </CardContent>
