@@ -546,6 +546,9 @@ def _stripped_document():
         codes.remove(code)
     # Additive session-fork endpoint; existing /operator_chat/* contracts are unchanged.
     assert document["paths"].pop("/operator_chat/fork_session", None) is not None
+    # Additive non-active task archive endpoints; existing /operator_chat/* contracts are unchanged.
+    for archive_path in ("/tasks/archive", "/tasks/unarchive", "/tasks/archived_list"):
+        assert document["paths"].pop(archive_path, None) is not None
     # Additive session rename/archive endpoint & optional ChatSession title/state fields.
     assert document["paths"].pop("/operator_chat/update_session", None) is not None
     session_item = (

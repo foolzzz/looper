@@ -454,8 +454,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
         "ledger_heartbeat.run", "ledger_heartbeat.history",
         "learning_proposals.rule_of_three",
-        # Task multimodal workspace attachments: operator-only; no Manager tool.
+        # Task multimodal workspace attachments & non-active task archival: operator-only; no Manager tool.
         "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
+        "tasks.archive", "tasks.unarchive", "tasks.archived_list",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
         "quick_squad.presets_delete", "tasks.room_post",

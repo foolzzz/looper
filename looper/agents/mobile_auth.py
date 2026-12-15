@@ -96,6 +96,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "attention.acknowledge_stale",
     "tasks.attachment_upload",
     "tasks.attachment_delete",
+    "tasks.archive",
+    "tasks.unarchive",
     "browser.cookie_import_validate",
     "browser.cookie_import_save",
     "browser.cookie_import_clear",
