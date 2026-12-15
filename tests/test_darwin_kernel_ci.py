@@ -60,17 +60,29 @@ def test_darwin_kernel_workflow_wiring() -> None:
     jobs = doc["jobs"]
     job = jobs["darwin-kernel"]
 
-    # Runs on GitHub-hosted macOS in parallel with Linux shards, never on the self-hosted pool.
-    assert job["runs-on"] == "macos-latest"
+    # Routed via `route` to `mac-looper` when available or `macos-15-intel` hosted fallback, never the Linux `phy-looper` pool.
+    assert job["runs-on"] == "${{ needs.route.outputs.darwin_runner || 'macos-15-intel' }}"
     assert "phy" not in str(job["runs-on"])
-    assert job["needs"] == "changes"
-    assert job["if"] == "needs.changes.outputs.docs_only != 'true'"
-    assert "services" not in job  # no PostgreSQL service on the hosted macOS runner
+    assert job["needs"] == ["changes", "route"]
+    assert "darwin" in jobs["changes"]["outputs"]
+    assert jobs["route"]["outputs"]["darwin_runner"] == "${{ steps.route.outputs.darwin_runner }}"
+    assert job["if"] == (
+        "${{ !cancelled() && needs.changes.result == 'success' && "
+        "needs.changes.outputs.docs_only != 'true' && "
+        "(needs.changes.outputs.darwin == 'true' || github.event_name == 'workflow_dispatch' || "
+        "(github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-'))) }}"
+    )
+    assert "services" not in job  # no PostgreSQL service on the macOS runner
     assert not job["name"].startswith("Agent system tests")  # distinct from pool-routed shard names
 
     steps = job["steps"]
     setup_py = next(s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@"))
     assert setup_py["with"]["python-version"] == "3.11"
+    assert setup_py["if"] == "needs.route.outputs.darwin_runner != 'mac-looper'"
+    local_py = next(s for s in steps if s.get("name") == "Select preseeded Python 3.11 on mac-looper")
+    assert local_py["if"] == "needs.route.outputs.darwin_runner == 'mac-looper'"
+    assert local_py["env"] == {"TOOL_CACHE": "${{ runner.tool_cache }}"}
+    assert 'echo "$py_bin" >> "$GITHUB_PATH"' in str(local_py["run"])
     assert any("pip install uv" in str(s.get("run", "")) for s in steps)
 
     marker_step = next(s for s in steps if "check-markers" in str(s.get("run", "")))
@@ -517,3 +529,78 @@ def test_junit_audit_fails_on_missing_empty_or_invalid_xml(tmp_path: Path) -> No
 
     empty = _write_junit(tmp_path / "empty.xml", [])
     assert not ci.audit_junit(empty, min_tests=1).ok
+
+
+@pytest.mark.parametrize("operation", ["add", "modify", "delete", "rename"])
+@pytest.mark.parametrize("path,expected", [
+    ("web/src/App.tsx", "false"),
+    ("desktop/src/main/main.ts", "false"),
+    ("mobile/ios/App.swift", "false"),
+    ("ios/LooperApp/App.swift", "false"),
+    ("docs/design.md", "false"),
+    ("changes/example.feature.md", "false"),
+    ("README.md", "false"),
+    (".npmrc", "false"),
+    ("docker/Dockerfile", "false"),
+    ("deploy/k8s.yaml", "false"),
+    ("examples/demo.py", "false"),
+    ("rfc/0001-model-uses-are-configurable.md", "false"),
+    ("looper/db/schema.sql", "false"),
+    ("looper/agents/v1_domains/tasks.py", "false"),
+    ("looper/agents/process_confinement.py", "true"),
+    ("looper/agents/serve.py", "true"),
+    ("looper/cli.py", "true"),
+    ("tests/test_process_confinement.py", "true"),
+    ("scripts/ci/darwin_kernel_ci.py", "true"),
+    ("pyproject.toml", "true"),
+    (".github/workflows/python-tests.yml", "true"),
+])
+def test_workflow_darwin_filter_skips_non_python_changes(
+    tmp_path: Path, path: str, expected: str, operation: str
+) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "CI Test")
+    git("config", "user.email", "ci@example.invalid")
+    (tmp_path / "README.md").write_text("base\n", encoding="utf-8")
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if operation != "add":
+        target.write_text("original\n", encoding="utf-8")
+    git("add", "--all")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+
+    if operation == "delete":
+        target.unlink()
+    elif operation == "rename":
+        # Renaming a file to an unknown root path falls outside the skip allowlist -> fail-closed true.
+        git("mv", path, "moved-input.txt")
+    else:
+        target.write_text("changed\n", encoding="utf-8")
+    git("add", "--all")
+    git("commit", "-qm", "change")
+
+    script = _workflow()["jobs"]["changes"]["steps"][-1]["run"]
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "BASE_SHA": base,
+            "HEAD_SHA": git("rev-parse", "HEAD"),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    effective_expected = "true" if operation == "rename" else expected
+    assert outputs["darwin"] == effective_expected
