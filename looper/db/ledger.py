@@ -38,6 +38,10 @@ ACTOR_KINDS = ("user", "relayed", "system")
 VIA = ("dashboard", "lark", "telegram", "cli", "api", "system")
 REF_KINDS = ("task", "gate", "ledger", "intent", "pr", "doc", "vault", "url")
 OWNER_KINDS = ("user", "manager", "task", "chat")
+DEFAULT_MANAGER_SCOPE = "default"
+_DEFAULT_MANAGER_ALIASES = frozenset({"", DEFAULT_MANAGER_SCOPE, "manager"})
+WORK_BUCKETS = ("open", "blocked", "waiting_external", "done")
+_MANAGER_ID_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,64}$")
 ENABLED_KEY = "ledger.enabled"
 DEFAULT_ENABLED = True
 LIST_MAX = 50
@@ -284,18 +288,85 @@ def _added_in(args: list[Any], added_in: tuple[str | None, str | None]) -> str:
             f"AND v.channel_id IS NOT DISTINCT FROM ${len(args) - 1} AND v.chat IS NOT DISTINCT FROM ${len(args)})")
 
 
+def normalize_manager_id(manager_id: str | None) -> str:
+    """Normalize an optional manager scope: None/empty/'default'/'manager' -> 'default', 'all' -> 'all', else specialist id."""
+    if manager_id is None:
+        return DEFAULT_MANAGER_SCOPE
+    if not isinstance(manager_id, str):
+        raise LedgerRefused("invalid", "manager_id must be a string")
+    value = manager_id.strip()
+    if value in _DEFAULT_MANAGER_ALIASES:
+        return DEFAULT_MANAGER_SCOPE
+    if value == "all":
+        return "all"
+    if _MANAGER_ID_RE.fullmatch(value) is None:
+        raise LedgerRefused("invalid", "manager_id must be 1 to 64 non-whitespace characters")
+    return value
+
+
+def _manager_scope_clause(args: list[Any], manager_id: str | None) -> str | None:
+    """SQL isolating specialist manager ledgers from each other and from the default manager."""
+    scope = normalize_manager_id(manager_id)
+    if scope == "all":
+        return None
+    if scope == DEFAULT_MANAGER_SCOPE:
+        return (
+            "(NOT (i.owner_kind = 'manager' AND i.owner_ref IS NOT NULL AND i.owner_ref NOT IN ('default', 'manager'))"
+            " AND NOT EXISTS (SELECT 1 FROM ledger_events vm WHERE vm.item_id = i.id AND vm.action = 'add'"
+            " AND vm.manager_id IS NOT NULL AND vm.manager_id NOT IN ('default', 'manager')))"
+        )
+    args.append(scope)
+    idx = len(args)
+    return (
+        f"((i.owner_kind = 'manager' AND i.owner_ref = ${idx})"
+        f" OR EXISTS (SELECT 1 FROM ledger_events vm WHERE vm.item_id = i.id AND vm.action = 'add'"
+        f" AND vm.manager_id = ${idx}))"
+    )
+
+
+def work_bucket(item: Mapping[str, Any]) -> str:
+    """Classify one ledger item into a Work Ledger bucket: open, blocked, waiting_external, or done."""
+    status = item.get("status")
+    if status in ("done", "cancelled", "superseded", "expired"):
+        return "done"
+    source = item.get("source")
+    source_kind = source.get("kind") if isinstance(source, Mapping) else None
+    if item.get("overdue") or source_kind in ("gate", "confirmation"):
+        return "blocked"
+    owner = str(item.get("owner") or "")
+    if owner.startswith("chat:") or item.get("kind") == "pending" or item.get("assurance") == "relayed":
+        return "waiting_external"
+    return "open"
+
+
+def summarize_work_ledger(items: Sequence[Mapping[str, Any]], *, manager_id: str | None = None) -> dict[str, Any]:
+    """Summarize ledger items into Work Ledger counts (open / blocked / waiting_external / done)."""
+    scope = normalize_manager_id(manager_id)
+    bucket_counts = {bucket: 0 for bucket in WORK_BUCKETS}
+    for item in items:
+        bucket_counts[work_bucket(item)] += 1
+    return {"manager_id": scope, "work_counts": bucket_counts, "total": len(items)}
+
+
 async def get_item(item_id: int, *, added_in: tuple[str | None, str | None] | None = None,
-                   db: Db | None = None) -> dict[str, Any] | None:
-    """One item; with ``added_in`` (channel id, chat), only if it was added in that chat."""
+                   manager_id: str | None = None, db: Db | None = None) -> dict[str, Any] | None:
+    """One item; with ``added_in`` (channel id, chat) or ``manager_id``, only if visible in that scope."""
     args: list[Any] = [item_id]
-    extra = f" AND {_added_in(args, added_in)}" if added_in else ""
-    row = await _db(db).fetchrow(_SELECT + " WHERE i.id = $1" + extra, *args)
+    clauses = ["i.id = $1"]
+    if added_in:
+        clauses.append(_added_in(args, added_in))
+    if manager_id is not None:
+        scope_sql = _manager_scope_clause(args, manager_id)
+        if scope_sql:
+            clauses.append(scope_sql)
+    row = await _db(db).fetchrow(_SELECT + " WHERE " + " AND ".join(clauses), *args)
     return item_view(row) if row else None
 
 
 async def list_items(*, status: str | None = "open", kind: str | None = None, owner: str | None = None,
                      project_id: str | None = None, limit: int = LIST_DEFAULT,
-                     added_in: tuple[str | None, str | None] | None = None, db: Db | None = None) -> tuple[list[dict[str, Any]], int]:
+                     added_in: tuple[str | None, str | None] | None = None,
+                     manager_id: str | None = None, db: Db | None = None) -> tuple[list[dict[str, Any]], int]:
     """The items matching the filters, newest first, at most ``limit``; and how many more match."""
     if status is not None and status not in STATUSES:
         raise LedgerRefused("invalid", f"status is one of {', '.join(STATUSES)} or all")
@@ -305,6 +376,9 @@ async def list_items(*, status: str | None = "open", kind: str | None = None, ow
         raise LedgerRefused("invalid", f"limit is 1 to {LIST_MAX}")
     args: list[Any] = []
     where = []
+    scope_sql = _manager_scope_clause(args, manager_id)
+    if scope_sql:
+        where.append(scope_sql)
     if status is not None:
         where.append(_status_clause(status, args))
     if kind is not None:
@@ -340,13 +414,17 @@ async def list_events(item_id: int, *, limit: int | None = None, db: Db | None =
             for row in map(dict, rows)]
 
 
-async def counts(*, db: Db | None = None) -> dict[str, int]:
-    """How many items have each status."""
+async def counts(*, manager_id: str | None = None, db: Db | None = None) -> dict[str, int]:
+    """How many items have each status, optionally scoped to ``manager_id``."""
     result = {}
     for status in STATUSES:
         args: list[Any] = []
+        where = [_status_clause(status, args)]
+        scope_sql = _manager_scope_clause(args, manager_id)
+        if scope_sql:
+            where.append(scope_sql)
         result[status] = await _db(db).fetchval(
-            "SELECT count(*) FROM (" + _SELECT + " WHERE " + _status_clause(status, args) + ") AS n", *args)
+            "SELECT count(*) FROM (" + _SELECT + " WHERE " + " AND ".join(where) + ") AS n", *args)
     return result
 
 
@@ -356,9 +434,13 @@ def _attention_clause(args: list[Any]) -> str:
             + " AND (i.kind = 'pending' OR (i.kind = 'decision' AND i.confirmed_event_id IS NULL))")
 
 
-async def attention_count(*, db: Db | None = None) -> int:
+async def attention_count(*, manager_id: str | None = None, db: Db | None = None) -> int:
     args: list[Any] = []
-    return await _db(db).fetchval("SELECT count(*) FROM (" + _SELECT + " WHERE " + _attention_clause(args)
+    where = [_attention_clause(args)]
+    scope_sql = _manager_scope_clause(args, manager_id)
+    if scope_sql:
+        where.append(scope_sql)
+    return await _db(db).fetchval("SELECT count(*) FROM (" + _SELECT + " WHERE " + " AND ".join(where)
                                   + ") AS waiting", *args)
 
 
@@ -388,7 +470,8 @@ def _page_cursor(cursor: str, section: str, filters: Mapping[str, Any]) -> dict[
 
 async def page_items(*, section: str = "attention", status: str = "open", kind: str | None = None,
                      owner: str | None = None, project_id: str | None = None, limit: int = 10,
-                     cursor: str | None = None, db: Db | None = None) -> tuple[list[dict[str, Any]], int, str | None]:
+                     cursor: str | None = None, manager_id: str | None = None,
+                     db: Db | None = None) -> tuple[list[dict[str, Any]], int, str | None]:
     """One section, ordered and keyset-paged in the database; counts remain independent of the page size.
 
     A first-page id ceiling keeps new items out of subsequent pages, including attention items whose later due
@@ -401,6 +484,9 @@ async def page_items(*, section: str = "attention", status: str = "open", kind: 
     pool = _db(db)
     args: list[Any] = []
     where = []
+    scope_sql = _manager_scope_clause(args, manager_id)
+    if scope_sql:
+        where.append(scope_sql)
     if section == "attention":
         where.append(_attention_clause(args))
     elif section == "work":
@@ -427,7 +513,9 @@ async def page_items(*, section: str = "attention", status: str = "open", kind: 
             raise LedgerRefused("invalid", "project_id must name an existing project")
         args.append(project_id)
         where.append(f"COALESCE(i.project_id, t.project_id) = ${len(args)}")
-    filters = {"status": status, "kind": kind, "owner": owner, "project_id": project_id}
+    filters: dict[str, Any] = {"status": status, "kind": kind, "owner": owner, "project_id": project_id}
+    if manager_id is not None:
+        filters["manager_id"] = normalize_manager_id(manager_id)
     last = _page_cursor(cursor, section, filters) if cursor is not None else None
     ceiling = last["ceiling"] if last else await pool.fetchval("SELECT COALESCE(max(id), 0) FROM ledger_items")
     args.append(ceiling)

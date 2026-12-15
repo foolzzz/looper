@@ -559,3 +559,251 @@ export async function decideLearningProposal(input: {
     ),
   );
 }
+
+// --- DE-4: Inter-Employee Collaboration, Quiet Ledger Heartbeat, Connector Vault & Rule of Three ---
+
+export type CollabKind = "question" | "handoff" | "status";
+export type CallerTier = "operator" | "manager" | "planner" | "worker";
+export type CollabState = "open" | "answered" | "accepted" | "rejected" | "logged";
+export type ActionPolicy = "allow" | "ask" | "off";
+export type ConnectorAuthDecision = "allow" | "ask" | "deny";
+export type HeartbeatOutcome = "HEARTBEAT_OK" | "ESCALATED";
+
+export interface EmployeeCollabRequestRecord {
+  collab_id: string;
+  from_manager_id: string;
+  to_manager_id: string;
+  collab_kind: CollabKind;
+  caller_tier: CallerTier;
+  hop_depth: number;
+  subject: string;
+  payload: Record<string, unknown>;
+  effective_capabilities: string[];
+  state: CollabState;
+  response_text: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface EmployeeCollabSendResult {
+  request: EmployeeCollabRequestRecord;
+  wakes_target: boolean;
+  effective_capabilities: string[];
+}
+
+export interface HostConnectorCredentialRecord {
+  credential_id: string;
+  connector_kind: string;
+  display_name: string;
+  secret_digest: string;
+  secret_hint: string;
+  allowed_managers: string[];
+  action_policy: ActionPolicy;
+  rotated_at: string | null;
+  created_at: string | null;
+}
+
+export interface ConnectorAuthorizeResult {
+  credential_id: string;
+  manager_id: string;
+  decision: ConnectorAuthDecision;
+  reason: string;
+  credential: HostConnectorCredentialRecord;
+}
+
+export interface EscalatedLedgerItemRecord {
+  item_id: string;
+  manager_id: string | null;
+  title: string;
+  status: string;
+  severity: string;
+  breach_reason: string;
+  age_hours: number;
+  overdue_hours: number;
+  due_at: string | null;
+}
+
+export interface LedgerHeartbeatRunResult {
+  run_id: string | null;
+  manager_id: string | null;
+  outcome: HeartbeatOutcome;
+  notify: boolean;
+  checked_at: string;
+  scanned_count: number;
+  due_count: number;
+  escalated_count: number;
+  sla_hours: number;
+  escalated: EscalatedLedgerItemRecord[];
+}
+
+export interface LedgerHeartbeatRunRecord {
+  run_id: string;
+  manager_id: string | null;
+  checked_at: string | null;
+  due_count: number;
+  escalated_count: number;
+  outcome: HeartbeatOutcome;
+  details: Record<string, unknown>;
+}
+
+export interface RuleOfThreeCandidateRecord {
+  manager_id: string;
+  target_kind: string;
+  normalized_tag: string;
+  count: number;
+  threshold: number;
+  recommendation: string;
+  status_breakdown: Record<string, number>;
+  proposal_ids: string[];
+  sample_titles: string[];
+  latest_updated_at: string | null;
+}
+
+export interface RuleOfThreeResult {
+  threshold: number;
+  scanned_count: number;
+  candidates: RuleOfThreeCandidateRecord[];
+}
+
+export async function listCollabRequests(
+  managerId: string,
+  signal?: AbortSignal,
+  filters?: { collab_kind?: CollabKind; state?: CollabState; limit?: number },
+): Promise<EmployeeCollabRequestRecord[]> {
+  const res = unwrap(
+    await callV1<{ requests: EmployeeCollabRequestRecord[] }>(
+      "/api/v1/employee_collab/list",
+      { manager_id: managerId, ...filters },
+      { signal },
+    ),
+  );
+  return res.requests;
+}
+
+export async function sendCollabRequest(input: {
+  from_manager_id: string;
+  to_manager_id: string;
+  collab_kind: CollabKind;
+  caller_tier: CallerTier;
+  subject: string;
+  hop_depth?: number;
+  payload?: Record<string, unknown>;
+  from_capabilities?: string[];
+  to_capabilities?: string[];
+}): Promise<EmployeeCollabSendResult> {
+  return unwrap(
+    await callV1<EmployeeCollabSendResult>(
+      "/api/v1/employee_collab/send",
+      input,
+    ),
+  );
+}
+
+export async function respondCollabRequest(input: {
+  collab_id: string;
+  state: "answered" | "accepted" | "rejected";
+  response_text?: string;
+}): Promise<EmployeeCollabRequestRecord> {
+  const res = unwrap(
+    await callV1<{ request: EmployeeCollabRequestRecord }>(
+      "/api/v1/employee_collab/respond",
+      input,
+    ),
+  );
+  return res.request;
+}
+
+export async function listConnectorCredentials(
+  signal?: AbortSignal,
+  filters?: { connector_kind?: string; manager_id?: string; limit?: number },
+): Promise<HostConnectorCredentialRecord[]> {
+  const res = unwrap(
+    await callV1<{ credentials: HostConnectorCredentialRecord[] }>(
+      "/api/v1/connector_vault/list",
+      filters ?? {},
+      { signal },
+    ),
+  );
+  return res.credentials;
+}
+
+export async function upsertConnectorCredential(input: {
+  credential_id?: string;
+  connector_kind: string;
+  display_name: string;
+  secret: string;
+  allowed_managers?: string[];
+  action_policy?: ActionPolicy;
+}): Promise<HostConnectorCredentialRecord> {
+  const res = unwrap(
+    await callV1<{ credential: HostConnectorCredentialRecord }>(
+      "/api/v1/connector_vault/upsert",
+      input,
+    ),
+  );
+  return res.credential;
+}
+
+export async function deleteConnectorCredential(credentialId: string): Promise<HostConnectorCredentialRecord> {
+  const res = unwrap(
+    await callV1<{ deleted: HostConnectorCredentialRecord }>(
+      "/api/v1/connector_vault/delete",
+      { credential_id: credentialId },
+    ),
+  );
+  return res.deleted;
+}
+
+export async function authorizeConnectorCredential(input: {
+  credential_id: string;
+  manager_id: string;
+}): Promise<ConnectorAuthorizeResult> {
+  return unwrap(
+    await callV1<ConnectorAuthorizeResult>(
+      "/api/v1/connector_vault/authorize",
+      input,
+    ),
+  );
+}
+
+export async function runLedgerHeartbeat(input: {
+  manager_id?: string | null;
+  sla_hours?: number;
+  persist?: boolean;
+}): Promise<LedgerHeartbeatRunResult> {
+  return unwrap(
+    await callV1<LedgerHeartbeatRunResult>(
+      "/api/v1/ledger_heartbeat/run",
+      input,
+    ),
+  );
+}
+
+export async function listLedgerHeartbeatHistory(
+  managerId: string,
+  signal?: AbortSignal,
+  filters?: { outcome?: HeartbeatOutcome; limit?: number },
+): Promise<LedgerHeartbeatRunRecord[]> {
+  const res = unwrap(
+    await callV1<{ runs: LedgerHeartbeatRunRecord[] }>(
+      "/api/v1/ledger_heartbeat/history",
+      { manager_id: managerId, ...filters },
+      { signal },
+    ),
+  );
+  return res.runs;
+}
+
+export async function detectRuleOfThree(input: {
+  manager_id?: string;
+  target_kind?: LearningTargetKind;
+  threshold?: number;
+  limit?: number;
+}): Promise<RuleOfThreeResult> {
+  return unwrap(
+    await callV1<RuleOfThreeResult>(
+      "/api/v1/learning_proposals/rule_of_three",
+      input,
+    ),
+  );
+}

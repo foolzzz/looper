@@ -1,6 +1,7 @@
 """The Manager's ledger tools: ``looper_ledger_add`` and ``looper_ledger_update`` (completion-ledger RFC, 4.3 to 4.6).
 
-Only the default Manager has them, and only while ``ledger.enabled`` is on (``service.ManagerOps.current_scope``).
+Managers with full tool scope have them while ``ledger.enabled`` is on (``service.ManagerOps.current_scope``);
+specialist Managers are isolated to their own ``manager_id`` ledger while the default Manager keeps its default scope.
 Who is speaking is decided here from the turn's typed facts (``actor_for``), never from an argument. A quote must be
 a passage of the message the turn answers. After a write, code adds one line to the reply (``Turn.blocks``) naming
 what was recorded. In a group chat, a call sees and touches only what was written down in that chat.
@@ -82,7 +83,14 @@ def _group_scope(call: Call) -> tuple[str | None, str | None] | None:
     return (call.turn.channel_id, call.turn.chat) if call.turn.group else None
 
 
+def _manager_scope(call: Call) -> str:
+    """The ledger scope for this call: 'default' for the default Manager, or the specialist's manager_id."""
+    return store.normalize_manager_id(call.manager_id)
+
+
 async def _owner(call: Call, text: str | None) -> tuple[str, str | None]:
+    if text is None and _manager_scope(call) != store.DEFAULT_MANAGER_SCOPE:
+        return "manager", call.manager_id
     if text in (None, "user"):
         return "user", None
     if text == "manager":
@@ -135,7 +143,7 @@ async def _add(call: Call) -> dict[str, Any]:
                                                "without supersedes")
     try:
         old = store.parse_id(supersedes) if supersedes is not None else None
-        if old is not None and await store.get_item(old, added_in=_group_scope(call)) is None:
+        if old is not None and await store.get_item(old, added_in=_group_scope(call), manager_id=_manager_scope(call)) is None:
             raise store.LedgerRefused("not_found", f"{store.format_id(old)} does not exist")
         owner_kind, owner_ref = await _owner(call, args.get("owner"))
         due = store.parse_due(args["due"]) if args.get("due") else None
@@ -188,20 +196,21 @@ async def _amend_fields(call: Call, fields: Mapping[str, Any]) -> dict[str, Any]
 async def _update(call: Call) -> dict[str, Any]:
     args, action = call.arguments, call.arguments["action"]
     scope = _group_scope(call)
+    manager_scope = _manager_scope(call)
     try:
         if action == "list":
             status = args.get("status", "open")
             project = await store.resolve_project(args["project"]) if args.get("project") else None
             items, more = await store.list_items(
                 status=None if status == "all" else status, kind=args.get("kind"), project_id=project,
-                limit=args.get("limit", store.LIST_DEFAULT), added_in=scope)
+                limit=args.get("limit", store.LIST_DEFAULT), added_in=scope, manager_id=manager_scope)
             from .. import ledger_cards
             await ledger_cards.offer(call, items)
             return {"items": [_listed(item) for item in items], "more": more}
         if "item" not in args:
             raise OpError(ErrorCode.INVALID, "item is required")
         number = store.parse_id(args["item"])
-        item = await store.get_item(number, added_in=scope)
+        item = await store.get_item(number, added_in=scope, manager_id=manager_scope)
         if item is None:
             raise store.LedgerRefused("not_found", f"{store.format_id(number)} does not exist")
         if action == "get":

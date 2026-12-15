@@ -236,11 +236,18 @@ def _later(reason: Reason, policy: DeliveryPolicy, state: DeliveryState) -> Deci
 
 
 def load_policy() -> DeliveryPolicy:
-    """The operator's policy: the built-in rules in the user's timezone (``user.timezone``, kept by the turn context
-    settings; else the server's own zone)."""
-    from . import turn_context
+    """The operator's policy: stored quiet hours and daily cap (falling back to built-in defaults) in ``user.timezone``."""
+    from . import chat_settings, turn_context
 
-    return DeliveryPolicy(timezone=turn_context.zone())
+    quiet = DailyWindow(
+        time(chat_settings.delivery_quiet_start_hour(), 0),
+        time(chat_settings.delivery_quiet_end_hour(), 0),
+    )
+    return DeliveryPolicy(
+        timezone=turn_context.zone(),
+        quiet_hours=quiet,
+        dm_daily_cap=chat_settings.delivery_dm_daily_cap(),
+    )
 
 
 async def decide(delivery: Delivery, *, dedupe_key: str, channel_id: str, chat: str,

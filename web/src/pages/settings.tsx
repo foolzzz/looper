@@ -8,7 +8,9 @@ import { ApiClientsSection } from "@/components/api-clients";
 import { DevicesSettingsSection } from "@/components/devices-settings";
 import { CatalogCard } from "@/components/catalog-card";
 import { ChatSettingsSection } from "@/components/chat-settings";
+import { IntentRulesSettings } from "@/components/intent-rules-settings";
 import { MorningBriefSettingsSection } from "@/components/morning-brief-settings";
+import { ProactiveGovernanceCard } from "@/components/proactive-governance-card";
 import { ChannelsSection } from "@/components/channel-settings";
 import { RoutingSettingsSection } from "@/components/routing-settings";
 import { WebhooksSettingsSection } from "@/components/webhooks-settings";
@@ -109,7 +111,14 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "channels" && <ChannelsSection />}
       {page === "routing" && <RoutingSettingsSection />}
       {page === "webhooks" && <WebhooksSettingsSection />}
-      {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}
+      {page === "chat" && (
+        <>
+          <ProactiveGovernanceCard />
+          <ChatSettingsSection />
+          <MorningBriefSettingsSection />
+          <IntentRulesSettings />
+        </>
+      )}
       {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
         <SecuritySettingsSection />
         <ProcessConfinementSettings />
