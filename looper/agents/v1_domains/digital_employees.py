@@ -1,0 +1,799 @@
+"""Operator-only Digital Employee Core Engine API (``/api/v1/digital_employees/*``).
+
+Covers on-demand Playbooks, Manager-owned schedule/webhook triggers, durable
+EntityWatch state machines with Fingerprint-Guarded Action Gates, L0-L3 trust
+graduation policies, safe built-in role templates, and bounded working-scratchpad
+Tidy-up/Undo.
+"""
+
+from __future__ import annotations
+
+from ...db import digital_employee_autonomy as db_autonomy
+from .. import entity_watch, playbooks, trust_graduation
+from ..action_levels import ActionLevel
+from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _OBJ, _STR, _array, _object
+from ..ops import ErrorCode, PublicOpError
+
+_STAKES = {"type": "string", "enum": [lvl.value for lvl in trust_graduation.STAKES_ORDER]}
+_AUTONOMY = {"type": "string", "enum": [lvl.value for lvl in trust_graduation.AUTONOMY_ORDER]}
+_OUTCOME = {"type": "string", "enum": [item.value for item in trust_graduation.TrustOutcome]}
+_TRIGGER_KIND = {"type": "string", "enum": sorted(db_autonomy.VALID_TRIGGER_KINDS)}
+_WATCH_STATE = {"type": "string", "enum": [state.value for state in entity_watch.WatchState]}
+_NON_EMPTY = {"type": "string", "minLength": 1}
+
+PLAYBOOK_VIEW = _object(
+    {
+        "playbook_id": _STR,
+        "manager_id": _STR,
+        "slug": _STR,
+        "title": _STR,
+        "trigger_keywords": _array(_STR),
+        "sop_markdown": _STR,
+        "required_tools": _array(_STR),
+        "stakes_level": _STAKES,
+        "enabled": _BOOL,
+        "version": _INT,
+        "updated_at": _NULL_STR,
+    },
+    closed=True,
+)
+
+MATCHED_PLAYBOOK_VIEW = _object(
+    {
+        "playbook": PLAYBOOK_VIEW,
+        "score": _INT,
+        "matched_keywords": _array(_STR),
+        "rendered_markdown": _STR,
+        "truncated": _BOOL,
+    },
+    closed=True,
+)
+
+OWNED_TRIGGER_VIEW = _object(
+    {
+        "binding_id": _STR,
+        "manager_id": _STR,
+        "trigger_kind": _TRIGGER_KIND,
+        "trigger_id": _STR,
+        "created_at": _NULL_STR,
+    },
+    closed=True,
+)
+
+ENTITY_WATCH_VIEW = _object(
+    {
+        "watch_id": _STR,
+        "manager_id": _STR,
+        "entity_kind": _STR,
+        "entity_ref": _STR,
+        "state": _WATCH_STATE,
+        "last_fingerprint": _STR,
+        "attempt_count": _INT,
+        "max_attempts": _INT,
+        "human_takeover": _BOOL,
+        "bot_allowlist": _array(_STR),
+        "metadata": _OBJ,
+        "updated_at": _NULL_STR,
+        "created_at": _NULL_STR,
+    },
+    closed=True,
+)
+
+TRUST_DECISION_VIEW = _object(
+    {
+        "effective_autonomy": _AUTONOMY,
+        "configured_autonomy": _AUTONOMY,
+        "stakes_level": _STAKES,
+        "requires_gate": _BOOL,
+        "clamped_by_stakes": _BOOL,
+        "reason": _STR,
+    },
+    closed=True,
+)
+
+TRUST_POLICY_VIEW = _object(
+    {
+        "policy_id": _STR,
+        "manager_id": _STR,
+        "action_class": _STR,
+        "stakes_level": _STAKES,
+        "autonomy_level": _AUTONOMY,
+        "consecutive_successes": _INT,
+        "consecutive_rejections": _INT,
+        "auto_demote_threshold": _INT,
+        "updated_at": _NULL_STR,
+        "decision": TRUST_DECISION_VIEW,
+    },
+    closed=True,
+)
+
+ROLE_TEMPLATE_PLAYBOOK_VIEW = _object(
+    {
+        "slug": _STR,
+        "title": _STR,
+        "trigger_keywords": _array(_STR),
+        "sop_markdown": _STR,
+        "required_tools": _array(_STR),
+        "stakes_level": _STAKES,
+    },
+    closed=True,
+)
+
+ROLE_TEMPLATE_TRUST_VIEW = _object(
+    {
+        "action_class": _STR,
+        "stakes_level": _STAKES,
+        "autonomy_level": _AUTONOMY,
+        "auto_demote_threshold": _INT,
+    },
+    closed=True,
+)
+
+ROLE_TEMPLATE_VIEW = _object(
+    {
+        "template_id": _STR,
+        "name": _STR,
+        "summary": _STR,
+        "posture": _STR,
+        "soul_markdown": _STR,
+        "read_only": _BOOL,
+        "playbooks": _array(ROLE_TEMPLATE_PLAYBOOK_VIEW),
+        "trust_policies": _array(ROLE_TEMPLATE_TRUST_VIEW),
+    },
+    closed=True,
+)
+
+SCHEMAS = {
+    "DigitalEmployeePlaybook": PLAYBOOK_VIEW,
+    "DigitalEmployeeMatchedPlaybook": MATCHED_PLAYBOOK_VIEW,
+    "DigitalEmployeeOwnedTrigger": OWNED_TRIGGER_VIEW,
+    "DigitalEmployeeEntityWatch": ENTITY_WATCH_VIEW,
+    "DigitalEmployeeTrustDecision": TRUST_DECISION_VIEW,
+    "DigitalEmployeeTrustPolicy": TRUST_POLICY_VIEW,
+    "DigitalEmployeeRoleTemplate": ROLE_TEMPLATE_VIEW,
+}
+RESULTS: dict[str, dict] = {}
+
+
+def _op(action: str, summary: str, detail: str, request: dict, result: dict, *, risk: str = "write") -> Operation:
+    description = f"{summary} {detail}".strip() if detail else summary
+    return Operation(
+        "digital_employees." + action,
+        "POST",
+        "/api/v1/digital_employees/" + action,
+        summary,
+        description,
+        request,
+        result,
+        risk=risk,
+        operator_only=True,
+        level=ActionLevel.INSIDE,
+    )
+
+
+OPERATIONS = (
+    _op(
+        "playbooks_list",
+        "List on-demand Playbooks for a Digital Employee.",
+        "Optionally filtered by manager_id or enabled state. Operator only.",
+        _object({"manager_id": _STR, "enabled_only": _BOOL}, [], closed=True),
+        _object({"playbooks": _array(PLAYBOOK_VIEW)}, closed=True),
+        risk="read",
+    ),
+    _op(
+        "playbooks_upsert",
+        "Create or update an on-demand Playbook for a Digital Employee.",
+        "Upserts by (manager_id, slug) and increments version on updates. Operator only.",
+        _object(
+            {
+                "playbook_id": _STR,
+                "manager_id": _NON_EMPTY,
+                "slug": _NON_EMPTY,
+                "title": _NON_EMPTY,
+                "trigger_keywords": _array(_STR),
+                "sop_markdown": _STR,
+                "required_tools": _array(_STR),
+                "stakes_level": _STAKES,
+                "enabled": _BOOL,
+            },
+            ["manager_id", "slug", "title"],
+            closed=True,
+        ),
+        _object({"playbook": PLAYBOOK_VIEW}, closed=True),
+    ),
+    _op(
+        "playbooks_delete",
+        "Delete a Digital Employee Playbook by playbook_id.",
+        "Operator only.",
+        _object({"playbook_id": _NON_EMPTY}, ["playbook_id"], closed=True),
+        _object({"deleted": _STR}, closed=True),
+    ),
+    _op(
+        "playbooks_match",
+        "Select turn-relevant Playbooks for a query under a strict character budget.",
+        "Returns matched Playbooks and bounded injection markdown. Operator only.",
+        _object(
+            {
+                "manager_id": _NON_EMPTY,
+                "query_text": _STR,
+                "max_playbooks": {"type": "integer", "minimum": 1, "maximum": 10},
+                "max_chars": {"type": "integer", "minimum": 100, "maximum": 16000},
+            },
+            ["manager_id", "query_text"],
+            closed=True,
+        ),
+        _object(
+            {
+                "matches": _array(MATCHED_PLAYBOOK_VIEW),
+                "rendered_markdown": _STR,
+            },
+            closed=True,
+        ),
+        risk="read",
+    ),
+    _op(
+        "triggers_list",
+        "List schedules and webhooks owned by a Digital Employee.",
+        "Optionally filtered by manager_id or trigger_kind. Operator only.",
+        _object({"manager_id": _STR, "trigger_kind": _TRIGGER_KIND}, [], closed=True),
+        _object({"triggers": _array(OWNED_TRIGGER_VIEW)}, closed=True),
+        risk="read",
+    ),
+    _op(
+        "triggers_bind",
+        "Bind exclusive ownership of a schedule or webhook trigger to a Digital Employee.",
+        "Fails with 409 if owned by another manager. Operator only.",
+        _object(
+            {
+                "binding_id": _STR,
+                "manager_id": _NON_EMPTY,
+                "trigger_kind": _TRIGGER_KIND,
+                "trigger_id": _NON_EMPTY,
+            },
+            ["manager_id", "trigger_kind", "trigger_id"],
+            closed=True,
+        ),
+        _object({"trigger": OWNED_TRIGGER_VIEW}, closed=True),
+    ),
+    _op(
+        "triggers_unbind",
+        "Unbind a schedule or webhook trigger from its Digital Employee.",
+        "Matches by binding_id or (trigger_kind, trigger_id). Operator only.",
+        _object(
+            {
+                "binding_id": _STR,
+                "manager_id": _STR,
+                "trigger_kind": _TRIGGER_KIND,
+                "trigger_id": _STR,
+            },
+            [],
+            closed=True,
+        ),
+        _object({"deleted": _STR}, closed=True),
+    ),
+    _op(
+        "watches_list",
+        "List durable EntityWatch records for a Digital Employee.",
+        "Optionally filtered by manager_id, state, or entity_kind. Operator only.",
+        _object({"manager_id": _STR, "state": _WATCH_STATE, "entity_kind": _STR}, [], closed=True),
+        _object({"watches": _array(ENTITY_WATCH_VIEW)}, closed=True),
+        risk="read",
+    ),
+    _op(
+        "watches_upsert",
+        "Create or update an EntityWatch tracked by a Digital Employee.",
+        "Upserts by (manager_id, entity_kind, entity_ref). Operator only.",
+        _object(
+            {
+                "watch_id": _STR,
+                "manager_id": _NON_EMPTY,
+                "entity_kind": _NON_EMPTY,
+                "entity_ref": _NON_EMPTY,
+                "state": _WATCH_STATE,
+                "last_fingerprint": _STR,
+                "attempt_count": {"type": "integer", "minimum": 0},
+                "max_attempts": {"type": "integer", "minimum": 1, "maximum": 20},
+                "human_takeover": _BOOL,
+                "bot_allowlist": _array(_STR),
+                "metadata": _OBJ,
+            },
+            ["manager_id", "entity_kind", "entity_ref"],
+            closed=True,
+        ),
+        _object({"watch": ENTITY_WATCH_VIEW}, closed=True),
+    ),
+    _op(
+        "watches_transition",
+        "Advance an EntityWatch state with transition validation and safety breakers.",
+        "Enforces validated transitions, human-takeover auto-pause, and 3-strike circuit breaker. Operator only.",
+        _object(
+            {
+                "watch_id": _NON_EMPTY,
+                "target_state": _WATCH_STATE,
+                "fingerprint": _STR,
+                "increment_attempt": _BOOL,
+                "reset_attempts": _BOOL,
+                "clear_human_takeover": _BOOL,
+                "record_human_activity": _BOOL,
+                "actor": _STR,
+                "summary": _STR,
+                "reason": _STR,
+            },
+            ["watch_id"],
+            closed=True,
+        ),
+        _object({"watch": ENTITY_WATCH_VIEW, "circuit_breaker_tripped": _BOOL}, closed=True),
+    ),
+    _op(
+        "watches_verify_fingerprint",
+        "Verify an EntityWatch fingerprint before executing an approved action.",
+        "Returns 409 fingerprint_drifted on mismatch. Operator only.",
+        _object(
+            {
+                "watch_id": _NON_EMPTY,
+                "expected_fingerprint": _NON_EMPTY,
+            },
+            ["watch_id", "expected_fingerprint"],
+            closed=True,
+        ),
+        _object(
+            {
+                "verified": _BOOL,
+                "watch_id": _STR,
+                "fingerprint": _STR,
+                "state": _WATCH_STATE,
+                "action_permitted": _BOOL,
+            },
+            closed=True,
+        ),
+        risk="read",
+    ),
+    _op(
+        "trust_list",
+        "List L0-L3 trust graduation policies and effective clamped decisions.",
+        "Optionally filtered by manager_id. Operator only.",
+        _object({"manager_id": _STR}, [], closed=True),
+        _object({"policies": _array(TRUST_POLICY_VIEW)}, closed=True),
+        risk="read",
+    ),
+    _op(
+        "trust_set",
+        "Set or update an L0-L3 trust graduation policy for an action class.",
+        "High and critical stakes always remain clamped to L1_confirm. Operator only.",
+        _object(
+            {
+                "policy_id": _STR,
+                "manager_id": _NON_EMPTY,
+                "action_class": _NON_EMPTY,
+                "stakes_level": _STAKES,
+                "autonomy_level": _AUTONOMY,
+                "auto_demote_threshold": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            ["manager_id", "action_class"],
+            closed=True,
+        ),
+        _object({"policy": TRUST_POLICY_VIEW}, closed=True),
+    ),
+    _op(
+        "trust_record_outcome",
+        "Record a trust outcome and run the auto-demotion circuit breaker.",
+        "Accepts approved, rejected, failed, or rolled_back and demotes on consecutive failures. Operator only.",
+        _object(
+            {
+                "manager_id": _NON_EMPTY,
+                "action_class": _NON_EMPTY,
+                "outcome": _OUTCOME,
+            },
+            ["manager_id", "action_class", "outcome"],
+            closed=True,
+        ),
+        _object(
+            {
+                "policy": TRUST_POLICY_VIEW,
+                "outcome": _OUTCOME,
+                "previous_autonomy": _AUTONOMY,
+                "new_autonomy": _AUTONOMY,
+                "demoted": _BOOL,
+                "promotion_eligible": _BOOL,
+                "reason": _STR,
+            },
+            closed=True,
+        ),
+    ),
+    _op(
+        "role_templates_list",
+        "List built-in safe Digital Employee role templates.",
+        "Includes read_only_investigator and pr_review_guardian. Operator only.",
+        _object({}, [], closed=True),
+        _object({"templates": _array(ROLE_TEMPLATE_VIEW)}, closed=True),
+        risk="read",
+    ),
+    _op(
+        "apply_role_template",
+        "Apply a built-in safe role template's Playbooks and Trust Matrix.",
+        "Populates Playbooks and Trust Policies for the chosen Digital Employee. Operator only.",
+        _object(
+            {
+                "manager_id": _NON_EMPTY,
+                "template_id": _NON_EMPTY,
+            },
+            ["manager_id", "template_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "manager_id": _STR,
+                "template": ROLE_TEMPLATE_VIEW,
+                "playbooks": _array(PLAYBOOK_VIEW),
+                "trust_policies": _array(TRUST_POLICY_VIEW),
+            },
+            closed=True,
+        ),
+    ),
+    _op(
+        "scratchpad_tidy",
+        "Run deterministic zero-tool Tidy-up on a Digital Employee's working scratchpad.",
+        "Strictly scoped to ephemeral scratchpad entries; never mutates vault or Playbooks. Operator only.",
+        _object(
+            {
+                "manager_id": _NON_EMPTY,
+                "max_active": {"type": "integer", "minimum": 0, "maximum": 500},
+                "stale_days": {"type": "integer", "minimum": 0, "maximum": 365},
+                "dry_run": _BOOL,
+            },
+            ["manager_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "manager_id": _STR,
+                "dry_run": _BOOL,
+                "batch_id": _STR,
+                "archived_count": _INT,
+                "archive_entry_ids": _array(_STR),
+                "kept_entry_ids": _array(_STR),
+                "reasons": _OBJ,
+                "total_active_before": _INT,
+                "total_active_after": _INT,
+            },
+            closed=True,
+        ),
+    ),
+    _op(
+        "scratchpad_undo",
+        "Undo a working-scratchpad Tidy-up batch and restore archived entries.",
+        "Restores entries archived under batch_id. Operator only.",
+        _object(
+            {
+                "batch_id": _NON_EMPTY,
+                "manager_id": _STR,
+            },
+            ["batch_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "batch_id": _STR,
+                "restored_count": _INT,
+                "restored_entry_ids": _array(_STR),
+            },
+            closed=True,
+        ),
+    ),
+)
+
+
+def _with_trust_decision(policy_row: dict) -> dict:
+    decision = trust_graduation.evaluate_autonomy(policy_row)
+    return {**policy_row, "decision": decision.to_dict()}
+
+
+async def run(server, operation, arguments, principal, headers):
+    action = operation.operation_id.rsplit(".", 1)[1]
+    try:
+        if action == "playbooks_list":
+            rows = await db_autonomy.list_playbooks(
+                arguments.get("manager_id"),
+                enabled_only=bool(arguments.get("enabled_only", False)),
+            )
+            return {"playbooks": rows}
+
+        if action == "playbooks_upsert":
+            slug = playbooks.normalize_slug(arguments["slug"])
+            row = await db_autonomy.upsert_playbook(
+                playbook_id=arguments.get("playbook_id"),
+                manager_id=arguments["manager_id"].strip(),
+                slug=slug,
+                title=arguments["title"].strip(),
+                trigger_keywords=arguments.get("trigger_keywords", ()),
+                sop_markdown=arguments.get("sop_markdown", ""),
+                required_tools=arguments.get("required_tools", ()),
+                stakes_level=arguments.get("stakes_level", "medium"),
+                enabled=arguments.get("enabled", True),
+            )
+            return {"playbook": row}
+
+        if action == "playbooks_delete":
+            deleted = await db_autonomy.delete_playbook(arguments["playbook_id"])
+            if deleted is None:
+                raise PublicOpError(ErrorCode.NOT_FOUND, f"playbook {arguments['playbook_id']!r} not found")
+            return {"deleted": deleted["playbook_id"]}
+
+        if action == "playbooks_match":
+            rows = await db_autonomy.list_playbooks(arguments["manager_id"], enabled_only=True)
+            max_playbooks = int(arguments.get("max_playbooks", playbooks.DEFAULT_MAX_PLAYBOOKS))
+            max_chars = int(arguments.get("max_chars", playbooks.DEFAULT_MAX_PLAYBOOK_CHARS))
+            matched = playbooks.select_relevant_playbooks(
+                rows,
+                arguments["query_text"],
+                max_playbooks=max_playbooks,
+                max_chars=max_chars,
+            )
+            rendered = playbooks.render_playbook_injection(matched, max_chars=max_chars)
+            return {
+                "matches": [m.to_dict() for m in matched],
+                "rendered_markdown": rendered,
+            }
+
+        if action == "triggers_list":
+            rows = await db_autonomy.list_owned_triggers(
+                arguments.get("manager_id"),
+                trigger_kind=arguments.get("trigger_kind"),
+            )
+            return {"triggers": rows}
+
+        if action == "triggers_bind":
+            try:
+                row = await db_autonomy.bind_owned_trigger(
+                    binding_id=arguments.get("binding_id"),
+                    manager_id=arguments["manager_id"].strip(),
+                    trigger_kind=arguments["trigger_kind"],
+                    trigger_id=arguments["trigger_id"].strip(),
+                )
+            except PermissionError as exc:
+                raise PublicOpError(ErrorCode.CONFLICT, str(exc)) from None
+            return {"trigger": row}
+
+        if action == "triggers_unbind":
+            deleted = await db_autonomy.unbind_owned_trigger(
+                binding_id=arguments.get("binding_id"),
+                manager_id=arguments.get("manager_id"),
+                trigger_kind=arguments.get("trigger_kind"),
+                trigger_id=arguments.get("trigger_id"),
+            )
+            if deleted is None:
+                raise PublicOpError(ErrorCode.NOT_FOUND, "owned trigger binding not found")
+            return {"deleted": deleted["binding_id"]}
+
+        if action == "watches_list":
+            rows = await db_autonomy.list_watches(
+                arguments.get("manager_id"),
+                state=arguments.get("state"),
+                entity_kind=arguments.get("entity_kind"),
+            )
+            return {"watches": rows}
+
+        if action == "watches_upsert":
+            row = await db_autonomy.upsert_watch(
+                watch_id=arguments.get("watch_id"),
+                manager_id=arguments["manager_id"].strip(),
+                entity_kind=arguments["entity_kind"].strip(),
+                entity_ref=arguments["entity_ref"].strip(),
+                state=arguments.get("state", entity_watch.WatchState.WATCHING.value),
+                last_fingerprint=arguments.get("last_fingerprint", "").strip(),
+                attempt_count=int(arguments.get("attempt_count", 0)),
+                max_attempts=int(arguments.get("max_attempts", 3)),
+                human_takeover=bool(arguments.get("human_takeover", False)),
+                bot_allowlist=arguments.get("bot_allowlist", ()),
+                metadata=arguments.get("metadata") or {},
+            )
+            return {"watch": row}
+
+        if action == "watches_transition":
+            existing = await db_autonomy.get_watch(arguments["watch_id"])
+            if existing is None:
+                raise PublicOpError(ErrorCode.NOT_FOUND, f"entity watch {arguments['watch_id']!r} not found")
+            tripped = False
+            if arguments.get("record_human_activity"):
+                updated_model = entity_watch.record_human_activity(
+                    existing,
+                    actor=arguments.get("actor", ""),
+                    summary=arguments.get("summary", ""),
+                )
+            else:
+                target_state = arguments.get("target_state")
+                if not target_state:
+                    raise PublicOpError(
+                        ErrorCode.INVALID,
+                        "provide target_state or set record_human_activity=true",
+                    )
+                updated_model, tripped = entity_watch.transition_watch(
+                    existing,
+                    target_state,
+                    fingerprint=arguments.get("fingerprint"),
+                    increment_attempt=bool(arguments.get("increment_attempt", False)),
+                    reset_attempts=bool(arguments.get("reset_attempts", False)),
+                    clear_human_takeover=bool(arguments.get("clear_human_takeover", False)),
+                    reason=arguments.get("reason", ""),
+                )
+            persisted = await db_autonomy.update_watch(
+                existing["watch_id"],
+                state=updated_model.state.value,
+                last_fingerprint=updated_model.last_fingerprint,
+                attempt_count=updated_model.attempt_count,
+                max_attempts=updated_model.max_attempts,
+                human_takeover=updated_model.human_takeover,
+                bot_allowlist=updated_model.bot_allowlist,
+                metadata=updated_model.metadata,
+            )
+            return {"watch": persisted, "circuit_breaker_tripped": tripped}
+
+        if action == "watches_verify_fingerprint":
+            existing = await db_autonomy.get_watch(arguments["watch_id"])
+            if existing is None:
+                raise PublicOpError(ErrorCode.NOT_FOUND, f"entity watch {arguments['watch_id']!r} not found")
+            return entity_watch.verify_action_fingerprint(
+                existing,
+                arguments["expected_fingerprint"],
+            )
+
+        if action == "trust_list":
+            rows = await db_autonomy.list_trust_policies(arguments.get("manager_id"))
+            return {"policies": [_with_trust_decision(row) for row in rows]}
+
+        if action == "trust_set":
+            manager_id = arguments["manager_id"].strip()
+            action_class = arguments["action_class"].strip()
+            existing = await db_autonomy.get_trust_policy(manager_id, action_class)
+            row = await db_autonomy.upsert_trust_policy(
+                policy_id=arguments.get("policy_id") or (existing["policy_id"] if existing else None),
+                manager_id=manager_id,
+                action_class=action_class,
+                stakes_level=arguments.get("stakes_level", existing["stakes_level"] if existing else "medium"),
+                autonomy_level=arguments.get(
+                    "autonomy_level",
+                    existing["autonomy_level"] if existing else trust_graduation.AutonomyLevel.L1_CONFIRM.value,
+                ),
+                consecutive_successes=existing["consecutive_successes"] if existing else 0,
+                consecutive_rejections=existing["consecutive_rejections"] if existing else 0,
+                auto_demote_threshold=int(
+                    arguments.get(
+                        "auto_demote_threshold",
+                        existing["auto_demote_threshold"] if existing else 2,
+                    )
+                ),
+            )
+            return {"policy": _with_trust_decision(row)}
+
+        if action == "trust_record_outcome":
+            manager_id = arguments["manager_id"].strip()
+            action_class = arguments["action_class"].strip()
+            existing = await db_autonomy.get_trust_policy(manager_id, action_class)
+            if existing is None:
+                raise PublicOpError(
+                    ErrorCode.NOT_FOUND,
+                    f"trust policy for ({manager_id!r}, {action_class!r}) not found",
+                )
+            outcome_result = trust_graduation.record_trust_outcome(
+                existing,
+                outcome=arguments["outcome"],
+            )
+            updated_row = await db_autonomy.upsert_trust_policy(
+                policy_id=existing["policy_id"],
+                manager_id=manager_id,
+                action_class=action_class,
+                stakes_level=outcome_result.policy.stakes_level.value,
+                autonomy_level=outcome_result.policy.autonomy_level.value,
+                consecutive_successes=outcome_result.policy.consecutive_successes,
+                consecutive_rejections=outcome_result.policy.consecutive_rejections,
+                auto_demote_threshold=outcome_result.policy.auto_demote_threshold,
+            )
+            return {
+                "policy": _with_trust_decision(updated_row),
+                "outcome": outcome_result.outcome.value,
+                "previous_autonomy": outcome_result.previous_autonomy.value,
+                "new_autonomy": outcome_result.new_autonomy.value,
+                "demoted": outcome_result.demoted,
+                "promotion_eligible": outcome_result.promotion_eligible,
+                "reason": outcome_result.reason,
+            }
+
+        if action == "role_templates_list":
+            return {"templates": playbooks.list_role_templates()}
+
+        if action == "apply_role_template":
+            manager_id = arguments["manager_id"].strip()
+            try:
+                template = playbooks.get_role_template(arguments["template_id"].strip())
+            except KeyError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+            applied_playbooks = []
+            for pb in template.playbooks:
+                applied_playbooks.append(
+                    await db_autonomy.upsert_playbook(
+                        manager_id=manager_id,
+                        slug=pb.slug,
+                        title=pb.title,
+                        trigger_keywords=pb.trigger_keywords,
+                        sop_markdown=pb.sop_markdown,
+                        required_tools=pb.required_tools,
+                        stakes_level=pb.stakes_level,
+                        enabled=True,
+                    )
+                )
+            applied_policies = []
+            for tp in template.trust_policies:
+                row = await db_autonomy.upsert_trust_policy(
+                    manager_id=manager_id,
+                    action_class=tp.action_class,
+                    stakes_level=tp.stakes_level,
+                    autonomy_level=tp.autonomy_level,
+                    consecutive_successes=0,
+                    consecutive_rejections=0,
+                    auto_demote_threshold=tp.auto_demote_threshold,
+                )
+                applied_policies.append(_with_trust_decision(row))
+            return {
+                "manager_id": manager_id,
+                "template": template.to_dict(),
+                "playbooks": applied_playbooks,
+                "trust_policies": applied_policies,
+            }
+
+        if action == "scratchpad_tidy":
+            manager_id = arguments["manager_id"].strip()
+            max_active = int(arguments.get("max_active", trust_graduation.DEFAULT_SCRATCHPAD_MAX_ACTIVE))
+            stale_days = int(arguments.get("stale_days", trust_graduation.DEFAULT_SCRATCHPAD_STALE_DAYS))
+            dry_run = bool(arguments.get("dry_run", False))
+            entries = await db_autonomy.list_scratchpad_entries(manager_id, include_archived=False)
+            plan = trust_graduation.plan_scratchpad_tidy(
+                entries,
+                max_active=max_active,
+                stale_days=stale_days,
+            )
+            archived_rows = []
+            if not dry_run and plan.archive_entry_ids:
+                archived_rows = await db_autonomy.apply_scratchpad_tidy_batch(
+                    manager_id,
+                    plan.archive_entry_ids,
+                    plan.batch_id,
+                )
+            archived_count = len(plan.archive_entry_ids) if dry_run else len(archived_rows)
+            return {
+                "manager_id": manager_id,
+                "dry_run": dry_run,
+                "batch_id": plan.batch_id,
+                "archived_count": archived_count,
+                "archive_entry_ids": list(plan.archive_entry_ids),
+                "kept_entry_ids": list(plan.kept_entry_ids),
+                "reasons": dict(plan.reasons),
+                "total_active_before": plan.total_active_before,
+                "total_active_after": plan.total_active_after,
+            }
+
+        if action == "scratchpad_undo":
+            result = await trust_graduation.undo_tidy_batch(
+                arguments["batch_id"],
+                manager_id=arguments.get("manager_id"),
+            )
+            return {
+                "batch_id": result["batch_id"],
+                "restored_count": result["restored_count"],
+                "restored_entry_ids": result["restored_entry_ids"],
+            }
+
+        raise PublicOpError(ErrorCode.INVALID, f"unknown action: {action}")
+    except entity_watch.FingerprintDriftError as exc:
+        raise PublicOpError(
+            ErrorCode.FINGERPRINT_DRIFTED,
+            str(exc),
+            details={
+                "watch_id": exc.watch_id,
+                "expected_fingerprint": exc.expected_fingerprint,
+                "actual_fingerprint": exc.actual_fingerprint,
+            },
+        ) from None
+    except entity_watch.InvalidWatchTransitionError as exc:
+        raise PublicOpError(ErrorCode.CONFLICT, str(exc)) from None
+    except (entity_watch.WatchError, ValueError) as exc:
+        raise PublicOpError(ErrorCode.INVALID, str(exc)) from None

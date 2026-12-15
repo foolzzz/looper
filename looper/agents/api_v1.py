@@ -40,6 +40,7 @@ STATUS: dict[ErrorCode, str] = {
     ErrorCode.BLOCKED: "403 Forbidden",
     ErrorCode.NOT_FOUND: "404 Not Found",
     ErrorCode.CONFLICT: "409 Conflict",
+    ErrorCode.FINGERPRINT_DRIFTED: "409 Conflict",
     ErrorCode.TASK_ACTIVE: "400 Bad Request",
     ErrorCode.TASK_RUN_CHANGED: "409 Conflict",
     ErrorCode.REQUIREMENT_CHANGED: "409 Conflict",

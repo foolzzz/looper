@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { PeerCertificate } from "node:tls";
 import { computeDerSha256Hex, normalizeCertFingerprint } from "./tls-pinning";
+import { type RawGateListRow, type TrayGateItem, extractTrayGateItem } from "./tray-controller";
 
 export const DEFAULT_LOCAL_URL = "http://127.0.0.1:8767";
 
@@ -380,24 +381,454 @@ export async function fetchServerSummary(params: {
   }
 }
 
-export async function sendQuickAskMessage(params: {
+export interface ServerAuthParams {
   baseUrl: string;
-  text: string;
   bearerToken?: string | null;
   cookieHeader?: string | null;
   pinnedSha256?: string | null;
-}): Promise<{ messageId?: string; sessionId?: string }> {
-  const { baseUrl, text, bearerToken, cookieHeader, pinnedSha256 } = params;
+  timeoutMs?: number;
+}
+
+export interface QuickAskTargetRef {
+  kind: "manager" | "planner" | "task";
+  id?: string;
+  taskId?: string;
+}
+
+export interface OperatorChatTargetItem {
+  kind: "manager" | "planner";
+  id: string;
+  taskId?: string;
+  name: string;
+  status?: string;
+  requirement?: string;
+  canSend: boolean;
+}
+
+export interface ChatMessagePreview {
+  messageId: string;
+  role: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface QuickAskAttachmentPayload {
+  filename: string;
+  content_base64: string;
+}
+
+export async function fetchWaitingUserGates(
+  params: ServerAuthParams & { limit?: number },
+): Promise<{ gates: TrayGateItem[]; total: number }> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 4000, limit = 3 } = params;
+  const origin = new URL(baseUrl).origin;
+  const headers = buildAuthHeaders(bearerToken, cookieHeader);
+  try {
+    const res = await directHttpRequest({
+      url: `${origin}/api/v1/ops/gates/list`,
+      method: "POST",
+      headers,
+      body: JSON.stringify({ state: "open", waiting_on: "user", limit }),
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return { gates: [], total: 0 };
+    }
+    const parsed = JSON.parse(res.body) as {
+      status?: string;
+      result?: {
+        gates?: RawGateListRow[];
+        total?: number;
+        counts?: { waiting_user?: number };
+      };
+    };
+    if (parsed.status !== "ok" || !parsed.result) {
+      return { gates: [], total: 0 };
+    }
+    const rawGates = Array.isArray(parsed.result.gates) ? parsed.result.gates : [];
+    const gates: TrayGateItem[] = [];
+    for (const row of rawGates) {
+      const item = extractTrayGateItem(row);
+      if (item) gates.push(item);
+    }
+    const total =
+      typeof parsed.result.counts?.waiting_user === "number"
+        ? parsed.result.counts.waiting_user
+        : typeof parsed.result.total === "number"
+          ? parsed.result.total
+          : gates.length;
+    return { gates: gates.slice(0, limit), total };
+  } catch {
+    return { gates: [], total: 0 };
+  }
+}
+
+/**
+ * Check `/api/v1/attention/settings_get` first and ONLY call `/api/v1/attention/summary`
+ * when attention is explicitly enabled. Returns null when disabled or unavailable.
+ */
+export async function fetchAttentionCountIfEnabled(params: ServerAuthParams): Promise<number | null> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 4000 } = params;
+  const origin = new URL(baseUrl).origin;
+  const headers = buildAuthHeaders(bearerToken, cookieHeader);
+  try {
+    const settingsRes = await directHttpRequest({
+      url: `${origin}/api/v1/attention/settings_get`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (settingsRes.statusCode < 200 || settingsRes.statusCode >= 300) {
+      return null;
+    }
+    const settingsData = JSON.parse(settingsRes.body) as {
+      status?: string;
+      result?: { enabled?: boolean };
+    };
+    if (settingsData.status !== "ok" || settingsData.result?.enabled !== true) {
+      return null;
+    }
+
+    const summaryRes = await directHttpRequest({
+      url: `${origin}/api/v1/attention/summary`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (summaryRes.statusCode < 200 || summaryRes.statusCode >= 300) {
+      return null;
+    }
+    const summaryData = JSON.parse(summaryRes.body) as {
+      status?: string;
+      result?: { total?: number };
+    };
+    if (summaryData.status !== "ok" || typeof summaryData.result?.total !== "number") {
+      return null;
+    }
+    return summaryData.result.total;
+  } catch {
+    return null;
+  }
+}
+
+export async function replyToGate(
+  params: ServerAuthParams & {
+    taskId: string;
+    step: string;
+    text: string;
+    agendaItemId?: string | null;
+    option?: string | null;
+  },
+): Promise<{ delivered?: string }> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 8000 } = params;
+  const trimmed = params.text.trim();
+  if (!trimmed) {
+    throw new Error("Gate reply must not be empty");
+  }
+  const origin = new URL(baseUrl).origin;
+  const body: Record<string, string> = {
+    task_id: params.taskId,
+    gate: params.step,
+    text: trimmed,
+  };
+  if (params.agendaItemId && params.option) {
+    body.agenda_item = params.agendaItemId;
+    body.option = params.option;
+  }
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/ops/gates/reply`,
+    method: "POST",
+    headers: buildAuthHeaders(bearerToken, cookieHeader),
+    body: JSON.stringify(body),
+    timeoutMs,
+    pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Gate reply failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    result?: { delivered?: string };
+    error?: { message?: string };
+  };
+  if (parsed.status !== "ok") {
+    throw new Error(parsed.error?.message || "Server rejected gate reply");
+  }
+  return { delivered: parsed.result?.delivered };
+}
+
+export async function fetchOperatorChatTargets(
+  params: ServerAuthParams,
+): Promise<OperatorChatTargetItem[]> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 4000 } = params;
+  const origin = new URL(baseUrl).origin;
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/operator_chat/targets`,
+    method: "POST",
+    headers: buildAuthHeaders(bearerToken, cookieHeader),
+    body: "{}",
+    timeoutMs,
+    pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Failed to fetch chat targets (HTTP ${res.statusCode})`);
+  }
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    result?: {
+      targets?: Array<{
+        kind?: string;
+        id?: string;
+        task_id?: string;
+        name?: string;
+        status?: string;
+        requirement?: string;
+        can_send?: boolean;
+      }>;
+    };
+  };
+  if (parsed.status !== "ok" || !Array.isArray(parsed.result?.targets)) {
+    return [];
+  }
+
+  const out: OperatorChatTargetItem[] = [];
+  for (const raw of parsed.result.targets) {
+    if (!raw || raw.can_send !== true) continue;
+    if (raw.kind === "manager" && typeof raw.id === "string" && raw.id) {
+      out.push({
+        kind: "manager",
+        id: raw.id,
+        name:
+          typeof raw.name === "string" && raw.name.trim()
+            ? raw.name.trim()
+            : raw.id === "manager"
+              ? "Manager"
+              : raw.id,
+        canSend: true,
+      });
+    } else if (
+      raw.kind === "planner" &&
+      typeof raw.id === "string" &&
+      typeof raw.task_id === "string" &&
+      raw.task_id
+    ) {
+      out.push({
+        kind: "planner",
+        id: raw.id,
+        taskId: raw.task_id,
+        name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : raw.task_id,
+        status: typeof raw.status === "string" ? raw.status : undefined,
+        requirement: typeof raw.requirement === "string" ? raw.requirement : undefined,
+        canSend: true,
+      });
+    }
+  }
+  return out;
+}
+
+export async function fetchTargetRecentMessages(
+  params: ServerAuthParams & { target: QuickAskTargetRef; limit?: number },
+): Promise<{ sessionId: string | null; messages: ChatMessagePreview[] }> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 4000, target, limit = 3 } = params;
+  const origin = new URL(baseUrl).origin;
+  const headers = buildAuthHeaders(bearerToken, cookieHeader);
+
+  let sessionId: string | null = null;
+  let managerId: string | undefined;
+
+  if (target.kind === "manager") {
+    managerId = target.id && target.id !== "manager" ? target.id : undefined;
+    try {
+      const sessionsRes = await directHttpRequest({
+        url: `${origin}/api/v1/operator_chat/sessions`,
+        method: "POST",
+        headers,
+        body: JSON.stringify(managerId ? { manager: managerId } : {}),
+        timeoutMs,
+        pinnedSha256,
+      });
+      if (sessionsRes.statusCode >= 200 && sessionsRes.statusCode < 300) {
+        const parsed = JSON.parse(sessionsRes.body) as {
+          status?: string;
+          result?: { sessions?: Array<{ session_id?: string }> };
+        };
+        const first = parsed.result?.sessions?.[0];
+        if (typeof first?.session_id === "string" && first.session_id) {
+          sessionId = first.session_id;
+        }
+      }
+    } catch {
+      return { sessionId: null, messages: [] };
+    }
+  } else if (target.kind === "planner" && target.taskId) {
+    sessionId = `planner-${target.taskId}`;
+  } else if (target.kind === "task" && target.taskId) {
+    sessionId = `task-chat:${target.taskId}`;
+  }
+
+  if (!sessionId) {
+    return { sessionId: null, messages: [] };
+  }
+
+  try {
+    const msgRes = await directHttpRequest({
+      url: `${origin}/api/v1/operator_chat/messages`,
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        session_id: sessionId,
+        limit,
+        ...(managerId ? { manager: managerId } : {}),
+      }),
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (msgRes.statusCode < 200 || msgRes.statusCode >= 300) {
+      return { sessionId, messages: [] };
+    }
+    const parsed = JSON.parse(msgRes.body) as {
+      status?: string;
+      result?: {
+        messages?: Array<{
+          message_id?: string;
+          role?: string;
+          content?: string;
+          created_at?: string;
+        }>;
+      };
+    };
+    const rawList = Array.isArray(parsed.result?.messages) ? parsed.result!.messages : [];
+    const messages: ChatMessagePreview[] = rawList
+      .slice(-limit)
+      .filter((m) => m && typeof m.content === "string")
+      .map((m) => ({
+        messageId: typeof m.message_id === "string" ? m.message_id : "",
+        role: typeof m.role === "string" ? m.role : "assistant",
+        content: m.content ?? "",
+        createdAt: typeof m.created_at === "string" ? m.created_at : "",
+      }));
+    return { sessionId, messages };
+  } catch {
+    return { sessionId, messages: [] };
+  }
+}
+
+export async function createDirectTask(
+  params: ServerAuthParams & { requirement: string; projectId?: string | null },
+): Promise<{ taskId: string; projectId: string; status: string }> {
+  const { baseUrl, bearerToken, cookieHeader, pinnedSha256, timeoutMs = 8000 } = params;
+  const requirement = params.requirement.trim();
+  if (!requirement) {
+    throw new Error("Task requirement must not be empty");
+  }
+  const origin = new URL(baseUrl).origin;
+  const headers = buildAuthHeaders(bearerToken, cookieHeader);
+
+  let projectId = params.projectId?.trim() || "";
+  if (!projectId) {
+    const projRes = await directHttpRequest({
+      url: `${origin}/api/v1/project_admin/list`,
+      method: "POST",
+      headers,
+      body: "{}",
+      timeoutMs,
+      pinnedSha256,
+    });
+    if (projRes.statusCode < 200 || projRes.statusCode >= 300) {
+      throw new Error(`Failed to resolve project list (HTTP ${projRes.statusCode})`);
+    }
+    const projData = JSON.parse(projRes.body) as {
+      status?: string;
+      result?: { projects?: Array<{ project_id?: string }> };
+    };
+    const first = projData.result?.projects?.[0];
+    if (!first?.project_id) {
+      throw new Error("No Looper project exists yet; create a project in Looper first");
+    }
+    projectId = first.project_id;
+  }
+
+  const res = await directHttpRequest({
+    url: `${origin}/api/v1/tasks/create`,
+    method: "POST",
+    headers,
+    body: JSON.stringify({ project_id: projectId, requirement }),
+    timeoutMs,
+    pinnedSha256,
+  });
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`Task creation failed with HTTP ${res.statusCode}: ${res.body.slice(0, 200)}`);
+  }
+  const parsed = JSON.parse(res.body) as {
+    status?: string;
+    result?: { task_id?: string; project_id?: string; status?: string };
+    error?: { message?: string };
+    impact?: string;
+  };
+  if (parsed.status === "needs_confirmation") {
+    throw new Error(parsed.impact || "Task creation requires confirmation in Looper");
+  }
+  if (parsed.status !== "ok" || !parsed.result?.task_id) {
+    throw new Error(parsed.error?.message || "Server rejected task creation");
+  }
+  return {
+    taskId: parsed.result.task_id,
+    projectId: parsed.result.project_id || projectId,
+    status: parsed.result.status || "ready",
+  };
+}
+
+export async function sendQuickAskMessage(params: {
+  baseUrl: string;
+  text: string;
+  target?: QuickAskTargetRef;
+  sessionId?: string | null;
+  attachments?: QuickAskAttachmentPayload[];
+  bearerToken?: string | null;
+  cookieHeader?: string | null;
+  pinnedSha256?: string | null;
+}): Promise<{ messageId?: string; sessionId?: string; correlationId?: string }> {
+  const { baseUrl, text, target, sessionId, attachments, bearerToken, cookieHeader, pinnedSha256 } = params;
   const trimmed = text.trim();
   if (!trimmed) {
     throw new Error("Quick-Ask prompt must not be empty");
   }
   const origin = new URL(baseUrl).origin;
+  let targetPayload: Record<string, string>;
+  if (!target || target.kind === "manager") {
+    targetPayload =
+      target?.id && target.id !== "manager"
+        ? { kind: "manager", id: target.id }
+        : { kind: "manager" };
+  } else if (target.kind === "planner" && target.taskId) {
+    targetPayload = { kind: "planner", task_id: target.taskId };
+  } else if (target.kind === "task" && target.taskId) {
+    targetPayload = { kind: "task", task_id: target.taskId };
+  } else {
+    targetPayload = { kind: "manager" };
+  }
+
+  const payload: Record<string, unknown> = {
+    text: trimmed,
+    target: targetPayload,
+  };
+  if (sessionId && targetPayload.kind === "manager") {
+    payload.session_id = sessionId;
+  }
+  if (attachments && attachments.length > 0 && targetPayload.kind === "manager") {
+    payload.attachments = attachments;
+  }
+
   const res = await directHttpRequest({
     url: `${origin}/api/v1/operator_chat/send`,
     method: "POST",
     headers: buildAuthHeaders(bearerToken, cookieHeader),
-    body: JSON.stringify({ text: trimmed, target: { kind: "manager" } }),
+    body: JSON.stringify(payload),
     timeoutMs: 8000,
     pinnedSha256,
   });
@@ -406,7 +837,7 @@ export async function sendQuickAskMessage(params: {
   }
   const parsed = JSON.parse(res.body) as {
     status?: string;
-    result?: { message_id?: string; session_id?: string };
+    result?: { message_id?: string; session_id?: string; correlation_id?: string };
     error?: { message?: string };
   };
   if (parsed.status !== "ok") {
@@ -415,5 +846,6 @@ export async function sendQuickAskMessage(params: {
   return {
     messageId: parsed.result?.message_id,
     sessionId: parsed.result?.session_id,
+    correlationId: parsed.result?.correlation_id,
   };
 }

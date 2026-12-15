@@ -1,0 +1,153 @@
+import { describe, expect, it } from "vitest";
+import {
+  type TrayServerOption,
+  buildTrayPresentation,
+  computeNeedsYouCount,
+  extractTrayGateItem,
+  findSimpleApproveOption,
+} from "./tray-controller";
+
+const localServer: TrayServerOption = {
+  id: "local",
+  kind: "local",
+  name: "Local Looper",
+  url: "http://127.0.0.1:8767",
+};
+
+const remoteServer: TrayServerOption = {
+  id: "srv-1",
+  kind: "remote",
+  name: "Studio Mac",
+  url: "https://studio.example.test",
+};
+
+describe("tray-controller", () => {
+  it("extracts gate items and determines safe quick-approve options", () => {
+    const simpleGate = extractTrayGateItem({
+      task: { task_id: "t-1", name: "Deploy v2" },
+      gate: {
+        step: "confirm-deploy",
+        topic: "Approve staging deployment",
+        opened_at: "2026-12-01T10:00:00Z",
+        agenda: [
+          {
+            id: "q1",
+            question: "Proceed with staging rollout?",
+            options: ["Approve and deploy", "Hold"],
+            status: "open",
+          },
+        ],
+      },
+    });
+    expect(simpleGate).toMatchObject({
+      taskId: "t-1",
+      taskName: "Deploy v2",
+      step: "confirm-deploy",
+      topic: "Approve staging deployment",
+      agendaItemId: "q1",
+      quickApproveOption: "Approve and deploy",
+    });
+
+    // Multi-question gate should NOT expose blind quick-approve
+    expect(
+      findSimpleApproveOption([
+        { id: "q1", options: ["Yes", "No"], status: "open" },
+        { id: "q2", options: ["A", "B"], status: "open" },
+      ]),
+    ).toEqual({ agendaItemId: "q1", option: null });
+
+    // Free-form single question should NOT expose blind quick-approve
+    expect(
+      findSimpleApproveOption([{ id: "q1", options: [], status: "open" }]),
+    ).toEqual({ agendaItemId: "q1", option: null });
+
+    // Gate with no open agenda items allows simple confirm
+    expect(findSimpleApproveOption([])).toEqual({ agendaItemId: null, option: "Approved" });
+  });
+
+  it("shows amber attention badge and actionable gate items when needsYou > 0", () => {
+    const gateA = extractTrayGateItem({
+      task: { task_id: "task/a", name: "API Migration" },
+      gate: {
+        step: "gate-1",
+        topic: "Schema review",
+        agenda: [{ id: "q1", question: "Ready to migrate?", options: ["Approve", "Reject"], status: "open" }],
+      },
+    })!;
+    const gateB = extractTrayGateItem({
+      task: { task_id: "task-b", name: "UI Polish" },
+      gate: {
+        step: "gate-2",
+        topic: "Pick color palette",
+        agenda: [{ id: "q1", question: "Which theme?", options: ["Warm", "Cool"], status: "open" }],
+      },
+    })!;
+
+    const presentation = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer, remoteServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 3,
+      readyTasksCount: 1,
+      attentionTasksCount: 1,
+      attentionTotal: 4,
+      waitingUserGates: [gateA, gateB],
+      waitingUserGatesTotal: 2,
+      desktopServiceRunning: true,
+    });
+
+    expect(presentation.needsYouCount).toBe(4);
+    expect(presentation.hasAttention).toBe(true);
+    expect(presentation.iconVariant).toBe("attention");
+    expect(presentation.title).toBe(" 4");
+
+    const gateAMenu = presentation.items.find((item) => item.label?.includes("API Migration"));
+    expect(gateAMenu?.submenu).toBeDefined();
+    expect(gateAMenu!.submenu!.some((sub) => sub.action?.type === "approve-gate")).toBe(true);
+    expect(
+      gateAMenu!.submenu!.some(
+        (sub) => sub.action?.type === "open-gate" && sub.action.hash === "#tasks/task%2Fa",
+      ),
+    ).toBe(true);
+
+    // Gate B has ambiguous choices (Warm/Cool), so no direct approve-gate action
+    const gateBMenu = presentation.items.find((item) => item.label?.includes("UI Polish"));
+    expect(gateBMenu?.submenu?.some((sub) => sub.action?.type === "approve-gate")).toBe(false);
+    expect(gateBMenu?.submenu?.some((sub) => sub.action?.type === "open-gate")).toBe(true);
+
+    // Contains Quick Ask, Running Tasks, Switch Server, and Quit
+    expect(presentation.items.some((item) => item.action?.type === "open-quick-ask")).toBe(true);
+    expect(presentation.items.some((item) => item.label === "Running Tasks: 3")).toBe(true);
+    const switcher = presentation.items.find((item) => item.label === "Switch Server");
+    expect(switcher?.submenu?.filter((s) => s.type === "radio").length).toBe(2);
+    expect(presentation.items.some((item) => item.action?.type === "quit")).toBe(true);
+  });
+
+  it("stays quiet when attention is 0 or server is offline", () => {
+    const quiet = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 0,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: null,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+    });
+    expect(quiet.hasAttention).toBe(false);
+    expect(quiet.iconVariant).toBe("normal");
+    expect(quiet.title).toBe("");
+
+    expect(
+      computeNeedsYouCount({
+        reachable: false,
+        attentionTotal: 5,
+        waitingUserGatesTotal: 3,
+        attentionTasksCount: 2,
+      }),
+    ).toBe(0);
+  });
+});

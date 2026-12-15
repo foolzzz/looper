@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { BellRing } from "lucide-react";
-import { fetchAttention } from "@/lib/api-attention";
+import { attentionSettingsGet, fetchAttention } from "@/lib/api-attention";
 import { cn } from "@/lib/utils";
 
 const POLL_INTERVAL_MS = 30_000;
@@ -22,14 +22,22 @@ export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAtt
       activeController?.abort();
       const controller = new AbortController();
       activeController = controller;
-      fetchAttention(controller.signal).then(
-        (summary) => {
-          if (live) setTotal(Math.max(0, Number(summary?.total) || 0));
-        },
-        () => {
-          if (live) setTotal(0);
-        },
-      );
+      attentionSettingsGet(controller.signal)
+        .then((settings) => {
+          if (!live || controller.signal.aborted) return;
+          if (!settings?.enabled) {
+            setTotal(0);
+            return;
+          }
+          return fetchAttention(controller.signal).then((summary) => {
+            if (live && !controller.signal.aborted) {
+              setTotal(Math.max(0, Number(summary?.total) || 0));
+            }
+          });
+        })
+        .catch(() => {
+          if (live && !controller.signal.aborted) setTotal(0);
+        });
     };
 
     load();

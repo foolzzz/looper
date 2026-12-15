@@ -1,0 +1,387 @@
+export interface TrayGateAgendaItem {
+  id?: string;
+  question?: string;
+  options?: string[];
+  status?: string;
+}
+
+export interface RawGateListRow {
+  task?: {
+    task_id?: string;
+    name?: string;
+    status?: string;
+    project_name?: string;
+  };
+  gate?: {
+    step?: string;
+    topic?: string;
+    waiting_on?: string | null;
+    opened_at?: string | null;
+    agenda?: TrayGateAgendaItem[];
+  };
+}
+
+export interface TrayGateItem {
+  taskId: string;
+  taskName: string;
+  step: string;
+  topic: string;
+  question: string | null;
+  options: string[];
+  openedAt: string | null;
+  agendaItemId: string | null;
+  /** Non-null when this gate can be approved with a single clear confirmation reply. */
+  quickApproveOption: string | null;
+}
+
+export interface TrayServerOption {
+  id: string;
+  kind: "local" | "remote";
+  name: string;
+  url: string;
+}
+
+export interface TrayPoolProviderSummary {
+  providerId: string;
+  activeCount: number;
+  exhaustedCount: number;
+  totalCount: number;
+  highestUtilizationPct: number | null;
+}
+
+export interface TrayStatusInput {
+  activeServer: TrayServerOption;
+  servers: TrayServerOption[];
+  reachable: boolean;
+  version: string | null;
+  error?: string;
+  runningTasksCount: number;
+  readyTasksCount: number;
+  attentionTasksCount: number;
+  /** Total from /api/v1/attention/summary when enabled; null when disabled or unavailable. */
+  attentionTotal: number | null;
+  waitingUserGates: TrayGateItem[];
+  waitingUserGatesTotal: number;
+  poolProviders?: TrayPoolProviderSummary[];
+  desktopServiceRunning?: boolean;
+}
+
+export type TrayMenuAction =
+  | { type: "open-workbench"; hash?: string }
+  | { type: "open-quick-ask" }
+  | {
+      type: "approve-gate";
+      taskId: string;
+      step: string;
+      text: string;
+      agendaItemId: string | null;
+      option: string | null;
+    }
+  | { type: "open-gate"; taskId: string; step: string; hash: string }
+  | { type: "switch-server"; serverId: string }
+  | { type: "open-pair-dialog" }
+  | { type: "service-action"; action: "start" | "restart" }
+  | { type: "open-serve-log" }
+  | { type: "toggle-desktop-service" }
+  | { type: "refresh-desktop-service" }
+  | { type: "check-updates" }
+  | { type: "quit" };
+
+export interface TrayMenuNode {
+  type?: "normal" | "separator" | "radio";
+  label?: string;
+  enabled?: boolean;
+  checked?: boolean;
+  accelerator?: string;
+  action?: TrayMenuAction;
+  submenu?: TrayMenuNode[];
+}
+
+export interface TrayPresentation {
+  needsYouCount: number;
+  hasAttention: boolean;
+  iconVariant: "normal" | "attention";
+  /** Text rendered beside the macOS Menu Bar icon (empty string when quiet). */
+  title: string;
+  tooltip: string;
+  items: TrayMenuNode[];
+}
+
+const SIMPLE_APPROVE_PATTERN =
+  /^(approve|approved|confirm|confirmed|yes|ok|okay|proceed|accept|allow|continue|lgtm|批准|同意|确认|通过|允许|继续)\b/i;
+
+function truncateLabel(text: string, maxLength: number): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLength) {
+    return compact;
+  }
+  return `${compact.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+/**
+ * Determine whether a gate's open agenda can safely be answered with a 1-click Approve action.
+ */
+export function findSimpleApproveOption(
+  agenda: TrayGateAgendaItem[] | null | undefined,
+): { agendaItemId: string | null; option: string | null } {
+  const items = Array.isArray(agenda) ? agenda : [];
+  const openItems = items.filter((item) => item && item.status === "open");
+
+  if (openItems.length === 0) {
+    return { agendaItemId: null, option: "Approved" };
+  }
+  if (openItems.length > 1) {
+    return {
+      agendaItemId: typeof openItems[0].id === "string" ? openItems[0].id : null,
+      option: null,
+    };
+  }
+
+  const single = openItems[0];
+  const agendaItemId = typeof single.id === "string" && single.id.trim() ? single.id.trim() : null;
+  const options = Array.isArray(single.options)
+    ? single.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
+    : [];
+
+  if (options.length === 0) {
+    return { agendaItemId, option: null };
+  }
+  if (options.length === 1) {
+    return { agendaItemId, option: options[0].trim() };
+  }
+  const matching = options.find((opt) => SIMPLE_APPROVE_PATTERN.test(opt.trim()));
+  if (matching) {
+    return { agendaItemId, option: matching.trim() };
+  }
+  return { agendaItemId, option: null };
+}
+
+export function extractTrayGateItem(row: RawGateListRow): TrayGateItem | null {
+  const taskId = typeof row.task?.task_id === "string" ? row.task.task_id.trim() : "";
+  const step = typeof row.gate?.step === "string" ? row.gate.step.trim() : "";
+  if (!taskId || !step) {
+    return null;
+  }
+  const taskName =
+    typeof row.task?.name === "string" && row.task.name.trim() ? row.task.name.trim() : taskId;
+  const topic =
+    typeof row.gate?.topic === "string" && row.gate.topic.trim() ? row.gate.topic.trim() : step;
+  const agenda = Array.isArray(row.gate?.agenda) ? row.gate!.agenda : [];
+  const firstOpen = agenda.find((item) => item && item.status === "open");
+  const question =
+    typeof firstOpen?.question === "string" && firstOpen.question.trim()
+      ? firstOpen.question.trim()
+      : null;
+  const options = Array.isArray(firstOpen?.options)
+    ? firstOpen!.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
+    : [];
+  const approve = findSimpleApproveOption(agenda);
+
+  return {
+    taskId,
+    taskName,
+    step,
+    topic,
+    question,
+    options,
+    openedAt: typeof row.gate?.opened_at === "string" ? row.gate.opened_at : null,
+    agendaItemId: approve.agendaItemId,
+    quickApproveOption: approve.option,
+  };
+}
+
+export function computeNeedsYouCount(input: Pick<
+  TrayStatusInput,
+  "reachable" | "attentionTotal" | "waitingUserGatesTotal" | "attentionTasksCount"
+>): number {
+  if (!input.reachable) {
+    return 0;
+  }
+  const waitingGates = Math.max(0, Math.round(input.waitingUserGatesTotal || 0));
+  if (typeof input.attentionTotal === "number" && Number.isFinite(input.attentionTotal)) {
+    return Math.max(0, Math.round(input.attentionTotal), waitingGates);
+  }
+  const attentionTasks = Math.max(0, Math.round(input.attentionTasksCount || 0));
+  return Math.max(waitingGates, attentionTasks);
+}
+
+/**
+ * Pure presentation builder for the macOS Menu Bar Tray icon, title, tooltip and menu tree.
+ */
+export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation {
+  const needsYouCount = computeNeedsYouCount(input);
+  const hasAttention = input.reachable && needsYouCount > 0;
+  const iconVariant: "normal" | "attention" = hasAttention ? "attention" : "normal";
+  const title = hasAttention ? ` ${needsYouCount}` : "";
+
+  const statusLine = input.reachable
+    ? `Running: ${input.runningTasksCount} · Needs You: ${needsYouCount} · Ready: ${input.readyTasksCount}`
+    : `Offline (${input.error || "unreachable"})`;
+
+  const topGates = input.waitingUserGates.slice(0, 3);
+  const gatesTotal = Math.max(input.waitingUserGatesTotal, topGates.length);
+
+  const items: TrayMenuNode[] = [
+    {
+      label: `${input.activeServer.name}${input.version ? ` (v${input.version})` : ""}`,
+      enabled: false,
+    },
+    { label: statusLine, enabled: false },
+    { type: "separator" },
+    {
+      label: "Quick Ask…",
+      accelerator: "Alt+Space",
+      action: { type: "open-quick-ask" },
+    },
+    {
+      label: "Open Workbench",
+      accelerator: "CommandOrControl+Shift+L",
+      action: { type: "open-workbench" },
+    },
+  ];
+
+  // Actionable Pending Gates section
+  items.push({ type: "separator" });
+  if (input.reachable && topGates.length > 0) {
+    items.push({ label: `Pending Gates (${gatesTotal})`, enabled: false });
+    for (const gate of topGates) {
+      const gateHash = `#tasks/${encodeURIComponent(gate.taskId)}`;
+      const submenu: TrayMenuNode[] = [];
+      if (gate.question) {
+        submenu.push({ label: truncateLabel(gate.question, 64), enabled: false });
+        submenu.push({ type: "separator" });
+      }
+      if (gate.quickApproveOption) {
+        submenu.push({
+          label: `Approve (${truncateLabel(gate.quickApproveOption, 28)})`,
+          action: {
+            type: "approve-gate",
+            taskId: gate.taskId,
+            step: gate.step,
+            text: gate.quickApproveOption,
+            agendaItemId: gate.agendaItemId,
+            option: gate.agendaItemId ? gate.quickApproveOption : null,
+          },
+        });
+      }
+      submenu.push({
+        label: "Open in Looper",
+        action: {
+          type: "open-gate",
+          taskId: gate.taskId,
+          step: gate.step,
+          hash: gateHash,
+        },
+      });
+      items.push({
+        label: truncateLabel(`${gate.taskName}: ${gate.topic}`, 52),
+        submenu,
+      });
+    }
+    items.push({
+      label: "View All Gates…",
+      action: { type: "open-workbench", hash: "#gates" },
+    });
+  } else {
+    items.push({
+      label: input.reachable ? "Pending Gates: 0" : "Pending Gates: unavailable",
+      enabled: false,
+    });
+  }
+
+  // Running Tasks indicator
+  items.push({
+    label: `Running Tasks: ${input.reachable ? input.runningTasksCount : 0}`,
+    enabled: input.reachable,
+    action: { type: "open-workbench", hash: "#work" },
+  });
+
+  // Provider Account Pools (if available)
+  const poolProviders = input.poolProviders ?? [];
+  if (poolProviders.length > 0) {
+    items.push({ type: "separator" });
+    items.push({ label: "Provider Account Pools", enabled: false });
+    for (const provider of poolProviders) {
+      const pct = provider.highestUtilizationPct !== null ? ` · max ${provider.highestUtilizationPct}%` : "";
+      const cool = provider.exhaustedCount > 0 ? ` (${provider.exhaustedCount} cooling)` : "";
+      items.push({
+        label: `  ${provider.providerId}: ${provider.activeCount}/${provider.totalCount} active${pct}${cool}`,
+        enabled: false,
+      });
+    }
+  }
+
+  // Server Switcher
+  items.push({ type: "separator" });
+  items.push({
+    label: "Switch Server",
+    submenu: [
+      ...input.servers.map<TrayMenuNode>((srv) => ({
+        label: `${srv.name} (${srv.url})`,
+        type: "radio",
+        checked: srv.id === input.activeServer.id,
+        action: { type: "switch-server", serverId: srv.id },
+      })),
+      { type: "separator" },
+      {
+        label: "+ Add / Pair Remote Server…",
+        action: { type: "open-pair-dialog" },
+      },
+    ],
+  });
+
+  // Local Service controls
+  const dsRunning = Boolean(input.desktopServiceRunning);
+  items.push({
+    label: "Local Service",
+    submenu: [
+      {
+        label: "Start Local Looper Service",
+        action: { type: "service-action", action: "start" },
+      },
+      {
+        label: "Restart Local Looper Service",
+        action: { type: "service-action", action: "restart" },
+      },
+      {
+        label: "Open serve.log",
+        action: { type: "open-serve-log" },
+      },
+      { type: "separator" },
+      {
+        label: `Desktop Control Service: ${dsRunning ? "Running" : "Stopped"}`,
+        submenu: [
+          {
+            label: dsRunning ? "Stop Desktop Control Service" : "Start Desktop Control Service",
+            action: { type: "toggle-desktop-service" },
+          },
+          {
+            label: "Refresh Desktop Service Status",
+            action: { type: "refresh-desktop-service" },
+          },
+        ],
+      },
+    ],
+  });
+
+  items.push({ type: "separator" });
+  items.push({
+    label: "Check for Updates…",
+    action: { type: "check-updates" },
+  });
+  items.push({ type: "separator" });
+  items.push({
+    label: "Quit Looper",
+    accelerator: "CommandOrControl+Q",
+    action: { type: "quit" },
+  });
+
+  return {
+    needsYouCount,
+    hasAttention,
+    iconVariant,
+    title,
+    tooltip: `Looper (${input.activeServer.name}) — ${statusLine}`,
+    items,
+  };
+}

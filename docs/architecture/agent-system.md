@@ -6,10 +6,13 @@ dashboard for task management and real-time monitoring.
 ## Tiers
 
 ```
-User → Work/Lark/Telegram → [Ingress Gate → Global Message Router] → Manager → TaskRouter → Planner → WorkerPool → Agent Runtime
+User / Channels / Webhooks / Connectors (Web, Desktop, iOS, Lark, Telegram, GitHub)
+  → [Ingress Gate → Global Message Router (Phase 1–2 shipped; Phase 3 InboundEvent bus planned)]
+  → Digital Employee / Manager (Autonomy Layer planned)
+  → TaskRouter → Planner → WorkerPool / AgentRoom → Agent Runtime
 ```
 
-> **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 & Phase 2 implemented, including R2 `routing_rules`, unified bot reply attribution / cross-Manager handoff, Settings → Routing simulator, and `manager_metrics.get` `routing` observability; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md) — Phase 3 event unification remains planned).
+> **Note:** Native channels default to `routing_mode = 'legacy_bot'` (bot ownership + per-chat bindings/pools) and can be switched per channel to `routing_mode = 'global_router'` (Phase 1 & Phase 2 implemented, including R2 `routing_rules`, unified bot reply attribution / cross-Manager handoff, Settings → Routing simulator, and `manager_metrics.get` `routing` observability; see [Global Message Routing & Digital Employee PRD/ERD RFC](rfcs/global-message-routing-v0.zh-CN.md)). Phase 3 unified `InboundEvent` routing, bidirectional connectors, durable `EntityWatch` state machines, L0–L3 trust graduation, and layered memory tidy-up are specified in [Digital Employee Autonomy Layer RFC (v1)](rfcs/digital-employee-autonomy-v1.zh-CN.md).
 
 ### Manager (`looper/agents/tiers/manager.py`)
 
@@ -12071,10 +12074,17 @@ precedes reading the body, including configuration uploads. A shell agent under 
 still deliberately read the file, imitate a browser or access the database;
 see [the RFC, section 5](rfcs/operator-api-auth-v0.zh-CN.md#5-agent-还能做到什么).
 
-> **Planned mobile authentication & iOS native client:** Per-device paired tokens (`looper_dev_`),
-> SSE `Last-Event-ID` resync, direct APNs HTTP/2 push notifications, and the native SwiftUI iOS client
-> (with platform-neutral backend contracts for future Android support) are specified in
-> [Mobile & iOS Native App PRD/ERD RFC](rfcs/mobile-ios-v0.zh-CN.md).
+> **Mobile authentication & iOS native client:** Per-device paired tokens (`looper_dev_`),
+> SSE `Last-Event-ID` resync, direct APNs HTTP/2 push notifications, Direct-First/Relay
+> `EndpointHysteresisTracker`, and the native SwiftUI iOS foundation (`mobile/ios/`, including
+> the TestFlight archive pipeline) are shipped through `v2.15.84` (see
+> [Mobile & iOS Native App PRD/ERD RFC](rfcs/mobile-ios-v0.zh-CN.md) and
+> [Native Clients Release & TestFlight Pipeline RFC](rfcs/native-clients-release-and-testflight-v0.zh-CN.md)).
+> Wave 2 iOS M3/M4 feature parity (multi-Manager/session/Fork/Steer, 4-tab Task detail,
+> Mode C & Cost Hold Inbox, periodic direct-promotion probing, APNs interactive actions with
+> cross-device silent dismissal, `SFSpeechRecognizer`, Share Sheet + App Intents) and the
+> Mode M Simulator verification driver are specified in
+> [Wave 2 Desktop Surpass & Native Mobile v2 RFC](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md).
 
 A request whose `Origin` is not the server's own is refused with 403 and no
 response carries CORS headers. While the server listens on a loopback address,
@@ -13478,8 +13488,6 @@ proxying SSE streams:
   buttons in `web/src/components/task-workspaces.tsx`, strictly validated and
   launched via `execFile` with no shell interpolation.
 
-## Remote Access and Desktop/Agent Ergonomics Roadmap
-
 - **Direct-First Mobile Access & Optional Zero-Config Docker Relay**
   ([docs/architecture/rfcs/looper-remote-access-v0.zh-CN.md](rfcs/looper-remote-access-v0.zh-CN.md)):
   Native iOS pairing (`looper://pair` v1.1) prefers direct LAN/Tailscale HTTPS
@@ -13487,14 +13495,6 @@ proxying SSE streams:
   `_looper._tcp` discovery) and optionally attaches an outbound WebSocket
   reverse tunnel (`looper/relay/`) to a self-hosted zero-config Docker + Caddy
   On-Demand TLS relay (`deploy/relay/`), keeping `operator-token` local-only.
-- **Desktop UX & Agent Ergonomics Evolution (Phase E1–E5 — Shipped)**
-  ([docs/architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md](rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)):
-  Five-phase evolution now implemented across the stack:
-  - **Phase E1**: Provider Login Pool (`provider_login_pool` migration `2660`), real-time quota observability & two-tier auto-failover.
-  - **Phase E2**: Event-driven Webhook Gateway (`webhooks_gateway` migration `2680`, pre-auth HMAC-SHA256 `POST /api/webhooks/<id>`, prototype-safe `where` / `pick` / `subject_from` folding, Settings UI, and global `GlobalAttentionPill`) plus `UX-1`–`UX-4` workbench upgrades (`phase-e2-webhooks-and-attention-v0.zh-CN.md`).
-  - **Phase E3**: macOS `CLOCK_UPTIME_RAW` awake-only clock (`awake_clock.py`), Worker rework warm session continuation with automatic cold fallback, zero-gap atomic Keeper socket publishing, and `ProcessStormGuard` (`phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md`).
-  - **Phase E4**: Mode A incremental `browser_snapshot` deltas (`delta=true`), Mode C fail-closed dangerous shortcut refusal + Web Settings/Work inline approval banner + `Looper.app` `DesktopServiceManager`, and iOS `ConnectionManager` Direct/Relay endpoint hysteresis (`phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md`).
-  - **Phase E5**: Opt-in declarative worktree lifecycle hooks (`copy_files`, `setup_command`, `teardown_command`, `.looper/workspace.yaml`) and pluggable execution environment providers (`local`, `ssh_devbox`, `recipe`) with write-ahead `workspace_env_instances` ledger (`workspace_env_provider` migration `2690`, `phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md`).
 - **Orca-Benchmarked Desktop & Workbench Interaction Upgrade (UX-1–UX-4)**
   ([docs/architecture/rfcs/orca-interaction-ux-v1.zh-CN.md](rfcs/orca-interaction-ux-v1.zh-CN.md)):
   Four-stage interactive workbench upgrade adding a first-class Agents &
@@ -13505,3 +13505,56 @@ proxying SSE streams:
   line-level review comments dispatched back to the task agent (`UX-3`), and
   semantic compact tool cards, keyboard-first Gate cards, and `Looper.app`'s
   `Cmd+J` built-in worktree terminal drawer (`UX-4`).
+
+## Platform Evolution, Shipped Milestones (`v2.15.84`), and Wave 2 Architecture
+
+```mermaid
+flowchart LR
+    subgraph SURFACES["Operator & External Surfaces"]
+        WEB["Web Workbench\n(Split Pane, Diff, Files, Preview, Git/PR)"]
+        DESK["Looper Desktop v2 (Wave 2)\n(xterm PTY, Super Quick Ask, Actionable Tray, Pop-out)"]
+        IOS["Native iOS M3/M4 (Wave 2)\n(4-Tab Task, Mode C/Cost Hold Inbox, APNs Actions, Mode M)"]
+        EXT["Channels & Connectors\n(Lark, Telegram, Webhooks, GitHub Issues/PR)"]
+    end
+
+    subgraph AUTONOMY["Control Plane & Digital Employee Autonomy (Wave 2)"]
+        ROUTE["Ingress Gate & Global Router\n(Phase 1-2 Shipped; Phase 3 InboundEvent Bus Planned)"]
+        DE["Digital Employee Layer (DE-1..DE-4)\n(SOUL, Playbooks, Proactive Governance, Work Ledger,\nEntityWatch + Fingerprint Gate, L0-L3 Trust, Layered Memory)"]
+    end
+
+    subgraph KERNEL["Core Execution & Reliability Kernel (v2.15.84)"]
+        ORCH["Manager -> Planner -> WorkerPool / AgentRoom\n(Quick Squad, task_roles, Full-Role Steer)"]
+        RES["Resilience & Isolation\n(Awake Clock, Rework Resume, No-Progress Guard,\nStorm Breaker, Reliable Alert Queue, Provider Pool, Env Providers)"]
+    end
+
+    SURFACES --> ROUTE
+    ROUTE --> DE
+    DE --> ORCH
+    ORCH --- RES
+```
+
+### Completed Milestones through `v2.15.84` (Phase E1–E5 & Wave W1–W5)
+
+| Milestone | Key Capabilities Shipped | Architecture RFC |
+| --- | --- | --- |
+| **Remote Access & Desktop v1** | Direct-First `looper://pair` v1.1, self-signed ECDSA TLS SHA-256 pinning, zero-config Docker + Caddy Relay (`looper/relay/`), and Electron dual-`WebContentsView` `Looper.app` with zero-password local attach and worktree opener. | [looper-remote-access-v0.zh-CN.md](rfcs/looper-remote-access-v0.zh-CN.md), [desktop-client-v0.zh-CN.md](rfcs/desktop-client-v0.zh-CN.md) |
+| **UX-1 – UX-4** | Agents & Multi-Session sidebar navigator + `Cmd+K` palette (`UX-1`), rich composer with inline Profile pill / clipboard attachments / `/` & `@` autocomplete / quote (`UX-2`), built-in Unified/Split Diff + line comments (`UX-3`), compact tool cards, keyboard-first Gate cards, and `Cmd+J` terminal drawer (`UX-4`). | [orca-interaction-ux-v1.zh-CN.md](rfcs/orca-interaction-ux-v1.zh-CN.md) |
+| **Phase E1** | Multi-account Provider Login Pool (`provider_login_pool` migration `2660`), quota observability, quota groups, and two-tier auto-failover. | [provider-account-pool-v0.zh-CN.md](rfcs/provider-account-pool-v0.zh-CN.md), [desktop-ux-and-agent-ergonomics-v0.zh-CN.md](rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md) |
+| **Phase E2** | Event-driven Webhook Gateway (`webhooks_gateway` migration `2680`, pre-auth HMAC-SHA256 `POST /api/webhooks/<id>`, prototype-safe `where` / `pick` / `subject_from` folding, Settings UI) and sidebar `GlobalAttentionPill`. | [phase-e2-webhooks-and-attention-v0.zh-CN.md](rfcs/phase-e2-webhooks-and-attention-v0.zh-CN.md) |
+| **Phase E3** | macOS `CLOCK_UPTIME_RAW` awake-only clock (`awake_clock.py`), Worker rework warm session continuation with automatic cold fallback, zero-gap atomic Keeper socket publish, and `ProcessStormGuard`. | [phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md](rfcs/phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md) |
+| **Phase E4** | Mode A incremental `browser_snapshot` deltas (`delta=true`), Mode C fail-closed dangerous shortcut guard + Web Settings/Work inline `DesktopApprovalBanner` + `Looper.app` `DesktopServiceManager`, and iOS `EndpointHysteresisTracker`. | [phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md](rfcs/phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md) |
+| **Phase E5** | Opt-in declarative worktree lifecycle hooks (`copy_files`, `setup_command`, `teardown_command`, `.looper/workspace.yaml`) and pluggable execution environment providers (`local`, `ssh_devbox`, `recipe`) with write-ahead `workspace_env_instances` ledger (`workspace_env_provider` migration `2690`). | [phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md](rfcs/phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md) |
+| **Wave W1** | Split-pane workbench (`WorkSplitPane`), read-only workspace file explorer (`tasks.files_list` / `tasks.file_read`), local port detection (`tasks.ports_list`), and live web preview with Design Mode element capture (`WorkLivePreview`). | [workbench-split-files-and-design-preview-v0.zh-CN.md](rfcs/workbench-split-files-and-design-preview-v0.zh-CN.md) |
+| **Wave W2** | Message-level session forking (`operator_chat.fork_session`), UI isolated OAuth login flow (`provider_pool.oauth_start` / `oauth_poll`), session-level account pinning, and native CLI session handoff inside the terminal drawer. | [session-fork-oauth-and-cli-handoff-v0.zh-CN.md](rfcs/session-fork-oauth-and-cli-handoff-v0.zh-CN.md) |
+| **Wave W3** | Workbench `Git & PR` closed-loop panel (`tasks.git_status`, `tasks.git_commit_push`, `tasks.pr_status`, `tasks.pr_create`) with explicit-path staging, sensitive-file refusal, CI failure log excerpts, and one-click dispatch back to the task agent. | [workbench-git-pr-ci-loop-v0.zh-CN.md](rfcs/workbench-git-pr-ci-loop-v0.zh-CN.md) |
+| **Wave W4** | Worker deterministic `no_progress_loop` circuit breaker (`no_progress.py`) and PostgreSQL-backed bounded outbound alert retry queue (`outbound_alert_retries` migration `2700`, dedupe, 500-row cap, exponential backoff, recovery superseding). | [no-progress-guard-and-reliable-alerts-v0.zh-CN.md](rfcs/no-progress-guard-and-reliable-alerts-v0.zh-CN.md) |
+| **Wave W5** | Reproducible macOS/iOS brand icon pipeline, Hardened Runtime notarization + DMG/ZIP build + trusted GitHub Release update checker for `Looper.app`, and `ship-testflight.sh` compliance/archive pipeline for `LooperApp`. | [native-clients-release-and-testflight-v0.zh-CN.md](rfcs/native-clients-release-and-testflight-v0.zh-CN.md) |
+
+### Wave 2 Planned Architecture & RFC Index
+
+- **Desktop Shell v2 & Workbench Surpass (`W2-D1`–`W2-D3`)** ([orca-surpass-desktop-mobile-v2.zh-CN.md](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md)):
+  Real `@xterm/xterm` multi-tab PTY with dynamic `TIOCSWINSZ`/`SIGWINCH` resize; Super `Option+Space` Quick Ask with multi-target switching, clipboard image/drag-drop attachments, and inline Gate approvals; actionable macOS Tray with amber attention badge and direct Gate actions; multi-monitor window bounds persistence, multi-window Pop-out, and presence-aware quiet notifications; 10-second Quick Squad creation mapped onto `task_roles.py`, `AgentRoom`, and full-role `delivery=steer`; and optimistic-lock `tasks.file_write` (`expected_sha256` / `409 file_conflict`) quick-edit in `WorkFileExplorer`.
+- **Native iOS M3/M4 & Mode M Simulator Verification Driver (`W2-M1`–`W2-M2`)** ([orca-surpass-desktop-mobile-v2.zh-CN.md](rfcs/orca-surpass-desktop-mobile-v2.zh-CN.md)):
+  Multi-Manager/session switching with Fork and Steer; 4-tab Task detail (Chat / Diff / Files / Git & PR); unified Inbox adding Mode C Desktop Approvals and Cost Hold; periodic `EndpointHysteresisTracker` direct-promotion probing while on Relay; APNs lock-screen interactive approval with cross-device silent dismissal; `SFSpeechRecognizer` native voice input; Share Sheet + App Intents; and automated Mode M iOS Simulator verification via `xcrun simctl` + macOS AX-tree inspection against disposable server instances.
+- **Digital Employee Autonomy Layer (`DE-1`–`DE-4`)** ([digital-employee-autonomy-v1.zh-CN.md](rfcs/digital-employee-autonomy-v1.zh-CN.md)):
+  Six-pillar autonomy architecture: (1) Digital Employee Entity (`SOUL` spec, on-demand `manager_playbooks`, owned Schedules/Webhooks view, built-in `Safe Read-Only Investigator` template); (2) Proactive Governance DE-1 (`intent_rules` & `triage_settings` UI/CLI, 1-click Proactive Preset with quiet hours/daily cap/morning brief, stale attention bulk-acknowledge with undo, all-employee Work Ledger); (3) Global Routing Phase 3 unified `InboundEvent` bus, native GitHub Issues/PR bidirectional connector, and monotonic Security Profile intersection; (4) engine-level durable `EntityWatch` state machine (`watching -> triaging -> waiting_gate -> acting -> human_takeover_paused -> circuit_broken -> resolved`) with 3-strike circuit breaker, human-takeover auto-pause, and Fingerprint-Guarded Action Gate (`409 fingerprint_drifted`); (5) L0–L3 Trust & Autonomy Graduation across 4 Stakes levels with automatic demotion circuit breaker; and (6) Layered Memory & Self-Learning Flywheel (bounded nightly Working Scratchpad `Tidy-up` with Undo, Diff-gated Playbook/Knowledge updates, and strict [RFC 0001](../../rfc/0001-model-uses-are-configurable.md) model-use configurability).
