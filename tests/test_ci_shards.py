@@ -712,6 +712,7 @@ def test_workflow_optional_job_conditions(event, ref, head, web, docs, canary, d
     {name: result} for name in ("changes", "agent-system", "bridge-schema-pg18", "provenance", "dashboard", "wheel-smoke")
     for result in ("failure", "cancelled")
 ] + [{name: "skipped"} for name in ("changes", "agent-system")] + [
+    {"darwin-kernel": "skipped"},
     {"darwin-kernel": "failure"},
     {"darwin-kernel": "cancelled"},
     {"darwin-kernel": "abandoned"},

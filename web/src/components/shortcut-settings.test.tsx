@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShortcutSettingsSection } from "@/components/shortcut-settings";
+import { applyLocale } from "@/lib/i18n";
 import { SETTINGS_PAGES, isSettingsPage } from "@/lib/settings-pages";
 import { SHORTCUTS_STORAGE_KEY } from "@/lib/shortcuts-registry";
 import { SettingsPage } from "@/pages/settings";
@@ -82,5 +83,49 @@ describe("ShortcutSettingsSection", () => {
     expect(container.textContent).not.toContain("Shortcut conflict detected");
     expect(window.localStorage.getItem(SHORTCUTS_STORAGE_KEY)).toBeNull();
     expect(resetAllBtn.disabled).toBe(true);
+  });
+
+  it("switches shortcut labels, controls, and conflict warnings between zh and en live", () => {
+    act(() => root.render(<ShortcutSettingsSection />));
+    expect(container.textContent).toContain("Workbench Keyboard Shortcuts");
+
+    act(() => {
+      applyLocale("zh");
+    });
+    expect(container.textContent).toContain("工作台键盘快捷键");
+    expect(container.textContent).toContain("命令面板");
+    expect(container.textContent).toContain("终端抽屉");
+    expect(container.textContent).toContain("分屏预览");
+    expect(container.textContent).toContain("保存文件");
+    expect(container.textContent).toContain("弹出独立窗口");
+    expect(container.textContent).toContain("快速提问");
+    expect(container.textContent).toContain("全部恢复默认");
+
+    const recordBtn = container.querySelector(
+      'button[aria-label="录制 终端抽屉 的快捷键"]',
+    ) as HTMLButtonElement;
+    expect(recordBtn).not.toBeNull();
+    act(() => recordBtn.click());
+    expect(recordBtn.textContent).toContain("请按键");
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "k",
+          code: "KeyK",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(container.textContent).toContain("检测到快捷键冲突（1）");
+    expect(container.textContent).toContain("与 命令面板 冲突");
+
+    act(() => {
+      applyLocale("en");
+    });
+    expect(container.textContent).toContain("Shortcut conflict detected (1)");
+    expect(container.textContent).toContain("Conflicts with Command Palette");
   });
 });

@@ -301,6 +301,30 @@ export async function getSessionPoolAccount(
   return result;
 }
 
+export async function bindProfilePoolAccount(
+  profileId: string,
+  accountId: string | null,
+): Promise<{ profile_id: string; account_id: string | null }> {
+  const result = await callV1<{ profile_id: string; account_id: string | null }>(
+    "/api/v1/provider_pool/bind_profile_account",
+    { profile_id: profileId, account_id: accountId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchProfilePoolBindings(
+  signal?: AbortSignal,
+): Promise<Record<string, string>> {
+  const result = await callV1<{ bindings: Record<string, string> }>(
+    "/api/v1/provider_pool/profile_bindings",
+    {},
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.bindings ?? {};
+}
+
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */
 export const READY_STATUS = "init";
 export const READY_LABEL = "Ready — not started";
@@ -1252,6 +1276,10 @@ export interface ChatSession {
   /** Who sent the last message ("user" or "assistant") and its first 200 characters. */
   last_role: string;
   last_content: string;
+  /** Optional custom title override from operator_chat.update_session. */
+  title?: string | null;
+  /** Session archive state ("active" by default). */
+  state?: "active" | "archived";
 }
 
 export async function fetchChatSessions(managerId = "manager", signal?: AbortSignal): Promise<ChatSession[]> {
@@ -6807,5 +6835,175 @@ export async function postTaskRoomMessage(
     kind: payload.kind ?? "announce",
   });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+// --- Multi-Model Brainstorm Room ---
+
+export type BrainstormRoomStatus = "draft" | "round1_ready" | "critiqued" | "discussing" | "completed";
+export type BrainstormAuthorKind = "seat" | "moderator" | "operator";
+export type BrainstormMessageStatus = "completed" | "failed";
+
+export interface BrainstormSeat {
+  seat_id: string;
+  label: string;
+  profile_id: string;
+  lens: string;
+}
+
+export interface BrainstormSeatInput {
+  seat_id?: string;
+  label?: string;
+  profile_id: string;
+  lens?: string;
+}
+
+export interface BrainstormRoom {
+  room_id: string;
+  title: string;
+  topic: string;
+  project_id: string | null;
+  status: BrainstormRoomStatus;
+  seats: BrainstormSeat[];
+  moderator_profile_id: string | null;
+  max_hops: number;
+  budget_cap_usd: number;
+  spent_usd: number;
+  consensus_markdown: string;
+  converted_task_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface BrainstormMessage {
+  message_id: string;
+  room_id: string;
+  round_no: number;
+  author_kind: BrainstormAuthorKind;
+  seat_id: string | null;
+  profile_id: string | null;
+  hop: number;
+  blind: boolean;
+  content: string;
+  cost_usd: number;
+  record_id: number | null;
+  status: BrainstormMessageStatus;
+  created_at: string | null;
+}
+
+export interface BrainstormRoomDetail {
+  room: BrainstormRoom;
+  messages: BrainstormMessage[];
+  current_hop: number;
+  remaining_budget_usd: number;
+}
+
+export interface BrainstormRoundResult extends BrainstormRoomDetail {
+  new_messages: BrainstormMessage[];
+}
+
+export interface BrainstormAskResult extends BrainstormRoundResult {
+  targeted_seat_ids: string[];
+  hop: number;
+}
+
+export interface BrainstormSynthesizeResult extends BrainstormRoomDetail {
+  message: BrainstormMessage;
+  consensus_markdown: string;
+}
+
+export interface BrainstormExportErdResult {
+  room_id: string;
+  filename: string;
+  markdown: string;
+  saved_path: string | null;
+}
+
+export interface BrainstormConvertTaskResult {
+  room: BrainstormRoom;
+  task_id: string;
+  status: string;
+  project_id: string;
+  title: string;
+  created_at: string;
+}
+
+export async function fetchBrainstormRooms(
+  params?: { project_id?: string | null; status?: BrainstormRoomStatus | null; limit?: number },
+  signal?: AbortSignal,
+): Promise<{ rooms: BrainstormRoom[] }> {
+  const result = await callV1<{ rooms: BrainstormRoom[] }>("/api/v1/brainstorm/list", params ?? {}, { signal });
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchBrainstormRoom(roomId: string, signal?: AbortSignal): Promise<BrainstormRoomDetail> {
+  const result = await callV1<BrainstormRoomDetail>("/api/v1/brainstorm/get", { room_id: roomId }, { signal });
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function createBrainstormRoom(payload: {
+  title: string;
+  topic: string;
+  project_id?: string | null;
+  seats: BrainstormSeatInput[];
+  moderator_profile_id?: string | null;
+  max_hops?: number;
+  budget_cap_usd?: number;
+}): Promise<BrainstormRoomDetail> {
+  const result = await callV1<BrainstormRoomDetail>("/api/v1/brainstorm/create", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function runBrainstormRound1(roomId: string): Promise<BrainstormRoundResult> {
+  const result = await callV1<BrainstormRoundResult>("/api/v1/brainstorm/run_round1", { room_id: roomId });
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function runBrainstormCritique(roomId: string): Promise<BrainstormRoundResult> {
+  const result = await callV1<BrainstormRoundResult>("/api/v1/brainstorm/run_critique", { room_id: roomId });
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function askBrainstormRoom(payload: {
+  room_id: string;
+  question: string;
+  target_seat_ids?: string[];
+}): Promise<BrainstormAskResult> {
+  const result = await callV1<BrainstormAskResult>("/api/v1/brainstorm/ask", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function synthesizeBrainstormRoom(payload: {
+  room_id: string;
+  moderator_profile_id?: string | null;
+}): Promise<BrainstormSynthesizeResult> {
+  const result = await callV1<BrainstormSynthesizeResult>("/api/v1/brainstorm/synthesize", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function exportBrainstormErd(payload: {
+  room_id: string;
+  filename?: string | null;
+}): Promise<BrainstormExportErdResult> {
+  const result = await callV1<BrainstormExportErdResult>("/api/v1/brainstorm/export_erd", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function convertBrainstormToTask(payload: {
+  room_id: string;
+  project_id?: string | null;
+  title?: string | null;
+  start?: boolean;
+}): Promise<BrainstormConvertTaskResult> {
+  const result = await callV1<BrainstormConvertTaskResult>("/api/v1/brainstorm/convert_task", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
