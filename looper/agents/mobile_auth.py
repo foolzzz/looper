@@ -63,6 +63,11 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "provider_pool.remove",
     "provider_pool.poll_usage",
     "provider_pool.clear_cooldown",
+    "webhooks.create",
+    "webhooks.update",
+    "webhooks.delete",
+    "webhooks.rotate_secret",
+    "webhooks.test_fire",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

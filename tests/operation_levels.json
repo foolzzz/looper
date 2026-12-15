@@ -565,5 +565,12 @@
  "provider_pool.update": "inside",
  "provider_pool.remove": "inside",
  "provider_pool.poll_usage": "inside",
- "provider_pool.clear_cooldown": "inside"
+ "provider_pool.clear_cooldown": "inside",
+ "webhooks.list": "inside",
+ "webhooks.create": "inside",
+ "webhooks.update": "inside",
+ "webhooks.delete": "inside",
+ "webhooks.rotate_secret": "inside",
+ "webhooks.deliveries_list": "inside",
+ "webhooks.test_fire": "inside"
 }
