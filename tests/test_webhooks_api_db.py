@@ -166,9 +166,13 @@ def test_webhooks_migration_v1_and_http_inbound_round_trip(tmp_path: Path):
             status, _, _ = await _http_post(port, "/api/webhooks/gh-pr-alerts", b"", method="GET")
             assert status == 405
 
-            # Oversized body (>256 KiB) -> 413 before reading
-            oversized = b"{" + b"a" * (webhooks.WEBHOOK_BODY_MAX_BYTES + 32) + b"}"
-            status, _, _ = await _http_post(port, "/api/webhooks/gh-pr-alerts", oversized)
+            # Oversized body (>256 KiB) -> 413 before reading (send header only so Linux TCP doesn't RST unread body)
+            status, _, _ = await _http_post(
+                port,
+                "/api/webhooks/gh-pr-alerts",
+                b"",
+                headers={"Content-Length": str(webhooks.WEBHOOK_BODY_MAX_BYTES + 32)},
+            )
             assert status == 413
 
             # 3) Valid signed delivery -> 200 accepted
