@@ -1,6 +1,6 @@
 """Database storage helpers for Inter-Employee Collab, Connector Vault & Heartbeat (migration 2730).
 
-Pure DB layer (never imports ``looper.agents``). Persists typed collaboration
+Pure DB layer (never imports the agents package). Persists typed collaboration
 requests, host-managed encrypted connector credentials (stripping ciphertext
 from public projections by default), and Work-Ledger heartbeat patrol runs.
 """
