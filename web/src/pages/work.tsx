@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Columns2, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal } from "lucide-react";
+import { Columns2, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -17,6 +17,8 @@ import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
+import { WorkQuickSquadModal } from "@/components/work-quick-squad-modal";
+import { WorkRoomPanel } from "@/components/work-room-panel";
 import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
@@ -230,6 +232,7 @@ function WorkPageContent({
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
   const [retry, setRetry] = useState(0);
   const [switcher, setSwitcher] = useState(false);
+  const [quickSquadOpen, setQuickSquadOpen] = useState(false);
   const [finder, setFinder] = useState(true);
   const [drawers, setDrawers] = useState<Drawer[]>([]);
   const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
@@ -814,7 +817,7 @@ function WorkPageContent({
   const toggleSplitMode = useCallback(() => {
     setSplitOpen((prev) => {
       if (!prev) {
-        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
+        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
           setSplitTab(taskCenterTab);
         }
         setTaskCenterTab("conversation");
@@ -938,6 +941,17 @@ function WorkPageContent({
                 </div>
                 <Button
                   type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setQuickSquadOpen(true)}
+                  title="3 项新建自定义 Agent 或快速组建协作小队"
+                  className="h-8 gap-1 px-2.5 text-xs"
+                >
+                  <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>快速组队</span>
+                </Button>
+                <Button
+                  type="button"
                   variant="ghost"
                   size="sm"
                   disabled={creatingSession}
@@ -996,6 +1010,19 @@ function WorkPageContent({
                   {!isFull && listButton}
                   <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title={heading}>{heading}</h1>
                   <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status)} />
+                  {!isFull && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setQuickSquadOpen(true)}
+                      title="3 项新建自定义 Agent 或快速组建协作小队"
+                      className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="hidden sm:inline">快速组队</span>
+                    </Button>
+                  )}
                   {!threeColumns && !isFull && <Button ref={panelOpener} type="button" variant="outline" aria-haspopup="dialog" aria-expanded={detailOpen}
                     onClick={() => openDrawer("detail")}>任务详情</Button>}
                   <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
@@ -1077,6 +1104,15 @@ function WorkPageContent({
                         className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         Git &amp; PR
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={splitOpen ? splitTab === "room" : taskCenterTab === "room"}
+                        onClick={() => selectCenterView("room")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "room" : taskCenterTab === "room") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        协作室
                       </button>
                     </div>
                     </div>
@@ -1160,6 +1196,9 @@ function WorkPageContent({
                         />
                       );
                     }
+                    if (tab === "room") {
+                      return <WorkRoomPanel taskId={taskId} task={selected} />;
+                    }
                     return <WorkLivePreview taskId={taskId} onInsertElementContext={appendToTaskComposer} />;
                   };
 
@@ -1174,7 +1213,7 @@ function WorkPageContent({
                       />
                     );
                   }
-                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
+                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
                     return renderInspector(taskCenterTab);
                   }
                   return conversationPane;
@@ -1225,6 +1264,16 @@ function WorkPageContent({
         </aside>
       )}
       <WorkSwitcher open={switcher && finder} onClose={closeSwitcher} onOpen={openTask} restore={restore} />
+      <WorkQuickSquadModal
+        open={quickSquadOpen}
+        onClose={() => setQuickSquadOpen(false)}
+        projects={projects ?? []}
+        preferredProjectId={selected?.project_id ?? null}
+        onLaunched={(newTaskId) => {
+          setQuickSquadOpen(false);
+          openTask(newTaskId);
+        }}
+      />
     </div>
   );
 }

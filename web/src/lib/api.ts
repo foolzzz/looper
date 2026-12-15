@@ -6673,3 +6673,111 @@ export async function createTaskPr(params: {
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
+
+// --- Profiles list, Quick Squad & operator AgentRoom directives ---
+
+export async function fetchProfilesList(signal?: AbortSignal): Promise<{ profiles: AgentProfile[] }> {
+  const result = await callV1<{ profiles: AgentProfile[] }>("/api/v1/profiles/list", {}, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export type QuickSquadRoleKind = "work" | "review";
+
+export interface QuickSquadMember {
+  name: string;
+  kind: QuickSquadRoleKind;
+  profile_id?: string | null;
+  instructions: string;
+}
+
+export interface QuickSquadPreset {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  updated_at: string | null;
+  members: QuickSquadMember[];
+}
+
+export interface QuickSquadLaunchPayload {
+  project_id: string;
+  title: string;
+  goal: string;
+  members: QuickSquadMember[];
+  save_preset_name?: string | null;
+  work_dir?: string;
+  workspace_mode?: "in_place" | "worktree";
+}
+
+export interface QuickSquadLaunchResult {
+  task_id: string;
+  status: string;
+  created_at: string;
+  project_id: string;
+  title: string;
+  members: { role_key: string; name: string; kind: QuickSquadRoleKind; profile_id: string | null }[];
+  saved_preset: QuickSquadPreset | null;
+}
+
+export async function fetchQuickSquadPresets(signal?: AbortSignal): Promise<{ presets: QuickSquadPreset[] }> {
+  const result = await callV1<{ presets: QuickSquadPreset[] }>("/api/v1/quick_squad/presets_list", {}, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function saveQuickSquadPreset(payload: {
+  name: string;
+  description?: string;
+  members: QuickSquadMember[];
+}): Promise<{ preset: QuickSquadPreset; presets: QuickSquadPreset[] }> {
+  const result = await callV1<{ preset: QuickSquadPreset; presets: QuickSquadPreset[] }>(
+    "/api/v1/quick_squad/presets_save",
+    payload,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function deleteQuickSquadPreset(id: string): Promise<{ deleted: string; presets: QuickSquadPreset[] }> {
+  const result = await callV1<{ deleted: string; presets: QuickSquadPreset[] }>(
+    "/api/v1/quick_squad/presets_delete",
+    { id },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function launchQuickSquad(payload: QuickSquadLaunchPayload): Promise<QuickSquadLaunchResult> {
+  const result = await callV1<QuickSquadLaunchResult>("/api/v1/quick_squad/launch", payload);
+  if ("confirmation_id" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export interface TaskRoomPostResult {
+  id: number;
+  message: {
+    id: number;
+    from: string;
+    to: "all" | string[];
+    kind: RoomMessageKind;
+    body: string;
+    via?: string;
+    at?: string;
+  };
+  delivery: Record<string, unknown>[];
+}
+
+export async function postTaskRoomMessage(
+  taskId: string,
+  payload: { to: string[]; body: string; kind?: "announce" | "info" | "question" },
+): Promise<TaskRoomPostResult> {
+  const result = await callV1<TaskRoomPostResult>("/api/v1/tasks/room_post", {
+    task_id: taskId,
+    to: payload.to,
+    body: payload.body,
+    kind: payload.kind ?? "announce",
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
