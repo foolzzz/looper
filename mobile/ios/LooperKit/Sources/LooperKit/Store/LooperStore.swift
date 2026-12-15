@@ -141,6 +141,7 @@ public final class LooperStore {
     public var highlightedDesktopApprovalId: String?
     public var highlightedTaskId: String?
     public var pendingIncomingPairingURI: PairingURI?
+    public var pendingSharedDraft: String?
     public var pendingConfirmation: ConfirmationChallenge?
 
     public var connectionState: ConnectionState = .disconnected
@@ -151,6 +152,11 @@ public final class LooperStore {
     public var managerSessions: [ManagerSessionInfo] = []
     public var pendingDesktopApprovals: [DesktopApprovalItem] = []
     public var pendingCostHolds: [CostHoldItem] = []
+    public var providerPoolAccounts: [ProviderPoolAccount] = []
+    public var schedules: [ScheduleItem] = []
+    public var webhooks: [WebhookEndpointItem] = []
+    public var isLoadingOpsMonitor: Bool = false
+    public var opsMonitorErrorMessage: String?
     public var lastTestPushSummary: String?
     public var messages: [ChatTurnItem] = []
     public var isSendingMessage: Bool = false
@@ -334,6 +340,24 @@ public final class LooperStore {
         let parsed = try PairingURI.parse(url: url)
         pendingIncomingPairingURI = parsed
         return parsed
+    }
+
+    /// Handles an incoming `looper://share?text=...&url=...` deep link from `LooperShareExtension`,
+    /// pre-filling the Manager Chat composer and switching to the Manager tab.
+    @discardableResult
+    public func handleShareURL(_ url: URL) -> Bool {
+        guard let payload = IncomingSharePayload.parse(url: url) else {
+            return false
+        }
+        let draft = payload.composedDraft
+        guard !draft.isEmpty else { return false }
+        if let existing = pendingSharedDraft, !existing.isEmpty {
+            pendingSharedDraft = "\(existing)\n\(draft)"
+        } else {
+            pendingSharedDraft = draft
+        }
+        selectedTab = .managerChat
+        return true
     }
 
     @discardableResult
@@ -1483,6 +1507,87 @@ public final class LooperStore {
         await sendMessage(text: prompt)
     }
 
+    /// Sends a task-scoped follow-up instruction (including voice-dictated instructions) to the Manager.
+    public func sendTaskInstruction(task: TaskSummary, instruction: String) async {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let prompt = "针对任务 \(task.name) (\(task.taskId))：\(trimmed)"
+        selectedTab = .managerChat
+        await sendMessage(text: prompt)
+    }
+
+    // MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
+
+    public func refreshOpsMonitor() async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        isLoadingOpsMonitor = true
+        opsMonitorErrorMessage = nil
+        defer {
+            if activeServerId == serverId {
+                isLoadingOpsMonitor = false
+            }
+        }
+
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        var nonFatalErrors: [String] = []
+
+        do {
+            let accounts = try await client.listProviderPool(providerId: nil)
+            if activeServerId == serverId {
+                providerPoolAccounts = accounts
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { providerPoolAccounts = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Provider Pool: \(error.localizedDescription)")
+        }
+
+        do {
+            let items = try await client.listSchedules()
+            if activeServerId == serverId {
+                schedules = items
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { schedules = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Schedules: \(error.localizedDescription)")
+        }
+
+        do {
+            let items = try await client.listWebhooks()
+            if activeServerId == serverId {
+                webhooks = items
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { webhooks = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Webhooks: \(error.localizedDescription)")
+        }
+
+        if activeServerId == serverId, !nonFatalErrors.isEmpty {
+            opsMonitorErrorMessage = nonFatalErrors.joined(separator: "\n")
+        }
+    }
+
     // MARK: - M3 Inbox Extras (Mode C Desktop Approvals, Cost Holds & 202 Confirmation)
 
     public func refreshInboxExtras() async {
@@ -1811,6 +1916,11 @@ public final class LooperStore {
         managerSessions = []
         pendingDesktopApprovals = []
         pendingCostHolds = []
+        providerPoolAccounts = []
+        schedules = []
+        webhooks = []
+        isLoadingOpsMonitor = false
+        opsMonitorErrorMessage = nil
         pendingConfirmation = nil
         pendingConfirmationFollowUp = nil
         lastTestPushSummary = nil
