@@ -99,7 +99,12 @@ def test_the_tools_exist_exactly_while_the_ledger_is_on_and_only_for_the_default
                                   tools=ManagerTools.ALL, task_scope=TaskScope.ALL, task_policy=TaskPolicy.FREE,
                                   enabled=True, builtin=False, revision=-1)
         scoped = make_ops(scope_for(other))
-        assert not any(t["name"].startswith("looper_ledger") for t in await scoped.current_listing())
+        assert any(t["name"].startswith("looper_ledger") for t in await scoped.current_listing())
+        tasks_only = ManagerDefinition(id="tasks-only", name="TasksOnly", description="", system_prompt=None,
+                                       profile_id=None, tools=ManagerTools.TASKS, task_scope=TaskScope.ALL,
+                                       task_policy=TaskPolicy.FREE, enabled=True, builtin=False, revision=-1)
+        tasks_scoped = make_ops(scope_for(tasks_only))
+        assert not any(t["name"].startswith("looper_ledger") for t in await tasks_scoped.current_listing())
 
     run_db(check, monkeypatch, timeout=30)
 

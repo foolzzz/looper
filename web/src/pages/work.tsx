@@ -17,7 +17,12 @@ import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
-import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
+import {
+  readWorkSplitState,
+  WorkSplitPane,
+  writeWorkSplitState,
+  type WorkSplitInspectorTab,
+} from "@/components/work-split-pane";
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
@@ -361,7 +366,16 @@ function WorkPageContent({
   useEffect(() => {
     if (isUnstartedTask(selected?.status)) setDraftControlId(taskId);
   }, [taskId, selected?.status]);
-  useEffect(() => { setControlBusy(false); setDraftSaving(false); setTaskCenterTab("conversation"); setSplitOpen(false); setDiffFocusPath(null); setTerminalOpen(false); }, [taskId]);
+  useEffect(() => {
+    setControlBusy(false);
+    setDraftSaving(false);
+    setTaskCenterTab("conversation");
+    const persisted = readWorkSplitState(taskId);
+    setSplitOpen(persisted.open);
+    setSplitTab(persisted.tab);
+    setDiffFocusPath(null);
+    setTerminalOpen(false);
+  }, [taskId]);
   useEffect(() => {
     setDrawers(stack => {
       const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
@@ -814,28 +828,34 @@ function WorkPageContent({
   const toggleSplitMode = useCallback(() => {
     setSplitOpen((prev) => {
       if (!prev) {
+        let nextTab = splitTab;
         if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
-          setSplitTab(taskCenterTab);
+          nextTab = taskCenterTab;
+          setSplitTab(nextTab);
         }
         setTaskCenterTab("conversation");
+        if (taskId) writeWorkSplitState(taskId, { open: true, tab: nextTab });
         return true;
       }
+      if (taskId) writeWorkSplitState(taskId, { open: false });
       return false;
     });
-  }, [taskCenterTab]);
+  }, [taskCenterTab, splitTab, taskId]);
 
   const selectCenterView = useCallback((next: "conversation" | WorkSplitInspectorTab) => {
     if (next === "conversation") {
       setSplitOpen(false);
       setTaskCenterTab("conversation");
+      if (taskId) writeWorkSplitState(taskId, { open: false });
       return;
     }
     if (splitOpen) {
       setSplitTab(next);
+      if (taskId) writeWorkSplitState(taskId, { tab: next });
     } else {
       setTaskCenterTab(next);
     }
-  }, [splitOpen]);
+  }, [splitOpen, taskId]);
 
   const detailBody = selected ? (
     <>
@@ -856,8 +876,12 @@ function WorkPageContent({
         awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
         onSelectFile={(path) => {
           setDiffFocusPath(path);
-          if (splitOpen) setSplitTab("diff");
-          else setTaskCenterTab("diff");
+          if (splitOpen) {
+            setSplitTab("diff");
+            if (taskId) writeWorkSplitState(taskId, { tab: "diff" });
+          } else {
+            setTaskCenterTab("diff");
+          }
         }} /></div>
       <WorkCost task={selected} />
     </>
@@ -1166,10 +1190,17 @@ function WorkPageContent({
                   if (splitOpen && !isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status)) {
                     return (
                       <WorkSplitPane
+                        taskId={taskId}
                         left={conversationPane}
                         activeTab={splitTab}
-                        onTabChange={setSplitTab}
-                        onClose={() => setSplitOpen(false)}
+                        onTabChange={(next) => {
+                          setSplitTab(next);
+                          if (taskId) writeWorkSplitState(taskId, { tab: next });
+                        }}
+                        onClose={() => {
+                          setSplitOpen(false);
+                          if (taskId) writeWorkSplitState(taskId, { open: false });
+                        }}
                         renderRight={renderInspector}
                       />
                     );

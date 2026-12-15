@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { AgentProfileSelect } from "@/components/agent-profiles";
 import { CollapsibleRow } from "@/components/collapsible-row";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ProviderNotices } from "@/components/provider-notices";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
@@ -52,7 +53,7 @@ import {
   type TaskRole,
 } from "@/lib/api";
 import { subscriptionPreset, type SubscriptionPresetFields } from "@/lib/api-leads";
-import { callV1 } from "@/lib/v1";
+import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
 import { roleLabel } from "@/lib/runtime-catalog";
 import {
   scheduleNotifyOptions,
@@ -1611,14 +1612,63 @@ function SubscriptionForm({
 }) {
   const [draft, setDraft] = useState(() => subDraftOf(schedule, limits));
   const [triageEnabled, setTriageEnabled] = useState(false);
+  const [triageMaxTurns, setTriageMaxTurns] = useState<number | null>(null);
+  const [triageBusy, setTriageBusy] = useState(false);
+  const [triageError, setTriageError] = useState("");
+  const [triageConfirm, setTriageConfirm] = useState<V1PendingConfirmation | null>(null);
   useEffect(() => {
-    if (schedule) return;
+    if (schedule && schedule.subscription?.output_kind !== "triage") return;
     let alive = true;
-    callV1<{ enabled: boolean }>("/api/v1/triage_settings/get", {}).then((result) => {
-      if (alive) setTriageEnabled(!("status" in result) && result.enabled);
+    callV1<{ enabled: boolean; max_turns_per_day?: number }>("/api/v1/triage_settings/get", {}).then((result) => {
+      if (alive && !("status" in result)) {
+        setTriageEnabled(result.enabled);
+        setTriageMaxTurns(typeof result.max_turns_per_day === "number" ? result.max_turns_per_day : null);
+      }
     }).catch(() => { if (alive) setTriageEnabled(false); });
     return () => { alive = false; };
   }, [schedule]);
+  const updateTriageEnabled = async (nextEnabled: boolean) => {
+    setTriageBusy(true);
+    setTriageError("");
+    try {
+      const value = await callV1<{ enabled: boolean; max_turns_per_day?: number }>("/api/v1/triage_settings/update", {
+        enabled: nextEnabled,
+      });
+      if ("status" in value) {
+        setTriageConfirm(value);
+      } else {
+        setTriageEnabled(value.enabled);
+        if (typeof value.max_turns_per_day === "number") setTriageMaxTurns(value.max_turns_per_day);
+      }
+    } catch (err) {
+      setTriageError(errorText(err));
+    } finally {
+      setTriageBusy(false);
+    }
+  };
+  const confirmTriageUpdate = async () => {
+    if (!triageConfirm) return;
+    setTriageBusy(true);
+    setTriageError("");
+    try {
+      const value = await confirmV1<{ enabled: boolean; max_turns_per_day?: number }>(
+        triageConfirm.confirmation_id,
+        triageConfirm.session,
+      );
+      if ("status" in value) {
+        setTriageConfirm(value);
+      } else {
+        setTriageEnabled(value.enabled);
+        if (typeof value.max_turns_per_day === "number") setTriageMaxTurns(value.max_turns_per_day);
+        setTriageConfirm(null);
+      }
+    } catch (err) {
+      setTriageError(errorText(err));
+      setTriageConfirm(null);
+    } finally {
+      setTriageBusy(false);
+    }
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -1806,7 +1856,34 @@ function SubscriptionForm({
             <p className="text-xs text-muted-foreground">执行模式下分别计算；关闭或观察模式仍沿用混合每日上限。</p>
           </div>
           <div className="space-y-1">
-            {draft.outputKind === "triage" ? <p className="text-xs text-muted-foreground">结果仅存储，暂不发送；重要事件等待管家交接，摘要等待晨报接入。</p> : <>
+            {draft.outputKind === "triage" ? (
+              <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">全局事件分流开关（event_triage）</span>
+                  <Switch
+                    label="全局事件分流开关"
+                    checked={triageEnabled}
+                    disabled={triageBusy || !!triageConfirm}
+                    onChange={(next) => void updateTriageEnabled(next)}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {triageEnabled
+                    ? `已启用事件分流：重要事件交接管家处理${triageMaxTurns != null ? `（每日上限 ${triageMaxTurns} 轮）` : ""}，超出上限的摘要自动并入工作日晨报。`
+                    : "事件分流总开关当前关闭；开启后已确认的分流订阅才执行并向管家与工作日晨报交接。"}
+                </p>
+                {triageError && <p role="alert" className="text-xs text-destructive">{triageError}</p>}
+                {triageConfirm && (
+                  <ConfirmDialog title="确认事件分流开关变更" onClose={() => { if (!triageBusy) setTriageConfirm(null); }}>
+                    <p className="whitespace-pre-wrap break-words text-sm">{triageConfirm.impact}</p>
+                    <div className="flex gap-2">
+                      <Button type="button" disabled={triageBusy} onClick={() => void confirmTriageUpdate()}>确认</Button>
+                      <Button type="button" variant="outline" disabled={triageBusy} onClick={() => setTriageConfirm(null)}>取消</Button>
+                    </div>
+                  </ConfirmDialog>
+                )}
+              </div>
+            ) : <>
             <label htmlFor={id("target")} className={LABEL}>Push to</label>
             <select id={id("target")} value={draft.notifyTarget} onChange={(e) => set("notifyTarget", e.target.value)} className={SELECT}>
               <option value="">Dashboard only</option>

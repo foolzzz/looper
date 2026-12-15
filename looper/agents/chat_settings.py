@@ -114,6 +114,12 @@ OUTBOUND_DEFAULTS = dict(send_qps=5, write_qps=15, edit_interval_seconds=1, max_
 OUTBOUND_FIELDS = ("outbound_enabled", *OUTBOUND_DEFAULTS)
 DELIVERY_ENABLED_KEY = "delivery.enabled"
 DEFAULT_DELIVERY_ENABLED = False
+DELIVERY_QUIET_START_HOUR_KEY = "delivery.quiet_start_hour"
+DELIVERY_QUIET_END_HOUR_KEY = "delivery.quiet_end_hour"
+DELIVERY_DM_DAILY_CAP_KEY = "delivery.dm_daily_cap"
+DEFAULT_DELIVERY_QUIET_START_HOUR = 22
+DEFAULT_DELIVERY_QUIET_END_HOUR = 8
+DEFAULT_DELIVERY_DM_DAILY_CAP = 5
 MORNING_BRIEF_ENABLED_KEY = "morning_brief.enabled"
 MORNING_BRIEF_TIME_KEY = "morning_brief.time"
 MORNING_BRIEF_CUTOFF_KEY = "morning_brief.cutoff"
@@ -188,6 +194,9 @@ _mid_turn_on_demand = DEFAULT_MID_TURN_ON_DEMAND
 _inbound_coalesce_enabled = DEFAULT_INBOUND_COALESCE_ENABLED
 _inbound_coalesce_window_ms = DEFAULT_INBOUND_COALESCE_WINDOW_MS
 _delivery_enabled = DEFAULT_DELIVERY_ENABLED
+_delivery_quiet_start_hour = DEFAULT_DELIVERY_QUIET_START_HOUR
+_delivery_quiet_end_hour = DEFAULT_DELIVERY_QUIET_END_HOUR
+_delivery_dm_daily_cap = DEFAULT_DELIVERY_DM_DAILY_CAP
 _morning_brief_enabled = DEFAULT_MORNING_BRIEF_ENABLED
 _morning_brief_time = DEFAULT_MORNING_BRIEF_TIME
 _morning_brief_cutoff: str | None = None
@@ -520,6 +529,42 @@ def set_delivery_enabled(value: bool) -> None:
     _delivery_enabled = value
 
 
+def delivery_quiet_start_hour() -> int:
+    return _delivery_quiet_start_hour
+
+
+def delivery_quiet_end_hour() -> int:
+    return _delivery_quiet_end_hour
+
+
+def delivery_dm_daily_cap() -> int:
+    return _delivery_dm_daily_cap
+
+
+def set_delivery_policy_overrides(
+    *,
+    quiet_start_hour: int | None = None,
+    quiet_end_hour: int | None = None,
+    dm_daily_cap: int | None = None,
+) -> None:
+    """Apply delivery policy parameters in memory (``load`` restores defaults when stored values are absent/invalid)."""
+    global _delivery_quiet_start_hour, _delivery_quiet_end_hour, _delivery_dm_daily_cap
+    start = DEFAULT_DELIVERY_QUIET_START_HOUR if quiet_start_hour is None else quiet_start_hour
+    end = DEFAULT_DELIVERY_QUIET_END_HOUR if quiet_end_hour is None else quiet_end_hour
+    cap = DEFAULT_DELIVERY_DM_DAILY_CAP if dm_daily_cap is None else dm_daily_cap
+    if type(start) is not int or not 0 <= start <= 23:
+        raise ValueError("quiet_start_hour must be an integer from 0 to 23")
+    if type(end) is not int or not 0 <= end <= 23:
+        raise ValueError("quiet_end_hour must be an integer from 0 to 23")
+    if start == end:
+        raise ValueError("quiet_start_hour and quiet_end_hour must differ")
+    if type(cap) is not int or not 0 <= cap <= 100:
+        raise ValueError("dm_daily_cap must be an integer from 0 to 100")
+    _delivery_quiet_start_hour = start
+    _delivery_quiet_end_hour = end
+    _delivery_dm_daily_cap = cap
+
+
 def delivery_view() -> dict[str, bool]:
     return {"enabled": _delivery_enabled}
 
@@ -681,6 +726,7 @@ async def load() -> bool:
             MID_TURN_INPUT_KEY, MID_TURN_ON_DEMAND_KEY,
             INBOUND_COALESCE_ENABLED_KEY, INBOUND_COALESCE_WINDOW_MS_KEY,
             TURN_CONTEXT_KEY, TIMEZONE_KEY, REPLY_LANGUAGE_KEY, OUTBOUND_ENABLED_KEY, DELIVERY_ENABLED_KEY,
+            DELIVERY_QUIET_START_HOUR_KEY, DELIVERY_QUIET_END_HOUR_KEY, DELIVERY_DM_DAILY_CAP_KEY,
             session_routing.ROUTING_KEY, session_routing.PROFILE_KEY, session_routing.PROFILE_HELD_KEY,
             session_routing.MAX_RESIDENT_KEY,
             status_card.ENABLED_KEY,
@@ -729,6 +775,21 @@ async def load() -> bool:
             coalesce_window = DEFAULT_INBOUND_COALESCE_WINDOW_MS
     set_inbound_coalesce(stored.get(INBOUND_COALESCE_ENABLED_KEY) == "true", coalesce_window)
     set_delivery_enabled(stored.get(DELIVERY_ENABLED_KEY) == "true")
+    def _parse_int(raw_val: str | None, default: int, low: int, high: int) -> int:
+        if raw_val is None:
+            return default
+        try:
+            parsed = int(raw_val)
+        except (ValueError, TypeError):
+            return default
+        return parsed if low <= parsed <= high else default
+
+    quiet_start = _parse_int(stored.get(DELIVERY_QUIET_START_HOUR_KEY), DEFAULT_DELIVERY_QUIET_START_HOUR, 0, 23)
+    quiet_end = _parse_int(stored.get(DELIVERY_QUIET_END_HOUR_KEY), DEFAULT_DELIVERY_QUIET_END_HOUR, 0, 23)
+    if quiet_start == quiet_end:
+        quiet_start, quiet_end = DEFAULT_DELIVERY_QUIET_START_HOUR, DEFAULT_DELIVERY_QUIET_END_HOUR
+    dm_cap = _parse_int(stored.get(DELIVERY_DM_DAILY_CAP_KEY), DEFAULT_DELIVERY_DM_DAILY_CAP, 0, 100)
+    set_delivery_policy_overrides(quiet_start_hour=quiet_start, quiet_end_hour=quiet_end, dm_daily_cap=dm_cap)
     set_morning_brief_enabled(stored.get(MORNING_BRIEF_ENABLED_KEY) == "true")
     raw_time = stored.get(MORNING_BRIEF_TIME_KEY)
     set_morning_brief_time(raw_time if isinstance(raw_time, str) and _MORNING_BRIEF_TIME.fullmatch(raw_time)
