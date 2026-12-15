@@ -442,7 +442,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
-        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide"}
+        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
+        # Task multimodal workspace attachments & Mode A controlled domain cookie import: operator-only; no Manager tool.
+        "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
+        "browser.cookie_import_validate", "browser.cookie_import_save",
+        "browser.cookie_import_list", "browser.cookie_import_clear"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
