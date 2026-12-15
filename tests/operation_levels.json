@@ -551,6 +551,7 @@
  "tasks.diff": "machine",
  "tasks.failure_history": "inside",
  "tasks.file_read": "machine",
+ "tasks.file_write": "machine",
  "tasks.files_list": "machine",
  "tasks.get": "inside",
  "tasks.hold_release": "inside",
