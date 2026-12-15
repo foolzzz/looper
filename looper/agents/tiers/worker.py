@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..acp_guards import AcpFallbackError
+from ..awake_clock import SleepAwareDeadline, awake_monotonic
 from ..supervisor import RECANCEL_SEC, cancel_tasks
 from .. import file_io
 from .. import fallback_policy
@@ -130,6 +131,187 @@ DEFAULT_RUN_TIMEOUT_SEC = 86400
 # half second for the pool's WORKER_INPUT_RESULT acknowledgement on the local bus.
 WORKER_INPUT_DELIVERY_TIMEOUT = 4.5
 KEPT_DETACH_BUDGET_SEC = 8.0  # leave time for other shutdown work within the server's deadline
+PROCESS_STORM_MAX_DESCENDANTS = proc_tree.DEFAULT_MAX_DESCENDANTS
+PROCESS_STORM_CHECK_INTERVAL_SEC = 5.0
+
+_REAL_TIME_MODULE = time
+_REAL_TIME_MONOTONIC = time.monotonic
+
+
+def _awake_monotonic() -> float:
+    """Awake-only monotonic clock, preserving tests that monkeypatch ``worker.time`` or ``worker.time.monotonic``."""
+    if time is not _REAL_TIME_MODULE or time.monotonic is not _REAL_TIME_MONOTONIC:
+        return time.monotonic()
+    return awake_monotonic()
+
+
+class _ProcessStormError(RuntimeError):
+    """Raised when a Worker subprocess tree exceeds the process storm circuit breaker."""
+
+    def __init__(self, pid: int, count: int, limit: int) -> None:
+        self.pid = pid
+        self.count = count
+        self.limit = limit
+        super().__init__(
+            f"process_storm: worker process pid={pid} spawned {count} descendants (limit {limit})"
+        )
+
+
+_SESSION_RESUME_ERROR_RE = re.compile(
+    r"(?:"
+    r"session\s+not\s+found|"
+    r"no\s+conversation\s+found|"
+    r"conversation\s+not\s+found|"
+    r"session\s+does\s+not\s+exist|"
+    r"no\s+such\s+session|"
+    r"thread\s+not\s+found|"
+    r"cannot\s+resume|"
+    r"failed\s+to\s+resume|"
+    r"unable\s+to\s+resume|"
+    r"resume\s+failed|"
+    r"invalid\s+session|"
+    r"unknown\s+session|"
+    r"corrupt(?:ed)?\s+session|"
+    r"session[\s_-]+corrupt(?:ed)?|"
+    r"account[\s_-]+rotated"
+    r")",
+    re.IGNORECASE,
+)
+
+_UNRESUMABLE_FAILURE_CAUSES = frozenset({
+    "login",
+    "rate_limit",
+    "account_rotated",
+    "session_corrupt",
+    "profile",
+})
+
+
+def _is_session_resume_error(text: str | None) -> bool:
+    return bool(text) and bool(_SESSION_RESUME_ERROR_RE.search(text))
+
+
+def _normalize_workspace(path: str | Path | None) -> str | None:
+    if path is None:
+        return None
+    text = str(path).strip()
+    if not text:
+        return None
+    return os.path.normpath(text)
+
+
+def resolve_rework_resume_session(
+    previous_attempts: Sequence[Mapping[str, Any]],
+    *,
+    runtime_type: str,
+    profile_id: str | None,
+    workspace_dir: str | Path,
+    resume_args_fn: Callable[[str], Sequence[str]] | None,
+) -> str | None:
+    """Return the immediately preceding attempt's ``session_id`` when it is safe to warm-resume on rework.
+
+    Returns ``None`` unless the immediately preceding attempt ran in the same ``workspace_dir``
+    with the same ``runtime_type`` and ``profile_id``, recorded a non-empty ``session_id``, did
+    not end due to account rotation or session corruption, and ``resume_args_fn`` accepts it.
+    """
+    if not previous_attempts or not runtime_type or not profile_id or resume_args_fn is None:
+        return None
+    target_workspace = _normalize_workspace(workspace_dir)
+    if target_workspace is None:
+        return None
+
+    # Pick the immediately preceding attempt: highest numeric attempt if present, else last entry.
+    if all(isinstance(entry.get("attempt"), int) and not isinstance(entry.get("attempt"), bool)
+           for entry in previous_attempts):
+        prev = max(previous_attempts, key=lambda entry: int(entry["attempt"]))
+    else:
+        prev = previous_attempts[-1]
+
+    metadata = prev.get("metadata") if isinstance(prev.get("metadata"), Mapping) else {}
+    profile_meta = metadata.get("profile") or metadata.get("agent")
+    if not isinstance(profile_meta, Mapping):
+        profile_meta = {}
+    runtime_meta = profile_meta.get("runtime")
+    if not isinstance(runtime_meta, Mapping):
+        runtime_meta = {}
+
+    raw_session = prev.get("session_id") or metadata.get("session_id")
+    if not isinstance(raw_session, str) or not raw_session.strip():
+        return None
+    session_id = raw_session.strip()
+
+    prev_workspace = _normalize_workspace(
+        prev.get("workspace_dir") or prev.get("cwd") or metadata.get("workspace_dir") or metadata.get("cwd")
+    )
+    if prev_workspace != target_workspace:
+        return None
+
+    prev_runtime = prev.get("runtime_type") or metadata.get("runtime_type") or runtime_meta.get("type")
+    if prev_runtime != runtime_type:
+        return None
+
+    prev_profile = prev.get("profile_id") or metadata.get("profile_id") or profile_meta.get("id")
+    if prev_profile != profile_id:
+        return None
+
+    # Refuse resume if the previous attempt rotated accounts or suffered session corruption.
+    if (
+        prev.get("account_rotated") is True
+        or metadata.get("account_rotated") is True
+        or prev.get("pool_account_rotated") is True
+        or metadata.get("pool_account_rotated") is True
+        or bool(metadata.get("provider_pool_failover"))
+        or prev.get("session_corrupt") is True
+        or metadata.get("session_corrupt") is True
+    ):
+        return None
+
+    failure_meta = metadata.get("failure") if isinstance(metadata.get("failure"), Mapping) else {}
+    failure_cause = prev.get("failure_cause") or failure_meta.get("cause")
+    failure_kind = prev.get("failure_kind") or metadata.get("failure_kind")
+    if failure_cause in _UNRESUMABLE_FAILURE_CAUSES or failure_kind in _UNRESUMABLE_FAILURE_CAUSES:
+        return None
+    if _is_session_resume_error(str(prev.get("error") or "")):
+        return None
+
+    try:
+        args = resume_args_fn(session_id)
+    except Exception:
+        return None
+    if not args:
+        return None
+    return session_id
+
+
+def _apply_resume_args(command: list[str], resume_args: Sequence[str], *, runtime_type: str) -> list[str]:
+    """Attach ``resume_args`` to a one-off runtime command cleanly for ``runtime_type``."""
+    args = list(resume_args)
+    if not args:
+        return list(command)
+    if runtime_type == "codex" and command and command[-1] == "-":
+        base = [part for part in command[:-1] if part != "--ephemeral"]
+        return [*base, *args, "-"]
+    return [*command, *args]
+
+
+def _build_rework_resume_prompt(payload: Mapping[str, Any], base_prompt: str) -> str:
+    """Prepend a concise rework-delta preface when continuing the previous attempt's session."""
+    attempt = int(payload.get("attempt") or 2)
+    feedback = [str(item).strip() for item in (payload.get("feedback") or []) if str(item).strip()]
+    lines = [
+        f"[Looper rework resume — attempt {attempt}]",
+        "You are continuing your previous session for this step in the same workspace.",
+        "Focus on addressing the rework feedback below without redoing already-valid work, "
+        "then end with the required JSON status report.",
+    ]
+    if feedback:
+        lines.append("")
+        lines.append("Rework feedback:")
+        for item in feedback:
+            lines.append(f"- {item}")
+    lines.append("")
+    lines.append(base_prompt)
+    return "\n".join(lines)
 
 
 def room_input(launch: Launch, *, is_verify: bool) -> RoomInput:
@@ -574,6 +756,8 @@ def _judge_result(
 class WorkerConfig:
     claude_bin: str = "claude"
     sandbox: str = "workspace-write"
+    max_descendants: int | None = PROCESS_STORM_MAX_DESCENDANTS
+    storm_check_interval: float = PROCESS_STORM_CHECK_INTERVAL_SEC
 
 
 # Seconds between deliveries that carry no message for the member.
@@ -869,6 +1053,9 @@ class RunContext:
     hosted_confinement: dict[str, str] | None = None
     last_failure: failures.Failure | None = None
     last_record_id: int | None = None
+    rework_resume_session_id: str | None = None
+    rework_resume_mode: str | None = None
+    rework_resume_failed: bool = False
 
 
 @git_safe.cached_operation
@@ -2024,7 +2211,7 @@ class WorkerPool:
                 # pending instead of steering the model while it writes its report.
                 if self._inputs.get(worker_id) is not channel or (not state.tools_running and not state.waiting):
                     return sent
-                now = time.monotonic()
+                now = _awake_monotonic()
                 interval = ADDRESSED_INTERVAL_SEC if delivery.addressed else REMINDER_INTERVAL_SEC
                 if state.last_at + interval > now:
                     self._retry_reminder(worker_id, state, state.last_at + interval - now)
@@ -2383,6 +2570,21 @@ class WorkerPool:
                 "provider_id": provider_id, "failure": {"class": found.cls.value,
                 "cause": found.cause.value, **found.metadata()}}}
 
+    async def _load_previous_attempts(
+        self, task_id: str, step_id: str, *, attempt_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Best-effort fetch of previous Worker attempts for rework warm-resume."""
+        if not task_id or not step_id:
+            return []
+        try:
+            rows = await db_step_attempts.previous_worker_attempts(
+                task_id, step_id, before_attempt_id=attempt_id
+            )
+            return list(rows) if isinstance(rows, Sequence) else []
+        except Exception:
+            logger.debug("could not load previous worker attempts for task=%s step=%s", task_id, step_id, exc_info=True)
+            return []
+
     async def _prepare(
         self,
         envelope: MessageEnvelope,
@@ -2391,6 +2593,7 @@ class WorkerPool:
         started_at: datetime | None = None,
         agent_settings: AgentSettings | None = None,
         fallbacks: list[dict[str, str]] | None = None,
+        rework_resume_fallback: bool = False,
     ) -> RunContext | dict[str, Any]:
         """Execute a runtime run with streaming progress; ``started_at`` is the run's start (now without
         one): commits made since count as its work (``judge_result``)."""
@@ -2794,6 +2997,42 @@ class WorkerPool:
                                      f"Process confinement exempt: {hosted_confinement['detail']}"[:500],
                                      metadata={"process_confinement": hosted_confinement},
                                      category=db_activity.ActivityCategory.PROGRESS)
+        rework_resume_session_id: str | None = None
+        rework_resume_mode: str | None = None
+        attempt_no = int(payload.get("attempt") or 1)
+        can_rework_resume = (
+            not is_verify
+            and attempt_no > 1
+            and verification is None
+            and not hosted
+            and not launch.steers
+            and not fallbacks
+        )
+        if can_rework_resume:
+            if rework_resume_fallback:
+                rework_resume_mode = "fallback_fresh"
+            else:
+                raw_previous = payload.get("previous_attempts")
+                if isinstance(raw_previous, Sequence) and not isinstance(raw_previous, (str, bytes)):
+                    previous_attempts = [item for item in raw_previous if isinstance(item, Mapping)]
+                else:
+                    previous_attempts = await self._load_previous_attempts(
+                        parent_task_id,
+                        str(payload.get("task_id") or ""),
+                        attempt_id=payload.get("attempt_id") if type(payload.get("attempt_id")) is int else None,
+                    )
+                prev_session = resolve_rework_resume_session(
+                    previous_attempts,
+                    runtime_type=runtime.type,
+                    profile_id=launch.profile.id,
+                    workspace_dir=work_dir,
+                    resume_args_fn=runtime.resume_args,
+                )
+                if prev_session is not None:
+                    rework_resume_session_id = prev_session
+                    rework_resume_mode = "resumed"
+                    prompt = _build_rework_resume_prompt(payload, prompt)
+
         try:
             if hosted:
                 handle = runtime.hosted_run(
@@ -2809,6 +3048,10 @@ class WorkerPool:
                 command = await asyncio.to_thread(run_command, launch.executable(self._config.claude_bin), cwd=work_dir,
                                       prompt_file=prompt_file, launch=launch, max_turns=max_turns,
                                       session_dir=session_dir)
+                if rework_resume_session_id is not None:
+                    command = _apply_resume_args(
+                        command, runtime.resume_args(rework_resume_session_id), runtime_type=runtime.type
+                    )
                 if kept:
                     handle = KeptRun(runtime, command, launch=launch, cwd=work_dir, session_dir=session_dir,
                                      label=f"worker {worker_id}",
@@ -2892,7 +3135,9 @@ class WorkerPool:
                           attempt_id=attempt if type(attempt := payload.get("attempt_id")) is int else None,
                           lesson_block=lesson_block,
                           lesson_injection_id=lesson_delivery["id"] if lesson_delivery else None,
-                          hosted_confinement=hosted_confinement)
+                          hosted_confinement=hosted_confinement,
+                          rework_resume_session_id=rework_resume_session_id,
+                          rework_resume_mode=rework_resume_mode)
 
     async def _execute(self, envelope: MessageEnvelope, *, is_verify: bool = False,
                        started_at: datetime | None = None) -> dict[str, Any]:
@@ -2903,10 +3148,12 @@ class WorkerPool:
         verification = None
         verification_ctx = None
         lane = None
+        rework_resume_fallback = False
         while True:
             try:
                 ctx = await self._prepare(envelope, is_verify=is_verify, started_at=started_at,
-                                          agent_settings=settings, fallbacks=fallbacks)
+                                          agent_settings=settings, fallbacks=fallbacks,
+                                          rework_resume_fallback=rework_resume_fallback)
             except AcpFallbackError as exc:
                 return _verify_failed(str(exc)) if is_verify else _work_failed(str(exc))
             if isinstance(ctx, dict):
@@ -2978,6 +3225,36 @@ class WorkerPool:
                     ctx.verification_writes.close()
             if timeout is None and result.get("failure") in ("verification_changed_code", "verification_unavailable"):
                 break
+            if timeout is None and ctx.rework_resume_failed and not rework_resume_fallback:
+                rework_resume_fallback = True
+                if ctx.parent_task_id:
+                    await self._activity(
+                        ctx.parent_task_id,
+                        ctx.worker_id,
+                        "phase",
+                        "Rework session resume failed; falling back to a fresh cold launch",
+                        metadata={
+                            "rework_resume": "fallback_fresh",
+                            "rework_resume_session_id": ctx.rework_resume_session_id,
+                        },
+                        category=db_activity.ActivityCategory.PROGRESS,
+                    )
+                self._clear_launching_kept(ctx.worker_id, ctx.handle)
+                if (wp := self._active.get(ctx.worker_id)) is not None:
+                    wp.keepable = False
+                    if wp.handle is ctx.handle:
+                        wp.handle = None
+                    wp.process = None
+                self._inputs.pop(ctx.worker_id, None)
+                if (ready := self._input_ready.get(ctx.worker_id)) is not None:
+                    ready.clear()
+                if isinstance(ctx.handle, KeptRun):
+                    await asyncio.to_thread(ctx.handle.release)
+                if ctx.handle is not None:
+                    missed_input.extend(ctx.handle.dropped_input())
+                self._drop_reminders(ctx.worker_id)
+                await self._end_room_run(ctx.worker_id)
+                continue
             if self._engine_runs.get(ctx.worker_id, {}).get('network_unavailable') is not None:
                 break  # Network recovery must run before any profile fallback can spend another model call.
             # Tier 1 failover: rotate to another healthy pooled OAuth account within the same Agent Profile
@@ -3269,6 +3546,12 @@ class WorkerPool:
                 self.room_ops.bind_subagents(worker_id, recorder, launch)
             if ctx.advisor_consult is not None:
                 await recorder.annotate({"advisor_consult": ctx.advisor_consult})
+            if ctx.rework_resume_mode is not None:
+                await recorder.annotate({
+                    "rework_resume": ctx.rework_resume_mode,
+                    **({"rework_resume_session_id": ctx.rework_resume_session_id}
+                       if ctx.rework_resume_session_id else {}),
+                })
             if fallbacks:
                 await recorder.annotate({"fallback_from": fallbacks[-1]["from"], "fallback": list(fallbacks)})
                 if ctx.seat is not None and self.room_ops is not None:
@@ -3335,6 +3618,9 @@ class WorkerPool:
                     result = await self._confinement_refused(ctx, recorder, exc)
                     return await self._verification_result(ctx, result) if ctx.verification is not None else result
                 ctx.fallback_reason = None if runtime.type == "acp" else "start_error"
+                if ctx.rework_resume_mode == "resumed" and runtime.type != "acp":
+                    ctx.rework_resume_failed = True
+                    ctx.fallback_reason = None
                 if runtime.type == "acp":
                     await recorder.annotate(handle.launch_record)
                     await handle.end()
@@ -3425,9 +3711,17 @@ class WorkerPool:
         waiting: WaitingReport | None = None
         # Keep the interrupted wait until its turn reports, including a repair turn.
         waiting_turn: WaitingReport | None = None
-        waiting_deadline = 0.0
+        waiting_deadline: SleepAwareDeadline | None = None
         repairs = 0
         check_task: asyncio.Task | None = None
+        storm_error: _ProcessStormError | None = None
+        storm_task: asyncio.Task[None] | None = None
+        storm_guard = (
+            proc_tree.ProcessStormGuard(self._config.max_descendants)
+            if not ctx.hosted and self._config.max_descendants and self._config.max_descendants > 0
+            and self._config.storm_check_interval > 0
+            else None
+        )
 
         def _end_input() -> None:
             # Without this Claude would wait on stdin for another user turn.
@@ -3479,7 +3773,7 @@ class WorkerPool:
             report = waiting
 
             async def check() -> None:
-                await _waiting_sleep(max(0, waiting_deadline - time.monotonic()))
+                await _waiting_sleep(waiting_deadline.remaining() if waiting_deadline is not None else 0.0)
                 if waiting is report:
                     await _send_check()
 
@@ -3491,7 +3785,7 @@ class WorkerPool:
         # reminders: result_event stays the outcome then.
         last_result: dict[str, Any] | None = None
 
-        replay_events, replay_started = 0, time.monotonic()
+        replay_events, replay_started = 0, _awake_monotonic()
 
         async def _read_stream() -> None:
             nonlocal result_event, finished, last_result, replay_events
@@ -3658,7 +3952,7 @@ class WorkerPool:
                     found = waiting_report(event) if can_wait else None
                     if isinstance(found, WaitingReport):
                         waiting, waiting_turn, repairs = found, None, 0
-                        waiting_deadline = time.monotonic() + found.check_after_seconds
+                        waiting_deadline = SleepAwareDeadline(found.check_after_seconds, clock=_awake_monotonic)
                         if reminders is not None:
                             reminders.waiting = True
                             if not replaying:
@@ -3696,7 +3990,7 @@ class WorkerPool:
                 await asyncio.wait((reading, boundary), return_when=asyncio.FIRST_COMPLETED)
                 if boundary.done():
                     logger.info("adopt run=%s replay_events=%d replay_ms=%d", worker_id, replay_events,
-                                int((time.monotonic() - replay_started) * 1000))
+                                int((_awake_monotonic() - replay_started) * 1000))
                     if waiting is not None:
                         _cancel_check()
                         if (capped := recorder.cap_stop) is not None:
@@ -3738,13 +4032,54 @@ class WorkerPool:
                 except Exception:
                     logger.debug("failed to insert result activity", exc_info=True)
 
+        async def _read_monitored() -> None:
+            nonlocal storm_error, storm_task
+            if storm_guard is None:
+                await _read_output()
+                return
+            read_task = asyncio.create_task(_read_output())
+
+            async def _watch_storm() -> None:
+                nonlocal storm_error
+                interval = self._config.storm_check_interval
+                while not read_task.done():
+                    await asyncio.sleep(interval)
+                    if read_task.done():
+                        return
+                    pid = handle.pid
+                    if pid is None:
+                        continue
+                    tripped, count = await asyncio.to_thread(storm_guard.check, pid)
+                    if tripped:
+                        storm_error = _ProcessStormError(pid, count, storm_guard.max_descendants)
+                        logger.error("worker %s: %s", worker_id, storm_error)
+                        read_task.cancel()
+                        return
+
+            storm_task = asyncio.create_task(_watch_storm())
+            try:
+                await read_task
+            except asyncio.CancelledError:
+                if storm_error is not None:
+                    raise storm_error from None
+                raise
+            finally:
+                if storm_task is not None and not storm_task.done():
+                    storm_task.cancel()
+                if storm_task is not None:
+                    await asyncio.gather(storm_task, return_exceptions=True)
+                    storm_task = None
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
+
         try:
             remaining = run_timeout
             if start is ConsumeStart.ADOPTED and run_timeout > 0:
                 remaining -= (datetime.now(timezone.utc) - started_at).total_seconds()
                 if remaining <= 0:
                     raise asyncio.TimeoutError
-            deadline = time.monotonic() + remaining if run_timeout > 0 else None
+            deadline = SleepAwareDeadline(remaining, clock=_awake_monotonic) if run_timeout > 0 else None
             while True:
                 attempt_model_events = ctx.model_events
                 try:
@@ -3775,7 +4110,7 @@ class WorkerPool:
                 if launching is not None and launching[0] is handle:
                     launching[1].set()
 
-                await asyncio.wait_for(_read_output(), timeout=max(0, deadline - time.monotonic())
+                await asyncio.wait_for(_read_monitored(), timeout=deadline.remaining()
                                        if deadline is not None else None)
                 _end_input()
                 if runtime.type == "acp":
@@ -3783,14 +4118,14 @@ class WorkerPool:
                     await _end_run()
                     return_code = await handle.wait()
                 else:
-                    return_code = await asyncio.wait_for(handle.wait(), timeout=max(0, deadline - time.monotonic())
+                    return_code = await asyncio.wait_for(handle.wait(), timeout=deadline.remaining()
                                                          if deadline is not None else None)
                 waited = True
                 result_ok = (result_event is not None and not result_event.get("is_error")
                              and result_event.get("subtype") == "success")
                 if not result_ok:
                     # Diagnose failures within this run's budget, including non-Cursor exits.
-                    stderr = await asyncio.wait_for(handle.error_output(), timeout=max(0, deadline - time.monotonic())
+                    stderr = await asyncio.wait_for(handle.error_output(), timeout=deadline.remaining()
                                                     if deadline is not None else None)
                 if runtime.type != "cursor-agent" or result_event is not None:
                     break
@@ -3810,7 +4145,7 @@ class WorkerPool:
                     break
                 # The CLI exited; keep this run's helper and original deadline.
                 ended = True
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and deadline.expired():
                     raise asyncio.TimeoutError
                 event = retry_event(stderr, attempt=len(attempt_stderr),
                                     mode="resume" if resume_session_id else "restart")
@@ -3818,7 +4153,7 @@ class WorkerPool:
                 await recorder.record(event)
                 if parent_task_id:
                     await self._activity(parent_task_id, worker_id, "phase", event["summary"], category=db_activity.ActivityCategory.PROGRESS)
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and deadline.expired():
                     raise asyncio.TimeoutError
                 # Reuse the prepared inputs and this run's private directory. Only
                 # the process and its channel are fresh; this is still one run.
@@ -3846,6 +4181,24 @@ class WorkerPool:
 
             if isinstance(exc, ConfinementError):
                 return await self._confinement_refused(ctx, recorder, exc)
+            if isinstance(exc, _ProcessStormError):
+                ctx.fallback_reason = None
+                ctx.run_failure = attempts.RunFailure.CRASH
+                error = str(exc)
+                storm_meta = {
+                    "reason": "process_storm",
+                    "pid": exc.pid,
+                    "descendants": exc.count,
+                    "limit": exc.limit,
+                }
+                await recorder.annotate({"process_storm": storm_meta})
+                await recorder.finish(output_text=None, result_event=result_event, error=error,
+                                      outcome=RunOutcome.RUN_FAILED.value, status=ended_by(exc))
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, "error", error,
+                                         metadata=storm_meta, category=db_activity.ActivityCategory.PROGRESS)
+                failed = _verify_failed(error) if is_verify else _work_failed(error, failure="process_storm")
+                return {**failed, "failure": "process_storm", "process_storm": storm_meta}
             if isinstance(exc, TurnBlocked):
                 error = str(exc)
                 await recorder.finish(output_text=None, result_event=result_event, error=error,
@@ -3881,6 +4234,9 @@ class WorkerPool:
             _cancel_check()
             if check_task is not None:
                 await asyncio.gather(check_task, return_exceptions=True)
+            if storm_task is not None:
+                storm_task.cancel()
+                await asyncio.gather(storm_task, return_exceptions=True)
             self._inputs.pop(worker_id, None)
             launching = self._launching_kept.get(worker_id)
             if launching is not None and launching[0] is handle:
@@ -3921,6 +4277,23 @@ class WorkerPool:
             message = safe_error(redact(detail or (str(errors[0]) if errors else "") or stderr or ""), limit=None)
             message = message or f"{runtime.label} exited with code {return_code}"
             ctx.fallback_reason = f"exited before any model event: {message.splitlines()[0]}"[:299]
+        if (
+            ctx.rework_resume_mode == "resumed"
+            and not result_ok
+            and runtime.budget_error(result_event) is None
+        ):
+            resume_error_text = "\n".join(
+                part for part in (
+                    stderr or "",
+                    detail or "",
+                    *(str(item) for item in errors),
+                    str((result_event or {}).get("result") or ""),
+                )
+                if part
+            )
+            if (return_code != 0 and ctx.model_events == 0) or _is_session_resume_error(resume_error_text):
+                ctx.rework_resume_failed = True
+                ctx.fallback_reason = None
         # A run stopped at its spend cap exits non-zero too; its result says why.
         if ((return_code != 0 or not launch.exit_code_reliable or result_event is None or len(attempt_stderr) > 1)
                 and not result_ok
