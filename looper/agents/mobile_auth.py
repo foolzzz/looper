@@ -76,6 +76,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "operator_chat.fork_session",
     "tasks.git_commit_push",
     "tasks.pr_create",
+    "proactive_delivery.apply_preset",
+    "attention.acknowledge_stale",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
