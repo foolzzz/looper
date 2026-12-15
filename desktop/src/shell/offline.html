@@ -77,8 +77,8 @@
   </head>
   <body>
     <div class="card">
-      <h1>Local Looper Service Is Offline</h1>
-      <p>
+      <h1 id="offline-title">Local Looper Service Is Offline</h1>
+      <p id="offline-desc">
         Looper Desktop could not reach the local server. Start the local service below,
         inspect <code>serve.log</code>, or switch to a remote server in the top bar.
         Auto-retrying every 3 seconds…
@@ -93,26 +93,90 @@
     <script>
       const api = window.looperShell;
       const out = document.getElementById("out");
+      const titleEl = document.getElementById("offline-title");
+      const descEl = document.getElementById("offline-desc");
+      const btnStart = document.getElementById("btn-start");
+      const btnRetry = document.getElementById("btn-retry");
+      const btnLog = document.getElementById("btn-log");
+
+      function resolveInitialLocale() {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const qLocale = params.get("locale");
+          if (qLocale === "zh" || qLocale === "en") return qLocale;
+          const qTheme = params.get("theme");
+          if (qTheme === "light" || qTheme === "dark") {
+            document.documentElement.dataset.theme = qTheme;
+          }
+        } catch {}
+        try {
+          const stored = window.localStorage.getItem("looper.locale");
+          if (stored === "zh" || stored === "en") return stored;
+        } catch {}
+        return typeof navigator !== "undefined" &&
+          typeof navigator.language === "string" &&
+          navigator.language.toLowerCase().startsWith("zh")
+          ? "zh"
+          : "en";
+      }
+
+      let currentLocale = resolveInitialLocale();
+      function tx(zh, en) {
+        return currentLocale === "zh" ? zh : en;
+      }
+
+      function applyLocaleStrings() {
+        const isZh = currentLocale === "zh";
+        document.documentElement.lang = isZh ? "zh-CN" : "en";
+        document.title = tx("Looper 已离线", "Looper Offline");
+        titleEl.textContent = tx("本地 Looper 服务已离线", "Local Looper Service Is Offline");
+        descEl.innerHTML = tx(
+          "Looper 桌面端无法连接到本地服务。你可以在下方启动本地服务、查看 <code>serve.log</code>，或在顶栏切换到远程服务器。每 3 秒自动重试…",
+          "Looper Desktop could not reach the local server. Start the local service below, inspect <code>serve.log</code>, or switch to a remote server in the top bar. Auto-retrying every 3 seconds…",
+        );
+        btnStart.textContent = tx("启动本地 Looper 服务", "Start Local Looper Service");
+        btnRetry.textContent = tx("立即重试", "Retry Now");
+        btnLog.textContent = tx("打开 serve.log", "Open serve.log");
+      }
+
       function applyState(s) {
-        if (s && (s.resolvedTheme === "light" || s.resolvedTheme === "dark")) {
+        if (!s) return;
+        if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
           document.documentElement.dataset.theme = s.resolvedTheme;
         }
+        if (s.locale === "zh" || s.locale === "en") {
+          currentLocale = s.locale;
+          applyLocaleStrings();
+        }
       }
-      api.getState().then(applyState).catch(() => {});
-      api.onStateChanged(applyState);
-      document.getElementById("btn-start").addEventListener("click", async () => {
+
+      applyLocaleStrings();
+      if (api) {
+        api.getState().then(applyState).catch(() => {});
+        api.onStateChanged(applyState);
+      }
+      window.addEventListener("looper:locale-change", (event) => {
+        const detail = event && event.detail;
+        if (detail && (detail.locale === "zh" || detail.locale === "en")) {
+          currentLocale = detail.locale;
+          applyLocaleStrings();
+        }
+      });
+
+      btnStart.addEventListener("click", async () => {
+        if (!api) return;
         out.style.display = "block";
-        out.textContent = "Starting local looper service…";
+        out.textContent = tx("正在启动本地 Looper 服务…", "Starting local looper service…");
         const res = await api.startLocalService();
         out.textContent = res.ok
-          ? (res.stdout || "Service started. Connecting…")
-          : (res.stderr || res.stdout || "Failed to start service");
+          ? (res.stdout || tx("服务已启动，正在连接…", "Service started. Connecting…"))
+          : (res.stderr || res.stdout || tx("启动服务失败", "Failed to start service"));
         if (res.ok) {
           setTimeout(() => api.retryLocalAttach(), 1000);
         }
       });
-      document.getElementById("btn-retry").addEventListener("click", () => api.retryLocalAttach());
-      document.getElementById("btn-log").addEventListener("click", () => api.openServeLog());
+      btnRetry.addEventListener("click", () => api && api.retryLocalAttach());
+      btnLog.addEventListener("click", () => api && api.openServeLog());
     </script>
   </body>
 </html>

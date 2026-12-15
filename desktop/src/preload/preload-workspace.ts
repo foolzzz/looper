@@ -52,6 +52,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.invoke("looper-desktop:open-path", dirPath, appId),
   setTheme: (preference: "dark" | "light" | "system"): Promise<void> =>
     ipcRenderer.invoke("looper-desktop:set-theme", preference),
+  setLocale: (locale: "zh" | "en"): Promise<void> =>
+    ipcRenderer.invoke("looper-desktop:set-locale", locale),
   popOutWindow: (options?: PopOutWindowOptions): Promise<PopOutWindowResult> =>
     ipcRenderer.invoke("looper-desktop:pop-out-window", options ?? {}),
   desktopService: {
