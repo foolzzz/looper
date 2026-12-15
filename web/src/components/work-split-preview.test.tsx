@@ -9,7 +9,13 @@ import {
   sanitizePreviewUrl,
   WorkLivePreview,
 } from "@/components/work-live-preview";
-import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
+import {
+  readWorkSplitState,
+  WorkSplitPane,
+  workSplitStorageKey,
+  writeWorkSplitState,
+  type WorkSplitInspectorTab,
+} from "@/components/work-split-pane";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -29,6 +35,9 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  window.localStorage.clear();
+  delete (window as unknown as { looperDesktop?: unknown }).looperDesktop;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -73,6 +82,90 @@ describe("WorkSplitPane", () => {
     const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭分屏"]')!;
     await act(async () => { closeBtn.click(); });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("persists open state, split ratio and inspector tab per task in localStorage and handles restricted storage safely", async () => {
+    writeWorkSplitState("task-a", { open: true, ratio: 62, tab: "diff" });
+    expect(readWorkSplitState("task-a")).toEqual({ open: true, ratio: 62, tab: "diff" });
+    expect(readWorkSplitState("task-b")).toEqual({ open: false, ratio: 50, tab: "files" });
+
+    let activeTab: WorkSplitInspectorTab = "diff";
+    const onTabChange = vi.fn((next: WorkSplitInspectorTab) => { activeTab = next; });
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <WorkSplitPane
+          taskId="task-a"
+          left={<div>对话</div>}
+          activeTab={activeTab}
+          onTabChange={onTabChange}
+          onClose={onClose}
+          renderRight={(t) => <div>{t}</div>}
+        />,
+      );
+    });
+
+    const sep = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(sep.getAttribute("aria-valuenow")).toBe("62");
+
+    // Keyboard resize persists updated ratio.
+    await act(async () => {
+      sep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(readWorkSplitState("task-a").ratio).toBe(65);
+
+    // Switching inspector tab persists tab.
+    const gitTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent?.includes("Git & PR"))!;
+    await act(async () => { gitTab.click(); });
+    expect(readWorkSplitState("task-a").tab).toBe("git_pr");
+
+    // Closing persists open: false.
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭分屏"]')!;
+    await act(async () => { closeBtn.click(); });
+    expect(readWorkSplitState("task-a").open).toBe(false);
+
+    // Corrupted JSON falls back cleanly.
+    window.localStorage.setItem(workSplitStorageKey("task-bad"), "{not-json");
+    expect(readWorkSplitState("task-bad")).toEqual({ open: false, ratio: 50, tab: "files" });
+
+    // Restricted localStorage throwing SecurityError does not crash.
+    vi.spyOn(window.localStorage, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
+    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+    expect(readWorkSplitState("task-a")).toEqual({ open: false, ratio: 50, tab: "files" });
+    expect(() => writeWorkSplitState("task-a", { open: true, ratio: 40, tab: "preview" })).not.toThrow();
+  });
+
+  it("pops out using looperDesktop.popOutWindow in Electron and falls back to window.open in browsers", async () => {
+    window.location.hash = "#work/task-99";
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+
+    await act(async () => {
+      root.render(
+        <WorkSplitPane
+          taskId="task-99"
+          left={<div>对话</div>}
+          activeTab="files"
+          onTabChange={vi.fn()}
+          onClose={vi.fn()}
+          renderRight={(t) => <div>{t}</div>}
+        />,
+      );
+    });
+
+    const popOutBtn = host.querySelector<HTMLButtonElement>('button[aria-label="独立窗口打开"]')!;
+    expect(popOutBtn).toBeTruthy();
+
+    // Browser fallback calls window.open(href, "_blank").
+    await act(async () => { popOutBtn.click(); });
+    expect(openSpy).toHaveBeenCalledWith(window.location.href, "_blank");
+
+    // Electron desktop bridge calls looperDesktop.popOutWindow({ hash }).
+    const popOutWindow = vi.fn();
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { popOutWindow };
+    await act(async () => { popOutBtn.click(); });
+    expect(popOutWindow).toHaveBeenCalledWith({ hash: "#work/task-99" });
+    expect(openSpy).toHaveBeenCalledTimes(1);
   });
 });
 
