@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ManagerSessions } from "@/components/manager-sessions";
-import { callV1 } from "@/lib/v1";
+import { V1Error, callV1 } from "@/lib/v1";
 
 vi.mock("@/lib/v1", async (original) => ({
   ...await original<typeof import("@/lib/v1")>(),
@@ -103,5 +103,70 @@ describe("Manager sessions", () => {
     expect(text).toContain("按会话分开是关的，这里只显示主会话。");
     expect(text).toContain("主会话");
     expect(text).not.toContain("Synthetic room");
+  });
+
+  it("archives an active operator session and restores an archived one from the collapsible section", async () => {
+    const activeOperator = {
+      key: "operator:web:op-11111111111111111111111111111111",
+      kind: "operator" as const,
+      name: "研发讨论",
+      resident: false,
+      last_active_at: "2026-11-22T09:30:00Z",
+      context_tokens: null,
+      cost_usd: 0.1,
+      session_id: "op-11111111111111111111111111111111",
+      state: "active" as const,
+    };
+    const archivedOperator = { ...activeOperator, state: "archived" as const };
+    vi.mocked(callV1)
+      .mockResolvedValueOnce({ routing_enabled: true, sessions: [LIST.sessions[0], activeOperator] })
+      .mockResolvedValueOnce(archivedOperator)
+      .mockResolvedValueOnce({ routing_enabled: true, sessions: [LIST.sessions[0], archivedOperator] })
+      .mockResolvedValueOnce(activeOperator)
+      .mockResolvedValueOnce({ routing_enabled: true, sessions: [LIST.sessions[0], activeOperator] });
+
+    await show();
+    const row = [...container.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("研发讨论"))!;
+    const archiveBtn = [...row.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档")!;
+    await act(async () => archiveBtn.click());
+
+    expect(vi.mocked(callV1).mock.calls[1]).toEqual([
+      "/api/v1/manager_sessions/archive",
+      { session_id: activeOperator.session_id },
+    ]);
+    // Collapsed by default: toggle shows count, archived item hidden until expanded.
+    const toggle = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("已归档会话 (1)"))!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).not.toContain("研发讨论");
+
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.textContent).toContain("研发讨论");
+    expect(container.textContent).toContain("已归档");
+
+    const restoreBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "恢复")!;
+    await act(async () => restoreBtn.click());
+    expect(vi.mocked(callV1).mock.calls[3]).toEqual([
+      "/api/v1/manager_sessions/restore",
+      { session_id: activeOperator.session_id },
+    ]);
+    expect(container.textContent).not.toContain("已归档会话 (1)");
+    expect(container.textContent).toContain("研发讨论");
+  });
+
+  it("shows a gentle notice when archiving a group session returns 404", async () => {
+    vi.mocked(callV1)
+      .mockResolvedValueOnce(LIST)
+      .mockRejectedValueOnce(new V1Error(404, "not_found", "not found"));
+    await show();
+    const row = [...container.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("Synthetic room"))!;
+    const archiveBtn = [...row.querySelectorAll("button")].find((b) => b.textContent?.trim() === "归档")!;
+    await act(async () => archiveBtn.click());
+    expect(vi.mocked(callV1).mock.calls[1]).toEqual([
+      "/api/v1/operator_chat/update_session",
+      { session_id: "group:channel-lark:oc_synthroom01", state: "archived" },
+    ]);
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("群聊/私聊会话归档");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 });

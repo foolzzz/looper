@@ -458,7 +458,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
-        "quick_squad.presets_delete", "tasks.room_post"}
+        "quick_squad.presets_delete", "tasks.room_post",
+        # First-class non-active task archival: operator-only; no Manager tool.
+        "tasks.archive", "tasks.unarchive", "tasks.archived_list"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
