@@ -1852,6 +1852,242 @@ def _skill(args: argparse.Namespace, ctx: Context) -> int:
     return EXIT_ERROR if problems else EXIT_OK
 
 
+def _ensure_operator_ctx(args: argparse.Namespace, ctx: Context) -> None:
+    if not ctx.operator and ctx._api is None:
+        _use_operator(args, ctx)
+
+
+def _intent_rules_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="intent_rules_command", required=True)
+    sub_list = commands.add_parser("list", help="List intent rules, fallback, and configuration state")
+    _operator_arguments(sub_list)
+
+    sub_add = commands.add_parser("add", help="Create a new intent rule via preview and confirm")
+    _operator_arguments(sub_add)
+    sub_add.add_argument("--intent-type", default="any", help="intent type key (default: any)")
+    sub_add.add_argument("--action", required=True, choices=("push_for_confirmation", "create_task", "record_only"),
+                         help="action when the rule matches")
+    sub_add.add_argument("--position", type=int, default=None, help="priority position (1 = highest; default: append)")
+    sub_add.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True,
+                         help="whether the rule is enabled (default: --enabled)")
+    sub_add.add_argument("--project-id", default=None, help="target project id (required for create_task)")
+    sub_add.add_argument("--template-key", default=None, help="workflow template key (required for create_task)")
+    sub_add.add_argument("--scope", type=_json_value, default=None, metavar="JSON",
+                         help='rule scope JSON (default: {"kind":"all"})')
+    sub_add.add_argument("--conditions", type=_json_value, default=None, metavar="JSON",
+                         help="conditions JSON array (default: [])")
+    sub_add.add_argument("--accept", action="append", default=[], metavar="RISK",
+                         help="explicitly accept an external-action risk from preview (repeatable)")
+    sub_add.add_argument("--yes", action="store_true", help="accept all required preview risks automatically")
+    sub_add.add_argument("--dry-run", action="store_true", help="preview the change without confirming it")
+
+    sub_update = commands.add_parser("update", help="Update an existing intent rule via preview and confirm")
+    _operator_arguments(sub_update)
+    sub_update.add_argument("--rule-id", required=True, help="UUID of the rule to update")
+    sub_update.add_argument("--expected-version", type=int, default=None, help="expected rule version (auto-read if omitted)")
+    sub_update.add_argument("--intent-type", default=argparse.SUPPRESS, help="new intent type key")
+    sub_update.add_argument("--action", choices=("push_for_confirmation", "create_task", "record_only"),
+                            default=argparse.SUPPRESS, help="new rule action")
+    sub_update.add_argument("--position", type=int, default=argparse.SUPPRESS, help="new priority position")
+    sub_update.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                            help="enable or disable the rule")
+    sub_update.add_argument("--project-id", default=argparse.SUPPRESS, help="new project id (empty string clears)")
+    sub_update.add_argument("--template-key", default=argparse.SUPPRESS, help="new template key (empty string clears)")
+    sub_update.add_argument("--scope", type=_json_value, default=argparse.SUPPRESS, metavar="JSON", help="new scope JSON")
+    sub_update.add_argument("--conditions", type=_json_value, default=argparse.SUPPRESS, metavar="JSON",
+                            help="new conditions JSON array")
+    sub_update.add_argument("--accept", action="append", default=[], metavar="RISK",
+                            help="explicitly accept an external-action risk from preview (repeatable)")
+    sub_update.add_argument("--yes", action="store_true", help="accept all required preview risks automatically")
+    sub_update.add_argument("--dry-run", action="store_true", help="preview the change without confirming it")
+
+    sub_delete = commands.add_parser("delete", help="Delete an intent rule via preview and confirm")
+    _operator_arguments(sub_delete)
+    sub_delete.add_argument("--rule-id", required=True, help="UUID of the rule to delete")
+    sub_delete.add_argument("--expected-version", type=int, default=None, help="expected rule version (auto-read if omitted)")
+    sub_delete.add_argument("--accept", action="append", default=[], metavar="RISK",
+                            help="explicitly accept an external-action risk from preview (repeatable)")
+    sub_delete.add_argument("--yes", action="store_true", help="accept all required preview risks automatically")
+    sub_delete.add_argument("--dry-run", action="store_true", help="preview the deletion without confirming it")
+    return commands
+
+
+def _intent_rules_apply(ctx: Context, generation: int, change: dict[str, Any], *,
+                        dry_run: bool, accept: Sequence[str], yes: bool) -> int:
+    status, preview = ctx.api().call("POST", f"{API_PREFIX}/intent_rules/preview", {
+        "expected_generation": generation,
+        "change": change,
+    })
+    if preview.get("status") != "ok" or dry_run:
+        return finish(status, preview, ctx.as_json, ctx.session)
+    result = preview.get("result") or {}
+    preview_id = result.get("preview_id")
+    required = list(result.get("required_acceptance") or [])
+    acceptance = list(dict.fromkeys([*accept, *(required if yes else [])]))
+    missing = [risk for risk in required if risk not in acceptance]
+    if missing:
+        if ctx.as_json:
+            return finish(status, preview, True, ctx.session)
+        print(f"Preview {preview_id} requires accepting risks: {', '.join(missing)}\n"
+              "Re-run with --yes or --accept <risk> to confirm.")
+        return EXIT_CONFIRM
+    c_status, confirmed = ctx.api().call("POST", f"{API_PREFIX}/intent_rules/confirm", {
+        "preview_id": preview_id,
+        "acceptance": acceptance,
+    })
+    return finish(c_status, confirmed, ctx.as_json, ctx.session)
+
+
+def _intent_rules(args: argparse.Namespace, ctx: Context) -> int:
+    _ensure_operator_ctx(args, ctx)
+    cmd = args.intent_rules_command
+    status, listed = ctx.api().call("POST", f"{API_PREFIX}/intent_rules/list", {})
+    if cmd == "list" or listed.get("status") != "ok":
+        return finish(status, listed, ctx.as_json, ctx.session)
+    state = listed.get("result") or {}
+    generation = int(state.get("generation", 0))
+    rules = list(state.get("rules") or [])
+
+    if cmd == "add":
+        position = args.position if args.position is not None else max((int(r.get("position", 0)) for r in rules), default=0) + 1
+        rule = {
+            "enabled": bool(args.enabled),
+            "position": position,
+            "intent_type": args.intent_type,
+            "scope": args.scope if args.scope is not None else {"kind": "all"},
+            "conditions": args.conditions if args.conditions is not None else [],
+            "action": args.action,
+            "project_id": args.project_id or None,
+            "template_key": args.template_key or None,
+        }
+        return _intent_rules_apply(ctx, generation, {"kind": "rule_create", "rule": rule},
+                                   dry_run=args.dry_run, accept=args.accept, yes=args.yes)
+
+    version = args.expected_version
+    if version is None:
+        matched = next((r for r in rules if r.get("id") == args.rule_id), None)
+        if matched is None:
+            raise CliError(f"intent rule {args.rule_id} not found")
+        version = int(matched["version"])
+
+    if cmd == "delete":
+        return _intent_rules_apply(
+            ctx, generation,
+            {"kind": "rule_delete", "rule_id": args.rule_id, "expected_version": version},
+            dry_run=args.dry_run, accept=args.accept, yes=args.yes,
+        )
+
+    values = vars(args)
+    fields: dict[str, Any] = {}
+    for key in ("intent_type", "action", "position", "enabled", "scope", "conditions"):
+        if key in values:
+            fields[key] = values[key]
+    for key in ("project_id", "template_key"):
+        if key in values:
+            fields[key] = values[key] or None
+    if not fields:
+        raise UsageError("intent-rules update requires at least one field to change")
+    return _intent_rules_apply(
+        ctx, generation,
+        {"kind": "rule_update", "rule_id": args.rule_id, "expected_version": version, "fields": fields},
+        dry_run=args.dry_run, accept=args.accept, yes=args.yes,
+    )
+
+
+def _triage_settings_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="triage_settings_command", required=True)
+    sub_get = commands.add_parser("get", help="Read the event triage switch and daily turn cap")
+    _operator_arguments(sub_get)
+
+    sub_set = commands.add_parser("set", help="Set the event triage switch and/or daily turn cap")
+    _operator_arguments(sub_set)
+    sub_set.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                         help="enable or disable event triage")
+    sub_set.add_argument("--max-turns", dest="max_turns_per_day", type=int, default=argparse.SUPPRESS,
+                         help="maximum triage turns per local day (1 to 100)")
+    sub_set.add_argument("--yes", action="store_true", help="confirm immediately if the server requests confirmation")
+    return commands
+
+
+def _triage_settings(args: argparse.Namespace, ctx: Context) -> int:
+    _ensure_operator_ctx(args, ctx)
+    if args.triage_settings_command == "get":
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/triage_settings/get", {})
+        return finish(status, answer, ctx.as_json, ctx.session)
+    values = vars(args)
+    body: dict[str, Any] = {}
+    if "enabled" in values:
+        body["enabled"] = values["enabled"]
+    if "max_turns_per_day" in values:
+        body["max_turns_per_day"] = values["max_turns_per_day"]
+    if not body:
+        raise UsageError("triage-settings set requires --enabled/--no-enabled and/or --max-turns")
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/triage_settings/update", body)
+    if args.yes and answer.get("status") == "needs_confirmation" and answer.get("confirmation_id"):
+        status, answer = ctx.api().call("POST", f"{API_PREFIX}/confirm",
+                                        {"confirmation_id": answer["confirmation_id"]})
+    return finish(status, answer, ctx.as_json, ctx.session)
+
+
+def _proactive_preset_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="proactive_preset_command", required=True)
+    sub_apply = commands.add_parser("apply", help="Apply a one-click Digital Employee proactive governance preset")
+    _operator_arguments(sub_apply)
+    sub_apply.add_argument("--preset", default="digital_employee_balanced",
+                           choices=("digital_employee_balanced", "quiet_only"),
+                           help="preset profile (default: %(default)s)")
+    sub_apply.add_argument("--quiet-start", dest="quiet_start_hour", type=int, default=22,
+                           help="quiet hours start hour 0..23 (default: 22)")
+    sub_apply.add_argument("--quiet-end", dest="quiet_end_hour", type=int, default=8,
+                           help="quiet hours end hour 0..23 (default: 8)")
+    sub_apply.add_argument("--daily-cap", dest="daily_dm_cap", type=int, default=5,
+                           help="daily counted direct message cap 0..100 (default: 5)")
+    sub_apply.add_argument("--morning-brief", dest="morning_brief_enabled",
+                           action=argparse.BooleanOptionalAction, default=None,
+                           help="enable or disable weekday morning brief (default: preset's own)")
+    sub_apply.add_argument("--dry-run", action="store_true", help="preview setting changes without saving")
+    return commands
+
+
+def _proactive_preset(args: argparse.Namespace, ctx: Context) -> int:
+    _ensure_operator_ctx(args, ctx)
+    body: dict[str, Any] = {
+        "preset": args.preset,
+        "quiet_start_hour": args.quiet_start_hour,
+        "quiet_end_hour": args.quiet_end_hour,
+        "daily_dm_cap": args.daily_dm_cap,
+        "dry_run": bool(args.dry_run),
+    }
+    if args.morning_brief_enabled is not None:
+        body["morning_brief_enabled"] = args.morning_brief_enabled
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/proactive_delivery/apply_preset", body)
+    return finish(status, answer, ctx.as_json, ctx.session)
+
+
+def _attention_arguments(parser: Parser) -> Any:
+    commands = parser.add_subparsers(dest="attention_command", required=True)
+    sub_ack_stale = commands.add_parser("ack-stale", help="Bulk-acknowledge stale historical needs-you items")
+    _operator_arguments(sub_ack_stale)
+    sub_ack_stale.add_argument("--older-than-hours", type=int, default=72,
+                               help="acknowledge items older than this many hours (default: 72)")
+    sub_ack_stale.add_argument("--kind", dest="kinds", action="append", default=None,
+                               help="limit to specific ackable kind (repeatable)")
+    sub_ack_stale.add_argument("--dry-run", action="store_true", help="preview stale items without writing")
+    return commands
+
+
+def _attention(args: argparse.Namespace, ctx: Context) -> int:
+    _ensure_operator_ctx(args, ctx)
+    body: dict[str, Any] = {
+        "older_than_hours": args.older_than_hours,
+        "dry_run": bool(args.dry_run),
+    }
+    if args.kinds:
+        body["kinds"] = list(dict.fromkeys(args.kinds))
+    status, answer = ctx.api().call("POST", f"{API_PREFIX}/attention/acknowledge_stale", body)
+    return finish(status, answer, ctx.as_json, ctx.session)
+
+
 HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
     HandCommand("auth", "Manage the password and browser sessions using a transient operator token", _auth_arguments, _auth),
     HandCommand("clients", "Manage API clients using a transient operator token", _clients_arguments, _clients),
@@ -1873,6 +2109,14 @@ HAND_COMMANDS: dict[str, HandCommand] = {command.name: command for command in (
                 _schedule_log_arguments, _schedule_log),
     HandCommand("skill", "Print (path, show), install, check (status) or remove (uninstall) the packaged skill",
                 _skill_arguments, _skill),
+    HandCommand("intent-rules", "List, add, update or delete operator intent rules",
+                _intent_rules_arguments, _intent_rules),
+    HandCommand("triage-settings", "Read or update event triage switch and daily turn cap",
+                _triage_settings_arguments, _triage_settings),
+    HandCommand("proactive-preset", "Apply a one-click Digital Employee proactive governance preset",
+                _proactive_preset_arguments, _proactive_preset),
+    HandCommand("attention", "Inspect needs-you items or bulk-acknowledge stale historical items",
+                _attention_arguments, _attention),
 )}
 
 

@@ -5,6 +5,7 @@ from urllib.parse import quote, urlencode
 
 from ...db import ledger as store
 from ...db.connection import get_pool
+from .. import ledger as ledger_service
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..ops import ErrorCode, OpError
@@ -23,12 +24,15 @@ _EVENT = _object({
     "relayed_by": _NULL_STR, "via": {"type": "string", "enum": list(store.VIA)}, "session_label": _NULL_STR,
     "quote": _NULL_STR, "note": _NULL_STR, "changes": {"type": ["object", "null"]}, "created_at": _STR}, closed=True)
 _COUNTS = _object({status: _INT for status in store.STATUSES}, closed=True)
+_WORK_COUNTS = _object({bucket: _INT for bucket in store.WORK_BUCKETS}, closed=True)
 LIST = _object({"items": _array(_ITEM), "more": _INT, "counts": _COUNTS}, closed=True)
 GET = _object({"item": _ITEM, "events": _array(_EVENT)}, closed=True)
 PAGE = _object({"items": _array(_ITEM), "more": _INT, "next_cursor": _NULL_STR, "counts": _COUNTS,
                 "attention_count": _INT,
                 "missing_operator_ids": _array(_object({"channel_id": _STR, "channel_type": _STR, "name": _STR},
                                                        closed=True))}, closed=True)
+SUMMARY = _object({"manager_id": _STR, "work_counts": _WORK_COUNTS, "status_counts": _COUNTS,
+                   "attention_count": _INT, "total": _INT}, closed=True)
 WRITE = _object({"item": _ITEM}, closed=True)
 _TITLE = {"type": "string"}  # trim before checking the 1–200 character bound
 _DETAIL = {"type": "string", "maxLength": 4000}
@@ -69,9 +73,18 @@ OPERATIONS = (
               _object({"section": {"type": "string", "enum": list(store.PAGE_SECTIONS)},
                        "status": {"type": "string", "enum": ["all", *store.STATUSES]},
                        "kind": {"type": "string", "enum": list(store.KINDS)}, "owner": _STR, "project_id": _STR,
+                       "manager_id": _STR,
                        "limit": {"type": "integer", "minimum": 1, "maximum": store.LIST_MAX},
                        "cursor": {"type": "string", "maxLength": 2048}}, [], closed=True),
               PAGE, risk="read", operator_only=True, cli=False,
+              level=ActionLevel.INSIDE),  # reads Looper's own ledger only
+    Operation("ledger.summary", "POST", "/api/v1/ledger/summary",
+              "Summarize a Manager's Work Ledger (open, blocked, waiting_external, done).",
+              "Summarize a Manager's Work Ledger (open, blocked, waiting_external, done). Optional manager_id "
+              "defaults to 'default'; specialist manager-* ids return isolated employee ledgers.",
+              _object({"manager_id": _STR,
+                       "limit": {"type": "integer", "minimum": 1, "maximum": store.LIST_MAX}}, [], closed=True),
+              SUMMARY, risk="read", operator_only=True, cli=False,
               level=ActionLevel.INSIDE),  # reads Looper's own ledger only
     Operation("ledger.add", "POST", "/api/v1/ledger/add",
               "Record an item as the operator.",
@@ -150,11 +163,20 @@ async def _operator_source_links(items):
 async def _page(arguments):
     from ..channels import operator_ids
 
+    manager_id = arguments.get("manager_id")
     items, more, cursor = await store.page_items(**arguments)
     await _operator_source_links(items)
-    return {"items": items, "more": more, "next_cursor": cursor, "counts": await store.counts(),
-            "attention_count": await store.attention_count(),
+    return {"items": items, "more": more, "next_cursor": cursor,
+            "counts": await store.counts(manager_id=manager_id),
+            "attention_count": await store.attention_count(manager_id=manager_id),
             "missing_operator_ids": [asdict(bot) for bot in await operator_ids.missing()]}
+
+
+async def _summary(arguments):
+    return await ledger_service.summary(
+        manager_id=arguments.get("manager_id"),
+        limit=arguments.get("limit", store.LIST_MAX),
+    )
 
 
 async def _owner(value):
@@ -236,10 +258,10 @@ async def _action(arguments):
 
 async def run(server, operation, arguments, principal, headers):
     operation_id = operation.operation_id
-    if operation_id in ("ledger.page", "ledger.add", "ledger.action") and principal.kind != "operator":
+    if operation_id in ("ledger.page", "ledger.summary", "ledger.add", "ledger.action") and principal.kind != "operator":
         raise OpError(ErrorCode.FORBIDDEN, "only the operator may use this ledger operation")
-    calls = {"ledger.list": _list, "ledger.get": _get, "ledger.page": _page, "ledger.add": _add,
-             "ledger.action": _action}
+    calls = {"ledger.list": _list, "ledger.get": _get, "ledger.page": _page, "ledger.summary": _summary,
+             "ledger.add": _add, "ledger.action": _action}
     result = await _checked(calls[operation_id], arguments)
     if operation_id == "ledger.get" and principal.kind == "operator":
         await _operator_source_links([result["item"]])

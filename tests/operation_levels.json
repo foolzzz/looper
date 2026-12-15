@@ -19,6 +19,7 @@
  "allowed_profiles.get": "inside",
  "allowed_profiles.replace": "inside",
  "attention.ack": "inside",
+ "attention.acknowledge_stale": "inside",
  "attention.intents_reject": "inside",
  "attention.manager_ack_get": "inside",
  "attention.manager_ack_update": "inside",
@@ -223,6 +224,7 @@
  "ledger.get": "inside",
  "ledger.list": "inside",
  "ledger.page": "inside",
+ "ledger.summary": "inside",
  "ledger_heartbeat.history": "inside",
  "ledger_heartbeat.run": "inside",
  "limit_signals_settings.get": "inside",
@@ -358,6 +360,7 @@
  "outbound_review.list": "inside",
  "outbound_review.update": "inside",
  "overview": "inside",
+ "proactive_delivery.apply_preset": "inside",
  "proactive_delivery.get": "inside",
  "proactive_delivery.update": "inside",
  "proactive_sends.list": "inside",
@@ -625,5 +628,9 @@
  "tasks.git_status": "machine",
  "tasks.git_commit_push": "machine",
  "tasks.pr_status": "machine",
- "tasks.pr_create": "machine"
+ "tasks.pr_create": "machine",
+ "cross_review.presets_list": "inside",
+ "cross_review.presets_save": "inside",
+ "cross_review.presets_delete": "inside",
+ "cross_review.evaluate_findings": "inside"
 }
