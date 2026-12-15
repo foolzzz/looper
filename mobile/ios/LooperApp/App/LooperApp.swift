@@ -146,12 +146,29 @@ struct LooperApp: App {
     }
 }
 
-/// Primary 4-tab navigation shell (Manager / Workbench / Inbox / Servers).
+/// Primary adaptive navigation shell:
+/// - iPad (`horizontalSizeClass == .regular`): multi-column `NavigationSplitView` sidebar + workspace detail
+/// - iPhone (`horizontalSizeClass == .compact`): compact 4-tab `TabView` (Manager / Workbench / Inbox / Servers)
 struct RootTabView: View {
     @Bindable var store: LooperStore
     @Binding var faceIDLockEnabled: Bool
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
+        Group {
+            if horizontalSizeClass == .regular {
+                regularSplitShell
+            } else {
+                compactTabShell
+            }
+        }
+        .tint(LooperTheme.accent)
+        .safeAreaInset(edge: .top) {
+            connectionStatusBanner
+        }
+    }
+
+    private var compactTabShell: some View {
         TabView(selection: $store.selectedTab) {
             ManagerChatView(store: store)
                 .tabItem {
@@ -178,23 +195,100 @@ struct RootTabView: View {
                 }
                 .tag(AppTab.servers)
         }
-        .tint(LooperTheme.accent)
-        .safeAreaInset(edge: .top) {
-            if case .reauthRequired(let message) = store.connectionState {
-                ReauthBanner(message: message) {
-                    store.selectedTab = .servers
-                }
-            } else if case .hostOffline(let slug, let message) = store.connectionState {
-                HostOfflineBanner(
-                    slug: slug,
-                    message: message,
-                    isRetrying: store.isRefreshing
-                ) {
-                    Task {
-                        await store.refreshBootstrap()
-                        if store.connectionState == .connected {
-                            store.startEventStream()
+    }
+
+    private var regularSplitShell: some View {
+        NavigationSplitView {
+            List(selection: Binding<AppTab?>(
+                get: { store.selectedTab },
+                set: { if let tab = $0 { store.selectedTab = tab } }
+            )) {
+                Section("Workspace") {
+                    NavigationLink(value: AppTab.managerChat) {
+                        Label("Manager", systemImage: "sparkles")
+                    }
+                    NavigationLink(value: AppTab.workbench) {
+                        HStack {
+                            Label("Workbench", systemImage: "hammer.fill")
+                            Spacer()
+                            if let count = store.snapshot?.activeTasks.count, count > 0 {
+                                Text("\(count)")
+                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                    }
+                    NavigationLink(value: AppTab.inbox) {
+                        HStack {
+                            Label("Needs You", systemImage: "tray.full.fill")
+                            Spacer()
+                            if store.inboxBadgeCount > 0 {
+                                Text("\(store.inboxBadgeCount)")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(LooperTheme.warning, in: Capsule())
+                            }
+                        }
+                    }
+                    NavigationLink(value: AppTab.servers) {
+                        Label("Servers", systemImage: "server.rack")
+                    }
+                }
+
+                if let activeServer = store.activeServer {
+                    Section("Connected Host") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(activeServer.name)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(store.connectionState == .connected ? LooperTheme.success : LooperTheme.warning)
+                                    .frame(width: 8, height: 8)
+                                Text(store.activeTransportLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .navigationTitle("Looper")
+        } detail: {
+            switch store.selectedTab {
+            case .managerChat:
+                ManagerChatView(store: store)
+            case .workbench:
+                WorkbenchView(store: store)
+            case .inbox:
+                InboxView(store: store)
+            case .servers:
+                ServersView(store: store, faceIDLockEnabled: $faceIDLockEnabled)
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+    }
+
+    @ViewBuilder
+    private var connectionStatusBanner: some View {
+        if case .reauthRequired(let message) = store.connectionState {
+            ReauthBanner(message: message) {
+                store.selectedTab = .servers
+            }
+        } else if case .hostOffline(let slug, let message) = store.connectionState {
+            HostOfflineBanner(
+                slug: slug,
+                message: message,
+                isRetrying: store.isRefreshing
+            ) {
+                Task {
+                    await store.refreshBootstrap()
+                    if store.connectionState == .connected {
+                        store.startEventStream()
                     }
                 }
             }

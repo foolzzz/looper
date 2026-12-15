@@ -19,6 +19,7 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
     case deviceReadOnly(String)
     case forbidden(code: String, message: String)
     case tunnelOffline(slug: String?)
+    case fileConflict(currentSha256: String?, message: String)
     case apiError(code: String, message: String, statusCode: Int)
     case needsConfirmation(confirmationId: String, impact: String)
     case httpError(statusCode: Int, message: String)
@@ -94,6 +95,10 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
                 return "Host '\(slug)' is currently offline. Check that Looper is running on your computer."
             }
             return "Host is currently offline. Check that Looper is running on your computer."
+        case .fileConflict(_, let message):
+            return message.isEmpty
+                ? "File changed on disk since it was loaded. Reload the latest version before saving."
+                : message
         case .apiError(_, let message, _):
             return message
         case .needsConfirmation(_, let impact):
@@ -191,6 +196,18 @@ public protocol LooperClientProtocol: Sendable {
     func fetchTaskDiff(taskId: String, path: String?) async throws -> TaskDiffResponse
     func listTaskFiles(taskId: String, path: String?) async throws -> TaskFilesListResponse
     func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse
+    func writeTaskFile(
+        taskId: String,
+        path: String,
+        content: String,
+        expectedSha256: String
+    ) async throws -> TaskFileWriteResponse
+    func sendTaskDiffComment(
+        taskId: String,
+        path: String,
+        line: Int,
+        comment: String
+    ) async throws -> TaskInstructResponse
     func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse
     func fetchTaskPRStatus(taskId: String) async throws -> TaskPRStatusResponse
     func controlTask(taskId: String, action: String) async throws
@@ -329,6 +346,22 @@ public extension LooperClientProtocol {
     }
     func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse {
         TaskFileContentResponse(taskId: taskId, path: path)
+    }
+    func writeTaskFile(
+        taskId: String,
+        path: String,
+        content: String,
+        expectedSha256: String
+    ) async throws -> TaskFileWriteResponse {
+        TaskFileWriteResponse(path: path, sha256: expectedSha256, bytesWritten: content.utf8.count)
+    }
+    func sendTaskDiffComment(
+        taskId: String,
+        path: String,
+        line: Int,
+        comment: String
+    ) async throws -> TaskInstructResponse {
+        TaskInstructResponse(taskId: taskId, supplementId: "1", note: "sent")
     }
     func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
         TaskGitStatusResponse(taskId: taskId)
@@ -781,6 +814,51 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             body: Payload(task_id: taskId, path: path)
         )
         return try await execute(request, expecting: TaskFileContentResponse.self)
+    }
+
+    public func writeTaskFile(
+        taskId: String,
+        path: String,
+        content: String,
+        expectedSha256: String
+    ) async throws -> TaskFileWriteResponse {
+        struct Payload: Encodable {
+            let task_id: String
+            let path: String
+            let content: String
+            let expected_sha256: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/file_write",
+            body: Payload(
+                task_id: taskId,
+                path: path,
+                content: content,
+                expected_sha256: expectedSha256
+            )
+        )
+        return try await execute(request, expecting: TaskFileWriteResponse.self)
+    }
+
+    public func sendTaskDiffComment(
+        taskId: String,
+        path: String,
+        line: Int,
+        comment: String
+    ) async throws -> TaskInstructResponse {
+        struct Payload: Encodable {
+            let task_id: String
+            let text: String
+        }
+        let trimmedComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let formattedText = "[Diff comment \(path):\(max(1, line))] \(trimmedComment)"
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/ops/task_instruct",
+            body: Payload(task_id: taskId, text: formattedText)
+        )
+        return try await execute(request, expecting: TaskInstructResponse.self)
     }
 
     public func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
@@ -1264,7 +1342,8 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     code: code,
                     message: message,
                     statusCode: http.statusCode,
-                    reason: envelope.error?.details?.reason
+                    reason: envelope.error?.details?.reason,
+                    state: envelope.error?.details?.state
                 )
             default:
                 throw LooperAPIError.decodingError("Unexpected API envelope status '\(envelope.status)'.")
@@ -1393,7 +1472,8 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
                     code: errorDetail.code,
                     message: errorDetail.message,
                     statusCode: http.statusCode,
-                    reason: errorDetail.details?.reason
+                    reason: errorDetail.details?.reason,
+                    state: errorDetail.details?.state
                 )
             }
             let rawText = String(data: data, encoding: .utf8) ?? ""
@@ -1445,13 +1525,22 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
         code: String,
         message: String,
         statusCode: Int,
-        reason: String? = nil
+        reason: String? = nil,
+        state: String? = nil
     ) -> LooperAPIError {
         let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedState = state?.trimmingCharacters(in: .whitespacesAndNewlines)
         let primaryKey = (normalizedReason?.isEmpty == false) ? normalizedReason! : code
 
         func resolvedMessage(for key: String) -> String {
             message == key ? "" : message
+        }
+
+        if statusCode == 409 && (code == "conflict" || normalizedReason == "sha256_mismatch") {
+            return .fileConflict(
+                currentSha256: (normalizedState?.isEmpty == false) ? normalizedState : nil,
+                message: message
+            )
         }
 
         switch primaryKey {
