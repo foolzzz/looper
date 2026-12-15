@@ -44,6 +44,7 @@ describe("GatesPage", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.clear();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -388,5 +389,73 @@ describe("GatesPage", () => {
       keys: rows.slice(0, 203).map(({ task, gate }) => JSON.stringify([task.task_id, gate.step])),
       end: 202,
     });
+  });
+
+  it("renders full Simplified Chinese GatesPage copy when looper.locale is zh", async () => {
+    window.localStorage.setItem("looper.locale", "zh");
+    vi.mocked(fetchProjectsList).mockResolvedValue({ projects: [{ project_id: "p1", name: "核心服务" }], projects_root: "" } as never);
+    vi.mocked(fetchGates).mockResolvedValue(list([
+      row("t1", gate("g1")),
+      row("t2", gate("g2", { state: "discussing", waiting_on: "planner" })),
+      row("t3", gate("g3", { state: "passed", waiting_on: null, closed_at: "2026-10-20T10:10:00Z" }), "completed"),
+    ], { has_more: true }));
+    await show();
+
+    const text = container.textContent ?? "";
+    expect(container.querySelector("h1")?.textContent).toBe("待确认门禁");
+    for (const zh of [
+      "3 个进行中 · 2 个待你回复",
+      "进行中 3", "已关闭 4", "全部 7",
+      "仅看待你回复（2）",
+      "项目", "全部项目",
+      "任务", "议题", "状态", "开启时间", "最新消息", "待答问题", "操作",
+      "等你回复", "规划助手回复中", "已通过",
+      "1 个待回答问题",
+      "你 · 5 分钟",
+      "打开讨论", "回复", "加载更多",
+    ]) {
+      expect(text).toContain(zh);
+    }
+    expect(text).not.toContain("User Gates");
+    expect(text).not.toContain("Waiting for you");
+    expect(text).not.toContain("Open the discussion");
+    expect(text).not.toContain("Show more");
+
+    // Expand inline reply form and verify Chinese controls.
+    await click(button("回复"));
+    const formText = container.querySelector("form")?.textContent ?? "";
+    expect(formText).toContain("发送");
+    expect(formText).toContain("打开讨论");
+    expect(container.querySelector("textarea")?.placeholder).toContain("规划器");
+
+    // Verify Chinese empty states.
+    vi.mocked(fetchGates).mockResolvedValue(list([]));
+    await show("waiting=user");
+    expect(container.textContent).toContain("暂无待你回复的门禁。");
+    await show("state=closed");
+    expect(container.textContent).toContain("暂无已关闭的门禁。");
+    await show("state=all");
+    expect(container.textContent).toContain("尚无任务开启过门禁。");
+  });
+
+  it("renders full English GatesPage copy when looper.locale is en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    vi.mocked(fetchGates).mockResolvedValue(list([row("t1", gate("g1"))], { has_more: true }));
+    await show();
+    const text = container.textContent ?? "";
+    expect(container.querySelector("h1")?.textContent).toBe("User Gates");
+    for (const en of [
+      "3 open · 2 waiting for you",
+      "Open 3", "Closed 4", "All 7",
+      "Waiting for you only (2)",
+      "All projects",
+      "Waiting for you",
+      "Open the discussion",
+      "Answer",
+      "Show more",
+    ]) {
+      expect(text).toContain(en);
+    }
+    expect(text).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });

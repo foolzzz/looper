@@ -37,6 +37,7 @@ describe("花费守卫余量", () => {
   let root: Root;
   beforeEach(() => {
     vi.useFakeTimers();
+    window.localStorage.setItem("looper.locale", "zh");
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
     vi.mocked(fetchCostGuard).mockReset();
     vi.mocked(fetchCostHolds).mockReset();
@@ -48,6 +49,7 @@ describe("花费守卫余量", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.removeItem("looper.locale");
     vi.useRealTimers();
   });
 
@@ -187,5 +189,18 @@ describe("花费守卫余量", () => {
     await act(async () => root.unmount());
     await act(async () => { late?.(); });
     expect(container.textContent ?? "").not.toContain("准入余量");
+  });
+
+  it("renders English headroom and pending counts when locale is en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    vi.mocked(fetchCostGuard).mockResolvedValue(view());
+    vi.mocked(fetchCostHolds).mockResolvedValue({ holds: [{ id: 1 }] as never });
+    await show();
+    const text = container.textContent ?? "";
+    expect(container.querySelector('[aria-label="Cost guard headroom"]')).not.toBeNull();
+    expect(text).toContain("Provider-priced observe headroom: $2.00 remaining");
+    expect(text).toContain("Equivalent spend observe headroom: $5.00 remaining");
+    expect(container.querySelector('a[href="#settings/cost"]')?.textContent).toBe("1 pending cost decision");
+    expect(text).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });
