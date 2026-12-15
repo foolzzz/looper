@@ -72,7 +72,7 @@ async function showPage(node: ReactNode) {
 }
 
 function button(label: string) {
-  return [...host.querySelectorAll("button")].find((el) => el.textContent === label) as HTMLButtonElement | undefined;
+  return [...host.querySelectorAll("button")].find((el) => el.textContent === label || el.getAttribute("aria-label") === label) as HTMLButtonElement | undefined;
 }
 
 async function click(label: string) {
@@ -555,6 +555,10 @@ describe("Work requirement on the page", () => {
   }
 
   beforeEach(() => {
+    localStorage.setItem("looper.work.right-collapsed", "false");
+    localStorage.setItem("looper.work.section.detail-requirement", "true");
+    localStorage.setItem("looper.work.section.detail-controls", "true");
+    localStorage.setItem("looper.work.section.detail-gates", "true");
     api.fetchTaskDetail.mockReset();
     api.fetchTaskActivityWindow.mockReset();
     api.streamTaskActivity.mockReset();
@@ -581,7 +585,7 @@ describe("Work requirement on the page", () => {
     expect(host.querySelector("#work-requirement-title")).toBeNull();
     expect(api.editTaskRequirement).not.toHaveBeenCalled();
     expect(fetches.some((url) => url.includes("requirement_update"))).toBe(false);
-    await click("任务详情");
+    await click("展开任务详情");
     const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog.querySelector("button")?.textContent).toBe("关闭任务详情");
     expect(dialog.querySelector("#work-requirement-title")?.textContent).toBe("需求");
@@ -601,9 +605,9 @@ describe("Work requirement on the page", () => {
     expect(steps.textContent).toBe("计划与步骤");
     expect(controls.textContent).toBe("任务控制");
     expect(requirement.textContent).toBe("需求");
-    expect(steps.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(steps.compareDocumentPosition(gates) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(gates.compareDocumentPosition(controls) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(controls.compareDocumentPosition(requirement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(requirement.compareDocumentPosition(gates) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(api.editTaskRequirement).not.toHaveBeenCalled();
     expect(fetches.some((url) => url.includes("requirement_update"))).toBe(false);
   });

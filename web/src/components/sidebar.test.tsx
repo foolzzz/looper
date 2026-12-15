@@ -2,20 +2,18 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Sidebar } from "@/components/sidebar";
+import { Sidebar, type Page } from "@/components/sidebar";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
-import { fetchGates, fetchOverview, fetchProjectsList, type GateList } from "@/lib/api";
+import { fetchGates, fetchOverview, type GateList } from "@/lib/api";
 import { intentsSettingsGet } from "@/lib/api-leads";
-import { useLedger } from "@/lib/use-ledger";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
-  fetchGates: vi.fn(), fetchProjectsList: vi.fn(), fetchOverview: vi.fn(),
+  fetchGates: vi.fn(),
+  fetchOverview: vi.fn(),
 }));
 vi.mock("@/lib/api-leads", () => ({ intentsSettingsGet: vi.fn() }));
-vi.mock("@/lib/use-ledger", () => ({ useLedger: vi.fn() }));
 vi.mock("@/components/sign-out", () => ({ SignOut: () => null }));
-vi.mock("@/components/project-dialog", () => ({ ProjectDialog: () => <div role="dialog" /> }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const gates = (waiting: number): GateList => ({
@@ -27,14 +25,22 @@ let root: Root;
 let host: HTMLElement;
 const onNavigate = vi.fn();
 
-let activePage: "gates" | "dashboard" = "gates";
+let activePage: Page = "gates";
 
 async function render() {
   await act(async () => {
     root.render(
       <WaitingGatesProvider>
-        <Sidebar activePage={activePage} activeSettingsPage={null} activeProjectId={null} onNavigate={onNavigate}
-          onOpenProject={vi.fn()} onOpenSettings={vi.fn()} open onClose={vi.fn()} />
+        <Sidebar
+          activePage={activePage}
+          activeSettingsPage={null}
+          activeProjectId={null}
+          onNavigate={onNavigate}
+          onOpenProject={vi.fn()}
+          onOpenSettings={vi.fn()}
+          open
+          onClose={vi.fn()}
+        />
       </WaitingGatesProvider>,
     );
   });
@@ -43,11 +49,9 @@ const gatesButton = () => [...host.querySelectorAll("nav button")].find((b) => b
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.mocked(fetchProjectsList).mockResolvedValue({ projects: [], projects_root: "" });
+  window.localStorage.clear();
   vi.mocked(fetchGates).mockResolvedValue(gates(2));
   vi.mocked(intentsSettingsGet).mockResolvedValue({ enabled: false, subscriptions: [] });
-  vi.mocked(useLedger).mockReturnValue({ enabled: false, count: null, stale: false, error: null,
-    revision: 0, refresh: vi.fn(), changed: vi.fn() });
   onNavigate.mockClear();
   vi.mocked(fetchOverview).mockResolvedValue({} as never);
   activePage = "gates";
@@ -62,20 +66,40 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe("Sidebar User Gates item", () => {
-  it("sits between Tasks and Schedules, is active and navigates", async () => {
+describe("Sidebar global navigation", () => {
+  it("keeps high-level nav items and omits Tasks, Ledger, Schedules, and Projects", async () => {
     await render();
     const labels = [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) => b.textContent ?? "");
-    const at = (name: string) => labels.findIndex((l) => l.includes(name));
-    expect(at("Tasks")).toBeGreaterThanOrEqual(0);
-    expect(at("User Gates")).toBe(at("Tasks") + 1);
-    expect(at("Schedules")).toBe(at("User Gates") + 1);
+    expect(labels.map((l) => l.replace(/\d+$/, "").trim())).toEqual([
+      "Work 工作台",
+      "User Gates",
+      "Dashboard",
+      "Message stream",
+      "Memory 记忆",
+    ]);
+    expect(labels.some((label) => label.includes("Tasks"))).toBe(false);
+    expect(labels.some((label) => label.includes("Ledger"))).toBe(false);
+    expect(labels.some((label) => label.includes("Schedules"))).toBe(false);
     expect(labels.some((label) => label.includes("Runs"))).toBe(false);
     expect(labels.some((label) => label.includes("Intents"))).toBe(false);
+    expect(host.querySelector('section[aria-label="Projects"]')).toBeNull();
     expect(gatesButton().className).toContain("text-primary");
     act(() => (gatesButton() as HTMLButtonElement).click());
     expect(onNavigate).toHaveBeenCalledWith("gates");
   });
+
+  it.each(["work", "tasks", "ledger", "schedules"] as const)(
+    "marks Work 工作台 active when activePage is %s",
+    async (page) => {
+      activePage = page;
+      await render();
+      const workBtn = [...host.querySelectorAll("nav")[0].querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Work 工作台"),
+      )!;
+      expect(workBtn.getAttribute("aria-current")).toBe("page");
+      expect(workBtn.className).toContain("text-primary");
+    },
+  );
 
   it("shows the waiting count as a badge", async () => {
     await render();
@@ -122,7 +146,6 @@ describe("Sidebar User Gates item", () => {
   });
 });
 
-
 describe("Sidebar Intents item", () => {
   it("appears only when intent recognition is on, and opens that page", async () => {
     await render();
@@ -135,20 +158,6 @@ describe("Sidebar Intents item", () => {
     expect(button.textContent).toContain("意图");
     act(() => (button as HTMLButtonElement).click());
     expect(onNavigate).toHaveBeenCalledWith("intents");
-  });
-});
-
-describe("Sidebar Work item", () => {
-  const workButton = () => [...host.querySelectorAll("nav button")].find((b) => b.textContent === "Work 工作台");
-
-  it("always shows Work 工作台 right after Dashboard and omits Chat and Needs you", async () => {
-    await render();
-    const labels = [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) => b.textContent ?? "");
-    expect(labels.slice(0, 3)).toEqual(["Dashboard", "Work 工作台", "Tasks"]);
-    expect(labels.some((label) => label === "Chat")).toBe(false);
-    expect(labels.some((label) => label.includes("Needs you"))).toBe(false);
-    act(() => (workButton() as HTMLButtonElement).click());
-    expect(onNavigate).toHaveBeenCalledWith("work");
   });
 });
 
@@ -175,18 +184,6 @@ describe("Sidebar version label", () => {
   });
 });
 
-describe("Sidebar New project dialog", () => {
-  it("opens on document.body, outside the sidebar that would confine it", async () => {
-    await render();
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="New project"]')!.click();
-    });
-    const dialog = document.querySelector('[role="dialog"]')!;
-    expect(dialog.parentElement).toBe(document.body);
-    expect(host.querySelector('[role="dialog"]')).toBeNull();
-  });
-});
-
 describe("Sidebar Memory item", () => {
   it("is always listed after the Message stream and opens its page", async () => {
     await render();
@@ -198,70 +195,55 @@ describe("Sidebar Memory item", () => {
   });
 });
 
-it("shows the ledger after Tasks only when enabled with its actual waiting count", async () => {
-  await render();
-  expect(host.textContent).not.toContain("Ledger 账本");
-  for (const count of [0, 3, 150, null]) {
-    vi.mocked(useLedger).mockReturnValue({ enabled: true, count, stale: false, error: null,
-      revision: 0, refresh: vi.fn(), changed: vi.fn() });
-    await render();
-    const buttons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
-    const index = buttons.findIndex((b) => b.textContent?.includes("Ledger 账本"));
-    expect(index).toBe(buttons.findIndex((b) => b.textContent === "Tasks") + 1);
-    const badge = buttons[index].querySelector("[aria-label]");
-    if (count === 0) expect(badge).toBeNull();
-    else if (count === null) expect(buttons[index].textContent).toContain("?");
-    else {
-      expect(badge?.getAttribute("aria-label")).toBe(`${count} 项待你处理`);
-      expect(badge?.textContent).toBe(count > 99 ? "99+" : String(count));
-    }
-    act(() => (buttons[index] as HTMLButtonElement).click());
-    expect(onNavigate).toHaveBeenLastCalledWith("ledger");
-  }
-  vi.mocked(useLedger).mockReturnValue({ enabled: true, count: 3, stale: true, error: "unavailable",
-    revision: 0, refresh: vi.fn(), changed: vi.fn() });
-  await render();
-  expect(host.textContent).toContain("暂无法刷新");
-  expect(host.querySelector('[aria-label="3 项待你处理"]')?.textContent).toBe("3");
-});
-
-describe("Sidebar wide-screen collapse", () => {
+describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
   const collapseButton = () => host.querySelector<HTMLButtonElement>("button[data-sidebar-collapse]");
+  const resizeHandle = () => host.querySelector<HTMLElement>('[role="separator"][aria-label="调整导航栏宽度"]');
 
   beforeEach(() => {
     window.localStorage.clear();
   });
 
-  it("collapses to an icon-only rail, remembers state in localStorage, and expands again", async () => {
-    vi.mocked(useLedger).mockReturnValue({ enabled: true, count: 12, stale: false, error: null,
-      revision: 0, refresh: vi.fn(), changed: vi.fn() });
-    vi.mocked(fetchProjectsList).mockResolvedValue({
-      projects: [{ project_id: "p1", name: "Alpha", work_dir: "/repo", task_count: 3, active_count: 1 } as never],
-      projects_root: "",
-    });
+  it("defaults to 48px icon-only rail on Work family pages when collapsed preference is unset, and respects explicit false", async () => {
+    activePage = "work";
+    await render();
+    const aside = host.querySelector("aside")!;
+    expect(aside.getAttribute("data-collapsed")).toBe("true");
+    expect(aside.className).toContain("lg:w-12");
+    expect(aside.getAttribute("data-sidebar-width")).toBe("48");
+
+    // Clicking expand writes "false" and stays expanded on Work.
+    await act(async () => { collapseButton()!.click(); });
+    expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("false");
+    expect(aside.getAttribute("data-collapsed")).toBeNull();
+    expect(aside.className).not.toContain("lg:w-12");
+
+    // Remount on Work still honors explicit "false".
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBeNull();
+  });
+
+  it("collapses to a 48px icon-only rail via button or Cmd/Ctrl+B, remembers state, and keeps badges/labels", async () => {
     activePage = "gates";
     await render();
 
     const aside = host.querySelector("aside")!;
     expect(aside.getAttribute("data-collapsed")).toBeNull();
     expect(aside.className).toContain("w-56");
-    expect(aside.className).not.toContain("lg:w-16");
+    expect(aside.className).not.toContain("lg:w-12");
     expect(collapseButton()?.getAttribute("aria-label")).toBe("Collapse sidebar");
     expect(collapseButton()?.getAttribute("aria-expanded")).toBe("true");
-    expect(collapseButton()?.className).toContain("hidden");
-    expect(collapseButton()?.className).toContain("lg:flex");
 
     await act(async () => { collapseButton()!.click(); });
     expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("true");
     expect(aside.getAttribute("data-collapsed")).toBe("true");
-    expect(aside.className).toContain("lg:w-16");
+    expect(aside.className).toContain("lg:w-12");
     expect(collapseButton()?.getAttribute("aria-label")).toBe("Expand sidebar");
-    expect(collapseButton()?.getAttribute("title")).toBe("Expand sidebar");
     expect(collapseButton()?.getAttribute("aria-expanded")).toBe("false");
 
-    // Collapsed rail keeps title, aria-label, active indication, keyboard reachability and corner badges.
     const navButtons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
-    expect(navButtons.length).toBeGreaterThanOrEqual(8);
+    expect(navButtons.length).toBe(5);
     for (const button of navButtons) {
       expect(button.getAttribute("title")).toBeTruthy();
       expect(button.getAttribute("aria-label")).toBeTruthy();
@@ -271,46 +253,67 @@ describe("Sidebar wide-screen collapse", () => {
       const textSpan = button.querySelector("span");
       expect(textSpan?.className).toContain("lg:hidden");
     }
-    const gates = navButtons.find((b) => b.getAttribute("title") === "User Gates")!;
-    expect(gates.getAttribute("aria-current")).toBe("page");
-    expect(gates.className).toContain("text-primary");
-    expect(gates.getAttribute("aria-label")).toContain("User Gates");
-    expect(gates.getAttribute("aria-label")).toContain("2 gates waiting for you");
-    expect(gates.querySelector('[aria-label="2 gates waiting for you"]')?.textContent).toBe("2");
-    expect(gates.querySelector('[aria-label="2 gates waiting for you"]')?.className).toContain("lg:absolute");
+    const gatesBtn = navButtons.find((b) => b.getAttribute("title") === "User Gates")!;
+    expect(gatesBtn.getAttribute("aria-current")).toBe("page");
+    expect(gatesBtn.querySelector('[aria-label="2 gates waiting for you"]')?.textContent).toBe("2");
+    expect(gatesBtn.querySelector('[aria-label="2 gates waiting for you"]')?.className).toContain("lg:absolute");
 
-    const ledger = navButtons.find((b) => b.getAttribute("title") === "Ledger 账本")!;
-    expect(ledger.querySelector('[aria-label="12 项待你处理"]')?.textContent).toBe("12");
-
-    // Projects and Settings icons remain labelled and keyboard reachable when collapsed.
-    const projectButton = host.querySelector<HTMLButtonElement>('section[aria-label="Projects"] button[aria-label="Alpha"]')!;
-    expect(projectButton).not.toBeNull();
-    expect(projectButton.getAttribute("title")).toContain("Alpha");
-    expect(projectButton.className).toContain("focus-visible:ring-ring");
     const settingsButton = host.querySelector<HTMLButtonElement>('nav[aria-label="Settings"] > button')!;
     expect(settingsButton.getAttribute("title")).toBe("Settings");
     expect(settingsButton.getAttribute("aria-label")).toBe("Settings");
 
-    // Remount remembers collapsed state across pages (e.g. dashboard).
-    activePage = "dashboard";
-    act(() => root.unmount());
-    root = createRoot(host);
-    await render();
-    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
-    const dashboardBtn = host.querySelector<HTMLButtonElement>('nav button[title="Dashboard"]')!;
-    expect(dashboardBtn.getAttribute("aria-current")).toBe("page");
-    expect(dashboardBtn.className).toContain("text-primary");
-
-    // Clicking again expands and persists false.
-    await act(async () => { collapseButton()!.click(); });
+    // Ctrl+B / Cmd+B toggles back to expanded.
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(aside.getAttribute("data-collapsed")).toBeNull();
     expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("false");
-    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBeNull();
-    expect(host.querySelector("aside")?.className).not.toContain("lg:w-16");
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "b", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(aside.getAttribute("data-collapsed")).toBe("true");
+    expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("true");
+  });
+
+  it("resizes width smoothly between 168px and 300px, persists looper.sidebar.width, and collapses below 112px", async () => {
+    activePage = "dashboard";
+    await render();
+    const aside = host.querySelector("aside")!;
+    const handle = resizeHandle()!;
+    expect(handle).not.toBeNull();
+    expect(aside.getAttribute("data-sidebar-width")).toBe("224");
+
+    // Drag wider to 280px.
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 224, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX: 280, button: 0, pointerId: 1, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointerup", { clientX: 280, button: 0, pointerId: 1, bubbles: true }));
+    });
+    expect(aside.getAttribute("data-sidebar-width")).toBe("280");
+    expect(window.localStorage.getItem("looper.sidebar.width")).toBe("280");
+
+    // Clamps to max 300px.
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 280, button: 0, pointerId: 2, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX: 500, button: 0, pointerId: 2, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointerup", { clientX: 500, button: 0, pointerId: 2, bubbles: true }));
+    });
+    expect(aside.getAttribute("data-sidebar-width")).toBe("300");
+    expect(window.localStorage.getItem("looper.sidebar.width")).toBe("300");
+
+    // Dragging below 112px collapses to the 48px icon rail.
+    await act(async () => {
+      handle.dispatchEvent(new PointerEvent("pointerdown", { clientX: 300, button: 0, pointerId: 3, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointermove", { clientX: 90, button: 0, pointerId: 3, bubbles: true }));
+      handle.dispatchEvent(new PointerEvent("pointerup", { clientX: 90, button: 0, pointerId: 3, bubbles: true }));
+    });
+    expect(aside.getAttribute("data-collapsed")).toBe("true");
+    expect(aside.className).toContain("lg:w-12");
+    expect(window.localStorage.getItem("looper.sidebar.collapsed")).toBe("true");
   });
 
   it("renders expanded and still toggles when reading the collapsed flag throws", async () => {
-    // Spy the storage object the sidebar reads. A prototype spy misses happy-dom's own getItem,
-    // so removing the read try/catch would stay green.
     const getSpy = vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
       throw new Error("SecurityError");
     });
@@ -322,7 +325,7 @@ describe("Sidebar wide-screen collapse", () => {
       const aside = host.querySelector("aside");
       expect(aside?.getAttribute("data-collapsed")).toBeNull();
       expect(aside?.className).toContain("w-56");
-      expect(aside?.className).not.toContain("lg:w-16");
+      expect(aside?.className).not.toContain("lg:w-12");
       await act(async () => { collapseButton()!.click(); });
       expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
       await act(async () => { collapseButton()!.click(); });
@@ -339,8 +342,16 @@ describe("Sidebar wide-screen collapse", () => {
     await act(async () => {
       root.render(
         <WaitingGatesProvider>
-          <Sidebar activePage="dashboard" activeSettingsPage={null} activeProjectId={null} onNavigate={onNavigate}
-            onOpenProject={vi.fn()} onOpenSettings={vi.fn()} open={false} onClose={onClose} />
+          <Sidebar
+            activePage="dashboard"
+            activeSettingsPage={null}
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={vi.fn()}
+            open={false}
+            onClose={onClose}
+          />
         </WaitingGatesProvider>,
       );
     });
@@ -352,8 +363,16 @@ describe("Sidebar wide-screen collapse", () => {
     await act(async () => {
       root.render(
         <WaitingGatesProvider>
-          <Sidebar activePage="dashboard" activeSettingsPage={null} activeProjectId={null} onNavigate={onNavigate}
-            onOpenProject={vi.fn()} onOpenSettings={vi.fn()} open={true} onClose={onClose} />
+          <Sidebar
+            activePage="dashboard"
+            activeSettingsPage={null}
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={vi.fn()}
+            open={true}
+            onClose={onClose}
+          />
         </WaitingGatesProvider>,
       );
     });
@@ -361,7 +380,6 @@ describe("Sidebar wide-screen collapse", () => {
     expect(openAside.className).toContain("w-56");
     expect(openAside.className).toContain("visible");
     expect(openAside.className).toContain("translate-x-0");
-    // Close button stays narrow-screen only (lg:hidden) and still closes the drawer; collapse button stays wide-screen only (hidden lg:flex).
     const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Close navigation"]')!;
     expect(closeBtn.className).toContain("lg:hidden");
     act(() => { closeBtn.click(); });

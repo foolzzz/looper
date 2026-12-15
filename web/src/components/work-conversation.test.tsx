@@ -743,11 +743,11 @@ describe("work conversation", () => {
     await show(<TaskPane taskId="t1" />);
     const earlier = container.querySelector('[data-role="user"] > div');
     expect(earlier?.className ?? "").not.toContain("bg-primary");
-    expect(earlier?.className).toContain("bg-card");
+    expect(earlier?.className).toContain("bg-muted/70");
     type("ready");
     const send = container.querySelector('button[aria-label="发送"]');
     expect(send?.className ?? "").not.toContain("bg-primary");
-    expect(send?.className).toContain("border-border");
+    expect(send?.className).toContain("rounded-full");
     await say("go");
     const sent = container.querySelector('[data-message-id][data-role="user"] > div');
     expect(sent?.className ?? "").not.toContain("bg-primary");

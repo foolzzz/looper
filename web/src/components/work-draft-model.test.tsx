@@ -14,7 +14,7 @@ const INVALID = "unknown profile";
 const RUNTIME = "Profile codex/opus: the task Manager runs only on Claude Code for now.";
 
 const ZH = {
-  heading: "任务管家模型",
+  heading: "数字员工模型",
   profile: "配置",
   model: "模型",
   runtime: "运行时",
@@ -73,7 +73,7 @@ let generation: number;
 const calls: { url: string; method: string; raw: string }[] = [];
 
 const settle = async () => { for (let n = 0; n < 20; n += 1) await act(async () => { await Promise.resolve(); }); };
-const section = () => host.querySelector('[aria-label="任务管家模型"]');
+const section = () => host.querySelector('[aria-label="数字员工模型"]');
 const field = (name: string) => section()?.querySelector(`[data-field="${name}"]`)?.textContent ?? "";
 const button = (label: string, root: ParentNode = host) =>
   [...root.querySelectorAll("button")].find(item => item.textContent === label);
@@ -260,14 +260,13 @@ it("shows a retry after a network error and does not send the switch again", asy
   expect(task.requirement).toBe(ZH.requirement);
 });
 
-it("creates a draft with the same request body as before", async () => {
+it("uses the icon-only + button to create a new session without touching draft profile endpoints", async () => {
   await show("");
-  const create = button("新建任务");
+  const create = host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]');
   expect(create).toBeTruthy();
-  expect((create as HTMLButtonElement).disabled).toBe(false);
-  await act(async () => { (create as HTMLButtonElement).click(); });
+  expect(create!.disabled).toBe(false);
+  await act(async () => { create!.click(); });
   await settle();
-  expect(posts("create_draft").map(call => call.raw)).toEqual([JSON.stringify({ project_id: "p" })]);
-  expect(posts("create_draft")[0].raw).not.toContain("task_manager_profile_id");
+  expect(posts("create_draft")).toHaveLength(0);
   expect(posts("task_manager_profile")).toHaveLength(0);
 });

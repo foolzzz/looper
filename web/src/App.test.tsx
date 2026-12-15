@@ -12,7 +12,19 @@ vi.mock("@/components/sidebar", () => ({ Sidebar: () => null, SIDEBAR_ID: "sideb
 vi.mock("@/components/claude-check-banner", () => ({ ClaudeCheckBanner: () => null }));
 vi.mock("@/components/drain-banner", () => ({ DrainBanner: () => null }));
 vi.mock("@/lib/session", () => ({ useSessionEnded: () => false }));
-vi.mock("@/lib/use-ledger", () => ({ LedgerProvider: ({ children }: { children: ReactNode }) => children }));
+const ledgerMock = vi.hoisted(() => ({
+  enabled: false,
+  count: null as number | null,
+  stale: false,
+  error: null as string | null,
+  revision: 0,
+  refresh: vi.fn(),
+  changed: vi.fn(),
+}));
+vi.mock("@/lib/use-ledger", () => ({
+  LedgerProvider: ({ children }: { children: ReactNode }) => children,
+  useLedger: () => ledgerMock,
+}));
 vi.mock("@/pages/ledger", () => ({ LedgerPage: ({ query, onQuery }: {
   query: string; onQuery: (query: string, replace?: boolean) => void;
 }) => <div>账本 {query}<button onClick={() => onQuery("status=done")}>关闭详情</button></div> }));
@@ -126,24 +138,56 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
   } finally { act(() => root.unmount()); }
 });
 
-it.each([
-  ["runs", "History |", "history"],
-  ["runs/", "History |", "history"],
-  ["runs?task=t1", "History |", "history"],
-  ["runs/not-a-role", "History |", "history"],
-  ["runs/manager", "History |role=manager", "history?role=manager"],
-  ["runs/manager?task=t1", "History |role=manager", "history?role=manager"],
-  ["runs/planner/extra", "History |role=planner", "history?role=planner"],
-  ["runs/processor", "History |role=processor", "history?role=processor"],
-])("redirects #%s to History", async (hash, content, finalHash) => {
-  window.history.replaceState(null, "", `#${hash}`);
-  const container = document.createElement("div");
-  const root = createRoot(container);
-  try {
-    await act(async () => root.render(<App />));
-    expect(container.textContent).toContain(content);
-    expect(window.location.hash).toBe(`#${finalHash}`);
-  } finally {
-    act(() => root.unmount());
-  }
-});
+  it.each([
+    ["runs", "History |", "history"],
+    ["runs/", "History |", "history"],
+    ["runs?task=t1", "History |", "history"],
+    ["runs/not-a-role", "History |", "history"],
+    ["runs/manager", "History |role=manager", "history?role=manager"],
+    ["runs/manager?task=t1", "History |role=manager", "history?role=manager"],
+    ["runs/planner/extra", "History |role=planner", "history?role=planner"],
+    ["runs/processor", "History |role=processor", "history?role=processor"],
+  ])("redirects #%s to History", async (hash, content, finalHash) => {
+    window.history.replaceState(null, "", `#${hash}`);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<App />));
+      expect(container.textContent).toContain(content);
+      expect(window.location.hash).toBe(`#${finalHash}`);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("renders Work top tabs for work/tasks/ledger/schedules and hides them on dashboard", async () => {
+    ledgerMock.enabled = true;
+    ledgerMock.count = 4;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      window.history.replaceState(null, "", "#work");
+      await act(async () => root.render(<App />));
+      const tablist = container.querySelector('[role="tablist"][aria-label="工作台视图"]')!;
+      expect(tablist).not.toBeNull();
+      const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+      expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual(["会话", "任务", "账本", "定时"]);
+      expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+      expect(tablist.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
+
+      await act(async () => { tabs[1].click(); });
+      expect(window.location.hash).toBe("#tasks");
+      await act(async () => { window.dispatchEvent(new Event("hashchange")); });
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain("任务");
+
+      await act(async () => {
+        window.location.hash = "#dashboard";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
+    } finally {
+      ledgerMock.enabled = false;
+      ledgerMock.count = null;
+      act(() => root.unmount());
+    }
+  });

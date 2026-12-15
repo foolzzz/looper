@@ -176,7 +176,7 @@ describe("Work page shell", () => {
       const nav = host.querySelector("nav");
       expect(nav).not.toBeNull();
       const labels = [...nav!.querySelectorAll("button")].map(b => b.textContent ?? "");
-      expect(labels.slice(0, 3)).toEqual(["Dashboard", "Work 工作台", "Tasks"]);
+      expect(labels.slice(0, 3)).toEqual(["Work 工作台", "User Gates", "Dashboard"]);
       expect(labels).not.toContain("Chat");
       expect(labels.some(label => label.includes("Needs you"))).toBe(false);
     };
@@ -205,7 +205,7 @@ describe("Work page shell", () => {
     window.history.replaceState(null, "", "#work/task/t-b1");
     await render(<App />);
     expect(window.location.hash).toBe("#work/task/t-b1");
-    expect(host.textContent).toContain("新建任务");
+    expect(host.querySelector('button[aria-label="新建会话"]')).not.toBeNull();
     expect(host.querySelector("nav")!.textContent).toContain("Work 工作台");
     await act(async () => { release?.({ status: 200, body: { status: "ok", result: { enabled: false } } }); });
     await settle();
@@ -281,7 +281,7 @@ describe("Work page shell", () => {
     await render(<WorkPage sub="" onNavigate={() => {}} />);
     const open = host.querySelector('[aria-label="进行中任务"]')!;
     const row = [...open.querySelectorAll("a")].find((a) => a.textContent?.includes("Beta new")) as HTMLAnchorElement;
-    const button = [...host.querySelectorAll("button")].find((item) => item.textContent === "新建任务") as HTMLButtonElement;
+    const button = host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]')!;
     for (const el of [row, button]) {
       el.focus();
       expect(document.activeElement).toBe(el);
@@ -331,7 +331,8 @@ describe("Work page shell", () => {
     expect(host.querySelector('[aria-label="当前任务"] h1')?.textContent).toBe("Alpha wait");
   });
 
-  it("loads WorkTaskManagerModel snapshot in task mode and degrades silently on read failure", async () => {
+  it("loads WorkTaskManagerModel snapshot inside collapsible 执行模型 card and degrades silently on read failure", async () => {
+    window.localStorage.setItem("looper.work.right-collapsed", "false");
     vi.stubGlobal("matchMedia", vi.fn(() => ({
       matches: true,
       media: "",
@@ -369,7 +370,22 @@ describe("Work page shell", () => {
     };
 
     await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
-    const section = host.querySelector('[aria-label="任务管家模型"]');
+    // Secondary detail cards default collapsed with summary pill in header.
+    const modelCard = host.querySelector('section[data-work-section="detail-model"]')!;
+    expect(modelCard).not.toBeNull();
+    expect(modelCard.getAttribute("data-open")).toBe("false");
+    expect(modelCard.textContent).toContain("claude-opus");
+    expect(host.querySelector('section[data-work-section="detail-controls"]')?.getAttribute("data-open")).toBe("false");
+    expect(host.querySelector('section[data-work-section="detail-requirement"]')?.getAttribute("data-open")).toBe("false");
+    expect(host.querySelector('section[data-work-section="detail-changes"]')?.getAttribute("data-open")).toBe("false");
+    expect(host.querySelector('section[data-work-section="detail-cost"]')?.getAttribute("data-open")).toBe("false");
+
+    // Expanding 执行模型 reveals the full picker and persists to localStorage.
+    await act(async () => {
+      modelCard.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
+    });
+    expect(window.localStorage.getItem("looper.work.section.detail-model")).toBe("true");
+    const section = host.querySelector('[aria-label="数字员工模型"]');
     expect(section).not.toBeNull();
     expect(section?.textContent).toContain("claude-opus");
 
@@ -378,7 +394,7 @@ describe("Work page shell", () => {
     act(() => root.unmount());
     root = createRoot(host);
     await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
-    expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+    expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(host.textContent).not.toContain("boom");
   });
 });

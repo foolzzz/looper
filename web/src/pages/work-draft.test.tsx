@@ -332,7 +332,7 @@ it.each([false, true])("restores composer focus after saving unless the user mov
   // Browsers blur a focused input when it becomes disabled; emulate that in the DOM test.
   act(() => { input().disabled = false; input().blur(); input().disabled = true; });
   expect(document.activeElement).toBe(document.body);
-  const target = moved ? button("新建任务") : input();
+  const target = moved ? host.querySelector<HTMLButtonElement>('button[aria-label="新建会话"]')! : input();
   if (moved) act(() => target.focus());
   act(() => finish()); await settle();
   expect(document.activeElement).toBe(target);
@@ -340,12 +340,14 @@ it.each([false, true])("restores composer focus after saving unless the user mov
 
 
 it("shows a neutral changes placeholder for a draft without reading its workspace", async () => {
+  localStorage.setItem("looper.work.right-collapsed", "false");
+  localStorage.setItem("looper.work.section.detail-changes", "true");
   vi.stubGlobal("matchMedia", vi.fn((query: string) => ({ matches: query.includes("1100") || query.includes("800"), addEventListener: vi.fn(), removeEventListener: vi.fn() })));
   await show();
   const changes = host.querySelector('[aria-label="改动文件"]')!;
   expect(changes.textContent).toContain("任务开始后显示改动");
   expect(changes.querySelector('[role="alert"]')).toBeNull();
-  expect(host.querySelector('[aria-label="任务管家模型"]')).toBeNull();
+  expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
 });
 
 it("keeps WorkDraft untouched on Ctrl/Cmd+Enter with no steer hint or button", async () => {

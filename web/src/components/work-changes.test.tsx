@@ -28,7 +28,7 @@ async function show(node: ReactNode = <WorkChanges taskId="a" visible />) {
   await act(async () => { root.render(node); }); await settle();
 }
 async function click(text: string) {
-  const button = [...host.querySelectorAll("button")].find(el => el.textContent === text)!;
+  const button = [...host.querySelectorAll("button")].find(el => el.textContent === text || el.getAttribute("aria-label") === text)!;
   expect(button).toBeTruthy();
   await act(async () => { button.click(); }); await settle();
 }
@@ -46,6 +46,10 @@ beforeEach(() => {
     return answer({});
   }));
   localStorage.clear(); sessionStorage.clear();
+  localStorage.setItem("looper.work.section.detail-changes", "true");
+  localStorage.setItem("looper.work.section.detail-gates", "true");
+  localStorage.setItem("looper.work.section.detail-cost", "true");
+  localStorage.setItem("looper.work.section.detail-steps", "true");
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -105,7 +109,7 @@ it.each(["draft", "init"])("keeps the %s right panel neutral before the task sta
   taskStatus = status;
   respond = () => answer(ok("a", [], { kind: "unavailable", scope: null, reason: "workspace_missing" }));
   await show(<WorkPage sub="task/a" onNavigate={vi.fn()} />);
-  await click("任务详情");
+  await click("展开任务详情");
   const changes = host.querySelector('[aria-label="改动文件"]')!;
   expect(changes.textContent).toContain("任务开始后显示改动");
   expect(changes.querySelector("button, [role=alert], .text-destructive")).toBeNull();
@@ -119,7 +123,7 @@ it.each(["pending", "assigned"])("keeps %s workspace_missing neutral until a wor
   taskStatus = status;
   respond = () => answer(ok("a", [], { kind: "unavailable", scope: null, reason: "workspace_missing" }));
   await show(<WorkPage sub="task/a" onNavigate={vi.fn()} />);
-  await click("任务详情");
+  await click("展开任务详情");
   const changes = host.querySelector('[aria-label="改动文件"]')!;
   expect(changes.textContent).toContain("工作目录就绪后显示改动");
   expect(changes.textContent).not.toContain("无法读取改动");
@@ -132,7 +136,7 @@ it.each(["running", "planning", "executing", "verifying", "stopping", "waiting",
     taskStatus = status;
     respond = () => answer(ok("a", [], { kind: "unavailable", scope: null, reason: "workspace_missing" }));
     await show(<WorkPage sub="task/a" onNavigate={vi.fn()} />);
-    await click("任务详情");
+    await click("展开任务详情");
     const changes = host.querySelector('[aria-label="改动文件"]')!;
     expect(changes.querySelector('[role="alert"]')?.textContent).toContain("无法读取改动：工作目录不存在");
     expect(changes.querySelector("button")?.textContent).toBe("重试");
@@ -258,8 +262,8 @@ it("keeps the selected task and composer usable when the files section fails, wi
   respond = () => failure(403, "Files forbidden");
   await show(<WorkPage sub="task/a" onNavigate={vi.fn()} />);
   expect(calls.filter(c => c.path.endsWith("/changes"))).toHaveLength(0);
-  const opener = [...host.querySelectorAll("button")].find(el => el.textContent === "任务详情")!;
-  await click("任务详情");
+  const opener = host.querySelector<HTMLButtonElement>('button[aria-label="展开任务详情"]')!;
+  await click("展开任务详情");
   expect(host.textContent).toContain("Files forbidden");
   expect(host.querySelector("h1")?.textContent).toBe("Selected task");
   expect(host.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
@@ -267,7 +271,7 @@ it("keeps the selected task and composer usable when the files section fails, wi
   await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); }); await settle();
   expect(document.activeElement).toBe(opener);
   expect(host.querySelector('[aria-label="改动文件"]')).toBeNull();
-  await click("任务详情"); await click("关闭任务详情");
+  await click("展开任务详情"); await click("关闭任务详情");
   expect(document.activeElement).toBe(opener);
   expect(calls.filter(c => c.path.endsWith("/changes"))).toHaveLength(2);
 });
