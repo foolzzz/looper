@@ -72,18 +72,33 @@ export function CommandPalette({
     fetchManagerRoster(ctrl.signal).then(async (roster) => {
       if (!live || ctrl.signal.aborted) return;
       setManagers(roster);
+      const rosterNames = new Map(roster.map((m) => [m.id, m.name]));
       const sessionBatches = await Promise.all(
         roster.slice(0, 6).map(async (m) => {
           const rows = await fetchUnifiedManagerSessions(m.id, ctrl.signal).catch(() => []);
-          return rows.slice(0, 8).map((session) => ({ managerId: m.id, managerName: m.name, session }));
+          return rows.slice(0, 8).map((session) => {
+            const targetMgrId = session.originManagerId || m.id;
+            const targetMgrName = session.originManagerLabel || rosterNames.get(targetMgrId) || m.name;
+            return { managerId: targetMgrId, managerName: targetMgrName, session };
+          });
         }),
       );
       if (!live || ctrl.signal.aborted) return;
-      const flat = sessionBatches.flat().sort((a, b) => {
-        const ta = a.session.lastActivityAt ? Date.parse(a.session.lastActivityAt) || 0 : 0;
-        const tb = b.session.lastActivityAt ? Date.parse(b.session.lastActivityAt) || 0 : 0;
-        return tb - ta;
-      });
+      const seen = new Set<string>();
+      const flat = sessionBatches
+        .flat()
+        .filter((entry) => {
+          if (entry.session.state === "archived") return false;
+          const key = `${entry.managerId}:${entry.session.sessionId}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        })
+        .sort((a, b) => {
+          const ta = a.session.lastActivityAt ? Date.parse(a.session.lastActivityAt) || 0 : 0;
+          const tb = b.session.lastActivityAt ? Date.parse(b.session.lastActivityAt) || 0 : 0;
+          return tb - ta;
+        });
       setSessions(flat);
     }).catch(() => {});
     return () => {

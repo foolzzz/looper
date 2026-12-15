@@ -9,7 +9,7 @@ Tidy-up/Undo.
 from __future__ import annotations
 
 from ...db import digital_employee_autonomy as db_autonomy
-from .. import entity_watch, playbooks, trust_graduation
+from .. import entity_watch, manager_consolidation, playbooks, trust_graduation
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _OBJ, _STR, _array, _object
 from ..ops import ErrorCode, PublicOpError
@@ -143,6 +143,120 @@ ROLE_TEMPLATE_VIEW = _object(
     closed=True,
 )
 
+_CONSOLIDATION_ACTION = {"type": "string", "enum": ["create", "update", "unchanged"]}
+_CONSOLIDATION_SKIP_REASON = {"type": "string", "enum": ["explicit_only", "disabled", "not_selected"]}
+_CONSOLIDATION_ROUTING_KIND = {"type": "string", "enum": ["routing_rule", "chat_binding", "chat_binding_pool"]}
+_CONSOLIDATION_WORK_BUCKET = {"type": "string", "enum": ["open", "blocked", "waiting_external"]}
+
+CONSOLIDATION_SOURCE_VIEW = _object(
+    {
+        "manager_id": _STR,
+        "name": _STR,
+        "routing_mode": _STR,
+        "enabled": _BOOL,
+        "already_retired": _BOOL,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_SKIPPED_VIEW = _object(
+    {
+        "manager_id": _STR,
+        "name": _STR,
+        "routing_mode": _STR,
+        "enabled": _BOOL,
+        "reason": _CONSOLIDATION_SKIP_REASON,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_PLAYBOOK_VIEW = _object(
+    {
+        "source_manager_id": _STR,
+        "slug": _STR,
+        "title": _STR,
+        "trigger_keywords": _array(_STR),
+        "sop_markdown": _STR,
+        "action": _CONSOLIDATION_ACTION,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_TEMPLATE_VIEW = _object(
+    {
+        "source_manager_id": _STR,
+        "source_key": _STR,
+        "target_key": _STR,
+        "name": _STR,
+        "action": _CONSOLIDATION_ACTION,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_ROUTING_UPDATE_VIEW = _object(
+    {
+        "kind": _CONSOLIDATION_ROUTING_KIND,
+        "ref": _STR,
+        "source_manager_id": _STR,
+        "target_manager_id": _STR,
+        "detail": _STR,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_TRIGGER_UPDATE_VIEW = _object(
+    {
+        "binding_id": _STR,
+        "trigger_kind": _TRIGGER_KIND,
+        "trigger_id": _STR,
+        "source_manager_id": _STR,
+        "target_manager_id": _STR,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_LEDGER_ITEM_VIEW = _object(
+    {
+        "item_id": _STR,
+        "number": _INT,
+        "title": _STR,
+        "bucket": _CONSOLIDATION_WORK_BUCKET,
+        "source_manager_id": _STR,
+        "target_scope": _STR,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_RENAME_VIEW = _object(
+    {
+        "from": _STR,
+        "to": _STR,
+        "will_rename": _BOOL,
+        "skipped_reason": _NULL_STR,
+    },
+    closed=True,
+)
+
+CONSOLIDATION_RESULT_VIEW = _object(
+    {
+        "dry_run": _BOOL,
+        "applied": _BOOL,
+        "target_manager_id": _STR,
+        "sources_to_consolidate": _array(CONSOLIDATION_SOURCE_VIEW),
+        "skipped_sources": _array(CONSOLIDATION_SKIPPED_VIEW),
+        "playbooks_to_upsert": _array(CONSOLIDATION_PLAYBOOK_VIEW),
+        "templates_to_migrate": _array(CONSOLIDATION_TEMPLATE_VIEW),
+        "routing_updates": _array(CONSOLIDATION_ROUTING_UPDATE_VIEW),
+        "trigger_updates": _array(CONSOLIDATION_TRIGGER_UPDATE_VIEW),
+        "ledger_items_to_merge": _array(CONSOLIDATION_LEDGER_ITEM_VIEW),
+        "aliases_to_add": _array(_STR),
+        "aliases_overflow": _array(_STR),
+        "rename_default": {"oneOf": [CONSOLIDATION_RENAME_VIEW, {"type": "null"}]},
+        "retired_manager_ids": _array(_STR),
+    },
+    closed=True,
+)
+
 SCHEMAS = {
     "DigitalEmployeePlaybook": PLAYBOOK_VIEW,
     "DigitalEmployeeMatchedPlaybook": MATCHED_PLAYBOOK_VIEW,
@@ -151,6 +265,7 @@ SCHEMAS = {
     "DigitalEmployeeTrustDecision": TRUST_DECISION_VIEW,
     "DigitalEmployeeTrustPolicy": TRUST_POLICY_VIEW,
     "DigitalEmployeeRoleTemplate": ROLE_TEMPLATE_VIEW,
+    "DigitalEmployeeConsolidationResult": CONSOLIDATION_RESULT_VIEW,
 }
 RESULTS: dict[str, dict] = {}
 
@@ -480,6 +595,27 @@ OPERATIONS = (
             closed=True,
         ),
     ),
+    _op(
+        "consolidate_managers",
+        "Consolidate scenario Managers into the primary Digital Employee.",
+        (
+            "Defaults to dry_run=true preview; compiles Playbooks, migrates templates, routing, "
+            "triggers, aliases and active Work Ledger items, and retires sources without deleting history. "
+            "Operator only."
+        ),
+        _object(
+            {
+                "source_manager_ids": _array(_NON_EMPTY),
+                "include_explicit_only": _BOOL,
+                "include_disabled": _BOOL,
+                "rename_default_to": _NULL_STR,
+                "dry_run": _BOOL,
+            },
+            [],
+            closed=True,
+        ),
+        CONSOLIDATION_RESULT_VIEW,
+    ),
 )
 
 
@@ -781,6 +917,25 @@ async def run(server, operation, arguments, principal, headers):
                 "restored_count": result["restored_count"],
                 "restored_entry_ids": result["restored_entry_ids"],
             }
+
+        if action == "consolidate_managers":
+            dry_run = bool(arguments.get("dry_run", True))
+            rename_default_to = (
+                arguments["rename_default_to"]
+                if "rename_default_to" in arguments
+                else manager_consolidation.DEFAULT_UNIFIED_NAME
+            )
+            try:
+                return await manager_consolidation.consolidate_managers(
+                    source_manager_ids=arguments.get("source_manager_ids"),
+                    include_explicit_only=bool(arguments.get("include_explicit_only", False)),
+                    include_disabled=bool(arguments.get("include_disabled", True)),
+                    rename_default_to=rename_default_to,
+                    dry_run=dry_run,
+                    fleet=getattr(server, "_managers", None),
+                )
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
 
         raise PublicOpError(ErrorCode.INVALID, f"unknown action: {action}")
     except entity_watch.FingerprintDriftError as exc:

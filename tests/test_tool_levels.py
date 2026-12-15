@@ -279,6 +279,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "memory_closeout.update": INSIDE,  # stores a project flag; candidates still need the operator's confirmation
     "mcp_tool_levels.get": INSIDE,  # reads stored MCP trust declarations
     "mcp_tool_levels.put": INSIDE,  # stores MCP trust declarations; runs no MCP call
+    "digital_employees.consolidate_managers": INSIDE,  # migrates stored Manager configs, playbooks, bindings and ledger inside Looper
 
     "manager_chat_bindings.put": EXTERNAL,  # a bound chat's people talk to a Manager, which answers them there
     "channel_chat_admissions.put": EXTERNAL,  # an admitted chat's people reach global-routed digital employees there
@@ -313,6 +314,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_env.provision_test": MACHINE,  # launches local/SSH/recipe environment provision command
     "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
+    "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
 }
 
 

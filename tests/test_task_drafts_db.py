@@ -441,6 +441,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.trust_set", "digital_employees.trust_record_outcome",
         "digital_employees.role_templates_list", "digital_employees.apply_role_template",
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
+        "digital_employees.consolidate_managers",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
@@ -458,7 +459,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
-        "quick_squad.presets_delete", "tasks.room_post"}
+        "quick_squad.presets_delete", "tasks.room_post",
+        # Multi-Model Brainstorm Room: operator-only blind proposals, critique, synthesis & exports; no Manager tool.
+        "brainstorm.list", "brainstorm.get", "brainstorm.create",
+        "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
+        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
