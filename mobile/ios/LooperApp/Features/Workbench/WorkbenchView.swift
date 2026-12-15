@@ -160,7 +160,7 @@ struct WorkbenchView: View {
                 }
             }
             .sheet(item: $selectedTask) { task in
-                TaskDetailSheet(task: task, store: store)
+                TaskWorkspaceDetailView(task: task, store: store)
             }
             .onChange(of: store.highlightedTaskId) { _, targetId in
                 openHighlightedTaskIfPresent(targetId)

@@ -138,15 +138,30 @@ public final class LooperStore {
 
     public var highlightedGateId: String?
     public var highlightedClientRequestId: String?
+    public var highlightedDesktopApprovalId: String?
     public var highlightedTaskId: String?
     public var pendingIncomingPairingURI: PairingURI?
+    public var pendingSharedDraft: String?
+    public var pendingConfirmation: ConfirmationChallenge?
 
     public var connectionState: ConnectionState = .disconnected
     public var snapshot: BootstrapSnapshot?
     public var serverHealth: ServerHealthSummary?
+    public var managers: [ManagerInfo] = []
+    public var selectedManagerId: String = "manager"
+    public var managerSessions: [ManagerSessionInfo] = []
+    public var pendingDesktopApprovals: [DesktopApprovalItem] = []
+    public var pendingCostHolds: [CostHoldItem] = []
+    public var providerPoolAccounts: [ProviderPoolAccount] = []
+    public var schedules: [ScheduleItem] = []
+    public var webhooks: [WebhookEndpointItem] = []
+    public var isLoadingOpsMonitor: Bool = false
+    public var opsMonitorErrorMessage: String?
+    public var lastTestPushSummary: String?
     public var messages: [ChatTurnItem] = []
     public var isSendingMessage: Bool = false
     public var isLoadingHistory: Bool = false
+    public var canSteerActiveTurn: Bool = false
     public var activeTurnMessageId: String?
     public var lastEventId: String?
     public var isRefreshing: Bool = false
@@ -155,16 +170,22 @@ public final class LooperStore {
     public var pendingPushRegistration: PushTokenRegistration?
     public private(set) var resolvedEndpointByServerId: [UUID: URL] = [:]
     public private(set) var currentNetworkInterface: NetworkInterfaceClass
+    public private(set) var lastPromotionDecision: DirectPromotionDecision?
+    public private(set) var directPromotionProbeCount: Int = 0
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
     private let networkMonitor: any NetworkPathMonitoring
+    private let connectionManager: ConnectionManager
     private let clientFactory: ClientFactory
     private let activityDebounceNanoseconds: UInt64
+    private let directPromotionProbeIntervalNanoseconds: UInt64
     private var eventStreamTask: Task<Void, Never>?
     private var networkMonitorTask: Task<Void, Never>?
+    private var directPromotionTask: Task<Void, Never>?
     private var activityRefreshTask: Task<Void, Never>?
     private var sendMessageTask: Task<Void, Never>?
+    private var pendingConfirmationFollowUp: (@MainActor () async -> Void)?
     private var inflightBootstrap: (token: UUID, serverId: UUID, task: Task<Void, Never>)?
     private var loadedHistorySessionKey: String?
 
@@ -217,8 +238,57 @@ public final class LooperStore {
         activeEndpoint?.fingerprintPrefix
     }
 
+    public var activeEndpointMode: ActiveEndpointMode {
+        guard let endpoint = activeEndpoint else { return .direct }
+        return ActiveEndpointMode(endpointKind: endpoint.kind)
+    }
+
+    public var isDirectPromotionTimerRunning: Bool {
+        directPromotionTask != nil
+    }
+
+    /// Human-readable hysteresis & endpoint promotion status shown in `ServersView`.
+    public var hysteresisStatusSummary: String {
+        guard connectionState == .connected, let endpoint = activeEndpoint else {
+            return "Idle"
+        }
+        let tracker = connectionManager.hysteresisTracker
+        if endpoint.kind != .relay {
+            return "Direct (\(endpoint.transportLabel)) · Stable"
+        }
+        let dwell = tracker.remainingDwellSeconds()
+        if dwell > 0 {
+            return "Relay · Dwell cooldown (\(Int(ceil(dwell)))s)"
+        }
+        let streak = tracker.consecutiveDirectSuccesses
+        let required = tracker.policy.requiredConsecutiveSuccesses
+        if streak > 0 {
+            return "Relay · Promoting direct (\(streak)/\(required))"
+        }
+        if case .accumulating(let current, let req) = lastPromotionDecision {
+            return "Relay · Promoting direct (\(current)/\(req))"
+        }
+        return "Relay · Watching LAN (every 20s)"
+    }
+
+    public var activeManagerName: String {
+        if let found = managers.first(where: { $0.id == selectedManagerId }) {
+            return found.name
+        }
+        return selectedManagerId == "manager" ? "Default Manager" : selectedManagerId
+    }
+
+    public var activeSessionTitle: String {
+        if let found = managerSessions.first(where: { $0.sessionId == chatSessionId || $0.key == chatSessionId }) {
+            return found.name
+        }
+        return chatSessionId == "mobile-main" ? "Main Session" : chatSessionId
+    }
+
     public var inboxBadgeCount: Int {
-        snapshot?.totalInboxCount ?? 0
+        let baseCount = (snapshot?.pendingGates.count ?? 0) + (snapshot?.pendingClientRequests.count ?? 0)
+        let holdCount = max(pendingCostHolds.count, snapshot?.costHoldTasks.count ?? 0)
+        return baseCount + holdCount + pendingDesktopApprovals.count
     }
 
     public var canStopActiveTurn: Bool {
@@ -230,10 +300,10 @@ public final class LooperStore {
         tokenStore: any TokenStore,
         profileStore: any ServerProfileStore = UserDefaultsServerProfileStore(),
         networkMonitor: (any NetworkPathMonitoring)? = nil,
+        connectionManager: ConnectionManager = ConnectionManager(),
         activityDebounceNanoseconds: UInt64 = 450_000_000,
-        clientFactory: @escaping ClientFactory = { profile, store in
-            LooperAPIClient(profile: profile, tokenStore: store)
-        }
+        directPromotionProbeIntervalNanoseconds: UInt64 = 20_000_000_000,
+        clientFactory: ClientFactory? = nil
     ) {
         self.tokenStore = tokenStore
         self.profileStore = profileStore
@@ -243,9 +313,14 @@ public final class LooperStore {
         let resolvedMonitor: any NetworkPathMonitoring = networkMonitor ?? StubNetworkPathMonitor(initialInterface: .wifi)
         #endif
         self.networkMonitor = resolvedMonitor
+        self.connectionManager = connectionManager
         self.currentNetworkInterface = resolvedMonitor.currentInterface
         self.activityDebounceNanoseconds = activityDebounceNanoseconds
-        self.clientFactory = clientFactory
+        self.directPromotionProbeIntervalNanoseconds = max(1_000_000, directPromotionProbeIntervalNanoseconds)
+        let sharedConnectionManager = connectionManager
+        self.clientFactory = clientFactory ?? { profile, store in
+            LooperAPIClient(profile: profile, tokenStore: store, connectionManager: sharedConnectionManager)
+        }
         let loaded = profileStore.loadProfiles()
         self.servers = loaded
         if let savedActive = profileStore.loadActiveServerId(),
@@ -265,6 +340,24 @@ public final class LooperStore {
         let parsed = try PairingURI.parse(url: url)
         pendingIncomingPairingURI = parsed
         return parsed
+    }
+
+    /// Handles an incoming `looper://share?text=...&url=...` deep link from `LooperShareExtension`,
+    /// pre-filling the Manager Chat composer and switching to the Manager tab.
+    @discardableResult
+    public func handleShareURL(_ url: URL) -> Bool {
+        guard let payload = IncomingSharePayload.parse(url: url) else {
+            return false
+        }
+        let draft = payload.composedDraft
+        guard !draft.isEmpty else { return false }
+        if let existing = pendingSharedDraft, !existing.isEmpty {
+            pendingSharedDraft = "\(existing)\n\(draft)"
+        } else {
+            pendingSharedDraft = draft
+        }
+        selectedTab = .managerChat
+        return true
     }
 
     @discardableResult
@@ -573,6 +666,9 @@ public final class LooperStore {
             }
             guard activeServerId == server.id else { return }
             resolvedEndpointByServerId[server.id] = resolvedURL
+            if let resolvedEp = server.endpoint(for: resolvedURL) {
+                connectionManager.hysteresisTracker.recordActiveEndpoint(resolvedEp)
+            }
             snapshot = latest
             if !latest.eventSeq.isEmpty {
                 lastEventId = latest.eventSeq
@@ -585,6 +681,7 @@ public final class LooperStore {
             }
             connectionState = .connected
             lastErrorMessage = nil
+            updateDirectPromotionTimer()
         } catch let error as LooperAPIError {
             guard activeServerId == server.id else { return }
             handleAPIError(error)
@@ -660,6 +757,88 @@ public final class LooperStore {
     public func stopNetworkMonitoring() {
         networkMonitorTask?.cancel()
         networkMonitorTask = nil
+        stopDirectPromotionTimer()
+    }
+
+    // MARK: - Periodic Direct-Promotion Probe Timer (Hysteresis)
+
+    /// Starts the periodic direct-promotion probe timer (default every 20s) whenever the active
+    /// server is connected via a `.relay` endpoint and has at least one direct candidate endpoint.
+    public func updateDirectPromotionTimer() {
+        guard connectionState == .connected,
+              let server = activeServer,
+              activeEndpoint?.kind == .relay,
+              server.endpoints.contains(where: { $0.kind != .relay }) else {
+            stopDirectPromotionTimer()
+            return
+        }
+        guard directPromotionTask == nil else { return }
+        let serverId = server.id
+        let intervalNs = directPromotionProbeIntervalNanoseconds
+        directPromotionTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: intervalNs)
+                } catch {
+                    break
+                }
+                guard let self, !Task.isCancelled, self.activeServerId == serverId else { break }
+                let decision = await self.probeDirectForPromotionNow()
+                if decision == .promoteToDirect || decision == .alreadyDirect {
+                    break
+                }
+            }
+            if let self, self.activeServerId == serverId {
+                self.directPromotionTask = nil
+            }
+        }
+    }
+
+    public func stopDirectPromotionTimer() {
+        directPromotionTask?.cancel()
+        directPromotionTask = nil
+    }
+
+    /// Runs a single background direct-endpoint promotion probe through `connectionManager.probeDirectForPromotion`.
+    @discardableResult
+    public func probeDirectForPromotionNow() async -> DirectPromotionDecision {
+        guard let server = activeServer,
+              connectionState == .connected else {
+            return .alreadyDirect
+        }
+        guard let token = try? tokenStore.load(forKey: server.tokenKey), !token.isEmpty else {
+            return .probeRejectedReset
+        }
+        let client = clientFactory(server, tokenStore)
+        let network = currentNetworkInterface
+        directPromotionProbeCount += 1
+        let outcome = await connectionManager.probeDirectForPromotion(
+            for: server,
+            network: network
+        ) { endpoint, timeout in
+            try await client.fetchBootstrap(
+                at: endpoint.url,
+                bearerToken: token,
+                pinnedCertSHA256: endpoint.pinnedCertSHA256,
+                timeout: timeout
+            )
+        }
+        guard activeServerId == server.id else { return outcome.decision }
+        lastPromotionDecision = outcome.decision
+        if outcome.decision == .promoteToDirect, let promotedEndpoint = outcome.endpoint {
+            resolvedEndpointByServerId[server.id] = promotedEndpoint.url
+            if let promotedSnapshot = outcome.snapshot {
+                snapshot = promotedSnapshot
+                if !promotedSnapshot.eventSeq.isEmpty {
+                    lastEventId = promotedSnapshot.eventSeq
+                }
+            }
+            stopDirectPromotionTimer()
+            if eventStreamTask != nil {
+                startEventStream()
+            }
+        }
+        return outcome.decision
     }
 
     private func reprobeAfterNetworkChange() async {
@@ -826,6 +1005,7 @@ public final class LooperStore {
         // Clear stale highlights before applying the new route.
         highlightedGateId = nil
         highlightedClientRequestId = nil
+        highlightedDesktopApprovalId = nil
         highlightedTaskId = nil
 
         switch route.destination {
@@ -835,15 +1015,41 @@ public final class LooperStore {
         case .clientRequest(let id):
             selectedTab = .inbox
             highlightedClientRequestId = id
+        case .desktopApproval(let id):
+            selectedTab = .inbox
+            highlightedDesktopApprovalId = id
+            await refreshInboxExtras()
         case .costHold(let taskId):
             selectedTab = .inbox
             highlightedTaskId = taskId
+            await refreshInboxExtras()
         case .task(let id):
             selectedTab = .workbench
             highlightedTaskId = id
+        case .dismiss(let entityId):
+            applySilentDismissal(entityId: entityId)
         case .managerChat:
             selectedTab = .managerChat
         }
+    }
+
+    public func applySilentDismissal(entityId: String) {
+        if let current = snapshot {
+            let remainingGates = current.pendingGates.filter {
+                $0.id != entityId && $0.stepId != entityId && "\($0.taskId):\($0.step)" != entityId
+            }
+            let remainingClientReqs = current.pendingClientRequests.filter { $0.requestId != entityId }
+            snapshot = copySnapshot(
+                current,
+                pendingGates: remainingGates,
+                pendingClientRequests: remainingClientReqs
+            )
+        }
+        pendingDesktopApprovals.removeAll { $0.id == entityId }
+        pendingCostHolds.removeAll { String($0.holdId) == entityId || $0.scopeRef == entityId }
+        if highlightedGateId == entityId { highlightedGateId = nil }
+        if highlightedClientRequestId == entityId { highlightedClientRequestId = nil }
+        if highlightedDesktopApprovalId == entityId { highlightedDesktopApprovalId = nil }
     }
 
     // MARK: - Unified Manager Chat
@@ -865,7 +1071,11 @@ public final class LooperStore {
 
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
-            let response = try await client.fetchChatHistory(sessionId: sessionId, limit: limit)
+            let response = try await client.fetchChatHistory(
+                sessionId: sessionId,
+                managerId: selectedManagerId == "manager" ? nil : selectedManagerId,
+                limit: limit
+            )
             guard activeServerId == server.id, chatSessionId == sessionId else { return }
             loadedHistorySessionKey = historyKey
             if messages.isEmpty {
@@ -969,6 +1179,7 @@ public final class LooperStore {
         defer {
             if activeServerId == server.id {
                 isSendingMessage = false
+                canSteerActiveTurn = false
                 activeTurnMessageId = nil
                 if let idx = messages.firstIndex(where: { $0.id == assistantId }) {
                     messages[idx].isStreaming = false
@@ -981,9 +1192,10 @@ public final class LooperStore {
 
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
         do {
-            let sent = try await client.sendManagerMessage(
+            let sent = try await client.sendOperatorMessage(
                 text: trimmed,
                 sessionId: sessionId,
+                managerId: selectedManagerId == "manager" ? nil : selectedManagerId,
                 messageId: userMessageId,
                 attachments: attachments,
                 language: language,
@@ -995,8 +1207,9 @@ public final class LooperStore {
                 if Task.isCancelled || activeServerId != server.id { break }
                 guard let idx = messages.firstIndex(where: { $0.id == assistantId }) else { break }
                 switch event {
-                case .turnStarted(let canStop, _):
+                case .turnStarted(let canStop, let canSteer):
                     messages[idx].canStop = canStop
+                    canSteerActiveTurn = canSteer
                 case .phase(let label, _, let tool):
                     messages[idx].phaseLabel = label
                     if let tool {
@@ -1049,6 +1262,538 @@ public final class LooperStore {
         } catch {
             guard activeServerId == server.id else { return }
             lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Sends a mid-turn `delivery = "steer"` message while the active Manager turn is streaming,
+    /// without cancelling the ongoing SSE reply stream.
+    public func steerCurrentTurn(text: String, language: String = "zh") async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let server = activeServer else { return }
+        guard server.scope.allowsWrites else {
+            lastErrorMessage = LooperAPIError.deviceReadOnly("").localizedDescription
+            return
+        }
+        let steerMessageId = "steer-\(UUID().uuidString.prefix(10).lowercased())"
+        messages.append(ChatTurnItem(id: steerMessageId, role: .user, content: "[Steer] \(trimmed)"))
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.sendOperatorMessage(
+                text: trimmed,
+                sessionId: chatSessionId,
+                managerId: selectedManagerId == "manager" ? nil : selectedManagerId,
+                messageId: steerMessageId,
+                attachments: [],
+                language: language,
+                delivery: .steer
+            )
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            handleAPIError(error)
+        } catch {
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - M3 Manager & Session Switching / Forking
+
+    public func loadManagersAndSessions() async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let loadedManagers = try await client.listManagers()
+            guard activeServerId == server.id else { return }
+            managers = loadedManagers
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if activeServerId == server.id { handleAPIError(error) }
+            return
+        } catch {
+            // Keep existing list on transient error.
+        }
+        do {
+            let sessions = try await client.listManagerSessions(
+                managerId: selectedManagerId == "manager" ? nil : selectedManagerId
+            )
+            guard activeServerId == server.id else { return }
+            managerSessions = sessions
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if activeServerId == server.id { handleAPIError(error) }
+        } catch {
+            // Non-fatal session refresh error.
+        }
+    }
+
+    public func selectManager(_ managerId: String) async {
+        let cleaned = managerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        selectedManagerId = cleaned
+        sendMessageTask?.cancel()
+        sendMessageTask = nil
+        isSendingMessage = false
+        canSteerActiveTurn = false
+        activeTurnMessageId = nil
+        messages.removeAll()
+        loadedHistorySessionKey = nil
+        await loadManagersAndSessions()
+        await loadChatHistoryIfNeeded(force: true)
+    }
+
+    public func selectSession(_ sessionId: String) async {
+        let cleaned = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        sendMessageTask?.cancel()
+        sendMessageTask = nil
+        isSendingMessage = false
+        canSteerActiveTurn = false
+        activeTurnMessageId = nil
+        chatSessionId = cleaned
+        messages.removeAll()
+        loadedHistorySessionKey = nil
+        await loadChatHistoryIfNeeded(force: true)
+    }
+
+    @discardableResult
+    public func createSession(name: String, profileId: String? = nil) async -> ManagerSessionInfo? {
+        guard let server = activeServer else { return nil }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let created = try await client.createManagerSession(name: name, profileId: profileId)
+            guard activeServerId == server.id else { return nil }
+            await loadManagersAndSessions()
+            if let sid = created.sessionId {
+                await selectSession(sid)
+            }
+            lastErrorMessage = nil
+            return created
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id { handleAPIError(error) }
+            return nil
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+            return nil
+        }
+    }
+
+    public func renameSession(sessionId: String, name: String) async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.renameManagerSession(sessionId: sessionId, name: name)
+            guard activeServerId == server.id else { return }
+            await loadManagersAndSessions()
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id { handleAPIError(error) }
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+        }
+    }
+
+    public func archiveSession(sessionId: String) async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.archiveManagerSession(sessionId: sessionId)
+            guard activeServerId == server.id else { return }
+            if chatSessionId == sessionId {
+                startNewConversation()
+            }
+            await loadManagersAndSessions()
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id { handleAPIError(error) }
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+        }
+    }
+
+    @discardableResult
+    public func forkCurrentSession(title: String? = nil) async -> ForkSessionResponse? {
+        guard let server = activeServer else { return nil }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let forked = try await client.forkOperatorSession(
+                sessionId: chatSessionId,
+                manager: selectedManagerId == "manager" ? nil : selectedManagerId,
+                upToMessageId: nil,
+                title: title
+            )
+            guard activeServerId == server.id else { return nil }
+            chatSessionId = forked.sessionId
+            loadedHistorySessionKey = nil
+            await loadManagersAndSessions()
+            await loadChatHistoryIfNeeded(force: true)
+            lastErrorMessage = nil
+            return forked
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id { handleAPIError(error) }
+            return nil
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+            return nil
+        }
+    }
+
+    // MARK: - M3 Task Workspace (Diff, Files, Git, PR & Controls)
+
+    public func fetchTaskDiff(taskId: String, path: String? = nil) async throws -> TaskDiffResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.fetchTaskDiff(taskId: taskId, path: path)
+    }
+
+    public func listTaskFiles(taskId: String, path: String? = nil) async throws -> TaskFilesListResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.listTaskFiles(taskId: taskId, path: path)
+    }
+
+    public func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.readTaskFile(taskId: taskId, path: path)
+    }
+
+    public func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.fetchTaskGitStatus(taskId: taskId)
+    }
+
+    public func fetchTaskPRStatus(taskId: String) async throws -> TaskPRStatusResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.fetchTaskPRStatus(taskId: taskId)
+    }
+
+    public func controlTask(taskId: String, action: String) async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            try await client.controlTask(taskId: taskId, action: action)
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = nil
+            await refreshBootstrap()
+        } catch let error as LooperAPIError {
+            if activeServerId == server.id {
+                handleAPIError(error, actionTitle: "Task \(action.capitalized)") { [weak self] in
+                    await self?.refreshBootstrap()
+                }
+            }
+        } catch {
+            if activeServerId == server.id { lastErrorMessage = error.localizedDescription }
+        }
+    }
+
+    /// One-click "让 Agent 修复 CI" helper: navigates to Manager Chat and sends a structured CI-fix request.
+    public func askAgentToFixCI(task: TaskSummary, pr: TaskPRInfo?, failingChecks: [TaskPRCheck]) async {
+        let checkNames = failingChecks.map(\.name).joined(separator: ", ")
+        var prompt = "请帮我修复任务 \(task.name) (\(task.taskId))"
+        if let pr {
+            prompt += " PR #\(pr.number) (\(pr.headRef))"
+        }
+        if !checkNames.isEmpty {
+            prompt += " 失败的 CI 检查：\(checkNames)。"
+        } else {
+            prompt += " 的 CI 失败问题。"
+        }
+        if let firstSnippet = failingChecks.compactMap(\.logSnippet).first, !firstSnippet.isEmpty {
+            let trimmed = String(firstSnippet.prefix(600))
+            prompt += "\n错误摘要：\n```\n\(trimmed)\n```"
+        }
+        selectedTab = .managerChat
+        await sendMessage(text: prompt)
+    }
+
+    /// Sends a task-scoped follow-up instruction (including voice-dictated instructions) to the Manager.
+    public func sendTaskInstruction(task: TaskSummary, instruction: String) async {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let prompt = "针对任务 \(task.name) (\(task.taskId))：\(trimmed)"
+        selectedTab = .managerChat
+        await sendMessage(text: prompt)
+    }
+
+    // MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
+
+    public func refreshOpsMonitor() async {
+        guard let server = activeServer else { return }
+        let serverId = server.id
+        isLoadingOpsMonitor = true
+        opsMonitorErrorMessage = nil
+        defer {
+            if activeServerId == serverId {
+                isLoadingOpsMonitor = false
+            }
+        }
+
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        var nonFatalErrors: [String] = []
+
+        do {
+            let accounts = try await client.listProviderPool(providerId: nil)
+            if activeServerId == serverId {
+                providerPoolAccounts = accounts
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { providerPoolAccounts = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Provider Pool: \(error.localizedDescription)")
+        }
+
+        do {
+            let items = try await client.listSchedules()
+            if activeServerId == serverId {
+                schedules = items
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { schedules = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Schedules: \(error.localizedDescription)")
+        }
+
+        do {
+            let items = try await client.listWebhooks()
+            if activeServerId == serverId {
+                webhooks = items
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                if activeServerId == serverId { webhooks = [] }
+            } else if activeServerId == serverId {
+                handleAPIError(error)
+                opsMonitorErrorMessage = error.localizedDescription
+                return
+            }
+        } catch {
+            nonFatalErrors.append("Webhooks: \(error.localizedDescription)")
+        }
+
+        if activeServerId == serverId, !nonFatalErrors.isEmpty {
+            opsMonitorErrorMessage = nonFatalErrors.joined(separator: "\n")
+        }
+    }
+
+    // MARK: - M3 Inbox Extras (Mode C Desktop Approvals, Cost Holds & 202 Confirmation)
+
+    public func refreshInboxExtras() async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+
+        // Mode C desktop approvals (endpoint may return 403/404 when browser.desktop is disabled).
+        do {
+            let desktopItems = try await client.listDesktopApprovals()
+            if activeServerId == server.id {
+                pendingDesktopApprovals = desktopItems
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if case .forbidden = error {
+                // Desktop capability switch disabled; show empty list without failing inbox.
+                if activeServerId == server.id { pendingDesktopApprovals = [] }
+            } else if activeServerId == server.id {
+                handleAPIError(error)
+                return
+            }
+        } catch {
+            // Non-fatal: capability disabled or older server.
+        }
+
+        // Pending Cost Holds.
+        do {
+            let holds = try await client.listCostHolds()
+            if activeServerId == server.id {
+                pendingCostHolds = holds.filter { $0.state == "pending" }
+            }
+        } catch let error as LooperAPIError where error.isFatalAuthError {
+            if activeServerId == server.id { handleAPIError(error) }
+        } catch {
+            // Non-fatal.
+        }
+    }
+
+    public func approveDesktopApproval(
+        _ item: DesktopApprovalItem,
+        scope: DesktopApprovalScope = .once
+    ) async {
+        guard let server = activeServer else { return }
+        let previous = pendingDesktopApprovals
+        pendingDesktopApprovals.removeAll { $0.id == item.id }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.approveDesktopApproval(
+                id: item.id,
+                scope: scope,
+                kind: item.kind,
+                bindingHash: item.bindingHash
+            )
+            guard activeServerId == server.id else { return }
+            if highlightedDesktopApprovalId == item.id {
+                highlightedDesktopApprovalId = nil
+            }
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            pendingDesktopApprovals = previous
+            handleAPIError(error, actionTitle: "Desktop Approval") { [weak self] in
+                await self?.refreshInboxExtras()
+            }
+        } catch {
+            guard activeServerId == server.id else { return }
+            pendingDesktopApprovals = previous
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func denyDesktopApproval(_ item: DesktopApprovalItem) async {
+        guard let server = activeServer else { return }
+        let previous = pendingDesktopApprovals
+        pendingDesktopApprovals.removeAll { $0.id == item.id }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.denyDesktopApproval(
+                id: item.id,
+                kind: item.kind,
+                bindingHash: item.bindingHash
+            )
+            guard activeServerId == server.id else { return }
+            if highlightedDesktopApprovalId == item.id {
+                highlightedDesktopApprovalId = nil
+            }
+            lastErrorMessage = nil
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            pendingDesktopApprovals = previous
+            handleAPIError(error)
+        } catch {
+            guard activeServerId == server.id else { return }
+            pendingDesktopApprovals = previous
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func decideCostHold(
+        _ hold: CostHoldItem,
+        decision: String,
+        newLimitUsd: Double? = nil
+    ) async {
+        guard let server = activeServer else { return }
+        let previous = pendingCostHolds
+        pendingCostHolds.removeAll { $0.holdId == hold.holdId }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.decideCostHold(
+                holdId: hold.holdId,
+                decision: decision,
+                newLimitUsd: newLimitUsd
+            )
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = nil
+            await refreshBootstrap()
+            await refreshInboxExtras()
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            pendingCostHolds = previous
+            handleAPIError(error, actionTitle: "Cost Hold #\(hold.holdId)") { [weak self] in
+                await self?.refreshBootstrap()
+                await self?.refreshInboxExtras()
+            }
+        } catch {
+            guard activeServerId == server.id else { return }
+            pendingCostHolds = previous
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func releaseCostHold(taskId: String) async {
+        guard let server = activeServer else { return }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            try await client.releaseCostHold(taskId: taskId)
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = nil
+            await refreshBootstrap()
+            await refreshInboxExtras()
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            handleAPIError(error, actionTitle: "Release Cost Hold") { [weak self] in
+                await self?.refreshBootstrap()
+                await self?.refreshInboxExtras()
+            }
+        } catch {
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Executes `POST /api/v1/confirm` for the currently staged `202 needs_confirmation` challenge.
+    public func confirmPendingAction() async {
+        guard let challenge = pendingConfirmation, let server = activeServer else { return }
+        let followUp = pendingConfirmationFollowUp
+        pendingConfirmation = nil
+        pendingConfirmationFollowUp = nil
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            _ = try await client.confirmAction(id: challenge.confirmationId)
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = nil
+            await followUp?()
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return }
+            handleAPIError(error)
+        } catch {
+            guard activeServerId == server.id else { return }
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func dismissPendingConfirmation() {
+        pendingConfirmation = nil
+        pendingConfirmationFollowUp = nil
+    }
+
+    /// Triggers a safe test push notification to this paired device via `/api/v1/mobile_devices/test_push`.
+    @discardableResult
+    public func sendTestPush(dryRun: Bool = false) async -> TestPushResponse? {
+        guard let server = activeServer else { return nil }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        do {
+            let result = try await client.sendTestPush(deviceId: server.deviceId, dryRun: dryRun)
+            guard activeServerId == server.id else { return nil }
+            if result.sent > 0 {
+                lastTestPushSummary = "Sent (\(result.sent))"
+            } else if let firstErr = result.results.first?.errorCode, !firstErr.isEmpty {
+                lastTestPushSummary = "Failed: \(firstErr)"
+            } else if result.attempted == 0 {
+                lastTestPushSummary = "No push token registered on host"
+            } else {
+                lastTestPushSummary = "Skipped (\(result.skipped))"
+            }
+            lastErrorMessage = nil
+            return result
+        } catch let error as LooperAPIError {
+            guard activeServerId == server.id else { return nil }
+            lastTestPushSummary = error.localizedDescription
+            handleAPIError(error)
+            return nil
+        } catch {
+            guard activeServerId == server.id else { return nil }
+            lastTestPushSummary = error.localizedDescription
+            lastErrorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -1153,22 +1898,39 @@ public final class LooperStore {
 
     private func resetActiveSessionState() {
         stopEventStream()
+        stopDirectPromotionTimer()
         inflightBootstrap?.task.cancel()
         inflightBootstrap = nil
         sendMessageTask?.cancel()
         sendMessageTask = nil
         isSendingMessage = false
+        canSteerActiveTurn = false
         activeTurnMessageId = nil
         isRefreshing = false
         isLoadingHistory = false
         loadedHistorySessionKey = nil
         snapshot = nil
         serverHealth = nil
+        managers = []
+        selectedManagerId = "manager"
+        managerSessions = []
+        pendingDesktopApprovals = []
+        pendingCostHolds = []
+        providerPoolAccounts = []
+        schedules = []
+        webhooks = []
+        isLoadingOpsMonitor = false
+        opsMonitorErrorMessage = nil
+        pendingConfirmation = nil
+        pendingConfirmationFollowUp = nil
+        lastTestPushSummary = nil
+        lastPromotionDecision = nil
         messages = []
         lastEventId = nil
         lastErrorMessage = nil
         highlightedGateId = nil
         highlightedClientRequestId = nil
+        highlightedDesktopApprovalId = nil
         highlightedTaskId = nil
     }
 
@@ -1201,13 +1963,27 @@ public final class LooperStore {
         profileStore.saveActiveServerId(activeServerId)
     }
 
-    private func handleAPIError(_ error: LooperAPIError) {
+    private func handleAPIError(
+        _ error: LooperAPIError,
+        actionTitle: String? = nil,
+        onConfirmed: (@MainActor () async -> Void)? = nil
+    ) {
         switch error {
+        case .needsConfirmation(let confirmationId, let impact):
+            pendingConfirmation = ConfirmationChallenge(
+                confirmationId: confirmationId,
+                impact: impact,
+                actionTitle: actionTitle
+            )
+            pendingConfirmationFollowUp = onConfirmed
+            lastErrorMessage = nil
         case .unauthorized, .missingToken:
+            stopDirectPromotionTimer()
             lastErrorMessage = error.localizedDescription
             connectionState = .reauthRequired(error.localizedDescription)
         case .tunnelOffline(let slug):
             // Relay reports host offline: never clear tokens or force re-pairing.
+            stopDirectPromotionTimer()
             lastErrorMessage = nil
             connectionState = .hostOffline(slug: slug, message: error.localizedDescription)
         case .httpsRequired(let message):

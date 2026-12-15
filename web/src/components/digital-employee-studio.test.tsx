@@ -26,6 +26,12 @@ vi.mock("@/lib/api-digital-employees", async (original) => ({
   applyRoleTemplate: vi.fn(),
   runScratchpadTidy: vi.fn(),
   undoScratchpadTidy: vi.fn(),
+  listInboundEvents: vi.fn(),
+  ingestInboundEvent: vi.fn(),
+  ingestGitHubEvent: vi.fn(),
+  listLearningProposals: vi.fn(),
+  createLearningProposal: vi.fn(),
+  decideLearningProposal: vi.fn(),
 }));
 
 const mocked = vi.mocked(api);
@@ -99,6 +105,37 @@ const SAMPLE_TEMPLATE: api.RoleTemplateRecord = {
   trust_policies: [],
 };
 
+const SAMPLE_EVENT: api.InboundEventLogRecord = {
+  event_id: "iev-1",
+  dedupe_key: "github:deliv-42",
+  source_kind: "github",
+  source_ref: "github:org/repo",
+  subject_key: "github:org/repo#42",
+  author_id: "alice",
+  is_self_bot: false,
+  routed_manager_id: "manager-ops",
+  watch_id: "ew-1",
+  decision: "human_takeover_paused",
+  payload_summary: { github_event: "pull_request", action: "synchronize" },
+  created_at: "2026-12-15T00:00:00Z",
+};
+
+const SAMPLE_PROPOSAL: api.LearningProposalRecord = {
+  proposal_id: "lp-1",
+  manager_id: "manager-ops",
+  target_kind: "playbook",
+  target_ref: "incident-triage",
+  title: "Add timeout triage step",
+  rationale: "Operator feedback after latency incident",
+  base_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  proposed_diff: "--- playbook/incident-triage (current)\n+++ playbook/incident-triage (proposed)\n@@ -1 +1,2 @@\n 1. Check error rate.\n+2. Check upstream timeout.\n",
+  proposed_content: "1. Check error rate.\n2. Check upstream timeout.\n",
+  status: "pending",
+  reviewer_note: "",
+  created_at: "2026-12-15T00:00:00Z",
+  updated_at: "2026-12-15T00:00:00Z",
+};
+
 describe("DigitalEmployeeStudio", () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -136,6 +173,14 @@ describe("DigitalEmployeeStudio", () => {
       restored_count: 3,
       restored_entry_ids: ["sp-1", "sp-2", "sp-3"],
     });
+    mocked.listInboundEvents.mockResolvedValue([SAMPLE_EVENT]);
+    mocked.listLearningProposals.mockResolvedValue([SAMPLE_PROPOSAL]);
+    mocked.decideLearningProposal.mockResolvedValue({
+      proposal: { ...SAMPLE_PROPOSAL, status: "applied", reviewer_note: "Looks good" },
+      applied_playbook: { ...SAMPLE_PLAYBOOK, version: 3 },
+      ready_for_vault_apply: false,
+      verified_base_sha256: SAMPLE_PROPOSAL.base_sha256,
+    });
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -156,6 +201,8 @@ describe("DigitalEmployeeStudio", () => {
     });
     expect(mocked.listPlaybooks).not.toHaveBeenCalled();
     expect(mocked.listEntityWatches).not.toHaveBeenCalled();
+    expect(mocked.listInboundEvents).not.toHaveBeenCalled();
+    expect(mocked.listLearningProposals).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Digital Employee Studio");
   });
 
@@ -205,6 +252,28 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.undoScratchpadTidy).toHaveBeenCalledWith({
       batch_id: "tidy-abc123",
       manager_id: "manager-ops",
+    });
+
+    // Event Bus and Learning tabs stay lazy until clicked.
+    expect(mocked.listInboundEvents).not.toHaveBeenCalled();
+    expect(mocked.listLearningProposals).not.toHaveBeenCalled();
+
+    // Event Bus tab: lazy-loads inbound event log entries.
+    await click(button("事件总线 (Event Bus)"));
+    expect(mocked.listInboundEvents).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 50 });
+    expect(host.textContent).toContain("github:org/repo#42");
+    expect(host.textContent).toContain("human_takeover_paused");
+
+    // Learning Proposals tab: lazy-loads proposals, renders unified diff, and approves.
+    await click(button("学习提案 (Diff 审批)"));
+    expect(mocked.listLearningProposals).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 100 });
+    expect(host.textContent).toContain("Add timeout triage step");
+    expect(host.textContent).toContain("+2. Check upstream timeout.");
+    await click(button("Approve"));
+    expect(mocked.decideLearningProposal).toHaveBeenCalledWith({
+      proposal_id: "lp-1",
+      decision: "approve",
+      reviewer_note: "",
     });
   });
 });
