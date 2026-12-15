@@ -6,6 +6,7 @@ import asyncio
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -218,9 +219,27 @@ def test_run_hook_command_kills_entire_process_group_on_timeout(tmp_path: Path) 
     assert pid_file.exists()
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
-    # Process group termination should have killed the background sleep child.
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
+    # Process group termination should have killed the background sleep child
+    # (allow a brief window for kernel/init reaping on Linux containers).
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        stat_file = Path(f"/proc/{child_pid}/stat")
+        if stat_file.exists():
+            try:
+                if ") Z " in stat_file.read_text(encoding="utf-8", errors="ignore"):
+                    alive = False
+                    break
+            except OSError:
+                alive = False
+                break
+        time.sleep(0.05)
+    assert not alive, f"child process {child_pid} survived process-group timeout kill"
 
 
 def test_task_workspaces_prepare_and_finish_opt_in_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
