@@ -84,6 +84,7 @@ const SELECTION_KEY = "looper.work.selection";
 const COL_LEFT = "looper.work.col-left";
 const COL_RIGHT = "looper.work.col-right";
 const RIGHT_COLLAPSED = "looper.work.right-collapsed";
+const ATTENTION_COLLAPSED = "looper.work.attention-collapsed";
 
 /** A stored column width in rem. Missing or unreadable values keep the fallback; out-of-range values clamp. */
 export function columnRem(raw: string | null, fallback: number, min: number, max: number): number {
@@ -252,6 +253,11 @@ export const workStorage = {
   setColRight: (rem: number) => writeStore(localStorage, COL_RIGHT, String(rem)),
   rightCollapsed: () => readStore(localStorage, RIGHT_COLLAPSED) === "true",
   setRightCollapsed: (collapsed: boolean) => writeStore(localStorage, RIGHT_COLLAPSED, collapsed ? "true" : "false"),
+  attentionCollapsed: () => readStore(localStorage, ATTENTION_COLLAPSED) === "true",
+  setAttentionCollapsed: (collapsed: boolean) => writeStore(localStorage, ATTENTION_COLLAPSED, collapsed ? "true" : "false"),
+  managerSession: (managerId = "manager") => readStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`),
+  setManagerSession: (managerId: string, sessionId: string) =>
+    writeStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`, sessionId),
 };
 
 function done<T>(value: T | V1PendingConfirmation): T {
@@ -344,10 +350,42 @@ export function formatWhen(iso: string | null): string {
   return date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-/** `#work` is null so the page can restore the stored selection. Any other sub is manager or one task. */
-export function workSelection(sub: string): { kind: "manager" } | { kind: "task"; taskId: string } | null {
+export type WorkSelection =
+  | { kind: "manager"; managerId?: string; sessionId?: string }
+  | { kind: "task"; taskId: string; agentId?: string };
+
+export function workManagerSub(managerId = "manager", sessionId?: string): string {
+  const id = managerId || "manager";
+  if (sessionId) return `manager/${encodeURIComponent(id)}/session/${encodeURIComponent(sessionId)}`;
+  return id === "manager" ? "manager" : `manager/${encodeURIComponent(id)}`;
+}
+
+export function workTaskSub(taskId: string, agentId?: string): string {
+  if (agentId) return `task/${encodeURIComponent(taskId)}/agent/${encodeURIComponent(agentId)}`;
+  return `task/${encodeURIComponent(taskId)}`;
+}
+
+/** `#work` is null so the page can restore the stored selection. Any other sub is manager/session or task/agent. */
+export function workSelection(sub: string): WorkSelection | null {
   if (sub === "") return null;
   if (sub === "manager") return { kind: "manager" };
+  const managerSession = /^manager\/([^/?#]+)\/session\/([^?#]+)$/.exec(sub);
+  if (managerSession) {
+    return {
+      kind: "manager",
+      managerId: decodeURIComponent(managerSession[1]),
+      sessionId: decodeURIComponent(managerSession[2]),
+    };
+  }
+  const managerOnly = /^manager\/([^/?#]+)$/.exec(sub);
+  if (managerOnly) {
+    const managerId = decodeURIComponent(managerOnly[1]);
+    return managerId === "manager" ? { kind: "manager" } : { kind: "manager", managerId };
+  }
+  const taskAgent = /^task\/([^/?#]+)\/agent\/([^/?#]+)$/.exec(sub);
+  if (taskAgent) {
+    return { kind: "task", taskId: decodeURIComponent(taskAgent[1]), agentId: decodeURIComponent(taskAgent[2]) };
+  }
   const match = /^task\/([^/?#]+)$/.exec(sub);
   return match ? { kind: "task", taskId: decodeURIComponent(match[1]) } : { kind: "manager" };
 }
