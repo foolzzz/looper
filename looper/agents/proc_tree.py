@@ -196,6 +196,42 @@ def tree_of(process: asyncio.subprocess.Process) -> Tree:
     return _tree(process, _snapshot(), {})
 
 
+DEFAULT_MAX_DESCENDANTS = 256
+
+
+def count_descendants(root_pid: int, *, table: Table | None = None) -> int:
+    """Count live descendants (children, grandchildren, and group members) under ``root_pid``, excluding ``root_pid``."""
+    if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
+        return 0
+    snapshot = _snapshot() if table is None else table
+    if not snapshot or root_pid not in snapshot:
+        return 0
+    tree = _tree(_Orphan(root_pid), snapshot, {})
+    return sum(1 for pid in tree if pid != root_pid)
+
+
+class ProcessStormGuard:
+    """Circuit breaker that detects runaway fork/child storms under a root process."""
+
+    def __init__(
+        self,
+        max_descendants: int = DEFAULT_MAX_DESCENDANTS,
+        *,
+        counter: Callable[[int], int] | None = None,
+    ) -> None:
+        if isinstance(max_descendants, bool) or not isinstance(max_descendants, int) or max_descendants < 1:
+            raise ValueError("max_descendants must be a positive integer")
+        self.max_descendants = max_descendants
+        self._counter = counter or count_descendants
+
+    def check(self, root_pid: int) -> tuple[bool, int]:
+        """Return ``(tripped, count)`` where ``tripped`` is True iff ``count > max_descendants``."""
+        if isinstance(root_pid, bool) or not isinstance(root_pid, int) or root_pid <= 0:
+            return False, 0
+        count = int(self._counter(root_pid))
+        return count > self.max_descendants, count
+
+
 def tree_rss_bytes(pid: int) -> int:
     """RSS of ``pid`` and its tree, in bytes.
 
