@@ -1,10 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
+import type { ComposerMentionItem } from "@/components/composer-autocomplete";
+import { ComposerProfilePill } from "@/components/composer-profile-pill";
+import { SelectionQuoteButton } from "@/components/selection-quote-button";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
 import {
   fetchChatMessages,
   fetchChatTargets,
+  type ChatAttachmentInput,
   type ChatTarget,
   type DbChatMessage,
   type SSEEvent,
@@ -66,8 +70,9 @@ export interface WorkConversationProps {
   staged: string[];
   onStaged: (staged: string[]) => void;
   inputHistory?: string[];
-  onSend: (text: string) => void;
+  onSend: (text: string, attachments?: ChatAttachmentInput[]) => void;
   onStop?: () => void;
+  mentions?: ComposerMentionItem[];
   notice?: string;
   canStop?: boolean;
   stopRefusal?: string;
@@ -318,6 +323,14 @@ export function WorkConversation(props: WorkConversationProps) {
             <WorkMessageRow message={message} />
           </div>)}
       </div>
+      <SelectionQuoteButton
+        containerRef={position.viewport}
+        disabled={!canSend}
+        onQuote={(quoted) => {
+          const next = draft.trim() ? `${draft.trimEnd()}\n\n${quoted}` : quoted;
+          onDraft(next);
+        }}
+      />
       {jump.show && <Button type="button" variant="outline" className="absolute bottom-3 right-3 z-10" onClick={jump.jump}>跳到最新</Button>}
       </div>
       <div className="shrink-0 space-y-2 border-t border-border p-4">
@@ -337,8 +350,24 @@ export function WorkConversation(props: WorkConversationProps) {
             canSteer,
             onSteer: onSteer ? (text, rollback) => { onSteer(text, rollback); position.afterSend(); } : undefined,
             onSteerUnavailable,
-          } : {})}
-          onSend={text => { onSend(text); position.afterSend(); }}
+            attachmentsEnabled: true,
+            autocompleteMode: "manager" as const,
+            footerLeft: (
+              <ComposerProfilePill
+                managerId={identity.managerId ?? "manager"}
+                sessionId={identity.sessionId}
+                disabled={!canSend}
+              />
+            ),
+          } : {
+            autocompleteMode: "task" as const,
+          })}
+          mentions={props.mentions}
+          onSend={(text, attachments) => {
+            if (attachments?.length) onSend(text, attachments);
+            else onSend(text);
+            position.afterSend();
+          }}
           onStop={onStop ?? (() => {})}
           notice={notice}
           disabled={!canSend}
@@ -351,13 +380,15 @@ export function WorkConversation(props: WorkConversationProps) {
 }
 
 /** Manager adapter mounts only while the Work page selects a Manager (default or fleet). */
-export function ManagerWorkConversation(props: UseWorkManagerConversationOptions = {}) {
-  return <WorkConversation {...useWorkManagerConversation(props)} />;
+export function ManagerWorkConversation(props: UseWorkManagerConversationOptions & { mentions?: ComposerMentionItem[] } = {}) {
+  const { mentions, ...hookOptions } = props;
+  return <WorkConversation {...useWorkManagerConversation(hookOptions)} mentions={mentions} />;
 }
 
 /** Task-thread adapter. The Work page mounts it only while `tasks.conversations.enabled` is on. */
-export function TaskWorkConversation(props: TaskConversationInput) {
-  return <WorkConversation {...useWorkTaskConversation(props)} />;
+export function TaskWorkConversation(props: TaskConversationInput & { mentions?: ComposerMentionItem[] }) {
+  const { mentions, ...hookOptions } = props;
+  return <WorkConversation {...useWorkTaskConversation(hookOptions)} mentions={mentions} />;
 }
 
 /**

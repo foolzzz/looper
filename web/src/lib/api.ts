@@ -719,17 +719,28 @@ export async function fetchChatTargets(signal?: AbortSignal): Promise<ChatTarget
 /** How a dashboard message to the default Manager is delivered when a reply is already running. */
 export type ChatDelivery = "queue" | "steer";
 
+export interface ChatAttachmentInput {
+  filename: string;
+  content_base64: string;
+}
+
 export async function sendChat(
   text: string,
   sessionId?: string,
   messageId?: string,
   target: ChatTarget = { kind: "manager" },
-  options?: { newSessionProfileId?: string; delivery?: ChatDelivery; signal?: AbortSignal },
+  options?: {
+    newSessionProfileId?: string;
+    delivery?: ChatDelivery;
+    attachments?: ChatAttachmentInput[];
+    signal?: AbortSignal;
+  },
 ): Promise<ChatSendResponse> {
   const result = await callV1<ChatSendResponse>("/api/v1/operator_chat/send", {
     text, session_id: sessionId, message_id: messageId, target,
     ...(options?.newSessionProfileId ? { new_session_profile_id: options.newSessionProfileId } : {}),
     ...(options?.delivery ? { delivery: options.delivery } : {}),
+    ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
   }, { signal: options?.signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;

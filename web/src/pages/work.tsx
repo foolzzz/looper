@@ -38,6 +38,7 @@ import {
 import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { isGateShown } from "@/lib/gates";
 import { useFullScreen } from "@/lib/full-screen";
+import { useProjects } from "@/lib/use-projects";
 import { WorkConversationStateProvider, useWorkConversationStore, workConversationKey } from "@/lib/use-work-conversation-state";
 
 const LINK = "text-sm text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -212,6 +213,13 @@ function WorkPageContent({
   commandPaletteManaged: boolean;
 }) {
   const conversations = useWorkConversationStore();
+  const { projects } = useProjects();
+  const projectMentions = (projects ?? []).map((p) => ({
+    id: `project:${p.project_id}`,
+    label: p.name,
+    insertText: `@${p.name}`,
+    description: p.work_dir || "项目",
+  }));
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
   const [retry, setRetry] = useState(0);
   const [switcher, setSwitcher] = useState(false);
@@ -834,6 +842,7 @@ function WorkPageContent({
               <ManagerWorkConversation
                 managerId={activeManagerId}
                 sessionId={selection.sessionId}
+                mentions={projectMentions}
                 onSessionChange={(nextSid) => openManagerSession(activeManagerId, nextSid)}
                 onMessageActivity={bumpSessions}
               />
@@ -913,7 +922,7 @@ function WorkPageContent({
                   disabled={controlBusy} onBusy={setDraftSaving} /></div>
                   : !globalMode ? <p role="status" className="p-4">正在检查对话可用性</p>
                   : globalMode === "task"
-                    ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />
+                    ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
                     : <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />}
               </div>
             </>
