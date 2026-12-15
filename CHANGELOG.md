@@ -18,6 +18,25 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.83] - 2026-12-15
+
+### Added
+
+- Added a multi-agent and multi-session navigator in the Work sidebar (`WorkAgentSessions`) so operators can switch between any enabled fleet Manager, browse and open any session's conversation transcript (Web, named operator sessions, Lark, Telegram), restore archived sessions, create new sessions in one click, and send messages directly into the selected session.
+- Added a task sub-agent session tab bar (`WorkAgentTranscript`) in the Work task header to view step Worker and Reviewer run transcripts in the center pane and send contextual follow-up instructions to the task Planner.
+- Added a collapsible Attention panel toggle in Manager view and a global `Cmd+K` / `Ctrl+K` command palette (`CommandPalette`) plus `Cmd+,` settings shortcut to jump across agents, sessions, tasks, themes, and settings from any page.
+
+- Added an inline session Model/Agent Profile switcher pill (`ComposerProfilePill`) inside the Manager composer bar so operators can inspect and switch profiles without leaving the conversation.
+- Added clipboard image paste (`Cmd+V`), drag-and-drop, and file picker attachments in `ChatComposer` wired directly to `operator_chat.send` (`attachments`), complete with thumbnail chips and size limits.
+- Added `/` slash command and `@` project mention autocomplete (`ComposerAutocomplete`) plus a floating text-selection `引用追问` button (`SelectionQuoteButton`) to quote prior transcript lines directly into the draft.
+
+- Added a read-only `POST /api/v1/tasks/diff` (`tasks.diff`, `ActionLevel.MACHINE`) endpoint reusing `task_changes`'s repository and branch boundaries to return bounded unified diffs (including untracked text files, binary detection, and size caps).
+- Added a built-in interactive Diff viewer (`WorkDiffViewer`) with `对话 | 代码改动` tab toggle in the Work task header, Unified and Split views, file click-through from `WorkChanges`, and line-level review comments that format and dispatch directly back to the task's Planner or Task Manager in one click.
+
+- Enriched `WorkActivityFeed` tool call cards with compact semantic badges for file paths (`+N -M` line stats) and shell commands (command preview + compact output snippet).
+- Added keyboard-first shortcuts to waiting User Gate cards (`Cmd+Enter` / `Ctrl+Enter` to submit the reply textarea, and `1`–`9` option quick-selection when focused on the gate card).
+- Added a zero-native-addon PTY terminal manager (`DesktopTerminalManager`) and IPC bridge (`window.looperDesktop.terminal`) in `Looper.app`, paired with a progressive `终端 ⌘J` bottom worktree terminal drawer (`WorkTerminalDrawer`) in the Work task view.
+
 ## [2.15.82] - 2026-12-14
 
 ### Added
