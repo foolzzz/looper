@@ -7,6 +7,7 @@ import {
   type ComposerSuggestion,
 } from "@/components/composer-autocomplete";
 import { Button } from "@/components/ui/button";
+import { VoiceDictationButton } from "@/components/voice-dictation-button";
 import type { ChatAttachmentInput } from "@/lib/api";
 import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, steerShortcutLabel, type ComposerState } from "@/lib/composer";
 import type { SteerRollback } from "@/lib/steer";
@@ -72,6 +73,8 @@ export interface ChatComposerProps {
   copy?: ComposerCopy;
   /** Enable image clipboard paste, drag-and-drop and file picker attachments (Manager chats). */
   attachmentsEnabled?: boolean;
+  /** Opt-in Web Speech dictation button next to the composer input. Defaults to false. */
+  voiceDictationEnabled?: boolean;
   /** Enable `/` slash commands and `@` mentions autocomplete popover. */
   autocompleteMode?: "manager" | "task";
   /** Candidates for `@` mention autocomplete. */
@@ -98,7 +101,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const {
     draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable, onSend, onStop, notice, disabled, controls,
-    attachmentsEnabled = false, autocompleteMode, mentions = [], footerLeft,
+    attachmentsEnabled = false, voiceDictationEnabled = false, autocompleteMode, mentions = [], footerLeft,
   } = props;
   const copy = props.copy ?? DEFAULT_COPY;
   const submitVariant = controls === "neutral" ? "outline" as const : undefined;
@@ -517,6 +520,17 @@ export function ChatComposer(props: ChatComposerProps) {
           autoFocus
         />
         <div className="ml-auto flex shrink-0 items-center gap-2">
+        {voiceDictationEnabled && (
+          <VoiceDictationButton
+            disabled={disabled}
+            onTranscript={(text, { isFinal }) => {
+              if (!isFinal) return;
+              const trimmed = text.trim();
+              if (!trimmed) return;
+              onDraft(draft ? `${draft.trimEnd()} ${trimmed}` : trimmed);
+            }}
+          />
+        )}
         {replying ? (
           <>
             {canStop ? (

@@ -452,7 +452,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "employee_collab.send", "employee_collab.list", "employee_collab.respond",
         "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
         "ledger_heartbeat.run", "ledger_heartbeat.history",
-        "learning_proposals.rule_of_three"}
+        "learning_proposals.rule_of_three",
+        # Task multimodal workspace attachments: operator-only; no Manager tool.
+        "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
