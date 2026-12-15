@@ -122,6 +122,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "connector_vault.upsert",
     "connector_vault.delete",
     "ledger_heartbeat.run",
+    "tasks.archive",
+    "tasks.unarchive",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
