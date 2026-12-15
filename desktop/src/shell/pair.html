@@ -80,18 +80,18 @@
     </style>
   </head>
   <body>
-    <h2>Add or Pair Remote Looper Server</h2>
+    <h2 id="pair-heading">Add or Pair Remote Looper Server</h2>
     <div class="section">
-      <label for="pair-uri">Option 1 — Paste <code>looper://pair?...</code> URI (Direct TLS + Relay + Device Token)</label>
+      <label id="label-pair-uri" for="pair-uri">Option 1 — Paste <code>looper://pair?...</code> URI (Direct TLS + Relay + Device Token)</label>
       <input id="pair-uri" placeholder="looper://pair?url=https%3A%2F%2F...&code=...&fp=sha256%3A..." />
       <button id="btn-pair" class="primary" type="button">Pair Server</button>
     </div>
     <div class="section">
-      <label for="manual-name">Option 2 — Manual Server URL (Cookie Login)</label>
+      <label id="label-manual-name" for="manual-name">Option 2 — Manual Server URL (Cookie Login)</label>
       <input id="manual-name" placeholder="Display name (e.g. Home Mac Studio)" />
-      <label for="manual-url">Server URL</label>
+      <label id="label-manual-url" for="manual-url">Server URL</label>
       <input id="manual-url" placeholder="https://looper.example.com" />
-      <label for="manual-fp">Optional Self-Signed Cert Pin (<code>sha256:...</code>)</label>
+      <label id="label-manual-fp" for="manual-fp">Optional Self-Signed Cert Pin (<code>sha256:...</code>)</label>
       <input id="manual-fp" placeholder="sha256:..." />
       <button id="btn-manual" type="button">Add Server</button>
     </div>
@@ -99,9 +99,54 @@
     <script>
       const api = window.looperShell;
       const statusEl = document.getElementById("status");
+      const headingEl = document.getElementById("pair-heading");
+      const labelPairUri = document.getElementById("label-pair-uri");
+      const btnPair = document.getElementById("btn-pair");
+      const labelManualName = document.getElementById("label-manual-name");
+      const inputManualName = document.getElementById("manual-name");
+      const labelManualUrl = document.getElementById("label-manual-url");
+      const labelManualFp = document.getElementById("label-manual-fp");
+      const btnManual = document.getElementById("btn-manual");
+
+      let currentLocale = "en";
+      function tx(zh, en) {
+        return currentLocale === "zh" ? zh : en;
+      }
+
+      function applyLocaleStrings() {
+        const isZh = currentLocale === "zh";
+        document.documentElement.lang = isZh ? "zh-CN" : "en";
+        document.title = tx("添加或配对 Looper 服务器", "Add or Pair Looper Server");
+        headingEl.textContent = tx("添加或配对远程 Looper 服务器", "Add or Pair Remote Looper Server");
+        labelPairUri.innerHTML = tx(
+          "方式一 — 粘贴 <code>looper://pair?...</code> 链接（直连 TLS + 中继 + 设备令牌）",
+          "Option 1 — Paste <code>looper://pair?...</code> URI (Direct TLS + Relay + Device Token)",
+        );
+        btnPair.textContent = tx("配对服务器", "Pair Server");
+        labelManualName.textContent = tx(
+          "方式二 — 手动填写服务器地址（Cookie 登录）",
+          "Option 2 — Manual Server URL (Cookie Login)",
+        );
+        inputManualName.placeholder = tx(
+          "显示名称（例如：家里的 Mac Studio）",
+          "Display name (e.g. Home Mac Studio)",
+        );
+        labelManualUrl.textContent = tx("服务器地址", "Server URL");
+        labelManualFp.innerHTML = tx(
+          "可选自签证书指纹（<code>sha256:...</code>）",
+          "Optional Self-Signed Cert Pin (<code>sha256:...</code>)",
+        );
+        btnManual.textContent = tx("添加服务器", "Add Server");
+      }
+
       function applyState(s) {
-        if (s && (s.resolvedTheme === "light" || s.resolvedTheme === "dark")) {
+        if (!s) return;
+        if (s.resolvedTheme === "light" || s.resolvedTheme === "dark") {
           document.documentElement.dataset.theme = s.resolvedTheme;
+        }
+        if (s.locale === "zh" || s.locale === "en") {
+          currentLocale = s.locale;
+          applyLocaleStrings();
         }
       }
       api.getState().then(applyState).catch(() => {});
@@ -112,30 +157,30 @@
         statusEl.className = "status " + (cls || "");
       }
 
-      document.getElementById("btn-pair").addEventListener("click", async () => {
+      btnPair.addEventListener("click", async () => {
         const uri = document.getElementById("pair-uri").value.trim();
-        if (!uri) return show("Please paste a looper://pair URI", "error");
-        show("Probing endpoint and exchanging pairing code…");
+        if (!uri) return show(tx("请粘贴 looper://pair 配对链接", "Please paste a looper://pair URI"), "error");
+        show(tx("正在探测端点并交换配对码…", "Probing endpoint and exchanging pairing code…"));
         const res = await api.submitPairUri(uri);
         if (res.ok) {
-          show("Paired successfully!", "ok");
+          show(tx("配对成功！", "Paired successfully!"), "ok");
           setTimeout(() => api.closePairDialog(), 300);
         } else {
-          show(res.error || "Pairing failed", "error");
+          show(res.error || tx("配对失败", "Pairing failed"), "error");
         }
       });
 
-      document.getElementById("btn-manual").addEventListener("click", async () => {
-        const name = document.getElementById("manual-name").value.trim();
+      btnManual.addEventListener("click", async () => {
+        const name = inputManualName.value.trim();
         const url = document.getElementById("manual-url").value.trim();
         const certSha256 = document.getElementById("manual-fp").value.trim();
-        if (!url) return show("Please enter a server URL", "error");
+        if (!url) return show(tx("请输入服务器地址", "Please enter a server URL"), "error");
         const res = await api.addManualServer({ name, url, certSha256: certSha256 || undefined });
         if (res.ok) {
-          show("Server added!", "ok");
+          show(tx("服务器已添加！", "Server added!"), "ok");
           setTimeout(() => api.closePairDialog(), 250);
         } else {
-          show(res.error || "Failed to add server", "error");
+          show(res.error || tx("添加服务器失败", "Failed to add server"), "error");
         }
       });
     </script>

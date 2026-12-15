@@ -400,11 +400,11 @@
   </head>
   <body>
     <div id="root" class="wrap">
-      <div class="drop-overlay">Drop files or images to attach</div>
+      <div id="drop-overlay" class="drop-overlay">Drop files or images to attach</div>
 
       <div class="header">
         <div class="target-group">
-          <span class="target-prefix">Quick Ask</span>
+          <span id="target-prefix" class="target-prefix">Quick Ask</span>
           <select id="target-select" class="target-select" aria-label="Message target">
             <option value="manager:manager">Manager</option>
           </select>
@@ -448,7 +448,7 @@
       <div class="footer">
         <div class="footer-left">
           <span id="status" class="status"></span>
-          <span class="hints">↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide</span>
+          <span id="hints" class="hints">↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide</span>
         </div>
         <div class="actions">
           <button id="btn-task" type="button" title="Create direct task (Cmd+Shift+Enter)">New Task</button>
@@ -460,6 +460,8 @@
     <script>
       const api = window.looperShell;
       const rootEl = document.getElementById("root");
+      const dropOverlayEl = document.getElementById("drop-overlay");
+      const targetPrefixEl = document.getElementById("target-prefix");
       const targetSelect = document.getElementById("target-select");
       const serverBadge = document.getElementById("server-badge");
       const gateBanner = document.getElementById("gate-banner");
@@ -475,12 +477,16 @@
       const chipsEl = document.getElementById("chips");
       const inputEl = document.getElementById("prompt");
       const statusEl = document.getElementById("status");
+      const hintsEl = document.getElementById("hints");
       const btnSend = document.getElementById("btn-send");
       const btnTask = document.getElementById("btn-task");
 
       const MAX_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024;
       const MAX_ATTACHMENTS = 5;
 
+      let currentLocale = "en";
+      let activeServerRawName = "Local Looper";
+      let latestMessages = [];
       let targets = [{ kind: "manager", id: "manager", name: "Manager", canSend: true }];
       let selectedTargetKey = "manager:manager";
       let currentSessionId = null;
@@ -489,6 +495,58 @@
       let attachments = []; // { id, filename, filePath, previewDataUrl, contentBase64, isImage }
       let busy = false;
       let resizeRaf = 0;
+
+      function tx(zh, en) {
+        return currentLocale === "zh" ? zh : en;
+      }
+
+      function localizeServerName(rawName) {
+        if (currentLocale === "zh" && rawName === "Local Looper") return "本地服务";
+        return rawName;
+      }
+
+      function localizeTargetName(t) {
+        if (currentLocale === "zh" && t.kind === "manager" && t.name === "Manager") {
+          return "管家";
+        }
+        return t.name;
+      }
+
+      function applyLocaleStrings() {
+        const isZh = currentLocale === "zh";
+        document.documentElement.lang = isZh ? "zh-CN" : "en";
+        document.title = tx("快速提问 — Looper", "Quick Ask Looper");
+        dropOverlayEl.textContent = tx("松开以添加文件或图片附件", "Drop files or images to attach");
+        targetPrefixEl.textContent = tx("快速提问", "Quick Ask");
+        targetSelect.setAttribute("aria-label", tx("发送目标", "Message target"));
+        serverBadge.textContent = localizeServerName(activeServerRawName);
+        gateBanner.setAttribute("aria-label", tx("待确认门禁", "Pending Gate"));
+        btnGateReplyToggle.textContent = tx("快速回复", "Quick Reply");
+        btnGateOpen.textContent = tx("打开", "Open");
+        gateReplyInput.placeholder = tx(
+          "输入对此门禁的回复并按回车…",
+          "Type your reply to this gate and press Enter…",
+        );
+        btnGateReplySend.textContent = tx("回复", "Reply");
+        recentBox.setAttribute("aria-label", tx("最近消息", "Recent messages"));
+        chipsEl.setAttribute("aria-label", tx("已添加附件", "Attached files"));
+        inputEl.placeholder = tx(
+          "向 Looper 提问、粘贴图片或拖入本地文件…（⌘⇧↵ 直接创建任务）",
+          "Ask Looper, paste an image, or drop local files… (⌘⇧↵ creates a direct task)",
+        );
+        hintsEl.textContent = tx(
+          "↵ 发送 · ⇧↵ 换行 · ⌘⇧↵ 新建任务 · Esc 隐藏",
+          "↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide",
+        );
+        btnTask.textContent = tx("新建任务", "New Task");
+        btnTask.title = tx("直接创建任务 (Cmd+Shift+Enter)", "Create direct task (Cmd+Shift+Enter)");
+        btnSend.textContent = tx("发送", "Send");
+        btnSend.title = tx("发送消息 (Enter)", "Send message (Enter)");
+        renderTargets();
+        renderGateBanner();
+        renderRecentMessages(latestMessages);
+        renderChips();
+      }
 
       function setStatus(text, kind) {
         statusEl.className = "status" + (kind ? " " + kind : "");
@@ -543,11 +601,13 @@
 
         if (managers.length > 0) {
           const group = document.createElement("optgroup");
-          group.label = "Managers";
+          group.label = tx("管家", "Managers");
           for (const m of managers) {
             const opt = document.createElement("option");
             opt.value = targetKey(m);
-            opt.textContent = m.id === "manager" ? `${m.name} (Default)` : m.name;
+            const displayName = localizeTargetName(m);
+            opt.textContent =
+              m.id === "manager" ? tx(`${displayName}（默认）`, `${displayName} (Default)`) : displayName;
             group.appendChild(opt);
           }
           targetSelect.appendChild(group);
@@ -555,7 +615,7 @@
 
         if (planners.length > 0) {
           const group = document.createElement("optgroup");
-          group.label = "Active Tasks";
+          group.label = tx("进行中的任务", "Active Tasks");
           for (const p of planners) {
             const opt = document.createElement("option");
             opt.value = targetKey(p);
@@ -584,9 +644,15 @@
           return;
         }
 
-        const extra = pendingGatesTotal > 1 ? ` (+${pendingGatesTotal - 1} more)` : "";
-        gateTitleEl.textContent = `Pending Gate · ${top.taskName}: ${top.topic}${extra}`;
-        gateQuestionEl.textContent = top.question || "Waiting for your decision";
+        const extra =
+          pendingGatesTotal > 1
+            ? tx(`（另有 ${pendingGatesTotal - 1} 个）`, ` (+${pendingGatesTotal - 1} more)`)
+            : "";
+        gateTitleEl.textContent = tx(
+          `待确认门禁 · ${top.taskName}: ${top.topic}${extra}`,
+          `Pending Gate · ${top.taskName}: ${top.topic}${extra}`,
+        );
+        gateQuestionEl.textContent = top.question || tx("等待你的决定", "Waiting for your decision");
 
         if (top.quickApproveOption) {
           btnGateApprove.style.display = "inline-block";
@@ -594,7 +660,7 @@
             top.quickApproveOption.length > 18
               ? top.quickApproveOption.slice(0, 17) + "…"
               : top.quickApproveOption;
-          btnGateApprove.textContent = `Approve (${label})`;
+          btnGateApprove.textContent = tx(`批准 (${label})`, `Approve (${label})`);
         } else {
           btnGateApprove.style.display = "none";
         }
@@ -604,13 +670,14 @@
       }
 
       function renderRecentMessages(messages) {
+        latestMessages = Array.isArray(messages) ? messages : [];
         recentBox.textContent = "";
-        if (!Array.isArray(messages) || messages.length === 0) {
+        if (latestMessages.length === 0) {
           recentBox.classList.remove("visible");
           scheduleResize();
           return;
         }
-        const recent = messages.slice(-3);
+        const recent = latestMessages.slice(-3);
         for (const msg of recent) {
           const row = document.createElement("div");
           row.className = "recent-item";
@@ -618,7 +685,7 @@
           const roleEl = document.createElement("span");
           const isUser = msg.role === "user" || msg.role === "operator";
           roleEl.className = "recent-role" + (isUser ? " user" : "");
-          roleEl.textContent = isUser ? "You" : "Agent";
+          roleEl.textContent = isUser ? tx("你", "You") : tx("智能体", "Agent");
 
           const textEl = document.createElement("span");
           textEl.className = "recent-text";
@@ -661,7 +728,7 @@
           removeBtn.className = "chip-remove";
           removeBtn.type = "button";
           removeBtn.textContent = "×";
-          removeBtn.setAttribute("aria-label", `Remove ${item.filename}`);
+          removeBtn.setAttribute("aria-label", tx(`移除 ${item.filename}`, `Remove ${item.filename}`));
           removeBtn.addEventListener("click", () => {
             attachments = attachments.filter((a) => a.id !== item.id);
             renderChips();
@@ -685,7 +752,10 @@
 
       async function addFileAttachment(file, fallbackName) {
         if (attachments.length >= MAX_ATTACHMENTS) {
-          setStatus(`Up to ${MAX_ATTACHMENTS} attachments per message`, "error");
+          setStatus(
+            tx(`单条消息最多添加 ${MAX_ATTACHMENTS} 个附件`, `Up to ${MAX_ATTACHMENTS} attachments per message`),
+            "error",
+          );
           return;
         }
         const filePath = api.getPathForFile(file) || "";
@@ -785,11 +855,17 @@
           document.documentElement.dataset.theme = s.resolvedTheme;
         }
         if (s.activeServer) {
-          serverBadge.textContent = s.activeServer.name || s.activeServer.url;
+          activeServerRawName = s.activeServer.name || s.activeServer.url;
+          serverBadge.textContent = localizeServerName(activeServerRawName);
         }
         if (Array.isArray(s.waitingUserGates)) {
           pendingGates = s.waitingUserGates;
           pendingGatesTotal = s.waitingUserGatesTotal || s.waitingUserGates.length;
+        }
+        if (s.locale === "zh" || s.locale === "en") {
+          currentLocale = s.locale;
+          applyLocaleStrings();
+        } else {
           renderGateBanner();
         }
       }
@@ -810,7 +886,8 @@
         busy = true;
         btnSend.disabled = true;
         btnTask.disabled = true;
-        setStatus(`Sending to ${target.name}…`);
+        const targetLabel = localizeTargetName(target);
+        setStatus(tx(`正在发送给 ${targetLabel}…`, `Sending to ${targetLabel}…`));
 
         try {
           const res = await api.submitQuickAsk({
@@ -825,13 +902,13 @@
             attachments = [];
             renderChips();
             autoGrowPrompt();
-            setStatus(`Sent to ${target.name}`, "ok");
+            setStatus(tx(`已发送给 ${targetLabel}`, `Sent to ${targetLabel}`), "ok");
             setTimeout(() => api.closeQuickAsk(), 220);
           } else {
-            setStatus(res.error || "Failed to send", "error");
+            setStatus(res.error || tx("发送失败", "Failed to send"), "error");
           }
         } catch (err) {
-          setStatus(err instanceof Error ? err.message : "Failed to send", "error");
+          setStatus(err instanceof Error ? err.message : tx("发送失败", "Failed to send"), "error");
         } finally {
           busy = false;
           btnSend.disabled = false;
@@ -847,7 +924,7 @@
         busy = true;
         btnSend.disabled = true;
         btnTask.disabled = true;
-        setStatus("Creating task…");
+        setStatus(tx("正在创建任务…", "Creating task…"));
 
         try {
           const res = await api.createDirectTask({ requirement, openMainAfter: true });
@@ -856,13 +933,13 @@
             attachments = [];
             renderChips();
             autoGrowPrompt();
-            setStatus(`Task created (${res.taskId})`, "ok");
+            setStatus(tx(`任务已创建 (${res.taskId})`, `Task created (${res.taskId})`), "ok");
             setTimeout(() => api.closeQuickAsk(), 220);
           } else {
-            setStatus(res.error || "Failed to create task", "error");
+            setStatus(res.error || tx("创建任务失败", "Failed to create task"), "error");
           }
         } catch (err) {
-          setStatus(err instanceof Error ? err.message : "Failed to create task", "error");
+          setStatus(err instanceof Error ? err.message : tx("创建任务失败", "Failed to create task"), "error");
         } finally {
           busy = false;
           btnSend.disabled = false;
@@ -877,7 +954,7 @@
         if (!trimmed) return;
 
         busy = true;
-        setStatus("Replying to gate…");
+        setStatus(tx("正在回复门禁…", "Replying to gate…"));
         try {
           const res = await api.replyQuickAskGate({
             taskId: top.taskId,
@@ -889,10 +966,10 @@
           if (res.ok) {
             gateReplyInput.value = "";
             gateReplyRow.classList.remove("visible");
-            setStatus("Gate reply sent", "ok");
+            setStatus(tx("已回复门禁", "Gate reply sent"), "ok");
             await refreshContext();
           } else {
-            setStatus(res.error || "Gate reply failed", "error");
+            setStatus(res.error || tx("门禁回复失败", "Gate reply failed"), "error");
           }
         } finally {
           busy = false;
