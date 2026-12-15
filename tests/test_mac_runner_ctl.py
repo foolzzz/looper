@@ -554,3 +554,18 @@ def test_seed_python_toolcache_copies_standalone_python_and_is_idempotent(
     assert calls == []
 
 
+def test_resolve_user_falls_back_when_uid_not_in_passwd_and_env_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ctl.os, "getuid", lambda: 999999)
+
+    def _raise_key_error(_uid: int):
+        raise KeyError("uid not found")
+
+    monkeypatch.setattr(ctl.pwd, "getpwuid", _raise_key_error)
+    for var in ("LOGNAME", "USER", "LNAME", "USERNAME"):
+        monkeypatch.delenv(var, raising=False)
+
+    assert ctl._resolve_user() == "uid-999999"
+
+

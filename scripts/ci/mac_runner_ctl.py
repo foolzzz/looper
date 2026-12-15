@@ -104,10 +104,17 @@ def stable_python_executable(system_python: Path = _SYSTEM_PYTHON) -> str:
 def _resolve_user(user: str | None = None) -> str:
     if user:
         return user
+    uid = os.getuid()
     try:
-        return pwd.getpwuid(os.getuid()).pw_name
+        return pwd.getpwuid(uid).pw_name
     except KeyError:
-        return getpass.getuser()
+        try:
+            resolved = getpass.getuser()
+            if resolved:
+                return resolved
+        except (KeyError, OSError):
+            pass
+        return f"uid-{uid}"
 
 
 def _mkdir_0700(path: Path) -> None:
