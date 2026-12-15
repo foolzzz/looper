@@ -46,8 +46,9 @@ OPERATIONS = (
         "POST",
         "/api/v1/quick_squad/launch",
         "Launch a Quick Squad or 3-field custom agent task.",
-        "Validate 1 to 6 custom work/review role members (referencing configured Agent Profiles) and compile them "
-        "into a governed Looper task with task_roles overrides and optional preset persistence.",
+        "Launch a Quick Squad or 3-field custom agent task. Validates 1 to 6 custom work/review role members "
+        "(referencing configured Agent Profiles) and compiles them into a governed Looper task with task_roles "
+        "overrides and optional preset persistence.",
         _object({
             "project_id": {**_STR, "minLength": 1},
             "title": {**_STR, "minLength": 1, "maxLength": quick_squad.MAX_TITLE_CHARS},
@@ -76,7 +77,8 @@ OPERATIONS = (
         "POST",
         "/api/v1/quick_squad/presets_list",
         "List built-in and custom Quick Squad presets.",
-        "Return built-in starter squad templates alongside operator-saved custom Quick Squad presets.",
+        "List built-in and custom Quick Squad presets. Returns built-in starter squad templates alongside "
+        "operator-saved custom Quick Squad presets.",
         _object({}, closed=True),
         _object({"presets": _array(_PRESET_VIEW)}, closed=True),
         risk="read",
@@ -88,7 +90,8 @@ OPERATIONS = (
         "POST",
         "/api/v1/quick_squad/presets_save",
         "Save or update a custom Quick Squad preset.",
-        "Validate 1 to 6 squad role definitions and persist a named Quick Squad preset in Looper settings.",
+        "Save or update a custom Quick Squad preset. Validates 1 to 6 squad role definitions and persists a named "
+        "Quick Squad preset in Looper settings.",
         _object({
             "name": {**_STR, "minLength": 1, "maxLength": quick_squad.MAX_PRESET_NAME_CHARS},
             "description": {**_STR, "maxLength": quick_squad.MAX_PRESET_DESC_CHARS},
@@ -105,7 +108,8 @@ OPERATIONS = (
         "POST",
         "/api/v1/quick_squad/presets_delete",
         "Delete a custom Quick Squad preset.",
-        "Delete an operator-saved Quick Squad preset by id; built-in starter templates cannot be deleted.",
+        "Delete a custom Quick Squad preset. Removes an operator-saved Quick Squad preset by id; built-in starter "
+        "templates cannot be deleted.",
         _object({"id": {**_STR, "minLength": 1}}, ["id"], closed=True),
         _object({"deleted": _STR, "presets": _array(_PRESET_VIEW)}, closed=True),
         risk="write",

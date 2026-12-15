@@ -89,9 +89,9 @@ OPERATIONS = (
         "tasks.room_post",
         "POST",
         "/api/v1/tasks/room_post",
-        "Post an operator directive directly into a task's AgentRoom.",
-        "Post an operator directive or broadcast directly into a running task's AgentRoom, reminding online seats "
-        "and waking the Planner when addressed.",
+        "Post an operator directive into a task's AgentRoom.",
+        "Post an operator directive into a task's AgentRoom. Broadcasts or addresses a running task's online seats "
+        "and wakes the Planner when addressed.",
         _object({
             "task_id": {**_STR, "minLength": 1},
             "to": {**_array({**_STR, "minLength": 1}), "minItems": 1, "maxItems": 20},
