@@ -5,8 +5,9 @@ import binascii
 import json
 from datetime import datetime
 
+from . import task_archive
 from .activity import NOTIFYING_PREDICATE
-from .connection import get_pool
+from .connection import PoolNotInitializedError, get_pool
 from .schedules import failing_count
 from .tasks import STATUS_GROUPS, TaskGroup, task_group
 
@@ -44,7 +45,8 @@ def _cursor(section, at, row_id):
 def _task_sql(ended):
     predicate = ("t.schedule_id IS NULL AND t.status " + ("IN" if ended else "NOT IN")
                  + " ('completed','failed','stopped','cancelled') "
-                 "AND ($1::text IS NULL OR t.project_id=$1) AND ($2::text[] IS NULL OR t.status=ANY($2))")
+                 "AND ($1::text IS NULL OR t.project_id=$1) AND ($2::text[] IS NULL OR t.status=ANY($2)) "
+                 "AND ($6::text[] IS NULL OR NOT (t.id=ANY($6)))")
     end = "COALESCE(t.completed_at,t.attempt_ended_at,t.updated_at)"
     columns = ("t.id, t.title, t.goal_id, left(t.requirement,200) AS requirement_head, t.project_id, "
                "p.name AS project_name, t.status, t.run_no, t.created_at, "
@@ -66,7 +68,7 @@ def _task_sql(ended):
         "(s.last_activity_at,s.id)<($3,$4) ORDER BY s.last_activity_at DESC,s.id DESC LIMIT $5")
     # Tasks that need a reply, across every page: a needs-you status, or an unanswered gate (as a row's needs_you).
     needs = ("SELECT 0::bigint AS n" if ended else
-             f"SELECT count(*) AS n FROM tasks t WHERE {predicate} AND (t.status=ANY($6::text[]) OR EXISTS "
+             f"SELECT count(*) AS n FROM tasks t WHERE {predicate} AND (t.status=ANY($7::text[]) OR EXISTS "
              f"(SELECT 1 FROM task_user_gates g WHERE g.task_id=t.id AND {_OPEN_GATE}))")
     return ("WITH counts AS (SELECT COALESCE(jsonb_object_agg(status,n),'{}'::jsonb) AS counts FROM "
             f"(SELECT t.status,count(*) AS n FROM tasks t WHERE {predicate} GROUP BY t.status) c), "
@@ -111,7 +113,12 @@ async def _section(principal, *, project_id, statuses, cursor, limit, ended):
     section = "ended" if ended else "open"
     at, row_id = decode_cursor(cursor, section)
     pool = get_pool()
-    args = [project_id, statuses, at, row_id, limit + 1]
+    try:
+        archived = await task_archive.archived_ids()
+    except PoolNotInitializedError:
+        archived = set()
+    excluded = sorted(archived) if archived else None
+    args = [project_id, statuses, at, row_id, limit + 1, excluded]
     records = await pool.fetch(_ENDED_SQL, *args) if ended else await pool.fetch(
         _OPEN_SQL, *args, _NEEDS_YOU_STATUSES)
     counts = json.loads(records[0]["counts"])

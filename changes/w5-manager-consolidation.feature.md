@@ -1,0 +1,3 @@
+### Added
+
+- **Unified Digital Employee consolidation engine & legacy session continuity**: Added the operator-only `digital_employees.consolidate_managers` API (`dry_run=true` by default) to idempotently compile scenario Managers into on-demand Playbooks on the primary Digital Employee, migrate task templates, routing rules, chat bindings, owned triggers, routing aliases and active Work Ledger items, normalize legacy default names, and non-destructively retire consolidated instances without deleting chat or task history. Updated the Work sessions sidebar to seamlessly aggregate non-empty legacy scenario sessions alongside unified sessions while creating new sessions on `manager`, and added a one-click preview-and-apply consolidation panel in Settings → Managers.

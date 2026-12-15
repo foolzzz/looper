@@ -912,7 +912,9 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    return await _check_profile_settings(settings, AgentType(role), wait=wait, session_key=session_key)
+    if session_key is not None:
+        return await _check_profile_settings(settings, AgentType(role), wait=wait, session_key=session_key)
+    return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 
 def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> str | None:
