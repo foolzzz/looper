@@ -138,6 +138,10 @@ requests. When it runs, `route` chooses its runner and writes `darwin_runner` an
   last 30 minutes waited more than 2 minutes (`MAC_UNHEALTHY_WAIT_MIN`) to start or timed out, or if active/queued
   `mac-looper` jobs have reached `MAC_RUNNER_CAP`, or if the API query fails, the job falls back to
   `MAC_HOSTED_FALLBACK`.
+- **Preseeded Python 3.11 on `mac-looper`.** `actions/setup-python@v6` unconditionally overwrites `AGENT_TOOLSDIRECTORY`
+  and `RUNNER_TOOL_CACHE` to `/Users/runner/hostedtoolcache` on macOS, so `darwin-kernel` skips `actions/setup-python`
+  when routed to `mac-looper` and appends the preseeded `Python/3.11.*` binary directory from `runner.tool_cache`
+  directly to `$GITHUB_PATH`.
 
 ### Rerunning failed tests once (pool shards only)
 

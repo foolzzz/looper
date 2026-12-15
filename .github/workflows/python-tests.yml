@@ -687,8 +687,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
+        if: needs.route.outputs.darwin_runner != 'mac-looper'
         with:
           python-version: "3.11"
+      - name: Select preseeded Python 3.11 on mac-looper
+        if: needs.route.outputs.darwin_runner == 'mac-looper'
+        env:
+          TOOL_CACHE: ${{ runner.tool_cache }}
+        run: |
+          py_bin=$(/usr/bin/python3 -c 'import glob, os, re, sys; tc = sys.argv[1]; cands = [p for p in glob.glob(os.path.join(tc, "Python", "3.11.*", "*", "bin")) if os.access(os.path.join(p, "python"), os.X_OK)]; cands.sort(key=lambda p: [int(x) for x in re.findall(r"\d+", os.path.basename(os.path.dirname(os.path.dirname(p))))]); print(cands[-1] if cands else "")' "$TOOL_CACHE")
+          test -n "$py_bin" && test -x "$py_bin/python"
+          echo "$py_bin" >> "$GITHUB_PATH"
       # No uv.lock is committed; pyproject.toml is the manifest uv resolves from.
       # Only uv's download/build cache is cached, never the .venv itself.
       - name: Cache uv packages
@@ -699,7 +708,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-uv-py3.11-
       - name: Install uv
-        run: python -m pip install uv
+        run: command -v uv >/dev/null 2>&1 || python -m pip install uv
       - name: Check that every darwin/sandbox-exec test is marked
         run: uv run --extra test python scripts/ci/darwin_kernel_ci.py check-markers --min-tests "$MIN_DARWIN_KERNEL_TESTS"
       # Produce both a job output and a tiny pre-test artifact right before pytest starts so agent-system-result

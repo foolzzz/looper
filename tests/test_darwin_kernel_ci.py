@@ -78,6 +78,11 @@ def test_darwin_kernel_workflow_wiring() -> None:
     steps = job["steps"]
     setup_py = next(s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@"))
     assert setup_py["with"]["python-version"] == "3.11"
+    assert setup_py["if"] == "needs.route.outputs.darwin_runner != 'mac-looper'"
+    local_py = next(s for s in steps if s.get("name") == "Select preseeded Python 3.11 on mac-looper")
+    assert local_py["if"] == "needs.route.outputs.darwin_runner == 'mac-looper'"
+    assert local_py["env"] == {"TOOL_CACHE": "${{ runner.tool_cache }}"}
+    assert 'echo "$py_bin" >> "$GITHUB_PATH"' in str(local_py["run"])
     assert any("pip install uv" in str(s.get("run", "")) for s in steps)
 
     marker_step = next(s for s in steps if "check-markers" in str(s.get("run", "")))
