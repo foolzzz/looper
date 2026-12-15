@@ -93,6 +93,7 @@ from .schedule_gate import GateResult, run_gate
 from .supervisor import RECANCEL_SEC, cancel_tasks
 from .schedule_throttle import ScheduleThrottle
 from .schedule_notify import Notifier, Sender, alert_policy
+from .channels.reliable_alerts import DeliveryOutcome, ReliableAlertQueue
 from .scheduler_settings import effective_run_timeout
 from . import subscriptions
 from .extraction import CATCH_UP_MAX, kind_on as extraction_on
@@ -469,6 +470,11 @@ class Scheduler:
         self._last_tick_at: datetime | None = None
         self._last_ok_tick_at: datetime | None = None
         self._notifier = Notifier(sender=sender, clock=clock, dashboard_url=dashboard_url, poster=poster)
+        self._alert_queue = (
+            ReliableAlertQueue(self._send_reliable_alert, clock=clock)
+            if sender is not None
+            else None
+        )
         self._day_zone = cron.zone(day_zone or cron.local_zone_name())
         self._commands = CommandRuns(runtime_root) if runtime_root is not None else None
         self._runtime_root = runtime_root
@@ -609,10 +615,40 @@ class Scheduler:
     def _notice_retries_paused(self) -> bool:
         return self._drain is not None and self._drain.draining
 
+    async def _send_reliable_alert(self, channel_id: str, chat_id: str, text: str) -> tuple[bool, str | None]:
+        assert self._notifier._sender is not None
+        async with asyncio.timeout(30):
+            return await self._notifier._sender(channel_id, chat_id, text)
+
+    async def deliver_alert(
+        self,
+        *,
+        source_id: str,
+        alert_kind: str,
+        dedupe_key: str,
+        channel_id: str,
+        chat_id: str,
+        message_text: str,
+    ) -> DeliveryOutcome:
+        """Send a schedule-scoped alert/recovery/run_notice through the bounded retry queue."""
+        if self._alert_queue is None:
+            return DeliveryOutcome(delivered=False, queued=False, error="scheduler has no sender", message_text=message_text)
+        return await self._alert_queue.deliver(
+            source_kind="schedule",
+            source_id=source_id,
+            alert_kind=alert_kind,
+            dedupe_key=dedupe_key,
+            channel_id=channel_id,
+            chat_id=chat_id,
+            message_text=message_text,
+        )
+
     async def _retry_notices(self) -> None:
         if self._notice_retries_paused():
             return
         await self._notifier.retry_due(self._clock(), paused=self._notice_retries_paused)
+        if self._alert_queue is not None:
+            await self._alert_queue.drain(source_kind="schedule")
 
     def _kick_notice_retries(self) -> None:
         """Start the one background retry pass. A pass already running is left to finish."""
