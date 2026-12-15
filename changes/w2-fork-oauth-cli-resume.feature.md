@@ -1,5 +1,0 @@
-### Added
-
-- **Manager session forking**: added `POST /api/v1/operator_chat/fork_session` to branch a Manager conversation from any message (up to 200 messages in chronological order) into a new operator or fleet thread, along with a hover **分叉会话** button on Manager messages that forks and navigates directly to the new session.
-- **UI 1-click isolated OAuth account login & per-session pinning**: added `provider_pool.oauth_start`, `provider_pool.oauth_poll`, `provider_pool.pin_session_account`, and `provider_pool.get_session_account` backed by isolated temporary homes (never touching host Keychain), an inline **+ OAuth 登录新账号** flow in `ProviderLoginPool`, and a compact session account selector (`自动轮转` / pinned account) in `ComposerProfilePill` with automatic fallback when a pinned account is cooling down or signed out.
-- **Native CLI terminal handoff**: added a 1-click **接管原生 CLI** action in `WorkTerminalDrawer` that launches or reuses the workspace PTY and writes the derived runtime resume command (`claude --resume <sid>`, `codex resume <sid>`, or `agy`).

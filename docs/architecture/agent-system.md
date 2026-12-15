@@ -13488,6 +13488,24 @@ proxying SSE streams:
   buttons in `web/src/components/task-workspaces.tsx`, strictly validated and
   launched via `execFile` with no shell interpolation.
 
+- **Direct-First Mobile Access & Optional Zero-Config Docker Relay**
+  ([docs/architecture/rfcs/looper-remote-access-v0.zh-CN.md](rfcs/looper-remote-access-v0.zh-CN.md)):
+  Native iOS pairing (`looper://pair` v1.1) prefers direct LAN/Tailscale HTTPS
+  (`--tls-self-signed` ECDSA P-256 with SHA-256 certificate pinning and Bonjour
+  `_looper._tcp` discovery) and optionally attaches an outbound WebSocket
+  reverse tunnel (`looper/relay/`) to a self-hosted zero-config Docker + Caddy
+  On-Demand TLS relay (`deploy/relay/`), keeping `operator-token` local-only.
+- **Orca-Benchmarked Desktop & Workbench Interaction Upgrade (UX-1–UX-4)**
+  ([docs/architecture/rfcs/orca-interaction-ux-v1.zh-CN.md](rfcs/orca-interaction-ux-v1.zh-CN.md)):
+  Four-stage interactive workbench upgrade adding a first-class Agents &
+  Multi-Session sidebar navigator with direct center-pane session chat and
+  global `Cmd+K` command palette (`UX-1`), rich composer with inline model
+  profile switching, clipboard image/file attachments, `/` & `@` autocomplete
+  and selection quote (`UX-2`), built-in Unified/Split Diff viewer with
+  line-level review comments dispatched back to the task agent (`UX-3`), and
+  semantic compact tool cards, keyboard-first Gate cards, and `Looper.app`'s
+  `Cmd+J` built-in worktree terminal drawer (`UX-4`).
+
 ## Platform Evolution, Shipped Milestones (`v2.15.84`), and Wave 2 Architecture
 
 ```mermaid
