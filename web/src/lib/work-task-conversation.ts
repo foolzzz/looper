@@ -20,8 +20,18 @@ import {
   type UserGate,
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack } from "@/lib/composer";
+import { isExplicitEnglish } from "@/lib/i18n";
 import { randomId } from "@/lib/ids";
 import { isSessionEnded } from "@/lib/session";
+import {
+  isSteerRefused,
+  prioritizeFront,
+  prioritizeSteerFallback,
+  restoreSteerInput,
+  startSteer,
+  steerFallbackNotice,
+  type SteerRollback,
+} from "@/lib/steer";
 import { errorText } from "@/lib/use-action";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
@@ -87,6 +97,7 @@ interface Live {
   phase: string;
   notice: string;
   replying: boolean;
+  canSteer: boolean;
   turnState?: TaskTurnState;
   earlier: "hidden" | "ready" | "loading" | "error";
   earlierError: string;
@@ -581,6 +592,7 @@ function blank(taskId: string, cached?: { messages: WorkPaneMessage[]; messagesL
     phase: "",
     notice: "",
     replying: false,
+    canSteer: false,
     earlier: "hidden",
     earlierError: "",
     stopping: false,
@@ -611,6 +623,7 @@ export function useWorkTaskConversation({
   const turnStopped = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
   const restoreDraftRef = useRef<(extra?: string[]) => void>(() => {});
+  const steersRef = useRef<Set<() => void>>(new Set());
   const recoveryRef = useRef<{ timer?: ReturnType<typeof setTimeout>; ctrl?: AbortController } | null>(null);
   if (genTask.current !== taskId) {
     genTask.current = taskId;
@@ -657,6 +670,8 @@ export function useWorkTaskConversation({
 
   useEffect(() => () => {
     replyRef.current.cancel();
+    for (const cancel of [...steersRef.current]) cancel();
+    steersRef.current.clear();
     clearRecovery();
     sending.current = false;
     finalSeen.current = false;
@@ -846,6 +861,9 @@ export function useWorkTaskConversation({
           ? { ...message, content: message.content + chunk } : message),
       };
     }
+    if (event.kind === "turn.started") {
+      return { ...current, canSteer: event.payload.can_steer === true };
+    }
     if (event.kind === "agent.phase") return { ...current, phase: String(event.payload.label ?? "") };
     return current;
   };
@@ -876,6 +894,7 @@ export function useWorkTaskConversation({
       notice: "",
       phase: "",
       replying: true,
+      canSteer: false,
       messages: [
         ...current.messages,
         { id, role: "user", content: text, created_at: createdAt },
@@ -908,6 +927,7 @@ export function useWorkTaskConversation({
             ...current,
             phase: "",
             replying: false,
+            canSteer: false,
             stopping: false,
             notice: current.notice === STOPPING ? "" : current.notice,
             messages: current.messages.map((message) => message.id === assistantId ? {
@@ -935,6 +955,7 @@ export function useWorkTaskConversation({
           setLive((current) => ({
             ...current,
             replying: false,
+            canSteer: false,
             stopping: false,
             phase: "",
             notice: current.notice === STOPPING ? "" : current.notice,
@@ -1091,6 +1112,120 @@ export function useWorkTaskConversation({
   };
   sendRef.current = send;
 
+  const steerUnavailable = () => {
+    if (taskRef.current !== taskId) return;
+    if (draftRef.current.trim()) {
+      setStaged(prioritizeFront(stagedRef.current, draftRef.current));
+      setDraft("");
+    }
+    const msg = steerFallbackNotice(isExplicitEnglish() ? "en" : "zh");
+    setLive((current) => (current.taskId === taskId ? { ...current, notice: msg } : current));
+  };
+
+  const steer = (text: string, rollback: SteerRollback) => {
+    if (!text.trim() || taskRef.current !== taskId) return;
+    const turn = gen.current;
+    const steerId = randomId();
+    const replyId = `${steerId}:reply`;
+    const createdAt = new Date().toISOString();
+    const isCurrent = () => turn === gen.current && taskRef.current === taskId;
+    setLive((current) => (current.taskId !== taskId ? current : {
+      ...current,
+      notice: "",
+      messages: [
+        ...current.messages,
+        { id: steerId, role: "user", content: text, created_at: createdAt, steerState: "merging" },
+      ],
+    }));
+    let cancel!: () => void;
+    cancel = startSteer({
+      target: { kind: "task", task_id: taskId },
+      threadId: sessionId,
+      messageId: steerId,
+      text,
+      isCurrent,
+      onState: (state) => {
+        setLive((current) => (current.taskId !== taskId ? current : {
+          ...current,
+          messages: current.messages.map((m) => (m.id === steerId ? { ...m, steerState: state } : m)),
+        }));
+      },
+      onDelta: (chunk) => {
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          const updated = current.messages.map((m) => (
+            m.id === steerId && (m.steerState === "queued" || m.steerState === "merging")
+              ? { ...m, steerState: undefined }
+              : m
+          ));
+          const hasReply = updated.some((m) => m.id === replyId);
+          return {
+            ...current,
+            messages: hasReply
+              ? updated.map((m) => (m.id === replyId ? { ...m, content: m.content + chunk, streaming: true } : m))
+              : [...updated, { id: replyId, role: "assistant", content: chunk, created_at: new Date().toISOString(), streaming: true }],
+          };
+        });
+      },
+      onFinal: (finalText, outcome, state) => {
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          const updated = current.messages.map((m) => (
+            m.id === steerId && state !== "merged" ? { ...m, steerState: undefined } : m
+          ));
+          const hasReply = updated.some((m) => m.id === replyId);
+          const finalRow: WorkPaneMessage = {
+            id: replyId,
+            role: "assistant",
+            content: finalText || (outcome === "stopped" ? "" : "已完成。"),
+            created_at: new Date().toISOString(),
+            streaming: false,
+            outcome: outcome === "stopped" ? "stopped" : undefined,
+          };
+          return {
+            ...current,
+            messages: hasReply
+              ? updated.map((m) => (m.id === replyId ? { ...finalRow, content: finalText || m.content || finalRow.content, created_at: m.created_at ?? finalRow.created_at } : m))
+              : [...updated, finalRow],
+          };
+        });
+      },
+      onStreamEnd: (seenFinal) => {
+        steersRef.current.delete(cancel);
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          return {
+            ...current,
+            messages: current.messages.map((m) => {
+              if (m.id === replyId && m.streaming) return { ...m, streaming: false };
+              if (m.id === steerId && !seenFinal && !current.messages.some((r) => r.id === replyId)) {
+                return { ...m, steerState: "disconnected" };
+              }
+              return m;
+            }),
+          };
+        });
+      },
+      onError: (error) => {
+        steersRef.current.delete(cancel);
+        const stillReplying = liveRef.current.replying;
+        const refused = isSteerRefused(error);
+        const nextInput = refused
+          ? prioritizeSteerFallback(rollback, stagedRef.current, draftRef.current, stillReplying)
+          : restoreSteerInput(rollback, stagedRef.current, draftRef.current, stillReplying);
+        setStaged(nextInput.staged);
+        setDraft(nextInput.draft);
+        setLive((current) => (current.taskId !== taskId ? current : {
+          ...current,
+          canSteer: refused ? false : current.canSteer,
+          notice: refused ? steerFallbackNotice(isExplicitEnglish() ? "en" : "zh") : sendFailure(error),
+          messages: current.messages.filter((m) => m.id !== steerId && m.id !== replyId),
+        }));
+      },
+    });
+    steersRef.current.add(cancel);
+  };
+
   const stop = () => {
     const turn = gen.current;
     const current = liveRef.current;
@@ -1179,6 +1314,9 @@ export function useWorkTaskConversation({
     onStop: () => { stop(); },
     notice: view.notice || undefined,
     canStop: view.replying && !!stopId && !view.stopping,
+    canSteer: view.replying && view.canSteer,
+    onSteer: steer,
+    onSteerUnavailable: steerUnavailable,
     earlier: view.earlier,
     earlierError: view.earlierError,
     onLoadEarlier: loadEarlier,

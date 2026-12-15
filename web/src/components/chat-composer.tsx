@@ -11,7 +11,8 @@ import { VoiceDictationButton } from "@/components/voice-dictation-button";
 import { WorkAccountSwitcher } from "@/components/work-account-switcher";
 import type { ChatAttachmentInput } from "@/lib/api";
 import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, steerShortcutLabel, type ComposerState } from "@/lib/composer";
-import type { SteerRollback } from "@/lib/steer";
+import { useWorkLocale } from "@/lib/i18n";
+import { prioritizeFront, steerFallbackNotice, type SteerRollback } from "@/lib/steer";
 import { formatBytes } from "@/lib/utils";
 
 const MAX_ATTACHMENTS = 6;
@@ -47,6 +48,8 @@ export interface ComposerCopy {
   stoppableSteer?: (shortcut: string) => string;
   steer?: (shortcut: string) => string;
   steerButton?: string;
+  prioritize?: (shortcut: string) => string;
+  prioritizeButton?: string;
 }
 
 export interface ChatComposerProps {
@@ -61,10 +64,12 @@ export interface ChatComposerProps {
   stopRefusal?: string;
   /** Whether the running turn accepts mid-turn steer (`delivery: "steer"`). Only meaningful when `onSteer` is supplied. */
   canSteer?: boolean;
-  /** Supplied only on Manager composers; omitted on Planner/task/draft composers so Ctrl/Cmd+Enter stays untouched. */
+  /** Supplied on composers that support mid-turn steer or priority-front queue fallback. */
   onSteer?: (text: string, rollback: SteerRollback) => void;
-  /** Called when the user triggers Ctrl/Cmd+Enter while replying and `canSteer` is false. */
+  /** Called when the user triggers Ctrl/Cmd+Enter or clicks the fallback action while replying and `canSteer` is false. */
   onSteerUnavailable?: () => void;
+  /** Enable inline priority-front queue fallback action when `replying` and `canSteer` is false. */
+  steerFallback?: boolean;
   onSend: (text: string, attachments?: ChatAttachmentInput[]) => void;
   onStop: () => void;
   notice?: string;
@@ -94,7 +99,7 @@ const IDLE_PLACEHOLDER = "Type a message... (Shift+Enter for a new line)";
 const REPLYING_PLACEHOLDER = "Replying… Enter queues";
 const REPLYING_STOPPABLE_PLACEHOLDER = "Replying… Enter queues, Esc stops";
 const FULL_NOTICE = "Queue is full";
-const DEFAULT_COPY: ComposerCopy = {
+const EN_DEFAULT_COPY: ComposerCopy = {
   idle: IDLE_PLACEHOLDER, replying: REPLYING_PLACEHOLDER, stoppable: REPLYING_STOPPABLE_PLACEHOLDER,
   full: FULL_NOTICE, queued: "Queued · sent when the reply ends", edit: "Edit", remove: "Remove queued message",
   message: "Message", stop: "Stop the reply (Esc)", stopReason: "Stop the reply", queue: "Queue message", queueButton: "Queue", send: "Send",
@@ -102,16 +107,43 @@ const DEFAULT_COPY: ComposerCopy = {
   stoppableSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now, Esc stops`,
   steer: (shortcut) => `Merge now (${shortcut})`,
   steerButton: "Merge now",
+  prioritize: (shortcut) => `Prioritize next (${shortcut})`,
+  prioritizeButton: "Prioritize next",
+};
+const ZH_DEFAULT_COPY: ComposerCopy = {
+  idle: "输入消息…（Shift+Enter 换行）",
+  replying: "正在回复… 按 Enter 加入队列",
+  stoppable: "正在回复… 按 Enter 加入队列，Esc 停止",
+  full: "队列已满",
+  queued: "已排队 · 回复结束后发送",
+  edit: "编辑",
+  remove: "移除排队消息",
+  message: "消息",
+  stop: "停止回复（Esc）",
+  stopReason: "停止回复",
+  queue: "加入队列",
+  queueButton: "加入队列",
+  send: "发送",
+  replyingSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入`,
+  stoppableSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入，Esc 停止`,
+  steer: (shortcut) => `立即并入（${shortcut}）`,
+  steerButton: "立即并入",
+  prioritize: (shortcut) => `优先插队（${shortcut}）`,
+  prioritizeButton: "优先插队",
 };
 
 export function ChatComposer(props: ChatComposerProps) {
   const {
     draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
-    canSteer, onSteer, onSteerUnavailable, onSend, onStop, notice, disabled, controls,
+    canSteer, onSteer, onSteerUnavailable, steerFallback = false, onSend, onStop, notice, disabled, controls,
     attachmentsEnabled = false, voiceDictationEnabled = false, autocompleteMode, mentions = [], footerLeft,
     sessionKey, providerId, runtimeType,
   } = props;
-  const copy = props.copy ?? DEFAULT_COPY;
+  const { locale: workLocale, explicitLocale } = useWorkLocale();
+  const copyLocale = explicitLocale ?? (props.copy ? workLocale : "en");
+  const defaultCopy = copyLocale === "zh" ? ZH_DEFAULT_COPY : EN_DEFAULT_COPY;
+  const copy = props.copy ?? defaultCopy;
+  const ctx = (zh: string, en: string) => (copyLocale === "zh" ? zh : en);
   const submitVariant = controls === "neutral" ? "outline" as const : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -120,10 +152,15 @@ export function ChatComposer(props: ChatComposerProps) {
   const caretAtEnd = useRef(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attachmentNotice, setAttachmentNotice] = useState("");
+  const [fallbackNotice, setFallbackNotice] = useState("");
   const [dragging, setDragging] = useState(false);
   const [caret, setCaret] = useState(draft.length);
   const [dismissedForDraft, setDismissedForDraft] = useState<string | null>(null);
   const [suggestionIndex, setSuggestionIndex] = useState(0);
+
+  useEffect(() => {
+    if (!replying && fallbackNotice) setFallbackNotice("");
+  }, [replying, fallbackNotice]);
 
   // A draft changed from outside (a failed send handing its text back) ends history browsing,
   // so a later Esc cannot restore the saved draft over it.
@@ -154,11 +191,11 @@ export function ChatComposer(props: ChatComposerProps) {
 
     for (const file of files) {
       if (attachments.length + next.length >= MAX_ATTACHMENTS) {
-        setAttachmentNotice(`单条消息最多附加 ${MAX_ATTACHMENTS} 个文件。`);
+        setAttachmentNotice(ctx(`单条消息最多附加 ${MAX_ATTACHMENTS} 个文件。`, `At most ${MAX_ATTACHMENTS} files per message.`));
         break;
       }
       if (runningBytes + file.size > MAX_TOTAL_BYTES) {
-        setAttachmentNotice(`附件总大小不能超过 ${formatBytes(MAX_TOTAL_BYTES)}。`);
+        setAttachmentNotice(ctx(`附件总大小不能超过 ${formatBytes(MAX_TOTAL_BYTES)}。`, `Total attachment size cannot exceed ${formatBytes(MAX_TOTAL_BYTES)}.`));
         continue;
       }
       try {
@@ -175,7 +212,7 @@ export function ChatComposer(props: ChatComposerProps) {
           previewUrl: mime.startsWith("image/") ? `data:${mime};base64,${b64}` : null,
         });
       } catch {
-        setAttachmentNotice(`无法读取附件：${file.name || "未命名文件"}`);
+        setAttachmentNotice(ctx(`无法读取附件：${file.name || "未命名文件"}`, `Could not read attachment: ${file.name || "unnamed file"}`));
       }
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
@@ -252,6 +289,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const hasSteer = !!onSteer;
   const steerReady = replying && hasSteer && !!canSteer;
+  const steerFallbackReady = replying && hasSteer && !canSteer && steerFallback;
   const shortcut = steerShortcutLabel();
   const steerNow = (text: string) => {
     if (!onSteer || !text) return;
@@ -259,10 +297,26 @@ export function ChatComposer(props: ChatComposerProps) {
     onStaged([]);
     onDraft("");
     browsingRef.current = null;
+    setFallbackNotice("");
     onSteer(text, rollback);
+  };
+  const triggerSteerUnavailable = () => {
+    if (onSteerUnavailable) {
+      onSteerUnavailable();
+      return;
+    }
+    if (steerFallback) {
+      if (draft.trim()) {
+        onStaged(prioritizeFront(staged, draft));
+        onDraft("");
+        browsingRef.current = null;
+      }
+      setFallbackNotice(steerFallbackNotice(copyLocale));
+    }
   };
 
   const dispatchSend = (text: string) => {
+    setFallbackNotice("");
     if (attachments.length > 0) {
       const payload: ChatAttachmentInput[] = attachments.map((item) => ({
         filename: item.filename,
@@ -270,7 +324,7 @@ export function ChatComposer(props: ChatComposerProps) {
       }));
       setAttachments([]);
       setAttachmentNotice("");
-      onSend(text || "请查看附件", payload);
+      onSend(text || ctx("请查看附件", "Please see the attached file(s)."), payload);
       return;
     }
     onSend(text);
@@ -305,7 +359,7 @@ export function ChatComposer(props: ChatComposerProps) {
       e.preventDefault();
       onStaged([]);
       browsingRef.current = null;
-      dispatchSend("请查看附件");
+      dispatchSend(ctx("请查看附件", "Please see the attached file(s)."));
       return;
     }
 
@@ -344,7 +398,7 @@ export function ChatComposer(props: ChatComposerProps) {
         steerNow(action.text);
         break;
       case "steer_unavailable":
-        onSteerUnavailable?.();
+        triggerSteerUnavailable();
         break;
       case "stage":
         stage(action.text);
@@ -377,13 +431,13 @@ export function ChatComposer(props: ChatComposerProps) {
   const canSubmitIdle = hasDraft || attachments.length > 0;
   const steerText = joinStaged([...staged, draft]);
   const full = replying && hasDraft && staged.length >= STAGED_MAX;
-  const shownNotice = attachmentNotice || notice || (full ? copy.full : undefined);
+  const shownNotice = attachmentNotice || notice || fallbackNotice || (full ? copy.full : undefined);
   const placeholder = !replying
     ? copy.idle
     : steerReady
       ? (canStop
-          ? (copy.stoppableSteer ?? DEFAULT_COPY.stoppableSteer!)(shortcut)
-          : (copy.replyingSteer ?? DEFAULT_COPY.replyingSteer!)(shortcut))
+          ? (copy.stoppableSteer ?? defaultCopy.stoppableSteer!)(shortcut)
+          : (copy.replyingSteer ?? defaultCopy.replyingSteer!)(shortcut))
       : (canStop ? copy.stoppable : copy.replying);
 
   const submit = () => {
@@ -437,7 +491,7 @@ export function ChatComposer(props: ChatComposerProps) {
       )}
 
       {attachments.length > 0 && (
-        <div aria-label="待发送附件" className="flex flex-wrap gap-2">
+        <div aria-label={ctx("待发送附件", "Pending attachments")} className="flex flex-wrap gap-2">
           {attachments.map((item) => (
             <div
               key={item.id}
@@ -454,7 +508,7 @@ export function ChatComposer(props: ChatComposerProps) {
               </div>
               <button
                 type="button"
-                aria-label={`移除附件 ${item.filename}`}
+                aria-label={ctx(`移除附件 ${item.filename}`, `Remove attachment ${item.filename}`)}
                 onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== item.id))}
                 className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
               >
@@ -518,8 +572,8 @@ export function ChatComposer(props: ChatComposerProps) {
                 <button
                   type="button"
                   disabled={disabled || replying}
-                  aria-label="添加附件"
-                  title="添加图片或文件（也支持 ⌘V 粘贴截图或拖放）"
+                  aria-label={ctx("添加附件", "Add attachment")}
+                  title={ctx("添加图片或文件（也支持 ⌘V 粘贴截图或拖放）", "Add images or files (also supports paste or drag-and-drop)")}
                   onClick={() => fileInputRef.current?.click()}
                   className="flex h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
                 >
@@ -574,11 +628,25 @@ export function ChatComposer(props: ChatComposerProps) {
                     variant="outline"
                     size="sm"
                     className="h-8 min-w-11 pointer-coarse:h-11 shrink-0 rounded-full px-3 text-xs"
-                    aria-label={(copy.steer ?? DEFAULT_COPY.steer!)(shortcut)}
+                    aria-label={(copy.steer ?? defaultCopy.steer!)(shortcut)}
                     disabled={disabled || steerText === ""}
                     onClick={() => steerNow(steerText)}
                   >
-                    {copy.steerButton ?? DEFAULT_COPY.steerButton}
+                    {copy.steerButton ?? defaultCopy.steerButton}
+                  </Button>
+                )}
+                {steerFallbackReady && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-steer-fallback-button=""
+                    className="h-8 min-w-11 pointer-coarse:h-11 shrink-0 rounded-full px-3 text-xs"
+                    aria-label={(copy.prioritize ?? defaultCopy.prioritize!)(shortcut)}
+                    disabled={disabled || !hasDraft}
+                    onClick={triggerSteerUnavailable}
+                  >
+                    {copy.prioritizeButton ?? defaultCopy.prioritizeButton}
                   </Button>
                 )}
               </>

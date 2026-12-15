@@ -5,8 +5,18 @@ import {
   stopChatReply, watchChat, type ChatAttachmentInput, type ChatTurn, type DbChatMessage,
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack, turnAnswers } from "@/lib/composer";
+import { isExplicitEnglish } from "@/lib/i18n";
 import { randomId } from "@/lib/ids";
-import { isMidTurnInputOff, restoreSteerInput, startSteer, type SteerRollback } from "@/lib/steer";
+import {
+  isMidTurnInputOff,
+  isSteerRefused,
+  prioritizeFront,
+  prioritizeSteerFallback,
+  restoreSteerInput,
+  startSteer,
+  steerFallbackNotice,
+  type SteerRollback,
+} from "@/lib/steer";
 import { useWorkConversationState } from "@/lib/use-work-conversation-state";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { V1Error } from "@/lib/v1";
@@ -17,8 +27,6 @@ const PAGE_LIMIT = 200;
 const STOP_DISABLED = "停止回复未开启（设置 → 对话）。";
 const OTHER_MESSAGE = "管家正在回答另一条消息，本条尚未开始。";
 const CANNOT_INTERRUPT = "此运行时无法中断回复。";
-const STEER_OFF = "中途并入未启用";
-const STEER_UNSUPPORTED = "当前运行时不支持中途并入";
 const FOREIGN = "保存的对话属于另一位管家，已新建对话。";
 const ARCHIVED_NOTICE = "该会话已归档，请先恢复会话后再发送消息。";
 
@@ -331,14 +339,15 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
     };
     const steerUnavailable = () => {
       if (!fresh() || !thread.owned) return;
-      const id = runningId();
-      const unsupported = managerId !== "manager" || (!!id && !!thread.turnCap?.ids.includes(id) && !thread.turnCap.canInterrupt);
-      thread.notice = unsupported ? STEER_UNSUPPORTED : STEER_OFF;
+      if (thread.draft.trim()) {
+        setStaged(prioritizeFront(thread.staged, thread.draft));
+        setDraft("");
+      }
+      thread.notice = steerFallbackNotice(isExplicitEnglish() ? "en" : "zh");
       publish();
     };
     const steer = (text: string, rollback: SteerRollback) => {
       if (!fresh() || !thread.owned || !text.trim()) return;
-      if (managerId !== "manager") { steerUnavailable(); return; }
       thread.notice = "";
       const steerId = randomId();
       const replyId = `${steerId}:reply`;
@@ -354,9 +363,10 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
           ? thread.messages.map(message => message.id === replyId ? update(message) : message)
           : [...thread.messages, update(undefined)];
       };
+      const target = managerId === "manager" ? { kind: "manager" as const } : { kind: "manager" as const, id: managerId };
       let cancel!: () => void;
       cancel = startSteer({
-        target: { kind: "manager" },
+        target,
         threadId: sid,
         messageId: steerId,
         text,
@@ -398,13 +408,19 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
         onError: error => {
           steers.delete(cancel);
           thread.messages = thread.messages.filter(message => message.id !== steerId && message.id !== replyId);
-          const restored = restoreSteerInput(rollback, thread.staged, thread.draft, thread.sending || thread.serverTurn !== null);
-          setStaged(restored.staged);
-          setDraft(restored.draft);
-          if (isMidTurnInputOff(error)) {
-            thread.notice = STEER_OFF;
-            if (thread.turnCap) thread.turnCap = { ...thread.turnCap, canSteer: false };
+          const stillReplying = thread.sending || thread.serverTurn !== null;
+          if (isSteerRefused(error)) {
+            const prioritized = prioritizeSteerFallback(rollback, thread.staged, thread.draft, stillReplying);
+            setStaged(prioritized.staged);
+            setDraft(prioritized.draft);
+            thread.notice = steerFallbackNotice(isExplicitEnglish() ? "en" : "zh");
+            if (isMidTurnInputOff(error) && thread.turnCap) {
+              thread.turnCap = { ...thread.turnCap, canSteer: false };
+            }
           } else {
+            const restored = restoreSteerInput(rollback, thread.staged, thread.draft, stillReplying);
+            setStaged(restored.staged);
+            setDraft(restored.draft);
             thread.notice = isArchivedError(error) ? ARCHIVED_NOTICE
               : error instanceof TypeError || !(error instanceof Error) ? "连接失败，请检查服务器是否运行。" : error.message;
           }
@@ -538,7 +554,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
   const owner = active.current?.thread.managerId === managerId && active.current?.thread.sid === sid ? active.current : null;
   const runningId = shown.sending ? shown.ownId : shown.serverTurn?.at(-1) ?? null;
   const interruptible = !runningId || !shown.turnCap?.ids.includes(runningId) || shown.turnCap.canInterrupt;
-  const canSteer = managerId === "manager" && runningId !== null && !!shown.turnCap?.ids.includes(runningId) && shown.turnCap.canSteer;
+  const canSteer = runningId !== null && !!shown.turnCap?.ids.includes(runningId) && shown.turnCap.canSteer;
   return {
     identity: managerId === "manager" ? { kind: "manager", sessionId: sid } : { kind: "manager", managerId, sessionId: sid },
     messages: shown.owned ? shown.messages : [],

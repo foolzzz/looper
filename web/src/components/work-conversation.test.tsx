@@ -825,19 +825,38 @@ describe("work conversation", () => {
     expect(posts.find((post) => post.url.endsWith("/messages"))?.body).toEqual({ session_id: "planner-t1" });
   });
 
-  it("keeps Planner and task conversations free of steer hints, buttons, and Ctrl/Cmd+Enter handling", async () => {
+  it("enables steer and priority-front queue fallback on Planner and task conversations", async () => {
     await show(<TaskPane taskId="t1" />);
     await say("turn 1");
-    expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列");
-    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入")).toBeUndefined();
-    type("draft");
+
+    // First queue a normal message via Enter.
+    await say("normal queued");
+    expect(container.textContent).toContain("normal queued");
+
+    // While canSteer is false, Ctrl+Enter prioritizes the new draft at index 0 ahead of queued messages with notice.
+    type("urgent planner note");
     const ev = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
     act(() => { input().dispatchEvent(ev); });
     await flush();
-    expect(ev.defaultPrevented).toBe(false);
+    expect(ev.defaultPrevented).toBe(true);
     expect(api.sendChat).toHaveBeenCalledTimes(1);
-    expect(input().value).toBe("draft");
+    expect(input().value).toBe("");
+    const queuedItems = [...container.querySelectorAll("ul li span")].map((el) => el.textContent);
+    expect(queuedItems).toEqual(["urgent planner note", "normal queued"]);
+    expect(container.textContent).toContain("当前运行时不支持中途插入，已置顶排队将在本轮结束后优先发送");
 
+    // When backend announces can_steer=true via turn.started, Planner supports live delivery=steer.
+    await fire("turn.started", { can_stop: false, can_steer: true });
+    const mergeBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入") as HTMLButtonElement;
+    expect(mergeBtn).toBeTruthy();
+    type("live planner steer");
+    act(() => mergeBtn.click());
+    await flush();
+    expect(api.sendChat).toHaveBeenCalledTimes(2);
+    expect(api.sendChat.mock.calls[1][3]).toEqual({ kind: "planner", task_id: "t1" });
+    expect(api.sendChat.mock.calls[1][4]).toMatchObject({ delivery: "steer" });
+
+    // TaskWorkConversation / task identity also passes canSteer & onSteer through to ChatComposer.
     const onSteer = vi.fn();
     await remount(
       <WorkConversation
@@ -848,19 +867,40 @@ describe("work conversation", () => {
         replying
         canSteer
         onSteer={onSteer}
-        draft="task draft"
+        draft="task steer draft"
         onDraft={() => {}}
         staged={[]}
         onStaged={() => {}}
         onSend={() => {}}
       />,
     );
-    expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列");
-    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入")).toBeUndefined();
+    expect(input().placeholder).toMatch(/Enter 排队，(Ctrl|⌘)\+Enter 立即并入/);
+    expect([...container.querySelectorAll("button")].find((b) => b.textContent === "立即并入")).toBeTruthy();
     const taskEv = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
     act(() => { input().dispatchEvent(taskEv); });
-    expect(taskEv.defaultPrevented).toBe(false);
-    expect(onSteer).not.toHaveBeenCalled();
+    expect(taskEv.defaultPrevented).toBe(true);
+    expect(onSteer).toHaveBeenCalledWith("task steer draft", { staged: [], draft: "task steer draft" });
+
+    // English locale switches composer copy and fallback notice cleanly.
+    window.localStorage.setItem("looper.locale", "en");
+    await remount(
+      <WorkConversation
+        identity={{ kind: "task", taskId: "t1" }}
+        canSend
+        messages={[]}
+        history="empty"
+        replying
+        canSteer={false}
+        onSteer={vi.fn()}
+        draft="urgent en"
+        onDraft={() => {}}
+        staged={["later en"]}
+        onStaged={() => {}}
+        onSend={() => {}}
+      />,
+    );
+    expect(input().placeholder).toBe("Replying… Enter queues");
+    expect(container.querySelector("[data-steer-fallback-button]")?.textContent).toBe("Prioritize next");
   });
 });
 

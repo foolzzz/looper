@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
   AtSign,
@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  X,
 } from "lucide-react";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
@@ -27,12 +28,116 @@ import {
   type TaskFileReadResponse,
   type TaskFileTreeResponse,
 } from "@/lib/api";
+import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn, formatBytes } from "@/lib/utils";
 import { V1Error } from "@/lib/v1";
 import { isMissingOperation } from "@/lib/work";
 
 export const FILE_PATH_DRAG_MIME = "application/x-looper-file-path";
+export const WORK_FILE_TABS_LRU_KEY = "looper.work.file_tabs.lru.v1";
+export const WORK_FILE_TABS_LRU_MAX = 30;
+const MAX_OPEN_TABS_PER_CONTEXT = 24;
+
+export interface PersistedFileTabsState {
+  openTabs: string[];
+  activePath: string | null;
+}
+
+interface FileTabsLruEntry {
+  key: string;
+  state: PersistedFileTabsState;
+}
+
+function normalizeFileTabsContextKey(contextKey: string): string {
+  const trimmed = contextKey.trim();
+  if (!trimmed) return "";
+  if (/^(task|project|manager|workspace):/.test(trimmed)) return trimmed;
+  return `task:${trimmed}`;
+}
+
+function sanitizeFileTabsState(raw: unknown): PersistedFileTabsState {
+  if (!raw || typeof raw !== "object") return { openTabs: [], activePath: null };
+  const parsed = raw as { openTabs?: unknown; activePath?: unknown };
+  const openTabs: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(parsed.openTabs)) {
+    for (const item of parsed.openTabs) {
+      if (typeof item !== "string") continue;
+      const cleaned = item.trim();
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      openTabs.push(cleaned);
+      if (openTabs.length >= MAX_OPEN_TABS_PER_CONTEXT) break;
+    }
+  }
+  const activeCandidate = typeof parsed.activePath === "string" ? parsed.activePath.trim() : "";
+  const activePath = activeCandidate && openTabs.includes(activeCandidate)
+    ? activeCandidate
+    : (openTabs[0] ?? null);
+  return { openTabs, activePath };
+}
+
+function readFileTabsLru(): FileTabsLruEntry[] {
+  try {
+    const raw = window.localStorage.getItem(WORK_FILE_TABS_LRU_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: FileTabsLruEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { key?: unknown; state?: unknown };
+      if (typeof rec.key !== "string" || !rec.key.trim() || seen.has(rec.key)) continue;
+      seen.add(rec.key);
+      out.push({ key: rec.key, state: sanitizeFileTabsState(rec.state) });
+      if (out.length >= WORK_FILE_TABS_LRU_MAX) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeFileTabsLru(entries: FileTabsLruEntry[]): void {
+  try {
+    window.localStorage.setItem(
+      WORK_FILE_TABS_LRU_KEY,
+      JSON.stringify(entries.slice(0, WORK_FILE_TABS_LRU_MAX)),
+    );
+  } catch {
+    // Ignore storage failures in private browsing or restricted environments.
+  }
+}
+
+export function readOpenFileTabsState(contextKey: string): PersistedFileTabsState {
+  const key = normalizeFileTabsContextKey(contextKey);
+  if (!key) return { openTabs: [], activePath: null };
+  const hit = readFileTabsLru().find((entry) => entry.key === key);
+  return hit ? { openTabs: [...hit.state.openTabs], activePath: hit.state.activePath } : { openTabs: [], activePath: null };
+}
+
+export function writeOpenFileTabsState(
+  contextKey: string,
+  state: PersistedFileTabsState,
+): PersistedFileTabsState {
+  const key = normalizeFileTabsContextKey(contextKey);
+  const next = sanitizeFileTabsState(state);
+  if (!key) return next;
+  const rest = readFileTabsLru().filter((entry) => entry.key !== key);
+  writeFileTabsLru([{ key, state: next }, ...rest]);
+  return next;
+}
+
+export function listPersistedFileTabContexts(): string[] {
+  return readFileTabsLru().map((entry) => entry.key);
+}
+
+function basenameOf(filePath: string): string {
+  const parts = filePath.split("/");
+  return parts[parts.length - 1] || filePath;
+}
 
 export interface FileTreeNode {
   name: string;
@@ -131,18 +236,26 @@ function fileIcon(path: string) {
 
 export function WorkFileExplorer({
   taskId,
+  contextKey,
   onReferencePath,
 }: {
   taskId: string;
+  contextKey?: string;
   onReferencePath?: (refText: string) => void;
 }) {
+  const { tx } = useWorkLocale();
+  const resolvedContextKey = normalizeFileTabsContextKey(contextKey ?? `task:${taskId}`);
+  const initialTabs = useMemo(() => readOpenFileTabsState(resolvedContextKey), [resolvedContextKey]);
+
   const [treeData, setTreeData] = useState<TaskFileTreeResponse | null>(null);
   const [treeLoading, setTreeLoading] = useState(true);
   const [treeError, setTreeError] = useState("");
   const [revision, setRevision] = useState(0);
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [selectedPath, setSelectedPath] = useState<string>("");
+  const [openTabs, setOpenTabs] = useState<string[]>(() => initialTabs.openTabs);
+  const [selectedPath, setSelectedPath] = useState<string>(() => initialTabs.activePath ?? "");
+  const [restoredPendingValidation, setRestoredPendingValidation] = useState<boolean>(() => initialTabs.openTabs.length > 0);
   const [fileData, setFileData] = useState<TaskFileReadResponse | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState("");
@@ -155,8 +268,15 @@ export function WorkFileExplorer({
   const [saveNotice, setSaveNotice] = useState("");
   const [conflictInfo, setConflictInfo] = useState<{ message: string; currentSha256?: string } | null>(null);
 
+  const prevContextRef = useRef(resolvedContextKey);
   useEffect(() => {
-    setSelectedPath("");
+    if (prevContextRef.current === resolvedContextKey) return;
+    prevContextRef.current = resolvedContextKey;
+    const restored = readOpenFileTabsState(resolvedContextKey);
+    setOpenTabs(restored.openTabs);
+    setSelectedPath(restored.activePath ?? "");
+    setRestoredPendingValidation(restored.openTabs.length > 0);
+    setTreeData(null);
     setFileData(null);
     setFileError("");
     setFilter("");
@@ -166,7 +286,44 @@ export function WorkFileExplorer({
     setSaveError("");
     setSaveNotice("");
     setConflictInfo(null);
-  }, [taskId]);
+  }, [resolvedContextKey]);
+
+  const persistTabs = useCallback((nextTabs: string[], nextActive: string | null) => {
+    setOpenTabs(nextTabs);
+    setSelectedPath(nextActive ?? "");
+    setRestoredPendingValidation(false);
+    writeOpenFileTabsState(resolvedContextKey, { openTabs: nextTabs, activePath: nextActive });
+  }, [resolvedContextKey]);
+
+  const openFileTab = useCallback((filePath: string) => {
+    setOpenTabs((prev) => {
+      const nextTabs = prev.includes(filePath)
+        ? prev
+        : [...prev, filePath].slice(-MAX_OPEN_TABS_PER_CONTEXT);
+      writeOpenFileTabsState(resolvedContextKey, { openTabs: nextTabs, activePath: filePath });
+      return nextTabs;
+    });
+    setSelectedPath(filePath);
+    setRestoredPendingValidation(false);
+  }, [resolvedContextKey]);
+
+  const closeFileTab = useCallback((filePath: string) => {
+    setOpenTabs((prev) => {
+      const index = prev.indexOf(filePath);
+      if (index < 0) return prev;
+      const nextTabs = prev.filter((item) => item !== filePath);
+      let nextActive: string | null = selectedPath || null;
+      if (selectedPath === filePath) {
+        nextActive = nextTabs[index - 1] ?? nextTabs[index] ?? null;
+      } else if (nextActive && !nextTabs.includes(nextActive)) {
+        nextActive = nextTabs[0] ?? null;
+      }
+      setSelectedPath(nextActive ?? "");
+      setRestoredPendingValidation(false);
+      writeOpenFileTabsState(resolvedContextKey, { openTabs: nextTabs, activePath: nextActive });
+      return nextTabs;
+    });
+  }, [resolvedContextKey, selectedPath]);
 
   useEffect(() => {
     setEditing(false);
@@ -190,19 +347,42 @@ export function WorkFileExplorer({
         if (!live || ctrl.signal.aborted) return;
         setTreeError(
           isMissingOperation(err)
-            ? "当前服务器版本暂不支持工作区文件浏览（tasks.files_list）。"
+            ? tx(
+                "当前服务器版本暂不支持工作区文件浏览（tasks.files_list）。",
+                "This server version does not support workspace file browsing (tasks.files_list).",
+              )
             : errorText(err),
         );
         setTreeLoading(false);
       });
     return () => { live = false; ctrl.abort(); };
-  }, [taskId, revision]);
+  }, [taskId, revision, tx]);
+
+  // Prune stale persisted tabs when a non-truncated tree loads so deleted files never trigger bogus reads.
+  useEffect(() => {
+    if (!restoredPendingValidation) return;
+    if (!treeData) return;
+    if (treeData.kind === "ok" && !treeData.truncated) {
+      const validFiles = new Set(treeData.entries.filter((e) => e.kind === "file").map((e) => e.path));
+      const filteredTabs = openTabs.filter((tab) => validFiles.has(tab));
+      const nextActive = selectedPath && filteredTabs.includes(selectedPath)
+        ? selectedPath
+        : (filteredTabs[0] ?? null);
+      if (filteredTabs.length !== openTabs.length || (nextActive ?? "") !== selectedPath) {
+        persistTabs(filteredTabs, nextActive);
+        return;
+      }
+    }
+    setRestoredPendingValidation(false);
+  }, [openTabs, persistTabs, restoredPendingValidation, selectedPath, treeData]);
 
   useEffect(() => {
-    if (!selectedPath) {
-      setFileData(null);
-      setFileError("");
-      setFileLoading(false);
+    if (!selectedPath || restoredPendingValidation) {
+      if (!selectedPath) {
+        setFileData(null);
+        setFileError("");
+        setFileLoading(false);
+      }
       return;
     }
     const ctrl = new AbortController();
@@ -224,13 +404,16 @@ export function WorkFileExplorer({
         if (!live || ctrl.signal.aborted) return;
         setFileError(
           isMissingOperation(err)
-            ? "当前服务器版本暂不支持文件预览（tasks.file_read）。"
+            ? tx(
+                "当前服务器版本暂不支持文件预览（tasks.file_read）。",
+                "This server version does not support file preview (tasks.file_read).",
+              )
             : errorText(err),
         );
         setFileLoading(false);
       });
     return () => { live = false; ctrl.abort(); };
-  }, [taskId, selectedPath, revision, fileRevision]);
+  }, [taskId, selectedPath, revision, fileRevision, restoredPendingValidation, tx]);
 
   const tree = useMemo(
     () => buildFileTree(treeData?.kind === "ok" ? treeData.entries : []),
@@ -273,7 +456,7 @@ export function WorkFileExplorer({
                 type="button"
                 draggable={!isDir}
                 onDragStart={!isDir ? (e) => handleDragStart(e, node.path) : undefined}
-                onClick={() => (isDir ? toggleDir(node.path) : setSelectedPath(node.path))}
+                onClick={() => (isDir ? toggleDir(node.path) : openFileTab(node.path))}
                 title={node.path}
                 className="flex min-w-0 flex-1 items-center gap-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
@@ -290,8 +473,8 @@ export function WorkFileExplorer({
               {!isDir && onReferencePath && (
                 <button
                   type="button"
-                  aria-label={`引用 @${node.path}`}
-                  title={`引用到对话 (@${node.path})`}
+                  aria-label={tx(`引用 @${node.path}`, `Reference @${node.path}`)}
+                  title={tx(`引用到对话 (@${node.path})`, `Reference in chat (@${node.path})`)}
                   onClick={() => onReferencePath(`@${node.path}`)}
                   className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-primary/15 hover:text-primary focus-visible:opacity-100 group-hover:opacity-100"
                 >
@@ -333,11 +516,7 @@ export function WorkFileExplorer({
     if (!canEdit || !fileData) return;
     setEditing((prev) => {
       const next = !prev;
-      if (next) {
-        setDraftContent(fileData.content);
-      } else {
-        setDraftContent(fileData.content);
-      }
+      setDraftContent(fileData.content);
       setSaveError("");
       setSaveNotice("");
       setConflictInfo(null);
@@ -356,24 +535,24 @@ export function WorkFileExplorer({
       setFileData((prev) => (prev && prev.path === fileData.path
         ? { ...prev, content: draftContent, sha256: res.sha256, size: res.bytes_written }
         : prev));
-      setSaveNotice("已保存");
+      setSaveNotice(tx("已保存", "Saved"));
     } catch (err: unknown) {
       if (err instanceof V1Error && (err.status === 409 || err.code === "conflict")) {
         setConflictInfo({
-          message: err.message || "文件已被并发修改，请重新加载最新版本后再保存。",
+          message: err.message || tx("文件已被并发修改，请重新加载最新版本后再保存。", "File changed concurrently; reload the latest version before saving."),
           currentSha256: err.details?.state,
         });
       } else {
         setSaveError(
           isMissingOperation(err)
-            ? "当前服务器版本暂不支持文件保存（tasks.file_write）。"
+            ? tx("当前服务器版本暂不支持文件保存（tasks.file_write）。", "This server version does not support file saving (tasks.file_write).")
             : errorText(err),
         );
       }
     } finally {
       setSaving(false);
     }
-  }, [canEdit, fileData, saving, isDirty, taskId, draftContent]);
+  }, [canEdit, fileData, saving, isDirty, taskId, draftContent, tx]);
 
   const handleReloadLatest = useCallback(() => {
     setConflictInfo(null);
@@ -390,7 +569,7 @@ export function WorkFileExplorer({
   }, [handleSave]);
 
   return (
-    <section aria-label="工作区文件与产物" className="flex h-full min-h-0 flex-1 flex-col">
+    <section aria-label={tx("工作区文件与产物", "Workspace files & artifacts")} className="flex h-full min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-muted/20 px-3 py-2 text-xs">
         <div className="relative min-w-[10rem] flex-1">
           <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -398,14 +577,14 @@ export function WorkFileExplorer({
             type="search"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="过滤文件路径…"
-            aria-label="过滤文件"
+            placeholder={tx("过滤文件路径…", "Filter file paths…")}
+            aria-label={tx("过滤文件", "Filter files")}
             className="h-7 w-full rounded-md border border-input bg-background pl-7 pr-2 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-1 focus:ring-ring"
           />
         </div>
         <div className="flex items-center gap-1.5">
           {treeData?.truncated && (
-            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-500">已达上限</span>
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-500">{tx("已达上限", "Truncated")}</span>
           )}
           <Button
             type="button"
@@ -416,31 +595,36 @@ export function WorkFileExplorer({
             className="h-7 px-2 text-xs"
           >
             <RefreshCw className={cn("mr-1 h-3 w-3", treeLoading && "animate-spin")} aria-hidden="true" />
-            刷新
+            {tx("刷新", "Refresh")}
           </Button>
         </div>
       </div>
 
       {treeLoading && !treeData ? (
-        <p role="status" className="p-4 text-sm text-muted-foreground">正在加载工作区文件树…</p>
+        <p role="status" className="p-4 text-sm text-muted-foreground">{tx("正在加载工作区文件树…", "Loading workspace file tree…")}</p>
       ) : treeError ? (
         <div role="alert" className="space-y-2 p-4 text-sm text-destructive">
           <p>{treeError}</p>
-          <Button type="button" variant="outline" size="sm" onClick={() => setRevision((n) => n + 1)}>重试</Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => setRevision((n) => n + 1)}>{tx("重试", "Retry")}</Button>
         </div>
       ) : treeData?.kind === "unavailable" ? (
         <p role="status" className="p-4 text-sm text-muted-foreground">
-          工作区文件暂不可用（{treeData.reason ?? "unavailable"}）。
+          {tx(
+            `工作区文件暂不可用（${treeData.reason ?? "unavailable"}）。`,
+            `Workspace files are unavailable (${treeData.reason ?? "unavailable"}).`,
+          )}
         </p>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <aside
-            aria-label="文件目录树"
+            aria-label={tx("文件目录树", "File directory tree")}
             className="max-h-48 shrink-0 overflow-y-auto border-b border-border/80 bg-muted/15 p-2 md:max-h-none md:w-56 md:border-b-0 md:border-r"
           >
             {visibleTree.length === 0 ? (
               <p role="status" className="p-2 text-xs text-muted-foreground">
-                {filtering ? "没有匹配的文件。" : "工作区暂无文件。"}
+                {filtering
+                  ? tx("没有匹配的文件。", "No matching files.")
+                  : tx("工作区暂无文件。", "No files in workspace.")}
               </p>
             ) : (
               renderNodes(visibleTree)
@@ -448,10 +632,71 @@ export function WorkFileExplorer({
           </aside>
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {openTabs.length > 0 && (
+              <div
+                role="tablist"
+                aria-label={tx("已打开的文件标签", "Open file tabs")}
+                data-file-tab-strip=""
+                className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/80 bg-muted/25 px-1.5 pt-1 text-xs"
+              >
+                {openTabs.map((tabPath) => {
+                  const active = tabPath === selectedPath;
+                  const TabIcon = fileIcon(tabPath);
+                  const tabName = basenameOf(tabPath);
+                  return (
+                    <div
+                      key={tabPath}
+                      data-file-tab={tabPath}
+                      data-active={active ? "true" : "false"}
+                      onAuxClick={(event) => {
+                        if (event.button === 1) {
+                          event.preventDefault();
+                          closeFileTab(tabPath);
+                        }
+                      }}
+                      className={cn(
+                        "group flex max-w-[13rem] shrink-0 items-center gap-1 rounded-t-md border border-b-0 px-2 py-1 transition-colors",
+                        active
+                          ? "border-border/80 bg-background font-medium text-foreground"
+                          : "border-transparent bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        title={tabPath}
+                        onClick={() => openFileTab(tabPath)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <TabIcon className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                        <span className="truncate font-mono text-[11px]">{tabName}</span>
+                        {active && isDirty && (
+                          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={tx(`关闭标签 ${tabPath}`, `Close tab ${tabPath}`)}
+                        title={tx("关闭标签", "Close tab")}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          closeFileTab(tabPath);
+                        }}
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-75 transition-colors hover:bg-accent hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+                      >
+                        <X className="h-2.5 w-2.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
             {!selectedPath ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-1 p-6 text-center text-xs text-muted-foreground">
-                <p>从左侧选择一个文件进行预览</p>
-                <p>支持 Markdown、图片与代码预览，也可直接拖放文件或点击按钮引用到对话</p>
+                <p>{tx("从左侧选择一个文件进行预览", "Select a file from the left to preview")}</p>
+                <p>{tx("支持 Markdown、图片与代码预览，也可直接拖放文件或点击按钮引用到对话", "Supports Markdown, image and code preview; drag files or click to reference in chat")}</p>
               </div>
             ) : (
               <>
@@ -467,7 +712,7 @@ export function WorkFileExplorer({
                     )}
                     {fileData?.truncated && (
                       <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-500">
-                        仅展示前 256 KiB
+                        {tx("仅展示前 256 KiB", "Showing first 256 KiB")}
                       </span>
                     )}
                     {isDirty && (
@@ -475,7 +720,7 @@ export function WorkFileExplorer({
                         data-dirty-indicator=""
                         className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
                       >
-                        未保存
+                        {tx("未保存", "Unsaved")}
                       </span>
                     )}
                     {saveNotice && !isDirty && (
@@ -499,7 +744,7 @@ export function WorkFileExplorer({
                         className="h-7 gap-1 px-2 text-xs"
                       >
                         <Pencil className="h-3 w-3" aria-hidden="true" />
-                        <span>{editing ? "退出编辑" : "编辑"}</span>
+                        <span>{editing ? tx("退出编辑", "Exit edit") : tx("编辑", "Edit")}</span>
                       </Button>
                     )}
                     {canEdit && editing && (
@@ -512,7 +757,7 @@ export function WorkFileExplorer({
                         className="h-7 gap-1 px-2 text-xs"
                       >
                         <Save className="h-3 w-3" aria-hidden="true" />
-                        <span>{saving ? "保存中…" : "保存 (⌘S)"}</span>
+                        <span>{saving ? tx("保存中…", "Saving…") : tx("保存 (⌘S)", "Save (⌘S)")}</span>
                       </Button>
                     )}
                     {isMarkdown && !editing && (
@@ -526,12 +771,12 @@ export function WorkFileExplorer({
                         {rawMarkdown ? (
                           <>
                             <Eye className="h-3 w-3" aria-hidden="true" />
-                            <span>预览</span>
+                            <span>{tx("预览", "Preview")}</span>
                           </>
                         ) : (
                           <>
                             <Code2 className="h-3 w-3" aria-hidden="true" />
-                            <span>源码</span>
+                            <span>{tx("源码", "Source")}</span>
                           </>
                         )}
                       </Button>
@@ -545,7 +790,7 @@ export function WorkFileExplorer({
                         className="h-7 gap-1 px-2 text-xs"
                       >
                         <AtSign className="h-3 w-3" aria-hidden="true" />
-                        <span>引用到对话 (@path)</span>
+                        <span>{tx("引用到对话 (@path)", "Reference (@path)")}</span>
                       </Button>
                     )}
                   </div>
@@ -560,7 +805,10 @@ export function WorkFileExplorer({
                     <div className="flex min-w-0 items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       <span>
-                        保存冲突（409）：文件已被并发修改，未覆盖磁盘内容。
+                        {tx(
+                          "保存冲突（409）：文件已被并发修改，未覆盖磁盘内容。",
+                          "Save conflict (409): file changed concurrently; disk content was not overwritten.",
+                        )}
                       </span>
                     </div>
                     <Button
@@ -571,7 +819,7 @@ export function WorkFileExplorer({
                       className="h-6 gap-1 border-amber-500/40 px-2 text-[11px]"
                     >
                       <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                      <span>重新加载最新内容</span>
+                      <span>{tx("重新加载最新内容", "Reload latest")}</span>
                     </Button>
                   </div>
                 )}
@@ -584,22 +832,28 @@ export function WorkFileExplorer({
 
                 <div className="min-h-0 flex-1 overflow-auto p-3">
                   {fileLoading ? (
-                    <p role="status" className="text-xs text-muted-foreground">正在读取文件内容…</p>
+                    <p role="status" className="text-xs text-muted-foreground">{tx("正在读取文件内容…", "Reading file content…")}</p>
                   ) : fileError ? (
                     <p role="alert" className="text-xs text-destructive">{fileError}</p>
                   ) : fileData?.kind === "unavailable" ? (
                     <p role="status" className="text-xs text-muted-foreground">
-                      无法读取该文件（{fileData.reason ?? "unavailable"}）。
+                      {tx(
+                        `无法读取该文件（${fileData.reason ?? "unavailable"}）。`,
+                        `Unable to read this file (${fileData.reason ?? "unavailable"}).`,
+                      )}
                     </p>
                   ) : fileData?.binary ? (
                     <p role="status" className="text-xs text-muted-foreground">
-                      二进制文件（{formatBytes(fileData.size)}），不支持文本预览。
+                      {tx(
+                        `二进制文件（${formatBytes(fileData.size)}），不支持文本预览。`,
+                        `Binary file (${formatBytes(fileData.size)}); text preview is unavailable.`,
+                      )}
                     </p>
                   ) : isImage && fileData ? (
                     <div className="flex flex-col items-start gap-2">
                       {fileData.truncated && (
                         <p role="status" className="text-xs text-amber-500">
-                          图片超过 256 KiB 上限，可能无法完整渲染。
+                          {tx("图片超过 256 KiB 上限，可能无法完整渲染。", "Image exceeds 256 KiB limit and may be truncated.")}
                         </p>
                       )}
                       <img
@@ -610,7 +864,7 @@ export function WorkFileExplorer({
                     </div>
                   ) : editing && canEdit ? (
                     <textarea
-                      aria-label="编辑文件内容"
+                      aria-label={tx("编辑文件内容", "Edit file content")}
                       value={draftContent}
                       onChange={(e) => {
                         setDraftContent(e.target.value);

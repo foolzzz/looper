@@ -16,8 +16,17 @@ import {
   type UserGate,
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack, type SteerState } from "@/lib/composer";
+import { isExplicitEnglish, useWorkLocale, type Locale } from "@/lib/i18n";
 import { randomId } from "@/lib/ids";
-import type { SteerRollback } from "@/lib/steer";
+import {
+  isSteerRefused,
+  prioritizeFront,
+  prioritizeSteerFallback,
+  restoreSteerInput,
+  startSteer,
+  steerFallbackNotice,
+  type SteerRollback,
+} from "@/lib/steer";
 import { useReplyStream } from "@/lib/use-reply-stream";
 import { useWorkManagerConversation, type UseWorkManagerConversationOptions } from "@/lib/use-work-manager-conversation";
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
@@ -99,7 +108,35 @@ export const WORK_COMPOSER_COPY: ComposerCopy = {
   stoppableSteer: (shortcut) => `正在回复… Enter 排队，${shortcut} 立即并入，Esc 停止`,
   steer: (shortcut) => `立即并入（${shortcut}）`,
   steerButton: "立即并入",
+  prioritize: (shortcut) => `优先插队（${shortcut}）`,
+  prioritizeButton: "优先插队",
 };
+
+const WORK_COMPOSER_COPY_EN: ComposerCopy = {
+  idle: "Type a message… (Shift+Enter for a new line)",
+  replying: "Replying… Enter queues",
+  stoppable: "Replying… Enter queues, Esc stops",
+  full: "Queue is full",
+  queued: "Queued · sent when the reply ends",
+  edit: "Edit",
+  remove: "Remove queued message",
+  message: "Message",
+  stop: "Stop the reply (Esc)",
+  stopReason: "Stop the reply",
+  queue: "Queue message",
+  queueButton: "Queue",
+  send: "Send",
+  replyingSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now`,
+  stoppableSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now, Esc stops`,
+  steer: (shortcut) => `Merge now (${shortcut})`,
+  steerButton: "Merge now",
+  prioritize: (shortcut) => `Prioritize next (${shortcut})`,
+  prioritizeButton: "Prioritize next",
+};
+
+export function workComposerCopy(locale: Locale): ComposerCopy {
+  return locale === "en" ? WORK_COMPOSER_COPY_EN : WORK_COMPOSER_COPY;
+}
 
 const RECENT = "仅显示最近的对话";
 const EMPTY = "还没有对话";
@@ -277,12 +314,13 @@ export function WorkConversation(props: WorkConversationProps) {
     phase, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable,
   } = props;
+  const { locale, tx } = useWorkLocale();
   const ownerKey = identity.kind === "manager"
     ? `${identity.managerId && identity.managerId !== "manager" ? `manager:${identity.managerId}` : "manager"}:${identity.sessionId ?? ""}`
     : `${identity.kind}:${identity.taskId}`;
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
   const jump = useJumpToLatest(position.viewport);
-  if (missing) return <p role="status" data-identity={ownerKey}>{NOT_FOUND}</p>;
+  if (missing) return <p role="status" data-identity={ownerKey}>{tx(NOT_FOUND, "Task not found")}</p>;
 
   const folded = foldStream(messages, events ?? []);
   const shownPhase = phase || folded.phase;
@@ -354,10 +392,11 @@ export function WorkConversation(props: WorkConversationProps) {
           replying={replying ?? false}
           canStop={canStop ?? false}
           stopRefusal={stopRefusal}
+          canSteer={canSteer}
+          onSteer={onSteer ? (text, rollback) => { onSteer(text, rollback); position.afterSend(); } : undefined}
+          onSteerUnavailable={onSteerUnavailable}
+          steerFallback={Boolean(onSteer)}
           {...(identity.kind === "manager" ? {
-            canSteer,
-            onSteer: onSteer ? (text, rollback) => { onSteer(text, rollback); position.afterSend(); } : undefined,
-            onSteerUnavailable,
             attachmentsEnabled: true,
             autocompleteMode: "manager" as const,
             footerLeft: (
@@ -380,7 +419,7 @@ export function WorkConversation(props: WorkConversationProps) {
           notice={notice}
           disabled={!canSend}
           controls="neutral"
-          copy={WORK_COMPOSER_COPY}
+          copy={workComposerCopy(locale)}
         />
         </div>
       </div>
@@ -473,6 +512,7 @@ export function PlannerWorkConversation({
     phase: "",
     notice: "",
     replying: false,
+    canSteer: false,
   });
   if (live.taskId !== taskId) {
     setLive({
@@ -483,11 +523,12 @@ export function PlannerWorkConversation({
       phase: "",
       notice: "",
       replying: false,
+      canSteer: false,
     });
   }
   const liveRef = useRef(live);
   liveRef.current = live.taskId === taskId ? live : {
-    taskId, messages: cached?.messages ?? [], history: "loading" as const, historyError: "", phase: "", notice: "", replying: false,
+    taskId, messages: cached?.messages ?? [], history: "loading" as const, historyError: "", phase: "", notice: "", replying: false, canSteer: false,
   };
 
   const [availability, setAvailability] = useState({ canSend: false, reason: missing ? "" : CHECKING });
@@ -504,10 +545,15 @@ export function PlannerWorkConversation({
   const sendGen = useRef(0);
   const finalSeen = useRef(false);
   const sendRef = useRef<(text: string) => void>(() => {});
+  const steersRef = useRef<Set<() => void>>(new Set());
   const backgroundActive = detail?.group === "in_progress" || detail?.group === "needs_you";
   const taskStatus = detail?.status;
 
-  useEffect(() => () => { replyRef.current.cancel(); }, [taskId]);
+  useEffect(() => () => {
+    replyRef.current.cancel();
+    for (const cancel of [...steersRef.current]) cancel();
+    steersRef.current.clear();
+  }, [taskId]);
 
   useEffect(() => {
     if (missing) return;
@@ -591,6 +637,7 @@ export function PlannerWorkConversation({
       notice: "",
       phase: "",
       replying: true,
+      canSteer: false,
       messages: [
         ...current.messages,
         { id, role: "user", content: text, created_at },
@@ -607,7 +654,9 @@ export function PlannerWorkConversation({
       isCurrent: still,
       onEvent: (event) => {
         if (turn !== gen.current || taskRef.current !== taskId || !still.current()) return;
-        if (event.kind === "answer.delta") {
+        if (event.kind === "turn.started") {
+          setLive((current) => ({ ...current, canSteer: event.payload.can_steer === true }));
+        } else if (event.kind === "answer.delta") {
           const chunk = String(event.payload.text ?? "");
           setLive((current) => ({
             ...current,
@@ -625,6 +674,7 @@ export function PlannerWorkConversation({
             ...current,
             phase: "",
             replying: false,
+            canSteer: false,
             messages: current.messages.map((message) => message.id === assistantId ? {
               ...message,
               content: finalText || message.content || "已完成。",
@@ -646,6 +696,7 @@ export function PlannerWorkConversation({
         setLive((current) => ({
           ...current,
           replying: false,
+          canSteer: false,
           phase: "",
           notice: disconnected ? STREAM_LOST : current.notice,
           messages: current.messages.map((message) => message.id === assistantId ? { ...message, streaming: false } : message),
@@ -658,6 +709,7 @@ export function PlannerWorkConversation({
         setLive((current) => ({
           ...current,
           replying: false,
+          canSteer: false,
           phase: "",
           notice: sendFailure(error),
           messages: current.messages.filter((message) => message.id !== id && message.id !== assistantId),
@@ -667,6 +719,121 @@ export function PlannerWorkConversation({
     });
   };
   sendRef.current = send;
+
+  const steerUnavailable = () => {
+    if (!canSendRef.current || missing || taskRef.current !== taskId) return;
+    if (draftRef.current.trim()) {
+      setStaged(prioritizeFront(stagedRef.current, draftRef.current));
+      setDraft("");
+    }
+    const msg = steerFallbackNotice(isExplicitEnglish() ? "en" : "zh");
+    setLive((current) => (current.taskId === taskId ? { ...current, notice: msg } : current));
+  };
+
+  const steer = (text: string, rollback: SteerRollback) => {
+    if (!text.trim() || !canSendRef.current || missing || taskRef.current !== taskId) return;
+    const turn = gen.current;
+    const { threadId: sid, target } = taskConversationAddress(taskId);
+    const steerId = randomId();
+    const replyId = `${steerId}:reply`;
+    const createdAt = new Date().toISOString();
+    const isCurrent = () => turn === gen.current && taskRef.current === taskId;
+    setLive((current) => (current.taskId !== taskId ? current : {
+      ...current,
+      notice: "",
+      messages: [
+        ...current.messages,
+        { id: steerId, role: "user", content: text, created_at: createdAt, steerState: "merging" },
+      ],
+    }));
+    let cancel!: () => void;
+    cancel = startSteer({
+      target,
+      threadId: sid,
+      messageId: steerId,
+      text,
+      isCurrent,
+      onState: (state) => {
+        setLive((current) => (current.taskId !== taskId ? current : {
+          ...current,
+          messages: current.messages.map((m) => (m.id === steerId ? { ...m, steerState: state } : m)),
+        }));
+      },
+      onDelta: (chunk) => {
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          const updated = current.messages.map((m) => (
+            m.id === steerId && (m.steerState === "queued" || m.steerState === "merging")
+              ? { ...m, steerState: undefined }
+              : m
+          ));
+          const hasReply = updated.some((m) => m.id === replyId);
+          return {
+            ...current,
+            messages: hasReply
+              ? updated.map((m) => (m.id === replyId ? { ...m, content: m.content + chunk, streaming: true } : m))
+              : [...updated, { id: replyId, role: "assistant", content: chunk, created_at: new Date().toISOString(), streaming: true }],
+          };
+        });
+      },
+      onFinal: (finalText, outcome, state) => {
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          const updated = current.messages.map((m) => (
+            m.id === steerId && state !== "merged" ? { ...m, steerState: undefined } : m
+          ));
+          const hasReply = updated.some((m) => m.id === replyId);
+          const finalRow: WorkPaneMessage = {
+            id: replyId,
+            role: "assistant",
+            content: finalText || (outcome === "stopped" ? "" : "已完成。"),
+            created_at: new Date().toISOString(),
+            streaming: false,
+            outcome: outcome === "stopped" ? "stopped" : undefined,
+          };
+          return {
+            ...current,
+            messages: hasReply
+              ? updated.map((m) => (m.id === replyId ? { ...finalRow, content: finalText || m.content || finalRow.content, created_at: m.created_at ?? finalRow.created_at } : m))
+              : [...updated, finalRow],
+          };
+        });
+      },
+      onStreamEnd: (seenFinal) => {
+        steersRef.current.delete(cancel);
+        setLive((current) => {
+          if (current.taskId !== taskId) return current;
+          return {
+            ...current,
+            messages: current.messages.map((m) => {
+              if (m.id === replyId && m.streaming) return { ...m, streaming: false };
+              if (m.id === steerId && !seenFinal && !current.messages.some((r) => r.id === replyId)) {
+                return { ...m, steerState: "disconnected" };
+              }
+              return m;
+            }),
+          };
+        });
+      },
+      onError: (error) => {
+        steersRef.current.delete(cancel);
+        const stillReplying = liveRef.current.replying;
+        const refused = isSteerRefused(error);
+        const nextInput = refused
+          ? prioritizeSteerFallback(rollback, stagedRef.current, draftRef.current, stillReplying)
+          : restoreSteerInput(rollback, stagedRef.current, draftRef.current, stillReplying);
+        setStaged(nextInput.staged);
+        setDraft(nextInput.draft);
+        setLive((current) => (current.taskId !== taskId ? current : {
+          ...current,
+          canSteer: refused ? false : current.canSteer,
+          notice: refused ? steerFallbackNotice(isExplicitEnglish() ? "en" : "zh") : sendFailure(error),
+          messages: current.messages.filter((m) => m.id !== steerId && m.id !== replyId),
+        }));
+      },
+    });
+    steersRef.current.add(cancel);
+  };
 
   const view = live.taskId === taskId ? live : liveRef.current;
   return (
@@ -696,6 +863,9 @@ export function PlannerWorkConversation({
       onStop={() => {}}
       notice={view.notice || undefined}
       canStop={false}
+      canSteer={view.replying && view.canSteer}
+      onSteer={steer}
+      onSteerUnavailable={steerUnavailable}
     />
   );
 }

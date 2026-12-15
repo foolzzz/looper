@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Columns2, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, X } from "lucide-react";
+import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room";
@@ -10,57 +11,158 @@ export interface PersistedWorkSplitState {
   tab: WorkSplitInspectorTab;
 }
 
+export type WorkSplitContext =
+  | { kind: "task"; id: string }
+  | { kind: "project"; name: string }
+  | { kind: "manager"; id: string }
+  | string;
+
 const MIN_RATIO = 28;
 const MAX_RATIO = 72;
 const DEFAULT_RATIO = 50;
 const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room"]);
+
+export const WORK_SPLIT_LRU_KEY = "looper.work.split.lru.v1";
+export const WORK_SPLIT_LRU_MAX = 30;
+
+interface SplitLruEntry {
+  key: string;
+  state: PersistedWorkSplitState;
+}
 
 function clampRatio(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_RATIO;
   return Math.min(MAX_RATIO, Math.max(MIN_RATIO, Math.round(value * 10) / 10));
 }
 
+function sanitizeSplitState(
+  raw: unknown,
+  defaultRatio = DEFAULT_RATIO,
+): PersistedWorkSplitState {
+  const fallback: PersistedWorkSplitState = { open: false, ratio: clampRatio(defaultRatio), tab: "files" };
+  if (!raw || typeof raw !== "object") return fallback;
+  const parsed = raw as Partial<PersistedWorkSplitState>;
+  return {
+    open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
+    ratio: typeof parsed.ratio === "number" ? clampRatio(parsed.ratio) : fallback.ratio,
+    tab: typeof parsed.tab === "string" && VALID_TABS.has(parsed.tab as WorkSplitInspectorTab)
+      ? (parsed.tab as WorkSplitInspectorTab)
+      : fallback.tab,
+  };
+}
+
 export function workSplitStorageKey(taskId: string): string {
   return `looper.work.split.${taskId}`;
 }
 
-export function readWorkSplitState(taskId: string, defaultRatio = DEFAULT_RATIO): PersistedWorkSplitState {
-  const fallback: PersistedWorkSplitState = { open: false, ratio: clampRatio(defaultRatio), tab: "files" };
-  if (!taskId) return fallback;
+export function workSplitContextKey(context: WorkSplitContext): string {
+  if (typeof context === "string") {
+    const trimmed = context.trim();
+    if (!trimmed) return "";
+    if (/^(task|project|manager):/.test(trimmed)) return trimmed;
+    return `task:${trimmed}`;
+  }
+  if (context.kind === "task") return context.id.trim() ? `task:${context.id.trim()}` : "";
+  if (context.kind === "project") return context.name.trim() ? `project:${context.name.trim()}` : "";
+  return context.id.trim() ? `manager:${context.id.trim()}` : "";
+}
+
+function readSplitLru(): SplitLruEntry[] {
   try {
-    const raw = window.localStorage.getItem(workSplitStorageKey(taskId));
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<PersistedWorkSplitState> | null;
-    if (!parsed || typeof parsed !== "object") return fallback;
-    return {
-      open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
-      ratio: typeof parsed.ratio === "number" ? clampRatio(parsed.ratio) : fallback.ratio,
-      tab: typeof parsed.tab === "string" && VALID_TABS.has(parsed.tab as WorkSplitInspectorTab)
-        ? (parsed.tab as WorkSplitInspectorTab)
-        : fallback.tab,
-    };
+    const raw = window.localStorage.getItem(WORK_SPLIT_LRU_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: SplitLruEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { key?: unknown; state?: unknown };
+      if (typeof rec.key !== "string" || !rec.key.trim() || seen.has(rec.key)) continue;
+      seen.add(rec.key);
+      out.push({ key: rec.key, state: sanitizeSplitState(rec.state) });
+      if (out.length >= WORK_SPLIT_LRU_MAX) break;
+    }
+    return out;
   } catch {
-    return fallback;
+    return [];
   }
 }
 
-export function writeWorkSplitState(
-  taskId: string,
+function writeSplitLru(entries: SplitLruEntry[]): void {
+  try {
+    window.localStorage.setItem(
+      WORK_SPLIT_LRU_KEY,
+      JSON.stringify(entries.slice(0, WORK_SPLIT_LRU_MAX)),
+    );
+  } catch {
+    // Ignore storage failures in private browsing or restricted environments.
+  }
+}
+
+function readLegacyTaskSplit(rawKey: string, defaultRatio: number): PersistedWorkSplitState | null {
+  const bareTaskId = rawKey.startsWith("task:") ? rawKey.slice("task:".length) : rawKey;
+  if (!bareTaskId) return null;
+  try {
+    const raw = window.localStorage.getItem(workSplitStorageKey(bareTaskId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    return sanitizeSplitState(parsed, defaultRatio);
+  } catch {
+    return null;
+  }
+}
+
+export function readWorkSplitContextState(
+  context: WorkSplitContext,
+  defaultRatio = DEFAULT_RATIO,
+): PersistedWorkSplitState {
+  const fallback: PersistedWorkSplitState = { open: false, ratio: clampRatio(defaultRatio), tab: "files" };
+  const key = workSplitContextKey(context);
+  if (!key) return fallback;
+  const entries = readSplitLru();
+  const hit = entries.find((entry) => entry.key === key);
+  if (hit) return { ...hit.state };
+  if (key.startsWith("task:")) {
+    const legacy = readLegacyTaskSplit(key, defaultRatio);
+    if (legacy) return legacy;
+  }
+  return fallback;
+}
+
+export function writeWorkSplitContextState(
+  context: WorkSplitContext,
   patch: Partial<PersistedWorkSplitState>,
 ): PersistedWorkSplitState {
-  const current = readWorkSplitState(taskId);
+  const key = workSplitContextKey(context);
+  const current = readWorkSplitContextState(key);
   const next: PersistedWorkSplitState = {
     open: typeof patch.open === "boolean" ? patch.open : current.open,
     ratio: typeof patch.ratio === "number" ? clampRatio(patch.ratio) : current.ratio,
     tab: patch.tab && VALID_TABS.has(patch.tab) ? patch.tab : current.tab,
   };
-  if (!taskId) return next;
-  try {
-    window.localStorage.setItem(workSplitStorageKey(taskId), JSON.stringify(next));
-  } catch {
-    // Ignore storage failures in private browsing or restricted environments.
-  }
+  if (!key) return next;
+  const rest = readSplitLru().filter((entry) => entry.key !== key);
+  writeSplitLru([{ key, state: next }, ...rest]);
   return next;
+}
+
+export function listPersistedWorkSplitContexts(): string[] {
+  return readSplitLru().map((entry) => entry.key);
+}
+
+/** Backwards-compatible wrapper accepting a bare taskId or prefixed contextKey (`task:`/`project:`/`manager:`). */
+export function readWorkSplitState(taskId: string, defaultRatio = DEFAULT_RATIO): PersistedWorkSplitState {
+  return readWorkSplitContextState(taskId, defaultRatio);
+}
+
+/** Backwards-compatible wrapper accepting a bare taskId or prefixed contextKey (`task:`/`project:`/`manager:`). */
+export function writeWorkSplitState(
+  taskId: string,
+  patch: Partial<PersistedWorkSplitState>,
+): PersistedWorkSplitState {
+  return writeWorkSplitContextState(taskId, patch);
 }
 
 export function popOutCurrentWindow(): void {
@@ -74,21 +176,22 @@ export function popOutCurrentWindow(): void {
   window.open(window.location.href, "_blank");
 }
 
-const TABS: { id: WorkSplitInspectorTab; label: string; icon: typeof FileCode2 }[] = [
-  { id: "diff", label: "代码改动", icon: FileCode2 },
-  { id: "files", label: "文件与产物", icon: FolderTree },
-  { id: "preview", label: "实时预览", icon: Globe },
-  { id: "git_pr", label: "Git & PR", icon: GitPullRequest },
-  { id: "room", label: "协作室", icon: MessagesSquare },
+const TABS: { id: WorkSplitInspectorTab; zh: string; en: string; icon: typeof FileCode2 }[] = [
+  { id: "diff", zh: "代码改动", en: "Diff", icon: FileCode2 },
+  { id: "files", zh: "文件与产物", en: "Files", icon: FolderTree },
+  { id: "preview", zh: "实时预览", en: "Preview", icon: Globe },
+  { id: "git_pr", zh: "Git & PR", en: "Git & PR", icon: GitPullRequest },
+  { id: "room", zh: "协作室", en: "Room", icon: MessagesSquare },
 ];
 
 /**
  * Dual-column resizable split-pane workbench:
  * left shows the live conversation, right shows an inspector panel
- * switching between diff, workspace file explorer, live web preview, and Git & PR.
+ * switching between diff, workspace file explorer, live web preview, Git & PR, and room.
  */
 export function WorkSplitPane({
   taskId,
+  contextKey,
   left,
   activeTab,
   onTabChange,
@@ -97,6 +200,7 @@ export function WorkSplitPane({
   initialRatio = DEFAULT_RATIO,
 }: {
   taskId?: string;
+  contextKey?: string;
   left: ReactNode;
   activeTab: WorkSplitInspectorTab;
   onTabChange: (tab: WorkSplitInspectorTab) => void;
@@ -104,37 +208,41 @@ export function WorkSplitPane({
   renderRight: (tab: WorkSplitInspectorTab) => ReactNode;
   initialRatio?: number;
 }) {
+  const { tx } = useWorkLocale();
+  const persistenceKey = contextKey
+    ? workSplitContextKey(contextKey)
+    : (taskId ? workSplitContextKey({ kind: "task", id: taskId }) : "");
   const containerRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startRatio: number; width: number; pointerId: number } | null>(null);
   const [ratio, setRatio] = useState(() => (
-    taskId ? readWorkSplitState(taskId, initialRatio).ratio : clampRatio(initialRatio)
+    persistenceKey ? readWorkSplitContextState(persistenceKey, initialRatio).ratio : clampRatio(initialRatio)
   ));
 
   useEffect(() => {
-    setRatio(taskId ? readWorkSplitState(taskId, initialRatio).ratio : clampRatio(initialRatio));
-  }, [taskId, initialRatio]);
+    setRatio(persistenceKey ? readWorkSplitContextState(persistenceKey, initialRatio).ratio : clampRatio(initialRatio));
+  }, [persistenceKey, initialRatio]);
 
   const updateRatio = useCallback((next: number) => {
     const clamped = clampRatio(next);
     setRatio(clamped);
-    if (taskId) {
-      writeWorkSplitState(taskId, { ratio: clamped });
+    if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { ratio: clamped });
     }
-  }, [taskId]);
+  }, [persistenceKey]);
 
   const handleTabChange = useCallback((tab: WorkSplitInspectorTab) => {
-    if (taskId) {
-      writeWorkSplitState(taskId, { tab });
+    if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { tab });
     }
     onTabChange(tab);
-  }, [taskId, onTabChange]);
+  }, [persistenceKey, onTabChange]);
 
   const handleClose = useCallback(() => {
-    if (taskId) {
-      writeWorkSplitState(taskId, { open: false });
+    if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { open: false });
     }
     onClose();
-  }, [taskId, onClose]);
+  }, [persistenceKey, onClose]);
 
   return (
     <div
@@ -153,7 +261,7 @@ export function WorkSplitPane({
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整分屏比例"
+        aria-label={tx("调整分屏比例", "Resize split pane")}
         aria-valuemin={MIN_RATIO}
         aria-valuemax={MAX_RATIO}
         aria-valuenow={Math.round(ratio)}
@@ -198,13 +306,13 @@ export function WorkSplitPane({
 
       <section
         data-work-split-right=""
-        aria-label="分屏检查器"
+        aria-label={tx("分屏检查器", "Split inspector")}
         className="flex min-h-0 min-w-0 flex-1 flex-col border-t border-border bg-background md:border-l md:border-t-0"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-3 py-1.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <Columns2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <div role="tablist" aria-label="检查器视图" className="inline-flex rounded-md border border-border/80 bg-background/80 p-0.5">
+            <div role="tablist" aria-label={tx("检查器视图", "Inspector views")} className="inline-flex rounded-md border border-border/80 bg-background/80 p-0.5">
               {TABS.map((tab) => {
                 const Icon = tab.icon;
                 const selected = activeTab === tab.id;
@@ -223,7 +331,7 @@ export function WorkSplitPane({
                     )}
                   >
                     <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
-                    <span>{tab.label}</span>
+                    <span>{tx(tab.zh, tab.en)}</span>
                   </button>
                 );
               })}
@@ -232,8 +340,8 @@ export function WorkSplitPane({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              aria-label="独立窗口打开"
-              title="在独立窗口中打开 (Pop out)"
+              aria-label={tx("独立窗口打开", "Pop out window")}
+              title={tx("在独立窗口中打开 (Pop out)", "Open in separate window")}
               onClick={popOutCurrentWindow}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
@@ -241,8 +349,8 @@ export function WorkSplitPane({
             </button>
             <button
               type="button"
-              aria-label="关闭分屏"
-              title="关闭分屏"
+              aria-label={tx("关闭分屏", "Close split pane")}
+              title={tx("关闭分屏", "Close split pane")}
               onClick={handleClose}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >

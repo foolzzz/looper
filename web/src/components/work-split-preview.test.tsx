@@ -10,12 +10,18 @@ import {
   WorkLivePreview,
 } from "@/components/work-live-preview";
 import {
+  listPersistedWorkSplitContexts,
+  readWorkSplitContextState,
   readWorkSplitState,
+  WORK_SPLIT_LRU_MAX,
+  workSplitContextKey,
   WorkSplitPane,
   workSplitStorageKey,
+  writeWorkSplitContextState,
   writeWorkSplitState,
   type WorkSplitInspectorTab,
 } from "@/components/work-split-pane";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -130,10 +136,15 @@ describe("WorkSplitPane", () => {
     expect(readWorkSplitState("task-bad")).toEqual({ open: false, ratio: 50, tab: "files" });
 
     // Restricted localStorage throwing SecurityError does not crash.
-    vi.spyOn(window.localStorage, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
-    vi.spyOn(window.localStorage, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
-    expect(readWorkSplitState("task-a")).toEqual({ open: false, ratio: 50, tab: "files" });
-    expect(() => writeWorkSplitState("task-a", { open: true, ratio: 40, tab: "preview" })).not.toThrow();
+    const getSpy = vi.spyOn(window.localStorage, "getItem").mockImplementation(() => { throw new Error("SecurityError"); });
+    const setSpy = vi.spyOn(window.localStorage, "setItem").mockImplementation(() => { throw new Error("QuotaExceededError"); });
+    try {
+      expect(readWorkSplitState("task-a")).toEqual({ open: false, ratio: 50, tab: "files" });
+      expect(() => writeWorkSplitState("task-a", { open: true, ratio: 40, tab: "preview" })).not.toThrow();
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    }
   });
 
   it("pops out using looperDesktop.popOutWindow in Electron and falls back to window.open in browsers", async () => {
@@ -166,6 +177,48 @@ describe("WorkSplitPane", () => {
     await act(async () => { popOutBtn.click(); });
     expect(popOutWindow).toHaveBeenCalledWith({ hash: "#work/task-99" });
     expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists per-context split state across task/project/manager keys with bounded 30-entry LRU and EN localization", async () => {
+    expect(workSplitContextKey({ kind: "task", id: "t-1" })).toBe("task:t-1");
+    expect(workSplitContextKey({ kind: "project", name: "alpha" })).toBe("project:alpha");
+    expect(workSplitContextKey({ kind: "manager", id: "ops" })).toBe("manager:ops");
+
+    writeWorkSplitContextState("project:alpha", { open: true, ratio: 42, tab: "preview" });
+    writeWorkSplitContextState("manager:ops", { open: true, ratio: 64, tab: "room" });
+    expect(readWorkSplitContextState("project:alpha")).toEqual({ open: true, ratio: 42, tab: "preview" });
+    expect(readWorkSplitContextState("manager:ops")).toEqual({ open: true, ratio: 64, tab: "room" });
+
+    // Mount with contextKey="project:alpha" and EN locale.
+    act(() => { applyLocale("en"); });
+    await act(async () => {
+      root.render(
+        <WorkSplitPane
+          contextKey="project:alpha"
+          left={<div>Chat</div>}
+          activeTab="preview"
+          onTabChange={vi.fn()}
+          onClose={vi.fn()}
+          renderRight={(t) => <div>{t}</div>}
+        />,
+      );
+    });
+    const sep = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(sep.getAttribute("aria-valuenow")).toBe("42");
+    expect(host.textContent).toContain("Files");
+    expect(host.textContent).toContain("Preview");
+
+    // Write > 30 entries and verify bounded LRU eviction (max 30).
+    window.localStorage.clear();
+    for (let i = 1; i <= WORK_SPLIT_LRU_MAX + 5; i += 1) {
+      writeWorkSplitContextState(`task:ctx-${i}`, { open: true, ratio: 50, tab: "files" });
+    }
+    const persisted = listPersistedWorkSplitContexts();
+    expect(persisted).toHaveLength(WORK_SPLIT_LRU_MAX);
+    expect(persisted[0]).toBe(`task:ctx-${WORK_SPLIT_LRU_MAX + 5}`);
+    expect(persisted).not.toContain("task:ctx-1");
+    expect(persisted).not.toContain("task:ctx-5");
+    expect(persisted).toContain("task:ctx-6");
   });
 });
 

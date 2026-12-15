@@ -2,7 +2,14 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkFileExplorer } from "@/components/work-file-explorer";
+import {
+  listPersistedFileTabContexts,
+  readOpenFileTabsState,
+  WORK_FILE_TABS_LRU_MAX,
+  WorkFileExplorer,
+  writeOpenFileTabsState,
+} from "@/components/work-file-explorer";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -22,6 +29,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  window.localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -279,5 +287,118 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
     expect(writeBodies).toHaveLength(2);
     expect(writeBodies[1].expected_sha256).toBe("2".repeat(64));
     expect(host.textContent).toContain("已保存");
+  });
+
+  it("renders closeable open file tab strip, restores persisted tabs across remount/context switch, enforces 30-entry LRU, and localizes in EN", async () => {
+    const readPaths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (String(url).includes("/tasks/files_list")) {
+        const entries = body.task_id === "t-b"
+          ? [{ path: "notes.md", kind: "file", size: 10 }]
+          : [
+              { path: "a.ts", kind: "file", size: 14 },
+              { path: "b.ts", kind: "file", size: 14 },
+            ];
+        return Response.json({
+          status: "ok",
+          result: { task_id: body.task_id, kind: "ok", truncated: false, reason: null, entries },
+        });
+      }
+      if (String(url).includes("/tasks/file_read")) {
+        readPaths.push(`${body.task_id}:${body.path}`);
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: body.task_id,
+            kind: "ok",
+            path: body.path,
+            encoding: "utf-8",
+            mime_type: "text/plain",
+            content: `content of ${body.path}\n`,
+            size: 16,
+            truncated: false,
+            binary: false,
+            sha256: "a".repeat(64),
+            reason: null,
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => {
+      root.render(<WorkFileExplorer taskId="t-a" />);
+    });
+    await settle();
+
+    // Open a.ts and b.ts -> both appear in the tab strip, b.ts is active.
+    const aBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "a.ts")!;
+    await act(async () => { aBtn.click(); });
+    await settle();
+    const bBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "b.ts")!;
+    await act(async () => { bBtn.click(); });
+    await settle();
+
+    expect(host.querySelectorAll("[data-file-tab]")).toHaveLength(2);
+    expect(readOpenFileTabsState("task:t-a")).toEqual({
+      openTabs: ["a.ts", "b.ts"],
+      activePath: "b.ts",
+    });
+
+    // Switch to task t-b and open notes.md.
+    await act(async () => {
+      root.render(<WorkFileExplorer taskId="t-b" />);
+    });
+    await settle();
+    expect(host.querySelectorAll("[data-file-tab]")).toHaveLength(0);
+    const notesBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "notes.md")!;
+    await act(async () => { notesBtn.click(); });
+    await settle();
+    expect(readOpenFileTabsState("task:t-b")).toEqual({
+      openTabs: ["notes.md"],
+      activePath: "notes.md",
+    });
+
+    // Remount back to t-a -> restores exact openTabs & activePath ("b.ts").
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<WorkFileExplorer taskId="t-a" />);
+    });
+    await settle();
+    expect([...host.querySelectorAll<HTMLElement>("[data-file-tab]")].map((el) => el.dataset.fileTab)).toEqual(["a.ts", "b.ts"]);
+    expect(host.querySelector<HTMLElement>('[data-file-tab="b.ts"]')?.dataset.active).toBe("true");
+    expect(host.textContent).toContain("content of b.ts");
+
+    // Closing active tab b.ts activates a.ts and persists.
+    const closeB = host.querySelector<HTMLButtonElement>('button[aria-label="关闭标签 b.ts"]')!;
+    await act(async () => { closeB.click(); });
+    await settle();
+    expect(readOpenFileTabsState("task:t-a")).toEqual({
+      openTabs: ["a.ts"],
+      activePath: "a.ts",
+    });
+    expect(host.textContent).toContain("content of a.ts");
+
+    // EN localization renders English tab labels & empty state after closing last tab.
+    act(() => { applyLocale("en"); });
+    await settle();
+    const closeAEn = host.querySelector<HTMLButtonElement>('button[aria-label="Close tab a.ts"]')!;
+    expect(closeAEn).toBeTruthy();
+    await act(async () => { closeAEn.click(); });
+    await settle();
+    expect(host.textContent).toContain("Select a file from the left to preview");
+
+    // Bounded LRU max 30 contexts.
+    window.localStorage.clear();
+    for (let i = 1; i <= WORK_FILE_TABS_LRU_MAX + 4; i += 1) {
+      writeOpenFileTabsState(`task:lru-${i}`, { openTabs: [`f${i}.ts`], activePath: `f${i}.ts` });
+    }
+    const contexts = listPersistedFileTabContexts();
+    expect(contexts).toHaveLength(WORK_FILE_TABS_LRU_MAX);
+    expect(contexts[0]).toBe(`task:lru-${WORK_FILE_TABS_LRU_MAX + 4}`);
+    expect(contexts).not.toContain("task:lru-1");
+    expect(readPaths.length).toBeGreaterThan(0);
   });
 });
