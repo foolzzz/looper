@@ -329,12 +329,15 @@ class AcpResidentTurn:
         session_id: str,
         api_key_source: str = "oauth",
         permission_mode: str = "bypassPermissions",
+        stream_deltas: bool = False,
     ) -> None:
         self.runtime_name = runtime_name
         self.model = model
         self.session_id = session_id
         self.api_key_source = api_key_source
         self.permission_mode = permission_mode
+        self._stream_deltas = stream_deltas
+        self._thought_announced = False
         self.responses = 0
         self.final_text = ""
         self._blocks: list[dict[str, Any]] = []
@@ -373,7 +376,33 @@ class AcpResidentTurn:
                 else None
             )
             if isinstance(text, str) and text:
-                self._stream_text("text" if kind == "agent_message_chunk" else "thinking", text)
+                if kind == "agent_message_chunk":
+                    self._stream_text("text", text)
+                    if self._stream_deltas:
+                        return [
+                            {
+                                "type": "stream_event",
+                                "event": {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": text},
+                                },
+                            }
+                        ]
+                else:
+                    self._stream_text("thinking", text)
+                    if self._stream_deltas and not self._thought_announced:
+                        self._thought_announced = True
+                        return [
+                            {
+                                "type": "stream_event",
+                                "event": {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "thinking_delta", "thinking": text},
+                                },
+                            }
+                        ]
             return []
         if kind in {"tool_call", "tool_call_update"}:
             ident = update.get("toolCallId")
@@ -416,6 +445,8 @@ class AcpResidentTurn:
             kind, parts = self._open
             self._blocks.append({"type": kind, kind: "".join(parts)})
             self._open = None
+            if kind == "thinking":
+                self._thought_announced = False
 
     def _tool_call(self, update: Mapping[str, Any], ident: str) -> None:
         self._close()
@@ -458,6 +489,7 @@ class AcpResidentTurn:
 
     def _flush(self) -> list[dict[str, Any]]:
         self._close()
+        self._thought_announced = False
         if not self._blocks:
             return []
         blocks, self._blocks = self._blocks, []
@@ -1224,6 +1256,7 @@ class AcpResidentSession:
             session_id=session,
             api_key_source=spec.api_key_source,
             permission_mode=spec.resolved_permission_mode,
+            stream_deltas=True,
         )
         if cancel.requested:
             return ResidentTurn(

@@ -3472,6 +3472,7 @@ class ManagerAgent:
         task_id = context_envelope.metadata.get("task_id")
         text_parts: list[str] = []
         streamed_partials = False
+        thinking_announced = False
         model_output = False  # Any text or tool call makes retrying the user turn unsafe.
         guard = GuardState(ops_turn.debt if ops_turn is not None else None)
 
@@ -3564,7 +3565,7 @@ class ManagerAgent:
                     token.partial += text
 
         async def handle(payload: dict[str, Any]) -> None:
-            nonlocal streamed_partials, session_unsaved, guard
+            nonlocal streamed_partials, thinking_announced, session_unsaved, guard
             await recorder.persist(payload)
 
             if session_unsaved and not token.abandoned:
@@ -3588,8 +3589,13 @@ class ManagerAgent:
                 if top_level and isinstance(delta, dict) and delta.get("type") == "text_delta":
                     chunk = str(delta.get("text") or "")
                     if chunk:
+                        thinking_announced = False
                         streamed_partials = True
                         await show(chunk, delta=True)
+                elif top_level and isinstance(delta, dict) and delta.get("type") == "thinking_delta":
+                    if not thinking_announced:
+                        thinking_announced = True
+                        await show("thinking", phase=True, activity="thinking")
 
             elif event_type == "assistant":
                 msg = payload.get("message")
@@ -3611,6 +3617,7 @@ class ManagerAgent:
                                 if not streamed_partials:  # else already sent chunk by chunk
                                     await show(chunk, delta=True)
                         elif block_type == "tool_use":
+                            thinking_announced = False
                             if token.times is not None:
                                 token.times.tool_calls += 1
                             tool_name = block.get("name", "tool")
