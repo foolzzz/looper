@@ -1,32 +1,31 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Folder, Loader2, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { LABEL } from "@/components/registry-ui";
+import { ProjectDialog } from "@/components/project-dialog";
+import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { useProjects } from "@/lib/use-projects";
-import { WorkTaskLink } from "@/components/work-row";
+import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
+import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
-  createDraft,
-  DRAFTS_UNAVAILABLE,
-  FIND_UNAVAILABLE,
-  isMissingOperation,
   needsYouHeading,
   operationExists,
-  scheduleSummary,
   unavailableCopy,
   useWorkSection,
   waitingHeading,
   waitingTotal,
   workAttention,
   workStorage,
-  type WorkSchedule,
   type WorkSelection,
   type WorkTask,
 } from "@/lib/work";
-import { errorText } from "@/lib/use-action";
+import { cn } from "@/lib/utils";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const FILTER = `h-9 w-full pointer-coarse:h-11 rounded-md border border-input bg-transparent px-2 text-sm text-foreground ${FOCUS}`;
+const FILTER = `h-8 w-full pointer-coarse:h-11 rounded-md border border-input bg-transparent px-2 text-xs text-foreground ${FOCUS}`;
+const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 
 const STATUSES: [string, string][] = [
   ["", "全部状态"],
@@ -50,6 +49,7 @@ export function WorkList({
   onOpenTask,
   onOpenManager,
   onSelectSession,
+  onOpenProject,
   onFinder,
   onFind,
 }: {
@@ -60,32 +60,26 @@ export function WorkList({
   onOpenTask: (taskId: string) => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
+  onOpenProject?: (projectId: string) => void;
   onFinder: (available: boolean) => void;
   onFind: () => void;
 }) {
-  const { projects } = useProjects();
+  const { projects, projectsRoot, error: projectsError } = useProjects();
   const open = useWorkSection<WorkTask>("open", true);
-  const schedules = useWorkSection<WorkSchedule>("schedules", true);
   const [projectFilter, setProjectFilter] = useState(() => workStorage.filters().project);
   const [statusFilter, setStatusFilter] = useState(() => workStorage.filters().status);
   const ended = useWorkSection<WorkTask>("ended", true, projectFilter, statusFilter);
   const [waitingOpen, setWaitingOpen] = useState(false);
-  const [drafts, setDrafts] = useState<boolean | null>(null);
   const [finder, setFinder] = useState<boolean | null>(null);
-  const [draftError, setDraftError] = useState("");
-  const [creating, setCreating] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
-  const newButton = useRef<HTMLButtonElement>(null);
+  const newSessionBtnRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
 
   useEffect(() => {
     const ctrl = new AbortController();
     let live = true;
-    operationExists("/api/v1/tasks/create_draft", ctrl.signal).then(
-      (ok) => { if (live) setDrafts(ok); },
-      () => { if (live) setDrafts(null); },
-    );
     operationExists("/api/v1/tasks/select", ctrl.signal).then(
       (ok) => { if (live) setFinder(ok); },
       () => { if (live) setFinder(null); },
@@ -101,7 +95,7 @@ export function WorkList({
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || restored.current || !open.ready || !schedules.ready || !ended.ready) return;
+    if (!el || restored.current || !open.ready || !ended.ready) return;
     const restore = () => {
       // A selected task hides the list on narrow screens. Wait for Back to give it layout.
       if (restored.current || el.clientHeight === 0) return;
@@ -112,44 +106,22 @@ export function WorkList({
     const observer = new ResizeObserver(restore);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [open.ready, schedules.ready, ended.ready]);
+  }, [open.ready, ended.ready]);
 
   const saveScroll = () => {
     if (scroller.current && scroller.current.clientHeight > 0 && restored.current) workStorage.setScroll(scroller.current.scrollTop);
   };
-  const projectId = preferredProjectId || workStorage.lastProject() || projects?.[0]?.project_id || "";
-  const draftReason = drafts === false
-    ? DRAFTS_UNAVAILABLE
-    : !projectId && projects !== null
-      ? "请先创建项目，再新建草稿任务。"
-      : draftError;
 
-  const onNew = async () => {
-    const id = preferredProjectId || workStorage.lastProject() || projects?.[0]?.project_id || "";
-    if (!id || drafts === false || creating) return;
-    setCreating(true);
-    setDraftError("");
-    try {
-      const draft = await createDraft(id);
-      workStorage.setLastProject(draft.project_id || id);
-      onOpenTask(draft.task_id);
-      open.retry();
-    } catch (err) {
-      if (isMissingOperation(err)) setDrafts(false);
-      else setDraftError(errorText(err));
-    } finally {
-      setCreating(false);
-    }
-  };
-
+  // Keyboard shortcut `N` inside Work (outside inputs/dialogs) creates a new Digital Employee session.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.repeat || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.key.toLowerCase() !== "n") return;
-      const target = document.activeElement;
-      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]'))) return;
-      if (document.querySelector('[role="dialog"]') || newButton.current?.disabled) return;
+      const isEditable = (el: EventTarget | null) =>
+        el instanceof HTMLElement && (el.isContentEditable || Boolean(el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')));
+      if (isEditable(document.activeElement) || isEditable(event.target)) return;
+      if (document.querySelector('[role="dialog"]') || newSessionBtnRef.current?.disabled) return;
       event.preventDefault();
-      newButton.current?.click();
+      newSessionBtnRef.current?.click();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -161,38 +133,108 @@ export function WorkList({
     onOpenTask(task.task_id);
   };
 
+  const navigateProject = (projectId: string) => {
+    saveScroll();
+    if (onOpenProject) {
+      onOpenProject(projectId);
+    } else {
+      window.location.hash = `projects/${encodeURIComponent(projectId)}`;
+    }
+  };
+
+  const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
+  const selectedInOpen = Boolean(selectedTaskId && open.items.some((task) => task.task_id === selectedTaskId));
+  const selectedInEnded = Boolean(selectedTaskId && ended.items.some((task) => task.task_id === selectedTaskId));
+  const openDefaultExpanded = open.items.length > 0 || Boolean(open.error) || open.missing;
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="shrink-0 space-y-2 border-b border-border p-3">
-        <h1 className="text-lg font-semibold">工作台</h1>
-        <Button ref={newButton} type="button" className="w-full" disabled={drafts === false || !projectId || creating} onClick={() => void onNew()}
-          aria-describedby={draftReason ? "work-draft-reason" : undefined}>
-          新建任务
-        </Button>
-        {draftReason && <p id="work-draft-reason" className="text-xs text-muted-foreground">{draftReason}</p>}
-        <Input
-          readOnly={finder !== false}
-          disabled={finder === false}
-          aria-label="查找任务"
-          placeholder="查找任务"
-          aria-describedby={finder === false ? "work-find-reason" : undefined}
-          onKeyDown={(event) => {
-            if (finder !== false && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); onFind(); }
-          }}
-          onClick={() => { if (finder !== false) onFind(); }}
-        />
-        {finder === false && <p id="work-find-reason" className="text-xs text-muted-foreground">{FIND_UNAVAILABLE}</p>}
+    <div className="flex h-full min-h-0 flex-col bg-background">
+      <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
         <WorkAgentSessions
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
           refreshToken={sessionRefreshToken}
+          finderAvailable={finder !== false}
+          newSessionButtonRef={newSessionBtnRef}
+          onFind={onFind}
           onOpenManager={onOpenManager}
           onSelectSession={onSelectSession}
           onBeforeNavigate={saveScroll}
         />
-      </div>
-      <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <section aria-label="进行中任务" aria-busy={open.loading} className="border-b border-border pb-2">
+
+        <WorkCollapsibleSection
+          id="projects"
+          title="项目"
+          count={projects && projects.length > 0 ? projects.length : undefined}
+          defaultOpen={true}
+          bodyClassName="px-2 pb-2"
+          actions={
+            <button
+              type="button"
+              onClick={() => setCreatingProject(true)}
+              aria-label="新建项目"
+              title="新建项目"
+              className={HEADER_ICON_BTN}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          }
+        >
+          {projects === null ? (
+            projectsError && <p className="px-2 py-1 text-xs text-destructive">{projectsError}</p>
+          ) : projects.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-muted-foreground">暂无项目</p>
+          ) : (
+            <div className="space-y-0.5">
+              {projects.map((p) => {
+                const href = `#projects/${encodeURIComponent(p.project_id)}`;
+                return (
+                  <a
+                    key={p.project_id}
+                    href={href}
+                    onClick={(event) => {
+                      if (!isPlainClick(event)) return;
+                      event.preventDefault();
+                      navigateProject(p.project_id);
+                    }}
+                    title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-11 text-xs text-foreground/85 transition-colors hover:bg-accent/75 hover:text-foreground",
+                      FOCUS,
+                    )}
+                  >
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-left font-medium">{p.name}</span>
+                    <SandboxExemptBadge project={p} className="shrink-0" />
+                    {p.active_count > 0 ? (
+                      <span className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums text-primary">
+                        <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                        {p.active_count}
+                        <span className="sr-only"> active</span>
+                      </span>
+                    ) : (
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                        {p.task_count}
+                        <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
+                      </span>
+                    )}
+                  </a>
+                );
+              })}
+            </div>
+          )}
+        </WorkCollapsibleSection>
+
+        <WorkCollapsibleSection
+          id="active"
+          title="进行中"
+          ariaLabel="进行中任务"
+          ariaBusy={open.loading}
+          count={open.items.length > 0 ? open.items.length : undefined}
+          defaultOpen={openDefaultExpanded}
+          forceOpen={selectedInOpen}
+          bodyClassName="pb-1.5"
+        >
           <SectionState section="open" state={open} empty="暂无进行中任务" />
           <AttentionGroups
             tasks={open.items}
@@ -205,22 +247,19 @@ export function WorkList({
             onOpenTask={openTask}
           />
           {open.next && <More loading={open.loading} onClick={open.loadMore} />}
-        </section>
-        <section aria-label="定时任务" aria-busy={schedules.loading} className="border-b border-border pb-2">
-          <SectionState section="schedules" state={schedules} empty="暂无定时任务" />
-          {schedules.items.length > 0 && (
-            <a
-              href="#schedules"
-              data-schedules-entry=""
-              className={`my-1 flex w-full items-center rounded-md px-3 py-2 text-sm pointer-coarse:min-h-11 ${FOCUS} hover:bg-accent`}
-            >
-              {scheduleSummary(schedules.failingTotal, schedules.items, Boolean(schedules.next))}
-            </a>
-          )}
-        </section>
-        <section aria-label="最近完成" aria-busy={ended.loading} className="pb-3">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">最近完成</h2>
-          <div className="grid grid-cols-2 gap-2 px-3 pb-2">
+        </WorkCollapsibleSection>
+
+        <WorkCollapsibleSection
+          id="ended"
+          title="最近完成"
+          ariaLabel="最近完成"
+          ariaBusy={ended.loading}
+          count={ended.items.length > 0 ? ended.items.length : undefined}
+          defaultOpen={false}
+          forceOpen={selectedInEnded}
+          bodyClassName="pb-2"
+        >
+          <div className="grid grid-cols-2 gap-2 px-3 pb-2 pt-1">
             <label className={LABEL}>项目
               <select aria-label="最近完成任务的项目" className={FILTER} value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
                 <option value="">全部项目</option>
@@ -238,8 +277,20 @@ export function WorkList({
             <WorkTaskLink key={task.task_id} task={task} current={selection.kind === "task" && selection.taskId === task.task_id} onActivate={() => openTask(task)} />
           ))}
           {ended.next && <More loading={ended.loading} onClick={ended.loadMore} />}
-        </section>
+        </WorkCollapsibleSection>
       </div>
+
+      {creatingProject && createPortal(
+        <ProjectDialog
+          projectsRoot={projectsRoot}
+          onClose={() => setCreatingProject(false)}
+          onCreated={(project) => {
+            setCreatingProject(false);
+            navigateProject(project.project_id);
+          }}
+        />,
+        document.body,
+      )}
     </div>
   );
 }
@@ -277,7 +328,7 @@ function AttentionGroups({
     <>
       {showNeedsYou && (
         <div data-work-group="needs_you">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
+          <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
           {needsYou.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
           ))}
@@ -285,7 +336,9 @@ function AttentionGroups({
       )}
       {active.length > 0 && (
         <div data-work-group="active">
-          <h2 className="px-3 pt-3 text-xs font-medium text-muted-foreground">进行中</h2>
+          {showNeedsYou && (
+            <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">进行中</h2>
+          )}
           {active.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
           ))}
@@ -297,7 +350,7 @@ function AttentionGroups({
             type="button"
             aria-expanded={waitingExpanded}
             onClick={() => { if (!selectedInWaiting) onToggleWaiting(); }}
-            className={`flex w-full items-center px-3 py-2 text-left text-sm font-medium pointer-coarse:min-h-11 ${FOCUS}`}
+            className={`flex w-full items-center px-3 py-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 ${FOCUS}`}
           >
             {waitingHeading(total, waiting.length, paging)}
           </button>
@@ -319,24 +372,24 @@ function SectionState<T>({
   state: { items: T[]; error: string | null; missing: boolean; loading: boolean; retry: () => void };
   empty: string;
 }) {
-  if (state.missing) return <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{unavailableCopy(section)}</p>;
+  if (state.missing) return <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">{unavailableCopy(section)}</p>;
   if (state.error) {
     return (
-      <div role="alert" className="space-y-2 px-3 py-2">
-        <p className="text-sm text-destructive">{state.error}</p>
-        <Button type="button" variant="outline" onClick={state.retry}>重试</Button>
+      <div role="alert" className="space-y-1.5 px-3 py-1.5">
+        <p className="text-xs text-destructive">{state.error}</p>
+        <Button type="button" variant="outline" size="sm" onClick={state.retry}>重试</Button>
       </div>
     );
   }
-  if (state.loading && state.items.length === 0) return <p className="px-3 py-2 text-sm text-muted-foreground">正在加载…</p>;
-  if (state.items.length === 0) return <p className="px-3 py-2 text-sm text-muted-foreground">{empty}</p>;
+  if (state.loading && state.items.length === 0) return <p className="px-3 py-1.5 text-xs text-muted-foreground">正在加载…</p>;
+  if (state.items.length === 0) return <p className="px-3 py-1.5 text-xs text-muted-foreground">{empty}</p>;
   return null;
 }
 
 function More({ loading, onClick }: { loading: boolean; onClick: () => void }) {
   return (
-    <div className="px-3 py-2">
-      <Button type="button" variant="outline" disabled={loading} onClick={onClick}>加载更多</Button>
+    <div className="px-3 py-1.5">
+      <Button type="button" variant="outline" size="sm" disabled={loading} onClick={onClick}>加载更多</Button>
     </div>
   );
 }

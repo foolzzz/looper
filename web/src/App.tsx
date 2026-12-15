@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { Menu } from "lucide-react";
+import { BookOpen, CalendarClock, ListTodo, Menu, MessageSquare } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
+import { Badge } from "@/components/ui/badge";
 import { CommandPalette } from "@/components/command-palette";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
@@ -10,7 +11,7 @@ import { DegradedBanner } from "@/components/degraded-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
 import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
-import { LedgerProvider } from "@/lib/use-ledger";
+import { LedgerProvider, useLedger } from "@/lib/use-ledger";
 import { DashboardPage } from "@/pages/dashboard";
 import { TasksPage } from "@/pages/tasks";
 import { GatesPage } from "@/pages/gates";
@@ -55,6 +56,75 @@ function retiredHash(shown: string): string {
     return "work/manager";
   }
   return shown;
+}
+
+const WORK_TABS: { page: "work" | "tasks" | "ledger" | "schedules"; label: string; icon: React.ElementType }[] = [
+  { page: "work", label: "会话", icon: MessageSquare },
+  { page: "tasks", label: "任务", icon: ListTodo },
+  { page: "ledger", label: "账本", icon: BookOpen },
+  { page: "schedules", label: "定时", icon: CalendarClock },
+];
+
+const WORK_TAB_PAGES = new Set<Page>(["work", "tasks", "ledger", "schedules"]);
+
+function WorkTopTabs({
+  activePage,
+  onSelect,
+}: {
+  activePage: Page;
+  onSelect: (page: "work" | "tasks" | "ledger" | "schedules") => void;
+}) {
+  const ledger = typeof useLedger === "function"
+    ? useLedger()
+    : { enabled: false, count: null, stale: false, error: null, revision: 0, refresh: () => {}, changed: () => {} };
+
+  const visibleTabs = WORK_TABS.filter((tab) => tab.page !== "ledger" || ledger.enabled);
+
+  return (
+    <div
+      role="tablist"
+      aria-label="工作台视图"
+      className="flex h-10 shrink-0 items-center gap-1 border-b border-border/70 bg-background/90 px-3"
+    >
+      {visibleTabs.map(({ page, label, icon: Icon }) => {
+        const active = activePage === page;
+        return (
+          <button
+            key={page}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onSelect(page)}
+            className={cn(
+              "relative inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
+              active
+                ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+            )}
+          >
+            <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+            <span>{label}</span>
+            {page === "ledger" && ledger.count === null && (
+              <span aria-label="待处理数量未知" className="text-[11px] text-muted-foreground">?</span>
+            )}
+            {page === "ledger" && ledger.count !== null && ledger.count > 0 && (
+              <Badge
+                variant="warning"
+                aria-label={`${ledger.count} 项待你处理`}
+                className="h-4 min-w-4 justify-center px-1 py-0 text-[10px] leading-none tabular-nums"
+              >
+                {ledger.count > 99 ? "99+" : ledger.count}
+              </Badge>
+            )}
+            {page === "ledger" && ledger.stale && (
+              <span className="text-[10px] text-muted-foreground">暂无法刷新</span>
+            )}
+          </button>
+        );
+      })}
+      <span className="flex-1" aria-hidden="true" />
+    </div>
+  );
 }
 
 function readHash(): Route {
@@ -200,6 +270,9 @@ function App() {
         <ClaudeCheckBanner />
         <DrainBanner />
         <DegradedBanner />
+        {!hideChrome && WORK_TAB_PAGES.has(route.page) && (
+          <WorkTopTabs activePage={route.page} onSelect={navigate} />
+        )}
         <main className="min-h-0 flex-1 overflow-hidden">
           {route.page === "dashboard" && (
             <div className="h-full overflow-y-auto p-6"><DashboardPage /></div>
@@ -209,6 +282,7 @@ function App() {
               <WorkPage
                 sub={route.sub}
                 onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)}
+                onOpenProject={(id) => navigateSub("projects", id)}
                 onFullScreenChange={setWorkFullScreen}
                 commandPaletteManaged
               />

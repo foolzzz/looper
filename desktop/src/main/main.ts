@@ -510,6 +510,11 @@ function clearOfflineRetry(): void {
   }
 }
 
+function defaultWorkLandingUrl(baseUrl: string): string {
+  const parsed = new URL(baseUrl);
+  return parsed.hash ? parsed.toString() : `${parsed.origin}/#work`;
+}
+
 async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated: boolean }> {
   clearOfflineRetry();
   const server = getActiveServer();
@@ -526,6 +531,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
     activeServerResolvedUrls.set(server.id, targetUrl);
   }
 
+  const landingUrl = defaultWorkLandingUrl(targetUrl);
   const view = recreateWorkspaceViewForServer(server, targetUrl);
 
   if (server.kind === "local") {
@@ -534,6 +540,9 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       try {
         const signInUrl = await requestLocalSignInUrl(targetUrl, token);
         await view.webContents.loadURL(signInUrl);
+        if (!view.webContents.isDestroyed()) {
+          await view.webContents.loadURL(landingUrl);
+        }
         await pollSummaryNow();
         return { loadedUrl: view.webContents.getURL(), authenticated: true };
       } catch {
@@ -553,7 +562,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
       }
     }
     try {
-      await view.webContents.loadURL(targetUrl);
+      await view.webContents.loadURL(landingUrl);
       await pollSummaryNow();
       return { loadedUrl: view.webContents.getURL(), authenticated: false };
     } catch {
@@ -567,7 +576,7 @@ async function attachActiveServer(): Promise<{ loadedUrl: string; authenticated:
     }
   }
 
-  await view.webContents.loadURL(targetUrl);
+  await view.webContents.loadURL(landingUrl);
   await pollSummaryNow();
   return { loadedUrl: view.webContents.getURL(), authenticated: true };
 }

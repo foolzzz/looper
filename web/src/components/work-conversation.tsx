@@ -298,8 +298,9 @@ export function WorkConversation(props: WorkConversationProps) {
       className="flex h-full min-h-0 flex-1 flex-col"
     >
       <div className="relative flex min-h-0 flex-1 flex-col">
-      <div ref={position.viewport} aria-label="对话历史" className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 [overflow-anchor:none]">
-        {history === "loading" && shown.length === 0 && <p role="status">{loadingText ?? LOADING}</p>}
+      <div ref={position.viewport} aria-label="对话历史" className="min-h-0 flex-1 overflow-y-auto px-5 py-6 [overflow-anchor:none]">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+        {history === "loading" && shown.length === 0 && <p role="status" className="text-sm text-muted-foreground">{loadingText ?? LOADING}</p>}
         {history === "error" && (
           <p role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
             <span>{READ_FAILED} {historyError}</span>
@@ -315,8 +316,8 @@ export function WorkConversation(props: WorkConversationProps) {
             </Button>
           </div>
         )}
-        {loaded && props.earlier === undefined && <p className="text-center text-xs text-muted-foreground">{RECENT}</p>}
-        {loaded && shown.length === 0 && <p role="status">{EMPTY}</p>}
+        {loaded && props.earlier === undefined && <p className="text-center text-xs text-muted-foreground/75">{RECENT}</p>}
+        {loaded && shown.length === 0 && <p role="status" className="text-center text-sm text-muted-foreground">{EMPTY}</p>}
         {props.task ? <WorkActivityFeed identity={identity} task={props.task} messages={shown}
           onGateChanged={props.onGateChanged} records={props.records} dividerBefore={position.divider} />
           : (history !== "error" || shown.length > 0) && shown.map(message => <div key={message.id} data-feed-key={`message:${message.id}`}
@@ -327,6 +328,7 @@ export function WorkConversation(props: WorkConversationProps) {
               onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
             />
           </div>)}
+        </div>
       </div>
       <SelectionQuoteButton
         containerRef={position.viewport}
@@ -336,11 +338,12 @@ export function WorkConversation(props: WorkConversationProps) {
           onDraft(next);
         }}
       />
-      {jump.show && <Button type="button" variant="outline" className="absolute bottom-3 right-3 z-10" onClick={jump.jump}>跳到最新</Button>}
+      {jump.show && <Button type="button" variant="outline" size="sm" className="absolute bottom-3 right-5 z-10 rounded-full shadow-sm" onClick={jump.jump}>跳到最新</Button>}
       </div>
-      <div className="shrink-0 space-y-2 border-t border-border p-4">
-        {refusal && <p role="status" className="text-xs text-muted-foreground">{refusal}</p>}
-        {shownPhase && <p role="status" data-phase={shownPhase}>{shownPhase}</p>}
+      <div className="shrink-0 px-5 pb-4 pt-2">
+        <div className="mx-auto w-full max-w-3xl space-y-2">
+        {refusal && <p role="status" className="px-1 text-xs text-muted-foreground">{refusal}</p>}
+        {shownPhase && <p role="status" data-phase={shownPhase} className="px-1 text-xs text-muted-foreground">{shownPhase}</p>}
         <ChatComposer
           key={ownerKey}
           draft={draft}
@@ -379,6 +382,7 @@ export function WorkConversation(props: WorkConversationProps) {
           controls="neutral"
           copy={WORK_COMPOSER_COPY}
         />
+        </div>
       </div>
     </section>
   );
