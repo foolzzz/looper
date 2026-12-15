@@ -1,5 +1,17 @@
-import { useCallback, useEffect, useState, type RefObject } from "react";
-import { MessageSquare, Plus, RotateCcw, Search, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import {
+  Archive,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  MessageSquare,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { isPlainClick } from "@/components/work-row";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -9,12 +21,13 @@ import {
   type ChatSession,
 } from "@/lib/api";
 import { newManagerSessionId } from "@/lib/use-work-manager-conversation";
-import { callV1 } from "@/lib/v1";
+import { callV1, V1Error } from "@/lib/v1";
 import { FIND_UNAVAILABLE, formatWhen, type WorkSelection } from "@/lib/work";
 import { cn } from "@/lib/utils";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
+const ROW_ACTION_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 
 export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "数字员工";
 
@@ -126,8 +139,9 @@ export async function fetchManagerRoster(signal?: AbortSignal): Promise<ManagerR
   return list;
 }
 
-function summarizeSessionTitle(session: ChatSession, namedTitle?: string): string {
+function summarizeSessionTitle(session: ChatSession, namedTitle?: string | null): string {
   if (namedTitle?.trim()) return namedTitle.trim();
+  if (session.title?.trim()) return session.title.trim();
   if (session.client?.name?.trim()) return session.client.name.trim();
   const firstLine = (session.last_content || "").replace(/\s+/g, " ").trim();
   if (firstLine) return firstLine.length > 26 ? `${firstLine.slice(0, 26)}…` : firstLine;
@@ -174,12 +188,12 @@ export async function fetchUnifiedManagerSessions(
     merged.set(s.session_id, {
       sessionId: s.session_id,
       originManagerId: managerId,
-      title: summarizeSessionTitle(s, meta?.name),
+      title: summarizeSessionTitle(s, meta?.name || s.title),
       channel: s.client ? "api" : (s.channel || "web"),
       messageCount: typeof s.message_count === "number" ? s.message_count : 0,
       lastActivityAt: s.last_message_at || meta?.lastActiveAt || s.first_message_at || null,
       preview: (s.last_content || "").replace(/\s+/g, " ").trim(),
-      state: meta?.state ?? "active",
+      state: meta?.state ?? (s.state === "archived" ? "archived" : "active"),
       isNamedOperator: Boolean(meta),
       resident: meta?.resident ?? false,
     });
@@ -238,12 +252,12 @@ export async function fetchUnifiedManagerSessions(
             sessionId: s.session_id,
             originManagerId: originId,
             originManagerLabel: originLabel,
-            title: summarizeSessionTitle(s),
+            title: summarizeSessionTitle(s, s.title),
             channel: s.client ? "api" : (s.channel || "web"),
             messageCount: count,
             lastActivityAt: s.last_message_at || s.first_message_at || null,
             preview: (s.last_content || "").replace(/\s+/g, " ").trim(),
-            state: "active",
+            state: s.state === "archived" ? "archived" : "active",
             isNamedOperator: false,
             resident: false,
           });
@@ -290,6 +304,105 @@ export async function restoreOperatorSession(sessionId: string): Promise<boolean
   }
 }
 
+function usesNamedOperatorApi(item: UnifiedManagerSession): boolean {
+  return item.isNamedOperator && item.originManagerId === "manager";
+}
+
+function formatSessionRenameError(err: unknown): string {
+  if (err instanceof V1Error) {
+    switch (err.details?.reason) {
+      case "name_empty":
+        return "会话名称不能为空";
+      case "name_too_long":
+        return "会话名称不能超过 40 个字符";
+      case "name_invalid_character":
+        return "会话名称包含不支持的字符";
+      case "name_reserved":
+        return "不能使用保留名称（main / 主会话）";
+      case "name_taken":
+        return "已有同名活跃会话，请更换名称";
+      default:
+        return err.message || "重命名失败，请稍后重试";
+    }
+  }
+  return err instanceof Error && err.message ? err.message : "重命名失败，请稍后重试";
+}
+
+export async function renameUnifiedSession(
+  item: UnifiedManagerSession,
+  name: string,
+): Promise<{ ok: boolean; title?: string; error?: string }> {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return { ok: false, error: "会话名称不能为空" };
+  }
+  if (trimmed.length > 40) {
+    return { ok: false, error: "会话名称不能超过 40 个字符" };
+  }
+  try {
+    if (usesNamedOperatorApi(item)) {
+      const res = await callV1<{ name?: string }>("/api/v1/manager_sessions/rename", {
+        session_id: item.sessionId,
+        name: trimmed,
+      });
+      if (res && !("status" in res)) {
+        return { ok: true, title: res.name?.trim() || trimmed };
+      }
+      return { ok: false, error: "重命名失败，请稍后重试" };
+    }
+    const res = await callV1<{ title?: string | null }>("/api/v1/operator_chat/update_session", {
+      session_id: item.sessionId,
+      title: trimmed,
+    });
+    if (res && !("status" in res)) {
+      return { ok: true, title: res.title?.trim() || trimmed };
+    }
+    return { ok: false, error: "重命名失败，请稍后重试" };
+  } catch (err) {
+    return { ok: false, error: formatSessionRenameError(err) };
+  }
+}
+
+export async function archiveUnifiedSession(item: UnifiedManagerSession): Promise<boolean> {
+  try {
+    if (usesNamedOperatorApi(item)) {
+      const res = await callV1<{ state?: string }>("/api/v1/manager_sessions/archive", {
+        session_id: item.sessionId,
+      });
+      return Boolean(res && !("status" in res) && res.state === "archived");
+    }
+    const res = await callV1<{ state?: string }>("/api/v1/operator_chat/update_session", {
+      session_id: item.sessionId,
+      state: "archived",
+    });
+    return Boolean(res && !("status" in res) && res.state === "archived");
+  } catch {
+    return false;
+  }
+}
+
+export async function restoreUnifiedSession(item: UnifiedManagerSession): Promise<boolean> {
+  try {
+    if (usesNamedOperatorApi(item)) {
+      const res = await callV1<{ state?: string }>("/api/v1/manager_sessions/restore", {
+        session_id: item.sessionId,
+      });
+      return Boolean(res && !("status" in res) && res.state === "active");
+    }
+    const res = await callV1<{ state?: string }>("/api/v1/operator_chat/update_session", {
+      session_id: item.sessionId,
+      state: "active",
+    });
+    return Boolean(res && !("status" in res) && res.state === "active");
+  } catch {
+    return false;
+  }
+}
+
+function sessionRowKey(item: Pick<UnifiedManagerSession, "originManagerId" | "sessionId">): string {
+  return `${item.originManagerId}:${item.sessionId}`;
+}
+
 export function WorkAgentSessions({
   selection,
   activeManagerSessionId,
@@ -317,7 +430,13 @@ export function WorkAgentSessions({
   const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
   const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
   const [creating, setCreating] = useState<boolean>(false);
-  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [archivedOpen, setArchivedOpen] = useState<boolean>(false);
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState<string>("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [savingRename, setSavingRename] = useState<boolean>(false);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -346,6 +465,18 @@ export function WorkAgentSessions({
     return () => ctrl.abort();
   }, [refreshToken, loadSessions]);
 
+  useEffect(() => {
+    if (!editingKey) return;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [editingKey]);
+
+  const activeSessions = sessions.filter((s) => s.state !== "archived");
+  const archivedSessions = sessions.filter((s) => s.state === "archived");
+
   const handleNewSession = async () => {
     if (creating) return;
     setCreating(true);
@@ -360,17 +491,90 @@ export function WorkAgentSessions({
     }
   };
 
-  const handleRestore = async (sessionId: string) => {
-    setRestoringId(sessionId);
+  const beginRename = (item: UnifiedManagerSession) => {
+    setEditingKey(sessionRowKey(item));
+    setDraftTitle(item.title);
+    setRenameError(null);
+  };
+
+  const cancelRename = () => {
+    setEditingKey(null);
+    setDraftTitle("");
+    setRenameError(null);
+  };
+
+  const commitRename = async (item: UnifiedManagerSession) => {
+    if (savingRename) return;
+    setSavingRename(true);
+    setRenameError(null);
     try {
-      const ok = await restoreOperatorSession(sessionId);
-      if (ok) {
-        loadSessions();
+      const res = await renameUnifiedSession(item, draftTitle);
+      if (!res.ok) {
+        setRenameError(res.error || "重命名失败，请稍后重试");
+        return;
+      }
+      const nextTitle = res.title || draftTitle.trim();
+      setSessions((prev) =>
+        prev.map((row) =>
+          sessionRowKey(row) === sessionRowKey(item) ? { ...row, title: nextTitle } : row,
+        ),
+      );
+      setEditingKey(null);
+      setDraftTitle("");
+      setRenameError(null);
+      loadSessions();
+    } finally {
+      setSavingRename(false);
+    }
+  };
+
+  const handleArchive = async (item: UnifiedManagerSession) => {
+    const rowKey = sessionRowKey(item);
+    if (busyKey === rowKey) return;
+    if (editingKey === rowKey) cancelRename();
+    setBusyKey(rowKey);
+    try {
+      const ok = await archiveUnifiedSession(item);
+      if (!ok) return;
+      const remainingActive = activeSessions.filter((s) => sessionRowKey(s) !== rowKey);
+      setSessions((prev) =>
+        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "archived" } : row)),
+      );
+      loadSessions();
+      const isCurrent =
+        selection.kind === "manager"
+        && selectedSessionId === item.sessionId
+        && selectedManagerId === item.originManagerId;
+      if (isCurrent) {
         onBeforeNavigate?.();
-        onSelectSession?.("manager", sessionId);
+        if (remainingActive.length > 0 && onSelectSession) {
+          onSelectSession(remainingActive[0].originManagerId, remainingActive[0].sessionId);
+        } else {
+          onOpenManager("manager");
+        }
       }
     } finally {
-      setRestoringId(null);
+      setBusyKey(null);
+    }
+  };
+
+  const handleRestore = async (item: UnifiedManagerSession) => {
+    const rowKey = sessionRowKey(item);
+    if (busyKey === rowKey) return;
+    if (editingKey === rowKey) cancelRename();
+    setBusyKey(rowKey);
+    try {
+      const ok = await restoreUnifiedSession(item);
+      if (!ok) return;
+      setSessions((prev) =>
+        prev.map((row) => (sessionRowKey(row) === rowKey ? { ...row, state: "active" } : row)),
+      );
+      loadSessions();
+      onBeforeNavigate?.();
+      if (onSelectSession) onSelectSession(item.originManagerId, item.sessionId);
+      else onOpenManager(item.originManagerId);
+    } finally {
+      setBusyKey(null);
     }
   };
 
@@ -378,12 +582,176 @@ export function WorkAgentSessions({
     selection.kind === "manager"
     && !sessions.some((s) => s.sessionId === selectedSessionId && s.originManagerId === selectedManagerId);
 
+  const renderSessionRow = (item: UnifiedManagerSession, archived: boolean) => {
+    const rowKey = sessionRowKey(item);
+    const isCurrent =
+      selection.kind === "manager"
+      && selectedSessionId === item.sessionId
+      && selectedManagerId === item.originManagerId;
+    const isLegacyScenario = item.originManagerId !== "manager";
+    const isEditing = editingKey === rowKey;
+    const isBusy = busyKey === rowKey;
+
+    if (isEditing) {
+      return (
+        <div key={rowKey} data-editing-session-id={item.sessionId} className="space-y-0.5 rounded-lg bg-muted/60 px-1.5 py-1">
+          <form
+            className="flex items-center gap-1"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void commitRename(item);
+            }}
+          >
+            <input
+              ref={renameInputRef}
+              type="text"
+              value={draftTitle}
+              disabled={savingRename}
+              aria-label={`编辑会话名称 ${item.title}`}
+              onChange={(event) => {
+                setDraftTitle(event.target.value);
+                if (renameError) setRenameError(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  cancelRename();
+                }
+              }}
+              className={cn(
+                "min-w-0 flex-1 rounded border border-border bg-background px-1.5 py-0.5 text-xs text-foreground",
+                FOCUS,
+              )}
+            />
+            <button
+              type="submit"
+              aria-label="保存会话名称"
+              title="保存 (Enter)"
+              disabled={savingRename}
+              className={ROW_ACTION_BTN}
+            >
+              <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              aria-label="取消重命名"
+              title="取消 (Esc)"
+              disabled={savingRename}
+              onClick={cancelRename}
+              className={ROW_ACTION_BTN}
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </form>
+          {renameError && (
+            <p role="alert" className="px-1 text-[11px] text-destructive">
+              {renameError}
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div key={rowKey} className="group flex items-center gap-0.5">
+        <button
+          type="button"
+          data-session-id={item.sessionId}
+          data-origin-manager-id={item.originManagerId}
+          aria-current={isCurrent ? "true" : undefined}
+          onClick={() => {
+            onBeforeNavigate?.();
+            if (onSelectSession) onSelectSession(item.originManagerId, item.sessionId);
+            else onOpenManager(item.originManagerId);
+          }}
+          className={cn(
+            "flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left transition-colors",
+            FOCUS,
+            isCurrent
+              ? "bg-muted/80 text-foreground"
+              : archived
+                ? "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                : "text-foreground/85 hover:bg-accent/75",
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            <MessageSquare className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+            <span
+              className="min-w-0 flex-1 truncate text-xs font-medium"
+              onDoubleClick={(event) => {
+                event.stopPropagation();
+                beginRename(item);
+              }}
+            >
+              {item.title}
+            </span>
+            {isLegacyScenario && item.originManagerLabel && (
+              <span
+                data-legacy-scenario-badge=""
+                title={`历史场景会话 · ${item.originManagerLabel}`}
+                className="max-w-20 shrink-0 truncate rounded bg-muted/60 px-1 py-0 text-[10px] text-muted-foreground"
+              >
+                {item.originManagerLabel}
+              </span>
+            )}
+            <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
+              {channelBadgeLabel(item.channel)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate">
+              {item.preview || (item.messageCount > 0 ? `${item.messageCount} 条消息` : "空会话")}
+            </span>
+            {item.lastActivityAt && (
+              <span className="shrink-0 tabular-nums text-[10px]">{formatWhen(item.lastActivityAt)}</span>
+            )}
+          </div>
+        </button>
+        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100">
+          <button
+            type="button"
+            aria-label={`重命名会话 ${item.title}`}
+            title="重命名会话"
+            disabled={isBusy}
+            onClick={() => beginRename(item)}
+            className={ROW_ACTION_BTN}
+          >
+            <Pencil className="h-3 w-3" aria-hidden="true" />
+          </button>
+          {archived ? (
+            <button
+              type="button"
+              aria-label={`恢复会话 ${item.title}`}
+              title="恢复会话"
+              disabled={isBusy}
+              onClick={() => void handleRestore(item)}
+              className={ROW_ACTION_BTN}
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-label={`归档会话 ${item.title}`}
+              title="归档会话"
+              disabled={isBusy}
+              onClick={() => void handleArchive(item)}
+              className={ROW_ACTION_BTN}
+            >
+              <Archive className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div data-work-agents="">
       <WorkCollapsibleSection
         id="sessions"
         title="会话"
-        count={sessions.length > 0 ? sessions.length : undefined}
+        count={activeSessions.length > 0 ? activeSessions.length : undefined}
         defaultOpen={true}
         bodyClassName="px-2 pb-2"
         actions={
@@ -421,10 +789,10 @@ export function WorkAgentSessions({
           </p>
         )}
 
-        {sessions.length === 0 ? (
+        {activeSessions.length === 0 ? (
           <a
             href="#work/manager"
-            aria-current={selection.kind === "manager" ? "page" : undefined}
+            aria-current={selection.kind === "manager" && isPrimarySelected ? "page" : undefined}
             onClick={(event) => {
               if (!isPlainClick(event)) return;
               event.preventDefault();
@@ -434,7 +802,7 @@ export function WorkAgentSessions({
             className={cn(
               "flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-sm transition-colors pointer-coarse:min-h-11",
               FOCUS,
-              selection.kind === "manager"
+              selection.kind === "manager" && isPrimarySelected
                 ? "bg-muted/80 font-medium text-foreground"
                 : "text-foreground/85 hover:bg-accent/75",
             )}
@@ -471,78 +839,39 @@ export function WorkAgentSessions({
                 <span className="shrink-0 text-[10px] text-muted-foreground">新对话</span>
               </a>
             )}
-            {sessions.slice(0, 30).map((item) => {
-              const isCurrent =
-                selection.kind === "manager"
-                && selectedSessionId === item.sessionId
-                && selectedManagerId === item.originManagerId;
-              const isLegacyScenario = item.originManagerId !== "manager";
-              return (
-                <div key={`${item.originManagerId}:${item.sessionId}`} className="group flex items-center gap-1">
-                  <button
-                    type="button"
-                    data-session-id={item.sessionId}
-                    data-origin-manager-id={item.originManagerId}
-                    aria-current={isCurrent ? "true" : undefined}
-                    onClick={() => {
-                      onBeforeNavigate?.();
-                      if (onSelectSession) onSelectSession(item.originManagerId, item.sessionId);
-                      else onOpenManager(item.originManagerId);
-                    }}
-                    className={cn(
-                      "flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left transition-colors",
-                      FOCUS,
-                      isCurrent
-                        ? "bg-muted/80 text-foreground"
-                        : "text-foreground/85 hover:bg-accent/75",
-                    )}
-                  >
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <MessageSquare className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{item.title}</span>
-                      {isLegacyScenario && item.originManagerLabel && (
-                        <span
-                          data-legacy-scenario-badge=""
-                          title={`历史场景会话 · ${item.originManagerLabel}`}
-                          className="max-w-20 shrink-0 truncate rounded bg-muted/60 px-1 py-0 text-[10px] text-muted-foreground"
-                        >
-                          {item.originManagerLabel}
-                        </span>
-                      )}
-                      <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
-                        {channelBadgeLabel(item.channel)}
-                      </span>
-                      {item.state === "archived" && (
-                        <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">已归档</span>
-                      )}
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                      <span className="min-w-0 flex-1 truncate">
-                        {item.preview || (item.messageCount > 0 ? `${item.messageCount} 条消息` : "空会话")}
-                      </span>
-                      {item.lastActivityAt && (
-                        <span className="shrink-0 tabular-nums text-[10px]">{formatWhen(item.lastActivityAt)}</span>
-                      )}
-                    </div>
-                  </button>
-                  {item.state === "archived" && (
-                    <button
-                      type="button"
-                      aria-label={`恢复会话 ${item.title}`}
-                      title="恢复会话"
-                      disabled={restoringId === item.sessionId}
-                      onClick={() => void handleRestore(item.sessionId)}
-                      className={cn(
-                        "flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground",
-                        FOCUS,
-                      )}
-                    >
-                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+            {activeSessions.slice(0, 30).map((item) => renderSessionRow(item, false))}
+          </div>
+        )}
+
+        {archivedSessions.length > 0 && (
+          <div className="mt-1.5 border-t border-border/40 pt-1">
+            <button
+              type="button"
+              data-archived-sessions-toggle=""
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((prev) => !prev)}
+              className={cn(
+                "flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground",
+                FOCUS,
+              )}
+            >
+              {archivedOpen ? (
+                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+              )}
+              <Archive className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+              <span>已归档 ({archivedSessions.length})</span>
+            </button>
+            {archivedOpen && (
+              <div
+                data-archived-sessions-list=""
+                aria-label="已归档会话"
+                className="mt-0.5 max-h-40 space-y-0.5 overflow-y-auto overscroll-contain pr-0.5"
+              >
+                {archivedSessions.map((item) => renderSessionRow(item, true))}
+              </div>
+            )}
           </div>
         )}
       </WorkCollapsibleSection>

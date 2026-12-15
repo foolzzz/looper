@@ -5,14 +5,25 @@ save failures return unavailable instead of claiming persistence succeeded.
 Client-owned ``chat.*`` operations and channel delivery are unchanged.
 """
 
+import asyncio
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
+import logging
+from typing import Any
 import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from ...db import chat, managers as db_managers, operator_sessions as db_operator_sessions, task_chat
+from ...db import (
+    chat,
+    managers as db_managers,
+    operator_sessions as db_operator_sessions,
+    system_settings as db_system_settings,
+    task_chat,
+)
+from ...db.connection import PoolNotInitializedError
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..chat_targets import list_chat_targets
@@ -20,6 +31,11 @@ from ..operator_sessions import MAX_ACTIVE_OPERATOR_SESSIONS, MAX_NAME_LENGTH, I
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
 from ..session_routing import new_operator_thread_id
+
+logger = logging.getLogger(__name__)
+
+SESSION_PREFS_KEY = "chat.session_prefs"
+_SESSION_PREFS_LOCK = asyncio.Lock()
 
 
 _ID = {"type": "string", "minLength": 1}
@@ -35,9 +51,18 @@ CHAT_TARGET_INFO = {"oneOf": [MANAGER_TARGET, PLANNER_TARGET, *(
     _object({"kind": {"const": kind}, **_STEP_FIELDS},
             ["kind", *(key for key in _STEP_FIELDS if key != "task_role")], closed=True)
     for kind in ("worker", "reviewer"))]}
-CHAT_SESSION = _object({**dict.fromkeys(("session_id", "channel", "first_message_at", "last_message_at",
-                                        "last_role", "last_content"), _STR), "message_count": _INT,
-    "client": {"oneOf": [_object({"id": _STR, "name": _STR}, closed=True), {"type": "null"}]}}, closed=True)
+_CHAT_SESSION_REQUIRED = (
+    "session_id", "channel", "first_message_at", "last_message_at",
+    "last_role", "last_content", "message_count", "client",
+)
+CHAT_SESSION = _object({
+    **dict.fromkeys(("session_id", "channel", "first_message_at", "last_message_at",
+                     "last_role", "last_content"), _STR),
+    "message_count": _INT,
+    "client": {"oneOf": [_object({"id": _STR, "name": _STR}, closed=True), {"type": "null"}]},
+    "title": _NULL_STR,
+    "state": {"enum": ["active", "archived"]},
+}, _CHAT_SESSION_REQUIRED, closed=True)
 DB_CHAT_MESSAGE = _object({**dict.fromkeys(("message_id", "role", "content", "created_at", "channel"), _STR),
     "delivery_failure": {"enum": ["no_chat", "send_failed", None]}, "delivery_error": _NULL_STR},
     ["message_id", "role", "content", "created_at"], closed=True)
@@ -72,6 +97,17 @@ OPERATIONS = (
         "source_session_id": _STR,
         "copied_count": _INT,
         "title": _STR,
+    }, closed=True), ["session_id"], risk="write"),
+    _op("update_session", {
+        "session_id": _ID,
+        "title": _NULL_STR,
+        "state": {"enum": ["active", "archived"]},
+    }, _object({
+        "session_id": _STR,
+        "title": _NULL_STR,
+        "state": {"enum": ["active", "archived"]},
+        "archived_at": _NULL_STR,
+        "updated_at": _STR,
     }, closed=True), ["session_id"], risk="write"),
 )
 RESULTS = {}
@@ -194,6 +230,99 @@ async def _fork_session(server, arguments):
     })
 
 
+def _parse_session_prefs(raw: str | None) -> dict[str, dict[str, Any]]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        logger.warning("ignoring malformed %s value in system_settings", SESSION_PREFS_KEY)
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(sid): dict(entry)
+        for sid, entry in parsed.items()
+        if isinstance(sid, str) and isinstance(entry, dict)
+    }
+
+
+async def _load_session_prefs(*, ignore_uninitialized: bool = False) -> dict[str, dict[str, Any]]:
+    try:
+        stored = await db_system_settings.get_settings([SESSION_PREFS_KEY])
+    except PoolNotInitializedError:
+        if ignore_uninitialized:
+            return {}
+        raise
+    return _parse_session_prefs(stored.get(SESSION_PREFS_KEY))
+
+
+async def _update_session(arguments: dict[str, Any]) -> dict[str, Any]:
+    has_title = "title" in arguments
+    has_state = "state" in arguments
+    if not has_title and not has_state:
+        raise OpError(ErrorCode.INVALID, "at least one of title or state is required")
+
+    session_id = arguments["session_id"]
+    validated_title: str | None = None
+    if has_title:
+        raw_title = arguments["title"]
+        if raw_title is None:
+            validated_title = None
+        else:
+            try:
+                validated_title, _ = normalize_name(raw_title)
+            except InvalidName as exc:
+                raise OpError(
+                    ErrorCode.INVALID,
+                    f"the session name is not allowed ({exc.reason.value})",
+                    field="title",
+                    details={"reason": exc.reason.value},
+                ) from None
+
+    next_entry: dict[str, Any] = {}
+
+    def apply(current_raw: str | None) -> str:
+        prefs = _parse_session_prefs(current_raw)
+        existing = prefs.get(session_id) or {}
+        prev_title = existing.get("title") if isinstance(existing.get("title"), str) else None
+        prev_state = "archived" if existing.get("state") == "archived" else "active"
+        prev_archived_at = existing.get("archived_at") if isinstance(existing.get("archived_at"), str) else None
+        now = datetime.now(timezone.utc).isoformat()
+
+        title = validated_title if has_title else prev_title
+        state = arguments["state"] if has_state else prev_state
+        if has_state:
+            if state == "archived":
+                archived_at = prev_archived_at if (prev_state == "archived" and prev_archived_at) else now
+            else:
+                archived_at = None
+        else:
+            archived_at = prev_archived_at if state == "archived" else None
+
+        entry = {
+            "title": title,
+            "state": state,
+            "archived_at": archived_at,
+            "updated_at": now,
+        }
+        prefs[session_id] = entry
+        next_entry.clear()
+        next_entry.update(entry)
+        return json.dumps(prefs, ensure_ascii=False)
+
+    async with _SESSION_PREFS_LOCK:
+        await db_system_settings.update_setting(SESSION_PREFS_KEY, apply)
+
+    return _plain({
+        "session_id": session_id,
+        "title": next_entry["title"],
+        "state": next_entry["state"],
+        "archived_at": next_entry["archived_at"],
+        "updated_at": next_entry["updated_at"],
+    })
+
+
 async def run(server, operation, arguments, principal, headers):
     action = operation.operation_id.removeprefix("operator_chat.")
     if action == "targets":
@@ -205,6 +334,8 @@ async def run(server, operation, arguments, principal, headers):
         return {"ok": True}
     if action == "fork_session":
         return await _fork_session(server, arguments)
+    if action == "update_session":
+        return await _update_session(arguments)
     manager_id = arguments.get("manager") or "manager"
     session_id = arguments.get("session_id") or None
     if action == "sessions" and manager_id != "manager" and await db_managers.get_manager(manager_id) is None:
@@ -215,9 +346,15 @@ async def run(server, operation, arguments, principal, headers):
         raise await server._foreign_thread_error(owner)
     if action == "sessions":
         sessions = await chat.list_sessions(session_id=session_id, manager_id=manager_id)
+        prefs = await _load_session_prefs(ignore_uninitialized=True)
         for session in sessions:
             client_id, client_name = session.pop("client_id"), session.pop("client_name")
             session["client"] = {"id": client_id, "name": client_name} if client_id is not None else None
+            pref = prefs.get(session["session_id"])
+            raw_title = pref.get("title") if isinstance(pref, dict) else None
+            raw_state = pref.get("state") if isinstance(pref, dict) else None
+            session["title"] = raw_title if isinstance(raw_title, str) and raw_title else None
+            session["state"] = "archived" if raw_state == "archived" else "active"
         return _plain({"sessions": sessions})
     before = _read_cursor(server, arguments["before"], session_id) if "before" in arguments else None
     messages, has_more, next_id = await chat.older_messages(session_id, before=before, limit=arguments.get("limit", 200))

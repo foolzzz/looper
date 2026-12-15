@@ -1276,6 +1276,10 @@ export interface ChatSession {
   /** Who sent the last message ("user" or "assistant") and its first 200 characters. */
   last_role: string;
   last_content: string;
+  /** Optional custom title override from operator_chat.update_session. */
+  title?: string | null;
+  /** Session archive state ("active" by default). */
+  state?: "active" | "archived";
 }
 
 export async function fetchChatSessions(managerId = "manager", signal?: AbortSignal): Promise<ChatSession[]> {
