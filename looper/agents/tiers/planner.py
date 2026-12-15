@@ -2410,11 +2410,17 @@ class PlannerAgent:
             **({"gate_id": gate_id} if gate_id is not None else {}),
         })
         from .. import mobile_push
+        gate_entity_id = str(gate_id if gate_id is not None else step.step_id)
         mobile_push.schedule_notify(
             "gate_opened",
-            str(gate_id if gate_id is not None else step.step_id),
+            gate_entity_id,
             title=f"Gate 待批 · {step.label}",
             body=gate.topic[:120],
+            task_id=self._task_id,
+            step_key=step.label,
+            collapse_id=mobile_push.collapse_id_for_event(
+                "gate_opened", gate_entity_id, task_id=self._task_id, step_key=step.label
+            ),
         )
 
     async def _open_wait(self, plan: TaskPlan, step: PlanStep) -> None:

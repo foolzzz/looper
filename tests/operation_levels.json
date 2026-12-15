@@ -299,6 +299,7 @@
  "mobile_devices.list": "inside",
  "mobile_devices.pair_create": "inside",
  "mobile_devices.revoke": "inside",
+ "mobile_devices.test_push": "inside",
  "mobile_devices.update": "inside",
  "mobile_push.configure": "inside",
  "mobile_push.status": "inside",

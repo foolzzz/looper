@@ -89,6 +89,12 @@ struct LooperApp: App {
             )) { pairingURI in
                 IncomingPairingConfirmSheet(pairingURI: pairingURI, store: store)
             }
+            .sheet(item: Binding(
+                get: { isLocked ? nil : store.pendingConfirmation },
+                set: { if $0 == nil { store.dismissPendingConfirmation() } }
+            )) { challenge in
+                ConfirmationChallengeSheet(challenge: challenge, store: store)
+            }
             .alert("Invalid Pairing Link", isPresented: Binding(
                 get: { incomingURLError != nil },
                 set: { if !$0 { incomingURLError = nil } }
