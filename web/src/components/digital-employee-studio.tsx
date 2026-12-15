@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import {
+  Activity,
   Check,
   ChevronDown,
   ChevronRight,
+  KeyRound,
   Pause,
   Play,
   RefreshCw,
@@ -19,37 +21,58 @@ import { Input } from "@/components/ui/input";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   applyRoleTemplate,
+  authorizeConnectorCredential,
   bindOwnedTrigger,
   createLearningProposal,
   decideLearningProposal,
+  deleteConnectorCredential,
   deletePlaybook,
+  detectRuleOfThree,
+  listCollabRequests,
+  listConnectorCredentials,
   listEntityWatches,
   listInboundEvents,
   listLearningProposals,
+  listLedgerHeartbeatHistory,
   listOwnedTriggers,
   listPlaybooks,
   listRoleTemplates,
   listTrustPolicies,
   matchPlaybooks,
   recordTrustOutcome,
+  respondCollabRequest,
+  runLedgerHeartbeat,
   runScratchpadTidy,
+  sendCollabRequest,
   setTrustPolicy,
   transitionEntityWatch,
   unbindOwnedTrigger,
   undoScratchpadTidy,
+  upsertConnectorCredential,
   upsertEntityWatch,
   upsertPlaybook,
+  type ActionPolicy,
   type AutonomyLevel,
+  type CallerTier,
+  type CollabKind,
+  type CollabState,
+  type ConnectorAuthorizeResult,
   type DigitalEmployeePlaybook,
+  type EmployeeCollabRequestRecord,
   type EntityWatchRecord,
+  type HeartbeatOutcome,
+  type HostConnectorCredentialRecord,
   type InboundEventDecision,
   type InboundEventLogRecord,
   type LearningProposalRecord,
   type LearningProposalStatus,
   type LearningTargetKind,
+  type LedgerHeartbeatRunRecord,
+  type LedgerHeartbeatRunResult,
   type MatchedPlaybook,
   type OwnedTriggerBinding,
   type RoleTemplateRecord,
+  type RuleOfThreeResult,
   type ScratchpadTidyResult,
   type StakesLevel,
   type TriggerKind,
@@ -66,7 +89,9 @@ type StudioTab =
   | "templates"
   | "scratchpad"
   | "events"
-  | "learning";
+  | "learning"
+  | "collab"
+  | "vault";
 
 const AUTONOMY_LEVELS: AutonomyLevel[] = ["L0_suggest", "L1_confirm", "L2_act_notify", "L3_silent"];
 const STAKES_LEVELS: StakesLevel[] = ["low", "medium", "high", "critical"];
@@ -102,6 +127,23 @@ function proposalStatusVariant(status: LearningProposalStatus): "outline" | "war
   if (status === "applied" || status === "approved") return "success";
   if (status === "rejected") return "destructive";
   return "warning";
+}
+
+function collabStateVariant(state: CollabState): "outline" | "warning" | "destructive" | "success" {
+  if (state === "answered" || state === "accepted") return "success";
+  if (state === "rejected") return "destructive";
+  if (state === "open") return "warning";
+  return "outline";
+}
+
+function heartbeatOutcomeVariant(outcome: HeartbeatOutcome): "success" | "destructive" {
+  return outcome === "HEARTBEAT_OK" ? "success" : "destructive";
+}
+
+function policyVariant(policy: ActionPolicy): "success" | "warning" | "destructive" {
+  if (policy === "allow") return "success";
+  if (policy === "ask") return "warning";
+  return "destructive";
 }
 
 /** Compact Studio panel for a Digital Employee's Playbooks, Owned Triggers,
@@ -163,12 +205,33 @@ export function DigitalEmployeeStudio({
   // Lazy-loaded Event Bus & Learning Proposals state
   const [events, setEvents] = useState<InboundEventLogRecord[] | null>(null);
   const [proposals, setProposals] = useState<LearningProposalRecord[] | null>(null);
+  const [ruleOfThree, setRuleOfThree] = useState<RuleOfThreeResult | null>(null);
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [lpKind, setLpKind] = useState<LearningTargetKind>("playbook");
   const [lpRef, setLpRef] = useState("");
   const [lpTitle, setLpTitle] = useState("");
   const [lpRationale, setLpRationale] = useState("");
   const [lpProposed, setLpProposed] = useState("");
+
+  // Lazy-loaded Inter-Employee Collaboration & Heartbeat state
+  const [collabs, setCollabs] = useState<EmployeeCollabRequestRecord[] | null>(null);
+  const [heartbeatRuns, setHeartbeatRuns] = useState<LedgerHeartbeatRunRecord[] | null>(null);
+  const [lastHeartbeat, setLastHeartbeat] = useState<LedgerHeartbeatRunResult | null>(null);
+  const [collabTo, setCollabTo] = useState("");
+  const [collabKind, setCollabKind] = useState<CollabKind>("question");
+  const [collabTier, setCollabTier] = useState<CallerTier>("manager");
+  const [collabSubject, setCollabSubject] = useState("");
+  const [collabReplies, setCollabReplies] = useState<Record<string, string>>({});
+  const [hbSlaHours, setHbSlaHours] = useState("24");
+
+  // Lazy-loaded Host Connector Credential Vault state
+  const [credentials, setCredentials] = useState<HostConnectorCredentialRecord[] | null>(null);
+  const [credKind, setCredKind] = useState("github");
+  const [credName, setCredName] = useState("");
+  const [credSecret, setCredSecret] = useState("");
+  const [credPolicy, setCredPolicy] = useState<ActionPolicy>("ask");
+  const [credManagers, setCredManagers] = useState(managerId);
+  const [authResults, setAuthResults] = useState<Record<string, ConnectorAuthorizeResult>>({});
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -225,6 +288,40 @@ export function DigitalEmployeeStudio({
     }
   }, [managerId]);
 
+  const loadCollabAndHeartbeat = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setError("");
+    try {
+      const [reqRows, hbRows] = await Promise.all([
+        listCollabRequests(managerId, signal, { limit: 50 }),
+        listLedgerHeartbeatHistory(managerId, signal, { limit: 20 }),
+      ]);
+      if (signal?.aborted) return;
+      setCollabs(reqRows);
+      setHeartbeatRuns(hbRows);
+    } catch (caught) {
+      if (signal?.aborted) return;
+      setError(errorText(caught));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, [managerId]);
+
+  const loadCredentials = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    setError("");
+    try {
+      const rows = await listConnectorCredentials(signal, { limit: 100 });
+      if (signal?.aborted) return;
+      setCredentials(rows);
+    } catch (caught) {
+      if (signal?.aborted) return;
+      setError(errorText(caught));
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
@@ -245,6 +342,20 @@ export function DigitalEmployeeStudio({
     void loadProposals(controller.signal);
     return () => controller.abort();
   }, [open, tab, proposals, loadProposals]);
+
+  useEffect(() => {
+    if (!open || tab !== "collab" || (collabs !== null && heartbeatRuns !== null)) return;
+    const controller = new AbortController();
+    void loadCollabAndHeartbeat(controller.signal);
+    return () => controller.abort();
+  }, [open, tab, collabs, heartbeatRuns, loadCollabAndHeartbeat]);
+
+  useEffect(() => {
+    if (!open || tab !== "vault" || credentials !== null) return;
+    const controller = new AbortController();
+    void loadCredentials(controller.signal);
+    return () => controller.abort();
+  }, [open, tab, credentials, loadCredentials]);
 
   const runMutation = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -478,6 +589,106 @@ export function DigitalEmployeeStudio({
     });
   };
 
+  const handleDetectRuleOfThree = async () => {
+    await runMutation(async () => {
+      const res = await detectRuleOfThree({ manager_id: managerId, threshold: 3 });
+      setRuleOfThree(res);
+      setNotice(
+        res.candidates.length === 0
+          ? `Rule of Three: 0 promotion candidates across ${res.scanned_count} proposals.`
+          : `Rule of Three: found ${res.candidates.length} candidate(s) ready for deterministic rule promotion.`,
+      );
+    });
+  };
+
+  const handleSendCollab = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!collabTo.trim() || !collabSubject.trim()) return;
+    await runMutation(async () => {
+      const res = await sendCollabRequest({
+        from_manager_id: managerId,
+        to_manager_id: collabTo.trim(),
+        collab_kind: collabKind,
+        caller_tier: collabTier,
+        subject: collabSubject.trim(),
+      });
+      setCollabTo("");
+      setCollabSubject("");
+      setNotice(
+        res.wakes_target
+          ? `Sent ${res.request.collab_kind} (${res.request.collab_id}) to ${res.request.to_manager_id}.`
+          : `Logged status (${res.request.collab_id}) without waking ${res.request.to_manager_id}.`,
+      );
+      await loadCollabAndHeartbeat();
+    });
+  };
+
+  const handleRespondCollab = async (collabId: string, state: "answered" | "accepted" | "rejected") => {
+    await runMutation(async () => {
+      await respondCollabRequest({
+        collab_id: collabId,
+        state,
+        response_text: (collabReplies[collabId] || "").trim(),
+      });
+      setNotice(`Collaboration ${collabId} marked ${state}.`);
+      await loadCollabAndHeartbeat();
+    });
+  };
+
+  const handleRunHeartbeat = async () => {
+    await runMutation(async () => {
+      const res = await runLedgerHeartbeat({
+        manager_id: managerId,
+        sla_hours: Number(hbSlaHours) || 24,
+        persist: true,
+      });
+      setLastHeartbeat(res);
+      setNotice(
+        res.outcome === "HEARTBEAT_OK"
+          ? `HEARTBEAT_OK: scanned ${res.scanned_count} active item(s), zero overdue (quiet).`
+          : `ESCALATED: ${res.escalated_count} overdue item(s) require attention.`,
+      );
+      await loadCollabAndHeartbeat();
+    });
+  };
+
+  const handleUpsertCredential = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!credKind.trim() || !credName.trim() || !credSecret.trim()) return;
+    await runMutation(async () => {
+      const saved = await upsertConnectorCredential({
+        connector_kind: credKind.trim(),
+        display_name: credName.trim(),
+        secret: credSecret,
+        action_policy: credPolicy,
+        allowed_managers: credManagers.split(",").map((m) => m.trim()).filter(Boolean),
+      });
+      setCredName("");
+      setCredSecret("");
+      setNotice(`Stored host credential "${saved.display_name}" (${saved.secret_hint}).`);
+      await loadCredentials();
+    });
+  };
+
+  const handleDeleteCredential = async (credentialId: string) => {
+    await runMutation(async () => {
+      await deleteConnectorCredential(credentialId);
+      setNotice(`Deleted host credential ${credentialId}.`);
+      await loadCredentials();
+    });
+  };
+
+  const handleAuthorizeCredential = async (credentialId: string) => {
+    await runMutation(async () => {
+      const res = await authorizeConnectorCredential({
+        credential_id: credentialId,
+        manager_id: managerId,
+      });
+      setAuthResults((prev) => ({ ...prev, [credentialId]: res }));
+      setNotice(`Access check for ${managerId}: ${res.decision.toUpperCase()} (${res.reason}).`);
+    });
+  };
+
   const tabs: Array<{ key: StudioTab; label: string; count?: number }> = [
     { key: "playbooks", label: "Playbooks", count: playbooks.length },
     { key: "triggers", label: "Triggers", count: triggers.length },
@@ -487,6 +698,8 @@ export function DigitalEmployeeStudio({
     { key: "scratchpad", label: "Scratchpad Tidy" },
     { key: "events", label: "事件总线 (Event Bus)", count: events?.length },
     { key: "learning", label: "学习提案 (Diff 审批)", count: proposals?.length },
+    { key: "collab", label: "协作 & 心跳", count: collabs?.length },
+    { key: "vault", label: "宿主凭据库", count: credentials?.length },
   ];
 
   return (
@@ -925,16 +1138,48 @@ export function DigitalEmployeeStudio({
                   <p className="text-xs text-muted-foreground">
                     Diff-gated self-learning proposals. Playbook changes verify base SHA-256 before applying; knowledge notes never bypass vault Diff review.
                   </p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={loading || busy}
-                    onClick={() => void loadProposals()}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
-                  </Button>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loading || busy}
+                      onClick={() => void handleDetectRuleOfThree()}
+                    >
+                      Rule of Three Check
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loading || busy}
+                      onClick={() => void loadProposals()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    </Button>
+                  </div>
                 </div>
+                {ruleOfThree && (
+                  <div className="space-y-1 rounded-md border border-border p-2">
+                    <p className="text-xs font-medium">
+                      Rule of Three Candidates (threshold ≥ {ruleOfThree.threshold}, scanned {ruleOfThree.scanned_count})
+                    </p>
+                    {ruleOfThree.candidates.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">No repeated correction patterns reached threshold yet.</p>
+                    ) : (
+                      <ul className="space-y-1">
+                        {ruleOfThree.candidates.map((cand) => (
+                          <li key={`${cand.manager_id}:${cand.target_kind}:${cand.normalized_tag}`} className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <Badge variant="warning">{cand.count}x</Badge>
+                            <Badge variant="outline">{cand.target_kind}</Badge>
+                            <code>{cand.normalized_tag}</code>
+                            <Badge variant="success">{cand.recommendation}</Badge>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
                 {!proposals || proposals.length === 0 ? (
                   <p className="text-xs text-muted-foreground">No learning proposals yet.</p>
                 ) : (
@@ -1035,6 +1280,277 @@ export function DigitalEmployeeStudio({
                   <div className="sm:col-span-2">
                     <Button type="submit" size="sm" disabled={busy || !lpRef.trim() || !lpTitle.trim() || !lpProposed.trim()}>
                       Propose Diff
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {tab === "collab" && (
+              <div className="space-y-3">
+                <div className="space-y-2 rounded-md border border-border p-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Activity className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span className="text-xs font-medium">Work-Ledger Quiet Heartbeat Patrol</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <label className="text-xs text-muted-foreground" htmlFor={`${id}-hb-sla`}>SLA (h)</label>
+                      <Input
+                        id={`${id}-hb-sla`}
+                        type="number"
+                        min={1}
+                        max={720}
+                        value={hbSlaHours}
+                        onChange={(e) => setHbSlaHours(e.target.value)}
+                        className="h-8 w-20 text-xs"
+                      />
+                      <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handleRunHeartbeat()}>
+                        Run Heartbeat
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" disabled={loading || busy} onClick={() => void loadCollabAndHeartbeat()}>
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                  {lastHeartbeat && (
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <Badge variant={heartbeatOutcomeVariant(lastHeartbeat.outcome)}>{lastHeartbeat.outcome}</Badge>
+                        <span className="text-muted-foreground">
+                          scanned {lastHeartbeat.scanned_count} · overdue {lastHeartbeat.escalated_count} · notify: {String(lastHeartbeat.notify)}
+                        </span>
+                      </div>
+                      {lastHeartbeat.escalated.length > 0 && (
+                        <ul className="space-y-1">
+                          {lastHeartbeat.escalated.map((item) => (
+                            <li key={item.item_id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <Badge variant="destructive">{item.severity}</Badge>
+                              <code>{item.item_id}</code>
+                              <span>{item.title}</span>
+                              <span className="text-muted-foreground">({item.breach_reason})</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                  {heartbeatRuns && heartbeatRuns.length > 0 && (
+                    <ul className="space-y-1 border-t border-border pt-2">
+                      {heartbeatRuns.slice(0, 5).map((run) => (
+                        <li key={run.run_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant={heartbeatOutcomeVariant(run.outcome)}>{run.outcome}</Badge>
+                            <code className="text-[11px] text-muted-foreground">{run.run_id}</code>
+                          </div>
+                          <span className="text-muted-foreground">
+                            due {run.due_count} · escalated {run.escalated_count}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    Typed Inter-Employee Collaboration: question (hop ≤ 2), handoff (worker tier refused with 403), status (logged without target wakeup).
+                  </p>
+                  {!collabs || collabs.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">No collaboration requests for this Digital Employee yet.</p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {collabs.map((req) => (
+                        <li key={req.collab_id} className="space-y-1.5 rounded-md border border-border p-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge variant="outline">{req.collab_kind}</Badge>
+                            <Badge variant={collabStateVariant(req.state)}>{req.state}</Badge>
+                            <Badge variant="outline">tier: {req.caller_tier}</Badge>
+                            <Badge variant="outline">hop {req.hop_depth}</Badge>
+                            <span className="text-sm font-medium">{req.subject}</span>
+                          </div>
+                          <p className="font-mono text-[11px] text-muted-foreground">
+                            {req.from_manager_id} → {req.to_manager_id}
+                            {req.effective_capabilities.length > 0
+                              ? ` · caps: ${req.effective_capabilities.join(", ")}`
+                              : ""}
+                          </p>
+                          {req.response_text && (
+                            <p className="text-xs text-muted-foreground">Response: {req.response_text}</p>
+                          )}
+                          {req.state === "open" && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Input
+                                aria-label={`Response for ${req.collab_id}`}
+                                value={collabReplies[req.collab_id] || ""}
+                                onChange={(e) =>
+                                  setCollabReplies((prev) => ({ ...prev, [req.collab_id]: e.target.value }))
+                                }
+                                placeholder="Response note…"
+                                className="h-8 min-w-[10rem] flex-1 text-xs"
+                              />
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleRespondCollab(
+                                    req.collab_id,
+                                    req.collab_kind === "handoff" ? "accepted" : "answered",
+                                  )
+                                }
+                              >
+                                {req.collab_kind === "handoff" ? "Accept" : "Answer"}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => void handleRespondCollab(req.collab_id, "rejected")}
+                              >
+                                Reject
+                              </Button>
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleSendCollab(e)}>
+                    <div>
+                      <label className={LABEL} htmlFor={`${id}-col-to`}>Target employee ID</label>
+                      <Input id={`${id}-col-to`} value={collabTo} onChange={(e) => setCollabTo(e.target.value)} placeholder="manager-release" />
+                    </div>
+                    <div>
+                      <label className={LABEL} htmlFor={`${id}-col-kind`}>Kind</label>
+                      <select id={`${id}-col-kind`} className={SELECT} value={collabKind} onChange={(e) => setCollabKind(e.target.value as CollabKind)}>
+                        <option value="question">question</option>
+                        <option value="handoff">handoff</option>
+                        <option value="status">status</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className={LABEL} htmlFor={`${id}-col-tier`}>Caller tier</label>
+                      <select id={`${id}-col-tier`} className={SELECT} value={collabTier} onChange={(e) => setCollabTier(e.target.value as CallerTier)}>
+                        <option value="operator">operator</option>
+                        <option value="manager">manager</option>
+                        <option value="planner">planner</option>
+                        <option value="worker">worker</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className={LABEL} htmlFor={`${id}-col-subj`}>Subject</label>
+                      <Input id={`${id}-col-subj`} value={collabSubject} onChange={(e) => setCollabSubject(e.target.value)} placeholder="Verify deployment readiness" />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <Button type="submit" size="sm" disabled={busy || !collabTo.trim() || !collabSubject.trim()}>
+                        Send Collaboration
+                      </Button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {tab === "vault" && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    Host-managed encrypted connector credentials. Raw secrets and ciphertext are never returned to clients or employees.
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={loading || busy}
+                    onClick={() => void loadCredentials()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                  </Button>
+                </div>
+
+                {!credentials || credentials.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">No host connector credentials stored yet.</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {credentials.map((cred) => {
+                      const auth = authResults[cred.credential_id];
+                      return (
+                        <li key={cred.credential_id} className="space-y-1 rounded-md border border-border p-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
+                              <span className="text-sm font-medium">{cred.display_name}</span>
+                              <Badge variant="outline">{cred.connector_kind}</Badge>
+                              <code className="text-xs text-muted-foreground">{cred.secret_hint}</code>
+                              <Badge variant={policyVariant(cred.action_policy)}>{cred.action_policy}</Badge>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={busy}
+                                onClick={() => void handleAuthorizeCredential(cred.credential_id)}
+                              >
+                                Check Access
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy}
+                                aria-label={`Delete credential ${cred.display_name}`}
+                                onClick={() => void handleDeleteCredential(cred.credential_id)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            Allowed managers: {cred.allowed_managers.length > 0 ? cred.allowed_managers.join(", ") : "none (fail-closed)"}
+                          </p>
+                          {auth && (
+                            <p className="text-xs text-muted-foreground">
+                              Gate for {auth.manager_id}: <strong>{auth.decision}</strong> — {auth.reason}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                <form className="grid gap-2 rounded-md border border-border p-2 sm:grid-cols-2" onSubmit={(e) => void handleUpsertCredential(e)}>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-cv-kind`}>Connector kind</label>
+                    <Input id={`${id}-cv-kind`} value={credKind} onChange={(e) => setCredKind(e.target.value)} placeholder="github, webhook, slack" />
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-cv-name`}>Display name</label>
+                    <Input id={`${id}-cv-name`} value={credName} onChange={(e) => setCredName(e.target.value)} placeholder="GitHub Webhook Secret" />
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-cv-secret`}>Secret (encrypted on host)</label>
+                    <Input id={`${id}-cv-secret`} type="password" value={credSecret} onChange={(e) => setCredSecret(e.target.value)} placeholder="whsec_…" />
+                  </div>
+                  <div>
+                    <label className={LABEL} htmlFor={`${id}-cv-policy`}>Action policy</label>
+                    <select id={`${id}-cv-policy`} className={SELECT} value={credPolicy} onChange={(e) => setCredPolicy(e.target.value as ActionPolicy)}>
+                      <option value="ask">ask</option>
+                      <option value="allow">allow</option>
+                      <option value="off">off</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className={LABEL} htmlFor={`${id}-cv-mgrs`}>Allowed managers (comma-separated)</label>
+                    <Input id={`${id}-cv-mgrs`} value={credManagers} onChange={(e) => setCredManagers(e.target.value)} placeholder="manager-ops, manager-dev" />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Button type="submit" size="sm" disabled={busy || !credKind.trim() || !credName.trim() || !credSecret.trim()}>
+                      Store Credential
                     </Button>
                   </div>
                 </form>

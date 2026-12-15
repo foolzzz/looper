@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Bot, CalendarClock, Cloud, GitBranch, Globe, MessageSquare, Cpu, KeyRound, Layers, Library, MessageCircle, Puzzle, Shield, Smartphone, Users, UserCog, Webhook, type LucideIcon } from "lucide-react";
+import { ArrowLeftRight, Bot, CalendarClock, Cloud, GitBranch, Globe, Keyboard, MessageSquare, Cpu, KeyRound, Layers, Library, MessageCircle, Puzzle, Shield, Smartphone, Users, UserCog, Webhook, type LucideIcon } from "lucide-react";
 
 /**
  * An Agent Profile: a row of `agent_profiles` (the API's `/api/v1/profiles/*`), a runtime, an LLM provider and a
@@ -35,6 +35,7 @@ export const SETTINGS_PAGES = [
   { id: "recording", label: "Request recording", icon: Library },
   { id: "gateway", label: "Local gateway", icon: Cloud },
   { id: "transfer", label: "Import / Export", icon: ArrowLeftRight },
+  { id: "shortcuts", label: "Shortcuts", icon: Keyboard },
 ] as const satisfies readonly { id: string; label: string; icon: LucideIcon }[];
 
 export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];

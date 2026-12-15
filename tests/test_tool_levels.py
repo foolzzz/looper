@@ -300,6 +300,13 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "tasks.git_commit_push": MACHINE,  # stages explicit paths, commits and optionally pushes a local task branch
     "tasks.pr_status": MACHINE,  # queries PR metadata, CI checks and review comments via the local gh CLI
     "tasks.pr_create": MACHINE,  # pushes a feature branch and creates a PR via the local gh CLI
+    "tasks.attachments_list": MACHINE,  # reads confined .looper-attachments metadata from a local task workspace
+    "tasks.attachment_upload": MACHINE,  # materializes a read-only attachment into a local task workspace
+    "tasks.attachment_delete": MACHINE,  # removes a confined attachment file from a local task workspace
+    "browser.cookie_import_validate": MACHINE,  # validates domain-scoped Mode A cookie credentials on this machine
+    "browser.cookie_import_save": MACHINE,  # persists 0o600 per-domain cookie sets under the runtime data directory
+    "browser.cookie_import_list": MACHINE,  # reads redacted per-domain cookie metadata from the runtime data directory
+    "browser.cookie_import_clear": MACHINE,  # deletes stored Mode A cookie files from the runtime data directory
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing

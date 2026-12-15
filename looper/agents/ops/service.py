@@ -409,15 +409,16 @@ class ManagerOps:
         if definition is None or not definition.enabled:
             raise OpError(ErrorCode.FORBIDDEN, "this Manager was turned off")
         current = scope_for(definition, keys or (), [row["key"] for row in await db_workflows.list_workflows()])
+        current = await self._with_ledger_tools(current)
         current = await self._with_skill_proposal_tool(current)
         if self._scope is scope:  # not replaced meanwhile by the fleet
             self.set_scope(current)
         return current
 
     async def _with_ledger_tools(self, scope: OpsScope) -> OpsScope:
-        """The default Manager has the ledger's two tools exactly while ``ledger.enabled`` is on; no other Manager
-        does. Off, the scope is returned as it is, so its tool list is what it was before the ledger existed."""
-        if scope.manager_id != DEFAULT_MANAGER_ID or scope.tool_scope is not ManagerTools.ALL:
+        """Managers with full tool scope have the ledger's two tools while ``ledger.enabled`` is on; each specialist
+        Manager's calls stay isolated to its own ``manager_id`` ledger. Off, the scope is returned as it is."""
+        if scope.tool_scope is not ManagerTools.ALL:
             return scope
         try:
             wanted = await db_ledger.enabled()

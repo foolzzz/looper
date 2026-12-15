@@ -443,6 +443,18 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
+        # Digital Employee proactive governance presets, stale attention bulk-ack, and scoped ledger summary: operator-only.
+        "proactive_delivery.apply_preset", "attention.acknowledge_stale", "ledger.summary",
+        # Multi-profile cross-review & arbiter orchestrator: operator-only settings & synthesis; no Manager tool.
+        "cross_review.presets_list", "cross_review.presets_save",
+        "cross_review.presets_delete", "cross_review.evaluate_findings",
+        # Inter-Employee Collab, Host Connector Vault, Heartbeat & Rule of Three (DE-4): operator-only, no Manager tool.
+        "employee_collab.send", "employee_collab.list", "employee_collab.respond",
+        "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
+        "ledger_heartbeat.run", "ledger_heartbeat.history",
+        "learning_proposals.rule_of_three",
+        # Task multimodal workspace attachments: operator-only; no Manager tool.
+        "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
         "quick_squad.presets_delete", "tasks.room_post"}

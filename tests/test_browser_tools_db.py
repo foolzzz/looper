@@ -299,7 +299,7 @@ def test_v1_browser_domain_is_switch_gated_and_persists_profile_and_login_state(
         assert api_v1.find("POST", "/api/v1/browser/profile_get") is None
         assert all("browser" not in op.operation_id for op in api_v1.operations())
 
-        # Turn on: all 11 operations appear and execute cleanly.
+        # Turn on: all 15 operations appear and execute cleanly.
         browser_settings.set_enabled(True)
         op_ids = {op.operation_id for op in api_v1.operations() if op.operation_id.startswith("browser.")}
         assert op_ids == {
@@ -314,6 +314,10 @@ def test_v1_browser_domain_is_switch_gated_and_persists_profile_and_login_state(
             "browser.confirmations_list",
             "browser.project_get",
             "browser.project_update",
+            "browser.cookie_import_validate",
+            "browser.cookie_import_save",
+            "browser.cookie_import_list",
+            "browser.cookie_import_clear",
         }
         from looper.agents.v1_domains import browser as browser_domain
 

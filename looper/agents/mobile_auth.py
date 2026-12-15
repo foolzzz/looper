@@ -91,6 +91,13 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "tasks.git_commit_push",
     "tasks.pr_create",
     "tasks.file_write",
+    "proactive_delivery.apply_preset",
+    "attention.acknowledge_stale",
+    "tasks.attachment_upload",
+    "tasks.attachment_delete",
+    "browser.cookie_import_validate",
+    "browser.cookie_import_save",
+    "browser.cookie_import_clear",
     "tasks.room_post",
     "digital_employees.playbooks_upsert",
     "digital_employees.playbooks_delete",
@@ -107,6 +114,13 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "inbound_bus.github_ingest",
     "learning_proposals.create",
     "learning_proposals.decide",
+    "cross_review.presets_save",
+    "cross_review.presets_delete",
+    "employee_collab.send",
+    "employee_collab.respond",
+    "connector_vault.upsert",
+    "connector_vault.delete",
+    "ledger_heartbeat.run",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
