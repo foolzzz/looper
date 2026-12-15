@@ -10,6 +10,7 @@ import {
   Tray,
   WebContentsView,
   app,
+  dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -49,6 +50,7 @@ import {
 } from "../core/worktree-opener";
 import { DesktopTerminalManager } from "../core/terminal-manager";
 import { DesktopServiceManager } from "../core/desktop-service-manager";
+import { checkForUpdates, isTrustedReleaseUrl } from "../core/update-checker";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -80,6 +82,7 @@ let pairWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let serverStore: ServerStore | null = null;
 let isQuitting = false;
+let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
 let offlineRetryTimer: NodeJS.Timeout | null = null;
 let lastAttentionCount = 0;
@@ -685,6 +688,65 @@ async function handlePairingUri(uri: string): Promise<{ ok: boolean; error?: str
   }
 }
 
+function showMessageDialog(options: Electron.MessageBoxOptions): Promise<Electron.MessageBoxReturnValue> {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    return dialog.showMessageBox(mainWindow, options);
+  }
+  return dialog.showMessageBox(options);
+}
+
+async function handleCheckForUpdates(): Promise<void> {
+  if (isCheckingUpdates) return;
+  isCheckingUpdates = true;
+  try {
+    const result = await checkForUpdates(app.getVersion());
+    if (result.updateAvailable) {
+      const notesPreview =
+        result.notes.length > 600 ? `${result.notes.slice(0, 600).trimEnd()}…` : result.notes;
+      const detailLines = [
+        `当前版本：v${result.currentVersion}`,
+        `最新版本：v${result.latestVersion}`,
+      ];
+      if (notesPreview) {
+        detailLines.push("", notesPreview);
+      }
+      const choice = await showMessageDialog({
+        type: "info",
+        title: "发现新版本",
+        message: `Looper v${result.latestVersion} 已发布`,
+        detail: detailLines.join("\n"),
+        buttons: ["前往发布页", "稍后再说"],
+        defaultId: 0,
+        cancelId: 1,
+      });
+      if (choice.response === 0 && isTrustedReleaseUrl(result.releaseUrl)) {
+        void shell.openExternal(result.releaseUrl);
+      }
+    } else {
+      await showMessageDialog({
+        type: "info",
+        title: "检查更新",
+        message: "当前已是最新版本",
+        detail: `当前版本：v${result.currentVersion}（最新发布：v${result.latestVersion}）`,
+        buttons: ["好"],
+        defaultId: 0,
+      });
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await showMessageDialog({
+      type: "warning",
+      title: "检查更新失败",
+      message: "暂时无法获取最新版本信息",
+      detail: message,
+      buttons: ["好"],
+      defaultId: 0,
+    });
+  } finally {
+    isCheckingUpdates = false;
+  }
+}
+
 function updateTrayMenu(): void {
   if (!tray || !serverStore) return;
   const active = getActiveServer();
@@ -783,6 +845,13 @@ function updateTrayMenu(): void {
           ],
         },
       ],
+    },
+    { type: "separator" },
+    {
+      label: "检查更新…",
+      click: () => {
+        void handleCheckForUpdates();
+      },
     },
     { type: "separator" },
     {

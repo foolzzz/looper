@@ -1,0 +1,3 @@
+### Added
+
+- **macOS & iOS Production Release Pipelines and Brand Icons**: Added a pure-stdlib geometric brand icon generator (`desktop/scripts/generate-icons.py`) producing macOS `icon.png`/`icon.icns` and a strictly opaque RGB 1024×1024 iOS `AppIcon`, hardened-runtime macOS DMG/ZIP packaging with optional Apple Developer ID signing and `notarytool`/`stapler` notarization (`desktop/scripts/release-macos.sh`, `desktop/scripts/notarize.mjs`, `desktop/build/entitlements.mac.plist`), an in-app GitHub Releases update checker wired into the macOS Menu Bar Tray, and a turnkey iOS TestFlight archive/export/upload pipeline (`mobile/ios/scripts/ship-testflight.sh`, `mobile/ios/ExportOptions-AppStore.plist.template`, `Assets.xcassets`, and `ITSAppUsesNonExemptEncryption: false`).

@@ -5,8 +5,10 @@ Native SwiftUI iOS 17+ client and `LooperKit` Swift 6 protocol package for conne
 ## Project Layout
 
 - `LooperKit/` — Pure Swift 6 Swift Package (`ServerProfile`, `PairingURI`, `TokenStore`, `LooperAPIClient`, `SSEStreamClient`, `LooperStore`, and unit tests). Builds and tests on macOS without requiring iOS Simulator.
-- `LooperApp/` — SwiftUI iOS 17+ application with 4 tabs (`Manager`, `Workbench`, `Needs You`, `Servers`), AVFoundation QR scanner, APNs registration/deep-link routing, foreground resume resync, and optional Face ID lock.
-- `project.yml` — [XcodeGen](https://github.com/yonaskolb/XcodeGen) specification that generates `Looper.xcodeproj`.
+- `LooperApp/` — SwiftUI iOS 17+ application with 4 tabs (`Manager`, `Workbench`, `Needs You`, `Servers`), `Assets.xcassets` (`AppIcon` 1024×1024 opaque RGB + `AccentColor`), AVFoundation QR scanner, APNs registration/deep-link routing, foreground resume resync, and optional Face ID lock.
+- `project.yml` — [XcodeGen](https://github.com/yonaskolb/XcodeGen) specification that generates `Looper.xcodeproj` (includes `ITSAppUsesNonExemptEncryption: false`).
+- `ExportOptions-AppStore.plist.template` — App Store Connect export options template (`__TEAM_ID__` placeholder).
+- `scripts/ship-testflight.sh` — Turnkey script for local archive verification, signed `.ipa` export, and TestFlight upload.
 
 ## 1. Running `LooperKit` Tests
 
@@ -78,8 +80,35 @@ Apple Developer **TestFlight Internal Testing** lets up to 100 team members inst
 2. **Configure APNs on your Looper host**:
    - Store the `.p8` key under `~/.looper/` with `chmod 600` (never commit it to git).
    - Configure `team_id`, `key_id`, `bundle_id`, `p8_key_path`, and `environment` (`production` for TestFlight / Release archives, `sandbox` for Xcode Debug runs) via Looper's `Settings → Devices` or `loopercli`.
-3. **Archive & Upload**:
-   - In Xcode, set `aps-environment` in `LooperApp/LooperApp.entitlements` to `production` for Release / TestFlight builds.
-   - Choose **Product → Archive** → **Distribute App → App Store Connect → Upload**.
+3. **One-Command Archive, Export & Upload (`scripts/ship-testflight.sh`)**:
+   - **Unsigned real-device verification (no Apple account required)**: verifies `AppIcon-1024.png` is strictly 1024×1024 opaque RGB (zero alpha, passing `ITMS-90717`), generates `Looper.xcodeproj`, checks `Assets.xcassets` + `ITSAppUsesNonExemptEncryption=false`, and runs a Release `generic/platform=iOS` archive:
+     ```bash
+     cd mobile/ios
+     bash scripts/ship-testflight.sh --verify-only
+     ```
+   - **Signed Archive + Local `.ipa` Export**:
+     ```bash
+     cd mobile/ios
+     bash scripts/ship-testflight.sh \
+       --team-id YOUR_TEAM_ID \
+       --bundle-id com.yourteam.looper \
+       --build-number 1 \
+       --output-dir /tmp/looper-ios-release
+     ```
+   - **Signed Archive + Export + Direct Upload to TestFlight**:
+     ```bash
+     cd mobile/ios
+     bash scripts/ship-testflight.sh \
+       --team-id YOUR_TEAM_ID \
+       --bundle-id com.yourteam.looper \
+       --build-number 1 \
+       --api-key YOUR_ASC_KEY_ID \
+       --api-issuer YOUR_ASC_ISSUER_UUID \
+       --api-key-path /path/to/AuthKey_YOUR_ASC_KEY_ID.p8 \
+       --upload
+     ```
+   - Alternatively, open `Looper.xcodeproj` in Xcode, switch `aps-environment` to `production` for Release builds, and use **Product → Archive** → **Distribute App → App Store Connect → Upload**.
 4. **Install via TestFlight**:
-   - In App Store Connect → **TestFlight → Internal Testing**, add your internal testers. Builds become available to install in TestFlight within ~5–10 minutes after upload processing completes.
+   - In App Store Connect → **TestFlight → Internal Testing**, add your internal testers. Because `ITSAppUsesNonExemptEncryption` is already declared `false` in `project.yml`, builds become available to install in TestFlight within ~5–10 minutes after upload processing completes without manual export compliance prompts.
+
+For the full release architecture and runbook, see [docs/architecture/rfcs/native-clients-release-and-testflight-v0.zh-CN.md](../../docs/architecture/rfcs/native-clients-release-and-testflight-v0.zh-CN.md).
