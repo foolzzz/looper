@@ -31,10 +31,10 @@ OPERATIONS = (
         "tasks.archive",
         "POST",
         "/api/v1/tasks/archive",
-        "Archive a non-active task while preserving its real status and history.",
-        "Archive a non-active task (stopped, draft, init, failed, cancelled or completed) while keeping its real "
-        "status, git history, logs and lessons intact. Active tasks or tasks with a running Planner are refused "
-        "with 409 conflict. Operator-only.",
+        "Archive a non-active task.",
+        "Archive a non-active task. Supports stopped, draft, init, failed, cancelled or completed tasks while "
+        "keeping their real status, git history, logs and lessons intact. Active tasks or tasks with a running "
+        "Planner are refused with 409 conflict. Operator-only.",
         _object({"task_id": _TASK_ID}, closed=True),
         _object({"task_id": _STR, "status": _STR, "archived": _BOOL, "archived_at": _STR}, closed=True),
         risk="write",
@@ -46,8 +46,8 @@ OPERATIONS = (
         "POST",
         "/api/v1/tasks/unarchive",
         "Restore an archived task to active views.",
-        "Remove the archive marker from a task so it appears in active overview counts and work lists again. "
-        "Operator-only.",
+        "Restore an archived task to active views. Removes the archive marker from a task so it appears in active "
+        "overview counts and work lists again. Operator-only.",
         _object({"task_id": _TASK_ID}, closed=True),
         _object({"task_id": _STR, "status": _STR, "archived": _BOOL}, closed=True),
         risk="write",
@@ -59,7 +59,7 @@ OPERATIONS = (
         "POST",
         "/api/v1/tasks/archived_list",
         "List archived tasks.",
-        "List archived tasks ordered by archived_at descending, skipping any deleted tasks. Operator-only.",
+        "List archived tasks. Ordered by archived_at descending, skipping any deleted tasks. Operator-only.",
         _object({}, closed=True),
         _object({"items": _array(_ARCHIVED_ROW), "count": _INT}, closed=True),
         risk="read",
