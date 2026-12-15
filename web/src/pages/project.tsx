@@ -11,6 +11,7 @@ import { ProjectRoleSummary } from "@/components/role-stats";
 import { ProjectSchedulesSection } from "@/components/project-schedules";
 import { ProjectSkillsSection } from "@/components/project-skills";
 import { ProjectSettingsForm } from "@/components/project-settings";
+import { ProjectWorkspaceEnvCard } from "@/components/project-workspace-env";
 import { TabStrip } from "@/components/tab-strip";
 import {
   fetchKnowledge,
@@ -528,12 +529,14 @@ export function ProjectPage({ sub, onNavigate }: ProjectPageProps) {
           />
         )}
         {tab === "settings" && (
-          <ProjectSettingsForm
-            key={project.project_id}
-            project={project}
-            projectsRoot={projectsRoot}
-            onDeleted={() => (window.location.hash = "tasks")}
-          />
+          <div key={project.project_id} className="space-y-4">
+            <ProjectSettingsForm
+              project={project}
+              projectsRoot={projectsRoot}
+              onDeleted={() => (window.location.hash = "tasks")}
+            />
+            <ProjectWorkspaceEnvCard projectId={project.project_id} />
+          </div>
         )}
       </div>
     </div>

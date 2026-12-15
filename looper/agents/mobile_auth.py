@@ -68,6 +68,9 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "webhooks.delete",
     "webhooks.rotate_secret",
     "webhooks.test_fire",
+    "workspace_env.update_project",
+    "workspace_env.provision_test",
+    "workspace_env.reap_instance",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

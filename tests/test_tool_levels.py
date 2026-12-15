@@ -295,6 +295,8 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
+    "workspace_env.provision_test": MACHINE,  # launches local/SSH/recipe environment provision command
+    "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
 }
 
 

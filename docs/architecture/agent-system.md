@@ -13487,16 +13487,14 @@ proxying SSE streams:
   `_looper._tcp` discovery) and optionally attaches an outbound WebSocket
   reverse tunnel (`looper/relay/`) to a self-hosted zero-config Docker + Caddy
   On-Demand TLS relay (`deploy/relay/`), keeping `operator-token` local-only.
-- **Desktop UX & Agent Ergonomics Evolution (Phase E1–E5)**
+- **Desktop UX & Agent Ergonomics Evolution (Phase E1–E5 — Shipped)**
   ([docs/architecture/rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md](rfcs/desktop-ux-and-agent-ergonomics-v0.zh-CN.md)):
-  Structured five-phase roadmap covering Phase E1 (Provider Login Pool,
-  real-time quota observability & two-tier auto-failover, shipped), Phase E2
-  (Webhook/issue-tracker event triggers & Web Workbench inline diff / review
-  notes / Cmd+K search / unified Attention pill), Phase E3 (single-host engine
-  resilience, three-tier rework continuation & awake-only clock), Phase E4
-  (Mode A ActionEffects / Mode C quiet background delivery / iOS Simulator
-  verification & link hysteresis), and Phase E5 (elastic
-  `EnvironmentProviderDriver` & lightweight remote execution node).
+  Five-phase evolution now implemented across the stack:
+  - **Phase E1**: Provider Login Pool (`provider_login_pool` migration `2660`), real-time quota observability & two-tier auto-failover.
+  - **Phase E2**: Event-driven Webhook Gateway (`webhooks_gateway` migration `2680`, pre-auth HMAC-SHA256 `POST /api/webhooks/<id>`, prototype-safe `where` / `pick` / `subject_from` folding, Settings UI, and global `GlobalAttentionPill`) plus `UX-1`–`UX-4` workbench upgrades (`phase-e2-webhooks-and-attention-v0.zh-CN.md`).
+  - **Phase E3**: macOS `CLOCK_UPTIME_RAW` awake-only clock (`awake_clock.py`), Worker rework warm session continuation with automatic cold fallback, zero-gap atomic Keeper socket publishing, and `ProcessStormGuard` (`phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md`).
+  - **Phase E4**: Mode A incremental `browser_snapshot` deltas (`delta=true`), Mode C fail-closed dangerous shortcut refusal + Web Settings/Work inline approval banner + `Looper.app` `DesktopServiceManager`, and iOS `ConnectionManager` Direct/Relay endpoint hysteresis (`phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md`).
+  - **Phase E5**: Opt-in declarative worktree lifecycle hooks (`copy_files`, `setup_command`, `teardown_command`, `.looper/workspace.yaml`) and pluggable execution environment providers (`local`, `ssh_devbox`, `recipe`) with write-ahead `workspace_env_instances` ledger (`workspace_env_provider` migration `2690`, `phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md`).
 - **Orca-Benchmarked Desktop & Workbench Interaction Upgrade (UX-1–UX-4)**
   ([docs/architecture/rfcs/orca-interaction-ux-v1.zh-CN.md](rfcs/orca-interaction-ux-v1.zh-CN.md)):
   Four-stage interactive workbench upgrade adding a first-class Agents &
