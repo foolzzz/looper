@@ -282,25 +282,21 @@ class CodexRuntime(RuntimeAdapter):
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch) -> list[str]:
         local = _local_dir(prompt_file)
-        pool_acct = getattr(launch, "pool_account", None) if launch.profile.provider.auth is AuthKind.OAUTH else None
         login = None
-        if launch.profile.provider.auth is AuthKind.OAUTH and pool_acct is None:
-            login = self.home.login.login_file()
+        if launch.profile.provider.auth is AuthKind.OAUTH:
+            pool_acct = getattr(launch, "pool_account", None)
+            if pool_acct is not None:
+                login = pool_acct.account_dir(local.parent) / self.home.login.LOGIN_FILE
+            else:
+                login = self.home.login.login_file()
         agents = agents_md(prompt_file, launch, home=self.home)
         instructions = None
         if launch.system_prompt_mode is SystemPromptMode.REPLACE:
             instructions = write_instructions(local, agents, home=self.home)
             agents = ""
-        config = config_toml(
-            launch,
-            shell_home=_shell_home(local, home=self.home) if (login is not None or pool_acct is not None) else None,
-            model_instructions_file=instructions,
-            home=self.home,
-        )
-        if pool_acct is not None:
-            home = write_pool_home(local, config, agents, pool_account=pool_acct, home=self.home)
-        else:
-            home = write_home(local, config, agents, login=login, home=self.home)
+        config = config_toml(launch, shell_home=_shell_home(local, home=self.home) if login else None,
+                             model_instructions_file=instructions, home=self.home)
+        home = write_home(local, config, agents, login=login, home=self.home)
         args = ["exec", *self.launch_args(launch)]
         if launch.profile.runtime.launcher is Launcher.TTADK:
             ttadk.check_args(args)
@@ -825,10 +821,29 @@ def write_instructions(local: Path, text: str, *, home: CodexHome = CODEX) -> Pa
     return target
 
 
+def _pooled_account_dir(local: Path, login: Path) -> Path | None:
+    """Return ``login.parent`` when ``login`` points at a pooled account slot under ``<runtime_root>/.local/accounts``."""
+    from .. import account_pool
+
+    base = account_pool.accounts_root(local.parent)
+    try:
+        rel = login.parent.absolute().relative_to(base.absolute())
+    except ValueError:
+        return None
+    if len(rel.parts) != 2:
+        return None
+    return login.parent
+
+
 def write_home(local: Path, config: str, agents: str, *, login: Path | None = None, home: CodexHome = CODEX) -> Path:
     """The home of the runs of this ``config.toml`` and ``AGENTS.md``: ``<local>/codex/runs/<sha256>``, written
     once; Codex keeps its own state there too. With ``login`` (the operator's login file), its ``auth.json`` is a
-    link to it (``codex_login.link_login``). Writing a new one removes the idle ones (``_remove_idle_homes``)."""
+    link to it (``codex_login.link_login``). Pooled account logins under ``.local/accounts`` stage an isolated
+    private copy under ``pool-runs/<account_id>/<stage_id>``. Writing a new one removes the idle ones."""
+    if login is not None:
+        pool_dir = _pooled_account_dir(local, login)
+        if pool_dir is not None:
+            return _write_pool_home_dir(local, config, agents, account_dir=pool_dir, home=home)
     named = f"{home.layout_id}\n{config}\0{agents}" + (f"\0{login}" if login is not None else "")
     key = hashlib.sha256(named.encode("utf-8")).hexdigest()
     runs = _home_dir(local, home=home) / "runs"
@@ -859,6 +874,35 @@ def write_home(local: Path, config: str, agents: str, *, login: Path | None = No
     return target
 
 
+def _write_pool_home_dir(
+    local: Path,
+    config: str,
+    agents: str,
+    *,
+    account_dir: Path,
+    stage_id: str | None = None,
+    home: CodexHome = CODEX,
+) -> Path:
+    import uuid
+    from .. import account_pool
+
+    account_id = account_dir.name
+    pool_runs = _home_dir(local, home=home) / "pool-runs"
+    pool_runs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(pool_runs, 0o700)
+    account_pool._prune_idle_staging(pool_runs)
+    target = pool_runs / account_id / (stage_id or uuid.uuid4().hex[:12])
+    account_pool.stage_codex_family_home(
+        target,
+        account_dir,
+        home.runtime,
+        allow_missing=True,
+    )
+    _write_private(target / home.config, config)
+    _write_private(target / "AGENTS.md", agents)
+    return target
+
+
 def write_pool_home(
     local: Path,
     config: str,
@@ -872,22 +916,14 @@ def write_pool_home(
     Stages ``auth.json`` as a mode-0600 private copy (never a symlink to host ``~/.codex`` or the vault)
     and keeps pooled homes outside ``runs/`` so host ``linked_login`` fork checks never touch them.
     """
-    from .. import account_pool
-
-    pool_runs = _home_dir(local, home=home) / "pool-runs"
-    pool_runs.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(pool_runs, 0o700)
-    account_pool._prune_idle_staging(pool_runs)
-    target = pool_runs / pool_account.account_id / pool_account.stage_id
-    account_pool.stage_codex_family_home(
-        target,
-        pool_account.account_dir(local.parent),
-        home.runtime,
-        allow_missing=True,
+    return _write_pool_home_dir(
+        local,
+        config,
+        agents,
+        account_dir=pool_account.account_dir(local.parent),
+        stage_id=pool_account.stage_id,
+        home=home,
     )
-    _write_private(target / home.config, config)
-    _write_private(target / "AGENTS.md", agents)
-    return target
 
 
 def _sync_home(source: Path, destination: Path, *, home: CodexHome = CODEX) -> None:
