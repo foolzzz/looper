@@ -629,6 +629,8 @@
  "provider_pool.oauth_poll": "inside",
  "provider_pool.pin_session_account": "inside",
  "provider_pool.get_session_account": "inside",
+ "provider_pool.bind_profile_account": "inside",
+ "provider_pool.profile_bindings": "inside",
  "tasks.git_status": "machine",
  "tasks.git_commit_push": "machine",
  "tasks.pr_status": "machine",

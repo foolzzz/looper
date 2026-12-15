@@ -242,6 +242,21 @@ class ManagerFleet:
     def ops_for(self, authorization: str | None) -> ManagerOps | None:
         return next((ops for ops in list(self._ops.values()) if ops.authorized(authorization)), None)
 
+    async def rotate_session_account(self, session_key: str) -> list[dict[str, Any]]:
+        """Trigger zero-kill targeted account rotation only on the Manager(s) owning ``session_key``."""
+        key = (session_key or "").strip()
+        if not key:
+            return []
+        prefix, sep, _ = key.partition(":")
+        if sep and prefix in self._agents:
+            targets = [self._agents[prefix]]
+        else:
+            targets = list(self._agents.values())
+        outcomes: list[dict[str, Any]] = []
+        for agent in targets:
+            outcomes.append(await agent.rotate_session_account(key))
+        return outcomes
+
     def drain_waiting(self) -> dict[str, Any]:
         if admission.enabled():
             def busy(agent: ManagerAgent) -> bool:

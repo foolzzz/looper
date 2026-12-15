@@ -303,6 +303,17 @@ def _sync_platform_tools_settings(home: Path, *, platform_tools_only: bool) -> N
         settings_path.unlink(missing_ok=True)
 
 
+def _owner_session_dir(local: Path, label: str, *, pool_relpath: str | None = None) -> Path:
+    sessions = local / "agy" / "sessions"
+    base = sessions / session_dir_name(label)
+    if pool_relpath is not None:
+        from .. import account_pool
+
+        acct_dir = account_pool.resolve_account_dir(local.parent, pool_relpath)
+        return base / acct_dir.name
+    return base
+
+
 def owner_gemini_dir(
     local: Path,
     label: str,
@@ -311,18 +322,20 @@ def owner_gemini_dir(
     pool_relpath: str | None = None,
     pool_slot: str | None = None,
 ) -> Path:
-    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
+    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>[/<account_id>]`` (0o700).
 
     Preserves saved agy ACP conversations across turns and server restarts while ensuring
     ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
-    linking the system OAuth token file when present (or staging a pooled account token), and
-    syncing ``antigravity-cli/settings.json`` when ``platform_tools_only`` is toggled.
+    linking the system OAuth token file when present (or staging a pooled account token in a
+    per-account isolated directory), and syncing ``antigravity-cli/settings.json`` when
+    ``platform_tools_only`` is toggled.
     """
     sessions = local / "agy" / "sessions"
-    home = sessions / session_dir_name(label)
+    home = _owner_session_dir(local, label, pool_relpath=pool_relpath)
     home.mkdir(parents=True, exist_ok=True)
-    for directory in (sessions.parent, sessions, home):
-        os.chmod(directory, 0o700)
+    for directory in (sessions.parent, sessions, sessions / session_dir_name(label), home):
+        if directory.exists():
+            os.chmod(directory, 0o700)
     _write_empty_mcp_configs(home, link_system_token=pool_relpath is None)
     if pool_relpath is not None:
         from .. import account_pool
@@ -401,7 +414,7 @@ def parse_resident_command(
         raise ValueError("Agy resident command is missing --prompt-file")
 
     local = _local_dir(prompt_file)
-    home = local / "agy" / "sessions" / session_dir_name(label)
+    home = _owner_session_dir(local, label, pool_relpath=pool_relpath)
     visible = {**child_env.inherited(), **dict(env or {})}
     servers, _ = acp_mcp_servers(SimpleNamespace(mcp_config=mcp_config), visible)
     deduped_dirs = () if platform_tools_only else tuple(dict.fromkeys(directories))
@@ -411,6 +424,22 @@ def parse_resident_command(
         else frozenset()
     )
     mcp_schema_root = (home / "antigravity-cli" / "mcp") if platform_tools_only else None
+
+    def _on_success() -> None:
+        if pool_relpath is not None:
+            from .. import account_pool
+
+            try:
+                account_pool.sync_refreshed_agy_token_sync(
+                    home,
+                    auth_slot=pool_slot or "legacy",
+                    storage_relpath=pool_relpath,
+                    runtime_root=local.parent,
+                )
+            except Exception:
+                pass
+        else:
+            agy_login.note_run_succeeded()
 
     return AcpResidentSpec(
         argv=[
@@ -448,7 +477,7 @@ def parse_resident_command(
             pool_slot=pool_slot,
         ),
         on_error_hook=classify_acp_error,
-        on_success_hook=agy_login.note_run_succeeded,
+        on_success_hook=_on_success,
     )
 
 
@@ -729,7 +758,13 @@ class AgyRuntime(RuntimeAdapter):
         fork_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(fork_root, 0o700)
         shutil.copytree(source_gemini, fork_gemini, symlinks=True, dirs_exist_ok=False)
-        _write_empty_mcp_configs(fork_gemini)
+        pool_acct = getattr(launch, "pool_account", None)
+        _write_empty_mcp_configs(fork_gemini, link_system_token=pool_acct is None)
+        if pool_acct is not None:
+            from .. import account_pool
+
+            local = _local_dir(prompt_file)
+            account_pool.stage_agy_gemini_dir(fork_gemini, pool_acct.account_dir(local.parent), pool_acct.auth_slot)
         meta = fork_gemini / CONSULT_META_FILE
         if meta.is_symlink():
             meta.unlink()

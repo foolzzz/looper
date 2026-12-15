@@ -416,6 +416,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.clear_cooldown",
         "provider_pool.oauth_start", "provider_pool.oauth_poll",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
+        "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
         # Operator session forking: operator-only message snapshot copy; no Manager tool.
         "operator_chat.fork_session",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.

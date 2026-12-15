@@ -230,6 +230,24 @@ OPERATIONS = (
         credential_write=False,
         level=ActionLevel.INSIDE,
     ),
+    _op(
+        "bind_profile_account",
+        "Bind or clear a preferred pooled OAuth account for an Agent Profile; operator only.",
+        _object({"profile_id": _NON_EMPTY_STR, "account_id": _NULL_STR}, ["profile_id"], closed=True),
+        _object({"profile_id": _STR, "account_id": _NULL_STR}, closed=True),
+        risk="write",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
+    _op(
+        "profile_bindings",
+        "List preferred pooled OAuth account bindings for Agent Profiles; operator only.",
+        _object({}, [], closed=True),
+        _object({"bindings": {"type": "object", "additionalProperties": _STR}}, closed=True),
+        risk="read",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
@@ -313,12 +331,32 @@ async def run(server, operation, arguments, principal, headers):
                 row = await db_pool.get_account(account_id)
                 if row is None:
                     raise PublicOpError(ErrorCode.NOT_FOUND, "pool account not found")
-            pinned = account_pool.pin_session_account(session_key, account_id)
+            pinned = await account_pool.pin_session_account(session_key, account_id)
+            managers = getattr(server, "_managers", None)
+            if managers is not None and hasattr(managers, "rotate_session_account"):
+                try:
+                    await managers.rotate_session_account(session_key)
+                except Exception:
+                    pass
             return {"session_key": session_key, "account_id": pinned}
 
         if action == "get_session_account":
             session_key = arguments["session_key"].strip()
-            return {"session_key": session_key, "account_id": account_pool.get_pinned_account(session_key)}
+            return {"session_key": session_key, "account_id": await account_pool.load_pinned_account(session_key)}
+
+        if action == "bind_profile_account":
+            profile_id = arguments["profile_id"].strip()
+            raw_account_id = arguments.get("account_id")
+            account_id = raw_account_id.strip() if isinstance(raw_account_id, str) and raw_account_id.strip() else None
+            if account_id is not None:
+                row = await db_pool.get_account(account_id)
+                if row is None:
+                    raise PublicOpError(ErrorCode.NOT_FOUND, "pool account not found")
+            bound = await account_pool.bind_profile_account(profile_id, account_id)
+            return {"profile_id": profile_id, "account_id": bound}
+
+        if action == "profile_bindings":
+            return {"bindings": await account_pool.load_profile_bindings()}
 
         # clear_cooldown
         account_id = arguments["account_id"]

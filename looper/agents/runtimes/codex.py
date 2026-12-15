@@ -282,21 +282,25 @@ class CodexRuntime(RuntimeAdapter):
 
     def _command(self, executable: str, prompt_file: Path, launch: Launch) -> list[str]:
         local = _local_dir(prompt_file)
+        pool_acct = getattr(launch, "pool_account", None) if launch.profile.provider.auth is AuthKind.OAUTH else None
         login = None
-        if launch.profile.provider.auth is AuthKind.OAUTH:
-            pool_acct = getattr(launch, "pool_account", None)
-            if pool_acct is not None:
-                login = pool_acct.account_dir(local.parent) / self.home.login.LOGIN_FILE
-            else:
-                login = self.home.login.login_file()
+        if launch.profile.provider.auth is AuthKind.OAUTH and pool_acct is None:
+            login = self.home.login.login_file()
         agents = agents_md(prompt_file, launch, home=self.home)
         instructions = None
         if launch.system_prompt_mode is SystemPromptMode.REPLACE:
             instructions = write_instructions(local, agents, home=self.home)
             agents = ""
-        config = config_toml(launch, shell_home=_shell_home(local, home=self.home) if login else None,
-                             model_instructions_file=instructions, home=self.home)
-        home = write_home(local, config, agents, login=login, home=self.home)
+        config = config_toml(
+            launch,
+            shell_home=_shell_home(local, home=self.home) if (login is not None or pool_acct is not None) else None,
+            model_instructions_file=instructions,
+            home=self.home,
+        )
+        if pool_acct is not None:
+            home = write_pool_home(local, config, agents, pool_account=pool_acct, home=self.home)
+        else:
+            home = write_home(local, config, agents, login=login, home=self.home)
         args = ["exec", *self.launch_args(launch)]
         if launch.profile.runtime.launcher is Launcher.TTADK:
             ttadk.check_args(args)
@@ -427,14 +431,27 @@ class CodexRuntime(RuntimeAdapter):
         return await self.home.login.launch_problem() if provider.auth is AuthKind.OAUTH else None
 
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
-        """After a run with Codex's own login: every home under the run's ``codex`` directory whose login link is
-        not intact, its copy removed and the problem recorded (``codex_login.inspect_homes``)."""
+        """After a run with Codex's own login: CAS-sync pooled credentials to their vault slot, or inspect host
+        login symlinks when running unpooled."""
         if launch.profile.provider.auth is not AuthKind.OAUTH:
             return []
+        home = next((arg.partition("=")[2] for arg in command[:2] if arg.startswith(f"{self.home.env}=")), "")
         pool_acct = getattr(launch, "pool_account", None)
         if pool_acct is not None:
+            from .. import account_pool, pool_quota
+
+            if home:
+                try:
+                    await account_pool.sync_refreshed_codex_family_token(
+                        Path(home),
+                        pool_acct.account_id,
+                        runtime_type=self.home.runtime,
+                        storage_relpath=pool_acct.storage_relpath,
+                    )
+                except Exception:
+                    pass
+            pool_quota.schedule_poll_account(pool_acct.account_id)
             return []
-        home = next((arg.partition("=")[2] for arg in command[:2] if arg.startswith(f"{self.home.env}=")), "")
         if not home:
             return []
         problems = await asyncio.to_thread(self.home.login.inspect_homes, Path(home).parent.parent,
@@ -842,22 +859,61 @@ def write_home(local: Path, config: str, agents: str, *, login: Path | None = No
     return target
 
 
+def write_pool_home(
+    local: Path,
+    config: str,
+    agents: str,
+    *,
+    pool_account: Any,
+    home: CodexHome = CODEX,
+) -> Path:
+    """Create a per-account isolated ``CODEX_HOME`` under ``<local>/<runtime>/pool-runs/<account_id>/<stage_id>``.
+
+    Stages ``auth.json`` as a mode-0600 private copy (never a symlink to host ``~/.codex`` or the vault)
+    and keeps pooled homes outside ``runs/`` so host ``linked_login`` fork checks never touch them.
+    """
+    from .. import account_pool
+
+    pool_runs = _home_dir(local, home=home) / "pool-runs"
+    pool_runs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(pool_runs, 0o700)
+    account_pool._prune_idle_staging(pool_runs)
+    target = pool_runs / pool_account.account_id / pool_account.stage_id
+    account_pool.stage_codex_family_home(
+        target,
+        pool_account.account_dir(local.parent),
+        home.runtime,
+        allow_missing=True,
+    )
+    _write_private(target / home.config, config)
+    _write_private(target / "AGENTS.md", agents)
+    return target
+
+
 def _sync_home(source: Path, destination: Path, *, home: CodexHome = CODEX) -> None:
-    """Give a session's ``destination`` the config, the ``AGENTS.md`` and the login link (or none) of the run
-    home ``source``. The link comes before a login config and goes after an API key one, so a home with a
-    login config always has it (``codex_login.inspect_homes``)."""
+    """Give a session's ``destination`` the config, the ``AGENTS.md`` and the login link or isolated pooled copy
+    of the run home ``source``."""
     destination.mkdir(parents=True, exist_ok=True)
     os.chmod(destination, 0o700)
-    link = source / home.login.LOGIN_FILE
-    login = Path(os.readlink(link)) if link.is_symlink() else None
+    src_login = source / home.login.LOGIN_FILE
+    login = Path(os.readlink(src_login)) if src_login.is_symlink() else None
     if login is not None:
         home.login.link_login(destination, login)
+    elif src_login.is_file():
+        from .. import account_pool
+
+        dst_login = destination / home.login.LOGIN_FILE
+        if dst_login.is_symlink():
+            dst_login.unlink(missing_ok=True)
+        raw = account_pool._read_bounded_regular(src_login, account_pool.MAX_CREDENTIAL_BYTES)
+        if raw:
+            account_pool._atomic_write_private(dst_login, raw)
     for name in (home.config, "AGENTS.md"):
         text = (source / name).read_text(encoding="utf-8")
         target = destination / name
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
             _write_private(target, text)
-    if login is None:
+    if login is None and not src_login.is_file():
         home.login.unlink_login(destination)
 
 
@@ -1078,7 +1134,10 @@ class ResidentCodex(PerTurnSession):
 
     def _turn_argv(self) -> list[str]:
         source = Path(self._base[1].partition("=")[2])
-        home = source.parent.parent / "sessions" / session_dir_name(self._label)
+        if source.parent.parent.name == "pool-runs":
+            home = source.parent.parent.parent / "pool-sessions" / session_dir_name(self._label) / source.parent.name
+        else:
+            home = source.parent.parent / "sessions" / session_dir_name(self._label)
         _sync_home(source, home, home=self.home)
         resume = ["resume", self._session] if self._session else []
         return ["env", f"{self.home.env}={home}", *self._base[2:], *resume, "-"]

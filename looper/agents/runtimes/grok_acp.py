@@ -444,6 +444,8 @@ class AcpGrok:
 
     def _home(self) -> Path:
         source = Path(self._base[1].partition("=")[2])
+        if source.parent.parent.name == "pool-runs":
+            return source.parent.parent.parent / "pool-sessions" / session_dir_name(self._label) / source.parent.name
         return source.parent.parent / "sessions" / session_dir_name(self._label)
 
     # --- The session ---

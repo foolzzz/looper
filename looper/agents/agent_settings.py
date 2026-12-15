@@ -807,7 +807,7 @@ async def load_agent_settings(
     task_role: tuple[str, int] | None = None, manager_session: bool = True, manager_id: str = "manager",
     *, profile_id: str | None = None, profile_source: Layer | None = None, wait: bool = True,
     schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
-    use_id: str | None = None,
+    use_id: str | None = None, session_key: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -912,7 +912,7 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    return await _check_profile_settings(settings, AgentType(role), wait=wait)
+    return await _check_profile_settings(settings, AgentType(role), wait=wait, session_key=session_key)
 
 
 def _inherited_processor_problem(role: AgentType, settings: AgentSettings) -> str | None:
@@ -982,7 +982,13 @@ def _profile_cost_source(profile: AgentProfile) -> CostSource:
     return adapter(profile.runtime.type).cost_source(profile.provider)
 
 
-async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, wait: bool = True) -> AgentSettings:
+async def _check_profile_settings(
+    settings: AgentSettings,
+    role: AgentType,
+    *,
+    wait: bool = True,
+    session_key: str | None = None,
+) -> AgentSettings:
     problem = profile_problem(settings.profile, role)
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
         settings, problem = await _with_api_key(settings)
@@ -995,7 +1001,11 @@ async def _check_profile_settings(settings: AgentSettings, role: AgentType, *, w
             problem = await account_pool.pool_launch_problem(provider.id)
             if problem is None and settings.pool_account is None:
                 selected = await account_pool.select_account_for_launch(
-                    provider.id, runtime_type, settings.profile.model
+                    provider.id,
+                    runtime_type,
+                    settings.profile.model,
+                    session_key=session_key,
+                    profile_id=settings.profile.id,
                 )
                 if selected is not None:
                     settings = replace(settings, pool_account=selected)
@@ -1404,11 +1414,17 @@ class Launch:
             [getattr(model.model, name) for name in PRICE_FIELDS],
         ]
         # Internal comparison only: never record or log this secret-sensitive digest.
-        return sha256_text(json.dumps([
+        components: list[Any] = [
             self.profile.runtime.type, self.profile.provider.id, self.model, self.effort,
             self.system_prompt_mode.value, self.agent_teams, getattr(self.profile, "web_search", True), self.profile.custom_prompt, effective,
             list(binding.args), sorted(binding.env), list(binding.unset),
-        ], ensure_ascii=False, separators=(",", ":")))
+        ]
+        if self.pool_account is not None:
+            components.append({
+                "pool_account_id": self.pool_account.account_id,
+                "pool_auth_slot": self.pool_account.auth_slot,
+            })
+        return sha256_text(json.dumps(components, ensure_ascii=False, separators=(",", ":")))
 
     @property
     def cost_source(self) -> CostSource:

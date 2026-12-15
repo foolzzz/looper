@@ -395,7 +395,14 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         env = {**{k: v for k, v in child_env.inherited().items() if k not in binding.unset and k != AGENT_TEAMS}, **added}
         pool_acct = getattr(launch, "pool_account", None)
         if pool_acct is not None and launch.profile.provider.auth is AuthKind.OAUTH:
-            env["CLAUDE_CONFIG_DIR"] = str(pool_acct.account_dir())
+            from .. import account_pool
+
+            staging = account_pool.stage_claude_config_dir(
+                pool_acct.staging_dir(),
+                pool_acct.account_dir(),
+                allow_missing=True,
+            )
+            env["CLAUDE_CONFIG_DIR"] = str(staging)
         from ..llmrec import LlmrecRoute, RouteKind, no_proxy
         from ..llmrec.gateway import gateway_refusal, translated
 
@@ -417,6 +424,24 @@ class ClaudeCodeRuntime(RuntimeAdapter):
                 env.setdefault("ENABLE_TOOL_SEARCH", "true")
             no_proxy(env)
         return env
+
+    async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
+        """CAS-write refreshed Claude Code credentials back to the isolated pooled account vault slot."""
+        del command
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None and launch.profile.provider.auth is AuthKind.OAUTH:
+            from .. import account_pool, pool_quota
+
+            try:
+                await account_pool.sync_refreshed_claude_token(
+                    pool_acct.staging_dir(),
+                    pool_acct.account_id,
+                    storage_relpath=pool_acct.storage_relpath,
+                )
+            except Exception:
+                logger.debug("could not CAS-sync refreshed Claude token for %s", pool_acct.account_id, exc_info=True)
+            pool_quota.schedule_poll_account(pool_acct.account_id)
+        return []
 
     def loaded_sources(self, launch: Launch) -> LoadedSources:
         """Every plugin directory and every server of the ``--mcp-config`` file (``claude_cli.library_args``)."""
