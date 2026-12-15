@@ -391,6 +391,85 @@ def build_silent_dismiss_payload(
     }
 
 
+LIVE_ACTIVITY_TOPIC_SUFFIX = ".push-type.liveactivity"
+
+
+def liveactivity_headers(
+    topic: str,
+    timestamp: int | float | None = None,
+    *,
+    priority: int = 10,
+) -> dict[str, str]:
+    """Build required APNs HTTP/2 headers for an iOS ActivityKit Live Activity push."""
+    cleaned_topic = str(topic or "").strip()
+    if not cleaned_topic:
+        raise ValueError("topic (bundle_id) must be non-empty")
+    if not cleaned_topic.endswith(LIVE_ACTIVITY_TOPIC_SUFFIX):
+        cleaned_topic = f"{cleaned_topic}{LIVE_ACTIVITY_TOPIC_SUFFIX}"
+    ts = int(time.time() if timestamp is None else timestamp)
+    resolved_priority = 10 if priority >= 10 else 5
+    return {
+        "apns-push-type": "liveactivity",
+        "apns-topic": cleaned_topic,
+        "apns-priority": str(resolved_priority),
+        "apns-expiration": str(ts + 3600),
+    }
+
+
+def build_live_activity_payload(
+    task_id: str,
+    task_name: str,
+    step_label: str,
+    progress: float,
+    needs_you: bool = False,
+    event_type: str = "update",
+    timestamp: int | float | None = None,
+    *,
+    status_text: str | None = None,
+    dismissal_date: int | float | None = None,
+) -> dict[str, Any]:
+    """Construct an APNs ``liveactivity`` JSON payload matching ``LooperTaskActivityAttributes.ContentState``."""
+    if event_type not in ("update", "end"):
+        raise ValueError("event_type must be 'update' or 'end'")
+    ts = int(time.time() if timestamp is None else timestamp)
+    clamped_progress = round(min(max(float(progress), 0.0), 1.0), 4)
+    safe_task_id = _sanitize_text(str(task_id or ""), limit=128)
+    safe_task_name = _sanitize_text(task_name, limit=MAX_TITLE_CHARS) or safe_task_id or "Looper Task"
+    safe_step_label = _sanitize_text(step_label, limit=MAX_TITLE_CHARS) or (
+        "Completed" if event_type == "end" else "Running"
+    )
+    if status_text is not None:
+        safe_status_text = _sanitize_text(status_text, limit=MAX_BODY_CHARS)
+    elif needs_you:
+        safe_status_text = "Needs You"
+    elif event_type == "end":
+        safe_status_text = "Completed"
+    else:
+        safe_status_text = f"{int(round(clamped_progress * 100))}% complete"
+
+    aps: dict[str, Any] = {
+        "timestamp": ts,
+        "event": event_type,
+        "content-state": {
+            "stepLabel": safe_step_label,
+            "progress": clamped_progress,
+            "statusText": safe_status_text,
+            "needsYou": bool(needs_you),
+            "updatedAt": ts,
+        },
+    }
+    if event_type == "end":
+        aps["dismissal-date"] = int(dismissal_date) if dismissal_date is not None else ts + 300
+    return {
+        "aps": aps,
+        "looper": {
+            "task_id": safe_task_id,
+            "task_name": safe_task_name,
+            "event_kind": "live_activity",
+        },
+    }
+
+
 async def load_config(*, pool: Any = None) -> dict[str, Any]:
     """Load APNs configuration from ``system_settings``, merged with defaults."""
     cfg = _default_config()
@@ -865,6 +944,114 @@ async def send_silent_dismiss(
                             error_code=error_code,
                             token_cleared=token_cleared,
                         )
+                    )
+            except Exception as exc:
+                outcomes_list.append(DeliveryOutcome(dev_id, "failed", error_code=type(exc).__name__))
+
+    return {
+        "dry_run": False,
+        "attempted": len(outcomes_list),
+        "sent": sum(1 for item in outcomes_list if item.status == "sent"),
+        "failed": sum(1 for item in outcomes_list if item.status == "failed"),
+        "skipped": sum(1 for item in outcomes_list if item.status == "skipped"),
+        "results": [item.to_dict() for item in outcomes_list],
+    }
+
+
+async def send_live_activity_update(
+    task_id: str,
+    task_name: str,
+    step_label: str,
+    progress: float,
+    *,
+    needs_you: bool = False,
+    event_type: str = "update",
+    status_text: str | None = None,
+    timestamp: int | float | None = None,
+    dismissal_date: int | float | None = None,
+    device_id: str | None = None,
+    runtime_root: Path | None = None,
+    pool: Any = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Push an ActivityKit Live Activity update/end event to devices tracking ``task_id``."""
+    cfg = await load_config(pool=pool)
+    if not cfg["enabled"]:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": 0, "results": []}
+
+    all_targets = await db_mobile_devices.list_push_targets(device_id=device_id, pool=pool)
+    live_targets: list[tuple[Mapping[str, Any], str]] = []
+    for device in all_targets:
+        tokens = device.get("live_activity_tokens")
+        if isinstance(tokens, Mapping):
+            la_token = str(tokens.get(task_id) or "").strip()
+            if la_token:
+                live_targets.append((device, la_token))
+    if not live_targets:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": 0, "results": []}
+
+    root = runtime_root or _runtime_root
+    if not (cfg["team_id"] and cfg["key_id"] and cfg["bundle_id"] and cfg["p8_key_path"]) or root is None:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": len(live_targets), "results": []}
+
+    try:
+        p8_pem, _ = await validate_p8_key(cfg["p8_key_path"], root)
+        jwt_token = sign_apns_jwt(
+            team_id=cfg["team_id"],
+            key_id=cfg["key_id"],
+            p8_pem=p8_pem,
+            clock=clock,
+        )
+    except PushConfigError:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": len(live_targets), "skipped": 0, "results": []}
+
+    if transport is None and not h2_available():
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": len(live_targets), "skipped": 0, "results": []}
+
+    ts = int(clock() if timestamp is None else timestamp)
+    payload = build_live_activity_payload(
+        task_id,
+        task_name,
+        step_label,
+        progress,
+        needs_you=needs_you,
+        event_type=event_type,
+        timestamp=ts,
+        status_text=status_text,
+        dismissal_date=dismissal_date,
+    )
+    req_headers = {
+        "authorization": f"bearer {jwt_token}",
+        **liveactivity_headers(cfg["bundle_id"], timestamp=ts),
+    }
+
+    client_kwargs: dict[str, Any] = {"timeout": 10.0}
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    else:
+        client_kwargs["http2"] = True
+
+    outcomes_list: list[DeliveryOutcome] = []
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        for device, la_token in live_targets:
+            dev_id = device["device_id"]
+            url = _apns_endpoint(device["push_provider"], cfg["environment"], la_token)
+            try:
+                resp = await client.post(url, json=payload, headers=req_headers)
+                if resp.status_code == 200:
+                    outcomes_list.append(DeliveryOutcome(dev_id, "sent", apns_status=200))
+                else:
+                    apns_reason = ""
+                    try:
+                        body_json = resp.json()
+                        if isinstance(body_json, Mapping):
+                            apns_reason = str(body_json.get("reason") or "")
+                    except ValueError:
+                        pass
+                    error_code = f"apns_{resp.status_code}" + (f"_{apns_reason}" if apns_reason else "")
+                    outcomes_list.append(
+                        DeliveryOutcome(dev_id, "failed", apns_status=resp.status_code, error_code=error_code)
                     )
             except Exception as exc:
                 outcomes_list.append(DeliveryOutcome(dev_id, "failed", error_code=type(exc).__name__))
