@@ -105,6 +105,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "inbound_bus.github_ingest",
     "learning_proposals.create",
     "learning_proposals.decide",
+    "cross_review.presets_save",
+    "cross_review.presets_delete",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
