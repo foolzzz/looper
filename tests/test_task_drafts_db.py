@@ -414,7 +414,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.update", "provider_pool.remove", "provider_pool.poll_usage",
         "provider_pool.clear_cooldown",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
-        "tasks.diff"}
+        "tasks.diff",
+        # Workbench file explorer & live preview port discovery: operator-only read-only machine ops; no Manager tool.
+        "tasks.files_list", "tasks.file_read", "tasks.ports_list"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

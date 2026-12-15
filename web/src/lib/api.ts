@@ -6257,3 +6257,79 @@ export async function joinRemoteAccessRelay(params: {
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
+
+export interface TaskFileEntry {
+  path: string;
+  kind: "file" | "dir";
+  size: number;
+}
+
+export interface TaskFileTreeResponse {
+  task_id: string;
+  kind: "ok" | "unavailable";
+  entries: TaskFileEntry[];
+  truncated: boolean;
+  reason: "workspace_missing" | "io_error" | null;
+}
+
+export interface TaskFileReadResponse {
+  task_id: string;
+  kind: "ok" | "unavailable";
+  path: string;
+  encoding: "utf-8" | "base64" | null;
+  mime_type: string | null;
+  content: string;
+  size: number;
+  truncated: boolean;
+  binary: boolean;
+  reason: "workspace_missing" | "not_found" | "not_a_file" | "io_error" | null;
+}
+
+export interface TaskLocalPort {
+  port: number;
+  host: string;
+  process: string;
+  pid: number;
+  url: string;
+}
+
+export interface TaskPortsResponse {
+  task_id: string;
+  ports: TaskLocalPort[];
+}
+
+export async function fetchTaskFilesList(
+  taskId: string,
+  maxEntries = 500,
+  signal?: AbortSignal,
+): Promise<TaskFileTreeResponse> {
+  const result = await callV1<TaskFileTreeResponse>(
+    "/api/v1/tasks/files_list",
+    { task_id: taskId, max_entries: maxEntries },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchTaskFileRead(
+  taskId: string,
+  path: string,
+  maxBytes?: number,
+  signal?: AbortSignal,
+): Promise<TaskFileReadResponse> {
+  const body: Record<string, unknown> = { task_id: taskId, path };
+  if (typeof maxBytes === "number") body.max_bytes = maxBytes;
+  const result = await callV1<TaskFileReadResponse>("/api/v1/tasks/file_read", body, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchTaskPortsList(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskPortsResponse> {
+  const result = await callV1<TaskPortsResponse>("/api/v1/tasks/ports_list", { task_id: taskId }, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}

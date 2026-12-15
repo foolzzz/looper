@@ -1,0 +1,3 @@
+### Added
+
+- **Work workbench dual-column split pane, workspace file preview, and embedded live web preview**: added read-only operator-only endpoints (`POST /api/v1/tasks/files_list`, `POST /api/v1/tasks/file_read`, and `POST /api/v1/tasks/ports_list`) with strict workspace/symlink confinement and bounded responses; added a resizable `WorkSplitPane` inspector (`代码改动` / `文件与产物` / `实时预览`), a collapsible `WorkFileExplorer` with Markdown/image/code preview and 1-click or drag-and-drop `@path` composer referencing, and a `WorkLivePreview` with local port discovery pills, viewport switcher, and Design Mode element capture (with safe cross-origin fallback).
