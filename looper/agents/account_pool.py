@@ -147,7 +147,10 @@ class PoolAccountSelection:
 
     def account_dir(self, runtime_root: Path | None = None) -> Path:
         root = runtime_root if runtime_root is not None else instructions.runtime_root()
-        return resolve_account_dir(root, self.storage_relpath)
+        vault_dir = resolve_account_dir(root, self.storage_relpath)
+        if runtime_root is None and self.runtime_type == "claude-code":
+            return stage_claude_config_dir(self.staging_dir(root), vault_dir, allow_missing=True)
+        return vault_dir
 
     def staging_dir(self, runtime_root: Path | None = None) -> Path:
         root = runtime_root if runtime_root is not None else instructions.runtime_root()

@@ -395,14 +395,7 @@ class ClaudeCodeRuntime(RuntimeAdapter):
         env = {**{k: v for k, v in child_env.inherited().items() if k not in binding.unset and k != AGENT_TEAMS}, **added}
         pool_acct = getattr(launch, "pool_account", None)
         if pool_acct is not None and launch.profile.provider.auth is AuthKind.OAUTH:
-            from .. import account_pool
-
-            staging = account_pool.stage_claude_config_dir(
-                pool_acct.staging_dir(),
-                pool_acct.account_dir(),
-                allow_missing=True,
-            )
-            env["CLAUDE_CONFIG_DIR"] = str(staging)
+            env["CLAUDE_CONFIG_DIR"] = str(pool_acct.account_dir())
         from ..llmrec import LlmrecRoute, RouteKind, no_proxy
         from ..llmrec.gateway import gateway_refusal, translated
 
