@@ -48,6 +48,7 @@ import {
   openWorktreeInApp,
 } from "../core/worktree-opener";
 import { DesktopTerminalManager } from "../core/terminal-manager";
+import { DesktopServiceManager } from "../core/desktop-service-manager";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -98,6 +99,8 @@ let latestSummary: ServerLiveSummary = {
   managerBusy: false,
   poolProviders: [],
 };
+const desktopServiceManager = new DesktopServiceManager();
+let latestDesktopServiceRunning = false;
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -512,6 +515,15 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   latestSummary = summary;
   lastAttentionCount = summary.reachable ? summary.attentionTasks : 0;
 
+  if (!IS_HEADLESS_MODE && server.kind === "local") {
+    try {
+      const ds = await desktopServiceManager.status();
+      latestDesktopServiceRunning = ds.running;
+    } catch {
+      latestDesktopServiceRunning = false;
+    }
+  }
+
   if (process.platform === "darwin" && app.dock) {
     app.dock.setBadge(summary.reachable && summary.attentionTasks > 0 ? String(summary.attentionTasks) : "");
   }
@@ -742,6 +754,33 @@ function updateTrayMenu(): void {
           click: () => {
             void shell.openPath(resolveServeLogPath(resolveRuntimeRoot()));
           },
+        },
+        { type: "separator" },
+        {
+          label: `桌面控制服务 (Computer Use): ${latestDesktopServiceRunning ? "运行中" : "未启动"}`,
+          submenu: [
+            {
+              label: latestDesktopServiceRunning ? "停止桌面控制服务" : "启动桌面控制服务",
+              click: () => {
+                const action = latestDesktopServiceRunning
+                  ? desktopServiceManager.stop()
+                  : desktopServiceManager.start();
+                void action.then((res) => {
+                  latestDesktopServiceRunning = res.running;
+                  updateTrayMenu();
+                });
+              },
+            },
+            {
+              label: "刷新桌面服务状态",
+              click: () => {
+                void desktopServiceManager.status().then((st) => {
+                  latestDesktopServiceRunning = st.running;
+                  updateTrayMenu();
+                });
+              },
+            },
+          ],
         },
       ],
     },
@@ -994,6 +1033,40 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("looper-desktop:terminal-close", (_event, sessionId: string) => {
     return terminalManager.close(sessionId);
+  });
+
+  // Mode C local desktop-service controls — strictly gated to Local Looper server views!
+  ipcMain.handle("looper-desktop:desktop-service-status", async () => {
+    const active = getActiveServer();
+    if (active.kind !== "local") {
+      return { running: false, error: "Desktop service is only available on the Local Looper server" };
+    }
+    const status = await desktopServiceManager.status();
+    latestDesktopServiceRunning = status.running;
+    updateTrayMenu();
+    return status;
+  });
+
+  ipcMain.handle("looper-desktop:desktop-service-start", async () => {
+    const active = getActiveServer();
+    if (active.kind !== "local") {
+      return { ok: false, running: false, error: "Desktop service is only available on the Local Looper server" };
+    }
+    const res = await desktopServiceManager.start();
+    latestDesktopServiceRunning = res.running;
+    updateTrayMenu();
+    return res;
+  });
+
+  ipcMain.handle("looper-desktop:desktop-service-stop", async () => {
+    const active = getActiveServer();
+    if (active.kind !== "local") {
+      return { ok: false, running: false, error: "Desktop service is only available on the Local Looper server" };
+    }
+    const res = await desktopServiceManager.stop();
+    latestDesktopServiceRunning = res.running;
+    updateTrayMenu();
+    return res;
   });
 }
 

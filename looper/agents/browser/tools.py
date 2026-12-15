@@ -173,6 +173,13 @@ ALL_TOOLS: tuple[Tool, ...] = (
             "properties": {
                 "tab": _TAB_PROP,
                 "max_chars": {"type": "integer", "minimum": 1, "maximum": MAX_SNAPSHOT_CHARS},
+                "delta": {
+                    "type": "boolean",
+                    "description": (
+                        "When true, return a compact line-level delta against the previous snapshot on the "
+                        "same URL if line churn is <= 60%; falls back to a full snapshot otherwise (default false)."
+                    ),
+                },
             },
         },
         Risk.READ,

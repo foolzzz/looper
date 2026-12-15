@@ -699,6 +699,7 @@ _DRIVER_CODES = frozenset({
     "audit_unavailable",
     "desktop_unavailable",
     "bad_request",
+    "dangerous_shortcut",
 })
 
 

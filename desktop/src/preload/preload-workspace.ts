@@ -12,6 +12,22 @@ export interface DesktopWorktreeApp {
   label: string;
 }
 
+export interface DesktopServiceStatus {
+  running: boolean;
+  socket?: string;
+  code?: string;
+  holderSessionId?: string | null;
+  accessibilityTrusted?: boolean;
+  screenRecordingTrusted?: boolean;
+  error?: string;
+}
+
+export interface DesktopServiceActionResult {
+  ok: boolean;
+  running: boolean;
+  error?: string;
+}
+
 contextBridge.exposeInMainWorld("looperDesktop", {
   isDesktop: true as const,
   getContext: (): Promise<DesktopBridgeContext> =>
@@ -25,6 +41,14 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.invoke("looper-desktop:open-path", dirPath, appId),
   setTheme: (preference: "dark" | "light" | "system"): Promise<void> =>
     ipcRenderer.invoke("looper-desktop:set-theme", preference),
+  desktopService: {
+    status: (): Promise<DesktopServiceStatus> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-status"),
+    start: (): Promise<DesktopServiceActionResult> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-start"),
+    stop: (): Promise<DesktopServiceActionResult> =>
+      ipcRenderer.invoke("looper-desktop:desktop-service-stop"),
+  },
   terminal: {
     open: (cwd: string): Promise<{ ok: boolean; sessionId?: string; cwd?: string; error?: string }> =>
       ipcRenderer.invoke("looper-desktop:terminal-open", cwd),

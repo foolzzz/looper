@@ -170,3 +170,149 @@ it("confirms profile policy updates, toggles project browser access, and marks l
     act(() => root.unmount());
   }
 });
+
+it("loads /api/v1/browser/settings_get, toggles Mode C via settings_update, controls desktop daemon, and approves pending Mode C items", async () => {
+  const calls: { url: string; body?: Record<string, unknown> }[] = [];
+  let desktopOn = true;
+  let daemonRunning = false;
+  const startMock = vi.fn(async () => {
+    daemonRunning = true;
+    return { ok: true, running: true };
+  });
+  const stopMock = vi.fn(async () => {
+    daemonRunning = false;
+    return { ok: true, running: false };
+  });
+  const statusMock = vi.fn(async () => ({ running: daemonRunning }));
+  (window as unknown as { looperDesktop?: unknown }).looperDesktop = {
+    desktopService: { status: statusMock, start: startMock, stop: stopMock },
+  };
+
+  let grants = [
+    {
+      grant_request_id: "gr-1",
+      bundle_id: "com.example.Notes",
+      scope: "read",
+      owner_key: "manager:default",
+      expires_at: 999999,
+    },
+  ];
+  let confirmations = [
+    {
+      confirmation_id: "dc-1",
+      binding_hash: "hash-abc",
+      effect: "activate",
+      bundle_id: "com.example.Notes",
+      ref: "e2",
+      role: "AXButton",
+      is_secure: false,
+      requires_foreground: true,
+      model_stated_purpose: "Click Save",
+      bound_arguments: {},
+      owner_key: "manager:default",
+      expires_at: 999999,
+    },
+  ];
+
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+    calls.push({ url: String(url), body });
+    if (String(url) === "/api/v1/browser/settings_get") {
+      return Response.json({
+        status: "ok",
+        result: { enabled: true, user_chrome: false, desktop: desktopOn, retention_days: 7 },
+      });
+    }
+    if (String(url) === "/api/v1/browser/settings_update") {
+      desktopOn = Boolean(body?.desktop ?? desktopOn);
+      return Response.json({
+        status: "ok",
+        result: { enabled: true, user_chrome: false, desktop: desktopOn, retention_days: 7 },
+      });
+    }
+    if (String(url) === "/api/v1/browser/profile_get") {
+      return Response.json({ status: "ok", result: PROFILE });
+    }
+    if (String(url) === "/api/v1/browser/sessions_list") {
+      return Response.json({ status: "ok", result: { sessions: [] } });
+    }
+    if (String(url) === "/api/v1/project_admin/list") {
+      return Response.json({ status: "ok", result: { projects: [] } });
+    }
+    if (String(url) === "/api/v1/browser/confirmations_list") {
+      return Response.json({ status: "ok", result: { confirmations: [] } });
+    }
+    if (String(url) === "/api/v1/browser/desktop_pending_list") {
+      return Response.json({ status: "ok", result: { grants, confirmations } });
+    }
+    if (String(url) === "/api/v1/browser/desktop_grant_decide") {
+      grants = [];
+      return Response.json({ status: "ok", result: { status: "ok", grant_request_id: "gr-1" } });
+    }
+    if (String(url) === "/api/v1/browser/desktop_confirm") {
+      confirmations = [];
+      return Response.json({ status: "ok", result: { status: "ok", confirmation_id: "dc-1" } });
+    }
+    return Response.json({ status: "error", error: { code: "not_found", message: "unexpected" } }, { status: 404 });
+  }));
+
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<BrowserSettingsSection />));
+    expect(calls.some((c) => c.url === "/api/v1/browser/settings_get")).toBe(true);
+    expect(host.textContent).toContain("接管本地 Chrome");
+    expect(host.textContent).toContain("macOS 原生桌面控制 Computer Use");
+    expect(host.textContent).toContain("未启动");
+    expect(host.textContent).toContain("com.example.Notes");
+    expect(host.textContent).toContain("Click Save");
+
+    // Start desktop-service daemon via Looper.app bridge.
+    const startBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "启动桌面服务")!;
+    await act(async () => startBtn.click());
+    expect(startMock).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("运行中");
+
+    // Stop desktop-service daemon via Looper.app bridge.
+    const stopBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "停止桌面服务")!;
+    await act(async () => stopBtn.click());
+    expect(stopMock).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("未启动");
+
+    // Approve pending desktop grant and confirmation.
+    const approveButtons = [...host.querySelectorAll("button")].filter((b) => b.textContent === "批准");
+    expect(approveButtons.length).toBe(2);
+    await act(async () => approveButtons[0]!.click());
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/browser/desktop_grant_decide" &&
+          c.body?.grant_request_id === "gr-1" &&
+          c.body?.decision === "approve",
+      ),
+    ).toBe(true);
+
+    const remainingApprove = [...host.querySelectorAll("button")].find((b) => b.textContent === "批准")!;
+    await act(async () => remainingApprove.click());
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/browser/desktop_confirm" &&
+          c.body?.confirmation_id === "dc-1" &&
+          c.body?.expected_binding_hash === "hash-abc",
+      ),
+    ).toBe(true);
+
+    // Toggle Mode C off and save -> calls /api/v1/browser/settings_update.
+    const desktopSwitch = host.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="macOS 原生桌面控制 Computer Use"]',
+    )!;
+    await act(async () => desktopSwitch.click());
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "Save browser settings")!;
+    await act(async () => saveBtn.click());
+    expect(calls.some((c) => c.url === "/api/v1/browser/settings_update" && c.body?.desktop === false)).toBe(true);
+  } finally {
+    delete (window as unknown as { looperDesktop?: unknown }).looperDesktop;
+    act(() => root.unmount());
+  }
+});
