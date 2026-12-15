@@ -110,6 +110,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "digital_employees.apply_role_template",
     "digital_employees.scratchpad_tidy",
     "digital_employees.scratchpad_undo",
+    "digital_employees.consolidate_managers",
     "inbound_bus.ingest",
     "inbound_bus.github_ingest",
     "learning_proposals.create",

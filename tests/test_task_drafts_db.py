@@ -440,6 +440,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.trust_set", "digital_employees.trust_record_outcome",
         "digital_employees.role_templates_list", "digital_employees.apply_role_template",
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
+        "digital_employees.consolidate_managers",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",

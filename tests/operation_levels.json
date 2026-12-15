@@ -102,6 +102,7 @@
  "delivery_guard.get": "inside",
  "delivery_guard.update": "inside",
  "digital_employees.apply_role_template": "inside",
+ "digital_employees.consolidate_managers": "inside",
  "digital_employees.playbooks_delete": "inside",
  "digital_employees.playbooks_list": "inside",
  "digital_employees.playbooks_match": "inside",

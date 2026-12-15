@@ -21,7 +21,14 @@ export const DEFAULT_DIGITAL_EMPLOYEE_NAME = "数字员工";
 /** Resolves the primary Digital Employee display name: respects custom names, retires default "管家". */
 export function digitalEmployeeDisplayName(rawName?: string | null): string {
   const trimmed = rawName?.trim();
-  if (!trimmed || trimmed === "管家" || trimmed.toLowerCase() === "manager") {
+  const normalized = trimmed?.toLowerCase();
+  if (
+    !trimmed
+    || trimmed === "管家"
+    || normalized === "manager"
+    || normalized === "manager (管家)"
+    || normalized === "manager(管家)"
+  ) {
     return DEFAULT_DIGITAL_EMPLOYEE_NAME;
   }
   return trimmed;
@@ -36,6 +43,8 @@ export interface ManagerRosterItem {
 
 export interface UnifiedManagerSession {
   sessionId: string;
+  originManagerId: string;
+  originManagerLabel?: string;
   title: string;
   channel: string;
   messageCount: number;
@@ -129,13 +138,15 @@ export async function fetchUnifiedManagerSessions(
   managerId = "manager",
   signal?: AbortSignal,
 ): Promise<UnifiedManagerSession[]> {
-  const [chatRes, runtimeRes] = await Promise.allSettled([
+  const [chatRes, runtimeRes, managersRes, targetsRes] = await Promise.allSettled([
     fetchChatSessions(managerId, signal),
     callV1<ManagerSessionsListResponse>(
       "/api/v1/manager_sessions/list",
       managerId === "manager" ? {} : { manager_id: managerId },
       { signal },
     ),
+    managerId === "manager" ? fetchManagers() : Promise.resolve([]),
+    managerId === "manager" ? fetchChatTargets(signal) : Promise.resolve([]),
   ]);
 
   const chatSessions = chatRes.status === "fulfilled" && Array.isArray(chatRes.value) ? chatRes.value : [];
@@ -162,6 +173,7 @@ export async function fetchUnifiedManagerSessions(
     const meta = operatorMeta.get(s.session_id);
     merged.set(s.session_id, {
       sessionId: s.session_id,
+      originManagerId: managerId,
       title: summarizeSessionTitle(s, meta?.name),
       channel: s.client ? "api" : (s.channel || "web"),
       messageCount: typeof s.message_count === "number" ? s.message_count : 0,
@@ -177,6 +189,7 @@ export async function fetchUnifiedManagerSessions(
     if (merged.has(sessionId)) continue;
     merged.set(sessionId, {
       sessionId,
+      originManagerId: managerId,
       title: meta.name,
       channel: "web",
       messageCount: 0,
@@ -186,6 +199,57 @@ export async function fetchUnifiedManagerSessions(
       isNamedOperator: true,
       resident: meta.resident,
     });
+  }
+
+  // Aggregate non-empty historical sessions from scenario / retired manager-* targets so
+  // users keep uninterrupted access to legacy threads after consolidating into "manager".
+  if (managerId === "manager") {
+    const scenarioLabels = new Map<string, string>();
+    if (managersRes.status === "fulfilled" && Array.isArray(managersRes.value)) {
+      for (const m of managersRes.value) {
+        if (!m?.id || m.id === "manager" || !m.id.startsWith("manager-")) continue;
+        scenarioLabels.set(m.id, m.name?.trim() || m.id);
+      }
+    }
+    if (targetsRes.status === "fulfilled" && Array.isArray(targetsRes.value)) {
+      for (const target of targetsRes.value) {
+        if (target.kind !== "manager" || !target.id || target.id === "manager" || !target.id.startsWith("manager-")) continue;
+        if (!scenarioLabels.has(target.id)) {
+          scenarioLabels.set(target.id, target.name?.trim() || target.id);
+        }
+      }
+    }
+
+    const scenarios = [...scenarioLabels.entries()];
+    if (scenarios.length > 0) {
+      const legacyResults = await Promise.allSettled(
+        scenarios.map(([id]) => fetchChatSessions(id, signal)),
+      );
+      for (let i = 0; i < scenarios.length; i += 1) {
+        const res = legacyResults[i];
+        if (res.status !== "fulfilled" || !Array.isArray(res.value)) continue;
+        const [originId, originLabel] = scenarios[i];
+        for (const s of res.value) {
+          if (!s?.session_id) continue;
+          const count = typeof s.message_count === "number" ? s.message_count : 0;
+          if (count <= 0) continue;
+          if (merged.has(s.session_id)) continue;
+          merged.set(s.session_id, {
+            sessionId: s.session_id,
+            originManagerId: originId,
+            originManagerLabel: originLabel,
+            title: summarizeSessionTitle(s),
+            channel: s.client ? "api" : (s.channel || "web"),
+            messageCount: count,
+            lastActivityAt: s.last_message_at || s.first_message_at || null,
+            preview: (s.last_content || "").replace(/\s+/g, " ").trim(),
+            state: "active",
+            isNamedOperator: false,
+            resident: false,
+          });
+        }
+      }
+    }
   }
 
   return [...merged.values()].sort((a, b) => {
@@ -248,6 +312,7 @@ export function WorkAgentSessions({
   onBeforeNavigate?: () => void;
 }) {
   const selectedSessionId = selection.kind === "manager" ? (selection.sessionId || activeManagerSessionId || "") : "";
+  const selectedManagerId = selection.kind === "manager" ? (selection.managerId || "manager") : "";
   const [employeeName, setEmployeeName] = useState<string>(DEFAULT_DIGITAL_EMPLOYEE_NAME);
   const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
   const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
@@ -309,7 +374,9 @@ export function WorkAgentSessions({
     }
   };
 
-  const isPrimarySelected = selection.kind === "manager" && !sessions.some((s) => s.sessionId === selectedSessionId);
+  const isPrimarySelected =
+    selection.kind === "manager"
+    && !sessions.some((s) => s.sessionId === selectedSessionId && s.originManagerId === selectedManagerId);
 
   return (
     <div data-work-agents="">
@@ -405,17 +472,22 @@ export function WorkAgentSessions({
               </a>
             )}
             {sessions.slice(0, 30).map((item) => {
-              const isCurrent = selection.kind === "manager" && selectedSessionId === item.sessionId;
+              const isCurrent =
+                selection.kind === "manager"
+                && selectedSessionId === item.sessionId
+                && selectedManagerId === item.originManagerId;
+              const isLegacyScenario = item.originManagerId !== "manager";
               return (
-                <div key={item.sessionId} className="group flex items-center gap-1">
+                <div key={`${item.originManagerId}:${item.sessionId}`} className="group flex items-center gap-1">
                   <button
                     type="button"
                     data-session-id={item.sessionId}
+                    data-origin-manager-id={item.originManagerId}
                     aria-current={isCurrent ? "true" : undefined}
                     onClick={() => {
                       onBeforeNavigate?.();
-                      if (onSelectSession) onSelectSession("manager", item.sessionId);
-                      else onOpenManager("manager");
+                      if (onSelectSession) onSelectSession(item.originManagerId, item.sessionId);
+                      else onOpenManager(item.originManagerId);
                     }}
                     className={cn(
                       "flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left transition-colors",
@@ -428,6 +500,15 @@ export function WorkAgentSessions({
                     <div className="flex min-w-0 items-center gap-1.5">
                       <MessageSquare className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
                       <span className="min-w-0 flex-1 truncate text-xs font-medium">{item.title}</span>
+                      {isLegacyScenario && item.originManagerLabel && (
+                        <span
+                          data-legacy-scenario-badge=""
+                          title={`历史场景会话 · ${item.originManagerLabel}`}
+                          className="max-w-20 shrink-0 truncate rounded bg-muted/60 px-1 py-0 text-[10px] text-muted-foreground"
+                        >
+                          {item.originManagerLabel}
+                        </span>
+                      )}
                       <span className="shrink-0 rounded bg-muted/75 px-1 py-0 text-[10px] text-muted-foreground">
                         {channelBadgeLabel(item.channel)}
                       </span>
