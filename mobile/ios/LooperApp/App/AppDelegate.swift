@@ -75,6 +75,26 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // Simulator and declined permissions reach here safely without crashing.
     }
 
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let route = PushNotificationRoute.parse(userInfo: userInfo) else {
+            completionHandler(.noData)
+            return
+        }
+        if case .dismiss(let entityId) = route.destination {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [entityId])
+            Task { @MainActor [weak self] in
+                self?.onPushRoute?(route)
+            }
+            completionHandler(.newData)
+            return
+        }
+        completionHandler(.noData)
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     nonisolated func userNotificationCenter(
@@ -118,7 +138,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             title: "Open in Looper",
             options: [.foreground]
         )
-        let eventKinds = ["gate_opened", "client_confirm", "cost_hold", "task_completed"]
+        let eventKinds = ["gate_opened", "client_confirm", "cost_hold", "desktop_approval", "task_completed"]
         let categories = Set(eventKinds.map { identifier in
             UNNotificationCategory(
                 identifier: identifier,

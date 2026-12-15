@@ -10,6 +10,22 @@ packages:
   LooperKit:
     path: LooperKit
 
+schemes:
+  Looper:
+    build:
+      targets:
+        LooperApp: all
+    run:
+      config: Debug
+  LooperApp:
+    build:
+      targets:
+        LooperApp: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
