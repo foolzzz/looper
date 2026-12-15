@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { sendChat, streamChatReply, type ChatTarget, type SSEEvent } from "@/lib/api";
+import { sendChat, streamChatReply, type ChatAttachmentInput, type ChatTarget, type SSEEvent } from "@/lib/api";
 
 /** The writable chat owner a send was started for. */
 export interface ReplyStreamOwner {
@@ -15,7 +15,7 @@ export interface ReplyStreamStart {
   /** Captured client message id. */
   messageId: string;
   text: string;
-  options?: { newSessionProfileId?: string };
+  options?: { newSessionProfileId?: string; attachments?: ChatAttachmentInput[] };
   /** Captured writable owner id (`target.id` on the Chat page). */
   ownerId: string;
   onEvent: (event: SSEEvent) => void;
@@ -89,6 +89,7 @@ export function useReplyStream(getOwner: () => ReplyStreamOwner): {
       try {
         const { correlation_id } = await sendChat(input.text, input.threadId, input.messageId, input.target, {
           newSessionProfileId: input.options?.newSessionProfileId,
+          attachments: input.options?.attachments,
           signal: controller.signal,
         });
         input.onAccepted?.();

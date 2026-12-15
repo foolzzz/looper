@@ -1,8 +1,41 @@
-import { Send, Square, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from "react";
+import { FileText, Paperclip, Send, Square, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import {
+  ComposerAutocomplete,
+  computeComposerSuggestions,
+  type ComposerMentionItem,
+  type ComposerSuggestion,
+} from "@/components/composer-autocomplete";
 import { Button } from "@/components/ui/button";
+import type { ChatAttachmentInput } from "@/lib/api";
 import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, steerShortcutLabel, type ComposerState } from "@/lib/composer";
 import type { SteerRollback } from "@/lib/steer";
+import { formatBytes } from "@/lib/utils";
+
+const MAX_ATTACHMENTS = 6;
+const MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+
+interface PendingAttachment {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  content_base64: string;
+  previewUrl: string | null;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("读取附件失败"));
+    reader.readAsDataURL(file);
+  });
+}
 
 export interface ComposerCopy {
   idle: string; replying: string; stoppable: string; full: string;
@@ -30,13 +63,21 @@ export interface ChatComposerProps {
   onSteer?: (text: string, rollback: SteerRollback) => void;
   /** Called when the user triggers Ctrl/Cmd+Enter while replying and `canSteer` is false. */
   onSteerUnavailable?: () => void;
-  onSend: (text: string) => void;
+  onSend: (text: string, attachments?: ChatAttachmentInput[]) => void;
   onStop: () => void;
   notice?: string;
   disabled?: boolean;
   /** Send and Queue stay primary unless a page asks for neutral controls. */
   controls?: "primary" | "neutral";
   copy?: ComposerCopy;
+  /** Enable image clipboard paste, drag-and-drop and file picker attachments (Manager chats). */
+  attachmentsEnabled?: boolean;
+  /** Enable `/` slash commands and `@` mentions autocomplete popover. */
+  autocompleteMode?: "manager" | "task";
+  /** Candidates for `@` mention autocomplete. */
+  mentions?: ComposerMentionItem[];
+  /** Optional content rendered on the left side of the subtle footer bar (e.g. inline Model/Profile switcher). */
+  footerLeft?: ReactNode;
 }
 
 const IDLE_PLACEHOLDER = "Type a message... (Shift+Enter for a new line)";
@@ -57,13 +98,21 @@ export function ChatComposer(props: ChatComposerProps) {
   const {
     draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable, onSend, onStop, notice, disabled, controls,
+    attachmentsEnabled = false, autocompleteMode, mentions = [], footerLeft,
   } = props;
   const copy = props.copy ?? DEFAULT_COPY;
   const submitVariant = controls === "neutral" ? "outline" as const : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const browsingRef = useRef<{ index: number; saved: string } | null>(null);
   const shownRef = useRef<string | null>(null);
   const caretAtEnd = useRef(false);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attachmentNotice, setAttachmentNotice] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [caret, setCaret] = useState(draft.length);
+  const [dismissedForDraft, setDismissedForDraft] = useState<string | null>(null);
+  const [suggestionIndex, setSuggestionIndex] = useState(0);
 
   // A draft changed from outside (a failed send handing its text back) ends history browsing,
   // so a later Esc cannot restore the saved draft over it.
@@ -82,6 +131,92 @@ export function ChatComposer(props: ChatComposerProps) {
       el.setSelectionRange(el.value.length, el.value.length);
     }
   }, [draft]);
+
+  const addFiles = async (fileList: FileList | File[]) => {
+    if (!attachmentsEnabled || disabled) return;
+    const files = [...fileList];
+    if (files.length === 0) return;
+    setAttachmentNotice("");
+    const currentBytes = attachments.reduce((sum, item) => sum + item.size, 0);
+    let runningBytes = currentBytes;
+    const next: PendingAttachment[] = [];
+
+    for (const file of files) {
+      if (attachments.length + next.length >= MAX_ATTACHMENTS) {
+        setAttachmentNotice(`单条消息最多附加 ${MAX_ATTACHMENTS} 个文件。`);
+        break;
+      }
+      if (runningBytes + file.size > MAX_TOTAL_BYTES) {
+        setAttachmentNotice(`附件总大小不能超过 ${formatBytes(MAX_TOTAL_BYTES)}。`);
+        continue;
+      }
+      try {
+        const b64 = await readFileAsBase64(file);
+        const name = file.name?.trim() || `image-${Date.now()}.png`;
+        const mime = file.type || "application/octet-stream";
+        runningBytes += file.size;
+        next.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          filename: name,
+          mime,
+          size: file.size,
+          content_base64: b64,
+          previewUrl: mime.startsWith("image/") ? `data:${mime};base64,${b64}` : null,
+        });
+      } catch {
+        setAttachmentNotice(`无法读取附件：${file.name || "未命名文件"}`);
+      }
+    }
+    if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!attachmentsEnabled || disabled) return;
+    const items = [...(e.clipboardData?.items ?? [])];
+    const files = items
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (files.length > 0) {
+      e.preventDefault();
+      void addFiles(files);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLFormElement>) => {
+    if (!attachmentsEnabled || disabled) return;
+    setDragging(false);
+    const files = [...(e.dataTransfer?.files ?? [])];
+    if (files.length > 0) {
+      e.preventDefault();
+      void addFiles(files);
+    }
+  };
+
+  const suggestionGroup = autocompleteMode && dismissedForDraft !== draft && !replying
+    ? computeComposerSuggestions(draft, Math.min(caret, draft.length), autocompleteMode, mentions)
+    : null;
+  const activeSuggestionIndex = suggestionGroup
+    ? Math.min(suggestionIndex, suggestionGroup.items.length - 1)
+    : 0;
+
+  const applySuggestion = (item: ComposerSuggestion) => {
+    if (!suggestionGroup) return;
+    const suffix = item.kind === "mention" ? " " : "";
+    const nextDraft = `${draft.slice(0, suggestionGroup.triggerStart)}${item.insertText}${suffix}${draft.slice(suggestionGroup.triggerEnd)}`;
+    const nextCaret = suggestionGroup.triggerStart + item.insertText.length + suffix.length;
+    setDismissedForDraft(null);
+    setSuggestionIndex(0);
+    setCaret(nextCaret);
+    onDraft(nextDraft);
+    window.setTimeout(() => {
+      const el = inputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    }, 0);
+  };
 
   const stage = (text: string) => {
     onStaged([...staged, text]);
@@ -108,7 +243,53 @@ export function ChatComposer(props: ChatComposerProps) {
     onSteer(text, rollback);
   };
 
+  const dispatchSend = (text: string) => {
+    if (attachments.length > 0) {
+      const payload: ChatAttachmentInput[] = attachments.map((item) => ({
+        filename: item.filename,
+        content_base64: item.content_base64,
+      }));
+      setAttachments([]);
+      setAttachmentNotice("");
+      onSend(text || "请查看附件", payload);
+      return;
+    }
+    onSend(text);
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (suggestionGroup && !e.nativeEvent.isComposing) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSuggestionIndex((idx) => (idx + 1) % suggestionGroup.items.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSuggestionIndex((idx) => (idx - 1 + suggestionGroup.items.length) % suggestionGroup.items.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        applySuggestion(suggestionGroup.items[activeSuggestionIndex]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDismissedForDraft(draft);
+        return;
+      }
+    }
+
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !e.nativeEvent.isComposing
+      && !replying && draft.trim() === "" && attachments.length > 0) {
+      e.preventDefault();
+      onStaged([]);
+      browsingRef.current = null;
+      dispatchSend("请查看附件");
+      return;
+    }
+
     const el = e.currentTarget;
     const state: ComposerState = {
       draft,
@@ -138,7 +319,7 @@ export function ChatComposer(props: ChatComposerProps) {
       case "send":
         onStaged([]);
         browsingRef.current = null;
-        onSend(action.text);
+        dispatchSend(action.text);
         break;
       case "steer":
         steerNow(action.text);
@@ -174,9 +355,10 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const hasDraft = draft.trim() !== "";
+  const canSubmitIdle = hasDraft || attachments.length > 0;
   const steerText = joinStaged([...staged, draft]);
   const full = replying && hasDraft && staged.length >= STAGED_MAX;
-  const shownNotice = notice ?? (full ? copy.full : undefined);
+  const shownNotice = attachmentNotice || notice || (full ? copy.full : undefined);
   const placeholder = !replying
     ? copy.idle
     : steerReady
@@ -186,14 +368,14 @@ export function ChatComposer(props: ChatComposerProps) {
       : (canStop ? copy.stoppable : copy.replying);
 
   const submit = () => {
-    if (!hasDraft) return;
+    if (!canSubmitIdle) return;
     if (replying) {
-      if (!full) stage(draft.trim());
+      if (hasDraft && !full) stage(draft.trim());
       return;
     }
     onStaged([]);
     browsingRef.current = null;
-    onSend(joinStaged([...staged, draft]));
+    dispatchSend(joinStaged([...staged, draft]));
   };
 
   return (
@@ -225,13 +407,85 @@ export function ChatComposer(props: ChatComposerProps) {
           </ul>
         </div>
       )}
+
+      {suggestionGroup && (
+        <ComposerAutocomplete
+          items={suggestionGroup.items}
+          activeIndex={activeSuggestionIndex}
+          onHover={setSuggestionIndex}
+          onSelect={applySuggestion}
+        />
+      )}
+
+      {attachments.length > 0 && (
+        <div aria-label="待发送附件" className="flex flex-wrap gap-2">
+          {attachments.map((item) => (
+            <div
+              key={item.id}
+              className="flex items-center gap-2 rounded-lg border border-border bg-muted/45 px-2 py-1 text-xs"
+            >
+              {item.previewUrl ? (
+                <img src={item.previewUrl} alt={item.filename} className="h-7 w-7 rounded object-cover" />
+              ) : (
+                <FileText className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              )}
+              <div className="max-w-[10rem] min-w-0">
+                <div className="truncate font-medium text-foreground">{item.filename}</div>
+                <div className="text-[10px] text-muted-foreground">{formatBytes(item.size)}</div>
+              </div>
+              <button
+                type="button"
+                aria-label={`移除附件 ${item.filename}`}
+                onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== item.id))}
+                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <form
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
-        className="flex flex-wrap items-end gap-2"
+        onDragOver={(e) => {
+          if (!attachmentsEnabled || disabled) return;
+          e.preventDefault();
+          if (!dragging) setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={handleDrop}
+        className={`flex flex-wrap items-end gap-2 rounded-xl transition-colors ${dragging ? "ring-2 ring-primary/40 bg-primary/5 p-1" : ""}`}
       >
+        {attachmentsEnabled && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void addFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              disabled={disabled || replying}
+              aria-label="添加附件"
+              title="添加图片或文件（也支持 ⌘V 粘贴截图或拖放）"
+              onClick={() => fileInputRef.current?.click()}
+              className="h-11 w-10 shrink-0 text-muted-foreground hover:text-foreground"
+            >
+              <Paperclip className="h-4 w-4" aria-hidden="true" />
+            </Button>
+          </>
+        )}
         <textarea
           ref={inputRef}
           rows={1}
@@ -239,8 +493,13 @@ export function ChatComposer(props: ChatComposerProps) {
           disabled={disabled}
           onChange={(e) => {
             browsingRef.current = null;
+            setDismissedForDraft(null);
+            setSuggestionIndex(0);
+            setCaret(e.target.selectionStart ?? e.target.value.length);
             onDraft(e.target.value);
           }}
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? draft.length)}
+          onPaste={handlePaste}
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           aria-label={copy.message}
@@ -281,12 +540,22 @@ export function ChatComposer(props: ChatComposerProps) {
             )}
           </>
         ) : (
-          <Button type="submit" variant={submitVariant} className="h-11 w-11 p-0" aria-label={copy.send} disabled={disabled || !hasDraft}>
+          <Button type="submit" variant={submitVariant} className="h-11 w-11 p-0" aria-label={copy.send} disabled={disabled || !canSubmitIdle}>
             <Send className="h-4 w-4" aria-hidden="true" />
           </Button>
         )}
         </div>
       </form>
+      {(footerLeft || attachmentsEnabled) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="min-w-0">{footerLeft}</div>
+          {attachmentsEnabled && (
+            <span className="hidden text-[11px] text-muted-foreground/75 sm:inline">
+              / 指令 · @ 提及 · ⌘V 粘贴截图
+            </span>
+          )}
+        </div>
+      )}
       {shownNotice && (
         <p role="status" className="text-xs text-muted-foreground">
           {shownNotice}

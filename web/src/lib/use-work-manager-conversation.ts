@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { WorkConversationProps, WorkPaneMessage } from "@/components/work-conversation";
 import {
   fetchChatHistory, fetchChatMessages, fetchChatSettings, fetchChatTurn, ForeignConversationError,
-  stopChatReply, watchChat, type ChatTurn, type DbChatMessage,
+  stopChatReply, watchChat, type ChatAttachmentInput, type ChatTurn, type DbChatMessage,
 } from "@/lib/api";
 import { historyFrom, joinStaged, pullBack, turnAnswers } from "@/lib/composer";
 import { randomId } from "@/lib/ids";
@@ -150,7 +150,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
   const [stopEnabled, setStopEnabled] = useState(false);
   const [view, setView] = useState(() => empty(managerId, sid));
   const active = useRef<{
-    thread: Thread; publish: () => void; send: (text: string) => void;
+    thread: Thread; publish: () => void; send: (text: string, attachments?: ChatAttachmentInput[]) => void;
     steer: (text: string, rollback: SteerRollback) => void; steerUnavailable: () => void;
     stop: () => Promise<void>; loadEarlier: () => void;
   } | null>(null);
@@ -414,14 +414,17 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
       steers.add(cancel);
       publish();
     };
-    const send = (text: string) => {
-      if (!fresh() || !thread.owned || !text.trim()) return;
+    const send = (text: string, attachments?: ChatAttachmentInput[]) => {
+      if (!fresh() || !thread.owned || (!text.trim() && !attachments?.length)) return;
       replyRef.current.cancel(); stopPoll(); clearTimeout(capabilityTimer);
       thread.serverTurn = null; thread.notice = ""; thread.sending = true; thread.phase = "";
       const id = randomId(); thread.ownId = id;
       const assistantId = `${id}:reply`;
+      const displayText = attachments?.length
+        ? `${text}${text ? "\n" : ""}${attachments.map((a) => `[附件: ${a.filename}]`).join(" ")}`
+        : text;
       thread.messages = [...thread.messages,
-        { id, role: "user", content: text }, { id: assistantId, role: "assistant", content: "", streaming: true }];
+        { id, role: "user", content: displayText }, { id: assistantId, role: "assistant", content: "", streaming: true }];
       let finalSeen = false;
       const isCurrent = { current: () => false };
       const current = () => fresh() && isCurrent.current();
@@ -437,7 +440,9 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
       };
       const target = managerId === "manager" ? { kind: "manager" as const } : { kind: "manager" as const, id: managerId };
       replyRef.current.start({
-        target, ownerId: managerId, threadId: sid, messageId: id, text, isCurrent,
+        target, ownerId: managerId, threadId: sid, messageId: id, text,
+        ...(attachments?.length ? { options: { attachments } } : {}),
+        isCurrent,
         onEvent: event => {
           if (!current()) return;
           if (event.kind === "answer.delta") updateReply(message => ({ ...message, content: message.content + String(event.payload.text || "") }));
@@ -552,9 +557,9 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
     onLoadEarlier: shown.earlier ? () => owner?.loadEarlier() : undefined,
     onDraft: draft => { if (owner && active.current === owner) { owner.thread.draft = draft; store.patch(cacheKey, { draft }); owner.publish(); } },
     onStaged: staged => { if (owner && active.current === owner) { owner.thread.staged = staged; store.patch(cacheKey, { staged: [...staged] }); owner.publish(); } },
-    onSend: text => {
+    onSend: (text, attachments) => {
       if (!owner?.thread.owned || active.current !== owner || keyRef.current !== threadKey) return;
-      owner.thread.draft = ""; store.patch(cacheKey, { draft: "" }); owner.send(text);
+      owner.thread.draft = ""; store.patch(cacheKey, { draft: "" }); owner.send(text, attachments);
     },
     onSteer: (text, rollback) => {
       if (!owner?.thread.owned || active.current !== owner || keyRef.current !== threadKey) return;
