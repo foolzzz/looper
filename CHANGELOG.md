@@ -18,6 +18,39 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.84] - 2026-12-15
+
+### Added
+
+- **Event-Driven Webhook Gateway**: Added inbound HMAC-SHA256 webhook routing (`POST /api/webhooks/<webhook_id>`) with file-isolated signing secrets, declarative `where` filtering, `pick` payload capping, `subject_from` folding into active tasks or manager threads, untrusted content fencing, and operator `/api/v1/webhooks/*` management APIs and Settings UI.
+- **Global Attention Pill**: Added a compact sidebar attention pill outside the primary `<nav>` that surfaces pending operator attention counts and jumps directly to `#work`.
+
+- **Awake-only clock and sleep-aware deadlines**: added `looper/agents/awake_clock.py` using macOS `CLOCK_UPTIME_RAW` via `clock_gettime_nsec_np(8)` (with clean fallback to `time.monotonic()`) and wired `SleepAwareDeadline` into Worker run and waiting timers so host sleep/lid-close does not trigger false timeouts.
+- **Worker rework warm session continuation**: added `resolve_rework_resume_session` and rework-delta prompt continuation for matching same-workspace, same-runtime, same-profile step retries (`attempt > 1`), with automatic same-attempt cold-launch fallback and `metadata.rework_resume` (`"resumed"` / `"fallback_fresh"`) recording.
+- **Keeper zero-gap atomic socket publish**: hardened `KeeperServer.start()` to bind a private `0600` sibling socket (`<sock_path>.tmp.<pid>`), probe for a live listener before replacement, and atomically publish via `os.replace` while cleaning up temporary paths on failure.
+- **Subprocess storm circuit breaker**: added `count_descendants` and `ProcessStormGuard` (`max_descendants=256` default) in `looper/agents/proc_tree.py` and wired a non-blocking Worker monitor that terminates runaway process trees via `proc_tree` with the `process_storm` failure reason.
+
+- Added Mode A incremental browser snapshot delta support (`compute_snapshot_delta` and optional `delta` parameter on `browser_snapshot`, defaulting to `False`), returning compact line diffs preserving `[ref=eN]` identifiers when the URL is unchanged and churn is <= 60%.
+- Added fail-closed Mode C dangerous shortcut blocking (`is_blocked_key_combo`) rejecting OS-destructive key combinations (`cmd+q`, `command+q`, `meta+q`, `ctrl+cmd+q`, `cmd+alt+esc`, `cmd+option+esc`, `cmd+shift+q`, `alt+f4`) with error code `dangerous_shortcut` before reaching any desktop driver.
+- Upgraded `BrowserSettingsSection` with Mode A / Mode B / Mode C controls, `Looper.app` `looper desktop-service` status and 1-click start/stop controls, and pending Mode C desktop approval actions, plus mounted a compact `DesktopApprovalBanner` in the Work view for inline approval without leaving chat.
+- Added `DesktopServiceManager` in `Looper.app` (using `execFile` / `spawn(..., { shell: false })`), exposed `window.looperDesktop.desktopService` strictly for local server views, and added a macOS Menu Bar Tray toggle for the Computer Use daemon.
+- Added `EndpointHysteresisPolicy` and `EndpointHysteresisTracker` to iOS `LooperKit`'s `ConnectionManager` requiring 3 consecutive `<400ms` direct probes spaced `>=10s` apart before promoting from relay and enforcing a `60s` dwell cooldown after direct-to-relay fallback.
+
+- **Declarative worktree lifecycle hooks and pluggable remote environment provider**: added opt-in per-project worktree setup/teardown hooks (`copy_files`, `setup_command`, `teardown_command`, optional `.looper/workspace.yaml` fallback), pluggable `local` / `ssh_devbox` / `recipe` environment provider drivers backed by a write-ahead `workspace_env_instances` ledger (migration `2690`), `/api/v1/workspace_env/*` operator endpoints, and the project settings configuration card.
+
+- **Work workbench dual-column split pane, workspace file preview, and embedded live web preview**: added read-only operator-only endpoints (`POST /api/v1/tasks/files_list`, `POST /api/v1/tasks/file_read`, and `POST /api/v1/tasks/ports_list`) with strict workspace/symlink confinement and bounded responses; added a resizable `WorkSplitPane` inspector (`代码改动` / `文件与产物` / `实时预览`), a collapsible `WorkFileExplorer` with Markdown/image/code preview and 1-click or drag-and-drop `@path` composer referencing, and a `WorkLivePreview` with local port discovery pills, viewport switcher, and Design Mode element capture (with safe cross-origin fallback).
+
+- **Manager session forking**: added `POST /api/v1/operator_chat/fork_session` to branch a Manager conversation from any message (up to 200 messages in chronological order) into a new operator or fleet thread, along with a hover **分叉会话** button on Manager messages that forks and navigates directly to the new session.
+- **UI 1-click isolated OAuth account login & per-session pinning**: added `provider_pool.oauth_start`, `provider_pool.oauth_poll`, `provider_pool.pin_session_account`, and `provider_pool.get_session_account` backed by isolated temporary homes (never touching host Keychain), an inline **+ OAuth 登录新账号** flow in `ProviderLoginPool`, and a compact session account selector (`自动轮转` / pinned account) in `ComposerProfilePill` with automatic fallback when a pinned account is cooling down or signed out.
+- **Native CLI terminal handoff**: added a 1-click **接管原生 CLI** action in `WorkTerminalDrawer` that launches or reuses the workspace PTY and writes the derived runtime resume command (`claude --resume <sid>`, `codex resume <sid>`, or `agy`).
+
+- **Workbench Git & PR / CI closed-loop panel**: Added operator-only `tasks.git_status`, `tasks.git_commit_push`, `tasks.pr_status`, and `tasks.pr_create` v1 endpoints (strict explicit-path staging, secret/lock file and protected-branch refusal, bounded `gh` PR/CI log inspection) and a third **Git & PR** center-pane tab in the Workbench with 1-click commit/push/PR creation and 1-click dispatch of failing CI checks or PR review comments to the task agent.
+
+- Add Worker no-progress loop circuit breaker (`NoProgressDetector`) to terminate deterministic repeated tool-call and repeated tool-error loops with `failure="no_progress_loop"` and structured `metadata.no_progress` diagnostics without wasting profile fallback retries.
+- Add durable bounded outbound alert retry queue (migration `2700`, `outbound_alert_retries`, `ReliableAlertQueue`) with deduplication, 500-row active pending cap, exponential backoff (`15s`–`1800s`), and recovery summary attachment/superseding, wired into channel outage alerts and scheduler retries.
+
+- **macOS & iOS Production Release Pipelines and Brand Icons**: Added a pure-stdlib geometric brand icon generator (`desktop/scripts/generate-icons.py`) producing macOS `icon.png`/`icon.icns` and a strictly opaque RGB 1024×1024 iOS `AppIcon`, hardened-runtime macOS DMG/ZIP packaging with optional Apple Developer ID signing and `notarytool`/`stapler` notarization (`desktop/scripts/release-macos.sh`, `desktop/scripts/notarize.mjs`, `desktop/build/entitlements.mac.plist`), an in-app GitHub Releases update checker wired into the macOS Menu Bar Tray, and a turnkey iOS TestFlight archive/export/upload pipeline (`mobile/ios/scripts/ship-testflight.sh`, `mobile/ios/ExportOptions-AppStore.plist.template`, `Assets.xcassets`, and `ITSAppUsesNonExemptEncryption: false`).
+
 ## [2.15.83] - 2026-12-15
 
 ### Added
