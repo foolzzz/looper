@@ -253,8 +253,12 @@ class GrokRuntime(RuntimeAdapter):
         if launch.system_prompt_mode is SystemPromptMode.REPLACE:
             agent = "---\nname: looper\ndescription: Looper agent\nprompt_mode: full\n---\n\n" + rules
             rules = ""
-        home = write_home(local, config_toml(launch, shell_home=_shell_home(local)), rules,
-                          login=grok_login.login_file(), agent=agent)
+        pool_acct = getattr(launch, "pool_account", None)
+        config = config_toml(launch, shell_home=_shell_home(local))
+        if pool_acct is not None:
+            home = write_pool_home(local, config, rules, pool_account=pool_acct, agent=agent)
+        else:
+            home = write_home(local, config, rules, login=grok_login.login_file(), agent=agent)
         return ["env", f"GROK_HOME={home}", f"HOME={home}", executable, *args,
                 *(["--agent", str(home / "agent.md")] if agent is not None else []),
                 *(["--max-turns", str(max_turns)] if max_turns > 0 else [])]
@@ -394,9 +398,24 @@ class GrokRuntime(RuntimeAdapter):
         return await grok_login.launch_problem()
 
     async def after_run(self, launch: Launch, command: list[str]) -> list[str]:
-        """After a run: every home under the run's ``grok`` directory whose login link is not intact, its copy
-        removed and the problem recorded (``grok_login.inspect_homes``)."""
+        """After a run: CAS-sync pooled credentials to their vault slot, or inspect host login symlinks."""
         home = next((arg.partition("=")[2] for arg in command[:3] if arg.startswith("GROK_HOME=")), "")
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None:
+            from .. import account_pool, pool_quota
+
+            if home:
+                try:
+                    await account_pool.sync_refreshed_codex_family_token(
+                        Path(home),
+                        pool_acct.account_id,
+                        runtime_type="grok",
+                        storage_relpath=pool_acct.storage_relpath,
+                    )
+                except Exception:
+                    pass
+            pool_quota.schedule_poll_account(pool_acct.account_id)
+            return []
         if not home:
             return []
         problems = await asyncio.to_thread(grok_login.inspect_homes, Path(home).parent.parent, grok_login.login_file())
@@ -420,9 +439,13 @@ class GrokRuntime(RuntimeAdapter):
         """The skills Grok loads natively and what it does not get, when there are any (RFC P9)."""
         catalog = materialize(launch.library)
         skipped = [*catalog.skipped, *mcp_servers(launch.library)[1]]
-        if not catalog.skill_dirs and not skipped:
-            return {}
-        return {"runtime_catalog": {"runtime": self.type, "skill_dirs": list(catalog.skill_dirs), "skipped": skipped}}
+        record: dict[str, Any] = {}
+        if catalog.skill_dirs or skipped:
+            record["runtime_catalog"] = {"runtime": self.type, "skill_dirs": list(catalog.skill_dirs), "skipped": skipped}
+        pool_acct = getattr(launch, "pool_account", None)
+        if pool_acct is not None:
+            record["pool_account"] = {"account_id": pool_acct.account_id, "label": pool_acct.label}
+        return record
 
 
 def every_named(cwd: str | Path, names: tuple[str, ...]) -> list[Path]:
@@ -680,15 +703,65 @@ def write_home(local: Path, config: str, rules: str, *, login: Path, agent: str 
     return target
 
 
+def _grok_root_of(source: Path) -> Path:
+    if source.parent.parent.name == "pool-runs":
+        return source.parent.parent.parent
+    return source.parent.parent
+
+
+def write_pool_home(
+    local: Path,
+    config: str,
+    rules: str,
+    *,
+    pool_account: Any,
+    agent: str | None = None,
+) -> Path:
+    """Create a per-account isolated ``GROK_HOME`` under ``<local>/grok/pool-runs/<account_id>/<stage_id>``.
+
+    Stages ``auth.json`` as a mode-0600 private copy (never a symlink to host ``~/.grok`` or the vault)
+    and keeps pooled homes outside ``runs/`` so host ``linked_login`` fork checks never touch them.
+    """
+    from .. import account_pool
+
+    grok_dir = _grok_dir(local)
+    pool_runs = grok_dir / "pool-runs"
+    pool_runs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(pool_runs, 0o700)
+    account_pool._prune_idle_staging(pool_runs)
+    target = pool_runs / pool_account.account_id / pool_account.stage_id
+    account_pool.stage_codex_family_home(
+        target,
+        pool_account.account_dir(local.parent),
+        "grok",
+        allow_missing=True,
+    )
+    _write_private(target / "config.toml", config)
+    _write_private(target / RULES_FILE, rules)
+    if agent is not None:
+        _write_private(target / "agent.md", agent)
+    _link_shared(target, grok_dir)
+    return target
+
+
 def _sync_home(source: Path, home: Path) -> None:
-    """Give a session's ``home`` the ``config.toml``, the rules file, the login link and the shared directories of
-    the run home ``source``."""
+    """Give a session's ``home`` the ``config.toml``, the rules file, the login link or isolated pooled copy,
+    and the shared directories of the run home ``source``."""
     home.mkdir(parents=True, exist_ok=True)
     os.chmod(home, 0o700)
-    _link_shared(home, source.parent.parent)  # ``source`` is ``<grok>/runs/<sha256>``; a home may be elsewhere
-    link = source / grok_login.LOGIN_FILE
-    if link.is_symlink():
-        grok_login.link_login(home, Path(os.readlink(link)))
+    _link_shared(home, _grok_root_of(source))
+    src_login = source / grok_login.LOGIN_FILE
+    if src_login.is_symlink():
+        grok_login.link_login(home, Path(os.readlink(src_login)))
+    elif src_login.is_file():
+        from .. import account_pool
+
+        dst_login = home / grok_login.LOGIN_FILE
+        if dst_login.is_symlink():
+            dst_login.unlink(missing_ok=True)
+        raw = account_pool._read_bounded_regular(src_login, account_pool.MAX_CREDENTIAL_BYTES)
+        if raw:
+            account_pool._atomic_write_private(dst_login, raw)
     for name in ("config.toml", RULES_FILE, *(["agent.md"] if (source / "agent.md").is_file() else [])):
         text = (source / name).read_text(encoding="utf-8")
         target = home / name
@@ -875,6 +948,8 @@ class ResidentGrok(PerTurnSession):
 
     def _home(self) -> Path:
         source = Path(self._base[1].partition("=")[2])
+        if source.parent.parent.name == "pool-runs":
+            return source.parent.parent.parent / "pool-sessions" / session_dir_name(self._label) / source.parent.name
         return source.parent.parent / "sessions" / session_dir_name(self._label)
 
     def _turn_argv(self) -> list[str]:

@@ -51,9 +51,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -112,6 +115,9 @@ _PROBE_TIMEOUT_SEC = 15
 # What agy runs or loads from a workspace without being asked, and with no way to switch it off (measured with
 # --sandbox and --disable-slash-commands: both leave workspace hooks running): hook commands and agent definitions.
 WORKSPACE_HOOK_PATHS = (".agents/hooks.json", ".agents/agents")
+_HOOKS_CACHE_TTL_SEC = 5.0
+_HOOKS_CACHE_MAX = 256
+_HOOKS_CACHE_STAT_LIMIT = 500
 _RUN_HOME = re.compile(r"[0-9a-f]{32}")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _VERSION = re.compile(r"\d+\.\d+\.\d+\S*")
@@ -151,12 +157,107 @@ def _chain(directory: Path, home: Path) -> list[Path]:
     return chain
 
 
+@dataclass(frozen=True)
+class _HooksCacheEntry:
+    scanned_at: float
+    root_sig: tuple[int, int, int, int]
+    root_agents_sig: tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None] | None
+    watched: tuple[tuple[str, int, int, int, int], ...] | None
+    agents_dirs: tuple[str, ...]
+
+
+_HOOKS_CACHE_LOCK = threading.Lock()
+_HOOKS_CACHE: OrderedDict[Path, _HooksCacheEntry] = OrderedDict()
+
+
+def _clear_hooks_cache() -> None:
+    """Clear the cached clean workspace hook scans."""
+    with _HOOKS_CACHE_LOCK:
+        _HOOKS_CACHE.clear()
+
+
+def _dir_sig(path: str | Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_nlink, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _agents_sig(root: Path) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None] | None:
+    agents = root / ".agents"
+    try:
+        lst = os.lstat(agents)
+    except OSError:
+        return None
+    return ((lst.st_ino, lst.st_nlink, lst.st_mtime_ns, lst.st_ctime_ns), _dir_sig(agents))
+
+
+def _hooks_entry_valid(root: Path, entry: _HooksCacheEntry, now: float) -> bool:
+    if now - entry.scanned_at > _HOOKS_CACHE_TTL_SEC:
+        return False
+    if _dir_sig(root) != entry.root_sig:
+        return False
+    if _agents_sig(root) != entry.root_agents_sig:
+        return False
+    for relative in WORKSPACE_HOOK_PATHS:
+        if os.path.lexists(root / relative):
+            return False
+    for agents_dir in entry.agents_dirs:
+        for relative in WORKSPACE_HOOK_PATHS:
+            if os.path.lexists(os.path.join(agents_dir, relative)):
+                return False
+    if entry.watched is not None:
+        agents_set = frozenset(entry.agents_dirs)
+        for path_str, ino, nlink, mtime_ns, ctime_ns in entry.watched:
+            if _dir_sig(path_str) != (ino, nlink, mtime_ns, ctime_ns):
+                return False
+            if path_str not in agents_set and os.path.lexists(os.path.join(path_str, ".agents")):
+                return False
+    return True
+
+
+def _cached_descendants_clean(root: Path, now: float) -> bool:
+    with _HOOKS_CACHE_LOCK:
+        entry = _HOOKS_CACHE.get(root)
+    if entry is None:
+        return False
+    if _hooks_entry_valid(root, entry, now):
+        with _HOOKS_CACHE_LOCK:
+            if _HOOKS_CACHE.get(root) is entry:
+                _HOOKS_CACHE.move_to_end(root)
+        return True
+    with _HOOKS_CACHE_LOCK:
+        if _HOOKS_CACHE.get(root) is entry:
+            _HOOKS_CACHE.pop(root, None)
+    return False
+
+
+def _store_clean_descendants(root: Path, entry: _HooksCacheEntry) -> None:
+    with _HOOKS_CACHE_LOCK:
+        _HOOKS_CACHE[root] = entry
+        _HOOKS_CACHE.move_to_end(root)
+        while len(_HOOKS_CACHE) > _HOOKS_CACHE_MAX:
+            _HOOKS_CACHE.popitem(last=False)
+
+
+def _evict_hooks_cache(root: Path) -> None:
+    with _HOOKS_CACHE_LOCK:
+        _HOOKS_CACHE.pop(root, None)
+
+
 def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | None = None) -> WorkspaceHooksRefused | None:
     """Check each workspace directory, its parent chain, and its descendants for ``WORKSPACE_HOOK_PATHS``.
-    Resolve supplied roots, avoid descending through directory symlinks, and count dangling config links."""
+    Resolve supplied roots, avoid descending through directory symlinks, and count dangling config links.
+
+    Clean descendant walks are cached per resolved root (bounded LRU, TTL ``_HOOKS_CACHE_TTL_SEC``) and
+    validated via directory stat signatures so newly added hooks invalidate immediately without repeating
+    full ``os.walk`` traversals on every turn."""
     own_home = Path(home if home is not None else child_env.inherited().get("HOME") or Path.home())
     own_home = Path(os.path.realpath(own_home))
     seen: set[Path] = set()
+    walked_roots: set[Path] = set()
+    now = time.monotonic()
     for directory in directories:
         root = Path(os.path.realpath(directory))
         for current in _chain(root, own_home):
@@ -165,17 +266,47 @@ def workspace_hooks_refusal(directories: Iterable[str | Path], *, home: Path | N
             seen.add(current)
             for relative in WORKSPACE_HOOK_PATHS:
                 if os.path.lexists(current / relative):
+                    _evict_hooks_cache(root)
                     return WorkspaceHooksRefused(current / relative)
+        if root in walked_roots or _cached_descendants_clean(root, now):
+            continue
+        root_sig = _dir_sig(root)
+        watched: list[tuple[str, int, int, int, int]] | None = []
+        agents_dirs: list[str] = []
         for current, children, _ in os.walk(root):
             if ".git" in children:
                 children.remove(".git")
             path = Path(current)
+            if os.path.lexists(os.path.join(current, ".agents")):
+                agents_dirs.append(current)
+            if watched is not None:
+                if len(watched) < _HOOKS_CACHE_STAT_LIMIT:
+                    sig = _dir_sig(current)
+                    if sig is not None:
+                        watched.append((current, *sig))
+                    else:
+                        watched = None
+                else:
+                    watched = None
             if path in seen:
                 continue
             seen.add(path)
             for relative in WORKSPACE_HOOK_PATHS:
                 if os.path.lexists(path / relative):
+                    _evict_hooks_cache(root)
                     return WorkspaceHooksRefused(path / relative)
+        walked_roots.add(root)
+        if root_sig is not None:
+            _store_clean_descendants(
+                root,
+                _HooksCacheEntry(
+                    scanned_at=time.monotonic(),
+                    root_sig=root_sig,
+                    root_agents_sig=_agents_sig(root),
+                    watched=tuple(watched) if watched is not None else None,
+                    agents_dirs=tuple(agents_dirs),
+                ),
+            )
     return None
 
 
@@ -303,6 +434,17 @@ def _sync_platform_tools_settings(home: Path, *, platform_tools_only: bool) -> N
         settings_path.unlink(missing_ok=True)
 
 
+def _owner_session_dir(local: Path, label: str, *, pool_relpath: str | None = None) -> Path:
+    sessions = local / "agy" / "sessions"
+    base = sessions / session_dir_name(label)
+    if pool_relpath is not None:
+        from .. import account_pool
+
+        acct_dir = account_pool.resolve_account_dir(local.parent, pool_relpath)
+        return base / acct_dir.name
+    return base
+
+
 def owner_gemini_dir(
     local: Path,
     label: str,
@@ -311,18 +453,20 @@ def owner_gemini_dir(
     pool_relpath: str | None = None,
     pool_slot: str | None = None,
 ) -> Path:
-    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>`` (0o700).
+    """A persistent per-owner private ``--gemini-dir`` under ``<local>/agy/sessions/<owner>[/<account_id>]`` (0o700).
 
     Preserves saved agy ACP conversations across turns and server restarts while ensuring
     ``config/mcp_config.json`` stays empty (0o600) so operator user-level MCP servers never load,
-    linking the system OAuth token file when present (or staging a pooled account token), and
-    syncing ``antigravity-cli/settings.json`` when ``platform_tools_only`` is toggled.
+    linking the system OAuth token file when present (or staging a pooled account token in a
+    per-account isolated directory), and syncing ``antigravity-cli/settings.json`` when
+    ``platform_tools_only`` is toggled.
     """
     sessions = local / "agy" / "sessions"
-    home = sessions / session_dir_name(label)
+    home = _owner_session_dir(local, label, pool_relpath=pool_relpath)
     home.mkdir(parents=True, exist_ok=True)
-    for directory in (sessions.parent, sessions, home):
-        os.chmod(directory, 0o700)
+    for directory in (sessions.parent, sessions, sessions / session_dir_name(label), home):
+        if directory.exists():
+            os.chmod(directory, 0o700)
     _write_empty_mcp_configs(home, link_system_token=pool_relpath is None)
     if pool_relpath is not None:
         from .. import account_pool
@@ -401,7 +545,7 @@ def parse_resident_command(
         raise ValueError("Agy resident command is missing --prompt-file")
 
     local = _local_dir(prompt_file)
-    home = local / "agy" / "sessions" / session_dir_name(label)
+    home = _owner_session_dir(local, label, pool_relpath=pool_relpath)
     visible = {**child_env.inherited(), **dict(env or {})}
     servers, _ = acp_mcp_servers(SimpleNamespace(mcp_config=mcp_config), visible)
     deduped_dirs = () if platform_tools_only else tuple(dict.fromkeys(directories))
@@ -411,6 +555,22 @@ def parse_resident_command(
         else frozenset()
     )
     mcp_schema_root = (home / "antigravity-cli" / "mcp") if platform_tools_only else None
+
+    def _on_success() -> None:
+        if pool_relpath is not None:
+            from .. import account_pool
+
+            try:
+                account_pool.sync_refreshed_agy_token_sync(
+                    home,
+                    auth_slot=pool_slot or "legacy",
+                    storage_relpath=pool_relpath,
+                    runtime_root=local.parent,
+                )
+            except Exception:
+                pass
+        else:
+            agy_login.note_run_succeeded()
 
     return AcpResidentSpec(
         argv=[
@@ -448,7 +608,7 @@ def parse_resident_command(
             pool_slot=pool_slot,
         ),
         on_error_hook=classify_acp_error,
-        on_success_hook=agy_login.note_run_succeeded,
+        on_success_hook=_on_success,
     )
 
 
@@ -729,7 +889,13 @@ class AgyRuntime(RuntimeAdapter):
         fork_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(fork_root, 0o700)
         shutil.copytree(source_gemini, fork_gemini, symlinks=True, dirs_exist_ok=False)
-        _write_empty_mcp_configs(fork_gemini)
+        pool_acct = getattr(launch, "pool_account", None)
+        _write_empty_mcp_configs(fork_gemini, link_system_token=pool_acct is None)
+        if pool_acct is not None:
+            from .. import account_pool
+
+            local = _local_dir(prompt_file)
+            account_pool.stage_agy_gemini_dir(fork_gemini, pool_acct.account_dir(local.parent), pool_acct.auth_slot)
         meta = fork_gemini / CONSULT_META_FILE
         if meta.is_symlink():
             meta.unlink()

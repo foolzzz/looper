@@ -420,8 +420,10 @@ def test_python_tests_routes_only_the_agent_shards() -> None:
     for name, job in jobs.items():
         if name == "agent-system-result":  # the required check follows the route: the pool only if every shard is there
             assert "needs.route.outputs.summary_runner == 'phy-looper'" in job["runs-on"]  # see the summary test below
+        elif name == "darwin-kernel":  # routed to mac-looper when healthy/available, else macos-15-intel
+            assert job["runs-on"] == "${{ needs.route.outputs.darwin_runner || 'macos-15-intel' }}"
         elif name != "agent-system":
-            assert str(job["runs-on"]).startswith(("ubuntu-", "macos-")), name  # short jobs, macOS kernel job and route stay hosted
+            assert str(job["runs-on"]).startswith(("ubuntu-", "macos-")), name  # short jobs and route stay hosted
     assert jobs["route"]["permissions"] == {"contents": "read", "actions": "read"}
     assert jobs["route"]["steps"][1]["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
 
@@ -434,13 +436,18 @@ def test_route_decisions_are_serialized_and_the_limits_come_from_repository_vari
     assert route_job["name"] == route.ROUTE_JOB  # the script finds other runs' route jobs by this name
     env = route_job["steps"][1]["env"]
     assert env["PHY_POD_CAP"] == "${{ vars.PHY_POD_CAP }}" and env["PHY_RUN_PODS"] == "${{ vars.PHY_RUN_PODS }}"
+    assert env["MAC_RUNNER_CAP"] == "${{ vars.MAC_RUNNER_CAP }}"
+    assert env["MAC_RUNNER_ONLINE"] == "${{ vars.MAC_RUNNER_ONLINE }}"
+    assert env["MAC_HOSTED_FALLBACK"] == "${{ vars.MAC_HOSTED_FALLBACK }}"
     assert "PHY_SHARD_QUOTA" not in env and "PHY_POOL_CAP" not in env
     assert route_job["outputs"]["summary_runner"] == "${{ steps.route.outputs.summary_runner }}"
+    assert route_job["outputs"]["darwin_runner"] == "${{ steps.route.outputs.darwin_runner }}"
     script = route_job["steps"][1]["run"]
     assert "${{" not in script and "vars." not in script  # values reach the script only through env
     shard = _workflow()["jobs"]["agent-system"]
     assert shard["name"].startswith(route.SHARD_JOB_PREFIX)
     assert shard["timeout-minutes"] == route.SHARD_TIMEOUT_MIN  # bounds a running pool shard; queue time is not covered
+    assert _workflow()["jobs"]["darwin-kernel"]["name"] == route.DARWIN_JOB_NAME
 
 
 def test_workflow_never_uses_pull_request_target_and_defaults_to_read_only() -> None:
@@ -781,3 +788,177 @@ def test_checker_ignores_secrets_in_hosted_only_jobs(tmp_path) -> None:
 @pytest.mark.parametrize("name", ["release.yml", "installed-tests.yml"])
 def test_checker_keeps_release_and_installed_workflows_off_the_pool(tmp_path, name) -> None:
     assert any("hosted" in p for p in checker.violations(_write(tmp_path, name, SAFE)))
+
+
+# --- macOS hybrid routing (mac-looper / macos-15-intel) ------------------------------------------------------------
+
+
+def _pick_darwin(event="pull_request", head="o/r", base="o/r", requested="auto", fetch=None, **kwargs):
+    return route.pick_darwin_runner(event, head, base, requested, fetch, NOW, **kwargs)
+
+
+def _mac_job(
+    status: str = "in_progress",
+    *,
+    minutes_ago: float = 3.0,
+    started_minutes_ago: float | None = 2.9,
+    conclusion: str | None = None,
+    ran_minutes: float | None = None,
+    labels: list[str] | None = None,
+    runner_name: str = "",
+) -> dict:
+    began = minutes_ago if status == "queued" else started_minutes_ago
+    job: dict = {
+        "name": route.DARWIN_JOB_NAME,
+        "status": status,
+        "conclusion": conclusion,
+        "labels": [route.MAC_RUNNER] if labels is None else labels,
+        "runner_name": runner_name,
+        "created_at": _iso(minutes_ago),
+        "started_at": _iso(began) if began is not None else None,
+    }
+    if ran_minutes is not None and began is not None:
+        job["completed_at"] = _iso(began - ran_minutes)
+    return job
+
+
+def test_darwin_runner_falls_back_without_api_call_when_ineligible() -> None:
+    def boom(path: str):
+        raise AssertionError("ineligible darwin routing must not call the API")
+
+    # Fork PR
+    runner, reason = _pick_darwin(head="fork/r", fetch=boom, mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "fork" in reason
+
+    # Bot actor
+    runner, reason = _pick_darwin(actor="dependabot[bot]", fetch=boom, mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "bot" in reason
+
+    # Unsupported event
+    runner, reason = _pick_darwin(event="push", fetch=boom, mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "push" in reason
+
+    # Forced hosted dispatch
+    runner, reason = _pick_darwin(event="workflow_dispatch", head="", requested="hosted", fetch=boom, mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "hosted" in reason
+
+    # Cap unset / 0
+    runner, reason = _pick_darwin(fetch=boom, mac_cap=0, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "cap" in reason
+
+    # Offline flag
+    for offline in ("0", "false", " FALSE "):
+        runner, reason = _pick_darwin(fetch=boom, mac_cap=1, mac_online=offline)
+        assert runner == route.DEFAULT_MAC_HOSTED and "offline" in reason
+
+
+def test_darwin_runner_uses_mac_looper_when_idle_and_healthy() -> None:
+    for event, head in (("pull_request", "o/r"), ("workflow_dispatch", "")):
+        runner, reason = _pick_darwin(event, head=head, fetch=Pool([]), mac_cap=1, mac_online="1")
+        assert runner == route.MAC_RUNNER and "available" in reason
+
+    # Unset MAC_RUNNER_ONLINE with MAC_RUNNER_CAP=1 treats the runner as online.
+    runner, reason = _pick_darwin(fetch=Pool([]), mac_cap=1, mac_online="")
+    assert runner == route.MAC_RUNNER and "available" in reason
+
+    # Jobs on other runners (ubuntu / phy-looper / macos-15-intel) do not consume mac-looper capacity.
+    other_jobs = {
+        1: [
+            _mac_job("in_progress", labels=[HOSTED]),
+            _mac_job("in_progress", labels=[PHY]),
+            _mac_job("in_progress", labels=[route.DEFAULT_MAC_HOSTED]),
+        ]
+    }
+    runner, reason = _pick_darwin(fetch=Pool([], runs=other_jobs), mac_cap=1, mac_online="1")
+    assert runner == route.MAC_RUNNER and "available" in reason
+
+
+def test_darwin_runner_falls_back_when_mac_looper_is_busy() -> None:
+    busy_by_label = {1: [_mac_job("in_progress")]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=busy_by_label), mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "full" in reason
+
+    # Also detects jobs by runner_name prefix even if labels omit mac-looper.
+    busy_by_name = {1: [_mac_job("in_progress", labels=["self-hosted", "macOS"], runner_name="mac-looper-m4")]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=busy_by_name), mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "full" in reason
+
+    # With cap=2 and 1 in flight, a second job fits.
+    runner, reason = _pick_darwin(fetch=Pool([], runs=busy_by_label), mac_cap=2, mac_online="1")
+    assert runner == route.MAC_RUNNER and "available" in reason
+
+
+def test_darwin_runner_falls_back_when_mac_looper_is_unhealthy() -> None:
+    # Queued longer than MAC_UNHEALTHY_WAIT_MIN (2 min) -> unhealthy
+    slow_queued = {1: [_mac_job("queued", minutes_ago=route.MAC_UNHEALTHY_WAIT_MIN + 0.5)]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=slow_queued), mac_cap=2, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "unhealthy" in reason
+
+    # Completed job that waited > 2 min within LOOKBACK_MIN -> unhealthy
+    slow_started = {1: [_mac_job("completed", minutes_ago=10, started_minutes_ago=10 - route.MAC_UNHEALTHY_WAIT_MIN - 0.5,
+                                 conclusion="success", ran_minutes=1)]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=slow_started), mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "unhealthy" in reason
+
+    # Timed-out job within LOOKBACK_MIN -> unhealthy
+    timed_out = {1: [_mac_job("completed", minutes_ago=10, started_minutes_ago=9.9, conclusion="timed_out", ran_minutes=5)]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=timed_out), mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "unhealthy" in reason
+
+    # Cancelled after running the full DARWIN_TIMEOUT_MIN -> unhealthy
+    cancelled_at_limit = {1: [_mac_job("completed", minutes_ago=route.DARWIN_TIMEOUT_MIN + 2,
+                                       started_minutes_ago=route.DARWIN_TIMEOUT_MIN + 1.9,
+                                       conclusion="cancelled", ran_minutes=route.DARWIN_TIMEOUT_MIN)]}
+    runner, reason = _pick_darwin(fetch=Pool([], runs=cancelled_at_limit), mac_cap=1, mac_online="1")
+    assert runner == route.DEFAULT_MAC_HOSTED and "unhealthy" in reason
+
+    # Controls: fast start, early cancellation, or ordinary test failure do not mark unhealthy.
+    early_cancel = {1: [_mac_job("completed", minutes_ago=10, started_minutes_ago=9.5, conclusion="cancelled", ran_minutes=2)]}
+    assert _pick_darwin(fetch=Pool([], runs=early_cancel), mac_cap=1, mac_online="1")[0] == route.MAC_RUNNER
+    test_fail = {1: [_mac_job("completed", minutes_ago=10, started_minutes_ago=9.5, conclusion="failure", ran_minutes=3)]}
+    assert _pick_darwin(fetch=Pool([], runs=test_fail), mac_cap=1, mac_online="1")[0] == route.MAC_RUNNER
+
+
+def test_darwin_runner_falls_back_on_api_error_and_respects_custom_fallback() -> None:
+    def failing(path: str):
+        raise OSError("api down")
+
+    runner, reason = _pick_darwin(fetch=failing, mac_cap=1, mac_online="1", hosted_fallback="macos-15-large")
+    assert runner == "macos-15-large" and "unavailable" in reason
+    assert _pick_darwin(fetch=None, mac_cap=1, mac_online="1")[0] == route.DEFAULT_MAC_HOSTED
+
+    # Invalid fallback values are ignored in favour of DEFAULT_MAC_HOSTED.
+    warnings: list[str] = []
+    assert route.mac_hosted_fallback("macos-15-intel", warnings) == "macos-15-intel"
+    assert route.mac_hosted_fallback("macos-15.1", warnings) == "macos-15.1"
+    assert route.mac_hosted_fallback("", warnings) == route.DEFAULT_MAC_HOSTED
+    assert warnings == []
+    assert route.mac_hosted_fallback("ubuntu-24.04", warnings) == route.DEFAULT_MAC_HOSTED
+    assert route.mac_hosted_fallback("macos-15 bad", warnings) == route.DEFAULT_MAC_HOSTED
+    assert len(warnings) == 2
+
+
+def test_route_command_outputs_darwin_runner_and_reuses_api_scan(monkeypatch, tmp_path) -> None:
+    out = tmp_path / "out"
+    fake = Pool([], runs={1: [_shard("completed", conclusion="success", minutes_ago=10, ran_minutes=2)]})
+    monkeypatch.setattr(route, "github_fetch", lambda token: fake)
+    for key, value in {
+        "EVENT_NAME": "pull_request",
+        "HEAD_REPO": "o/r",
+        "BASE_REPO": "o/r",
+        "GITHUB_TOKEN": "tok",
+        "GITHUB_OUTPUT": str(out),
+        "PHY_POD_CAP": "6",
+        "MAC_RUNNER_CAP": "1",
+        "MAC_RUNNER_ONLINE": "1",
+        "MAC_HOSTED_FALLBACK": "macos-15-intel",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    assert route.main(["x", "route"]) == 0
+    lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    assert lines["darwin_runner"] == route.MAC_RUNNER
+    assert "available" in lines["darwin_reason"]
+    assert lines["pool"] == "true"
+    # pool_state and mac_state share one cached fetch pass: each API path is requested once.
+    assert len(fake.calls) == len(set(fake.calls))

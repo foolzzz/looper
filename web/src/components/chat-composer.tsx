@@ -8,6 +8,7 @@ import {
 } from "@/components/composer-autocomplete";
 import { Button } from "@/components/ui/button";
 import { VoiceDictationButton } from "@/components/voice-dictation-button";
+import { WorkAccountSwitcher } from "@/components/work-account-switcher";
 import type { ChatAttachmentInput } from "@/lib/api";
 import { composerKeyAction, joinStaged, pullBack, STAGED_MAX, steerShortcutLabel, type ComposerState } from "@/lib/composer";
 import type { SteerRollback } from "@/lib/steer";
@@ -81,6 +82,12 @@ export interface ChatComposerProps {
   mentions?: ComposerMentionItem[];
   /** Optional content rendered on the left side of the subtle footer bar (e.g. inline Model/Profile switcher). */
   footerLeft?: ReactNode;
+  /** Optional session key to render the inline Orca-style OAuth account switcher pill. */
+  sessionKey?: string;
+  /** Optional active OAuth provider id for the inline account switcher pill. */
+  providerId?: string;
+  /** Optional active runtime type for the inline account switcher pill. */
+  runtimeType?: string;
 }
 
 const IDLE_PLACEHOLDER = "Type a message... (Shift+Enter for a new line)";
@@ -102,6 +109,7 @@ export function ChatComposer(props: ChatComposerProps) {
     draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable, onSend, onStop, notice, disabled, controls,
     attachmentsEnabled = false, voiceDictationEnabled = false, autocompleteMode, mentions = [], footerLeft,
+    sessionKey, providerId, runtimeType,
   } = props;
   const copy = props.copy ?? DEFAULT_COPY;
   const submitVariant = controls === "neutral" ? "outline" as const : undefined;
@@ -520,6 +528,14 @@ export function ChatComposer(props: ChatComposerProps) {
               </>
             )}
             {footerLeft && <div className="min-w-0">{footerLeft}</div>}
+            {sessionKey && (
+              <WorkAccountSwitcher
+                sessionKey={sessionKey}
+                providerId={providerId}
+                runtimeType={runtimeType}
+                disabled={disabled}
+              />
+            )}
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {voiceDictationEnabled && (

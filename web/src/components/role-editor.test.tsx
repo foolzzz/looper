@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { ProjectRoleTemplates, TaskRoleEditor } from "@/components/role-editor";
 import type { AgentProfile, AllowedProfile, PlannerRole } from "@/lib/api";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -63,6 +64,56 @@ it.each([true, false])("preserves profile names in both role pickers when provid
     ]);
     expect(pickers[0].value).toBe("disabled");
   } finally {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("switches TaskRoleEditor and ProjectRoleTemplates copy between zh and en", async () => {
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+  const role: PlannerRole = {
+    id: "reviewer-1", kind: "review", version: 2, profile: null,
+    role_prompt: "Review carefully.", harness: null, items: [],
+    reason: "Check quality.", created_at: "2026-11-05T00:00:00Z", via: "planner", template: null,
+    versions: [], steps: [],
+    stats: {
+      runs: 0, running: 0, cost_usd: 0, contract_violations: 0, contract_violation_rate: null,
+      steps: 0, accepted: 0, failed: 0, retries: 0, reviews: { passed: 0, not_passed: 0 }, review_pass_rate: null,
+    },
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/v1/registry/view") return Response.json({ status: "ok", result: { profiles: [], providers: [] } });
+    if (input === "/api/v1/allowed_profiles/get") return Response.json({ status: "ok", result: { profiles: [], choosable: [], restricted: false } });
+    if (input === "/api/v1/role_templates/list") return Response.json({ status: "ok", result: { templates: [], role_items: [], role_text_max_chars: 20000 } });
+    throw new Error(`Unexpected request: ${input}`);
+  }));
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<>
+      <TaskRoleEditor taskId="task" projectId="project" role={role} onSaved={() => {}} />
+      <ProjectRoleTemplates projectId="project" rolesOn={false} />
+    </>));
+    expect(container.textContent).toContain("Role templates");
+    expect(container.textContent).toContain("New template");
+    expect(container.textContent).toContain("Planner roles are off for this project");
+
+    await act(async () => { applyLocale("zh"); });
+    expect(container.textContent).toContain("角色模板");
+    expect(container.textContent).toContain("新建模板");
+    expect(container.textContent).toContain("当前项目已关闭「规划者自定义角色」");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="编辑角色 reviewer-1"]')!.click();
+    });
+    expect(container.textContent).toContain("角色提示词");
+    expect(container.textContent).toContain("行为约束（Harness）");
+    expect(container.textContent).toContain("挂载能力项");
+    expect(container.textContent).toContain("保存 v3");
+  } finally {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     act(() => root.unmount());
     container.remove();
     vi.unstubAllGlobals();

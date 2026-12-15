@@ -1,6 +1,8 @@
 import { startPolling } from "@/lib/polling";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowRight,
   Trash2,
   RefreshCw,
@@ -41,7 +43,8 @@ import {
   type ManagerInfo,
 } from "@/lib/api";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
-import { V1Error } from "@/lib/v1";
+import { callV1, V1Error } from "@/lib/v1";
+import { resolveLocale, useLocale, type Locale } from "@/lib/i18n";
 import { useProjects } from "@/lib/use-projects";
 import { fetchModelUses, type ModelUseCompatibleProfile } from "@/lib/api-model-uses";
 import { AgentProfileSelect } from "@/components/agent-profiles";
@@ -65,32 +68,84 @@ export const DEFAULT_STATUS_FILTERS = ["init", "running", "waiting", "waiting_us
 
 const STATUS_CHIPS: readonly StatusChip[] = STATUS_FILTERS.filter((name): name is StatusChip => name !== "all");
 
-function statusBadge(status: string, label?: string) {
+/** Task statuses that support one-click archiving (including stopped). */
+export const ARCHIVABLE_TASK_STATUSES = new Set(["stopped", "draft", "init", "failed", "cancelled", "completed"]);
+
+async function archiveTaskRequest(taskId: string, signal?: AbortSignal): Promise<void> {
+  try {
+    await callV1("/api/v1/tasks/archive", { task_id: taskId }, { signal });
+  } catch (err) {
+    if (err instanceof V1Error && err.status === 404) {
+      await callV1("/api/v1/tasks/done", { task_id: taskId }, { signal });
+      return;
+    }
+    throw err;
+  }
+}
+
+async function unarchiveTaskRequest(taskId: string, signal?: AbortSignal): Promise<void> {
+  await callV1("/api/v1/tasks/unarchive", { task_id: taskId }, { signal });
+}
+
+async function fetchArchivedTasksList(signal?: AbortSignal): Promise<TaskInfo[]> {
+  try {
+    const result = await callV1<TaskInfo[] | { tasks?: TaskInfo[]; items?: TaskInfo[] }>(
+      "/api/v1/tasks/archived_list",
+      {},
+      { signal },
+    );
+    if (Array.isArray(result)) return result;
+    if (result && typeof result === "object") {
+      if ("tasks" in result && Array.isArray(result.tasks)) return result.tasks;
+      if ("items" in result && Array.isArray(result.items)) return result.items;
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+const TASK_GROUP_ZH: Record<TaskGroup, string> = {
+  needs_you: "待你处理",
+  in_progress: "进行中",
+  ready: "就绪",
+  attention: "需关注",
+  completed: "已完成",
+  cancelled: "已取消",
+  other: "其他",
+};
+
+function groupLabel(group: { id: TaskGroup; label: string }, locale: Locale): string {
+  return locale === "zh" ? TASK_GROUP_ZH[group.id] ?? group.label : group.label;
+}
+
+function statusBadge(status: string, label?: string, locale: Locale = resolveLocale()) {
+  const isZh = locale === "zh";
   switch (status) {
     case "waiting":
-      return <Badge variant="outline">{label ?? "Waiting"}</Badge>;
+      return <Badge variant="outline">{label ?? (isZh ? "等待中" : "Waiting")}</Badge>;
     case "running":
-      return <Badge variant="default">{label ?? "Running"}</Badge>;
+      return <Badge variant="default">{label ?? (isZh ? "运行中" : "Running")}</Badge>;
     case "pending":
-      return <Badge variant="warning">{label ?? "Pending"}</Badge>;
+      return <Badge variant="warning">{label ?? (isZh ? "排队中" : "Pending")}</Badge>;
     case "completed":
-      return <Badge variant="success">{label ?? "Completed"}</Badge>;
+      return <Badge variant="success">{label ?? (isZh ? "已完成" : "Completed")}</Badge>;
     case "failed":
-      return <Badge variant="destructive">{label ?? "Failed"}</Badge>;
+      return <Badge variant="destructive">{label ?? (isZh ? "失败" : "Failed")}</Badge>;
     case "cancelled":
-      return <Badge variant="outline">{label ?? "Cancelled"}</Badge>;
+      return <Badge variant="outline">{label ?? (isZh ? "已取消" : "Cancelled")}</Badge>;
     case "stopped":
-      return <Badge variant="warning">{label ?? "Stopped"}</Badge>;
+      return <Badge variant="warning">{label ?? (isZh ? "已停止" : "Stopped")}</Badge>;
     case READY_STATUS:
-      return <Badge variant="outline">{label ?? READY_LABEL}</Badge>;
+      return <Badge variant="outline">{label ?? (isZh ? "就绪" : READY_LABEL)}</Badge>;
     case "executing":
-      return <Badge variant="default">{label ?? "Executing"}</Badge>;
+      return <Badge variant="default">{label ?? (isZh ? "执行中" : "Executing")}</Badge>;
     case "awaiting_budget":
       return <Badge variant="warning">{label ?? "等你决定花费"}</Badge>;
     case "waiting_user":
-      return <Badge variant="warning">{label ?? "Waiting for you"}</Badge>;
+      return <Badge variant="warning">{label ?? (isZh ? "等你回复" : "Waiting for you")}</Badge>;
     case "handing_back":
-      return <Badge variant="outline">{label ?? "Handing back"}</Badge>;
+      return <Badge variant="outline">{label ?? (isZh ? "交回中" : "Handing back")}</Badge>;
     default:
       return <Badge variant="outline">{label ?? status}</Badge>;
   }
@@ -122,10 +177,11 @@ function statusIcon(status: string) {
 
 /** Task status icon and badge; a caller may supply its own display wording. */
 export function TaskStatusMark({ status, label }: { status: string; label?: string }) {
+  const { locale } = useLocale();
   return (
     <span className="inline-flex items-center gap-1.5">
       {statusIcon(status)}
-      {statusBadge(status, label)}
+      {statusBadge(status, label, locale)}
     </span>
   );
 }
@@ -133,18 +189,44 @@ export function TaskStatusMark({ status, label }: { status: string; label?: stri
 const RESTARTABLE_STATUSES = ["stopped", "failed", "cancelled", READY_STATUS];
 
 /** A status filter's name. */
-function filterLabel(filter: string): string {
+function filterLabel(filter: string, locale: Locale = resolveLocale()): string {
+  if (locale === "zh") {
+    switch (filter) {
+      case READY_STATUS:
+        return "就绪";
+      case "running":
+        return "运行中";
+      case "waiting":
+        return "等待中";
+      case "waiting_user":
+        return "等你回复";
+      case "awaiting_budget":
+        return "等你决定花费";
+      case "pending":
+        return "排队中";
+      case "completed":
+        return "已完成";
+      case "failed":
+        return "失败";
+      case "cancelled":
+        return "已取消";
+      case "stopped":
+        return "已停止";
+      default:
+        return filter;
+    }
+  }
   if (filter === READY_STATUS) return "Ready";
   if (filter === "awaiting_budget") return "等你决定花费";
   if (filter === "waiting_user") return "Waiting for you";
   return filter.charAt(0).toUpperCase() + filter.slice(1);
 }
 
-function formatTime(iso: string | null | undefined): string {
+function formatTime(iso: string | null | undefined, locale: Locale = resolveLocale()): string {
   if (!iso) return "—";
   const d = new Date(iso);
   if (isNaN(d.getTime())) return "—";
-  return d.toLocaleString(undefined, {
+  return d.toLocaleString(locale === "zh" ? "zh-CN" : undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -153,25 +235,31 @@ function formatTime(iso: string | null | undefined): string {
   });
 }
 
-function durationLabel(created: string | null | undefined, completed: string | null | undefined): string | null {
+function durationLabel(
+  created: string | null | undefined,
+  completed: string | null | undefined,
+  locale: Locale = resolveLocale(),
+): string | null {
   if (!created || !completed) return null;
   const ms = new Date(completed).getTime() - new Date(created).getTime();
   if (isNaN(ms) || ms < 0) return null;
   if (ms < 1000) return `${ms}ms`;
   const sec = Math.round(ms / 1000);
-  if (sec < 60) return `${sec}s`;
+  const isZh = locale === "zh";
+  if (sec < 60) return isZh ? `${sec}秒` : `${sec}s`;
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
+  if (isZh) return rem > 0 ? `${min}分${rem}秒` : `${min}分`;
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
 }
 
 /** The create form's project choice that reveals the new-project fields. */
 const NEW_PROJECT = "__new__";
 
-const TASK_ROLES: { id: TaskRole; label: string }[] = [
-  { id: "planner", label: "Planner" },
-  { id: "worker", label: "Worker" },
-  { id: "reviewer", label: "Reviewer" },
+const TASK_ROLES: { id: TaskRole; label: string; zhLabel: string }[] = [
+  { id: "planner", label: "Planner", zhLabel: "规划者" },
+  { id: "worker", label: "Worker", zhLabel: "执行者" },
+  { id: "reviewer", label: "Reviewer", zhLabel: "评审者" },
 ];
 
 type ProfileChoice = Partial<Record<TaskRole, string>>;
@@ -194,19 +282,22 @@ function TaskProfilesField({
   onAdvisorChange?: (profileId: string) => void;
   advisorProfiles?: ModelUseCompatibleProfile[];
 }) {
+  const { tx, isZh } = useLocale();
   return (
     <fieldset className="space-y-2">
-      <legend className="text-sm font-medium text-muted-foreground">{AGENT_PROFILE.plural}</legend>
+      <legend className="text-sm font-medium text-muted-foreground">{tx("智能体配置", AGENT_PROFILE.plural)}</legend>
       <div className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2">
         {TASK_ROLES.map((role) => (
           <div key={role.id} className="contents">
-            <label htmlFor={`new-task-profile-${role.id}`} className="pt-2 text-xs text-muted-foreground">{role.label}</label>
+            <label htmlFor={`new-task-profile-${role.id}`} className="pt-2 text-xs text-muted-foreground">
+              {isZh ? role.zhLabel : role.label}
+            </label>
             <AgentProfileSelect
               id={`new-task-profile-${role.id}`}
               value={fixed[role.id] ?? value[role.id] ?? ""}
               disabled={!!fixed[role.id]}
               onChange={(profile) => onChange({ ...value, [role.id]: profile })}
-              emptyLabel="From settings"
+              emptyLabel={tx("跟随全局设置", "From settings")}
               roles={[role.id]}
               className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
@@ -215,7 +306,7 @@ function TaskProfilesField({
         {advisorOn && (
           <div className="contents" data-create-advisor-row="true">
             <label htmlFor="new-task-profile-advisor" className="pt-2 text-xs text-muted-foreground">
-              Advisor · 顾问
+              {tx("顾问", "Advisor · 顾问")}
             </label>
             <select
               id="new-task-profile-advisor"
@@ -223,12 +314,14 @@ function TaskProfilesField({
               onChange={(e) => onAdvisorChange?.(e.target.value)}
               className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
             >
-              <option value="">Wait for Planner initialization / 等待规划者初始化</option>
+              <option value="">{tx("等待规划者初始化", "Wait for Planner initialization / 等待规划者初始化")}</option>
               {advisorProfiles.map((item) => (
                 <option key={item.profile_id} value={item.profile_id} disabled={!item.compatible}>
                   {item.compatible || item.reasons.length === 0
                     ? item.name
-                    : `${item.name} (incompatible: ${item.reasons.join(", ")})`}
+                    : isZh
+                      ? `${item.name}（不兼容：${item.reasons.join("、")}）`
+                      : `${item.name} (incompatible: ${item.reasons.join(", ")})`}
                 </option>
               ))}
             </select>
@@ -236,9 +329,18 @@ function TaskProfilesField({
         )}
       </div>
       <p className="text-xs text-muted-foreground">
-        Optional. A chosen {AGENT_PROFILE.name} runs that role for this task only, over the project&apos;s{" "}
-        {AGENT_PROFILE.plural} and Settings → Roles.
-        {advisorOn && " Leave Advisor empty to let the Planner initialize it from compatible profiles."}
+        {isZh ? (
+          <>
+            可选。指定的智能体配置仅在当前任务中覆盖该项目配置与「设置 → 角色」默认值。
+            {advisorOn && " 顾问留空时，将由规划者从兼容配置中自动初始化。"}
+          </>
+        ) : (
+          <>
+            Optional. A chosen {AGENT_PROFILE.name} runs that role for this task only, over the project&apos;s{" "}
+            {AGENT_PROFILE.plural} and Settings → Roles.
+            {advisorOn && " Leave Advisor empty to let the Planner initialize it from compatible profiles."}
+          </>
+        )}
       </p>
     </fieldset>
   );
@@ -306,6 +408,7 @@ function isTaskStillActiveError(err: unknown): boolean {
 }
 
 export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
+  const { locale, tx, isZh } = useLocale();
   const params = new URLSearchParams(query || "");
   const projectFilter = params.get("project") || "";
   const groupParam = params.get("group");
@@ -369,6 +472,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   /** The task whose Start over waits for its confirmation: it deletes the task's steps and plan. */
   const [confirmStartOver, setConfirmStartOver] = useState<string | null>(null);
+  const [archivedIds, setArchivedIds] = useState<Set<string>>(() => new Set());
+  const [localArchivedTasks, setLocalArchivedTasks] = useState<Record<string, TaskInfo>>({});
+  const [showArchived, setShowArchived] = useState(false);
+  const [remoteArchivedTasks, setRemoteArchivedTasks] = useState<TaskInfo[]>([]);
+  const [loadingArchived, setLoadingArchived] = useState(false);
   const pendingRef = useRef<Set<string>>(new Set());
   const [pendingTaskIds, setPendingTaskIds] = useState<Set<string>>(() => new Set());
   const actionsAbort = useRef<AbortController | null>(null);
@@ -566,6 +674,80 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
     }
   };
 
+  useEffect(() => {
+    if (!showArchived) return;
+    const controller = new AbortController();
+    setLoadingArchived(true);
+    fetchArchivedTasksList(controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setRemoteArchivedTasks(list);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingArchived(false);
+      });
+    return () => controller.abort();
+  }, [showArchived]);
+
+  const handleArchive = async (task: TaskInfo) => {
+    if (!beginTaskAction(task.task_id)) return;
+    const signal = actionsAbort.current?.signal;
+    if (!signal || signal.aborted) {
+      endTaskAction(task.task_id);
+      return;
+    }
+    setActionError("");
+    try {
+      await archiveTaskRequest(task.task_id, signal);
+      if (signal.aborted) return;
+      setConfirmDelete(null);
+      setConfirmStartOver(null);
+      setArchivedIds((prev) => {
+        const next = new Set(prev);
+        next.add(task.task_id);
+        return next;
+      });
+      setLocalArchivedTasks((prev) => ({ ...prev, [task.task_id]: task }));
+      setTasks((current) => current.filter((t) => t.task_id !== task.task_id));
+    } catch (err) {
+      if (signal.aborted) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!signal.aborted) endTaskAction(task.task_id);
+    }
+  };
+
+  const handleUnarchive = async (task: TaskInfo) => {
+    if (!beginTaskAction(task.task_id)) return;
+    const signal = actionsAbort.current?.signal;
+    if (!signal || signal.aborted) {
+      endTaskAction(task.task_id);
+      return;
+    }
+    setActionError("");
+    try {
+      await unarchiveTaskRequest(task.task_id, signal);
+      if (signal.aborted) return;
+      setArchivedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.task_id);
+        return next;
+      });
+      setLocalArchivedTasks((prev) => {
+        const next = { ...prev };
+        delete next[task.task_id];
+        return next;
+      });
+      setRemoteArchivedTasks((prev) => prev.filter((t) => t.task_id !== task.task_id));
+      setTasks((current) => (current.some((t) => t.task_id === task.task_id) ? current : [task, ...current]));
+    } catch (err) {
+      if (signal.aborted) return;
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!signal.aborted) endTaskAction(task.task_id);
+    }
+  };
+
   const handleDelete = async (taskId: string) => {
     if (!beginTaskAction(taskId)) return;
     const signal = actionsAbort.current?.signal;
@@ -588,7 +770,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         if (!stoppedFirst || !isTaskStillActiveError(err)) throw err;
         const settled = await waitForTaskInactive(taskId, signal);
         if (signal.aborted) return;
-        if (!settled) throw new Error("Task is still stopping; try deleting again in a moment.");
+        if (!settled) {
+          throw new Error(
+            tx("任务仍在停止中，请稍后重试删除。", "Task is still stopping; try deleting again in a moment."),
+          );
+        }
         await deleteTask(taskId);
       }
       if (signal.aborted) return;
@@ -695,10 +881,18 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
   // The server filters by project and schedule too; this keeps the list right while a new filter loads.
   const projectTasks = tasks.filter(
     (t) =>
+      !archivedIds.has(t.task_id) &&
       (!projectFilter || t.project_id === projectFilter) &&
       (!scheduleFilter || t.schedule_id === scheduleFilter) &&
       !(hideScheduled && t.schedule_id),
   );
+  const archivedTasksMap = new Map<string, TaskInfo>();
+  for (const item of remoteArchivedTasks) archivedTasksMap.set(item.task_id, item);
+  for (const item of Object.values(localArchivedTasks)) archivedTasksMap.set(item.task_id, item);
+  const archivedTasks = [...archivedTasksMap.values()].filter(
+    (t) => !projectFilter || t.project_id === projectFilter,
+  );
+  const visibleTasks = showArchived ? archivedTasks : projectTasks;
   // The schedule filter's name: from its tasks, else asked once (an unknown schedule shows its id).
   const scheduleName = scheduleFilter
     ? projectTasks.find((t) => t.schedule_name)?.schedule_name || scheduleNames[scheduleFilter] || scheduleFilter
@@ -747,9 +941,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
     <div className="space-y-6 p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold">Tasks</h1>
+          <h1 className="text-2xl font-bold">{tx("任务", "Tasks")}</h1>
           <p className="text-sm text-muted-foreground mt-1">
-            {group ? `${total} tasks · ${group.label}` : `${total} total tasks`}
+            {isZh
+              ? group ? `共 ${total} 个任务 · ${groupLabel(group, locale)}` : `共 ${total} 个任务`
+              : group ? `${total} tasks · ${group.label}` : `${total} total tasks`}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -759,7 +955,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
             className="flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-sm text-primary-foreground hover:bg-primary/90 transition-colors"
           >
             <Plus className="h-4 w-4" />
-            New Task
+            {tx("新建任务", "New Task")}
           </button>
           <button
             type="button"
@@ -767,7 +963,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
             className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
           >
             <RefreshCw className="h-4 w-4" />
-            Refresh
+            {tx("刷新", "Refresh")}
           </button>
         </div>
       </div>
@@ -775,12 +971,12 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       {/* List filters */}
       <div className="flex items-center gap-3 flex-wrap">
         <select
-          aria-label="Project"
+          aria-label={tx("项目", "Project")}
           value={projectFilter}
           onChange={(e) => setProjectFilter(e.target.value)}
           className="h-8 max-w-[14rem] rounded-md border border-input bg-transparent px-2 text-xs font-medium text-foreground pointer-coarse:h-11"
         >
-          <option value="">All projects</option>
+          <option value="">{tx("全部项目", "All projects")}</option>
           {projects?.map((p) => (
             <option key={p.project_id} value={p.project_id}>{p.name}</option>
           ))}
@@ -788,31 +984,36 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         </select>
         {showManagerFilter && (
           <select
-            aria-label="Manager"
+            aria-label={tx("管家", "Manager")}
             value={managerFilter}
             onChange={(e) => setManagerFilter(e.target.value)}
             className="h-8 max-w-[14rem] rounded-md border border-input bg-transparent px-2 text-xs font-medium text-foreground pointer-coarse:h-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <option value="">All Managers</option>
+            <option value="">{tx("全部管家", "All Managers")}</option>
             {managers?.map((manager) => (
               <option key={manager.id} value={manager.id}>
-                {manager.builtin ? "Default Manager" : manager.name}{!manager.enabled ? " (disabled)" : ""}
+                {manager.builtin ? tx("默认管家", "Default Manager") : manager.name}
+                {!manager.enabled ? tx("（已禁用）", " (disabled)") : ""}
               </option>
             ))}
             {managerFilter && !selectedManager && (
               <option value={managerFilter}>
-                {managerFilter}{managerMissing ? " (unavailable)" : ""}
+                {managerFilter}{managerMissing ? tx("（不可用）", " (unavailable)") : ""}
               </option>
             )}
           </select>
         )}
         {group && (
           <span className="inline-flex h-8 items-center gap-1 rounded-md bg-primary/10 pl-3 pr-1 text-xs font-medium text-primary ring-1 ring-inset ring-primary/20">
-            {group.label}
+            {groupLabel(group, locale)}
             <button
               type="button"
               onClick={clearGroup}
-              aria-label={`Show all tasks, not only ${group.label.toLowerCase()}`}
+              aria-label={
+                isZh
+                  ? `显示全部任务，不仅限${groupLabel(group, locale)}`
+                  : `Show all tasks, not only ${group.label.toLowerCase()}`
+              }
               className="flex h-6 w-6 items-center justify-center rounded-sm hover:bg-primary/20 pointer-coarse:min-h-11 pointer-coarse:min-w-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -821,11 +1022,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         )}
         {scheduleFilter && (
           <span className="inline-flex h-8 max-w-full items-center gap-1 rounded-md bg-primary/10 pl-3 pr-1 text-xs font-medium text-primary ring-1 ring-inset ring-primary/20">
-            <span className="truncate">Schedule: {scheduleName}</span>
+            <span className="truncate">{isZh ? `定时任务：${scheduleName}` : `Schedule: ${scheduleName}`}</span>
             <button
               type="button"
               onClick={clearSchedule}
-              aria-label={`Show all tasks, not only those of the schedule ${scheduleName}`}
+              aria-label={
+                isZh
+                  ? `显示全部任务，不仅限定时任务 ${scheduleName}`
+                  : `Show all tasks, not only those of the schedule ${scheduleName}`
+              }
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm hover:bg-primary/20 pointer-coarse:min-h-11 pointer-coarse:min-w-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -844,15 +1049,17 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
             disabled={!!scheduleFilter}
             onChange={(e) => setHideScheduled(e.target.checked)}
           />
-          Hide tasks from schedules
+          {tx("隐藏定时任务", "Hide tasks from schedules")}
           {hideScheduled && hiddenScheduled > 0 && (
-            <span className="font-normal text-muted-foreground">{hiddenScheduled} hidden</span>
+            <span className="font-normal text-muted-foreground">
+              {isZh ? `已隐藏 ${hiddenScheduled} 个` : `${hiddenScheduled} hidden`}
+            </span>
           )}
         </label>
         <div className="flex items-center gap-1 flex-wrap">
           {STATUS_FILTERS.map((f) => {
             const count = f === "all" ? total : counts[f] || 0;
-            const pressed = f === "all" ? selected.length === 0 : selected.includes(f);
+            const pressed = !showArchived && (f === "all" ? selected.length === 0 : selected.includes(f));
             // Only a project with user gates has tasks that wait for the user.
             // An empty chip stays hidden unless this filter is the only selection; it can still be selected.
             if ((f === "waiting_user" || f === "awaiting_budget") && count === 0 && !(selected.length === 1 && selected[0] === f)) return null;
@@ -861,18 +1068,36 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 key={f}
                 type="button"
                 aria-pressed={pressed}
-                onClick={() => (f === "all" ? setStatuses([]) : toggleStatus(f))}
+                onClick={() => {
+                  if (showArchived) setShowArchived(false);
+                  if (f === "all") setStatuses([]);
+                  else toggleStatus(f);
+                }}
                 className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 ${
                   pressed
                     ? "bg-primary text-primary-foreground"
                     : "bg-muted text-muted-foreground hover:text-foreground"
                 }`}
               >
-                {f === "all" ? "All" : filterLabel(f)}
+                {f === "all" ? tx("全部", "All") : filterLabel(f, locale)}
                 {count > 0 && <span className="ml-1.5 opacity-70">{count}</span>}
               </button>
             );
           })}
+          <button
+            type="button"
+            aria-pressed={showArchived}
+            onClick={() => setShowArchived((prev) => !prev)}
+            className={`inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors pointer-coarse:min-h-11 ${
+              showArchived
+                ? "bg-primary text-primary-foreground"
+                : "bg-muted text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Archive className="h-3 w-3" aria-hidden="true" />
+            {tx("已归档", "Archived")}
+            {archivedTasks.length > 0 && <span className="ml-0.5 opacity-70">{archivedTasks.length}</span>}
+          </button>
         </div>
       </div>
 
@@ -891,7 +1116,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
             href={`#projects/${selectedProject.project_id}`}
             className="inline-flex items-center gap-1 rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            Project page
+            {tx("项目主页", "Project page")}
             <ArrowRight className="h-3 w-3" aria-hidden="true" />
           </a>
         </div>
@@ -900,10 +1125,14 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         confirmedMissing === projectFilter && (
           <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-card px-5 py-4 text-sm text-muted-foreground">
             <span>
-              Project <span className="font-mono">{projectFilter}</span> does not exist.
+              {isZh ? (
+                <>项目 <span className="font-mono">{projectFilter}</span> 不存在。</>
+              ) : (
+                <>Project <span className="font-mono">{projectFilter}</span> does not exist.</>
+              )}
             </span>
             <Button type="button" variant="outline" size="sm" onClick={() => setProjectFilter("")}>
-              Show all projects
+              {tx("显示全部项目", "Show all projects")}
             </Button>
           </div>
         )
@@ -912,11 +1141,12 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       {(managerMissing || (managerFilter && managerError)) && (
         <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-card px-5 py-4 text-sm text-muted-foreground">
           <span>
-            {managerMissing ? `Manager ${managerFilter} is unavailable.` : `Managers could not be loaded: ${managerError}`}
-            {" "}The Manager filter is still applied.
+            {isZh
+              ? `${managerMissing ? `管家 ${managerFilter} 不可用。` : `无法加载管家列表：${managerError}`} 管家筛选仍处于生效状态。`
+              : `${managerMissing ? `Manager ${managerFilter} is unavailable.` : `Managers could not be loaded: ${managerError}`} The Manager filter is still applied.`}
           </span>
           <Button type="button" variant="outline" size="sm" onClick={() => setManagerFilter("")}>
-            Remove Manager filter
+            {tx("移除管家筛选", "Remove Manager filter")}
           </Button>
         </div>
       )}
@@ -927,33 +1157,37 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
         </div>
       )}
 
-      {error && !tasks.length && (
+      {error && !tasks.length && !showArchived && (
         <div className="rounded-lg border border-destructive/50 bg-destructive/10 px-5 py-4 text-sm text-destructive">
           {error}
         </div>
       )}
 
-      {loading && !projectTasks.length ? (
+      {(showArchived ? loadingArchived && !visibleTasks.length : loading && !visibleTasks.length) ? (
         <div className="flex h-64 items-center justify-center">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
-      ) : projectTasks.length === 0 ? (
+      ) : visibleTasks.length === 0 ? (
         <div className="flex h-64 items-center justify-center">
           <p className="text-sm text-muted-foreground">
-            {selected.length === 1
-              ? `No ${filterLabel(selected[0]).toLowerCase()} tasks`
-              : selected.length > 1 && total > 0
-                ? "No tasks match the selected statuses"
-                : group
-                ? `No tasks · ${group.label}`
-                : scheduleFilter
-                  ? "No tasks from this schedule"
-                  : "No tasks yet"}
+            {showArchived
+              ? tx("暂无已归档任务", "No archived tasks")
+              : selected.length === 1
+                ? isZh
+                  ? `暂无「${filterLabel(selected[0], locale)}」状态的任务`
+                  : `No ${filterLabel(selected[0], locale).toLowerCase()} tasks`
+                : selected.length > 1 && total > 0
+                  ? tx("没有符合所选状态的任务", "No tasks match the selected statuses")
+                  : group
+                    ? isZh ? `暂无任务 · ${groupLabel(group, locale)}` : `No tasks · ${group.label}`
+                    : scheduleFilter
+                      ? tx("该定时任务暂无生成的任务", "No tasks from this schedule")
+                      : tx("暂无任务", "No tasks yet")}
           </p>
         </div>
       ) : (
         <div className="rounded-lg border border-border bg-card divide-y divide-border">
-          {projectTasks.map((task) => {
+          {visibleTasks.map((task) => {
             const taskPending = pendingTaskIds.has(task.task_id);
             return (
             <div
@@ -968,7 +1202,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   <div className="min-w-0">
                     <p className="text-sm font-medium truncate max-sm:line-clamp-2 max-sm:whitespace-normal max-sm:break-words">{task.name || task.requirement}</p>
                     <div className="mt-1.5 flex items-center gap-2 flex-wrap">
-                      {statusBadge(task.status)}
+                      {statusBadge(task.status, undefined, locale)}
                       <ScheduledBadge task={task} />
                       {!projectFilter && task.project_name && (
                         <span className="flex items-center gap-1 text-xs text-muted-foreground">
@@ -977,22 +1211,26 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                         </span>
                       )}
                       <span className="text-xs text-muted-foreground">
-                        {formatTime(task.created_at)}
+                        {formatTime(task.created_at, locale)}
                       </span>
                       {task.completed_at && (
                         <span className="text-xs text-muted-foreground">
-                          → {formatTime(task.completed_at)}
+                          → {formatTime(task.completed_at, locale)}
                         </span>
                       )}
-                      {durationLabel(task.created_at, task.completed_at) && (
+                      {durationLabel(task.created_at, task.completed_at, locale) && (
                         <span className="text-xs text-muted-foreground font-mono">
-                          ({durationLabel(task.created_at, task.completed_at)})
+                          ({durationLabel(task.created_at, task.completed_at, locale)})
                         </span>
                       )}
                       {task.cost && task.cost.runs > 0 && (
                         <span
                           className="text-xs text-muted-foreground font-mono"
-                          title={`What its Planner, Workers and Reviewers spent over ${task.cost.runs} run${task.cost.runs === 1 ? "" : "s"}`}
+                          title={
+                            isZh
+                              ? `规划者、执行者与评审者在 ${task.cost.runs} 次运行中的总花费`
+                              : `What its Planner, Workers and Reviewers spent over ${task.cost.runs} run${task.cost.runs === 1 ? "" : "s"}`
+                          }
                         >
                           {formatUsd(task.cost.cost_usd)}
                         </span>
@@ -1004,113 +1242,152 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   </div>
                 </div>
                 <div className="shrink-0 flex flex-wrap items-center gap-1 max-sm:pl-7">
-                  <TaskChatEntry taskId={task.task_id} availability={chatAvailability} />
-                  {isActiveTask(task) && (
+                  {showArchived ? (
                     <button
                       type="button"
                       disabled={taskPending}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleStop(task.task_id);
+                        handleUnarchive(task);
                       }}
-                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-warning hover:bg-warning/10 transition-colors disabled:opacity-50"
+                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-primary hover:bg-primary/10 transition-colors disabled:opacity-50"
                     >
-                      {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" />}
-                      Stop
+                      {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />}
+                      {tx("恢复", "Restore")}
                     </button>
-                  )}
-                  {confirmStartOver === task.task_id ? (
-                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                      <span className="text-xs text-muted-foreground">Delete its steps?</span>
-                      <button
-                        type="button"
-                        disabled={taskPending}
-                        onClick={() => handleStart(task, true)}
-                        title="Delete the task's steps, plan and Planner session, then plan it anew from its requirement"
-                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
-                      >
-                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                        Start over
-                      </button>
-                      <button
-                        type="button"
-                        disabled={taskPending}
-                        onClick={() => setConfirmStartOver(null)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
-                      >
-                        No
-                      </button>
-                    </div>
                   ) : (
-                    RESTARTABLE_STATUSES.includes(task.status) && (
-                      <>
+                    <>
+                      <TaskChatEntry taskId={task.task_id} availability={chatAvailability} />
+                      {isActiveTask(task) && (
                         <button
                           type="button"
                           disabled={taskPending}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleStart(task);
+                            handleStop(task.task_id);
                           }}
-                          title={task.status === READY_STATUS ? undefined : "Continue from the saved plan: accepted steps are kept"}
-                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-success hover:bg-success/10 transition-colors disabled:opacity-50"
+                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-warning hover:bg-warning/10 transition-colors disabled:opacity-50"
                         >
-                          {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" />}
-                          Start
+                          {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" />}
+                          {tx("停止", "Stop")}
                         </button>
-                        {task.status !== READY_STATUS && (
+                      )}
+                      {confirmStartOver === task.task_id ? (
+                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          <span className="text-xs text-muted-foreground">{tx("删除已有步骤？", "Delete its steps?")}</span>
                           <button
                             type="button"
                             disabled={taskPending}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDelete(null);
-                              setConfirmStartOver(task.task_id);
-                            }}
-                            aria-label="Start over"
-                            title="Start over: delete its steps and plan it anew"
-                            className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
+                            onClick={() => handleStart(task, true)}
+                            title={tx(
+                              "删除该任务的步骤、计划和规划者会话，并根据需求重新规划",
+                              "Delete the task's steps, plan and Planner session, then plan it anew from its requirement",
+                            )}
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
                           >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            <span className="hidden sm:inline">Start over</span>
+                            {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                            {tx("从头开始", "Start over")}
                           </button>
-                        )}
-                      </>
-                    )
-                  )}
-                  {confirmStartOver === task.task_id ? null : confirmDelete === task.task_id ? (
-                    <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        disabled={taskPending}
-                        onClick={() => handleDelete(task.task_id)}
-                        className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
-                      >
-                        {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                        Confirm
-                      </button>
-                      <button
-                        type="button"
-                        disabled={taskPending}
-                        onClick={() => setConfirmDelete(null)}
-                        className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
-                      >
-                        No
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={taskPending}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setConfirmStartOver(null);
-                        setConfirmDelete(task.task_id);
-                      }}
-                      aria-label="Delete task"
-                      className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                          <button
+                            type="button"
+                            disabled={taskPending}
+                            onClick={() => setConfirmStartOver(null)}
+                            className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+                          >
+                            {tx("取消", "No")}
+                          </button>
+                        </div>
+                      ) : (
+                        RESTARTABLE_STATUSES.includes(task.status) && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={taskPending}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleStart(task);
+                              }}
+                              title={
+                                task.status === READY_STATUS
+                                  ? undefined
+                                  : tx("从已保存的计划继续执行：已验收的步骤会保留", "Continue from the saved plan: accepted steps are kept")
+                              }
+                              className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-success hover:bg-success/10 transition-colors disabled:opacity-50"
+                            >
+                              {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" />}
+                              {tx("开始", "Start")}
+                            </button>
+                            {task.status !== READY_STATUS && (
+                              <button
+                                type="button"
+                                disabled={taskPending}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDelete(null);
+                                  setConfirmStartOver(task.task_id);
+                                }}
+                                aria-label={tx("从头开始", "Start over")}
+                                title={tx("从头开始：删除已有步骤并重新规划", "Start over: delete its steps and plan it anew")}
+                                className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                <span className="hidden sm:inline">{tx("从头开始", "Start over")}</span>
+                              </button>
+                            )}
+                          </>
+                        )
+                      )}
+                      {confirmStartOver !== task.task_id && confirmDelete !== task.task_id && ARCHIVABLE_TASK_STATUSES.has(task.status) && (
+                        <button
+                          type="button"
+                          disabled={taskPending}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleArchive(task);
+                          }}
+                          title={tx("归档任务", "Archive task")}
+                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors disabled:opacity-50"
+                        >
+                          {taskPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Archive className="h-3.5 w-3.5" aria-hidden="true" />}
+                          {tx("归档", "Archive")}
+                        </button>
+                      )}
+                      {confirmStartOver === task.task_id ? null : confirmDelete === task.task_id ? (
+                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            disabled={taskPending}
+                            onClick={() => handleDelete(task.task_id)}
+                            className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                          >
+                            {taskPending && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                            {tx("确认", "Confirm")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={taskPending}
+                            onClick={() => setConfirmDelete(null)}
+                            className="rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+                          >
+                            {tx("取消", "No")}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={taskPending}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmStartOver(null);
+                            setConfirmDelete(task.task_id);
+                          }}
+                          aria-label={tx("删除任务", "Delete task")}
+                          className="flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs pointer-coarse:min-h-11 pointer-coarse:min-w-11 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -1119,15 +1396,15 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
           })}
         </div>
       )}
-      {!loading && projectTasks.length > 0 && (nextBefore || projectTasks.length < shownTotal) && (
+      {!showArchived && !loading && projectTasks.length > 0 && (nextBefore || projectTasks.length < shownTotal) && (
         <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground">
           <span>
-            Showing {projectTasks.length} of {shownTotal}
+            {isZh ? `已显示 ${projectTasks.length} / ${shownTotal}` : `Showing ${projectTasks.length} of ${shownTotal}`}
           </span>
           {nextBefore && (
             <Button type="button" variant="outline" size="sm" onClick={loadMore} disabled={loadingMore} className="h-11 sm:h-8">
               {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-              Load more
+              {tx("加载更多", "Load more")}
             </Button>
           )}
         </div>
@@ -1137,28 +1414,32 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
       {showCreate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-lg max-h-full overflow-y-auto rounded-xl border border-border bg-card p-6 shadow-xl">
-            <h2 className="text-lg font-semibold mb-4">Create New Task</h2>
+            <h2 className="text-lg font-semibold mb-4">{tx("新建任务", "Create New Task")}</h2>
             <div className="space-y-4">
               <div>
-                <label htmlFor="new-task-project" className="text-sm font-medium text-muted-foreground">Project *</label>
+                <label htmlFor="new-task-project" className="text-sm font-medium text-muted-foreground">
+                  {tx("项目 *", "Project *")}
+                </label>
                 <select
                   id="new-task-project"
                   value={newProject}
                   onChange={(e) => { setNewProject(e.target.value); setNewWorkflow(null); }}
                   className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50"
                 >
-                  <option value="" disabled>Choose a project…</option>
+                  <option value="" disabled>{tx("请选择项目…", "Choose a project…")}</option>
                   {projects?.map((p) => (
                     <option key={p.project_id} value={p.project_id}>{p.name}</option>
                   ))}
-                  <option value={NEW_PROJECT}>＋ New project…</option>
+                  <option value={NEW_PROJECT}>{tx("＋ 新建项目…", "＋ New project…")}</option>
                 </select>
               </div>
               {isNewProject && (
                 <div className="space-y-3 rounded-lg border border-border p-3">
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div>
-                      <label htmlFor="new-task-project-name" className="text-xs font-medium text-muted-foreground">Project name *</label>
+                      <label htmlFor="new-task-project-name" className="text-xs font-medium text-muted-foreground">
+                        {tx("项目名称 *", "Project name *")}
+                      </label>
                       <input
                         id="new-task-project-name"
                         type="text"
@@ -1170,7 +1451,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                       />
                     </div>
                     <div>
-                      <label htmlFor="new-task-project-dir" className="text-xs font-medium text-muted-foreground">Default directory</label>
+                      <label htmlFor="new-task-project-dir" className="text-xs font-medium text-muted-foreground">
+                        {tx("默认目录", "Default directory")}
+                      </label>
                       <input
                         id="new-task-project-dir"
                         type="text"
@@ -1182,7 +1465,9 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                     </div>
                   </div>
                   <div>
-                    <label htmlFor="new-task-project-desc" className="text-xs font-medium text-muted-foreground">Description</label>
+                    <label htmlFor="new-task-project-desc" className="text-xs font-medium text-muted-foreground">
+                      {tx("描述", "Description")}
+                    </label>
                     <input
                       id="new-task-project-desc"
                       type="text"
@@ -1200,40 +1485,55 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 </div>
               )}
               <div>
-                <label className="text-sm font-medium text-muted-foreground">Requirement *</label>
+                <label className="text-sm font-medium text-muted-foreground">{tx("任务需求 *", "Requirement *")}</label>
                 <textarea
                   value={newReq}
                   onChange={(e) => setNewReq(e.target.value)}
-                  placeholder="Describe what this task should accomplish..."
+                  placeholder={tx("描述这个任务需要完成什么…", "Describe what this task should accomplish...")}
                   rows={3}
                   className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
                 />
               </div>
               <div>
                 <label className="text-sm font-medium text-muted-foreground">
-                  Work Directory{defaultWorkDir || allocateProjectDir ? "" : " *"}
+                  {tx("工作目录", "Work Directory")}{defaultWorkDir || allocateProjectDir ? "" : " *"}
                 </label>
                 <input
                   type="text"
                   value={newWorkDir}
                   onChange={(e) => setNewWorkDir(e.target.value)}
                   placeholder={defaultWorkDir
-                    ? `Default: ${defaultWorkDir}`
+                    ? isZh ? `默认：${defaultWorkDir}` : `Default: ${defaultWorkDir}`
                     : allocateProjectDir
-                      ? `Default: a new directory under ${projectsRoot}`
+                      ? isZh ? `默认：在 ${projectsRoot} 下自动创建新目录` : `Default: a new directory under ${projectsRoot}`
                       : "~/projects/my-app"}
                   className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/50"
                 />
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {defaultWorkDir
-                    ? "Leave empty to use the project's default directory. "
-                    : allocateProjectDir
-                      ? `Leave empty: Looper creates the new project's directory under ${projectsRoot}. `
-                      : projectChosen
-                        ? `Required: ${isNewProject ? "the new project" : "this project"} has no default directory. `
-                        : ""}
-                  The directory the task works on: an absolute path or one starting with ~/. Created if it does not
-                  exist.
+                  {isZh ? (
+                    <>
+                      {defaultWorkDir
+                        ? "留空则使用项目的默认目录。"
+                        : allocateProjectDir
+                          ? `留空时，Looper 会在 ${projectsRoot} 下自动创建新项目目录。`
+                          : projectChosen
+                            ? `必填：${isNewProject ? "该新项目" : "该项目"}尚未设置默认目录。`
+                            : ""}
+                      任务执行的工作目录：支持绝对路径或 ~/ 开头路径，若不存在会自动创建。
+                    </>
+                  ) : (
+                    <>
+                      {defaultWorkDir
+                        ? "Leave empty to use the project's default directory. "
+                        : allocateProjectDir
+                          ? `Leave empty: Looper creates the new project's directory under ${projectsRoot}. `
+                          : projectChosen
+                            ? `Required: ${isNewProject ? "the new project" : "this project"} has no default directory. `
+                            : ""}
+                      The directory the task works on: an absolute path or one starting with ~/. Created if it does not
+                      exist.
+                    </>
+                  )}
                 </p>
               </div>
               <TaskWorkspaceField
@@ -1255,7 +1555,11 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                 advisorProfiles={advisorCompatible}
               />
               <p className="text-xs text-muted-foreground">
-                The task is created <strong>ready, not started</strong>: review and edit its configuration, then press Start.
+                {isZh ? (
+                  <>任务创建后将处于<strong>就绪（未启动）</strong>状态：你可以先检查和调整配置，再点击「开始」。</>
+                ) : (
+                  <>The task is created <strong>ready, not started</strong>: review and edit its configuration, then press Start.</>
+                )}
               </p>
               {createError && <p className="text-xs text-destructive">{createError}</p>}
               <div className="flex justify-end gap-2">
@@ -1264,7 +1568,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   onClick={resetCreate}
                   className="rounded-lg border border-border px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition-colors"
                 >
-                  Cancel
+                  {tx("取消", "Cancel")}
                 </button>
                 <button
                   type="button"
@@ -1273,7 +1577,7 @@ export function TasksPage({ sub, query, onNavigate }: TasksPageProps) {
                   className="flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
                 >
                   {creating && <Loader2 className="h-4 w-4 animate-spin" />}
-                  Create
+                  {tx("创建", "Create")}
                 </button>
               </div>
             </div>

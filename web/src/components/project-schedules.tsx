@@ -54,10 +54,11 @@ import {
 } from "@/lib/api";
 import { subscriptionPreset, type SubscriptionPresetFields } from "@/lib/api-leads";
 import { callV1, confirmV1, type V1PendingConfirmation } from "@/lib/v1";
+import { resolveLocale, useLocale, type Locale } from "@/lib/i18n";
 import { roleLabel } from "@/lib/runtime-catalog";
 import {
   scheduleNotifyOptions,
-  RUN_STATUS,
+  runStatusInfo,
   TASK_LIMIT_ROLES,
   badTaskLimit,
   changedTaskLimits,
@@ -94,7 +95,8 @@ const isActiveRun = (run: ScheduleRunInfo) =>
 
 /** A run's status as a badge; the dashboard shows a failing schedule's last one too. */
 export function RunStatusBadge({ status }: { status: ScheduleRunStatus }) {
-  const shown = RUN_STATUS[status] ?? { label: status, variant: "outline" };
+  const { locale } = useLocale();
+  const shown = runStatusInfo(status, locale);
   return (
     <Badge variant={shown.variant} className="shrink-0">
       {shown.label}
@@ -102,20 +104,23 @@ export function RunStatusBadge({ status }: { status: ScheduleRunStatus }) {
   );
 }
 
-function triggerText(run: ScheduleRunInfo) {
-  if (run.trigger === "manual") return "Manual";
-  if (run.trigger === "catch_up") return `Catch-up (${run.missed} missed)`;
-  return "Scheduled";
+function triggerText(run: ScheduleRunInfo, locale: Locale = resolveLocale()) {
+  const isZh = locale === "zh";
+  if (run.trigger === "manual") return isZh ? "手动触发" : "Manual";
+  if (run.trigger === "catch_up") return isZh ? `补跑（错过 ${run.missed} 次）` : `Catch-up (${run.missed} missed)`;
+  return isZh ? "按计划触发" : "Scheduled";
 }
 
 const formats = new Map<string, Intl.DateTimeFormat>();
 
 /** A time as the schedule's own zone shows it: "Tue, Oct 15, 09:00 PDT"; without a zone, as the browser's does. */
-function formatInZone(iso: string | null, timeZone?: string): string {
+function formatInZone(iso: string | null, timeZone?: string, locale: Locale = resolveLocale()): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (isNaN(date.getTime())) return iso;
-  let format = formats.get(timeZone ?? "");
+  const localeTag = locale === "zh" ? "zh-CN" : undefined;
+  const cacheKey = `${localeTag ?? "default"}\0${timeZone ?? ""}`;
+  let format = formats.get(cacheKey);
   if (!format) {
     const options: Intl.DateTimeFormatOptions = {
       weekday: "short",
@@ -126,56 +131,64 @@ function formatInZone(iso: string | null, timeZone?: string): string {
       timeZoneName: "short",
     };
     try {
-      format = new Intl.DateTimeFormat(undefined, { ...options, timeZone });
+      format = new Intl.DateTimeFormat(localeTag, { ...options, timeZone });
     } catch {
       // A zone this browser does not know: its own zone, still named.
-      format = new Intl.DateTimeFormat(undefined, options);
+      format = new Intl.DateTimeFormat(localeTag, options);
     }
-    formats.set(timeZone ?? "", format);
+    formats.set(cacheKey, format);
   }
   return format.format(date);
 }
 
 /** A usage-window wait in the schedule's own zone. */
-export function usageWindowWait(until: string, timeZone?: string): string {
-  return `Waiting for a usage window until ${formatInZone(until, timeZone)}`;
+export function usageWindowWait(until: string, timeZone?: string, locale: Locale = resolveLocale()): string {
+  const formatted = formatInZone(until, timeZone, locale);
+  return locale === "zh" ? `等待额度窗口，直至 ${formatted}` : `Waiting for a usage window until ${formatted}`;
 }
 
 /** The schedules list's next-run line. Null when the caller shows "Next" plus the schedule's own time.
  * A disabled schedule stays labeled Disabled when it is also waiting. */
-export function listNextRun(schedule: {
-  enabled: boolean;
-  timezone?: string;
-  next_fire_at?: string | null;
-  usage_hold?: { until: string } | null;
-}): string | null {
-  const hold = schedule.usage_hold ? usageWindowWait(schedule.usage_hold.until, schedule.timezone) : null;
-  if (!schedule.enabled) return hold ? `Disabled · ${hold}` : "Disabled";
+export function listNextRun(
+  schedule: {
+    enabled: boolean;
+    timezone?: string;
+    next_fire_at?: string | null;
+    usage_hold?: { until: string } | null;
+  },
+  locale: Locale = resolveLocale(),
+): string | null {
+  const isZh = locale === "zh";
+  const hold = schedule.usage_hold ? usageWindowWait(schedule.usage_hold.until, schedule.timezone, locale) : null;
+  if (!schedule.enabled) return hold ? `${isZh ? "已关闭" : "Disabled"} · ${hold}` : isZh ? "已关闭" : "Disabled";
   if (hold) return hold;
-  if (!schedule.next_fire_at) return "No next run";
+  if (!schedule.next_fire_at) return isZh ? "无下次执行" : "No next run";
   return null;
 }
 
 /** A `<time>` in a schedule's zone (see `formatInZone`). */
 export function ScheduleTime({ iso, timeZone, className }: { iso: string; timeZone?: string; className?: string }) {
+  const { locale } = useLocale();
   return (
     <time dateTime={iso} className={className}>
-      {formatInZone(iso, timeZone)}
+      {formatInZone(iso, timeZone, locale)}
     </time>
   );
 }
 
 /** The stored session stays visible for parallel schedules too, until explicitly reset. */
 export function PlannerSessionStatus({ schedule }: { schedule: ScheduleInfo }) {
+  const { locale, tx } = useLocale();
   const session = schedule.planner_session;
   return (
     <p className="basis-full text-xs text-muted-foreground">
       {session.active ? (
         <>
-          Planner session: continuing since {formatInZone(session.updated_at, schedule.timezone)}
+          {tx("规划者会话：持续自 ", "Planner session: continuing since ")}
+          {formatInZone(session.updated_at, schedule.timezone, locale)}
           {session.last_task_id && (
             <>
-              {", last used by run "}
+              {tx("，最近用于任务 ", ", last used by run ")}
               <a
                 href={`#tasks/${encodeURIComponent(session.last_task_id)}`}
                 className="rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -185,7 +198,7 @@ export function PlannerSessionStatus({ schedule }: { schedule: ScheduleInfo }) {
             </>
           )}
         </>
-      ) : "Planner session: none yet"}
+      ) : tx("规划者会话：暂无", "Planner session: none yet")}
     </p>
   );
 }
@@ -194,10 +207,14 @@ export function ResetPlannerSession({ schedule, onReset }: {
   schedule: ScheduleInfo;
   onReset: (schedule: ScheduleInfo) => void;
 }) {
+  const { tx, isZh } = useLocale();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const reset = async () => {
-    if (!confirm(`Reset the Planner session for ${schedule.name}? The next run starts a new session. A run in progress keeps its own session until it ends and will not write it back.`)) return;
+    const prompt = isZh
+      ? `确定重置「${schedule.name}」的规划者会话吗？下一次运行将开启全新会话。正在进行中的运行会保留其当前会话直到结束，且不会写回。`
+      : `Reset the Planner session for ${schedule.name}? The next run starts a new session. A run in progress keeps its own session until it ends and will not write it back.`;
+    if (!confirm(prompt)) return;
     setBusy(true);
     setError("");
     try {
@@ -205,10 +222,18 @@ export function ResetPlannerSession({ schedule, onReset }: {
       try {
         onReset(await fetchSchedule(schedule.schedule_id));
       } catch (err) {
-        setError(`Planner session reset; could not refresh the schedule: ${errorText(err)}`);
+        setError(
+          isZh
+            ? `规划者会话已重置，但刷新定时任务失败：${errorText(err)}`
+            : `Planner session reset; could not refresh the schedule: ${errorText(err)}`,
+        );
       }
     } catch (err) {
-      setError(`Could not reset the Planner session: ${errorText(err)}`);
+      setError(
+        isZh
+          ? `无法重置规划者会话：${errorText(err)}`
+          : `Could not reset the Planner session: ${errorText(err)}`,
+      );
     } finally {
       setBusy(false);
     }
@@ -221,11 +246,11 @@ export function ResetPlannerSession({ schedule, onReset }: {
         size="sm"
         onClick={reset}
         disabled={busy}
-        aria-label={`Reset Planner session: ${schedule.name}`}
+        aria-label={isZh ? `重置规划者会话：${schedule.name}` : `Reset Planner session: ${schedule.name}`}
         className="h-11 sm:h-8"
       >
         {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-        Reset Planner session
+        {tx("重置规划者会话", "Reset Planner session")}
       </Button>
       {error && <p role="alert" className="basis-full text-xs text-destructive">{error}</p>}
     </>
@@ -2087,6 +2112,7 @@ export function DeleteSchedule({
   onDeleted: () => void;
   className?: string;
 }) {
+  const { tx, isZh } = useLocale();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -2110,7 +2136,7 @@ export function DeleteSchedule({
         variant="outline"
         size="sm"
         onClick={() => setConfirming(true)}
-        aria-label={`Delete schedule: ${schedule.name}`}
+        aria-label={isZh ? `删除定时：${schedule.name}` : `Delete schedule: ${schedule.name}`}
         // A narrow screen shows the icon alone, a 44 px target, so a row's actions stay on one line.
         className={cn(
           "h-11 w-11 px-0 text-destructive hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:w-auto sm:px-3",
@@ -2118,16 +2144,18 @@ export function DeleteSchedule({
         )}
       >
         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-        <span className="hidden sm:inline">Delete schedule</span>
+        <span className="hidden sm:inline">{tx("删除定时", "Delete schedule")}</span>
       </Button>
     );
   return (
     <span className={cn("flex min-w-0 flex-wrap items-center gap-2", className)}>
-      <span className="min-w-0 break-words text-xs text-muted-foreground">Delete {schedule.name}? Its tasks stay.</span>
+      <span className="min-w-0 break-words text-xs text-muted-foreground">
+        {isZh ? `确定删除「${schedule.name}」吗？其生成的任务会保留。` : `Delete ${schedule.name}? Its tasks stay.`}
+      </span>
       <span className="flex items-center gap-2">
         <Button type="button" variant="destructive" size="sm" onClick={remove} disabled={busy} className="h-11 sm:h-8">
           {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-          Delete
+          {tx("删除", "Delete")}
         </Button>
         <Button
           type="button"
@@ -2140,12 +2168,12 @@ export function DeleteSchedule({
           disabled={busy}
           className="h-11 sm:h-8"
         >
-          Cancel
+          {tx("取消", "Cancel")}
         </Button>
       </span>
       {error && (
         <span role="alert" className="basis-full text-xs text-destructive">
-          Could not delete it: {error}
+          {isZh ? `删除失败：${error}` : `Could not delete it: ${error}`}
         </span>
       )}
     </span>
@@ -2159,30 +2187,50 @@ const RUNS_PAGE = 20;
 const RUNS_MAX = 200;
 
 /** How long a finished run took: "45 s", "3 min 05 s", "1 h 20 min". */
-function durationText(run: ScheduleRunInfo): string | null {
+function durationText(run: ScheduleRunInfo, locale: Locale = resolveLocale()): string | null {
   // A run that counts repeated skips spans its firings ("×N, until"); it took no time of its own.
   if (run.firings > 1) return null;
   const value = run.duration_seconds ?? (run.fired_at && run.finished_at
     ? (Date.parse(run.finished_at) - Date.parse(run.fired_at)) / 1000 : null);
   if (value == null) return null;
-  return secondsText(value);
+  return secondsText(value, locale);
 }
 
-function secondsText(value: number): string | null {
+function secondsText(value: number, locale: Locale = resolveLocale()): string | null {
   const seconds = Math.max(0, Math.round(value));
   if (!Number.isFinite(seconds)) return null;
-  if (seconds < 60) return `${seconds} s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ${String(seconds % 60).padStart(2, "0")} s`;
-  return `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+  const isZh = locale === "zh";
+  if (seconds < 60) return isZh ? `${seconds} 秒` : `${seconds} s`;
+  if (seconds < 3600) {
+    return isZh
+      ? `${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, "0")} 秒`
+      : `${Math.floor(seconds / 60)} min ${String(seconds % 60).padStart(2, "0")} s`;
+  }
+  return isZh
+    ? `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`
+    : `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
 }
 
-function runStatsText(stats: RunStats, label: string) {
-  if (!stats.runs) return `No runs in the ${label === "Last 24 h" ? "last 24 h" : "last 7 days"}`;
-  return `${label}: ${stats.succeeded}/${stats.runs} succeeded · avg ${stats.avg_seconds == null ? "—" : secondsText(stats.avg_seconds)} · max ${stats.max_seconds == null ? "—" : secondsText(stats.max_seconds)}`;
+function runStatsText(stats: RunStats, windowKey: "day" | "week", locale: Locale = resolveLocale()) {
+  const isZh = locale === "zh";
+  const label = windowKey === "day"
+    ? (isZh ? "近 24 小时" : "Last 24 h")
+    : (isZh ? "近 7 天" : "Last 7 days");
+  if (!stats.runs) {
+    return isZh
+      ? `${label}无运行记录`
+      : `No runs in the ${windowKey === "day" ? "last 24 h" : "last 7 days"}`;
+  }
+  const avg = stats.avg_seconds == null ? "—" : secondsText(stats.avg_seconds, locale);
+  const max = stats.max_seconds == null ? "—" : secondsText(stats.max_seconds, locale);
+  return isZh
+    ? `${label}：成功 ${stats.succeeded}/${stats.runs} · 平均 ${avg} · 最长 ${max}`
+    : `${label}: ${stats.succeeded}/${stats.runs} succeeded · avg ${avg} · max ${max}`;
 }
 
 /** Text decoding belongs only to the preview; downloads retain the original bytes. */
 function CommandRunLog({ run }: { run: ScheduleRunInfo }) {
+  const { tx, isZh } = useLocale();
   const [tail, setTail] = useState<string | null>(null);
   const [partialLines, setPartialLines] = useState<number | null>(null);
   const [complete, setComplete] = useState(!isActiveRun(run));
@@ -2243,28 +2291,46 @@ function CommandRunLog({ run }: { run: ScheduleRunInfo }) {
   if (!hasLog) return (
     <div className="space-y-2 pb-3 text-xs text-muted-foreground">
       {(run.error ?? run.summary) && <p className="break-words">{run.error ?? run.summary}</p>}
-      <p>This run did not start the command, so it has no log.</p>
+      <p>{tx("本次运行未启动命令，因此没有日志。", "This run did not start the command, so it has no log.")}</p>
     </div>
   );
 
   return (
     <div className="min-w-0 space-y-2 pb-3 text-xs">
       {(run.error ?? run.summary) && <p className="break-words text-muted-foreground">{run.error ?? run.summary}</p>}
-      <pre aria-label="Run log" className="max-h-64 overflow-auto whitespace-pre rounded-md border border-border bg-muted/20 px-3 py-2 font-mono text-[11px]">
-        {tail ?? run.log_tail ?? (loading ? "Loading log…" : "")}
+      <pre aria-label={tx("运行日志", "Run log")} className="max-h-64 overflow-auto whitespace-pre rounded-md border border-border bg-muted/20 px-3 py-2 font-mono text-[11px]">
+        {tail ?? run.log_tail ?? (loading ? tx("正在加载日志…", "Loading log…") : "")}
       </pre>
-      {partialLines != null && <p className="text-muted-foreground">Showing the last {partialLines} lines; download the full log for the rest.</p>}
+      {partialLines != null && (
+        <p className="text-muted-foreground">
+          {isZh
+            ? `当前仅显示最后 ${partialLines} 行，完整内容请下载日志。`
+            : `Showing the last ${partialLines} lines; download the full log for the rest.`}
+        </p>
+      )}
       {error && <p role="alert" className="text-destructive">{error}</p>}
-      {(truncated || run.log?.truncated) && <p className="text-warning">The log was truncated at 50 MiB; the middle is left out.</p>}
-      {(active && !complete) && <p className="text-muted-foreground">Still running: the log grows</p>}
+      {(truncated || run.log?.truncated) && (
+        <p className="text-warning">
+          {tx("日志在 50 MiB 处被截断，中间部分已省略。", "The log was truncated at 50 MiB; the middle is left out.")}
+        </p>
+      )}
+      {(active && !complete) && (
+        <p className="text-muted-foreground">
+          {tx("仍在运行中：日志持续输出", "Still running: the log grows")}
+        </p>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" variant="outline" onClick={refresh} disabled={loading} className="h-11 sm:h-8">
           {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-          Refresh log
+          {tx("刷新日志", "Refresh log")}
         </Button>
         <Button type="button" size="sm" variant="outline" onClick={download} disabled={progress !== null}
           className="min-h-11 max-w-full whitespace-normal break-words sm:min-h-8">
-          {progress ? `Downloading ${progress.downloaded.toLocaleString()} / ${progress.total.toLocaleString()} bytes` : "Download log"}
+          {progress
+            ? isZh
+              ? `下载中 ${progress.downloaded.toLocaleString()} / ${progress.total.toLocaleString()} 字节`
+              : `Downloading ${progress.downloaded.toLocaleString()} / ${progress.total.toLocaleString()} bytes`
+            : tx("下载日志", "Download log")}
         </Button>
       </div>
       {downloadError && <p role="alert" className="text-destructive">{downloadError}</p>}
@@ -2273,6 +2339,7 @@ function CommandRunLog({ run }: { run: ScheduleRunInfo }) {
 }
 
 function CommandRun({ run, timeZone, linked }: { run: ScheduleRunInfo; timeZone: string; linked: boolean }) {
+  const { locale, tx, isZh } = useLocale();
   const [expanded, setExpanded] = useState(linked);
   const row = useRef<HTMLLIElement>(null);
   const id = useId();
@@ -2282,23 +2349,25 @@ function CommandRun({ run, timeZone, linked }: { run: ScheduleRunInfo; timeZone:
     row.current?.scrollIntoView({ block: "center" });
   }, [linked]);
   const fields = [
-    ["Status", <span className="flex flex-wrap items-center gap-1"><RunStatusBadge status={run.status} />
+    ["status", tx("状态", "Status"), <span className="flex flex-wrap items-center gap-1"><RunStatusBadge status={run.status} />
       {(run.exit_signal != null || run.exit_code != null) && <span>
-        {run.exit_signal != null ? `signal ${run.exit_signal}` : `exit ${run.exit_code}`}
+        {run.exit_signal != null
+          ? isZh ? `信号 ${run.exit_signal}` : `signal ${run.exit_signal}`
+          : isZh ? `退出码 ${run.exit_code}` : `exit ${run.exit_code}`}
       </span>}</span>],
-    ["Scheduled", formatInZone(run.scheduled_for, timeZone)],
-    ["Started", formatInZone(run.started_at, timeZone)],
-    ["Finished", formatInZone(run.finished_at, timeZone)],
-    ["Duration", !run.started_at || ["skipped_overlap", "skipped_missed", "skipped_gate", "skipped_budget", "skipped_busy"].includes(run.status) ? "—" : durationText(run) ?? "—"],
-    ["Trigger", triggerText(run)],
+    ["scheduled", tx("计划时间", "Scheduled"), formatInZone(run.scheduled_for, timeZone, locale)],
+    ["started", tx("开始时间", "Started"), formatInZone(run.started_at, timeZone, locale)],
+    ["finished", tx("结束时间", "Finished"), formatInZone(run.finished_at, timeZone, locale)],
+    ["duration", tx("耗时", "Duration"), !run.started_at || ["skipped_overlap", "skipped_missed", "skipped_gate", "skipped_budget", "skipped_busy"].includes(run.status) ? "—" : durationText(run, locale) ?? "—"],
+    ["trigger", tx("触发方式", "Trigger"), triggerText(run, locale)],
   ] as const;
   return (
     <li ref={row} data-run-id={run.run_id} className="min-w-0">
       <button type="button" aria-expanded={expanded} aria-controls={`${id}-log`} onClick={() => setExpanded((value) => !value)}
         className="grid w-full grid-cols-2 gap-3 rounded-sm py-3 text-left text-xs hover:bg-muted/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:grid-cols-3 xl:grid-cols-6">
-        {fields.map(([label, value]) => <span key={label} className="min-w-0 break-words">
+        {fields.map(([key, label, value]) => <span key={key} className="min-w-0 break-words">
           <span className="mb-1 flex items-center gap-1 text-muted-foreground">
-            {label === "Status" && (expanded ? <ChevronDown className="h-3 w-3" aria-hidden="true" /> : <ChevronRight className="h-3 w-3" aria-hidden="true" />)}
+            {key === "status" && (expanded ? <ChevronDown className="h-3 w-3" aria-hidden="true" /> : <ChevronRight className="h-3 w-3" aria-hidden="true" />)}
             {label}
           </span>{value}
         </span>)}
@@ -2318,6 +2387,7 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
   schedule: ScheduleInfo; open: boolean; version: number; runId?: string;
 }) {
   const id = useId();
+  const { locale, tx, isZh } = useLocale();
   const [page, setPage] = useState<ScheduleRunsPage | null>(null);
   const [error, setError] = useState("");
   const [hideSkips, setHideSkips] = useState(!runId);
@@ -2401,15 +2471,15 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
   return (
     <section aria-labelledby={`${id}-history`} className="space-y-2 border-t border-border pt-4">
       <div className={cn("flex flex-wrap items-center gap-x-4 gap-y-1", !isCommand && "justify-between")}>
-        <h3 id={`${id}-history`} className="text-xs font-semibold">Run history</h3>
-        {isCommand && <select aria-label="Run status" className={cn(SELECT, "w-auto")} value={status}
+        <h3 id={`${id}-history`} className="text-xs font-semibold">{tx("运行记录", "Run history")}</h3>
+        {isCommand && <select aria-label={tx("运行状态", "Run status")} className={cn(SELECT, "w-auto")} value={status}
           onChange={(e) => { shown.current = RUNS_PAGE; setStatus(e.target.value as ScheduleRunStatus | ""); }}>
-          <option value="">All</option>
-          <option value="succeeded">Succeeded</option>
-          <option value="failed">Failed</option>
-          <option value="timed_out">Timed out</option>
-          <option value="interrupted">Interrupted</option>
-          <option value="skipped_overlap">Skipped (overlap)</option>
+          <option value="">{tx("全部状态", "All")}</option>
+          <option value="succeeded">{tx("成功", "Succeeded")}</option>
+          <option value="failed">{tx("失败", "Failed")}</option>
+          <option value="timed_out">{tx("已超时", "Timed out")}</option>
+          <option value="interrupted">{tx("已中断", "Interrupted")}</option>
+          <option value="skipped_overlap">{tx("已跳过：与上次重叠", "Skipped (overlap)")}</option>
         </select>}
         <label className="flex min-h-11 cursor-pointer items-center gap-2 text-xs text-muted-foreground sm:min-h-0">
           <input
@@ -2422,49 +2492,65 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
             }}
             className="h-4 w-4 accent-primary"
           />
-          Hide routine skips (nothing new, busy)
-          {skipCount > 0 && <span className="tabular-nums">· {skipCount.toLocaleString()} in all</span>}
+          {tx("隐藏常规跳过（无新内容、重叠/繁忙）", "Hide routine skips (nothing new, busy)")}
+          {skipCount > 0 && (
+            <span className="tabular-nums">
+              {isZh ? `· 共 ${skipCount.toLocaleString()} 次` : `· ${skipCount.toLocaleString()} in all`}
+            </span>
+          )}
         </label>
       </div>
       {isCommand && page?.stats && <p className="text-xs text-muted-foreground">
-        {runStatsText(page.stats.day, "Last 24 h")} · {runStatsText(page.stats.week, "Last 7 days")}
+        {runStatsText(page.stats.day, "day", locale)} · {runStatsText(page.stats.week, "week", locale)}
       </p>}
-      {missingRun && <p role="status" className="text-xs text-muted-foreground">This run is no longer kept</p>}
-      {error && <p role="alert" className="text-xs text-destructive">Could not load the runs: {error}</p>}
+      {missingRun && <p role="status" className="text-xs text-muted-foreground">{tx("该运行记录已不再保留", "This run is no longer kept")}</p>}
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {isZh ? `无法加载运行记录：${error}` : `Could not load the runs: ${error}`}
+        </p>
+      )}
       {!page ? (
-        !error && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-label="Loading" />
+        !error && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-label={tx("加载中", "Loading")} />
       ) : page.runs.length === 0 ? (
         <p className="text-xs text-muted-foreground">
-          {hideSkips && skipCount > 0 ? "No runs but routine skips" : "No runs yet"}
+          {hideSkips && skipCount > 0
+            ? tx("仅有常规跳过记录", "No runs but routine skips")
+            : tx("暂无运行记录", "No runs yet")}
         </p>
       ) : (
         <ul className="divide-y divide-border">
           {page.runs.map((run) => {
             if (isCommand) return <CommandRun key={run.run_id} run={run} timeZone={schedule.timezone} linked={run.run_id === runId} />;
             const text = run.error ?? run.summary;
-            const took = durationText(run);
+            const took = durationText(run, locale);
             return (
               <li key={run.run_id} className="flex flex-col gap-1 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:shrink-0">
                   <time
                     dateTime={run.scheduled_for}
-                    title={run.fired_at ? `Fired ${formatInZone(run.fired_at, schedule.timezone)}` : "Not fired yet"}
+                    title={
+                      run.fired_at
+                        ? isZh
+                          ? `触发于 ${formatInZone(run.fired_at, schedule.timezone, locale)}`
+                          : `Fired ${formatInZone(run.fired_at, schedule.timezone, locale)}`
+                        : tx("尚未触发", "Not fired yet")
+                    }
                     className="tabular-nums text-foreground"
                   >
-                    {formatInZone(run.scheduled_for, schedule.timezone)}
+                    {formatInZone(run.scheduled_for, schedule.timezone, locale)}
                   </time>
-                  <span className="text-muted-foreground">{triggerText(run)}</span>
+                  <span className="text-muted-foreground">{triggerText(run, locale)}</span>
                   <RunStatusBadge status={run.status} />
                   {run.firings > 1 && (
                     <span className="tabular-nums text-muted-foreground">
-                      ×{run.firings}, until{" "}
+                      {tx(`×${run.firings}，直至 `, `×${run.firings}, until `)}
                       <time dateTime={run.finished_at ?? undefined}>
-                        {run.finished_at ? formatInZone(run.finished_at, schedule.timezone) : "now"}
+                        {run.finished_at ? formatInZone(run.finished_at, schedule.timezone, locale) : tx("当前", "now")}
                       </time>
                     </span>
                   )}
-                  {took && <span className="tabular-nums text-muted-foreground" title="How long it took">{took}</span>}
-                  <span className="font-mono text-muted-foreground" title="What its task spent">
+                  {took && <span className="tabular-nums text-muted-foreground" title={tx("运行耗时", "How long it took")}>{took}</span>}
+                  <span className="font-mono text-muted-foreground" title={tx("任务花费", "What its task spent")}>
                     {run.cost_usd == null ? "—" : formatUsd(run.cost_usd)}
                   </span>
                 </div>
@@ -2478,19 +2564,21 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
                     href={`#tasks/${encodeURIComponent(run.task_id)}`}
                     className="inline-flex min-w-0 max-w-full shrink-0 items-center gap-1 self-start rounded-sm text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:ml-auto sm:max-w-[40%] sm:self-auto"
                   >
-                    <span className="truncate">{run.task_title || "Its task"}</span>
+                    <span className="truncate">{run.task_title || tx("查看任务", "Its task")}</span>
                     {run.task_status && <span className="shrink-0 font-normal text-muted-foreground">· {run.task_status}</span>}
                     <ArrowRight className="h-3 w-3 shrink-0" aria-hidden="true" />
                   </a>
                 )}
                 {run.carried_from && (
-                  <p className="text-xs text-muted-foreground sm:basis-full">Carries the input of the previous run</p>
+                  <p className="text-xs text-muted-foreground sm:basis-full">
+                    {tx("延续了上一次运行的输入", "Carries the input of the previous run")}
+                  </p>
                 )}
                 <SubscriptionRun run={run} />
                 {run.gate_output && (
                   <details className="min-w-0 text-xs sm:basis-full">
                     <summary className="w-fit cursor-pointer rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-                      Gate output
+                      {tx("前置检查输出", "Gate output")}
                     </summary>
                     <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/20 px-3 py-2 font-mono text-[11px] text-foreground/90">
                       {run.gate_output}
@@ -2505,7 +2593,7 @@ export function RunHistory({ schedule, open, version, runId = "" }: {
       {page?.next_before && (
         <Button type="button" variant="outline" size="sm" onClick={showOlder} disabled={loadingMore} className="h-11 sm:h-8">
           {loadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-          Show older runs
+          {tx("查看更多历史运行", "Show older runs")}
         </Button>
       )}
     </section>
@@ -2533,22 +2621,25 @@ export function NoticeText({ notice }: { notice: Notice }) {
 
 /** The last run's result, the failures in a row and the active alerts, as a schedule's row shows them. */
 export function LastRun({ schedule }: { schedule: ScheduleInfo }) {
+  const { locale, tx, isZh } = useLocale();
   const failures = schedule.consecutive_failures;
   const { failures_since: failing, stale_since: stale } = schedule.alerts;
-  const at = (iso: string) => formatInZone(iso, schedule.timezone);
-  const lastSuccess = schedule.last_success_at ? at(schedule.last_success_at) : "never";
-  const count = failures === 1 ? "1 failure" : `${failures} failures in a row`;
+  const at = (iso: string) => formatInZone(iso, schedule.timezone, locale);
+  const lastSuccess = schedule.last_success_at ? at(schedule.last_success_at) : tx("从未", "never");
+  const count = isZh
+    ? `连续失败 ${failures} 次`
+    : failures === 1 ? "1 failure" : `${failures} failures in a row`;
   return (
     <>
       <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
         {schedule.last_run ? (
           <>
-            Last run
+            {tx("上次运行", "Last run")}
             <RunStatusBadge status={schedule.last_run.status} />
             {schedule.last_run.firings > 1 && <span className="tabular-nums">×{schedule.last_run.firings}</span>}
           </>
         ) : (
-          "No runs yet"
+          tx("暂无运行记录", "No runs yet")
         )}
       </span>
       {/* While the failures alert is on, its badge carries the count. */}
@@ -2556,10 +2647,14 @@ export function LastRun({ schedule }: { schedule: ScheduleInfo }) {
         <Badge
           variant="destructive"
           className="shrink-0 gap-1"
-          title={failures > 0 ? `${count}; alert since ${at(failing)}` : `Alert since ${at(failing)}`}
+          title={
+            failures > 0
+              ? isZh ? `${count}；自 ${at(failing)} 起触发告警` : `${count}; alert since ${at(failing)}`
+              : isZh ? `自 ${at(failing)} 起触发告警` : `Alert since ${at(failing)}`
+          }
         >
           <AlertCircle className="h-3 w-3" aria-hidden="true" />
-          Failing{failures > 0 && ` · ${failures} in a row`}
+          {isZh ? `持续失败${failures > 0 ? ` · 连续 ${failures} 次` : ""}` : `Failing${failures > 0 ? ` · ${failures} in a row` : ""}`}
         </Badge>
       ) : (
         failures > 0 && (
@@ -2573,17 +2668,25 @@ export function LastRun({ schedule }: { schedule: ScheduleInfo }) {
         <Badge
           variant="destructive"
           className="shrink-0 gap-1"
-          title={`No success for a while: alert since ${at(stale)}; last success ${lastSuccess}`}
+          title={
+            isZh
+              ? `长时间无成功：自 ${at(stale)} 起告警；上次成功：${lastSuccess}`
+              : `No success for a while: alert since ${at(stale)}; last success ${lastSuccess}`
+          }
         >
           <AlertCircle className="h-3 w-3" aria-hidden="true" />
-          No success lately
+          {tx("近期无成功", "No success lately")}
         </Badge>
       )}
       {schedule.alerts.deadline_since && <span className="basis-full break-words text-xs text-destructive">
-        Missed its success deadline since {at(schedule.alerts.deadline_since)}
+        {isZh
+          ? `自 ${at(schedule.alerts.deadline_since)} 起错过成功截止时间`
+          : `Missed its success deadline since ${at(schedule.alerts.deadline_since)}`}
       </span>}
       {schedule.alerts.overlap_since && <span className="basis-full break-words text-xs text-warning">
-        Skipping: the previous run is still going since {at(schedule.alerts.overlap_since)}
+        {isZh
+          ? `跳过中：自 ${at(schedule.alerts.overlap_since)} 起上次运行仍在进行`
+          : `Skipping: the previous run is still going since ${at(schedule.alerts.overlap_since)}`}
       </span>}
     </>
   );
@@ -2605,6 +2708,7 @@ export function ProjectSchedulesSection({
   onLink: (scheduleId: string) => void;
 }) {
   const id = useId();
+  const { locale, tx, isZh } = useLocale();
   const projectId = project.project_id;
   const [data, setData] = useState<{ schedules: ScheduleInfo[]; limits: ScheduleLimits } | null>(null);
   const [error, setError] = useState("");
@@ -2656,7 +2760,12 @@ export function ProjectSchedulesSection({
     try {
       put(await updateSchedule(sid, { enabled }));
     } catch (err) {
-      notify(sid, { text: `Could not turn it ${enabled ? "on" : "off"}: ${errorText(err)}`, tone: "error" });
+      notify(sid, {
+        text: isZh
+          ? `无法${enabled ? "开启" : "关闭"}：${errorText(err)}`
+          : `Could not turn it ${enabled ? "on" : "off"}: ${errorText(err)}`,
+        tone: "error",
+      });
     } finally {
       setSwitching((s) => omit(s, sid));
     }
@@ -2667,7 +2776,7 @@ export function ProjectSchedulesSection({
     setStarting((s) => ({ ...s, [sid]: true }));
     notify(sid, null);
     try {
-      notify(sid, runNotice(await runSchedule(sid)));
+      notify(sid, runNotice(await runSchedule(sid), locale));
       setRunsVersion((v) => ({ ...v, [sid]: (v[sid] ?? 0) + 1 }));
       fetchSchedule(sid).then(put, () => {});
     } catch (err) {
@@ -2684,12 +2793,14 @@ export function ProjectSchedulesSection({
     <div className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <p className="min-w-0 flex-1 basis-64 text-sm text-muted-foreground">
-          A schedule runs an agent task or shell command of this project, or reads a message stream, on a time rule. A new one
-          starts disabled; turn it on when it is ready.
+          {tx(
+            "定时调度可按时间规则运行本项目的智能体任务或 Shell 命令，或读取消息流。新建的定时任务默认关闭，准备就绪后再开启。",
+            "A schedule runs an agent task or shell command of this project, or reads a message stream, on a time rule. A new one starts disabled; turn it on when it is ready.",
+          )}
         </p>
         <Button type="button" size="sm" onClick={() => setAdding(true)} disabled={!data || adding}>
           <Plus className="h-3.5 w-3.5" />
-          New schedule
+          {tx("新建定时任务", "New schedule")}
         </Button>
       </div>
 
@@ -2704,24 +2815,30 @@ export function ProjectSchedulesSection({
       {!data ? (
         error ? (
           <div className="flex flex-wrap items-center gap-3">
-            <p role="alert" className="text-xs text-destructive">Could not load the schedules: {error}</p>
+            <p role="alert" className="text-xs text-destructive">
+              {isZh ? `无法加载定时任务：${error}` : `Could not load the schedules: ${error}`}
+            </p>
             <Button type="button" variant="outline" size="sm" onClick={load}>
-              Retry
+              {tx("重试", "Retry")}
             </Button>
           </div>
         ) : (
           <div className="flex h-24 items-center justify-center">
-            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-label="Loading" />
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-label={tx("加载中", "Loading")} />
           </div>
         )
       ) : (
         <div className="space-y-2">
-          {error && <p role="alert" className="text-xs text-destructive">Could not refresh the schedules: {error}</p>}
+          {error && (
+            <p role="alert" className="text-xs text-destructive">
+              {isZh ? `无法刷新定时任务：${error}` : `Could not refresh the schedules: ${error}`}
+            </p>
+          )}
 
           {adding && (
             <section aria-labelledby={`${id}-new`} className="rounded-lg border border-border bg-card">
               <h2 id={`${id}-new`} className="border-b border-border px-5 py-3 text-sm font-semibold">
-                New schedule
+                {tx("新建定时任务", "New schedule")}
               </h2>
               <div className="px-5 py-4">
                 <ScheduleForm
@@ -2734,7 +2851,10 @@ export function ProjectSchedulesSection({
                   onSaved={(created) => {
                     put(created);
                     setAdding(false);
-                    notify(created.schedule_id, { text: "Created disabled; turn it on to start", tone: "ok" });
+                    notify(created.schedule_id, {
+                      text: tx("已创建（默认关闭），开启后生效", "Created disabled; turn it on to start"),
+                      tone: "ok",
+                    });
                     onLink(created.schedule_id);
                   }}
                 />
@@ -2744,7 +2864,7 @@ export function ProjectSchedulesSection({
 
           {data.schedules.length === 0 && !adding && (
             <p className="rounded-lg border border-dashed border-border px-5 py-6 text-center text-sm text-muted-foreground">
-              No schedules yet
+              {tx("暂无定时任务", "No schedules yet")}
             </p>
           )}
 
@@ -2753,23 +2873,25 @@ export function ProjectSchedulesSection({
             const state = row(sid);
             const enabled = switching[sid] ?? schedule.enabled;
             const hold = schedule.usage_hold
-              ? usageWindowWait(schedule.usage_hold.until, schedule.timezone)
+              ? usageWindowWait(schedule.usage_hold.until, schedule.timezone, locale)
               : null;
             const next = !schedule.enabled
-              ? hold ? `Disabled · ${hold}` : "Disabled"
+              ? hold ? `${tx("已关闭", "Disabled")} · ${hold}` : tx("已关闭", "Disabled")
               : hold
               ? hold
               : schedule.next_fire_at
-                ? `next ${formatInZone(schedule.next_fire_at, schedule.timezone)}`
-                : "no next run";
+                ? isZh
+                  ? `下次执行 ${formatInZone(schedule.next_fire_at, schedule.timezone, locale)}`
+                  : `next ${formatInZone(schedule.next_fire_at, schedule.timezone, locale)}`
+                : tx("无下次执行", "no next run");
             return (
               <CollapsibleRow
                 key={sid}
                 id={`schedule-${sid}`}
                 {...state}
                 name={schedule.name}
-                marks={schedule.kind === "command" ? <Badge variant="outline">Command</Badge>
-                  : schedule.kind === "subscription" && <Badge variant="outline">Subscription</Badge>}
+                marks={schedule.kind === "command" ? <Badge variant="outline">{tx("命令", "Command")}</Badge>
+                  : schedule.kind === "subscription" && <Badge variant="outline">{tx("订阅", "Subscription")}</Badge>}
                 detail={schedule.description}
                 summary={next}
                 wrapActions={Boolean(schedule.alerts.deadline_since || schedule.alerts.overlap_since)}
@@ -2778,7 +2900,7 @@ export function ProjectSchedulesSection({
                     {/* On a phone the summary is cut short: the next run again, for the eye only (the row's button
                         names it). */}
                     <span aria-hidden="true" className="basis-full truncate text-xs text-muted-foreground sm:hidden">
-                      {next.charAt(0).toUpperCase() + next.slice(1)} · {schedule.description}
+                      {isZh ? next : next.charAt(0).toUpperCase() + next.slice(1)} · {schedule.description}
                     </span>
                     <LastRun schedule={schedule} />
                     <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -2787,9 +2909,11 @@ export function ProjectSchedulesSection({
                           checked={enabled}
                           onChange={(on) => toggle(schedule, on)}
                           disabled={sid in switching}
-                          label={`Enable ${schedule.name}`}
+                          label={isZh ? `启用 ${schedule.name}` : `Enable ${schedule.name}`}
                         />
-                        <span className="w-6" aria-hidden="true">{enabled ? "On" : "Off"}</span>
+                        <span className={cn(isZh ? "min-w-9" : "w-6")} aria-hidden="true">
+                          {enabled ? tx("已开启", "On") : tx("已关闭", "Off")}
+                        </span>
                       </label>
                       <Button
                         type="button"
@@ -2797,7 +2921,7 @@ export function ProjectSchedulesSection({
                         size="sm"
                         onClick={() => runNow(schedule)}
                         disabled={!!starting[sid]}
-                        aria-label={`Run now: ${schedule.name}`}
+                        aria-label={isZh ? `立即运行：${schedule.name}` : `Run now: ${schedule.name}`}
                         className="h-11 sm:h-8"
                       >
                         {starting[sid] ? (
@@ -2805,7 +2929,7 @@ export function ProjectSchedulesSection({
                         ) : (
                           <Play className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
-                        Run now
+                        {tx("立即运行", "Run now")}
                       </Button>
                       {schedule.kind === "agent" && <ResetPlannerSession schedule={schedule} onReset={put} />}
                     </div>
