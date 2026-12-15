@@ -2,21 +2,21 @@
 @plugin "@tailwindcss/typography";
 
 /*
- * Orca-inspired soft desktop palette:
+ * Soft desktop palette:
  * - Warm matte shell frame (--surface-shell) + floating rounded workspace sheet (--surface-bg)
- * - Low-glare off-white / soft charcoal ink instead of stark #fff / #000 contrast
- * - Hairline translucent alpha borders (7.5%–8%) that melt naturally into every surface
- * - Dual Soft Warm Dark (default) and Warm Paper Light (:root[data-theme="light"])
+ * - Low-glare warm paper ivory / soft charcoal ink instead of stark #fff / #000 contrast
+ * - Hairline translucent alpha borders (7.5%) that melt naturally into every surface
+ * - Dual Warm Paper Light (:root[data-theme="light"], default) and Soft Graphite Dark (:root)
  */
 :root {
-  --surface-shell: #161619;
-  --surface-bg: #111114;
-  --surface-card: #18181c;
-  --surface-popover: #1c1c21;
-  --surface-muted: #222227;
+  --surface-shell: #151518;
+  --surface-bg: #19191d;
+  --surface-card: #1e1e23;
+  --surface-popover: #232329;
+  --surface-muted: #26262d;
   --surface-accent: rgba(255, 255, 255, 0.055);
-  --ink-fg: #ebebef;
-  --ink-muted: #9e9ea8;
+  --ink-fg: #e8e8ed;
+  --ink-muted: #9a9aa4;
   --line-border: rgba(255, 255, 255, 0.075);
   --line-input: rgba(255, 255, 255, 0.11);
   --brand-primary: #7c85e6;
@@ -29,23 +29,23 @@
 }
 
 :root[data-theme="light"] {
-  --surface-shell: #f3f3f0;
-  --surface-bg: #ffffff;
-  --surface-card: #fafaf8;
-  --surface-popover: #ffffff;
-  --surface-muted: #efefec;
-  --surface-accent: rgba(24, 24, 27, 0.05);
-  --ink-fg: #1c1c20;
-  --ink-muted: #686872;
-  --line-border: rgba(24, 24, 27, 0.08);
-  --line-input: rgba(24, 24, 27, 0.13);
+  --surface-shell: #f1f0ec;
+  --surface-bg: #f9f8f5;
+  --surface-card: #f3f2ee;
+  --surface-popover: #fdfcfa;
+  --surface-muted: #eae9e4;
+  --surface-accent: rgba(28, 28, 32, 0.05);
+  --ink-fg: #222226;
+  --ink-muted: #6c6c75;
+  --line-border: rgba(28, 28, 32, 0.075);
+  --line-input: rgba(28, 28, 32, 0.12);
   --brand-primary: #4f58c8;
   --brand-fg: #ffffff;
   --status-success: #16a34a;
   --status-warning: #c8811a;
   --status-danger: #dc3545;
-  --scrollbar-thumb: rgba(24, 24, 27, 0.16);
-  --scrollbar-thumb-hover: rgba(24, 24, 27, 0.3);
+  --scrollbar-thumb: rgba(28, 28, 32, 0.16);
+  --scrollbar-thumb-hover: rgba(28, 28, 32, 0.3);
 }
 
 @theme inline {

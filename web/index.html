@@ -4,14 +4,14 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#161619" />
+    <meta name="theme-color" content="#f1f0ec" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Looper</title>
     <script>
       (function () {
         try {
           var pref = localStorage.getItem("looper.theme");
-          if (pref !== "light" && pref !== "dark" && pref !== "system") pref = "dark";
+          if (pref !== "light" && pref !== "dark" && pref !== "system") pref = "light";
           var resolved =
             pref === "system"
               ? window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
@@ -21,7 +21,7 @@
           document.documentElement.dataset.theme = resolved;
           document.documentElement.style.colorScheme = resolved;
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute("content", resolved === "light" ? "#f3f3f0" : "#161619");
+          if (meta) meta.setAttribute("content", resolved === "light" ? "#f1f0ec" : "#151518");
         } catch (e) {}
       })();
     </script>

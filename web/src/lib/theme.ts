@@ -13,9 +13,9 @@ function isThemePreference(value: string | null): value is ThemePreference {
 export function getStoredThemePreference(): ThemePreference {
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isThemePreference(raw) ? raw : "dark";
+    return isThemePreference(raw) ? raw : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
@@ -26,7 +26,7 @@ export function resolveTheme(preference: ThemePreference): ResolvedTheme {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   }
-  return "dark";
+  return "light";
 }
 
 export function applyThemePreference(preference: ThemePreference): ResolvedTheme {
@@ -41,7 +41,7 @@ export function applyThemePreference(preference: ThemePreference): ResolvedTheme
     document.documentElement.style.colorScheme = resolved;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute("content", resolved === "light" ? "#f3f3f0" : "#161619");
+      meta.setAttribute("content", resolved === "light" ? "#f1f0ec" : "#151518");
     }
   }
   if (typeof window !== "undefined") {
