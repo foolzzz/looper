@@ -28,6 +28,17 @@ export interface DesktopServiceActionResult {
   error?: string;
 }
 
+export interface PopOutWindowOptions {
+  hash?: string;
+  title?: string;
+}
+
+export interface PopOutWindowResult {
+  ok: boolean;
+  windowId?: number;
+  error?: string;
+}
+
 contextBridge.exposeInMainWorld("looperDesktop", {
   isDesktop: true as const,
   getContext: (): Promise<DesktopBridgeContext> =>
@@ -41,6 +52,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.invoke("looper-desktop:open-path", dirPath, appId),
   setTheme: (preference: "dark" | "light" | "system"): Promise<void> =>
     ipcRenderer.invoke("looper-desktop:set-theme", preference),
+  popOutWindow: (options?: PopOutWindowOptions): Promise<PopOutWindowResult> =>
+    ipcRenderer.invoke("looper-desktop:pop-out-window", options ?? {}),
   desktopService: {
     status: (): Promise<DesktopServiceStatus> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-status"),
