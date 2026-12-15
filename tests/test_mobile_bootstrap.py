@@ -51,6 +51,7 @@ def test_mobile_bootstrap_populates_scope_tasks_gates_and_client_requests(monkey
                 "phase": "implementing",
                 "project_id": "proj-2",
                 "project_name": "Mobile App",
+                "process_record": {"pr_number": 2484, "changed_files": ["a.swift", "b.swift"]},
                 "created_at": now,
             },
             {
@@ -139,9 +140,17 @@ def test_mobile_bootstrap_populates_scope_tasks_gates_and_client_requests(monkey
         db_managers,
         "list_managers",
         AsyncMock(return_value=[
-            {"id": "manager", "enabled": True, "routing_mode": "global"},
-            {"id": "specialist", "enabled": True, "routing_mode": "explicit_only"},
+            {"id": "manager", "name": "Main Manager", "enabled": True, "routing_mode": "global"},
+            {"id": "specialist", "name": "iOS Specialist", "enabled": False, "routing_mode": "explicit_only"},
         ]),
+    )
+
+    from looper.agents.ops import optional_capabilities
+
+    monkeypatch.setattr(
+        optional_capabilities,
+        "list_pending_desktop",
+        AsyncMock(return_value={"grants": [{"id": "g-1"}], "confirmations": [{"id": "c-1"}, {"id": "c-2"}]}),
     )
 
     server = _make_server()
@@ -150,7 +159,12 @@ def test_mobile_bootstrap_populates_scope_tasks_gates_and_client_requests(monkey
     assert snapshot["device_id"] == "dev-abc123"
     assert snapshot["device_scope"] == "read_only"
     assert snapshot["unread_attention"] == {"enabled": True, "total": 3, "counts": {"gates": 1, "cost": 2}}
-    assert snapshot["managers_count"] == 2
+    assert snapshot["pending_desktop_approvals_count"] == 3
+    assert snapshot["managers_count"] == 1
+    assert snapshot["managers"] == [
+        {"id": "manager", "name": "Main Manager", "state": "enabled"},
+        {"id": "specialist", "name": "iOS Specialist", "state": "disabled"},
+    ]
     assert snapshot["routing_mode"] == "global"
 
     assert len(snapshot["active_tasks"]) == 2
@@ -159,11 +173,15 @@ def test_mobile_bootstrap_populates_scope_tasks_gates_and_client_requests(monkey
     assert budget_task["project_name"] == "Billing Core"
     assert budget_task["phase"] == "awaiting_budget"
     assert budget_task["has_cost_hold"] is True
+    assert budget_task["has_pr"] is False
+    assert budget_task["changed_files_count"] is None
 
     assert run_task["task_id"] == "task-run"
     assert run_task["project_name"] == "Mobile App"
     assert run_task["phase"] == "implementing"
     assert run_task["has_cost_hold"] is False
+    assert run_task["has_pr"] is True
+    assert run_task["changed_files_count"] == 2
 
     # Gate waiting for planner is filtered out; user-waiting gate includes full metadata.
     assert len(snapshot["pending_gates"]) == 1
@@ -198,3 +216,5 @@ def test_mobile_bootstrap_operator_session_has_none_device_scope(monkeypatch):
     snapshot = asyncio.run(server._mobile_bootstrap(None))
     assert snapshot["device_id"] is None
     assert snapshot["device_scope"] is None
+    assert snapshot["pending_desktop_approvals_count"] == 0
+    assert snapshot["managers"] == []

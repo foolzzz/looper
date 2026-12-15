@@ -1,3 +1,4 @@
+import CryptoKit
 import LooperKit
 import SwiftUI
 #if canImport(UIKit)
@@ -30,6 +31,8 @@ struct TaskWorkspaceDetailView: View {
     @State private var isLoadingDiff = false
     @State private var diffError: String?
     @State private var expandedDiffPaths: Set<String> = []
+    @State private var selectedDiffLine: DiffLineSelection?
+    @State private var diffCommentBanner: String?
 
     // Files tab state
     @State private var filesResponse: TaskFilesListResponse?
@@ -110,7 +113,22 @@ struct TaskWorkspaceDetailView: View {
                 Task { await ensureTabLoaded(newTab) }
             }
             .sheet(item: $previewedFilePath) { item in
-                TaskFilePreviewSheet(taskId: task.taskId, path: item.path, store: store)
+                TaskFilePreviewSheet(
+                    taskId: task.taskId,
+                    path: item.path,
+                    isReadOnly: isReadOnly,
+                    store: store
+                )
+            }
+            .sheet(item: $selectedDiffLine) { selection in
+                DiffLineCommentSheet(
+                    task: task,
+                    selection: selection,
+                    isReadOnly: isReadOnly,
+                    store: store
+                ) { confirmation in
+                    diffCommentBanner = confirmation
+                }
             }
         }
     }
@@ -343,6 +361,26 @@ struct TaskWorkspaceDetailView: View {
                         }
                         .padding(.horizontal, 4)
 
+                        if let banner = diffCommentBanner {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(LooperTheme.success)
+                                Text(banner)
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Button {
+                                    diffCommentBanner = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(10)
+                            .background(LooperTheme.success.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        }
+
                         ForEach(diff.files) { file in
                             CollapsibleDiffCard(
                                 file: file,
@@ -355,7 +393,11 @@ struct TaskWorkspaceDetailView: View {
                                             expandedDiffPaths.remove(file.path)
                                         }
                                     }
-                                )
+                                ),
+                                onSelectLine: { selection in
+                                    LooperHaptics.impactLight()
+                                    selectedDiffLine = selection
+                                }
                             )
                         }
                     }
@@ -829,9 +871,55 @@ private struct IdentifiablePath: Identifiable {
     var id: String { path }
 }
 
+private struct DiffLineSelection: Identifiable {
+    let id = UUID()
+    let path: String
+    let lineNumber: Int
+    let lineText: String
+}
+
+private struct DiffDisplayLine: Identifiable {
+    let id: Int
+    let rawText: String
+    let lineNumber: Int?
+    let isCommentable: Bool
+}
+
 private struct CollapsibleDiffCard: View {
     let file: TaskDiffFile
     @Binding var isExpanded: Bool
+    let onSelectLine: (DiffLineSelection) -> Void
+
+    private var parsedLines: [DiffDisplayLine] {
+        let rawLines = file.patch.components(separatedBy: "\n")
+        var currentNewLine = 1
+        var currentOldLine = 1
+        var result: [DiffDisplayLine] = []
+        result.reserveCapacity(rawLines.count)
+
+        for (index, line) in rawLines.enumerated() {
+            if line.hasPrefix("@@") {
+                if let parsed = Self.parseHunkStart(line) {
+                    currentOldLine = parsed.oldStart
+                    currentNewLine = parsed.newStart
+                }
+                result.append(DiffDisplayLine(id: index, rawText: line, lineNumber: nil, isCommentable: false))
+            } else if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff --git") || line.hasPrefix("index ") {
+                result.append(DiffDisplayLine(id: index, rawText: line, lineNumber: nil, isCommentable: false))
+            } else if line.hasPrefix("+") {
+                result.append(DiffDisplayLine(id: index, rawText: line, lineNumber: currentNewLine, isCommentable: true))
+                currentNewLine += 1
+            } else if line.hasPrefix("-") {
+                result.append(DiffDisplayLine(id: index, rawText: line, lineNumber: currentOldLine, isCommentable: true))
+                currentOldLine += 1
+            } else {
+                result.append(DiffDisplayLine(id: index, rawText: line, lineNumber: currentNewLine, isCommentable: !line.isEmpty))
+                currentNewLine += 1
+                currentOldLine += 1
+            }
+        }
+        return result
+    }
 
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
@@ -846,22 +934,37 @@ private struct CollapsibleDiffCard: View {
                     .foregroundStyle(.secondary)
                     .padding(.top, 8)
             } else {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(file.patch.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                            Text(line.isEmpty ? " " : line)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(lineForeground(line))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(lineBackground(line))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("轻点代码行可向 Agent 发送行级修改意见")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(parsedLines) { entry in
+                                if entry.isCommentable, let lineNum = entry.lineNumber {
+                                    Button {
+                                        onSelectLine(
+                                            DiffLineSelection(
+                                                path: file.path,
+                                                lineNumber: lineNum,
+                                                lineText: entry.rawText
+                                            )
+                                        )
+                                    } label: {
+                                        diffLineRow(entry.rawText, lineNumber: lineNum)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    diffLineRow(entry.rawText, lineNumber: entry.lineNumber)
+                                }
+                            }
                         }
+                        .padding(.vertical, 6)
                     }
-                    .padding(.vertical, 6)
+                    .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8))
                 }
-                .background(LooperTheme.background, in: RoundedRectangle(cornerRadius: 8))
-                .padding(.top, 8)
             }
         } label: {
             HStack(spacing: 8) {
@@ -880,6 +983,36 @@ private struct CollapsibleDiffCard: View {
         }
         .padding(12)
         .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func diffLineRow(_ line: String, lineNumber: Int?) -> some View {
+        HStack(spacing: 6) {
+            Text(lineNumber.map { String($0) } ?? "")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
+            Text(line.isEmpty ? " " : line)
+                .font(.caption2.monospaced())
+                .foregroundStyle(lineForeground(line))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(lineBackground(line))
+    }
+
+    private static func parseHunkStart(_ header: String) -> (oldStart: Int, newStart: Int)? {
+        // Parses unified diff hunk headers like "@@ -12,7 +45,9 @@".
+        let pattern = #"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)),
+              let oldRange = Range(match.range(at: 1), in: header),
+              let newRange = Range(match.range(at: 2), in: header),
+              let oldStart = Int(header[oldRange]),
+              let newStart = Int(header[newRange]) else {
+            return nil
+        }
+        return (oldStart, newStart)
     }
 
     private func lineForeground(_ line: String) -> Color {
@@ -909,9 +1042,137 @@ private struct CollapsibleDiffCard: View {
     }
 }
 
+private struct DiffLineCommentSheet: View {
+    let task: TaskSummary
+    let selection: DiffLineSelection
+    let isReadOnly: Bool
+    @Bindable var store: LooperStore
+    let onDispatched: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var commentText = ""
+    @State private var isSending = false
+    @State private var errorMessage: String?
+
+    private let quickSuggestions = [
+        "请修复这里的边界条件",
+        "请补充对应的单元测试",
+        "请简化这里的实现",
+    ]
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("\(selection.path):\(selection.lineNumber)", systemImage: "text.bubble.fill")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(LooperTheme.accent)
+
+                    Text(selection.lineText)
+                        .font(.caption.monospaced())
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 8))
+                        .lineLimit(4)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickSuggestions, id: \.self) { suggestion in
+                            Button(suggestion) {
+                                commentText = suggestion
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                TextField("输入要发给任务 Agent 的修改指令...", text: $commentText, axis: .vertical)
+                    .lineLimit(3 ... 6)
+                    .textFieldStyle(.plain)
+                    .padding(12)
+                    .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 12))
+                    .disabled(isReadOnly || isSending)
+
+                if let errorMessage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(LooperTheme.danger)
+                        Button {
+                            let fallbackText = "在 \(selection.path):\(selection.lineNumber) (\(selection.lineText))：\(commentText.trimmingCharacters(in: .whitespacesAndNewlines))"
+                            dismiss()
+                            Task {
+                                await store.sendTaskInstruction(task: task, instruction: fallbackText)
+                            }
+                        } label: {
+                            Label("改为通过 Manager 发送", systemImage: "sparkles")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await dispatchComment() }
+                } label: {
+                    Group {
+                        if isSending {
+                            ProgressView()
+                        } else {
+                            Label("发送到任务 Agent", systemImage: "paperplane.fill")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isReadOnly || isSending || commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(16)
+            .navigationTitle("Diff 行级批注")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func dispatchComment() async {
+        let trimmed = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isSending = true
+        errorMessage = nil
+        defer { isSending = false }
+        do {
+            _ = try await store.sendTaskDiffComment(
+                taskId: task.taskId,
+                path: selection.path,
+                line: selection.lineNumber,
+                comment: trimmed
+            )
+            LooperHaptics.success()
+            onDispatched("已发送行级批注至 \(selection.path):\(selection.lineNumber)")
+            dismiss()
+        } catch {
+            LooperHaptics.error()
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 private struct TaskFilePreviewSheet: View {
     let taskId: String
     let path: String
+    let isReadOnly: Bool
     @Bindable var store: LooperStore
     @Environment(\.dismiss) private var dismiss
 
@@ -919,6 +1180,25 @@ private struct TaskFilePreviewSheet: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var copied = false
+
+    // M5 Quick-Edit & 409 Optimistic Lock Conflict State
+    @State private var isEditing = false
+    @State private var draftContent = ""
+    @State private var currentSha256: String?
+    @State private var isSaving = false
+    @State private var saveErrorMessage: String?
+    @State private var saveSuccessMessage: String?
+    @State private var conflictAlertMessage: String?
+
+    private var canEdit: Bool {
+        guard !isReadOnly, let file = fileResponse else { return false }
+        return file.kind == "ok" && !file.binary && !file.truncated && file.encoding == "utf-8"
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard let file = fileResponse else { return false }
+        return draftContent != file.content
+    }
 
     var body: some View {
         NavigationStack {
@@ -934,13 +1214,47 @@ private struct TaskFilePreviewSheet: View {
                             systemImage: "doc.zipper",
                             description: Text("\(file.path) (\(file.size) bytes)")
                         )
-                    } else {
-                        ScrollView([.vertical, .horizontal]) {
-                            Text(file.content)
+                    } else if isEditing {
+                        VStack(spacing: 0) {
+                            if let saveErrorMessage {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(LooperTheme.danger)
+                                    Text(saveErrorMessage)
+                                        .font(.caption)
+                                        .foregroundStyle(LooperTheme.danger)
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .background(LooperTheme.danger.opacity(0.1))
+                            }
+                            TextEditor(text: $draftContent)
                                 .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(10)
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            if let saveSuccessMessage {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(LooperTheme.success)
+                                    Text(saveSuccessMessage)
+                                        .font(.caption)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(LooperTheme.success.opacity(0.12))
+                            }
+                            ScrollView([.vertical, .horizontal]) {
+                                Text(file.content)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
                 }
@@ -949,7 +1263,14 @@ private struct TaskFilePreviewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if let content = fileResponse?.content, !content.isEmpty {
+                    if isEditing {
+                        Button("Cancel") {
+                            draftContent = fileResponse?.content ?? ""
+                            saveErrorMessage = nil
+                            isEditing = false
+                        }
+                        .disabled(isSaving)
+                    } else if let content = fileResponse?.content, !content.isEmpty {
                         Button {
                             #if canImport(UIKit)
                             UIPasteboard.general.string = content
@@ -961,9 +1282,48 @@ private struct TaskFilePreviewSheet: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if isEditing {
+                        Button {
+                            Task { await saveEdits() }
+                        } label: {
+                            if isSaving {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Save").fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(isSaving || !hasUnsavedChanges)
+                    } else {
+                        if canEdit {
+                            Button("Edit") {
+                                draftContent = fileResponse?.content ?? ""
+                                saveErrorMessage = nil
+                                saveSuccessMessage = nil
+                                isEditing = true
+                            }
+                        }
+                        Button("Done") { dismiss() }
+                    }
                 }
+            }
+            .alert(
+                "文件已在磁盘变更 (409 Conflict)",
+                isPresented: Binding(
+                    get: { conflictAlertMessage != nil },
+                    set: { if !$0 { conflictAlertMessage = nil } }
+                )
+            ) {
+                Button("重新加载最新内容", role: .destructive) {
+                    conflictAlertMessage = nil
+                    isEditing = false
+                    Task { await loadContent() }
+                }
+                Button("继续编辑", role: .cancel) {
+                    conflictAlertMessage = nil
+                }
+            } message: {
+                Text(conflictAlertMessage ?? "File changed on disk. Reload before saving.")
             }
             .task {
                 await loadContent()
@@ -971,14 +1331,70 @@ private struct TaskFilePreviewSheet: View {
         }
     }
 
+    private static func sha256Hex(of text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private func loadContent() async {
         isLoading = true
         errorMessage = nil
+        saveErrorMessage = nil
         defer { isLoading = false }
         do {
-            fileResponse = try await store.readTaskFile(taskId: taskId, path: path)
+            let loaded = try await store.readTaskFile(taskId: taskId, path: path)
+            fileResponse = loaded
+            draftContent = loaded.content
+            currentSha256 = loaded.sha256 ?? Self.sha256Hex(of: loaded.content)
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func saveEdits() async {
+        guard let file = fileResponse else { return }
+        let expected = currentSha256 ?? file.sha256 ?? Self.sha256Hex(of: file.content)
+        isSaving = true
+        saveErrorMessage = nil
+        defer { isSaving = false }
+        do {
+            let saved = try await store.writeTaskFile(
+                taskId: taskId,
+                path: path,
+                content: draftContent,
+                expectedSha256: expected
+            )
+            currentSha256 = saved.sha256
+            fileResponse = TaskFileContentResponse(
+                taskId: file.taskId,
+                kind: file.kind,
+                path: saved.path,
+                encoding: file.encoding,
+                mimeType: file.mimeType,
+                content: draftContent,
+                size: saved.bytesWritten,
+                truncated: false,
+                binary: false,
+                sha256: saved.sha256,
+                reason: nil
+            )
+            isEditing = false
+            saveSuccessMessage = "已保存 (\(saved.bytesWritten) B)"
+            LooperHaptics.success()
+        } catch let apiError as LooperAPIError {
+            LooperHaptics.error()
+            if case .fileConflict(let latestSha, let message) = apiError {
+                if let latestSha, !latestSha.isEmpty {
+                    conflictAlertMessage = "\(message)\n最新 SHA-256: \(latestSha.prefix(12))…"
+                } else {
+                    conflictAlertMessage = message
+                }
+            } else {
+                saveErrorMessage = apiError.localizedDescription
+            }
+        } catch {
+            LooperHaptics.error()
+            saveErrorMessage = error.localizedDescription
         }
     }
 }

@@ -288,7 +288,8 @@ public final class LooperStore {
     public var inboxBadgeCount: Int {
         let baseCount = (snapshot?.pendingGates.count ?? 0) + (snapshot?.pendingClientRequests.count ?? 0)
         let holdCount = max(pendingCostHolds.count, snapshot?.costHoldTasks.count ?? 0)
-        return baseCount + holdCount + pendingDesktopApprovals.count
+        let desktopCount = max(pendingDesktopApprovals.count, snapshot?.pendingDesktopApprovalsCount ?? 0)
+        return baseCount + holdCount + desktopCount
     }
 
     public var canStopActiveTurn: Bool {
@@ -670,6 +671,15 @@ public final class LooperStore {
                 connectionManager.hysteresisTracker.recordActiveEndpoint(resolvedEp)
             }
             snapshot = latest
+            if managers.isEmpty && !latest.managers.isEmpty {
+                managers = latest.managers.map { item in
+                    ManagerInfo(
+                        id: item.id,
+                        name: item.name,
+                        enabled: item.state != "disabled"
+                    )
+                }
+            }
             if !latest.eventSeq.isEmpty {
                 lastEventId = latest.eventSeq
             }
@@ -1456,6 +1466,38 @@ public final class LooperStore {
         return try await client.readTaskFile(taskId: taskId, path: path)
     }
 
+    public func writeTaskFile(
+        taskId: String,
+        path: String,
+        content: String,
+        expectedSha256: String
+    ) async throws -> TaskFileWriteResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.writeTaskFile(
+            taskId: taskId,
+            path: path,
+            content: content,
+            expectedSha256: expectedSha256
+        )
+    }
+
+    public func sendTaskDiffComment(
+        taskId: String,
+        path: String,
+        line: Int,
+        comment: String
+    ) async throws -> TaskInstructResponse {
+        guard let server = activeServer else { throw LooperAPIError.missingToken }
+        let client = clientFactory(effectiveProfile(for: server), tokenStore)
+        return try await client.sendTaskDiffComment(
+            taskId: taskId,
+            path: path,
+            line: line,
+            comment: comment
+        )
+    }
+
     public func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
         guard let server = activeServer else { throw LooperAPIError.missingToken }
         let client = clientFactory(effectiveProfile(for: server), tokenStore)
@@ -2010,8 +2052,10 @@ public final class LooperStore {
             activeTasks: base.activeTasks,
             pendingGates: pendingGates ?? base.pendingGates,
             pendingClientRequests: pendingClientRequests ?? base.pendingClientRequests,
+            pendingDesktopApprovalsCount: base.pendingDesktopApprovalsCount,
             unreadAttention: base.unreadAttention,
             managersCount: base.managersCount,
+            managers: base.managers,
             routingMode: base.routingMode,
             deviceScope: base.deviceScope,
             health: base.health

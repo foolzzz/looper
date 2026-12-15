@@ -2085,6 +2085,29 @@ class AgentHTTPServer:
             for row in rows:
                 status_val = row.get("status") or ""
                 if status_val in db_tasks.ACTIVE_STATUSES or status_val in ("awaiting_budget", "waiting_user"):
+                    proc_rec = row.get("process_record")
+                    proc_map = proc_rec if isinstance(proc_rec, Mapping) else {}
+                    has_pr = bool(
+                        row.get("has_pr")
+                        or row.get("pr_url")
+                        or row.get("pr_number")
+                        or proc_map.get("has_pr")
+                        or proc_map.get("pr_url")
+                        or proc_map.get("pr_number")
+                    )
+                    raw_changed = row.get("changed_files_count")
+                    if isinstance(raw_changed, int) and not isinstance(raw_changed, bool):
+                        changed_files_count: int | None = raw_changed
+                    elif isinstance(row.get("changed_files"), (list, tuple)):
+                        changed_files_count = len(row["changed_files"])
+                    elif isinstance(proc_map.get("changed_files_count"), int) and not isinstance(
+                        proc_map.get("changed_files_count"), bool
+                    ):
+                        changed_files_count = proc_map["changed_files_count"]
+                    elif isinstance(proc_map.get("changed_files"), (list, tuple)):
+                        changed_files_count = len(proc_map["changed_files"])
+                    else:
+                        changed_files_count = None
                     active_tasks.append({
                         "task_id": row["id"],
                         "name": db_tasks.task_name(
@@ -2099,6 +2122,8 @@ class AgentHTTPServer:
                         "project_id": row.get("project_id"),
                         "project_name": row.get("project_name"),
                         "has_cost_hold": status_val == "awaiting_budget",
+                        "has_pr": has_pr,
+                        "changed_files_count": changed_files_count,
                         "created_at": row.get("created_at"),
                     })
         except Exception:
@@ -2170,19 +2195,50 @@ class AgentHTTPServer:
         except Exception:
             logger.debug("mobile bootstrap attention unavailable", exc_info=True)
 
+        pending_desktop_approvals_count = 0
+        try:
+            from .ops import optional_capabilities
+            desktop_pending = await optional_capabilities.list_pending_desktop()
+            if isinstance(desktop_pending, Mapping):
+                grants = desktop_pending.get("grants") or []
+                confirmations = desktop_pending.get("confirmations") or []
+                pending_desktop_approvals_count = len(grants) + len(confirmations)
+        except Exception:
+            logger.debug("mobile bootstrap pending_desktop_approvals_count unavailable", exc_info=True)
+
         managers_count = 1
+        managers_summary: list[dict[str, str]] = []
         routing_mode = "explicit_only"
         try:
             mgr_rows = await db_managers.list_managers()
             enabled_mgrs = [m for m in mgr_rows if m.get("enabled", True)]
             managers_count = len(enabled_mgrs) or len(mgr_rows) or 1
+            managers_summary = [
+                {
+                    "id": str(m.get("id") or ""),
+                    "name": str(m.get("name") or m.get("id") or "Manager"),
+                    "state": "enabled" if m.get("enabled", True) else "disabled",
+                }
+                for m in mgr_rows
+                if m.get("id")
+            ]
             default_mgr = next((m for m in mgr_rows if m.get("id") == "manager"), None)
             if default_mgr and default_mgr.get("routing_mode"):
                 routing_mode = str(default_mgr["routing_mode"])
         except Exception:
             if self._managers is not None and hasattr(self._managers, "all"):
                 try:
-                    managers_count = len(list(self._managers.all()))
+                    all_mgrs = list(self._managers.all())
+                    managers_count = len(all_mgrs)
+                    managers_summary = [
+                        {
+                            "id": str(getattr(m, "id", None) or getattr(m, "manager_id", "")),
+                            "name": str(getattr(m, "name", None) or getattr(m, "id", "Manager")),
+                            "state": "enabled" if getattr(m, "enabled", True) else "disabled",
+                        }
+                        for m in all_mgrs
+                        if getattr(m, "id", None) or getattr(m, "manager_id", None)
+                    ]
                 except Exception:
                     pass
 
@@ -2195,8 +2251,10 @@ class AgentHTTPServer:
             "active_tasks": active_tasks,
             "pending_gates": pending_gates,
             "pending_client_requests": pending_client_requests,
+            "pending_desktop_approvals_count": pending_desktop_approvals_count,
             "unread_attention": unread_attention,
             "managers_count": managers_count,
+            "managers": managers_summary,
             "routing_mode": routing_mode,
         }
 

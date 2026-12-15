@@ -44,6 +44,8 @@ targets:
       - package: LooperKit
       - target: LooperShareExtension
         embed: true
+      - target: LooperWidgetsExtension
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.looper.ios
@@ -60,6 +62,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        NSSupportsLiveActivities: true
         UILaunchScreen: {}
         UIBackgroundModes:
           - remote-notification
@@ -104,3 +107,24 @@ targets:
         SKIP_INSTALL: YES
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: LooperShareExtension/Info.plist
+
+  LooperWidgetsExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LooperWidgetsExtension
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: LooperKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.looper.ios.widgets
+        PRODUCT_NAME: LooperWidgetsExtension
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: LooperWidgetsExtension/Info.plist

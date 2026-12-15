@@ -5,18 +5,22 @@ import Foundation
 /// Optional structured error details returned by `/api/v1/*` endpoints.
 public struct APIErrorDetails: Codable, Sendable, Equatable {
     public let reason: String?
+    public let state: String?
 
     enum CodingKeys: String, CodingKey {
         case reason
+        case state
     }
 
-    public init(reason: String? = nil) {
+    public init(reason: String? = nil, state: String? = nil) {
         self.reason = reason
+        self.state = state
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.reason = try? container.decodeIfPresent(String.self, forKey: .reason)
+        self.state = try? container.decodeIfPresent(String.self, forKey: .state)
     }
 }
 
@@ -216,6 +220,30 @@ public struct PushTokenRegistration: Codable, Sendable, Equatable {
 
 // MARK: - Bootstrap & Core Domain Models
 
+/// Alias matching the `/api/mobile/bootstrap` endpoint payload name.
+public typealias MobileBootstrapResponse = BootstrapSnapshot
+
+/// Compact manager summary returned inline by `/api/mobile/bootstrap` for fast boot.
+public struct BootstrapManagerSummary: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let state: String
+
+    public init(id: String, name: String, state: String = "enabled") {
+        self.id = id
+        self.name = name
+        self.state = state
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        self.id = id
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "enabled"
+    }
+}
+
 public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     public let serverVersion: String
     public let serverName: String?
@@ -224,8 +252,10 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
     public let activeTasks: [TaskSummary]
     public let pendingGates: [GateItem]
     public let pendingClientRequests: [ClientConfirmRequest]
+    public let pendingDesktopApprovalsCount: Int
     public let unreadAttention: Int
     public let managersCount: Int
+    public let managers: [BootstrapManagerSummary]
     public let routingMode: String
     public let deviceScope: DeviceScope?
     public let health: ServerHealthSummary?
@@ -238,8 +268,10 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         case activeTasks = "active_tasks"
         case pendingGates = "pending_gates"
         case pendingClientRequests = "pending_client_requests"
+        case pendingDesktopApprovalsCount = "pending_desktop_approvals_count"
         case unreadAttention = "unread_attention"
         case managersCount = "managers_count"
+        case managers
         case routingMode = "routing_mode"
         case deviceScope = "device_scope"
         case health
@@ -253,8 +285,10 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         activeTasks: [TaskSummary] = [],
         pendingGates: [GateItem] = [],
         pendingClientRequests: [ClientConfirmRequest] = [],
+        pendingDesktopApprovalsCount: Int = 0,
         unreadAttention: Int = 0,
         managersCount: Int = 1,
+        managers: [BootstrapManagerSummary] = [],
         routingMode: String = "global",
         deviceScope: DeviceScope? = nil,
         health: ServerHealthSummary? = nil
@@ -266,8 +300,10 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         self.activeTasks = activeTasks
         self.pendingGates = pendingGates
         self.pendingClientRequests = pendingClientRequests
+        self.pendingDesktopApprovalsCount = pendingDesktopApprovalsCount
         self.unreadAttention = unreadAttention
         self.managersCount = managersCount
+        self.managers = managers
         self.routingMode = routingMode
         self.deviceScope = deviceScope
         self.health = health
@@ -286,6 +322,7 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
         self.activeTasks = try container.decodeIfPresent([TaskSummary].self, forKey: .activeTasks) ?? []
         self.pendingGates = try container.decodeIfPresent([GateItem].self, forKey: .pendingGates) ?? []
         self.pendingClientRequests = try container.decodeIfPresent([ClientConfirmRequest].self, forKey: .pendingClientRequests) ?? []
+        self.pendingDesktopApprovalsCount = try container.decodeIfPresent(Int.self, forKey: .pendingDesktopApprovalsCount) ?? 0
         if let intUnread = try? container.decodeIfPresent(Int.self, forKey: .unreadAttention) {
             self.unreadAttention = intUnread
         } else if let objUnread = try? container.decodeIfPresent(AttentionTotalPayload.self, forKey: .unreadAttention) {
@@ -294,13 +331,14 @@ public struct BootstrapSnapshot: Codable, Sendable, Equatable {
             self.unreadAttention = 0
         }
         self.managersCount = try container.decodeIfPresent(Int.self, forKey: .managersCount) ?? 1
+        self.managers = try container.decodeIfPresent([BootstrapManagerSummary].self, forKey: .managers) ?? []
         self.routingMode = try container.decodeIfPresent(String.self, forKey: .routingMode) ?? "default"
         self.deviceScope = try container.decodeIfPresent(DeviceScope.self, forKey: .deviceScope)
         self.health = try container.decodeIfPresent(ServerHealthSummary.self, forKey: .health)
     }
 
     public var totalInboxCount: Int {
-        pendingGates.count + pendingClientRequests.count + costHoldTasks.count
+        pendingGates.count + pendingClientRequests.count + costHoldTasks.count + pendingDesktopApprovalsCount
     }
 
     public var costHoldTasks: [TaskSummary] {
@@ -357,6 +395,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
     public let totalSteps: Int?
     public let costUsd: Double?
     public let hasCostHold: Bool
+    public let hasPR: Bool?
+    public let changedFilesCount: Int?
     public let createdAt: String?
     public let updatedAt: String?
     public let steps: [TaskStepSummary]
@@ -379,6 +419,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         case costUsd = "cost_usd"
         case cost
         case hasCostHold = "has_cost_hold"
+        case hasPR = "has_pr"
+        case changedFilesCount = "changed_files_count"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case steps
@@ -436,6 +478,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         totalSteps: Int? = nil,
         costUsd: Double? = nil,
         hasCostHold: Bool = false,
+        hasPR: Bool? = nil,
+        changedFilesCount: Int? = nil,
         createdAt: String? = nil,
         updatedAt: String? = nil,
         steps: [TaskStepSummary] = []
@@ -455,6 +499,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         self.totalSteps = totalSteps
         self.costUsd = costUsd
         self.hasCostHold = hasCostHold
+        self.hasPR = hasPR
+        self.changedFilesCount = changedFilesCount
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.steps = steps
@@ -492,6 +538,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         }
         let explicitCostHold = try container.decodeIfPresent(Bool.self, forKey: .hasCostHold)
         self.hasCostHold = (explicitCostHold ?? false) || status == "awaiting_budget" || status == "cost_hold"
+        self.hasPR = try container.decodeIfPresent(Bool.self, forKey: .hasPR)
+        self.changedFilesCount = try container.decodeIfPresent(Int.self, forKey: .changedFilesCount)
         self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
         self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
         self.steps = try container.decodeIfPresent([TaskStepSummary].self, forKey: .steps) ?? []
@@ -514,6 +562,8 @@ public struct TaskSummary: Identifiable, Codable, Sendable, Equatable {
         try container.encodeIfPresent(totalSteps, forKey: .totalSteps)
         try container.encodeIfPresent(costUsd, forKey: .costUsd)
         try container.encode(hasCostHold, forKey: .hasCostHold)
+        try container.encodeIfPresent(hasPR, forKey: .hasPR)
+        try container.encodeIfPresent(changedFilesCount, forKey: .changedFilesCount)
         try container.encodeIfPresent(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
         try container.encode(steps, forKey: .steps)
@@ -1344,6 +1394,7 @@ public struct TaskFileContentResponse: Codable, Sendable, Equatable {
     public let size: Int
     public let truncated: Bool
     public let binary: Bool
+    public let sha256: String?
     public let reason: String?
 
     enum CodingKeys: String, CodingKey {
@@ -1356,6 +1407,7 @@ public struct TaskFileContentResponse: Codable, Sendable, Equatable {
         case size
         case truncated
         case binary
+        case sha256
         case reason
     }
 
@@ -1369,6 +1421,7 @@ public struct TaskFileContentResponse: Codable, Sendable, Equatable {
         size: Int = 0,
         truncated: Bool = false,
         binary: Bool = false,
+        sha256: String? = nil,
         reason: String? = nil
     ) {
         self.taskId = taskId
@@ -1380,7 +1433,74 @@ public struct TaskFileContentResponse: Codable, Sendable, Equatable {
         self.size = size
         self.truncated = truncated
         self.binary = binary
+        self.sha256 = sha256
         self.reason = reason
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try container.decode(String.self, forKey: .taskId)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "ok"
+        self.path = try container.decode(String.self, forKey: .path)
+        self.encoding = try container.decodeIfPresent(String.self, forKey: .encoding)
+        self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.size = try container.decodeIfPresent(Int.self, forKey: .size) ?? 0
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        self.binary = try container.decodeIfPresent(Bool.self, forKey: .binary) ?? false
+        self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
+/// Response from `POST /api/v1/tasks/file_write` after an optimistic-lock file save.
+public struct TaskFileWriteResponse: Codable, Sendable, Equatable {
+    public let path: String
+    public let sha256: String
+    public let bytesWritten: Int
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case sha256
+        case bytesWritten = "bytes_written"
+    }
+
+    public init(path: String, sha256: String, bytesWritten: Int) {
+        self.path = path
+        self.sha256 = sha256
+        self.bytesWritten = bytesWritten
+    }
+}
+
+/// Response from `POST /api/v1/ops/task_instruct` when dispatching line-level diff instructions.
+public struct TaskInstructResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let supplementId: String?
+    public let note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case supplementId = "supplement_id"
+        case note
+    }
+
+    public init(taskId: String, supplementId: String? = nil, note: String? = nil) {
+        self.taskId = taskId
+        self.supplementId = supplementId
+        self.note = note
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.taskId = try container.decode(String.self, forKey: .taskId)
+        if let strId = try? container.decodeIfPresent(String.self, forKey: .supplementId) {
+            self.supplementId = strId
+        } else if let intId = try? container.decodeIfPresent(Int64.self, forKey: .supplementId) {
+            self.supplementId = String(intId)
+        } else {
+            self.supplementId = nil
+        }
+        self.note = try container.decodeIfPresent(String.self, forKey: .note)
     }
 }
 

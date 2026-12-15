@@ -392,3 +392,138 @@ def test_send_event_and_silent_dismiss_headers_with_mock_transport(monkeypatch, 
         assert dbody["looper"]["dismiss_entity_id"] == "g-9"
 
     asyncio.run(run())
+
+
+def test_build_live_activity_payload_and_headers():
+    headers = mobile_push.liveactivity_headers("dev.looper.ios", timestamp=1_700_000_000)
+    assert headers == {
+        "apns-push-type": "liveactivity",
+        "apns-topic": "dev.looper.ios.push-type.liveactivity",
+        "apns-priority": "10",
+        "apns-expiration": "1700003600",
+    }
+    # Passing an already-suffixed topic must not double-append.
+    headers_suffixed = mobile_push.liveactivity_headers(
+        "dev.looper.ios.push-type.liveactivity", timestamp=1_700_000_100
+    )
+    assert headers_suffixed["apns-topic"] == "dev.looper.ios.push-type.liveactivity"
+    assert headers_suffixed["apns-expiration"] == "1700003700"
+
+    with pytest.raises(ValueError, match="topic"):
+        mobile_push.liveactivity_headers("   ", timestamp=1_700_000_000)
+
+    update_payload = mobile_push.build_live_activity_payload(
+        task_id="task-42",
+        task_name="Ship M5\nBuild",
+        step_label="Running Xcode tests",
+        progress=1.4,
+        needs_you=True,
+        event_type="update",
+        timestamp=1_700_000_050,
+    )
+    assert update_payload["aps"]["timestamp"] == 1_700_000_050
+    assert update_payload["aps"]["event"] == "update"
+    assert "dismissal-date" not in update_payload["aps"]
+    state = update_payload["aps"]["content-state"]
+    assert state == {
+        "stepLabel": "Running Xcode tests",
+        "progress": 1.0,
+        "statusText": "Needs You",
+        "needsYou": True,
+        "updatedAt": 1_700_000_050,
+    }
+    assert update_payload["looper"] == {
+        "task_id": "task-42",
+        "task_name": "Ship M5 Build",
+        "event_kind": "live_activity",
+    }
+
+    end_payload = mobile_push.build_live_activity_payload(
+        "task-42",
+        "Ship M5",
+        "Done",
+        -0.5,
+        False,
+        event_type="end",
+        timestamp=1_700_000_200,
+    )
+    assert end_payload["aps"]["event"] == "end"
+    assert end_payload["aps"]["dismissal-date"] == 1_700_000_500
+    assert end_payload["aps"]["content-state"]["progress"] == 0.0
+    assert end_payload["aps"]["content-state"]["statusText"] == "Completed"
+    assert end_payload["aps"]["content-state"]["needsYou"] is False
+
+    with pytest.raises(ValueError, match="event_type"):
+        mobile_push.build_live_activity_payload("t1", "Name", "Step", 0.5, False, event_type="invalid")
+
+
+def test_send_live_activity_update_uses_live_activity_tokens(monkeypatch, tmp_path: Path):
+    import asyncio
+
+    mobile_push.clear_jwt_cache()
+    p8_path = tmp_path / "apns" / "AuthKey.p8"
+    _make_p8(p8_path, mode=0o600)
+
+    cfg = {
+        "enabled": True,
+        "team_id": "TEAM123456",
+        "key_id": "KEY1234567",
+        "bundle_id": "dev.looper.ios",
+        "p8_key_path": "apns/AuthKey.p8",
+        "environment": "production",
+        "events": dict(mobile_push.DEFAULT_EVENTS),
+        "cooldown_seconds": 300,
+    }
+    devices = [
+        {
+            "device_id": "dev-la-1",
+            "push_provider": "apns",
+            "push_token": "tok-alert-1",
+            "live_activity_tokens": {"task-99": "la-tok-999"},
+        },
+        {
+            "device_id": "dev-la-2",
+            "push_provider": "apns_sandbox",
+            "push_token": "tok-alert-2",
+            "live_activity_tokens": {"other-task": "la-tok-other"},
+        },
+    ]
+
+    async def fake_load_config(*, pool=None):
+        return cfg
+
+    async def fake_list_push_targets(*, device_id=None, pool=None):
+        return list(devices)
+
+    monkeypatch.setattr(mobile_push, "load_config", fake_load_config)
+    monkeypatch.setattr(db_mobile, "list_push_targets", fake_list_push_targets)
+
+    captured: list[tuple[str, dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((str(request.url), dict(request.headers), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200)
+
+    res = asyncio.run(
+        mobile_push.send_live_activity_update(
+            "task-99",
+            "Build iOS M5",
+            "Testing Widget",
+            0.75,
+            needs_you=True,
+            event_type="update",
+            timestamp=1_700_000_900,
+            runtime_root=tmp_path,
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert res["attempted"] == 1 and res["sent"] == 1 and res["failed"] == 0
+    assert len(captured) == 1
+    url, hdrs, body = captured[0]
+    assert url == "https://api.push.apple.com/3/device/la-tok-999"
+    assert hdrs["apns-push-type"] == "liveactivity"
+    assert hdrs["apns-topic"] == "dev.looper.ios.push-type.liveactivity"
+    assert body["aps"]["event"] == "update"
+    assert body["aps"]["content-state"]["stepLabel"] == "Testing Widget"
+    assert body["aps"]["content-state"]["progress"] == 0.75
+    assert body["aps"]["content-state"]["needsYou"] is True
