@@ -38,7 +38,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from . import git_jail, git_safe
+from . import git_jail, git_safe, workspace_hooks
 from ..db.tasks import TaskFilter
 from . import step_workspaces as ws
 from .operator_notes import notes_key, notes_view
@@ -447,9 +447,35 @@ def _recover_orphan_links(path: Path, candidate_fields: Sequence[str], sources: 
     ]
 
 
+async def _load_workspace_env(project_id: str | None, *, pool: Any = None) -> dict[str, Any] | None:
+    if not project_id:
+        return None
+    from ..db import workspace_env as db_workspace_env
+
+    try:
+        return await db_workspace_env.get_project_env(str(project_id), pool=pool)
+    except Exception:
+        logger.debug("workspace_env lookup skipped for project %s", project_id, exc_info=True)
+        return None
+
+
+async def _load_task_workspace_env(task_id: str, *, pool: Any = None) -> tuple[str, dict[str, Any] | None]:
+    from ..db import tasks as db_tasks
+
+    try:
+        task_row = await db_tasks.get_task(task_id, pool=pool)
+    except Exception:
+        logger.debug("task lookup skipped during workspace teardown for %s", task_id, exc_info=True)
+        return "", None
+    project_id = str((task_row or {}).get("project_id") or "")
+    if not project_id:
+        return "", None
+    return project_id, await _load_workspace_env(project_id, pool=pool)
+
+
 @git_safe.attributed
 async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequence[str], note: Note,
-                  create_branch: bool = True) -> str:
+                  create_branch: bool = True, workspace_env: Mapping[str, Any] | None = None) -> str:
     """Where the task runs from now on (its ``work_dir``): for a worktree task its worktree, made now the first time
     and again from its branch when its directory was lost. Raises ``TaskWorkspaceError``.
 
@@ -505,6 +531,29 @@ async def prepare(task: Mapping[str, Any], *, runtime_root: Path, links: Sequenc
         worktree = replace(worktree, links=tuple(linked))
         await _save(worktree)
     await asyncio.to_thread(Path(worktree.work_dir).mkdir, parents=True, exist_ok=True)
+    project_id = str(task.get("project_id") or "")
+    env_cfg = workspace_env if workspace_env is not None else await _load_workspace_env(project_id)
+    if env_cfg and bool(env_cfg.get("hooks_enabled")):
+        try:
+            setup_outcome = await workspace_hooks.run_setup(
+                worktree.workspace,
+                worktree.work_dir,
+                db_config=env_cfg,
+                project_id=project_id,
+                task_id=task_id,
+            )
+        except workspace_hooks.WorkspaceHookError as exc:
+            raise TaskWorkspaceError(f"workspace setup hook failed: {exc}") from None
+        if setup_outcome.copy and setup_outcome.copy.copied:
+            await note("phase", f"Workspace hook copied: {', '.join(setup_outcome.copy.copied)}"[:500])
+        if setup_outcome.copy and setup_outcome.copy.skipped:
+            await note("phase", f"Workspace hook skipped missing files: {', '.join(setup_outcome.copy.skipped)}"[:500])
+        if setup_outcome.hook is not None and not setup_outcome.hook.ok:
+            detail = (setup_outcome.hook.stderr or setup_outcome.hook.stdout).strip()[:300]
+            reason = "timed out" if setup_outcome.hook.timed_out else f"exit code {setup_outcome.hook.exit_code}"
+            raise TaskWorkspaceError(
+                f"workspace setup command failed ({reason})" + (f": {detail}" if detail else "")
+            )
     await db_tasks.set_work_dir(task_id, worktree.work_dir)
     started = str(task.get("workspace_base") or "") or ws.short_branch(repo.branch) or "a detached HEAD"
     await note("phase", f"The task works in a worktree of {workspace}: branch {branch}, from {started} at "
@@ -538,7 +587,7 @@ async def _restore(worktree: TaskWorktree) -> None:
 
 @git_safe.attributed
 async def finish(task_id: str, *, completed: bool = False, deleted: bool = False,
-                 pool: Any = None) -> TaskWorktree | None:
+                 pool: Any = None, workspace_env: Mapping[str, Any] | None = None) -> TaskWorktree | None:
     """At the task's end: when it completed or is deleted, commit what it left uncommitted on its branch and remove
     its worktree (the branch stays); a stopped or failed task keeps it. The worktree as it is now, None without one.
     Raises ``TaskWorkspaceError`` when what was left cannot be committed (the worktree then stays)."""
@@ -551,6 +600,30 @@ async def finish(task_id: str, *, completed: bool = False, deleted: bool = False
     if worktree.state is not WorktreeState.ACTIVE or not (completed or deleted):
         return worktree
     path = Path(worktree.path)
+    if await asyncio.to_thread(Path(worktree.work_dir).is_dir):
+        if workspace_env is not None:
+            project_id, env_cfg = str(workspace_env.get("project_id") or ""), workspace_env
+        else:
+            project_id, env_cfg = await _load_task_workspace_env(task_id, pool=pool)
+        if env_cfg and bool(env_cfg.get("hooks_enabled")):
+            try:
+                teardown_res = await workspace_hooks.run_teardown(
+                    worktree.workspace,
+                    worktree.work_dir,
+                    db_config=env_cfg,
+                    project_id=project_id,
+                    task_id=task_id,
+                )
+                if teardown_res is not None and not teardown_res.ok:
+                    logger.warning(
+                        "workspace teardown hook failed for task %s (exit=%s, timed_out=%s): %s",
+                        task_id,
+                        teardown_res.exit_code,
+                        teardown_res.timed_out,
+                        (teardown_res.stderr or teardown_res.stdout).strip()[:300],
+                    )
+            except Exception:
+                logger.warning("workspace teardown hook raised for task %s", task_id, exc_info=True)
     if await asyncio.to_thread(_has_git_and_repo, path, Path(worktree.repo_dir)):
         head = await ws._git(path, "symbolic-ref", "-q", "HEAD", check=False)
         if head.text != f"refs/heads/{worktree.branch}":
