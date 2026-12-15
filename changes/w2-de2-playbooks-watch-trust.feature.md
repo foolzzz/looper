@@ -1,3 +1,0 @@
-### Added
-
-- **Digital Employee Core Engine (migration 2710)**: added on-demand Playbooks with budgeted turn matching and safe built-in role templates (`read_only_investigator`, `pr_review_guardian`), exclusive Manager-owned schedule/webhook trigger bindings, durable `EntityWatch` state machines with 3-strike circuit breakers, human-takeover auto-pause, bot allowlist filtering, and fingerprint-guarded action gates (`409 fingerprint_drifted`), L0-L3 trust graduation policies with high/critical stakes clamping and auto-demotion, bounded zero-tool working-scratchpad Tidy-up/Undo, the `/api/v1/digital_employees/*` API domain, and the Digital Employee Studio panel in Manager settings.

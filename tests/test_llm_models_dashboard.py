@@ -233,7 +233,8 @@ def test_browser_opens_own_dashboard_and_reads_seed(dashboard_page, dashboard_se
     assert response.text() == staged
     expect(dashboard_page).to_have_title(staged.split("<title>", 1)[1].split("</title>", 1)[0])
     assert urlsplit(dashboard_page.url).netloc == urlsplit(dashboard_server.api.base_url).netloc
-    expect(dashboard_page.get_by_role("region", name="Projects").get_by_text(SEED_NAME, exact=True)).to_be_visible()
+    dashboard_page.get_by_role("button", name="Work 工作台").click()
+    expect(dashboard_page.get_by_role("region", name="项目").get_by_text(SEED_NAME, exact=True)).to_be_visible()
 
 
 @pytest.mark.parametrize("failure_at", ["startup", "test"])

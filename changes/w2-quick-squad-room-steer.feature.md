@@ -1,5 +1,0 @@
-### Added
-
-- **Full-role mid-turn `delivery=steer`**: lifted the `DEFAULT_MANAGER_ID` restriction in `looper/agents/mid_turn_input.py`, `operator_chat.send`, and `#work` manager conversation hooks so specialist Managers (`manager-*`) and task roles inherit mid-turn `steer` and `queue` when enabled while preserving default-off behavior.
-- **Quick Squad & 3-field custom Agent launch (`/api/v1/quick_squad/*`, `/api/v1/profiles/list`)**: added backend domain endpoints (`quick_squad.launch`, `quick_squad.presets_list`, `quick_squad.presets_save`, `quick_squad.presets_delete`, and dynamic `profiles.list`) plus a `#work` Quick Squad modal supporting 3-field single custom Agent creation, starter templates, saved custom presets, and RFC 0001 dynamic Agent Profile selection.
-- **`#work` live `AgentRoom` topology and operator directive panel (`/api/v1/tasks/room_post`)**: added a live `AgentRoom` tab and split-pane inspector in `#work` showing active role topology pills (`Planner`, `Worker`, `Reviewer`, custom squad roles), filtered room messages, and an `@role` / `@all` operator directive composer.
