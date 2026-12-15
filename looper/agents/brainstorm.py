@@ -301,7 +301,7 @@ async def _run_model_turn(
 
     cap_usd = max(MIN_RUN_USD, round(float(request.budget_usd), 6))
     root = _default_runtime_root(runtime_root)
-    root.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
     contract_name = "BRAINSTORM_MODERATOR" if request.role_kind == "moderator" else "BRAINSTORM_SEAT"
     child = ChildRun(
         SpawnKind.ADVISOR,
