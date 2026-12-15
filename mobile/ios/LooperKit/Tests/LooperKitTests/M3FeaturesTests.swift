@@ -523,7 +523,13 @@ struct M3FeaturesTests {
         #expect(store.isDirectPromotionTimerRunning == true)
 
         // Wait for >= 3 periodic timer ticks (~15ms each) to promote back to Direct LAN.
-        try await Task.sleep(nanoseconds: 150_000_000)
+        // Poll up to 2.0s so slower hosted CI runners do not flake on a fixed short sleep.
+        for _ in 0..<80 {
+            if !store.isDirectPromotionTimerRunning && store.directPromotionProbeCount >= 3 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
 
         #expect(store.directPromotionProbeCount >= 3)
         #expect(store.lastPromotionDecision == .promoteToDirect)
