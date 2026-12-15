@@ -44,7 +44,7 @@ describe("appearance-store", () => {
 
   it("loads defaults when missing or corrupt and persists both themePreference and locale", () => {
     const filePath = createTempFile();
-    expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "dark" });
+    expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "light" });
 
     saveAppearanceConfig(filePath, { themePreference: "light", locale: "zh" });
     expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "light", locale: "zh" });
@@ -53,6 +53,6 @@ describe("appearance-store", () => {
     expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "system", locale: "en" });
 
     fs.writeFileSync(filePath, JSON.stringify({ themePreference: "invalid", locale: "fr" }), "utf8");
-    expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "dark" });
+    expect(loadAppearanceConfig(filePath)).toEqual({ themePreference: "light" });
   });
 });

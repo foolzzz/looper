@@ -40,17 +40,17 @@ export function loadAppearanceConfig(filePath: string): AppearanceConfig {
     };
     const themePreference = isThemePreference(raw?.themePreference)
       ? raw.themePreference
-      : "dark";
+      : "light";
     const locale = isDesktopLocale(raw?.locale) ? raw.locale : undefined;
     return locale ? { themePreference, locale } : { themePreference };
   } catch {
-    return { themePreference: "dark" };
+    return { themePreference: "light" };
   }
 }
 
 export function saveAppearanceConfig(filePath: string, config: AppearanceConfig): void {
   const payload: AppearanceConfig = {
-    themePreference: isThemePreference(config.themePreference) ? config.themePreference : "dark",
+    themePreference: isThemePreference(config.themePreference) ? config.themePreference : "light",
     ...(isDesktopLocale(config.locale) ? { locale: config.locale } : {}),
   };
   const dir = path.dirname(filePath);

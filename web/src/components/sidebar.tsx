@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import {
-  LayoutDashboard,
-  MessageCircleQuestion,
   Bot,
-  Radio,
   Layers,
-  ListChecks,
-  BrainCircuit,
   ChevronDown,
   Sliders,
   PanelLeftClose,
@@ -17,21 +12,18 @@ import {
   Monitor,
   X,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
-import { intentsSettingsGet } from "@/lib/api-leads";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
-import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
 
 /** "history" is one agent's session, or every run of one role; "projects" is one project;
  * "settings" is one of the Settings pages, from the group at the bottom. */
 export type Page = "dashboard" | "work" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
 
-export const WORK_FAMILY_PAGES = new Set<Page>(["work", "tasks", "ledger", "schedules"]);
+export const WORK_FAMILY_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
 
 export function isWorkFamilyPage(page: Page): boolean {
   return WORK_FAMILY_PAGES.has(page);
@@ -39,10 +31,6 @@ export function isWorkFamilyPage(page: Page): boolean {
 
 const NAV_ITEMS: { page: Page; label: string; icon: React.ElementType }[] = [
   { page: "work", label: "Work 工作台", icon: Layers },
-  { page: "gates", label: "User Gates", icon: MessageCircleQuestion },
-  { page: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { page: "messages", label: "Message stream", icon: Radio },
-  { page: "memory", label: "Memory 记忆", icon: BrainCircuit },
 ];
 
 interface SidebarProps {
@@ -164,21 +152,7 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", onKey);
   }, [hidden, toggleCollapsed]);
 
-  const waitingGates = useWaitingGates();
   const [version, setVersion] = useState<string | null>(null);
-  const [intentsOn, setIntentsOn] = useState(false);
-  useEffect(() => {
-    let live = true;
-    intentsSettingsGet().then(
-      (settings) => { if (live) setIntentsOn(settings.enabled === true); },
-      () => { if (live) setIntentsOn(false); },
-    );
-    return () => { live = false; };
-  }, []);
-  const navItems = [
-    ...NAV_ITEMS,
-    ...(intentsOn ? [{ page: "intents" as const, label: "Intents 意图", icon: ListChecks }] : []),
-  ];
   useEffect(() => {
     let live = true;
     fetchOverview()
@@ -190,10 +164,6 @@ export function Sidebar({
       live = false;
     };
   }, []);
-
-  const cornerBadge = collapsed
-    ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
-    : undefined;
 
   const isNavItemActive = (page: Page) =>
     page === "work" ? isWorkFamilyPage(activePage) : activePage === page;
@@ -279,18 +249,15 @@ export function Sidebar({
         <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
 
         <nav className={cn("shrink-0 space-y-0.5 px-2 py-2.5", collapsed && "lg:px-1.5")}>
-          {navItems.map(({ page, label, icon: Icon }) => {
+          {NAV_ITEMS.map(({ page, label, icon: Icon }) => {
             const active = isNavItemActive(page);
-            const badgeNote = page === "gates" && waitingGates !== null && waitingGates > 0
-              ? `${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`
-              : "";
             return (
               <button
                 key={page}
                 type="button"
                 onClick={() => onNavigate(page)}
                 title={collapsed ? label : undefined}
-                aria-label={collapsed ? (badgeNote ? `${label}, ${badgeNote}` : label) : undefined}
+                aria-label={collapsed ? label : undefined}
                 aria-current={active ? "page" : undefined}
                 className={cn(
                   "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -302,15 +269,6 @@ export function Sidebar({
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{label}</span>
-                {page === "gates" && waitingGates !== null && waitingGates > 0 && (
-                  <Badge
-                    variant="warning"
-                    aria-label={`${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you`}
-                    className={cn("ml-auto tabular-nums", cornerBadge)}
-                  >
-                    {waitingGates > 99 ? "99+" : waitingGates}
-                  </Badge>
-                )}
               </button>
             );
           })}

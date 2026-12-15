@@ -8,6 +8,10 @@ vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
   fetchGates: vi.fn().mockResolvedValue({ counts: { waiting_user: 0 } }),
 }));
+const intentsMock = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/lib/api-leads", () => ({
+  intentsSettingsGet: vi.fn(async () => ({ enabled: intentsMock.enabled, subscriptions: [] })),
+}));
 vi.mock("@/components/sidebar", () => ({ Sidebar: () => null, SIDEBAR_ID: "sidebar" }));
 vi.mock("@/components/claude-check-banner", () => ({ ClaudeCheckBanner: () => null }));
 vi.mock("@/components/drain-banner", () => ({ DrainBanner: () => null }));
@@ -29,7 +33,7 @@ vi.mock("@/pages/ledger", () => ({ LedgerPage: ({ query, onQuery }: {
   query: string; onQuery: (query: string, replace?: boolean) => void;
 }) => <div>账本 {query}<button onClick={() => onQuery("status=done")}>关闭详情</button></div> }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
-vi.mock("@/pages/work", () => ({ WorkPage: ({ sub }: { sub: string }) => <div>Work {sub}</div> }));
+vi.mock("@/pages/work", () => ({ WorkPage: ({ sub }: { sub: string }) => <div data-work-shell="">Work {sub}</div> }));
 vi.mock("@/pages/agent-history", async (original) => ({
   ...await original<typeof import("@/pages/agent-history")>(),
   AgentHistoryPage: ({ sub, query }: { sub: string; query?: string }) => <div>History {sub}|{query ?? ""}</div>,
@@ -122,7 +126,7 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
   try {
     await act(async () => root.render(<App />));
     expect(container.textContent).toContain("账本 status=done&item=L-0012");
-    await act(async () => container.querySelector<HTMLButtonElement>("button:last-child")!.click());
+    await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "关闭详情")!.click());
     expect(window.location.hash).toBe("#ledger?status=done");
     await act(async () => {
       window.location.hash = "todo";
@@ -160,9 +164,10 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
     }
   });
 
-  it("renders Work top tabs for work/tasks/ledger/schedules and hides them on dashboard", async () => {
+  it("renders Work top tabs inside #work in-place without unmounting Work, prevents horizontal overflow, and keeps top-level deep links working", async () => {
     ledgerMock.enabled = true;
     ledgerMock.count = 4;
+    intentsMock.enabled = true;
     const container = document.createElement("div");
     const root = createRoot(container);
     try {
@@ -170,24 +175,109 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
       await act(async () => root.render(<App />));
       const tablist = container.querySelector('[role="tablist"][aria-label="工作台视图"]')!;
       expect(tablist).not.toBeNull();
+      // Mobile horizontal overflow guard on tablist container.
+      expect(tablist.className).toContain("overflow-x-auto");
+      expect(tablist.className).toContain("min-w-0");
+      expect(tablist.className).toContain("max-w-full");
+      const workShell = container.querySelector("[data-work-shell]")!;
+      expect(workShell).not.toBeNull();
+
       const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-      expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual(["会话", "任务", "账本", "定时"]);
+      expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual([
+        "会话", "概览", "任务", "账本", "定时", "消息流", "记忆", "意图",
+      ]);
       expect(tabs[0].getAttribute("aria-selected")).toBe("true");
       expect(tablist.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
 
-      await act(async () => { tabs[1].click(); });
-      expect(window.location.hash).toBe("#tasks");
-      await act(async () => { window.dispatchEvent(new Event("hashchange")); });
+      const clickTab = async (name: string, expectedHash: string) => {
+        const btn = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')].find(
+          (t) => t.textContent?.replace(/\d+$/, "").trim() === name,
+        )!;
+        await act(async () => { btn.click(); });
+        expect(window.location.hash).toBe(expectedHash);
+        expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+        expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain(name);
+      };
+
+      await clickTab("概览", "#work/view/dashboard");
+      await clickTab("任务", "#work/view/tasks");
+      await clickTab("账本", "#work/view/ledger");
+      await clickTab("定时", "#work/view/schedules");
+      await clickTab("消息流", "#work/view/messages");
+      await clickTab("记忆", "#work/view/memory");
+      await clickTab("意图", "#work/view/intents");
+      await clickTab("会话", "#work/manager");
+
+      // Direct top-level deep link #tasks still works independently, and top tabs switch cleanly from it.
+      await act(async () => {
+        window.location.hash = "#tasks?project=p1";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.textContent).toContain("Tasks project=p1");
       expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain("任务");
 
+      const topLevelTabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')];
+      await act(async () => { topLevelTabs[0].click(); });
+      expect(window.location.hash).toBe("#work");
+
+      // Direct #dashboard shows WorkTopTabs with 概览 selected; #settings hides WorkTopTabs.
       await act(async () => {
         window.location.hash = "#dashboard";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"] [role="tab"][aria-selected="true"]')?.textContent).toContain("概览");
+
+      await act(async () => {
+        window.location.hash = "#settings/chat";
         window.dispatchEvent(new Event("hashchange"));
       });
       expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
     } finally {
       ledgerMock.enabled = false;
       ledgerMock.count = null;
+      intentsMock.enabled = false;
+      act(() => root.unmount());
+    }
+  });
+
+  it("routes CommandPalette page and settings selections inside #work when already on Work", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      window.history.replaceState(null, "", "#work/manager");
+      await act(async () => root.render(<App />));
+      const workShell = container.querySelector("[data-work-shell]")!;
+      expect(workShell).not.toBeNull();
+
+      // Open CommandPalette with Cmd+K and pick Tasks.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+      });
+      const dialog = container.querySelector('[role="dialog"]')!;
+      expect(dialog).not.toBeNull();
+      const tasksOption = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.includes("Tasks 任务列表"))!;
+      await act(async () => { tasksOption.click(); });
+      expect(window.location.hash).toBe("#work/view/tasks");
+      expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+
+      // Open CommandPalette again and pick Dashboard -> stays inside #work/view/dashboard.
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+      });
+      const dashOption = [...container.querySelector('[role="dialog"]')!.querySelectorAll("button")].find((b) => b.textContent?.includes("Dashboard 概览"))!;
+      await act(async () => { dashOption.click(); });
+      expect(window.location.hash).toBe("#work/view/dashboard");
+      expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+
+      // Open CommandPalette again and pick a Settings item -> stays inside #work/view/settings/...
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
+      });
+      const settingsOption = [...container.querySelector('[role="dialog"]')!.querySelectorAll("button")].find((b) => b.textContent?.includes("设置 · LLM Providers"))!;
+      await act(async () => { settingsOption.click(); });
+      expect(window.location.hash).toBe("#work/view/settings/providers");
+      expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+    } finally {
       act(() => root.unmount());
     }
   });

@@ -9,8 +9,15 @@ import { FIND_UNAVAILABLE, type WorkTask } from "@/lib/work";
 
 vi.mock("@/lib/use-projects", () => ({ useProjects: vi.fn() }));
 vi.mock("@/components/project-dialog", () => ({
-  ProjectDialog: ({ onClose }: { onClose: () => void }) => (
+  ProjectDialog: ({
+    onClose,
+    onCreated,
+  }: {
+    onClose: () => void;
+    onCreated: (project: { project_id: string; name: string }) => void;
+  }) => (
     <div role="dialog" aria-label="New project">
+      <button type="button" onClick={() => onCreated({ project_id: "p-created", name: "Created" })}>Create</button>
       <button type="button" onClick={onClose}>Close</button>
     </div>
   ),
@@ -53,11 +60,100 @@ const ENDED: Record<string, { items: WorkTask[]; next_cursor: string | null }> =
   c2: { items: [task({ task_id: "e5" })], next_cursor: null },
 };
 
+const PROJECT_TASKS_PAGE_1 = [
+  {
+    task_id: "pt-done",
+    name: "Done older",
+    requirement: "Done older",
+    goal_id: "g-done",
+    status: "completed",
+    group: "completed",
+    phase: "done",
+    planner_id: null,
+    correlation_id: "c-1",
+    created_at: "2026-11-24T03:00:00Z",
+    completed_at: "2026-11-24T04:00:00Z",
+    project_id: "p-beta",
+    project_name: "Beta",
+    work_dir: "/repo/beta",
+    schedule_id: null,
+    schedule_name: null,
+    continues_schedule_session: false,
+  },
+  {
+    task_id: "pt-run",
+    name: "Running feature",
+    requirement: "Running feature",
+    goal_id: "g-run",
+    status: "running",
+    group: "in_progress",
+    phase: "executing",
+    planner_id: null,
+    correlation_id: "c-2",
+    created_at: "2026-11-24T02:00:00Z",
+    completed_at: null,
+    project_id: "p-beta",
+    project_name: "Beta",
+    work_dir: "/repo/beta",
+    schedule_id: null,
+    schedule_name: null,
+    continues_schedule_session: false,
+  },
+  {
+    task_id: "pt-wait",
+    name: "Waiting gate",
+    requirement: "Waiting gate",
+    goal_id: "g-wait",
+    status: "waiting_user",
+    group: "needs_you",
+    phase: "gate",
+    planner_id: null,
+    correlation_id: "c-3",
+    created_at: "2026-11-24T01:00:00Z",
+    completed_at: null,
+    project_id: "p-beta",
+    project_name: "Beta",
+    work_dir: "/repo/beta",
+    schedule_id: null,
+    schedule_name: null,
+    continues_schedule_session: false,
+  },
+];
+
+const PROJECT_TASKS_PAGE_2 = [
+  {
+    task_id: "pt-more",
+    name: "Older task page 2",
+    requirement: "Older task page 2",
+    goal_id: "g-more",
+    status: "completed",
+    group: "completed",
+    phase: "done",
+    planner_id: null,
+    correlation_id: "c-4",
+    created_at: "2026-11-23T12:00:00Z",
+    completed_at: "2026-11-23T13:00:00Z",
+    project_id: "p-beta",
+    project_name: "Beta",
+    work_dir: "/repo/beta",
+    schedule_id: null,
+    schedule_name: null,
+    continues_schedule_session: false,
+  },
+];
+
 let missingList = false;
 let missingSelect = false;
 let openCursor: string | null = null;
 let openItems: WorkTask[] = OPEN;
 let withTotals = true;
+let projectTasksHasMore = false;
+let gateRows: {
+  task: { task_id: string; name: string; status: string; group: string; project_id: string; project_name: string };
+  gate: { step_id: string; step: string; state: string };
+  agenda_open: number;
+  last_message: null;
+}[] = [];
 
 function answer(url: string, method: string, body: Record<string, unknown>): Answer {
   if (method === "GET" && url.includes("/select") && missingSelect) {
@@ -66,6 +162,49 @@ function answer(url: string, method: string, body: Record<string, unknown>): Ans
   if (method === "GET") return { status: 405, body: { status: "error", error: { code: "invalid", message: "use POST" } } };
   if (url.includes("manager_sessions/create")) {
     return { status: 200, body: { status: "ok", result: { session_id: "op-new-session", name: body.name, state: "active" } } };
+  }
+  if (url.includes("gates/list")) {
+    return {
+      status: 200,
+      body: {
+        status: "ok",
+        result: {
+          gates: gateRows,
+          total: gateRows.length,
+          limit: 15,
+          offset: 0,
+          next_cursor: null,
+          has_more: false,
+          counts: { open: gateRows.length, waiting_user: gateRows.length, waiting_planner: 0, closed: 0, all: gateRows.length },
+        },
+      },
+    };
+  }
+  if (url.includes("tasks/done")) {
+    return { status: 200, body: { status: "ok", result: { task_id: body.task_id, status: "completed", changed: true, warning: null } } };
+  }
+  if (url.includes("tasks/delete")) {
+    return { status: 200, body: { status: "ok", result: { deleted: true } } };
+  }
+  if (url.includes("tasks/page")) {
+    if (body.before === "cursor-p2") {
+      return {
+        status: 200,
+        body: { status: "ok", result: { tasks: PROJECT_TASKS_PAGE_2, next_before: null, counts: {}, hidden_scheduled: 0 } },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "ok",
+        result: {
+          tasks: PROJECT_TASKS_PAGE_1,
+          next_before: projectTasksHasMore ? "cursor-p2" : null,
+          counts: {},
+          hidden_scheduled: 0,
+        },
+      },
+    };
   }
   if (url.includes("tasks/work_list")) {
     if (missingList) return { status: 404, body: { status: "error", error: { code: "not_found", message: `no POST ${url}` } } };
@@ -129,6 +268,8 @@ beforeEach(() => {
   openCursor = null;
   openItems = OPEN;
   withTotals = true;
+  projectTasksHasMore = false;
+  gateRows = [];
   handler = answer;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -196,19 +337,75 @@ describe("Work list V3", () => {
     expect(onSelectSession).toHaveBeenCalledWith("manager", "op-new-session");
   });
 
-  it("renders Projects inside Work left pane and portals New project dialog to document.body", async () => {
+  it("renders Projects inside Work left pane, expands project task tree on click, and portals New project dialog to document.body", async () => {
     const onOpenProject = vi.fn();
-    await show({ onOpenProject });
+    const onOpenTask = vi.fn();
+    projectTasksHasMore = true;
+    await show({ onOpenProject, onOpenTask });
     const projectsSection = host.querySelector('section[data-work-section="projects"]')!;
-    const projLink = projectsSection.querySelector<HTMLAnchorElement>('a[href="#projects/p-beta"]')!;
+    const projLink = projectsSection.querySelector<HTMLAnchorElement>('a[href="#work/project/p-beta"]')!;
     expect(projLink.textContent).toContain("Beta");
+    // Tree is lazy: no tasks/page fetch before expanding.
+    expect(calls.some((c) => c.url.includes("tasks/page"))).toBe(false);
+
     await click(projLink);
     expect(onOpenProject).toHaveBeenCalledWith("p-beta");
+    expect(calls.some((c) => c.url.includes("tasks/page") && c.body.project_id === "p-beta")).toBe(true);
 
+    const group = projectsSection.querySelector('[role="group"][aria-label="Beta 的任务"]')!;
+    expect(group).not.toBeNull();
+    // Sorted: needs_you first, then active, then completed.
+    const childLinks = [...group.querySelectorAll<HTMLAnchorElement>("a")];
+    expect(childLinks.map((a) => a.getAttribute("href"))).toEqual([
+      "#work/task/pt-wait",
+      "#work/task/pt-run",
+      "#work/task/pt-done",
+    ]);
+
+    // In-tree Load More fetches next_before page and appends cleanly.
+    await click(button(group, "加载更多"));
+    expect([...group.querySelectorAll<HTMLAnchorElement>("a")].map((a) => a.getAttribute("href"))).toContain("#work/task/pt-more");
+
+    // Clicking a child task opens it in-place inside Work.
+    await click(group.querySelector<HTMLAnchorElement>('a[href="#work/task/pt-run"]')!);
+    expect(onOpenTask).toHaveBeenCalledWith("pt-run");
+
+    // Creating a new project via ProjectDialog expands and opens it inside Work.
     await click(projectsSection.querySelector('button[aria-label="新建项目"]')!);
     const dialog = document.querySelector('[role="dialog"]')!;
     expect(dialog.parentElement).toBe(document.body);
     expect(host.querySelector('[role="dialog"]')).toBeNull();
+    await click(button(dialog, "Create"));
+    expect(onOpenProject).toHaveBeenCalledWith("p-created");
+    expect(JSON.parse(window.localStorage.getItem("looper.work.expandedProjects") ?? "[]")).toContain("p-created");
+  });
+
+  it("toggles project tree independently via chevron, persists in localStorage, and toggles active project on re-click", async () => {
+    const onOpenProject = vi.fn();
+    await show({ onOpenProject });
+    const projectsSection = host.querySelector('section[data-work-section="projects"]')!;
+    const chevron = projectsSection.querySelector<HTMLButtonElement>('button[aria-label="展开项目任务"]')!;
+    expect(chevron.getAttribute("aria-expanded")).toBe("false");
+
+    await click(chevron);
+    expect(onOpenProject).not.toHaveBeenCalled();
+    expect(projectsSection.querySelector('button[aria-label="收起项目任务"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(projectsSection.querySelector('[role="group"][aria-label="Beta 的任务"]')).not.toBeNull();
+    expect(JSON.parse(window.localStorage.getItem("looper.work.expandedProjects") ?? "[]")).toEqual(["p-beta"]);
+
+    // Persisted across remount.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await show({ selection: { kind: "project", projectId: "p-beta", projectSub: "p-beta" }, onOpenProject });
+    const remountedProjects = host.querySelector('section[data-work-section="projects"]')!;
+    expect(remountedProjects.querySelector('[role="group"][aria-label="Beta 的任务"]')).not.toBeNull();
+    const activeLink = remountedProjects.querySelector<HTMLAnchorElement>('a[href="#work/project/p-beta"]')!;
+    expect(activeLink.getAttribute("aria-current")).toBe("page");
+
+    // Clicking the already-active project row toggles collapse while still keeping project navigation.
+    await click(activeLink);
+    expect(remountedProjects.querySelector('[role="group"][aria-label="Beta 的任务"]')).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem("looper.work.expandedProjects") ?? "[]")).toEqual([]);
   });
 
   it("collapses Active section by default when empty, and persists manual toggles in localStorage", async () => {
@@ -251,19 +448,90 @@ describe("Work list V3", () => {
     expect(ended.textContent).not.toContain("加载更多");
   });
 
-  it("sections and rows in Active group", async () => {
+  it("sections and rows in Active group, separating unstarted drafts from active tasks", async () => {
     await show();
+    expect(host.textContent).toContain("前台协同");
+    expect(host.textContent).toContain("后台执行");
     const open = host.querySelector('[aria-label="进行中任务"]')!;
-    expect([...open.querySelectorAll("[data-work-group]")].map((item) => item.getAttribute("data-work-group"))).toEqual(["needs_you", "active", "waiting"]);
+    expect([...open.querySelectorAll("[data-work-group]")].map((item) => item.getAttribute("data-work-group"))).toEqual([
+      "needs_you",
+      "active",
+      "unstarted",
+      "waiting",
+    ]);
     const needsYou = open.querySelector('[data-work-group="needs_you"]')!;
     const active = open.querySelector('[data-work-group="active"]')!;
+    const unstarted = open.querySelector('[data-work-group="unstarted"]')!;
     const waiting = open.querySelector('[data-work-group="waiting"]')!;
     expect([...needsYou.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Alpha wait", "Still running", "Approve spend"]);
-    expect([...active.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Beta new", expect.stringContaining("未命名任务")]);
+    expect([...active.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Beta new"]);
+    expect([...unstarted.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual([expect.stringContaining("未命名任务")]);
+    expect(unstarted.querySelector("button")?.textContent).toContain("未启动草稿 · 1");
     expect(needsYou.querySelector("h2")?.textContent).toBe("等你回复 · 共 4");
     expect(needsYou.querySelector('a[href="#work/task/t-a1"] [data-gate-question]')?.textContent).toBe("Which database?");
-    expect(waiting.querySelector("button")?.textContent).toBe("等待中 · 5");
+    expect(waiting.querySelector("button")?.textContent).toContain("等待中 · 5");
     expect(waiting.querySelector("button")?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("supports 1-click delete for draft tasks, inline confirm delete for non-draft tasks, and archive via tasks/done", async () => {
+    openItems = [
+      task({ task_id: "t-draft", title: "Draft memo", status: "draft", group: "ready" }),
+      task({ task_id: "t-init", title: "Init task", status: "init", group: "ready" }),
+    ];
+    const onOpenManager = vi.fn();
+    await show({ selection: { kind: "task", taskId: "t-draft" }, onOpenManager });
+
+    const unstarted = host.querySelector('[data-work-group="unstarted"]')!;
+    // Action buttons are siblings of <a>, never nested inside <a>.
+    const draftLink = unstarted.querySelector<HTMLAnchorElement>('a[href="#work/task/t-draft"]')!;
+    expect(draftLink.querySelector("button")).toBeNull();
+
+    // 1-click delete for draft task.
+    const delDraftBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="删除任务 Draft memo"]')!;
+    await click(delDraftBtn);
+    expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-draft")).toBe(true);
+    expect(onOpenManager).toHaveBeenCalledWith("manager");
+
+    // Archive button calls /api/v1/tasks/done.
+    const archiveInitBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="归档任务 Init task"]')!;
+    await click(archiveInitBtn);
+    expect(calls.some((c) => c.url.includes("tasks/done") && c.body.task_id === "t-init")).toBe(true);
+
+    // Non-draft delete uses inline confirm (no window.confirm).
+    calls.length = 0;
+    const delInitBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="删除任务 Init task"]')!;
+    await click(delInitBtn);
+    expect(calls.some((c) => c.url.includes("tasks/delete"))).toBe(false);
+    await click(button(unstarted, "确认"));
+    expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-init")).toBe(true);
+  });
+
+  it("renders 待确认门禁 (User Gates) module inside WorkList and opens gates/tasks in-place", async () => {
+    gateRows = [
+      {
+        task: { task_id: "t-g1", name: "Release check", status: "waiting_user", group: "needs_you", project_id: "p-beta", project_name: "Beta" },
+        gate: { step_id: "s-1", step: "confirm-release", state: "open" },
+        agenda_open: 2,
+        last_message: null,
+      },
+    ];
+    const onOpenTask = vi.fn();
+    const onOpenGates = vi.fn();
+    await show({ onOpenTask, onOpenGates });
+
+    const gatesSection = host.querySelector('section[aria-label="User Gates"]')!;
+    expect(gatesSection).not.toBeNull();
+    expect(gatesSection.getAttribute("data-open")).toBe("true");
+    expect(gatesSection.textContent).toContain("待确认门禁");
+    expect(gatesSection.textContent).toContain("Release check");
+
+    const gateLink = gatesSection.querySelector<HTMLAnchorElement>('a[href="#work/task/t-g1"]')!;
+    await click(gateLink);
+    expect(onOpenTask).toHaveBeenCalledWith("t-g1");
+
+    const allGatesBtn = gatesSection.querySelector<HTMLButtonElement>('button[aria-label="查看全部门禁"]')!;
+    await click(allGatesBtn);
+    expect(onOpenGates).toHaveBeenCalledTimes(1);
   });
 
   it("expands waiting when the selected task is in that group", async () => {

@@ -106,9 +106,9 @@ const IS_HEADLESS_MODE = IS_SMOKE_TEST || Boolean(SCREENSHOT_DIR);
 
 type ResolvedTheme = "dark" | "light";
 
-const SHELL_BG_DARK = "#161619";
-const SHELL_BG_LIGHT = "#f3f3f0";
-let themePreference: ThemePreference = "dark";
+const SHELL_BG_DARK = "#151518";
+const SHELL_BG_LIGHT = "#f1f0ec";
+let themePreference: ThemePreference = "light";
 let currentLocale: DesktopLocale = "en";
 let persistedLocale: DesktopLocale | undefined;
 

@@ -79,13 +79,13 @@ export function WorkCollapsibleSection({
       data-open={isOpen ? "true" : "false"}
       className={cn("border-b border-border/60 last:border-b-0", className)}
     >
-      <div className={cn("flex items-center gap-1 px-2 py-1.5", headerClassName)}>
+      <div className={cn("flex items-center gap-1 px-2.5 py-1.5", headerClassName)}>
         <button
           type="button"
           onClick={toggle}
           aria-expanded={isOpen}
           aria-controls={bodyId}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 pointer-coarse:min-h-11 text-left text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 pointer-coarse:min-h-11 text-left text-[11.5px] font-semibold tracking-tight text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           {isOpen ? (
             <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
@@ -94,7 +94,7 @@ export function WorkCollapsibleSection({
           )}
           <span className="truncate">{title}</span>
           {count !== undefined && count !== null && count !== "" && (
-            <span className="shrink-0 tabular-nums text-[11px] font-normal text-muted-foreground/75">
+            <span className="shrink-0 rounded bg-muted/70 px-1.5 py-0 text-[10.5px] font-medium tabular-nums text-muted-foreground">
               {count}
             </span>
           )}

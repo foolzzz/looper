@@ -238,12 +238,12 @@ it("a missing done operation is explicitly unavailable", async () => {
 const ACTIVE = ["assigned", "running", "planning", "executing", "verifying", "stopping", "waiting_user", "awaiting_budget", "waiting", "pending"];
 
 it.each([
-  ["init", ["开始", "完成"]],
-  ["draft", ["开始", "完成"]],
-  ["failed", ["继续后台任务", "完成"]],
-  ["stopped", ["继续后台任务", "完成"]],
-  ["cancelled", ["继续后台任务", "完成"]],
-  ["completed", []],
+  ["init", ["开始", "完成", "删除任务"]],
+  ["draft", ["开始", "完成", "删除任务"]],
+  ["failed", ["继续后台任务", "完成", "删除任务"]],
+  ["stopped", ["继续后台任务", "完成", "删除任务"]],
+  ["cancelled", ["继续后台任务", "完成", "删除任务"]],
+  ["completed", ["删除任务"]],
 ])("%s shows only the ordinary actions that can run", async (status, labels) => {
   await show(task(status));
   expect([...host.querySelectorAll("[data-work-actions] button")].map((el) => el.textContent)).toEqual(labels);
@@ -277,9 +277,28 @@ it.each(["completed", "cancelled", "failed"])("terminal %s has no permanently di
   const buttons = [...host.querySelectorAll("button")];
   expect(buttons.some((el) => el.disabled)).toBe(false);
   if (status === "completed") {
-    expect(buttons.map((el) => el.textContent)).toEqual([]);
+    expect(buttons.map((el) => el.textContent)).toEqual(["删除任务"]);
     expect(host.textContent).not.toContain("未知任务状态，控制暂不可用");
   } else {
-    expect(buttons.map((el) => el.textContent)).toEqual(["继续后台任务", "完成"]);
+    expect(buttons.map((el) => el.textContent)).toEqual(["继续后台任务", "完成", "删除任务"]);
   }
+});
+
+it("deletes a draft task in one click and confirms inline for non-draft terminal tasks", async () => {
+  const onDeleted = vi.fn();
+  await act(async () => root.render(<WorkControls task={task("draft")} onRefresh={refresh} onDeleted={onDeleted} />));
+  await settle();
+  await click("删除任务");
+  expect(writes).toEqual(["/api/v1/tasks/delete"]);
+  expect(onDeleted).toHaveBeenCalledTimes(1);
+
+  writes = [];
+  onDeleted.mockClear();
+  await act(async () => root.render(<WorkControls task={task("completed")} onRefresh={refresh} onDeleted={onDeleted} />));
+  await settle();
+  await click("删除任务");
+  expect(writes).toEqual([]);
+  await click("确认删除");
+  expect(writes).toEqual(["/api/v1/tasks/delete"]);
+  expect(onDeleted).toHaveBeenCalledTimes(1);
 });

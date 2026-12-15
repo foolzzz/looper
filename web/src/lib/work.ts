@@ -86,6 +86,7 @@ const COL_RIGHT = "looper.work.col-right";
 const LEFT_COLLAPSED = "looper.work.leftCollapsed";
 const RIGHT_COLLAPSED = "looper.work.right-collapsed";
 const ATTENTION_COLLAPSED = "looper.work.attention-collapsed";
+const EXPANDED_PROJECTS = "looper.work.expandedProjects";
 
 /** A stored column width in rem. Missing or unreadable values keep the fallback; out-of-range values clamp. */
 export function columnRem(raw: string | null, fallback: number, min: number, max: number): number {
@@ -168,13 +169,13 @@ export function fitWorkColumns(input: FitWorkColumnsInput): { leftRem: number; r
     return px - taken;
   };
   if (input.rightOpen) rightPx = shrinkToMin(rightPx, WORK_RIGHT_COLUMN.min);
-  if (leftOpen) leftPx = shrinkToMin(leftPx, input.rightOpen ? WORK_LEFT_COLUMN.min : 0);
+  if (leftOpen) leftPx = shrinkToMin(leftPx, WORK_LEFT_COLUMN.min);
   if (overflow > 0 && input.rightOpen) {
     const taken = Math.min(overflow, rightPx);
     rightPx -= taken;
     overflow -= taken;
   }
-  if (overflow > 0 && leftOpen) leftPx = Math.max(0, leftPx - overflow);
+  if (overflow > 0 && leftOpen) leftPx = Math.max(WORK_LEFT_COLUMN.min * root, leftPx - overflow);
   return {
     leftRem: leftOpen ? floorTenthRem(leftPx, root) : 0,
     rightRem: input.rightOpen ? floorTenthRem(rightPx, root) : 0,
@@ -268,6 +269,16 @@ export const workStorage = {
   managerSession: (managerId = "manager") => readStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`),
   setManagerSession: (managerId: string, sessionId: string) =>
     writeStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`, sessionId),
+  expandedProjects: (): string[] => {
+    try {
+      const raw = JSON.parse(readStore(localStorage, EXPANDED_PROJECTS) ?? "[]");
+      return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+    } catch {
+      return [];
+    }
+  },
+  setExpandedProjects: (ids: string[]) =>
+    writeStore(localStorage, EXPANDED_PROJECTS, JSON.stringify([...new Set(ids.filter((id) => id.length > 0))])),
 };
 
 function done<T>(value: T | V1PendingConfirmation): T {
@@ -339,6 +350,10 @@ export async function createDraft(projectId: string): Promise<{ task_id: string;
   return done(await callV1<{ task_id: string; project_id: string }>("/api/v1/tasks/create_draft", { project_id: projectId }));
 }
 
+export async function archiveTask(taskId: string): Promise<{ task_id: string; status: string; changed: boolean; warning: string | null }> {
+  return done(await callV1<{ task_id: string; status: string; changed: boolean; warning: string | null }>("/api/v1/tasks/done", { task_id: taskId }));
+}
+
 const WORK_STATUS: Record<string, string> = {
   draft: "草稿", init: "待开始", running: "运行中", assigned: "已分配", planning: "规划中",
   executing: "执行中", verifying: "验证中", stopping: "停止中", waiting: "等待中", pending: "排队中",
@@ -360,9 +375,27 @@ export function formatWhen(iso: string | null): string {
   return date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
+export type WorkEmbeddedViewPage =
+  | "tasks"
+  | "ledger"
+  | "schedules"
+  | "gates"
+  | "history"
+  | "settings"
+  | "dashboard"
+  | "messages"
+  | "memory"
+  | "intents";
+
+const WORK_EMBEDDED_VIEW_PAGES = new Set<WorkEmbeddedViewPage>([
+  "tasks", "ledger", "schedules", "gates", "history", "settings", "dashboard", "messages", "memory", "intents",
+]);
+
 export type WorkSelection =
   | { kind: "manager"; managerId?: string; sessionId?: string }
-  | { kind: "task"; taskId: string; agentId?: string };
+  | { kind: "task"; taskId: string; agentId?: string }
+  | { kind: "project"; projectId: string; projectSub: string }
+  | { kind: "view"; page: WorkEmbeddedViewPage; sub: string; query: string };
 
 export function workManagerSub(managerId = "manager", sessionId?: string): string {
   const id = managerId || "manager";
@@ -379,7 +412,50 @@ export function workTaskSub(taskId: string, agentId?: string): string {
   return `task/${encodeURIComponent(taskId)}`;
 }
 
-/** `#work` is null so the page can restore the stored selection. Any other sub is manager/session or task/agent. */
+export function workProjectSub(projectId: string, tail = ""): string {
+  const cleanTail = tail.replace(/^\/+/, "");
+  return `project/${encodeURIComponent(projectId)}${cleanTail ? `/${cleanTail}` : ""}`;
+}
+
+export function workViewSub(page: WorkEmbeddedViewPage, sub = "", query = ""): string {
+  const cleanSub = sub.replace(/^\/+/, "");
+  const cleanQuery = query.replace(/^\?/, "");
+  const base = `view/${page}${cleanSub ? `/${cleanSub}` : ""}`;
+  if (!cleanQuery) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}${cleanQuery}`;
+}
+
+/** Map an internal hash (#projects/..., #tasks/..., #schedules..., #ledger..., #gates..., #history..., #settings..., #work/...)
+ * into the corresponding `#work/...` sub-path so navigation stays inside Work. Returns null for external or non-Work routes. */
+export function workSubFromHash(hash: string): string | null {
+  if (!hash.startsWith("#")) return null;
+  const raw = hash.replace(/^#\/?/, "");
+  if (!raw) return null;
+  const cut = raw.search(/[/?]/);
+  const pagePart = cut >= 0 ? raw.slice(0, cut) : raw;
+  const rest = cut >= 0 ? raw.slice(cut) : "";
+  const subPart = rest.startsWith("/") ? rest.slice(1) : "";
+
+  if (pagePart === "work") {
+    return subPart || "manager";
+  }
+  if (pagePart === "projects") {
+    const clean = subPart.replace(/^\/+/, "");
+    return clean ? `project/${clean}` : null;
+  }
+  if (pagePart === "tasks") {
+    if (subPart && !subPart.includes("?") && !subPart.includes("/")) {
+      return `task/${subPart}`;
+    }
+    return `view/tasks${rest}`;
+  }
+  if (WORK_EMBEDDED_VIEW_PAGES.has(pagePart as WorkEmbeddedViewPage)) {
+    return `view/${pagePart}${rest}`;
+  }
+  return null;
+}
+
+/** `#work` is null so the page can restore the stored selection. Any other sub is manager/session, task/agent, project or view. */
 export function workSelection(sub: string): WorkSelection | null {
   if (sub === "") return null;
   if (sub === "manager") return { kind: "manager" };
@@ -409,12 +485,33 @@ export function workSelection(sub: string): WorkSelection | null {
     return { kind: "task", taskId: decodeURIComponent(taskAgent[1]), agentId: decodeURIComponent(taskAgent[2]) };
   }
   const match = /^task\/([^/?#]+)$/.exec(sub);
-  return match ? { kind: "task", taskId: decodeURIComponent(match[1]) } : { kind: "manager" };
+  if (match) {
+    return { kind: "task", taskId: decodeURIComponent(match[1]) };
+  }
+  const projectMatch = /^project\/([^/?#]+)(?:\/(.*))?$/.exec(sub);
+  if (projectMatch) {
+    const projectId = decodeURIComponent(projectMatch[1]);
+    const tail = (projectMatch[2] ?? "").replace(/^\/+/, "");
+    const projectSub = `${encodeURIComponent(projectId)}${tail ? `/${tail}` : ""}`;
+    return { kind: "project", projectId, projectSub };
+  }
+  const viewMatch = /^view\/([^/?#]+)(.*)$/.exec(sub);
+  if (viewMatch && WORK_EMBEDDED_VIEW_PAGES.has(viewMatch[1] as WorkEmbeddedViewPage)) {
+    const page = viewMatch[1] as WorkEmbeddedViewPage;
+    const rest = viewMatch[2] ?? "";
+    const qIndex = rest.indexOf("?");
+    const pathPart = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
+    const query = qIndex >= 0 ? rest.slice(qIndex + 1) : "";
+    const innerSub = pathPart.startsWith("/") ? pathPart.slice(1) : pathPart;
+    return { kind: "view", page, sub: innerSub, query };
+  }
+  return { kind: "manager" };
 }
 
 /** Open-list bucket. Ended rows stay in the ended section and are not passed here. */
-export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" {
+export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" | "unstarted" {
   if (task.needs_you || task.waiting_gates > 0 || task.status === "awaiting_budget") return "needs_you";
+  if (isUnstartedTask(task.status)) return "unstarted";
   if (task.status === "waiting" || task.status === "pending") return "waiting";
   return "active";
 }

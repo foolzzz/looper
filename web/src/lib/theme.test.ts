@@ -15,14 +15,24 @@ afterEach(() => {
 });
 
 describe("theme preference", () => {
-  it("defaults to dark and persists explicit light/dark choices to documentElement", () => {
-    expect(getStoredThemePreference()).toBe("dark");
-    expect(applyThemePreference("light")).toBe("light");
-    expect(document.documentElement.dataset.theme).toBe("light");
-    expect(getStoredThemePreference()).toBe("light");
+  it("defaults to light and persists explicit dark/light choices to documentElement and theme-color", () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("name", "theme-color");
+    document.head.appendChild(meta);
+    try {
+      expect(getStoredThemePreference()).toBe("light");
+      expect(applyThemePreference("light")).toBe("light");
+      expect(document.documentElement.dataset.theme).toBe("light");
+      expect(meta.getAttribute("content")).toBe("#f1f0ec");
+      expect(getStoredThemePreference()).toBe("light");
 
-    expect(applyThemePreference("dark")).toBe("dark");
-    expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(applyThemePreference("dark")).toBe("dark");
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(meta.getAttribute("content")).toBe("#151518");
+      expect(getStoredThemePreference()).toBe("dark");
+    } finally {
+      meta.remove();
+    }
   });
 
   it("resolves system theme via matchMedia and notifies Looper Desktop bridge", () => {
