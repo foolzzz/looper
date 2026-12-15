@@ -1157,7 +1157,8 @@ describe("subscription schedules", () => {
       body: JSON.stringify({ output_kind: "triage" }),
     }));
     expect(container.querySelector<HTMLInputElement>('[id$="-name"]')!.value).toBe("事件分流");
-    expect(container.textContent).toContain("结果仅存储，暂不发送");
+    expect(container.textContent).toContain("全局事件分流开关（event_triage）");
+    expect(container.querySelector('button[role="switch"][aria-label="全局事件分流开关"]')?.getAttribute("aria-checked")).toBe("true");
     expect(container.textContent).toContain("固定范围：私聊、@你的消息、你自己发的消息和已登记的告警机器人");
     expect(container.textContent).toContain("按最旧消息优先读取，读不完的下一次继续");
     expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
@@ -1172,6 +1173,50 @@ describe("subscription schedules", () => {
     } });
     expect(writes[0]).not.toHaveProperty("notify_target");
     expect((writes[0] as { subscription: object }).subscription).not.toHaveProperty("include_chats");
+  });
+
+  it("toggles event_triage setting inline from the triage subscription form", async () => {
+    let triageOn = true;
+    const triageWrites: Record<string, unknown>[] = [];
+    const fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      let result: unknown;
+      if (url === "/api/v1/schedule_admin/project_list") result = { schedules: [], limits: {
+        default_timezone: "UTC", name_max_chars: 80, requirement_max_chars: 10000, run_timeout_default_seconds: 60,
+        run_timeout_max_seconds: 2592000, roles: ["planner"], gate_command_max_chars: 2000, gate_timeout_default_seconds: 30,
+        gate_timeout_max_seconds: 300, max_parallel_runs_limit: 10, concurrency_max: 100, notify_targets: [],
+      } };
+      else if (url === "/api/v1/triage_settings/get") result = { enabled: triageOn, max_turns_per_day: 12 };
+      else if (url === "/api/v1/triage_settings/update") {
+        const body = JSON.parse(String(init?.body));
+        triageWrites.push(body);
+        triageOn = Boolean(body.enabled);
+        result = { enabled: triageOn, max_turns_per_day: 12 };
+      }
+      else if (url === "/api/v1/managers/list") result = { managers: [{ id: "manager", enabled: true }], max_enabled: 8 };
+      else if (url === "/api/v1/registry/view") result = { providers: [], profiles: [] };
+      else if (url === "/api/v1/schedule_admin/subscription_preset") result = { fields: {
+        kind: "subscription", name: "事件分流", cron: "*/10 * * * *", timezone: "UTC", requirement: "Classify",
+        run_budget_usd: 0.3, daily_budget_usd: 3, notify: "failures", subscription: {
+          source_id: "synthetic-stream", chat_kinds: ["p2p", "group", "topic"], sender_kinds: ["user", "app"],
+          include_history: false, max_age_minutes: 10080, max_events: 500, text_max_chars: 500,
+          quiet_word: "NONE", output_header: "", output_kind: "triage",
+        },
+      } };
+      else if (url === "/api/v1/schedule_admin/preview") result = { valid: true, next: [], description: "Every ten minutes" };
+      else throw new Error(`Unexpected request: ${url}`);
+      return Response.json({ status: "ok", result });
+    });
+    vi.stubGlobal("fetch", fetch);
+    await act(async () => root.render(<ProjectSchedulesSection project={{ project_id: "project", name: "Example" } as Project} linked="" onLink={() => {}} />));
+    const button = (text: string) => [...container.querySelectorAll("button")].find((item) => item.textContent === text)!;
+    await act(async () => button("New schedule").click());
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="radio"][value="subscription"]')!.click());
+    await act(async () => button("事件分流").click());
+    const toggle = container.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="全局事件分流开关"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    await act(async () => toggle.click());
+    expect(triageWrites).toEqual([{ enabled: false }]);
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
   });
 
   it("confirms a triage run without a push target and shows the server's scope, estimated cost and storage notice", async () => {
