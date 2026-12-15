@@ -15,9 +15,11 @@ from datetime import datetime, timedelta, timezone
 from ...db import channel_configs, schedules, system_settings
 from . import down_alert_settings
 from .bots import BOT_TYPES
+from .reliable_alerts import ReliableAlertQueue
 
 logger = logging.getLogger(__name__)
 STATE_KEY = "channels.down_state:"
+NOTIFY_TIMEOUT_SECONDS: float = 20
 
 
 @dataclass
@@ -45,6 +47,18 @@ class Monitor:
         self.registry = registry
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = asyncio.Lock()
+        self._alert_queue = ReliableAlertQueue(self._send_notify, clock=self.clock)
+
+    async def _send_notify(self, channel_id: str, chat_id: str, text: str) -> tuple[bool, str | None]:
+        try:
+            async with asyncio.timeout(NOTIFY_TIMEOUT_SECONDS):
+                sent, error = await self.registry.notify(channel_id, chat_id, text)
+        except Exception:
+            logger.warning('channel outage notice via %s failed', channel_id, exc_info=True)
+            raise
+        if not sent:
+            logger.warning('channel outage notice via %s failed: %s', channel_id, error)
+        return sent, error
 
     async def tick(self) -> None:
         # A single owner also serializes a manual check with the periodic pass.
@@ -131,14 +145,22 @@ class Monitor:
             text = (f'告警：渠道 {channel} 已持续不可用超过 {down_alert_settings.minutes()} 分钟。'
                     '请在 Dashboard 顶部查看故障并检查渠道配置或连接。' if change == 'down'
                     else f'恢复：渠道 {channel} 已恢复运行和投递。')
+            alert_kind = 'alert' if change == 'down' else 'recovery'
+            episode_stamp = (states[channel].since or now).isoformat() if change == 'down' else now.isoformat()
             for row in rows:
                 target = row['channel_id']
                 operator = (row.get('config') or {}).get('operator_sender_id')
                 if target == channel or target in down or not operator:
                     continue
-                try:
-                    sent, error = await asyncio.wait_for(self.registry.notify(target, operator, text), 20)
-                    if not sent:
-                        logger.warning('channel %s %s notice via %s failed: %s', channel, change, target, error)
-                except Exception:
-                    logger.warning('channel %s %s notice via %s failed', channel, change, target, exc_info=True)
+                dedupe_key = f'channel_down:{channel}:{target}:{operator}:{alert_kind}:{episode_stamp}'
+                await self._alert_queue.deliver(
+                    source_kind='channel_down',
+                    source_id=channel,
+                    alert_kind=alert_kind,
+                    dedupe_key=dedupe_key,
+                    channel_id=target,
+                    chat_id=operator,
+                    message_text=text,
+                )
+
+        await self._alert_queue.drain(source_kind='channel_down')

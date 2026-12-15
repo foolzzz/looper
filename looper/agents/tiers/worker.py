@@ -62,7 +62,7 @@ from ..agent_settings import AgentSettings, AgentType, Launch, Layer, fallback_s
 from ..bus import MessageBus
 from ..claude_cli import ClaudeRunRecorder, RecordNotResumable, TurnBlocked, budget_error, ended_by, prompt_block
 from .. import account_pool
-from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, outbound_hook, proc_tree, reported_files, vault
+from .. import admission, attempts, cost_guard, cost_dispatch, failures, host_admission, no_progress, outbound_hook, proc_tree, reported_files, vault
 from .. import git_jail, git_safe, ref_links
 from ...db import tasks as db_tasks
 from ...db import memory_lesson_injection as db_lesson_injection
@@ -155,6 +155,14 @@ class _ProcessStormError(RuntimeError):
         super().__init__(
             f"process_storm: worker process pid={pid} spawned {count} descendants (limit {limit})"
         )
+
+
+class _NoProgressLoopError(RuntimeError):
+    """Raised when a Worker enters a deterministic no-progress tool loop."""
+
+    def __init__(self, tripped: no_progress.NoProgressTripped) -> None:
+        self.tripped = tripped
+        super().__init__(f"no_progress_loop: {tripped.summary}")
 
 
 _SESSION_RESUME_ERROR_RE = re.compile(
@@ -758,6 +766,8 @@ class WorkerConfig:
     sandbox: str = "workspace-write"
     max_descendants: int | None = PROCESS_STORM_MAX_DESCENDANTS
     storm_check_interval: float = PROCESS_STORM_CHECK_INTERVAL_SEC
+    no_progress_max_identical_calls: int | None = no_progress.DEFAULT_MAX_IDENTICAL_CALLS
+    no_progress_max_identical_errors: int | None = no_progress.DEFAULT_MAX_IDENTICAL_ERRORS
 
 
 # Seconds between deliveries that carry no message for the member.
@@ -3223,7 +3233,11 @@ class WorkerPool:
                     await attempts.worker_finished(ctx.attempt_id, ctx.outcome, ctx.run_failure)
                 if ctx.verification_writes is not None:
                     ctx.verification_writes.close()
-            if timeout is None and result.get("failure") in ("verification_changed_code", "verification_unavailable"):
+            if timeout is None and result.get("failure") in (
+                "verification_changed_code",
+                "verification_unavailable",
+                "no_progress_loop",
+            ):
                 break
             if timeout is None and ctx.rework_resume_failed and not rework_resume_fallback:
                 rework_resume_fallback = True
@@ -3722,6 +3736,18 @@ class WorkerPool:
             and self._config.storm_check_interval > 0
             else None
         )
+        no_progress_detector = (
+            no_progress.NoProgressDetector(
+                max_identical_calls=self._config.no_progress_max_identical_calls,
+                max_identical_errors=self._config.no_progress_max_identical_errors,
+            )
+            if self._config.no_progress_max_identical_calls
+            and self._config.no_progress_max_identical_calls > 0
+            and self._config.no_progress_max_identical_errors
+            and self._config.no_progress_max_identical_errors > 0
+            else None
+        )
+        tool_names_by_id: dict[str, str] = {}
 
         def _end_input() -> None:
             # Without this Claude would wait on stdin for another user turn.
@@ -3877,6 +3903,9 @@ class WorkerPool:
                         if block_type == "tool_use":
                             tool_name = block.get("name", "unknown")
                             tool_input = block.get("input", {})
+                            tool_use_id = block.get("id")
+                            if isinstance(tool_use_id, str) and tool_use_id:
+                                tool_names_by_id[tool_use_id] = tool_name
                             summary = runtime.tool_summary(tool_name, tool_input)
                             if parent_task_id and not replaying:
                                 try:
@@ -3888,6 +3917,12 @@ class WorkerPool:
                                     )
                                 except Exception:
                                     logger.debug("failed to insert tool_use activity", exc_info=True)
+                            if no_progress_detector is not None:
+                                tripped = no_progress_detector.observe_tool_call(tool_name, tool_input)
+                                if tripped is not None and not replaying:
+                                    logger.warning("worker %s: no_progress_loop tripped on tool_use (%s)",
+                                                   worker_id, tripped.summary)
+                                    raise _NoProgressLoopError(tripped)
                         elif block_type == "text":
                             text = block.get("text", "")
                             if text:
@@ -3903,23 +3938,43 @@ class WorkerPool:
                                     except Exception:
                                         logger.debug("failed to insert text activity", exc_info=True)
 
-                elif event_type == "user" and (reminders := self._reminders.get(worker_id)) is not None:
-                    if reminders.receipt is not RoomPush.RUNNER and event.get("isReplay") is True \
-                            and event.get("uuid") in reminders.uuids:
-                        if (through := uuid_through(event.get("uuid"))) is not None:
-                            if reminders.receipt is RoomPush.STEER:
-                                if (entry := reminders.steered.get(through)) is not None:
-                                    entry.observed = True
-                                await self._confirm_room_prefix(worker_id, reminders)
-                            else:
-                                await self._confirm_delivery(worker_id, reminders, through)
+                elif event_type == "user":
                     content = (event.get("message") or {}).get("content")
-                    done = sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_result") \
-                        if isinstance(content, list) else 0
-                    reminders.tools_running = max(0, reminders.tools_running - done)
-                    if done and not reminders.tools_running and reminders.receipt is RoomPush.STEER:
-                        for entry in reminders.steered.values():
-                            self._room_item_fallback(worker_id, reminders, entry)
+                    if no_progress_detector is not None and isinstance(content, list):
+                        for block in content:
+                            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                                continue
+                            tool_use_id = block.get("tool_use_id")
+                            tool_name = (
+                                tool_names_by_id.pop(tool_use_id, "")
+                                if isinstance(tool_use_id, str) and tool_use_id
+                                else ""
+                            ) or str(block.get("name") or "")
+                            tripped = no_progress_detector.observe_tool_result(
+                                tool_name,
+                                bool(block.get("is_error")),
+                                no_progress.extract_tool_result_text(block.get("content")),
+                            )
+                            if tripped is not None and not replaying:
+                                logger.warning("worker %s: no_progress_loop tripped on tool_result (%s)",
+                                               worker_id, tripped.summary)
+                                raise _NoProgressLoopError(tripped)
+                    if (reminders := self._reminders.get(worker_id)) is not None:
+                        if reminders.receipt is not RoomPush.RUNNER and event.get("isReplay") is True \
+                                and event.get("uuid") in reminders.uuids:
+                            if (through := uuid_through(event.get("uuid"))) is not None:
+                                if reminders.receipt is RoomPush.STEER:
+                                    if (entry := reminders.steered.get(through)) is not None:
+                                        entry.observed = True
+                                    await self._confirm_room_prefix(worker_id, reminders)
+                                else:
+                                    await self._confirm_delivery(worker_id, reminders, through)
+                        done = sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_result") \
+                            if isinstance(content, list) else 0
+                        reminders.tools_running = max(0, reminders.tools_running - done)
+                        if done and not reminders.tools_running and reminders.receipt is RoomPush.STEER:
+                            for entry in reminders.steered.values():
+                                self._room_item_fallback(worker_id, reminders, entry)
 
                 elif event_type == "result":
                     # Background work (an agent team's teammates) can end in turns of Claude's own after this
@@ -4199,6 +4254,20 @@ class WorkerPool:
                                          metadata=storm_meta, category=db_activity.ActivityCategory.PROGRESS)
                 failed = _verify_failed(error) if is_verify else _work_failed(error, failure="process_storm")
                 return {**failed, "failure": "process_storm", "process_storm": storm_meta}
+            if isinstance(exc, _NoProgressLoopError):
+                ctx.fallback_reason = None
+                ctx.rework_resume_failed = False
+                error = str(exc)
+                no_progress_meta = exc.tripped.to_metadata()
+                await recorder.annotate({"no_progress": no_progress_meta})
+                await recorder.finish(output_text=None, result_event=result_event, error=error,
+                                      outcome=RunOutcome.RUN_FAILED.value, status=ended_by(exc))
+                if parent_task_id:
+                    await self._activity(parent_task_id, worker_id, "error", error[:500],
+                                         metadata={"no_progress": no_progress_meta},
+                                         category=db_activity.ActivityCategory.PROGRESS)
+                failed = _verify_failed(error) if is_verify else _work_failed(error, failure="no_progress_loop")
+                return {**failed, "failure": "no_progress_loop", "no_progress": no_progress_meta}
             if isinstance(exc, TurnBlocked):
                 error = str(exc)
                 await recorder.finish(output_text=None, result_event=result_event, error=error,
