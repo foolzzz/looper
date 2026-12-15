@@ -1,0 +1,5 @@
+### Added
+
+- **Desktop native macOS window management and menu bar**: persist and clamp main window bounds across display configurations, add tear-off multi-window pop-out (`window.looperDesktop.popOutWindow` and `Cmd+Shift+N`) sharing server auth and TLS pinning, and install a standard macOS application menu (`Looper`, `Edit`, `View`, `Window`).
+- **Actionable Menu Bar Tray and presence-aware quiet notifications**: show an amber attention badge when items need the operator, list top pending user gates with direct `Approve` / `Open in Looper` actions, running task count, and server switcher in the Tray menu, and suppress OS notification popups when a focused Looper window is already viewing the matching `#work`, `#gates`, or `#tasks/<id>` route.
+- **Upgraded `Option+Space` Quick Ask floating command bar**: support selecting default Manager, specialist Managers, or active task Planners, pasting clipboard images or dragging local files as attachment chips, previewing the target's recent 3 messages, acting on the top pending gate inline (`Open` / `Approve` / `Quick Reply`), and launching direct tasks via `Cmd+Shift+Enter`.

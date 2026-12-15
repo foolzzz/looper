@@ -429,6 +429,16 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.files_list", "tasks.file_read", "tasks.ports_list",
         # Workbench Git & PR / CI closed-loop panel: operator-only local git and gh operations; no Manager tool.
         "tasks.git_status", "tasks.git_commit_push", "tasks.pr_status", "tasks.pr_create",
+        # Digital Employee core engine (Playbooks, triggers, EntityWatch, L0-L3 trust, scratchpad): operator-only.
+        "digital_employees.apply_role_template", "digital_employees.playbooks_delete",
+        "digital_employees.playbooks_list", "digital_employees.playbooks_match",
+        "digital_employees.playbooks_upsert", "digital_employees.role_templates_list",
+        "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
+        "digital_employees.triggers_bind", "digital_employees.triggers_list",
+        "digital_employees.triggers_unbind", "digital_employees.trust_list",
+        "digital_employees.trust_record_outcome", "digital_employees.trust_set",
+        "digital_employees.watches_list", "digital_employees.watches_transition",
+        "digital_employees.watches_upsert", "digital_employees.watches_verify_fingerprint",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
         "quick_squad.presets_delete", "tasks.room_post"}

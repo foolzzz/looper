@@ -1,4 +1,52 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
+
+export interface ShellGatePreview {
+  taskId: string;
+  taskName: string;
+  step: string;
+  topic: string;
+  question: string | null;
+  options: string[];
+  openedAt: string | null;
+  agendaItemId: string | null;
+  quickApproveOption: string | null;
+}
+
+export interface QuickAskTarget {
+  kind: "manager" | "planner";
+  id: string;
+  taskId?: string;
+  name: string;
+  status?: string;
+  requirement?: string;
+  canSend: boolean;
+}
+
+export interface QuickAskTargetRef {
+  kind: "manager" | "planner" | "task";
+  id?: string;
+  taskId?: string;
+}
+
+export interface QuickAskMessagePreview {
+  messageId: string;
+  role: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface QuickAskAttachmentInput {
+  filename: string;
+  content_base64: string;
+}
+
+export interface QuickAskSendInput {
+  text: string;
+  target?: QuickAskTargetRef;
+  sessionId?: string | null;
+  attachments?: QuickAskAttachmentInput[];
+  openMainAfter?: boolean;
+}
 
 export interface ShellStatePayload {
   resolvedTheme: "dark" | "light";
@@ -32,6 +80,9 @@ export interface ShellStatePayload {
     }>;
     error?: string;
   };
+  needsYouCount: number;
+  waitingUserGates: ShellGatePreview[];
+  waitingUserGatesTotal: number;
 }
 
 contextBridge.exposeInMainWorld("looperShell", {
@@ -42,6 +93,8 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:open-service-menu", x, y),
   openPairDialog: (): Promise<void> => ipcRenderer.invoke("looper-shell:open-pair-dialog"),
   openQuickAsk: (): Promise<void> => ipcRenderer.invoke("looper-shell:open-quick-ask"),
+  openMainRoute: (hash?: string): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:open-main-route", hash ?? ""),
   reloadWorkspace: (): Promise<void> => ipcRenderer.invoke("looper-shell:reload-workspace"),
   retryLocalAttach: (): Promise<void> => ipcRenderer.invoke("looper-shell:retry-local-attach"),
   startLocalService: (): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
@@ -55,11 +108,51 @@ contextBridge.exposeInMainWorld("looperShell", {
     certSha256?: string;
   }): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("looper-shell:add-manual-server", input),
+  getQuickAskTargets: (): Promise<{ ok: boolean; targets: QuickAskTarget[]; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-targets"),
+  getQuickAskMessages: (
+    target: QuickAskTargetRef,
+  ): Promise<{ ok: boolean; sessionId: string | null; messages: QuickAskMessagePreview[]; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-messages", target),
+  getQuickAskPendingGates: (): Promise<{
+    ok: boolean;
+    gates: ShellGatePreview[];
+    total: number;
+    error?: string;
+  }> => ipcRenderer.invoke("looper-shell:quick-ask-gates"),
   submitQuickAsk: (
-    text: string,
-    openMainAfter: boolean,
-  ): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke("looper-shell:quick-ask-send", text, openMainAfter),
+    input: QuickAskSendInput | string,
+    openMainAfter?: boolean,
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalized: QuickAskSendInput =
+      typeof input === "string"
+        ? { text: input, openMainAfter: Boolean(openMainAfter) }
+        : input;
+    return ipcRenderer.invoke("looper-shell:quick-ask-send", normalized);
+  },
+  createDirectTask: (input: {
+    requirement: string;
+    projectId?: string | null;
+    openMainAfter?: boolean;
+  }): Promise<{ ok: boolean; taskId?: string; projectId?: string; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-create-task", input),
+  replyQuickAskGate: (input: {
+    taskId: string;
+    step: string;
+    text: string;
+    agendaItemId?: string | null;
+    option?: string | null;
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-gate-reply", input),
+  resizeQuickAsk: (height: number): Promise<void> =>
+    ipcRenderer.invoke("looper-shell:quick-ask-resize", height),
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file) || "";
+    } catch {
+      return "";
+    }
+  },
   closeQuickAsk: (): Promise<void> => ipcRenderer.invoke("looper-shell:close-quick-ask"),
   closePairDialog: (): Promise<void> => ipcRenderer.invoke("looper-shell:close-pair-dialog"),
   onStateChanged: (callback: (payload: ShellStatePayload) => void): (() => void) => {
@@ -68,5 +161,10 @@ contextBridge.exposeInMainWorld("looperShell", {
     };
     ipcRenderer.on("looper-shell:state", listener);
     return () => ipcRenderer.removeListener("looper-shell:state", listener);
+  },
+  onQuickAskShown: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on("looper-shell:quick-ask-shown", listener);
+    return () => ipcRenderer.removeListener("looper-shell:quick-ask-shown", listener);
   },
 });

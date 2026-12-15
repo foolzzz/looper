@@ -80,6 +80,17 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "tasks.git_commit_push",
     "tasks.pr_create",
     "tasks.room_post",
+    "digital_employees.playbooks_upsert",
+    "digital_employees.playbooks_delete",
+    "digital_employees.triggers_bind",
+    "digital_employees.triggers_unbind",
+    "digital_employees.watches_upsert",
+    "digital_employees.watches_transition",
+    "digital_employees.trust_set",
+    "digital_employees.trust_record_outcome",
+    "digital_employees.apply_role_template",
+    "digital_employees.scratchpad_tidy",
+    "digital_employees.scratchpad_undo",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

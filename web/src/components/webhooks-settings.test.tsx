@@ -15,7 +15,7 @@ import {
   type WebhookDefinition,
   type WebhookDelivery,
 } from "@/lib/api-webhooks";
-import { fetchAttention } from "@/lib/api-attention";
+import { attentionSettingsGet, fetchAttention } from "@/lib/api-attention";
 import { SETTINGS_PAGES, isSettingsPage } from "@/lib/settings-pages";
 
 vi.mock("@/lib/api-webhooks", async (original) => ({
@@ -31,6 +31,7 @@ vi.mock("@/lib/api-webhooks", async (original) => ({
 
 vi.mock("@/lib/api-attention", async (original) => ({
   ...await original<typeof import("@/lib/api-attention")>(),
+  attentionSettingsGet: vi.fn(),
   fetchAttention: vi.fn(),
 }));
 
@@ -171,7 +172,17 @@ describe("WebhooksSettingsSection", () => {
 });
 
 describe("GlobalAttentionPill", () => {
+  it("skips attention summary when attention is disabled", async () => {
+    vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: false });
+    await act(async () => {
+      root.render(<GlobalAttentionPill onJumpWork={vi.fn()} />);
+    });
+    expect(fetchAttention).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-global-attention-pill]")).toBeNull();
+  });
+
   it("renders nothing when attention count is 0", async () => {
+    vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: true });
     vi.mocked(fetchAttention).mockResolvedValue({
       read_at: "2026-12-15T00:00:00Z",
       total: 0,
@@ -184,6 +195,7 @@ describe("GlobalAttentionPill", () => {
   });
 
   it("renders a compact badge when total > 0 and jumps to #work on click", async () => {
+    vi.mocked(attentionSettingsGet).mockResolvedValue({ enabled: true });
     vi.mocked(fetchAttention).mockResolvedValue({
       read_at: "2026-12-15T00:00:00Z",
       total: 5,
