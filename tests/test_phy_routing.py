@@ -232,6 +232,19 @@ def test_the_run_that_is_routing_does_not_reserve_against_itself() -> None:
     assert set(_runners(_decide(pod_cap=8, fetch=Pool([], runs=three), own_run="8")[0])) == {HOSTED}
 
 
+def test_concurrent_runs_under_cap_six_give_lowest_run_id_the_pool_instead_of_starving_all() -> None:
+    """When k PRs route simultaneously on an idle pool (cap=6, per_run=4), the earliest run_id takes the pool."""
+    burst = {101: [_route_job("in_progress")], 102: [_route_job("in_progress")], 103: [_route_job("queued")]}
+    m1, _ = _decide(fetch=Pool([], runs=burst), own_run="101")
+    m2, _ = _decide(fetch=Pool([], runs=burst), own_run="102")
+    m3, _ = _decide(fetch=Pool([], runs=burst), own_run="103")
+    assert _runners(m1) == [PHY] * route.PER_RUN
+    assert _runners(m2) == [HOSTED] * 8
+    assert _runners(m3) == [HOSTED] * 8
+    committed = sum(_runners(m).count(PHY) for m in (m1, m2, m3))
+    assert committed == route.PER_RUN <= route.POD_CAP
+
+
 def test_the_pool_never_gets_more_pods_than_the_cap_across_back_to_back_routes() -> None:
     """Simulate k runs routing one after another with no shard created yet: committed pods <= POD_CAP."""
     runs: dict[int, list[dict]] = {}

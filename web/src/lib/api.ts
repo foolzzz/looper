@@ -6496,7 +6496,14 @@ export interface TaskFileReadResponse {
   size: number;
   truncated: boolean;
   binary: boolean;
+  sha256?: string | null;
   reason: "workspace_missing" | "not_found" | "not_a_file" | "io_error" | null;
+}
+
+export interface TaskFileWriteResponse {
+  path: string;
+  sha256: string;
+  bytes_written: number;
 }
 
 export interface TaskLocalPort {
@@ -6535,6 +6542,27 @@ export async function fetchTaskFileRead(
   const body: Record<string, unknown> = { task_id: taskId, path };
   if (typeof maxBytes === "number") body.max_bytes = maxBytes;
   const result = await callV1<TaskFileReadResponse>("/api/v1/tasks/file_read", body, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function writeTaskFile(
+  taskId: string,
+  path: string,
+  content: string,
+  expectedSha256: string,
+  signal?: AbortSignal,
+): Promise<TaskFileWriteResponse> {
+  const result = await callV1<TaskFileWriteResponse>(
+    "/api/v1/tasks/file_write",
+    {
+      task_id: taskId,
+      path,
+      content,
+      expected_sha256: expectedSha256,
+    },
+    { signal },
+  );
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

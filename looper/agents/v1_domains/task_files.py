@@ -1,4 +1,4 @@
-"""Operator-only read-only task file tree, file preview, and local port discovery."""
+"""Operator-only task file tree, file preview, optimistic-lock file writes, and local port discovery."""
 
 from .. import task_files
 from ..action_levels import ActionLevel
@@ -80,6 +80,7 @@ OPERATIONS = (
                 "size": _INT,
                 "truncated": _BOOL,
                 "binary": _BOOL,
+                "sha256": _NULL_STR,
                 "reason": _FILE_REASON,
             },
             closed=True,
@@ -87,6 +88,36 @@ OPERATIONS = (
         risk="read",
         operator_only=True,
         # Reads a confined file inside the task's local workspace directory.
+        level=ActionLevel.MACHINE,
+    ),
+    Operation(
+        "tasks.file_write",
+        "POST",
+        "/api/v1/tasks/file_write",
+        "Write UTF-8 text to an existing file in a task's workspace.",
+        "Write UTF-8 text to an existing file in a task's workspace. Refuses path traversal, symlink escapes, "
+        "binary files, payloads over 1 MiB, and stale expected_sha256 digests with 409 conflict.",
+        _object(
+            {
+                "task_id": {**_STR, "minLength": 1},
+                "path": {**_STR, "minLength": 1},
+                "content": _STR,
+                "expected_sha256": {**_STR, "minLength": 1},
+            },
+            ["task_id", "path", "content", "expected_sha256"],
+            closed=True,
+        ),
+        _object(
+            {
+                "path": _STR,
+                "sha256": _STR,
+                "bytes_written": _INT,
+            },
+            closed=True,
+        ),
+        risk="write",
+        operator_only=True,
+        # Atomically updates a confined text file inside the task's local workspace directory.
         level=ActionLevel.MACHINE,
     ),
     Operation(
@@ -140,6 +171,15 @@ async def run(server, operation, arguments, principal, headers):
                 arguments["task_id"],
                 arguments["path"],
                 max_bytes=arguments.get("max_bytes", task_files.DEFAULT_MAX_BYTES),
+            )
+        )
+    if operation.operation_id == "tasks.file_write":
+        return await answered(
+            task_files.write_file_content(
+                arguments["task_id"],
+                arguments["path"],
+                arguments["content"],
+                arguments["expected_sha256"],
             )
         )
     server_port = getattr(server, "_port", None)

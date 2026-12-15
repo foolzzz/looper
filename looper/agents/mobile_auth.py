@@ -90,6 +90,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "quick_squad.presets_delete",
     "tasks.git_commit_push",
     "tasks.pr_create",
+    "tasks.file_write",
     "tasks.room_post",
     "digital_employees.playbooks_upsert",
     "digital_employees.playbooks_delete",
