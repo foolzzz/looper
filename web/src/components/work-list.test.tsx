@@ -148,6 +148,12 @@ let openCursor: string | null = null;
 let openItems: WorkTask[] = OPEN;
 let withTotals = true;
 let projectTasksHasMore = false;
+let gateRows: {
+  task: { task_id: string; name: string; status: string; group: string; project_id: string; project_name: string };
+  gate: { step_id: string; step: string; state: string };
+  agenda_open: number;
+  last_message: null;
+}[] = [];
 
 function answer(url: string, method: string, body: Record<string, unknown>): Answer {
   if (method === "GET" && url.includes("/select") && missingSelect) {
@@ -156,6 +162,29 @@ function answer(url: string, method: string, body: Record<string, unknown>): Ans
   if (method === "GET") return { status: 405, body: { status: "error", error: { code: "invalid", message: "use POST" } } };
   if (url.includes("manager_sessions/create")) {
     return { status: 200, body: { status: "ok", result: { session_id: "op-new-session", name: body.name, state: "active" } } };
+  }
+  if (url.includes("gates/list")) {
+    return {
+      status: 200,
+      body: {
+        status: "ok",
+        result: {
+          gates: gateRows,
+          total: gateRows.length,
+          limit: 15,
+          offset: 0,
+          next_cursor: null,
+          has_more: false,
+          counts: { open: gateRows.length, waiting_user: gateRows.length, waiting_planner: 0, closed: 0, all: gateRows.length },
+        },
+      },
+    };
+  }
+  if (url.includes("tasks/done")) {
+    return { status: 200, body: { status: "ok", result: { task_id: body.task_id, status: "completed", changed: true, warning: null } } };
+  }
+  if (url.includes("tasks/delete")) {
+    return { status: 200, body: { status: "ok", result: { deleted: true } } };
   }
   if (url.includes("tasks/page")) {
     if (body.before === "cursor-p2") {
@@ -240,6 +269,7 @@ beforeEach(() => {
   openItems = OPEN;
   withTotals = true;
   projectTasksHasMore = false;
+  gateRows = [];
   handler = answer;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -418,19 +448,90 @@ describe("Work list V3", () => {
     expect(ended.textContent).not.toContain("加载更多");
   });
 
-  it("sections and rows in Active group", async () => {
+  it("sections and rows in Active group, separating unstarted drafts from active tasks", async () => {
     await show();
+    expect(host.textContent).toContain("前台协同");
+    expect(host.textContent).toContain("后台执行");
     const open = host.querySelector('[aria-label="进行中任务"]')!;
-    expect([...open.querySelectorAll("[data-work-group]")].map((item) => item.getAttribute("data-work-group"))).toEqual(["needs_you", "active", "waiting"]);
+    expect([...open.querySelectorAll("[data-work-group]")].map((item) => item.getAttribute("data-work-group"))).toEqual([
+      "needs_you",
+      "active",
+      "unstarted",
+      "waiting",
+    ]);
     const needsYou = open.querySelector('[data-work-group="needs_you"]')!;
     const active = open.querySelector('[data-work-group="active"]')!;
+    const unstarted = open.querySelector('[data-work-group="unstarted"]')!;
     const waiting = open.querySelector('[data-work-group="waiting"]')!;
     expect([...needsYou.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Alpha wait", "Still running", "Approve spend"]);
-    expect([...active.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Beta new", expect.stringContaining("未命名任务")]);
+    expect([...active.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual(["Beta new"]);
+    expect([...unstarted.querySelectorAll("[data-task-title]")].map((item) => item.textContent)).toEqual([expect.stringContaining("未命名任务")]);
+    expect(unstarted.querySelector("button")?.textContent).toContain("未启动草稿 · 1");
     expect(needsYou.querySelector("h2")?.textContent).toBe("等你回复 · 共 4");
     expect(needsYou.querySelector('a[href="#work/task/t-a1"] [data-gate-question]')?.textContent).toBe("Which database?");
-    expect(waiting.querySelector("button")?.textContent).toBe("等待中 · 5");
+    expect(waiting.querySelector("button")?.textContent).toContain("等待中 · 5");
     expect(waiting.querySelector("button")?.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("supports 1-click delete for draft tasks, inline confirm delete for non-draft tasks, and archive via tasks/done", async () => {
+    openItems = [
+      task({ task_id: "t-draft", title: "Draft memo", status: "draft", group: "ready" }),
+      task({ task_id: "t-init", title: "Init task", status: "init", group: "ready" }),
+    ];
+    const onOpenManager = vi.fn();
+    await show({ selection: { kind: "task", taskId: "t-draft" }, onOpenManager });
+
+    const unstarted = host.querySelector('[data-work-group="unstarted"]')!;
+    // Action buttons are siblings of <a>, never nested inside <a>.
+    const draftLink = unstarted.querySelector<HTMLAnchorElement>('a[href="#work/task/t-draft"]')!;
+    expect(draftLink.querySelector("button")).toBeNull();
+
+    // 1-click delete for draft task.
+    const delDraftBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="删除任务 Draft memo"]')!;
+    await click(delDraftBtn);
+    expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-draft")).toBe(true);
+    expect(onOpenManager).toHaveBeenCalledWith("manager");
+
+    // Archive button calls /api/v1/tasks/done.
+    const archiveInitBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="归档任务 Init task"]')!;
+    await click(archiveInitBtn);
+    expect(calls.some((c) => c.url.includes("tasks/done") && c.body.task_id === "t-init")).toBe(true);
+
+    // Non-draft delete uses inline confirm (no window.confirm).
+    calls.length = 0;
+    const delInitBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="删除任务 Init task"]')!;
+    await click(delInitBtn);
+    expect(calls.some((c) => c.url.includes("tasks/delete"))).toBe(false);
+    await click(button(unstarted, "确认"));
+    expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-init")).toBe(true);
+  });
+
+  it("renders 待确认门禁 (User Gates) module inside WorkList and opens gates/tasks in-place", async () => {
+    gateRows = [
+      {
+        task: { task_id: "t-g1", name: "Release check", status: "waiting_user", group: "needs_you", project_id: "p-beta", project_name: "Beta" },
+        gate: { step_id: "s-1", step: "confirm-release", state: "open" },
+        agenda_open: 2,
+        last_message: null,
+      },
+    ];
+    const onOpenTask = vi.fn();
+    const onOpenGates = vi.fn();
+    await show({ onOpenTask, onOpenGates });
+
+    const gatesSection = host.querySelector('section[aria-label="User Gates"]')!;
+    expect(gatesSection).not.toBeNull();
+    expect(gatesSection.getAttribute("data-open")).toBe("true");
+    expect(gatesSection.textContent).toContain("待确认门禁");
+    expect(gatesSection.textContent).toContain("Release check");
+
+    const gateLink = gatesSection.querySelector<HTMLAnchorElement>('a[href="#work/task/t-g1"]')!;
+    await click(gateLink);
+    expect(onOpenTask).toHaveBeenCalledWith("t-g1");
+
+    const allGatesBtn = gatesSection.querySelector<HTMLButtonElement>('button[aria-label="查看全部门禁"]')!;
+    await click(allGatesBtn);
+    expect(onOpenGates).toHaveBeenCalledTimes(1);
   });
 
   it("expands waiting when the selected task is in that group", async () => {

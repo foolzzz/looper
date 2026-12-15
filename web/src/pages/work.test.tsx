@@ -65,9 +65,19 @@ vi.mock("@/pages/schedules", () => ({
     </div>
   ),
 }));
-vi.mock("@/pages/message-stream", () => ({ MessageStreamPage: () => null }));
-vi.mock("@/pages/intents", () => ({ IntentsPage: () => null }));
-vi.mock("@/pages/memory", () => ({ MemoryPage: () => null }));
+vi.mock("@/pages/message-stream", () => ({
+  MessageStreamPage: ({ query = "" }: { query?: string }) => (
+    <div data-mock-page="messages" data-query={query}>Embedded Messages {query}</div>
+  ),
+}));
+vi.mock("@/pages/intents", () => ({
+  IntentsPage: () => <div data-mock-page="intents">Embedded Intents</div>,
+}));
+vi.mock("@/pages/memory", () => ({
+  MemoryPage: ({ sub = "" }: { sub?: string }) => (
+    <div data-mock-page="memory" data-sub={sub}>Embedded Memory {sub}</div>
+  ),
+}));
 vi.mock("@/pages/ledger", () => ({
   LedgerPage: ({ query = "", onQuery }: { query?: string; onQuery: (q: string, replace?: boolean) => void }) => (
     <div data-mock-page="ledger" data-query={query}>
@@ -228,7 +238,7 @@ describe("Work page shell", () => {
       const nav = host.querySelector("nav");
       expect(nav).not.toBeNull();
       const labels = [...nav!.querySelectorAll("button")].map(b => b.textContent ?? "");
-      expect(labels.slice(0, 3)).toEqual(["Work 工作台", "User Gates", "Dashboard"]);
+      expect(labels).toEqual(["Work 工作台"]);
       expect(labels).not.toContain("Chat");
       expect(labels.some(label => label.includes("Needs you"))).toBe(false);
     };
@@ -478,7 +488,10 @@ describe("Work page shell", () => {
     expect(workSubFromHash("#settings/providers")).toBe("view/settings/providers");
     expect(workSubFromHash("#work/task/t-b1")).toBe("task/t-b1");
     expect(workSubFromHash("#dashboard")).toBe("view/dashboard");
-    expect(workSubFromHash("#messages")).toBeNull();
+    expect(workSubFromHash("#messages?collection=all")).toBe("view/messages?collection=all");
+    expect(workSubFromHash("#memory/c-1")).toBe("view/memory/c-1");
+    expect(workSubFromHash("#intents")).toBe("view/intents");
+    expect(workSubFromHash("#unknown-route")).toBeNull();
     expect(workSubFromHash("https://example.com")).toBeNull();
   });
 
@@ -598,6 +611,54 @@ describe("Work page shell", () => {
     expect(window.location.hash).toBe("#work/view/settings/providers");
     expect(host.querySelector('[data-mock-page="settings"]')?.getAttribute("data-sub")).toBe("providers");
     expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+  });
+
+  it("renders messages, memory, and intents in-place inside Work without unmounting WorkList, and shows draft archive/delete in task header", async () => {
+    window.history.replaceState(null, "", "#work/view/messages?collection=all");
+    await render(<App />);
+    const workListBefore = host.querySelector("[data-work-list-pane]")!;
+    expect(host.querySelector('[data-mock-page="messages"]')?.getAttribute("data-query")).toBe("collection=all");
+
+    // Click top tab 记忆 -> stays in #work/view/memory with same WorkList.
+    const memTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')].find((b) => b.textContent?.includes("记忆"))!;
+    await act(async () => { memTab.click(); });
+    await settle();
+    expect(window.location.hash).toBe("#work/view/memory");
+    expect(host.querySelector('[data-mock-page="memory"]')).not.toBeNull();
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Click 查看全部门禁 in WorkUserGates -> stays in #work/view/gates with same WorkList.
+    const allGatesBtn = workListBefore.querySelector<HTMLButtonElement>('button[aria-label="查看全部门禁"]')!;
+    await act(async () => { allGatesBtn.click(); });
+    await settle();
+    expect(window.location.hash).toBe("#work/view/gates");
+    expect(host.querySelector('[data-mock-page="gates"]')).not.toBeNull();
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Unstarted draft task shows 未启动草稿 badge + 归档 + 删除草稿 directly in task center header.
+    const draftDetail = { ...OPEN[0], task_id: "t-draft", title: "My draft", status: "draft", group: "ready" };
+    handler = (url, method, body) => {
+      if (url.includes("tasks/detail") && body.task_id === "t-draft") {
+        return { status: 200, body: { status: "ok", result: draftDetail } };
+      }
+      if (url.includes("tasks/delete")) {
+        return { status: 200, body: { status: "ok", result: { deleted: true } } };
+      }
+      return workHandler(url, method, body);
+    };
+    window.history.replaceState(null, "", "#work/task/t-draft");
+    await act(async () => { window.dispatchEvent(new Event("hashchange")); });
+    await settle();
+
+    const taskHeader = host.querySelector('header[aria-label="当前任务"]')!;
+    expect(taskHeader.textContent).toContain("未启动草稿");
+    expect([...taskHeader.querySelectorAll("button")].some((b) => b.textContent?.includes("归档"))).toBe(true);
+    const deleteDraftBtn = [...taskHeader.querySelectorAll("button")].find((b) => b.textContent?.includes("删除草稿"))!;
+    expect(deleteDraftBtn).not.toBeNull();
+    await act(async () => { deleteDraftBtn.click(); });
+    await settle();
+    expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-draft")).toBe(true);
+    expect(window.location.hash).toBe("#work/manager");
   });
 });
 

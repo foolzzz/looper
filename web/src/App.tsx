@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, CalendarClock, ListTodo, Menu, MessageSquare } from "lucide-react";
+import { BookOpen, BrainCircuit, CalendarClock, LayoutDashboard, ListChecks, ListTodo, Menu, MessageSquare, Radio } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
@@ -9,6 +9,7 @@ import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
 import { DegradedBanner } from "@/components/degraded-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
+import { intentsSettingsGet } from "@/lib/api-leads";
 import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
 import { LedgerProvider, useLedger } from "@/lib/use-ledger";
@@ -59,23 +60,30 @@ function retiredHash(shown: string): string {
   return shown;
 }
 
-const WORK_TABS: { page: "work" | "tasks" | "ledger" | "schedules"; label: string; icon: React.ElementType }[] = [
+type WorkTopTabId = "work" | "dashboard" | "tasks" | "ledger" | "schedules" | "messages" | "memory" | "intents";
+
+const WORK_TABS: { page: WorkTopTabId; label: string; icon: React.ElementType }[] = [
   { page: "work", label: "会话", icon: MessageSquare },
+  { page: "dashboard", label: "概览", icon: LayoutDashboard },
   { page: "tasks", label: "任务", icon: ListTodo },
   { page: "ledger", label: "账本", icon: BookOpen },
   { page: "schedules", label: "定时", icon: CalendarClock },
+  { page: "messages", label: "消息流", icon: Radio },
+  { page: "memory", label: "记忆", icon: BrainCircuit },
+  { page: "intents", label: "意图", icon: ListChecks },
 ];
 
-const WORK_TAB_PAGES = new Set<Page>(["work", "tasks", "ledger", "schedules"]);
+const WORK_TAB_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
+const WORK_EMBEDDED_TABS = new Set<WorkTopTabId>(["dashboard", "tasks", "ledger", "schedules", "messages", "memory", "intents"]);
 
-function workTopTabFor(route: Route): "work" | "tasks" | "ledger" | "schedules" {
-  if (route.page === "tasks" || route.page === "ledger" || route.page === "schedules") {
-    return route.page;
+function workTopTabFor(route: Route): WorkTopTabId {
+  if (WORK_EMBEDDED_TABS.has(route.page as WorkTopTabId)) {
+    return route.page as WorkTopTabId;
   }
   if (route.page === "work") {
     const sel = workSelection(route.sub);
-    if (sel?.kind === "view" && (sel.page === "tasks" || sel.page === "ledger" || sel.page === "schedules")) {
-      return sel.page;
+    if (sel?.kind === "view" && WORK_EMBEDDED_TABS.has(sel.page as WorkTopTabId)) {
+      return sel.page as WorkTopTabId;
     }
   }
   return "work";
@@ -85,20 +93,33 @@ function WorkTopTabs({
   activePage,
   onSelect,
 }: {
-  activePage: Page;
-  onSelect: (page: "work" | "tasks" | "ledger" | "schedules") => void;
+  activePage: WorkTopTabId;
+  onSelect: (page: WorkTopTabId) => void;
 }) {
   const ledger = typeof useLedger === "function"
     ? useLedger()
     : { enabled: false, count: null, stale: false, error: null, revision: 0, refresh: () => {}, changed: () => {} };
+  const [intentsOn, setIntentsOn] = useState(false);
+  useEffect(() => {
+    let live = true;
+    intentsSettingsGet().then(
+      (settings) => { if (live) setIntentsOn(settings.enabled === true); },
+      () => { if (live) setIntentsOn(false); },
+    );
+    return () => { live = false; };
+  }, []);
 
-  const visibleTabs = WORK_TABS.filter((tab) => tab.page !== "ledger" || ledger.enabled);
+  const visibleTabs = WORK_TABS.filter((tab) => {
+    if (tab.page === "ledger") return ledger.enabled || activePage === "ledger";
+    if (tab.page === "intents") return intentsOn || activePage === "intents";
+    return true;
+  });
 
   return (
     <div
       role="tablist"
       aria-label="工作台视图"
-      className="flex h-10 shrink-0 items-center gap-1 border-b border-border/70 bg-background/90 px-3"
+      className="flex h-10 min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto overscroll-x-contain whitespace-nowrap border-b border-border/70 bg-background/90 px-3"
     >
       {visibleTabs.map(({ page, label, icon: Icon }) => {
         const active = activePage === page;
@@ -110,7 +131,7 @@ function WorkTopTabs({
             aria-selected={active}
             onClick={() => onSelect(page)}
             className={cn(
-              "relative inline-flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
+              "relative inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:h-9",
               active
                 ? "bg-muted/85 text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                 : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -136,7 +157,6 @@ function WorkTopTabs({
           </button>
         );
       })}
-      <span className="flex-1" aria-hidden="true" />
     </div>
   );
 }

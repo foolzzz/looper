@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { startReadyTask, startTask, stopTask, type TaskDetail } from "@/lib/api";
+import { deleteTask, startReadyTask, startTask, stopTask, type TaskDetail } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { errorText } from "@/lib/use-action";
 import { callV1, V1Error } from "@/lib/v1";
@@ -9,6 +9,7 @@ import { isMissingOperation } from "@/lib/work";
 const ACTIVE = new Set(["assigned", "running", "planning", "executing", "verifying", "stopping", "waiting_user", "awaiting_budget", "waiting", "pending"]);
 const TERMINAL = new Set(["completed", "failed", "stopped", "cancelled"]);
 const RESTARTABLE = new Set(["failed", "stopped", "cancelled"]);
+const DELETABLE = new Set(["draft", "init", "completed", "failed", "stopped", "cancelled"]);
 type Action = "start" | "stop" | "done";
 export type WorkControlResult = { phase: "idle" | "requesting" | "accepted" | "settled" | "error"; message?: string; warning?: string };
 type Request = { action: Action; before: TaskDetail; controller: AbortController; terminal?: string; reads: number; warning?: string; rejected?: boolean };
@@ -18,6 +19,7 @@ type Props = {
   compact?: boolean;
   onRefresh: (signal?: AbortSignal) => Promise<TaskDetail | undefined>;
   onResult?: (result: WorkControlResult) => void;
+  onDeleted?: () => void;
 };
 
 /** Only mounted within the Work gate. Task identity owns the request and aborts all readback on a switch. */
@@ -25,9 +27,12 @@ export function WorkControls(props: Props) {
   return <Controls key={props.task.task_id} {...props} />;
 }
 
-function Controls({ task, onRefresh, onResult, disabled }: Props) {
+function Controls({ task, onRefresh, onResult, onDeleted, disabled }: Props) {
   const [result, setResult] = useState<WorkControlResult>({ phase: "idle" });
   const [unavailable, setUnavailable] = useState<Action | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const request = useRef<Request | null>(null);
   const reading = useRef(false);
   const live = useRef(true);
@@ -146,10 +151,28 @@ function Controls({ task, onRefresh, onResult, disabled }: Props) {
     void read(pending);
   };
   const startable = task.status === "init" || task.status === "draft" || RESTARTABLE.has(task.status);
-  const blocked = disabled || result.phase === "requesting" || result.phase === "accepted" || result.phase === "error";
+  const canDelete = DELETABLE.has(task.status);
+  const blocked = disabled || deleting || result.phase === "requesting" || result.phase === "accepted" || result.phase === "error";
   const draftReason = task.status === "draft" ? !task.requirement?.trim() ? "请先填写需求" : !task.work_dir?.trim() ? "请先选择有效目录" : "" : "";
   const startUnavailable = unavailable === "start" ? task.status === "draft" ? "此服务器尚未提供草稿开始入口" : "开始暂不可用" : "";
   const showStart = startable && !draftReason;
+
+  const runDelete = async () => {
+    if (deleting || blocked) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await deleteTask(task.task_id);
+      if (!live.current) return;
+      setConfirmingDelete(false);
+      onDeleted?.();
+    } catch (err) {
+      if (live.current) setDeleteError(errorText(err));
+    } finally {
+      if (live.current) setDeleting(false);
+    }
+  };
+
   return <section aria-labelledby="work-controls-title" className="min-w-0 p-4">
     <h2 id="work-controls-title" className="text-sm font-semibold">任务控制</h2>
     <div data-work-actions className="mt-2 flex flex-wrap gap-2">
@@ -157,7 +180,35 @@ function Controls({ task, onRefresh, onResult, disabled }: Props) {
         {RESTARTABLE.has(task.status) ? "继续后台任务" : "开始"}
       </Button>}
       {startable && <Button variant="outline" disabled={blocked || unavailable === "done"} onClick={() => void run("done")}>完成</Button>}
+      {canDelete && (
+        confirmingDelete ? (
+          <>
+            <Button variant="destructive" size="sm" disabled={blocked} onClick={() => void runDelete()}>
+              {deleting ? "删除中…" : "确认删除"}
+            </Button>
+            <Button variant="outline" size="sm" disabled={deleting} onClick={() => { setConfirmingDelete(false); setDeleteError(null); }}>
+              取消
+            </Button>
+          </>
+        ) : (
+          <Button
+            variant="outline"
+            disabled={blocked}
+            onClick={() => {
+              if (task.status === "draft") {
+                void runDelete();
+              } else {
+                setDeleteError(null);
+                setConfirmingDelete(true);
+              }
+            }}
+          >
+            删除任务
+          </Button>
+        )
+      )}
     </div>
+    {deleteError && <p role="alert" className="mt-2 break-words text-sm text-destructive">{deleteError}</p>}
     {ACTIVE.has(task.status) && <div data-work-stop className="mt-3 border-t border-border pt-3">
       <Button variant="destructive" disabled={blocked || unavailable === "stop"} onClick={() => void run("stop")}>停止后台任务</Button>
     </div>}

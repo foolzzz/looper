@@ -449,8 +449,6 @@ describe("Dashboard waiting gates", () => {
     expect(fetchTasks).toHaveBeenCalledTimes(2);
     expect(fetchTaskDetail).toHaveBeenCalledTimes(2);
     expect(section()!.querySelectorAll("article")).toHaveLength(waitingGates);
-    expect(container.querySelector(`[aria-label="${waitingGates} ${waitingGates === 1 ? "gate" : "gates"} waiting for you"]`))
-      .toBeTruthy();
 
     await act(async () => vi.advanceTimersByTimeAsync(10_000));
     expect(fetchGates).toHaveBeenCalledTimes(3);

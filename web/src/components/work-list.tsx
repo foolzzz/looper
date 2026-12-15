@@ -5,13 +5,16 @@ import { Button } from "@/components/ui/button";
 import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
-import { fetchTasks, isActiveTask, type Project, type TaskInfo } from "@/lib/api";
+import { deleteTask, fetchTasks, isActiveTask, isTaskGroup, stopTask, type Project, type TaskInfo } from "@/lib/api";
+import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
 import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
+import { WorkUserGates } from "@/components/work-user-gates";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
+  archiveTask,
   needsYouHeading,
   operationExists,
   unavailableCopy,
@@ -48,11 +51,13 @@ export function WorkList({
   selection,
   activeManagerSessionId,
   sessionRefreshToken = 0,
+  taskRefreshToken = 0,
   preferredProjectId,
   onOpenTask,
   onOpenManager,
   onSelectSession,
   onOpenProject,
+  onOpenGates,
   onCollapseLeft,
   onFinder,
   onFind,
@@ -60,11 +65,13 @@ export function WorkList({
   selection: WorkSelection;
   activeManagerSessionId?: string;
   sessionRefreshToken?: number;
+  taskRefreshToken?: number;
   preferredProjectId: string | null;
   onOpenTask: (taskId: string) => void;
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
   onOpenProject?: (projectId: string) => void;
+  onOpenGates?: () => void;
   onCollapseLeft?: () => void;
   onFinder: (available: boolean) => void;
   onFind: () => void;
@@ -75,6 +82,7 @@ export function WorkList({
   const [statusFilter, setStatusFilter] = useState(() => workStorage.filters().status);
   const ended = useWorkSection<WorkTask>("ended", true, projectFilter, statusFilter);
   const [waitingOpen, setWaitingOpen] = useState(false);
+  const [unstartedOpen, setUnstartedOpen] = useState(true);
   const [finder, setFinder] = useState<boolean | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => workStorage.expandedProjects());
@@ -82,6 +90,14 @@ export function WorkList({
   const newSessionBtnRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
+  const lastTaskRefreshRef = useRef(taskRefreshToken);
+
+  useEffect(() => {
+    if (taskRefreshToken === lastTaskRefreshRef.current) return;
+    lastTaskRefreshRef.current = taskRefreshToken;
+    open.retry();
+    ended.retry();
+  }, [taskRefreshToken, open.retry, ended.retry]);
 
   const selectedProjectId = selection.kind === "project" ? selection.projectId : "";
   const prevSelectedProjectRef = useRef<string>("");
@@ -174,6 +190,37 @@ export function WorkList({
     onOpenTask(task.task_id);
   };
 
+  const openTaskById = (taskId: string) => {
+    saveScroll();
+    onOpenTask(taskId);
+  };
+
+  const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
+
+  const handleArchiveTask = async (task: WorkTask) => {
+    await archiveTask(task.task_id);
+    open.retry();
+    ended.retry();
+    if (selectedTaskId === task.task_id) {
+      onOpenManager("manager");
+    }
+  };
+
+  const handleDeleteTask = async (task: WorkTask) => {
+    if (isTaskGroup(task.group) && isActiveTask({ group: task.group })) {
+      await stopTask(task.task_id);
+      const ctrl = new AbortController();
+      const stopped = await waitForTaskInactive(task.task_id, ctrl.signal);
+      if (!stopped) throw new Error("等待任务停止超时，请稍后重试删除");
+    }
+    await deleteTask(task.task_id);
+    open.retry();
+    ended.retry();
+    if (selectedTaskId === task.task_id) {
+      onOpenManager("manager");
+    }
+  };
+
   const navigateProject = (projectId: string) => {
     saveScroll();
     workStorage.setLastProject(projectId);
@@ -184,7 +231,6 @@ export function WorkList({
     }
   };
 
-  const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
   const selectedInOpen = Boolean(selectedTaskId && open.items.some((task) => task.task_id === selectedTaskId));
   const selectedInEnded = Boolean(selectedTaskId && ended.items.some((task) => task.task_id === selectedTaskId));
   const openDefaultExpanded = open.items.length > 0 || Boolean(open.error) || open.missing;
@@ -206,6 +252,7 @@ export function WorkList({
         </div>
       )}
       <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+        <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">前台协同</div>
         <WorkAgentSessions
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
@@ -218,6 +265,13 @@ export function WorkList({
           onBeforeNavigate={saveScroll}
         />
 
+        <WorkUserGates
+          selection={selection}
+          onOpenTask={openTaskById}
+          onOpenGates={onOpenGates}
+        />
+
+        <div className="mt-1 border-t border-border/60 px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">后台执行</div>
         <WorkCollapsibleSection
           id="projects"
           title="项目"
@@ -280,15 +334,15 @@ export function WorkList({
                         }}
                         title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
                         className={cn(
-                          "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-xs transition-colors",
+                          "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-[12.5px] leading-[1.35] transition-colors",
                           isCurrentProject
-                            ? "bg-primary/10 text-primary font-medium"
+                            ? "bg-muted/85 font-medium text-foreground"
                             : "text-foreground/85 hover:bg-accent/75 hover:text-foreground",
                           FOCUS,
                         )}
                       >
                         {expanded || isCurrentProject
-                          ? <FolderOpen className={cn("h-3.5 w-3.5 shrink-0", isCurrentProject ? "text-primary" : "text-muted-foreground")} aria-hidden="true" />
+                          ? <FolderOpen className={cn("h-3.5 w-3.5 shrink-0", isCurrentProject ? "text-foreground" : "text-muted-foreground")} aria-hidden="true" />
                           : <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
                         <span className="min-w-0 flex-1 truncate text-left font-medium">{p.name}</span>
                         <SandboxExemptBadge project={p} className="shrink-0" />
@@ -326,7 +380,7 @@ export function WorkList({
 
         <WorkCollapsibleSection
           id="active"
-          title="进行中"
+          title="后台任务"
           ariaLabel="进行中任务"
           ariaBusy={open.loading}
           count={open.items.length > 0 ? open.items.length : undefined}
@@ -342,8 +396,12 @@ export function WorkList({
             needsYouTotal={open.needsYouTotal}
             selection={selection}
             waitingOpen={waitingOpen}
+            unstartedOpen={unstartedOpen}
             onToggleWaiting={() => setWaitingOpen((openNow) => !openNow)}
+            onToggleUnstarted={() => setUnstartedOpen((openNow) => !openNow)}
             onOpenTask={openTask}
+            onArchiveTask={handleArchiveTask}
+            onDeleteTask={handleDeleteTask}
           />
           {open.next && <More loading={open.loading} onClick={open.loadMore} />}
         </WorkCollapsibleSection>
@@ -373,7 +431,14 @@ export function WorkList({
           </div>
           <SectionState section="ended" state={ended} empty="暂无最近完成的任务" />
           {ended.items.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={selection.kind === "task" && selection.taskId === task.task_id} onActivate={() => openTask(task)} />
+            <WorkTaskLink
+              key={task.task_id}
+              task={task}
+              current={selection.kind === "task" && selection.taskId === task.task_id}
+              onActivate={() => openTask(task)}
+              onArchive={handleArchiveTask}
+              onDelete={handleDeleteTask}
+            />
           ))}
           {ended.next && <More loading={ended.loading} onClick={ended.loadMore} />}
         </WorkCollapsibleSection>
@@ -402,8 +467,12 @@ function AttentionGroups({
   needsYouTotal,
   selection,
   waitingOpen,
+  unstartedOpen,
   onToggleWaiting,
+  onToggleUnstarted,
   onOpenTask,
+  onArchiveTask,
+  onDeleteTask,
 }: {
   tasks: WorkTask[];
   paging: boolean;
@@ -411,15 +480,22 @@ function AttentionGroups({
   needsYouTotal: number | null;
   selection: WorkSelection;
   waitingOpen: boolean;
+  unstartedOpen: boolean;
   onToggleWaiting: () => void;
+  onToggleUnstarted: () => void;
   onOpenTask: (task: WorkTask) => void;
+  onArchiveTask: (task: WorkTask) => Promise<void>;
+  onDeleteTask: (task: WorkTask) => Promise<void>;
 }) {
   const needsYou = tasks.filter((task) => workAttention(task) === "needs_you");
   const active = tasks.filter((task) => workAttention(task) === "active");
+  const unstarted = tasks.filter((task) => workAttention(task) === "unstarted");
   const waiting = tasks.filter((task) => workAttention(task) === "waiting");
   const selectedId = selection.kind === "task" ? selection.taskId : "";
   const selectedInWaiting = waiting.some((task) => task.task_id === selectedId);
+  const selectedInUnstarted = unstarted.some((task) => task.task_id === selectedId);
   const waitingExpanded = waitingOpen || selectedInWaiting;
+  const unstartedExpanded = unstartedOpen || selectedInUnstarted;
   const total = waitingTotal(counts);
   const showWaiting = waiting.length > 0 || (total !== null && total > 0);
   const showNeedsYou = needsYou.length > 0 || (typeof needsYouTotal === "number" && needsYouTotal > 0);
@@ -430,7 +506,7 @@ function AttentionGroups({
         <div data-work-group="needs_you">
           <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
           {needsYou.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
           ))}
         </div>
       )}
@@ -440,7 +516,25 @@ function AttentionGroups({
             <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">进行中</h2>
           )}
           {active.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
+          ))}
+        </div>
+      )}
+      {unstarted.length > 0 && (
+        <div data-work-group="unstarted">
+          <button
+            type="button"
+            aria-expanded={unstartedExpanded}
+            onClick={() => { if (!selectedInUnstarted) onToggleUnstarted(); }}
+            className={`flex w-full items-center gap-1 px-3 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 ${FOCUS}`}
+          >
+            {unstartedExpanded
+              ? <ChevronDown className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+              : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
+            <span>未启动草稿 · {unstarted.length}</span>
+          </button>
+          {unstartedExpanded && unstarted.map((task) => (
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
           ))}
         </div>
       )}
@@ -450,12 +544,15 @@ function AttentionGroups({
             type="button"
             aria-expanded={waitingExpanded}
             onClick={() => { if (!selectedInWaiting) onToggleWaiting(); }}
-            className={`flex w-full items-center px-3 py-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 ${FOCUS}`}
+            className={`flex w-full items-center gap-1 px-3 py-1.5 text-left text-[11px] font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 ${FOCUS}`}
           >
-            {waitingHeading(total, waiting.length, paging)}
+            {waitingExpanded
+              ? <ChevronDown className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+              : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
+            <span>{waitingHeading(total, waiting.length, paging)}</span>
           </button>
           {waitingExpanded && waiting.map((task) => (
-            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} />
+            <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
           ))}
         </div>
       )}
@@ -633,9 +730,9 @@ function ProjectTaskTree({
                   onOpenTask(task.task_id);
                 }}
                 className={cn(
-                  "flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-xs transition-colors",
+                  "flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-[12px] leading-[1.35] transition-colors",
                   current
-                    ? "bg-primary/10 font-medium text-primary"
+                    ? "bg-muted/85 font-medium text-foreground"
                     : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
                   FOCUS,
                 )}

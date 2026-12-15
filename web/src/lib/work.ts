@@ -350,6 +350,10 @@ export async function createDraft(projectId: string): Promise<{ task_id: string;
   return done(await callV1<{ task_id: string; project_id: string }>("/api/v1/tasks/create_draft", { project_id: projectId }));
 }
 
+export async function archiveTask(taskId: string): Promise<{ task_id: string; status: string; changed: boolean; warning: string | null }> {
+  return done(await callV1<{ task_id: string; status: string; changed: boolean; warning: string | null }>("/api/v1/tasks/done", { task_id: taskId }));
+}
+
 const WORK_STATUS: Record<string, string> = {
   draft: "草稿", init: "待开始", running: "运行中", assigned: "已分配", planning: "规划中",
   executing: "执行中", verifying: "验证中", stopping: "停止中", waiting: "等待中", pending: "排队中",
@@ -371,10 +375,20 @@ export function formatWhen(iso: string | null): string {
   return date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
-export type WorkEmbeddedViewPage = "tasks" | "ledger" | "schedules" | "gates" | "history" | "settings" | "dashboard";
+export type WorkEmbeddedViewPage =
+  | "tasks"
+  | "ledger"
+  | "schedules"
+  | "gates"
+  | "history"
+  | "settings"
+  | "dashboard"
+  | "messages"
+  | "memory"
+  | "intents";
 
 const WORK_EMBEDDED_VIEW_PAGES = new Set<WorkEmbeddedViewPage>([
-  "tasks", "ledger", "schedules", "gates", "history", "settings", "dashboard",
+  "tasks", "ledger", "schedules", "gates", "history", "settings", "dashboard", "messages", "memory", "intents",
 ]);
 
 export type WorkSelection =
@@ -495,8 +509,9 @@ export function workSelection(sub: string): WorkSelection | null {
 }
 
 /** Open-list bucket. Ended rows stay in the ended section and are not passed here. */
-export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" {
+export function workAttention(task: WorkTask): "needs_you" | "active" | "waiting" | "unstarted" {
   if (task.needs_you || task.waiting_gates > 0 || task.status === "awaiting_budget") return "needs_you";
+  if (isUnstartedTask(task.status)) return "unstarted";
   if (task.status === "waiting" || task.status === "pending") return "waiting";
   return "active";
 }

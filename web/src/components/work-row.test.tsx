@@ -40,7 +40,7 @@ describe("Work task row", () => {
     expect(link.querySelector("[data-gate-question]")).toBeNull();
     expect(link.getAttribute("aria-current")).toBe("page");
     expect(link.className).toContain("focus-visible:ring-1");
-    expect(link.className).toContain("bg-primary/10");
+    expect(link.className).toContain("bg-muted/85");
     link.focus();
     expect(document.activeElement).toBe(link);
   });

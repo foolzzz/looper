@@ -3,11 +3,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   fitWorkColumns,
   WORK_LEFT_COLUMN,
+  workAttention,
   workProjectSub,
   workSelection,
   workStorage,
   workSubFromHash,
   workViewSub,
+  type WorkTask,
 } from "@/lib/work";
 
 afterEach(() => {
@@ -102,5 +104,51 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workStorage.expandedProjects()).toEqual([]);
     workStorage.setExpandedProjects(["p-1", "p-2", "p-1", ""]);
     expect(workStorage.expandedProjects()).toEqual(["p-1", "p-2"]);
+  });
+
+  it("classifies draft and init tasks as unstarted instead of active", () => {
+    const base: WorkTask = {
+      task_id: "t-1",
+      title: "Draft task",
+      project_id: "p-1",
+      project_name: "P1",
+      status: "draft",
+      group: "ready",
+      last_activity_at: null,
+      last_seq: null,
+      waiting_gates: 0,
+      needs_you: false,
+      unseen: false,
+    };
+    expect(workAttention(base)).toBe("unstarted");
+    expect(workAttention({ ...base, status: "init" })).toBe("unstarted");
+    expect(workAttention({ ...base, status: "draft", waiting_gates: 1 })).toBe("needs_you");
+    expect(workAttention({ ...base, status: "running" })).toBe("active");
+    expect(workAttention({ ...base, status: "waiting" })).toBe("waiting");
+    expect(workAttention({ ...base, status: "pending" })).toBe("waiting");
+  });
+
+  it("maps messages, memory, and intents hashes into embedded Work views", () => {
+    expect(workSubFromHash("#messages?collection=all")).toBe("view/messages?collection=all");
+    expect(workSubFromHash("#memory/cand-1")).toBe("view/memory/cand-1");
+    expect(workSubFromHash("#intents")).toBe("view/intents");
+    expect(workSelection("view/messages?collection=all")).toEqual({
+      kind: "view",
+      page: "messages",
+      sub: "",
+      query: "collection=all",
+    });
+    expect(workSelection("view/memory/cand-1")).toEqual({
+      kind: "view",
+      page: "memory",
+      sub: "cand-1",
+      query: "",
+    });
+    expect(workSelection("view/intents")).toEqual({
+      kind: "view",
+      page: "intents",
+      sub: "",
+      query: "",
+    });
   });
 });

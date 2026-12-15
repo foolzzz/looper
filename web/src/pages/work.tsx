@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
+import { Archive, ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Trash2, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -42,7 +42,7 @@ import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
-import { fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
+import { deleteTask, fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
@@ -54,8 +54,11 @@ import { SchedulesPage } from "@/pages/schedules";
 import { GatesPage } from "@/pages/gates";
 import { AgentHistoryPage } from "@/pages/agent-history";
 import { SettingsPage } from "@/pages/settings";
+import { MessageStreamPage } from "@/pages/message-stream";
+import { MemoryPage } from "@/pages/memory";
+import { IntentsPage } from "@/pages/intents";
 import {
-  awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
+  archiveTask, awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
   workProjectSub, workSelection, workStatusLabel, workStorage, workSubFromHash, workTaskSub, workViewSub,
   type WorkEmbeddedViewPage,
@@ -81,6 +84,9 @@ const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, string> = {
   history: "执行历史",
   settings: "系统设置",
   dashboard: "概览",
+  messages: "消息流",
+  memory: "记忆",
+  intents: "意图",
 };
 
 function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
@@ -271,6 +277,9 @@ function WorkPageContent({
   const [rightCollapsed, setRightCollapsed] = useState(() => workStorage.rightCollapsed());
   const [attentionCollapsed, setAttentionCollapsed] = useState(() => workStorage.attentionCollapsed());
   const [sessionRefreshToken, setSessionRefreshToken] = useState(0);
+  const [taskRefreshToken, setTaskRefreshToken] = useState(0);
+  const [draftActionBusy, setDraftActionBusy] = useState<"archive" | "delete" | null>(null);
+  const [draftActionError, setDraftActionError] = useState<string | null>(null);
   const [managerRoster, setManagerRoster] = useState<ManagerRosterItem[]>([]);
   const [activeSessions, setActiveSessions] = useState<UnifiedManagerSession[]>([]);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -398,6 +407,8 @@ function WorkPageContent({
   useEffect(() => {
     setControlBusy(false);
     setDraftSaving(false);
+    setDraftActionBusy(null);
+    setDraftActionError(null);
     setTaskCenterTab("conversation");
     const persisted = readWorkSplitState(taskId);
     setSplitOpen(persisted.open);
@@ -661,6 +672,40 @@ function WorkPageContent({
   const bumpSessions = useCallback(() => {
     setSessionRefreshToken((n) => n + 1);
   }, []);
+  const bumpTasks = useCallback(() => {
+    setTaskRefreshToken((n) => n + 1);
+  }, []);
+  const openGatesInWork = useCallback(() => {
+    onNavigate(workViewSub("gates"));
+  }, [onNavigate]);
+  const handleArchiveSelectedDraft = useCallback(async () => {
+    if (!taskId || draftActionBusy) return;
+    setDraftActionBusy("archive");
+    setDraftActionError(null);
+    try {
+      await archiveTask(taskId);
+      bumpTasks();
+      openManager("manager");
+    } catch (err) {
+      setDraftActionError(errorText(err));
+    } finally {
+      setDraftActionBusy(null);
+    }
+  }, [taskId, draftActionBusy, bumpTasks, openManager]);
+  const handleDeleteSelectedDraft = useCallback(async () => {
+    if (!taskId || draftActionBusy) return;
+    setDraftActionBusy("delete");
+    setDraftActionError(null);
+    try {
+      await deleteTask(taskId);
+      bumpTasks();
+      openManager("manager");
+    } catch (err) {
+      setDraftActionError(errorText(err));
+    } finally {
+      setDraftActionBusy(null);
+    }
+  }, [taskId, draftActionBusy, bumpTasks, openManager]);
   const handleCreateHeaderSession = useCallback(async () => {
     if (creatingSession) return;
     setCreatingSession(true);
@@ -1005,7 +1050,11 @@ function WorkPageContent({
             defaultOpen={false}
             className="border-b-0"
           >
-            <WorkControls task={selected} onRefresh={refreshDetail} />
+            <WorkControls
+              task={selected}
+              onRefresh={refreshDetail}
+              onDeleted={() => { bumpTasks(); openManager("manager"); }}
+            />
           </WorkCollapsibleSection>
         )}
 
@@ -1118,11 +1167,13 @@ function WorkPageContent({
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
           sessionRefreshToken={sessionRefreshToken}
+          taskRefreshToken={taskRefreshToken}
           preferredProjectId={preferredProjectId}
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
           onOpenProject={openProject}
+          onOpenGates={openGatesInWork}
           onCollapseLeft={listInFlow ? () => collapseLeft(true) : undefined}
           onFinder={onFinder}
           onFind={openSwitcher}
@@ -1295,6 +1346,15 @@ function WorkPageContent({
                   {selection.page === "dashboard" && (
                     <div className="p-6"><DashboardPage /></div>
                   )}
+                  {selection.page === "messages" && (
+                    <div className="p-6"><MessageStreamPage query={selection.query} /></div>
+                  )}
+                  {selection.page === "memory" && (
+                    <MemoryPage sub={selection.sub} onNavigate={(nextSub) => onNavigate(workViewSub("memory", nextSub))} />
+                  )}
+                  {selection.page === "intents" && (
+                    <IntentsPage />
+                  )}
                 </div>
               </>
             );
@@ -1391,19 +1451,50 @@ function WorkPageContent({
                 </div>
                 {selected.project_name && <p className="truncate text-xs text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <a
-                    className={`${LINK} block max-w-full truncate`}
-                    title={`#tasks/${taskId}`}
-                    href={`#tasks/${encodeURIComponent(taskId)}`}
-                    data-work-nav-self=""
-                    onClick={(event) => {
-                      if (!isPlainClick(event)) return;
-                      event.preventDefault();
-                      onNavigate(workViewSub("tasks", encodeURIComponent(taskId)));
-                    }}
-                  >
-                    打开任务页面
-                  </a>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      className={`${LINK} block max-w-full truncate`}
+                      title={`#tasks/${taskId}`}
+                      href={`#tasks/${encodeURIComponent(taskId)}`}
+                      data-work-nav-self=""
+                      onClick={(event) => {
+                        if (!isPlainClick(event)) return;
+                        event.preventDefault();
+                        onNavigate(workViewSub("tasks", encodeURIComponent(taskId)));
+                      }}
+                    >
+                      打开任务页面
+                    </a>
+                    {isUnstartedTask(selected.status) && (
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          未启动草稿
+                        </span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={draftActionBusy !== null || controlBusy}
+                          onClick={() => void handleArchiveSelectedDraft()}
+                          className="h-6 gap-1 px-2 text-[11px]"
+                        >
+                          <Archive className="h-3 w-3" aria-hidden="true" />
+                          {draftActionBusy === "archive" ? "归档中…" : "归档"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={draftActionBusy !== null || controlBusy}
+                          onClick={() => void handleDeleteSelectedDraft()}
+                          className="h-6 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
+                        >
+                          <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          {draftActionBusy === "delete" ? "删除中…" : "删除草稿"}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
                     <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
                       <button
@@ -1492,10 +1583,11 @@ function WorkPageContent({
                   </div>
                 )}
                 {gateError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{gateError}</p>}
+                {draftActionError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{draftActionError}</p>}
                 {detail.error && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">任务刷新失败： {detail.error}</p>}
               </header>
               {draftControls && <WorkControls key={taskId} task={selected} onRefresh={refreshDetail}
-                disabled={draftSaving} compact onResult={onControlResult} />}
+                disabled={draftSaving} compact onResult={onControlResult} onDeleted={() => { bumpTasks(); openManager("manager"); }} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
                 {(() => {
