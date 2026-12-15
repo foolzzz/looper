@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type DragEvent, type KeyboardEvent } from "react";
 import {
+  AlertTriangle,
   AtSign,
+  Check,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -10,7 +12,9 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Pencil,
   RefreshCw,
+  Save,
   Search,
 } from "lucide-react";
 import { Markdown } from "@/components/markdown";
@@ -18,12 +22,14 @@ import { Button } from "@/components/ui/button";
 import {
   fetchTaskFileRead,
   fetchTaskFilesList,
+  writeTaskFile,
   type TaskFileEntry,
   type TaskFileReadResponse,
   type TaskFileTreeResponse,
 } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
 import { cn, formatBytes } from "@/lib/utils";
+import { V1Error } from "@/lib/v1";
 import { isMissingOperation } from "@/lib/work";
 
 export const FILE_PATH_DRAG_MIME = "application/x-looper-file-path";
@@ -141,6 +147,13 @@ export function WorkFileExplorer({
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState("");
   const [rawMarkdown, setRawMarkdown] = useState(false);
+  const [fileRevision, setFileRevision] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [draftContent, setDraftContent] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [saveNotice, setSaveNotice] = useState("");
+  const [conflictInfo, setConflictInfo] = useState<{ message: string; currentSha256?: string } | null>(null);
 
   useEffect(() => {
     setSelectedPath("");
@@ -148,7 +161,19 @@ export function WorkFileExplorer({
     setFileError("");
     setFilter("");
     setExpanded({});
+    setEditing(false);
+    setDraftContent("");
+    setSaveError("");
+    setSaveNotice("");
+    setConflictInfo(null);
   }, [taskId]);
+
+  useEffect(() => {
+    setEditing(false);
+    setSaveError("");
+    setSaveNotice("");
+    setConflictInfo(null);
+  }, [selectedPath]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -189,6 +214,10 @@ export function WorkFileExplorer({
       .then((res) => {
         if (!live || ctrl.signal.aborted) return;
         setFileData(res);
+        setDraftContent(res.kind === "ok" && res.encoding === "utf-8" ? res.content : "");
+        setConflictInfo(null);
+        setSaveError("");
+        setSaveNotice("");
         setFileLoading(false);
       })
       .catch((err: unknown) => {
@@ -201,7 +230,7 @@ export function WorkFileExplorer({
         setFileLoading(false);
       });
     return () => { live = false; ctrl.abort(); };
-  }, [taskId, selectedPath, revision]);
+  }, [taskId, selectedPath, revision, fileRevision]);
 
   const tree = useMemo(
     () => buildFileTree(treeData?.kind === "ok" ? treeData.entries : []),
@@ -287,10 +316,78 @@ export function WorkFileExplorer({
       && fileData.encoding === "base64"
       && fileData.mime_type?.startsWith("image/"),
   );
+  const canEdit = Boolean(
+    fileData?.kind === "ok"
+      && fileData.encoding === "utf-8"
+      && !fileData.binary
+      && !fileData.truncated
+      && fileData.sha256,
+  );
+  const isDirty = Boolean(editing && fileData?.kind === "ok" && draftContent !== fileData.content);
   const codeLines = useMemo(() => {
     if (fileData?.kind !== "ok" || fileData.encoding !== "utf-8") return [];
     return fileData.content.split(/\r?\n/);
   }, [fileData]);
+
+  const handleToggleEdit = useCallback(() => {
+    if (!canEdit || !fileData) return;
+    setEditing((prev) => {
+      const next = !prev;
+      if (next) {
+        setDraftContent(fileData.content);
+      } else {
+        setDraftContent(fileData.content);
+      }
+      setSaveError("");
+      setSaveNotice("");
+      setConflictInfo(null);
+      return next;
+    });
+  }, [canEdit, fileData]);
+
+  const handleSave = useCallback(async () => {
+    if (!canEdit || !fileData?.sha256 || saving || !isDirty) return;
+    setSaving(true);
+    setSaveError("");
+    setSaveNotice("");
+    setConflictInfo(null);
+    try {
+      const res = await writeTaskFile(taskId, fileData.path, draftContent, fileData.sha256);
+      setFileData((prev) => (prev && prev.path === fileData.path
+        ? { ...prev, content: draftContent, sha256: res.sha256, size: res.bytes_written }
+        : prev));
+      setSaveNotice("已保存");
+    } catch (err: unknown) {
+      if (err instanceof V1Error && (err.status === 409 || err.code === "conflict")) {
+        setConflictInfo({
+          message: err.message || "文件已被并发修改，请重新加载最新版本后再保存。",
+          currentSha256: err.details?.current_sha256,
+        });
+      } else {
+        setSaveError(
+          isMissingOperation(err)
+            ? "当前服务器版本暂不支持文件保存（tasks.file_write）。"
+            : errorText(err),
+        );
+      }
+    } finally {
+      setSaving(false);
+    }
+  }, [canEdit, fileData, saving, isDirty, taskId, draftContent]);
+
+  const handleReloadLatest = useCallback(() => {
+    setConflictInfo(null);
+    setSaveError("");
+    setSaveNotice("");
+    setFileRevision((n) => n + 1);
+  }, []);
+
+  const handleEditorKeyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      void handleSave();
+    }
+  }, [handleSave]);
 
   return (
     <section aria-label="工作区文件与产物" className="flex h-full min-h-0 flex-1 flex-col">
@@ -373,9 +470,52 @@ export function WorkFileExplorer({
                         仅展示前 256 KiB
                       </span>
                     )}
+                    {isDirty && (
+                      <span
+                        data-dirty-indicator=""
+                        className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
+                      >
+                        未保存
+                      </span>
+                    )}
+                    {saveNotice && !isDirty && (
+                      <span
+                        role="status"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                        {saveNotice}
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {isMarkdown && (
+                    {canEdit && (
+                      <Button
+                        type="button"
+                        variant={editing ? "outline" : "ghost"}
+                        size="sm"
+                        aria-pressed={editing}
+                        onClick={handleToggleEdit}
+                        className="h-7 gap-1 px-2 text-xs"
+                      >
+                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                        <span>{editing ? "退出编辑" : "编辑"}</span>
+                      </Button>
+                    )}
+                    {canEdit && editing && (
+                      <Button
+                        type="button"
+                        variant="default"
+                        size="sm"
+                        disabled={saving || !isDirty || Boolean(conflictInfo)}
+                        onClick={() => void handleSave()}
+                        className="h-7 gap-1 px-2 text-xs"
+                      >
+                        <Save className="h-3 w-3" aria-hidden="true" />
+                        <span>{saving ? "保存中…" : "保存 (⌘S)"}</span>
+                      </Button>
+                    )}
+                    {isMarkdown && !editing && (
                       <Button
                         type="button"
                         variant="ghost"
@@ -411,6 +551,37 @@ export function WorkFileExplorer({
                   </div>
                 </div>
 
+                {conflictInfo && (
+                  <div
+                    role="alert"
+                    data-file-conflict-banner=""
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        保存冲突（409）：文件已被并发修改，未覆盖磁盘内容。
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleReloadLatest}
+                      className="h-6 gap-1 border-amber-500/40 px-2 text-[11px]"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      <span>重新加载最新内容</span>
+                    </Button>
+                  </div>
+                )}
+
+                {saveError && (
+                  <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+                    {saveError}
+                  </p>
+                )}
+
                 <div className="min-h-0 flex-1 overflow-auto p-3">
                   {fileLoading ? (
                     <p role="status" className="text-xs text-muted-foreground">正在读取文件内容…</p>
@@ -437,6 +608,18 @@ export function WorkFileExplorer({
                         className="max-h-[70vh] max-w-full rounded-md border border-border bg-muted/20 object-contain"
                       />
                     </div>
+                  ) : editing && canEdit ? (
+                    <textarea
+                      aria-label="编辑文件内容"
+                      value={draftContent}
+                      onChange={(e) => {
+                        setDraftContent(e.target.value);
+                        if (saveNotice) setSaveNotice("");
+                      }}
+                      onKeyDown={handleEditorKeyDown}
+                      spellCheck={false}
+                      className="h-full min-h-[16rem] w-full resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-5 text-foreground outline-none focus:ring-1 focus:ring-ring"
+                    />
                   ) : isMarkdown && !rawMarkdown && fileData ? (
                     <Markdown>{fileData.content}</Markdown>
                   ) : fileData?.kind === "ok" ? (

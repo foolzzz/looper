@@ -3,6 +3,7 @@ import { randomId } from "@/lib/ids";
 
 export interface V1ErrorDetails {
   current_version?: number;
+  current_sha256?: string;
   manager_id?: string;
   state?: string;
   phase?: string | null;

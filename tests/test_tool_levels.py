@@ -294,6 +294,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "tasks.diff": MACHINE,  # reads bounded unified diffs from a local task repository with read-only git commands
     "tasks.files_list": MACHINE,  # reads a bounded relative file tree from a local task workspace
     "tasks.file_read": MACHINE,  # reads a confined file preview from a local task workspace
+    "tasks.file_write": MACHINE,  # atomically writes UTF-8 text to a confined file in a local task workspace
     "tasks.ports_list": MACHINE,  # inspects local loopback listening TCP ports owned by the current UID
     "tasks.git_status": MACHINE,  # reads git branch, status and recent commits from a local task repository
     "tasks.git_commit_push": MACHINE,  # stages explicit paths, commits and optionally pushes a local task branch
