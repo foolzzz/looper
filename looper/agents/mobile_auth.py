@@ -124,6 +124,13 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "ledger_heartbeat.run",
     "tasks.archive",
     "tasks.unarchive",
+    "brainstorm.create",
+    "brainstorm.run_round1",
+    "brainstorm.run_critique",
+    "brainstorm.ask",
+    "brainstorm.synthesize",
+    "brainstorm.export_erd",
+    "brainstorm.convert_task",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

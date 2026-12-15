@@ -460,7 +460,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
         "quick_squad.presets_delete", "tasks.room_post",
         # First-class non-active task archival: operator-only; no Manager tool.
-        "tasks.archive", "tasks.unarchive", "tasks.archived_list"}
+        "tasks.archive", "tasks.unarchive", "tasks.archived_list",
+        # Multi-Model Brainstorm Room: operator-only blind proposals, critique, synthesis & exports; no Manager tool.
+        "brainstorm.list", "brainstorm.get", "brainstorm.create",
+        "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
+        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

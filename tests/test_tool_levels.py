@@ -314,6 +314,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_env.provision_test": MACHINE,  # launches local/SSH/recipe environment provision command
     "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
+    "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
 }
 
 
