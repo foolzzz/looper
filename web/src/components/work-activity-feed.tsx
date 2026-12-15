@@ -30,6 +30,52 @@ const timestamp = (iso?: string | null) => {
 const bySeq = (events: ActivityEvent[]) => [...new Map(events.map(event => [event.seq, event])).values()];
 const text = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
 
+function toolSemanticBadge(name: string, args: unknown, result: unknown): {
+  tag?: string;
+  stats?: string;
+  preview?: string;
+} {
+  let obj: Record<string, unknown> | null = null;
+  if (args && typeof args === "object" && !Array.isArray(args)) {
+    obj = args as Record<string, unknown>;
+  } else if (typeof args === "string" && args.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(args);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) obj = parsed as Record<string, unknown>;
+    } catch {
+      // Non-JSON string args stay raw inside details.
+    }
+  }
+  const lower = name.toLowerCase();
+  if (obj) {
+    const filePath = typeof obj.file_path === "string" ? obj.file_path
+      : typeof obj.path === "string" ? obj.path : undefined;
+    if (filePath) {
+      const oldStr = typeof obj.old_string === "string" ? obj.old_string : undefined;
+      const newStr = typeof obj.new_string === "string" ? obj.new_string
+        : typeof obj.content === "string" ? obj.content : undefined;
+      let stats: string | undefined;
+      if (oldStr !== undefined || newStr !== undefined) {
+        const adds = newStr ? newStr.split(/\r?\n/).length : 0;
+        const dels = oldStr ? oldStr.split(/\r?\n/).length : 0;
+        stats = `+${adds} -${dels}`;
+      }
+      return { tag: filePath, stats };
+    }
+    const cmd = typeof obj.command === "string" ? obj.command : undefined;
+    if (cmd || lower.includes("bash") || lower.includes("shell") || lower.includes("command")) {
+      const oneLine = (cmd ?? "").replace(/\s+/g, " ").trim();
+      const rawRes = typeof result === "string" ? result : "";
+      const previewLines = rawRes ? rawRes.split(/\r?\n/).filter(Boolean).slice(0, 3).join("\n") : undefined;
+      return {
+        tag: oneLine ? `$ ${oneLine.length > 72 ? `${oneLine.slice(0, 72)}…` : oneLine}` : undefined,
+        preview: previewLines && previewLines.length > 0 ? previewLines : undefined,
+      };
+    }
+  }
+  return {};
+}
+
 /** A step boundary the default view keeps. Progress polls ("进度更新: n/m 完成") do not match. */
 export const isStepMilestone = (summary: string | null | undefined) =>
   /\b(?:started|finished|failed|dispatched)\b/i.test(summary ?? "");
@@ -369,20 +415,36 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
           </div>;
         }
         const row = entry.row;
-        if (row.source === "tool") return <Fragment key={row.key}>
+        if (row.source === "tool") {
+          const badge = toolSemanticBadge(row.name, row.args, row.result);
+          return <Fragment key={row.key}>
           {dividerBefore === row.key && <WorkSinceAway />}
           <details data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined}
             className={cn("shrink-0 rounded-lg border text-xs transition-colors",
               row.isError ? "border-destructive/40 bg-destructive/5" : "border-border/60 bg-card/40 hover:bg-accent/50")}>
-          <summary className={cn("min-h-11 cursor-pointer break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring",
+          <summary className={cn("flex min-h-11 cursor-pointer flex-wrap items-center gap-2 break-words px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring",
             row.isError && "font-medium text-destructive")}>
-            工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}
+            <span>工具 · {row.name} · {row.isError ? "失败" : row.result === undefined ? "进行中" : "完成"}</span>
+            {badge.tag && (
+              <code className="max-w-[26rem] truncate rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[11px] text-foreground/85">
+                {badge.tag}
+              </code>
+            )}
+            {badge.stats && (
+              <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{badge.stats}</span>
+            )}
           </summary>
+          {badge.preview && (
+            <pre className="mx-3 mb-2 max-h-20 overflow-hidden whitespace-pre-wrap rounded bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
+              {badge.preview}
+            </pre>
+          )}
           <div className="space-y-2 border-t border-border p-3">
             {row.args !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.args)}</pre>}
             {row.result !== undefined && <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text(row.result)}</pre>}
           </div>
         </details></Fragment>;
+        }
         const criticalTaskEvent = row.source === "task-event" && isCriticalTaskEvent(row.kind);
         const destructiveTaskEvent = row.source === "task-event" && DESTRUCTIVE_TASK_EVENT_KINDS.has(row.kind);
         return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">

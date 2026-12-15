@@ -345,12 +345,26 @@ function WaitingGate({
   };
   const pick = (item: GateAgendaItem) => (option: string) =>
     void send(() => postGateMessage(task.task_id, gate.step, { text: option, agenda_item: item.id, option }), false);
+  const firstOpenWithOptions = gate.agenda.find((item) => item.status === "open" && item.options.length > 0);
 
   return (
     <section
       id={anchor}
       tabIndex={-1}
       aria-labelledby={`${anchor}-title`}
+      onKeyDown={(e) => {
+        if (busy || !takes || !firstOpenWithOptions || e.metaKey || e.ctrlKey || e.altKey) return;
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable)) return;
+        if (/^[1-9]$/.test(e.key)) {
+          const idx = Number(e.key) - 1;
+          const option = firstOpenWithOptions.options[idx];
+          if (option !== undefined) {
+            e.preventDefault();
+            pick(firstOpenWithOptions)(option);
+          }
+        }
+      }}
       className="rounded-lg border-2 border-warning/60 bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
       <div className="space-y-1 border-b border-border px-4 py-3">
@@ -432,6 +446,12 @@ function WaitingGate({
               id={`${anchor}-text`}
               value={text}
               onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing && !busy && text.trim()) {
+                  e.preventDefault();
+                  void send(() => postGateMessage(task.task_id, gate.step, { text }), true);
+                }
+              }}
               rows={3}
               maxLength={GATE_MESSAGE_MAX_CHARS}
               placeholder={chinese ? "回答、追问，或补充规划助手需要知道的信息" : "Answer, ask back, or add what the Planner should know"}
