@@ -544,6 +544,8 @@ def _stripped_document():
     for code in ("invalid_cursor", "cursor_session_mismatch"):
         assert code in codes
         codes.remove(code)
+    # Additive session-fork endpoint; existing /operator_chat/* contracts are unchanged.
+    assert document["paths"].pop("/operator_chat/fork_session", None) is not None
     return document
 
 

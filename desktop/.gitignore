@@ -2,3 +2,5 @@ node_modules/
 dist-cjs/
 release/
 *.tsbuildinfo
+!build/
+!build/**
