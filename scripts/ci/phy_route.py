@@ -150,14 +150,18 @@ def pool_state(fetch: Fetch, repo: str, now: dt.datetime, own_run: str = "",
     if len(runs) > MAX_RUNS:
         raise RuntimeError(f"{len(runs)} active runs; not scanning them all")
     in_flight, reserved, longest, timed_out = 0, 0, 0.0, 0
+    own_run_id = int(own_run) if str(own_run).isdigit() else None
     window = now - dt.timedelta(minutes=LOOKBACK_MIN)
     for run_id in runs:
         jobs = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
         shards_exist = any(str(job.get("name", "")).startswith(SHARD_JOB_PREFIX) for job in jobs)
         if str(run_id) != str(own_run) and runs[run_id] != "completed" and _summary_due_on_pool(jobs):
             reserved += 1
+        # Deterministic tie-break by run_id: only an earlier run (run_id < own_run) reserves pool slots before its
+        # shards exist, so concurrent pushes on an idle pool (cap=6, per_run=4) never mutually yield to hosted.
+        earlier_route = own_run_id is None or int(run_id) < own_run_id
         for job in jobs:
-            if str(run_id) != str(own_run) and not shards_exist and job.get("name") == ROUTE_JOB:
+            if str(run_id) != str(own_run) and earlier_route and not shards_exist and job.get("name") == ROUTE_JOB:
                 done = _parse(job.get("completed_at"))
                 # A route job that is still queued on a crowded hosted pool counts too: runs are not serialized,
                 # so this is how two runs routed together see each other.

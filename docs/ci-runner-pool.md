@@ -51,9 +51,10 @@ not an access boundary (see "Who can run code on the pool").
 - Concurrent runs: the route job's `concurrency` group is per run (`phy-route-<run id>`, `cancel-in-progress:
   false`), so it never waits for or cancels another run's route job. A group shared by all runs keeps only one waiting
   job, and two runs dispatched together cancelled each other's route job (a whole run was cancelled). Runs are
-  therefore not serialized; each route job instead counts the other runs' route jobs that are still queued or running,
+  therefore not serialized; each route job instead counts earlier runs (`run_id < own_run`) whose route job is still queued or running,
   or finished less than 10 minutes ago without shard jobs yet, as `PER_RUN` reserved pods (`RESERVE_MIN`; a run that
-  decided hosted reserves too, which is conservative). Shard jobs only exist after the route job and the `changes` job
+  decided hosted reserves too, which is conservative). Breaking ties by `run_id` ensures concurrent pushes on an idle
+  pool give the earliest run the pool instead of mutually yielding to hosted runners. Shard jobs only exist after the route job and the `changes` job
   have finished, which is why the reservation is needed. A run whose shards all ran on the pool and succeeded, and
   whose summary job does not exist yet (it waits for the hosted prerequisites), reserves 1 pod for that job; once
   created and queued, the job counts in `in_flight` instead. Bound: two `auto` route jobs that run at the same instant see each other (both are queued or running), so
