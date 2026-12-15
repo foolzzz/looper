@@ -5,9 +5,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_LOCAL_URL,
+  createDirectTask,
   discoverLocalServerUrl,
+  fetchAttentionCountIfEnabled,
+  fetchOperatorChatTargets,
   fetchServerSummary,
+  fetchTargetRecentMessages,
+  fetchWaitingUserGates,
   readOperatorToken,
+  replyToGate,
   requestLocalSignInUrl,
   sendQuickAskMessage,
 } from "./local-auth";
@@ -182,6 +188,199 @@ describe("local-auth", () => {
       text: "check status",
       bearerToken: "test-op-token",
     });
-    expect(sent).toEqual({ messageId: "m-1", sessionId: "s-1" });
+    expect(sent).toEqual({ messageId: "m-1", sessionId: "s-1", correlationId: undefined });
+  });
+
+  it("gates attention/summary behind attention/settings_get enabled=true", async () => {
+    let summaryCalls = 0;
+    let enabled = false;
+
+    const { url } = await startTestServer((req, res) => {
+      if (req.url === "/api/v1/attention/settings_get") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", result: { enabled } }));
+        return;
+      }
+      if (req.url === "/api/v1/attention/summary") {
+        summaryCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", result: { total: 5, sections: [] } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    // Disabled -> must NOT call /api/v1/attention/summary
+    const offCount = await fetchAttentionCountIfEnabled({ baseUrl: url, bearerToken: "tok" });
+    expect(offCount).toBeNull();
+    expect(summaryCalls).toBe(0);
+
+    // Enabled -> calls /api/v1/attention/summary and returns total
+    enabled = true;
+    const onCount = await fetchAttentionCountIfEnabled({ baseUrl: url, bearerToken: "tok" });
+    expect(onCount).toBe(5);
+    expect(summaryCalls).toBe(1);
+  });
+
+  it("fetches waiting user gates, replies to gates, resolves chat targets/messages, and creates direct tasks", async () => {
+    const receivedBodies: Record<string, unknown> = {};
+    const { url } = await startTestServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsed = body ? JSON.parse(body) : {};
+        receivedBodies[req.url || ""] = parsed;
+        if (req.url === "/api/v1/ops/gates/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                gates: [
+                  {
+                    task: { task_id: "t-1", name: "Ship desktop" },
+                    gate: {
+                      step: "approval",
+                      topic: "Confirm release",
+                      agenda: [{ id: "q1", question: "Ship now?", options: ["Approve", "Wait"], status: "open" }],
+                    },
+                  },
+                ],
+                total: 1,
+                counts: { waiting_user: 2 },
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/v1/ops/gates/reply") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { delivered: "queued" } }));
+          return;
+        }
+        if (req.url === "/api/v1/operator_chat/targets") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                targets: [
+                  { kind: "manager", id: "manager", name: "Manager", can_send: true },
+                  { kind: "manager", id: "mgr-ops", name: "Ops Manager", can_send: true },
+                  { kind: "planner", id: "planner-t-1", task_id: "t-1", name: "Ship desktop", status: "running", can_send: true },
+                  { kind: "worker", id: "w-1", task_id: "t-1", status: "running", can_send: false },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/v1/operator_chat/sessions") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { sessions: [{ session_id: "web-1" }] } }));
+          return;
+        }
+        if (req.url === "/api/v1/operator_chat/messages") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              status: "ok",
+              result: {
+                messages: [
+                  { message_id: "1", role: "user", content: "hello", created_at: "2026-12-01T00:00:00Z" },
+                  { message_id: "2", role: "assistant", content: "hi there", created_at: "2026-12-01T00:00:01Z" },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/v1/operator_chat/send") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { correlation_id: "corr-1" } }));
+          return;
+        }
+        if (req.url === "/api/v1/project_admin/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { projects: [{ project_id: "proj-default", name: "Main" }] } }));
+          return;
+        }
+        if (req.url === "/api/v1/tasks/create") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", result: { task_id: "task-99", project_id: "proj-default", status: "ready" } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const gatesRes = await fetchWaitingUserGates({ baseUrl: url, bearerToken: "tok" });
+    expect(gatesRes.total).toBe(2);
+    expect(gatesRes.gates).toHaveLength(1);
+    expect(gatesRes.gates[0].quickApproveOption).toBe("Approve");
+
+    const replyRes = await replyToGate({
+      baseUrl: url,
+      bearerToken: "tok",
+      taskId: "t-1",
+      step: "approval",
+      text: "Approve",
+      agendaItemId: "q1",
+      option: "Approve",
+    });
+    expect(replyRes.delivered).toBe("queued");
+    expect(receivedBodies["/api/v1/ops/gates/reply"]).toEqual({
+      task_id: "t-1",
+      gate: "approval",
+      text: "Approve",
+      agenda_item: "q1",
+      option: "Approve",
+    });
+
+    const targets = await fetchOperatorChatTargets({ baseUrl: url, bearerToken: "tok" });
+    expect(targets.map((t) => `${t.kind}:${t.id}`)).toEqual([
+      "manager:manager",
+      "manager:mgr-ops",
+      "planner:planner-t-1",
+    ]);
+
+    const recent = await fetchTargetRecentMessages({
+      baseUrl: url,
+      bearerToken: "tok",
+      target: { kind: "manager", id: "mgr-ops" },
+    });
+    expect(recent.sessionId).toBe("web-1");
+    expect(recent.messages).toHaveLength(2);
+
+    const sentWithAttach = await sendQuickAskMessage({
+      baseUrl: url,
+      bearerToken: "tok",
+      text: "Inspect screenshot",
+      target: { kind: "manager", id: "mgr-ops" },
+      sessionId: "web-1",
+      attachments: [{ filename: "clip.png", content_base64: "AAAA" }],
+    });
+    expect(sentWithAttach.correlationId).toBe("corr-1");
+    expect(receivedBodies["/api/v1/operator_chat/send"]).toEqual({
+      text: "Inspect screenshot",
+      target: { kind: "manager", id: "mgr-ops" },
+      session_id: "web-1",
+      attachments: [{ filename: "clip.png", content_base64: "AAAA" }],
+    });
+
+    const created = await createDirectTask({
+      baseUrl: url,
+      bearerToken: "tok",
+      requirement: "Fix login flaky test",
+    });
+    expect(created).toEqual({ taskId: "task-99", projectId: "proj-default", status: "ready" });
+    expect(receivedBodies["/api/v1/tasks/create"]).toEqual({
+      project_id: "proj-default",
+      requirement: "Fix login flaky test",
+    });
   });
 });

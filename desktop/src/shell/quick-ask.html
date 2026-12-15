@@ -2,123 +2,782 @@
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
     <title>Quick Ask Looper</title>
     <style>
       :root, :root[data-theme="dark"] {
-        --bg: rgba(24, 24, 28, 0.94);
-        --input-bg: #111114;
-        --border: rgba(255, 255, 255, 0.1);
+        --bg: rgba(24, 24, 28, 0.95);
+        --surface: rgba(255, 255, 255, 0.04);
+        --input-bg: #111115;
+        --border: rgba(255, 255, 255, 0.11);
         --fg: #ebebef;
         --muted: #9a9aa4;
-        --btn-bg: rgba(255, 255, 255, 0.06);
+        --btn-bg: rgba(255, 255, 255, 0.07);
+        --btn-hover: rgba(255, 255, 255, 0.12);
         --accent: #7c85e6;
+        --accent-hover: #6c75de;
+        --warn: #f5b942;
+        --warn-bg: rgba(245, 158, 11, 0.13);
+        --warn-border: rgba(245, 158, 11, 0.34);
         --ok: #34d399;
         --err: #f06a6a;
+        --chip-bg: rgba(124, 133, 230, 0.15);
+        --chip-border: rgba(124, 133, 230, 0.32);
       }
       :root[data-theme="light"] {
-        --bg: rgba(250, 250, 248, 0.96);
+        --bg: rgba(250, 250, 248, 0.97);
+        --surface: rgba(24, 24, 27, 0.035);
         --input-bg: #ffffff;
-        --border: rgba(24, 24, 27, 0.1);
+        --border: rgba(24, 24, 27, 0.12);
         --fg: #1c1c20;
-        --muted: #686872;
-        --btn-bg: rgba(24, 24, 27, 0.055);
+        --muted: #666672;
+        --btn-bg: rgba(24, 24, 27, 0.06);
+        --btn-hover: rgba(24, 24, 27, 0.11);
         --accent: #4f58c8;
+        --accent-hover: #424ab4;
+        --warn: #b45309;
+        --warn-bg: rgba(217, 119, 6, 0.1);
+        --warn-border: rgba(217, 119, 6, 0.3);
         --ok: #16a34a;
         --err: #dc3545;
+        --chip-bg: rgba(79, 88, 200, 0.1);
+        --chip-border: rgba(79, 88, 200, 0.28);
       }
       * { box-sizing: border-box; }
       html, body {
         margin: 0;
         padding: 0;
-        height: 100%;
-        background: var(--bg);
+        background: transparent;
         color: var(--fg);
-        font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
-        border-radius: 14px;
-        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
         -webkit-font-smoothing: antialiased;
+        overflow: hidden;
       }
       .wrap {
-        height: 100%;
+        width: 100%;
+        max-height: 480px;
         display: flex;
         flex-direction: column;
-        padding: 14px 16px;
+        background: var(--bg);
         border: 1px solid var(--border);
         border-radius: 14px;
-        gap: 10px;
+        padding: 12px 14px;
+        gap: 9px;
+        position: relative;
+        overflow: hidden;
       }
+      .wrap.drag-over {
+        border-color: var(--accent);
+        box-shadow: inset 0 0 0 1px var(--accent);
+      }
+      .drop-overlay {
+        position: absolute;
+        inset: 0;
+        background: rgba(124, 133, 230, 0.14);
+        backdrop-filter: blur(2px);
+        border-radius: 14px;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--fg);
+        pointer-events: none;
+        z-index: 20;
+      }
+      .wrap.drag-over .drop-overlay {
+        display: flex;
+      }
+
       .header {
         display: flex;
-        justify-content: space-between;
         align-items: center;
-        font-size: 12px;
-        color: var(--muted);
+        justify-content: space-between;
+        gap: 10px;
       }
-      textarea {
+      .target-group {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
         flex: 1;
+      }
+      .target-prefix {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      select.target-select {
+        flex: 1;
+        min-width: 0;
+        max-width: 340px;
+        height: 28px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--input-bg);
+        color: var(--fg);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 0 8px;
+        outline: none;
+      }
+      select.target-select:focus {
+        border-color: var(--accent);
+      }
+      .server-badge {
+        font-size: 11px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 180px;
+      }
+
+      /* Inline Pending Gate Banner */
+      .gate-banner {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-bg);
+      }
+      .gate-banner.visible {
+        display: flex;
+      }
+      .gate-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .gate-meta {
+        min-width: 0;
+        flex: 1;
+      }
+      .gate-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--warn);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .gate-question {
+        font-size: 11px;
+        color: var(--fg);
+        opacity: 0.9;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-top: 1px;
+      }
+      .gate-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .gate-reply-row {
+        display: none;
+        gap: 6px;
+        align-items: center;
+      }
+      .gate-reply-row.visible {
+        display: flex;
+      }
+      .gate-reply-input {
+        flex: 1;
+        height: 26px;
+        border-radius: 7px;
+        border: 1px solid var(--warn-border);
+        background: var(--input-bg);
+        color: var(--fg);
+        font-size: 12px;
+        padding: 0 8px;
+        outline: none;
+      }
+      .gate-reply-input:focus {
+        border-color: var(--warn);
+      }
+
+      /* Compact Recent 3-Message Preview */
+      .recent-box {
+        display: none;
+        flex-direction: column;
+        gap: 4px;
+        padding: 7px 10px;
+        border-radius: 9px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        max-height: 98px;
+        overflow-y: auto;
+      }
+      .recent-box.visible {
+        display: flex;
+      }
+      .recent-item {
+        display: flex;
+        align-items: baseline;
+        gap: 7px;
+        font-size: 11.5px;
+        line-height: 1.35;
+        min-width: 0;
+      }
+      .recent-role {
+        flex-shrink: 0;
+        font-size: 10px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        color: var(--muted);
+        width: 44px;
+      }
+      .recent-role.user {
+        color: var(--accent);
+      }
+      .recent-text {
+        min-width: 0;
+        flex: 1;
+        color: var(--fg);
+        opacity: 0.9;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* Attached Chips */
+      .chips {
+        display: none;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-height: 62px;
+        overflow-y: auto;
+      }
+      .chips.visible {
+        display: flex;
+      }
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 26px;
+        padding: 0 7px;
+        border-radius: 7px;
+        background: var(--chip-bg);
+        border: 1px solid var(--chip-border);
+        font-size: 11px;
+        color: var(--fg);
+        max-width: 220px;
+      }
+      .chip-thumb {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        object-fit: cover;
+        flex-shrink: 0;
+      }
+      .chip-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .chip-remove {
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+        padding: 0 2px;
+        height: auto;
+      }
+      .chip-remove:hover {
+        color: var(--fg);
+      }
+
+      textarea#prompt {
         width: 100%;
+        min-height: 76px;
+        max-height: 138px;
         resize: none;
         border-radius: 10px;
         border: 1px solid var(--border);
         background: var(--input-bg);
         color: var(--fg);
-        padding: 10px 12px;
-        font-size: 14px;
-        line-height: 1.5;
+        padding: 9px 11px;
+        font-size: 13.5px;
+        line-height: 1.45;
         font-family: inherit;
         outline: none;
       }
-      textarea:focus { border-color: var(--accent); }
+      textarea#prompt:focus {
+        border-color: var(--accent);
+      }
+
       .footer {
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 10px;
         font-size: 11px;
         color: var(--muted);
       }
-      .actions { display: flex; gap: 8px; }
+      .footer-left {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        flex: 1;
+      }
+      .hints {
+        font-size: 10.5px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .status {
+        color: var(--muted);
+        min-height: 14px;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .status.error { color: var(--err); }
+      .status.ok { color: var(--ok); }
+
+      .actions {
+        display: flex;
+        gap: 6px;
+        flex-shrink: 0;
+      }
       button {
-        height: 28px;
-        padding: 0 12px;
-        border-radius: 8px;
+        height: 27px;
+        padding: 0 10px;
+        border-radius: 7px;
         border: 1px solid var(--border);
         background: var(--btn-bg);
         color: var(--fg);
-        font-size: 12px;
+        font-size: 11.5px;
         font-weight: 500;
         cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        background: var(--btn-hover);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
       }
       button.primary {
         background: var(--accent);
         border-color: var(--accent);
         color: #fff;
       }
-      .status { color: var(--muted); min-height: 16px; }
-      .status.error { color: var(--err); }
-      .status.ok { color: var(--ok); }
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+      button.warn {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+        color: var(--warn);
+      }
+      button.sm {
+        height: 23px;
+        padding: 0 8px;
+        font-size: 11px;
+      }
     </style>
   </head>
   <body>
-    <div class="wrap">
+    <div id="root" class="wrap">
+      <div class="drop-overlay">Drop files or images to attach</div>
+
       <div class="header">
-        <span id="target-label">Quick Ask → Manager</span>
-        <span>Esc to close · ↵ Send · ⌘↵ Send & Open</span>
+        <div class="target-group">
+          <span class="target-prefix">Quick Ask</span>
+          <select id="target-select" class="target-select" aria-label="Message target">
+            <option value="manager:manager">Manager</option>
+          </select>
+        </div>
+        <span id="server-badge" class="server-badge">Local Looper</span>
       </div>
-      <textarea id="prompt" placeholder="Ask Looper Manager to check a PR, start a task, or inspect alerts…" autofocus></textarea>
+
+      <div id="gate-banner" class="gate-banner" role="region" aria-label="Pending Gate">
+        <div class="gate-top">
+          <div class="gate-meta">
+            <div id="gate-title" class="gate-title"></div>
+            <div id="gate-question" class="gate-question"></div>
+          </div>
+          <div class="gate-actions">
+            <button id="btn-gate-approve" class="warn sm" type="button" style="display:none">Approve</button>
+            <button id="btn-gate-reply-toggle" class="sm" type="button">Quick Reply</button>
+            <button id="btn-gate-open" class="sm" type="button">Open</button>
+          </div>
+        </div>
+        <div id="gate-reply-row" class="gate-reply-row">
+          <input
+            id="gate-reply-input"
+            class="gate-reply-input"
+            type="text"
+            placeholder="Type your reply to this gate and press Enter…"
+          />
+          <button id="btn-gate-reply-send" class="primary sm" type="button">Reply</button>
+        </div>
+      </div>
+
+      <div id="recent-box" class="recent-box" aria-label="Recent messages"></div>
+
+      <div id="chips" class="chips" aria-label="Attached files"></div>
+
+      <textarea
+        id="prompt"
+        placeholder="Ask Looper, paste an image, or drop local files… (⌘⇧↵ creates a direct task)"
+        autofocus
+      ></textarea>
+
       <div class="footer">
-        <span id="status" class="status"></span>
+        <div class="footer-left">
+          <span id="status" class="status"></span>
+          <span class="hints">↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide</span>
+        </div>
         <div class="actions">
-          <button id="btn-cancel" type="button">Cancel</button>
-          <button id="btn-send" class="primary" type="button">Send</button>
+          <button id="btn-task" type="button" title="Create direct task (Cmd+Shift+Enter)">New Task</button>
+          <button id="btn-send" class="primary" type="button" title="Send message (Enter)">Send</button>
         </div>
       </div>
     </div>
+
     <script>
       const api = window.looperShell;
-      const input = document.getElementById("prompt");
+      const rootEl = document.getElementById("root");
+      const targetSelect = document.getElementById("target-select");
+      const serverBadge = document.getElementById("server-badge");
+      const gateBanner = document.getElementById("gate-banner");
+      const gateTitleEl = document.getElementById("gate-title");
+      const gateQuestionEl = document.getElementById("gate-question");
+      const btnGateApprove = document.getElementById("btn-gate-approve");
+      const btnGateReplyToggle = document.getElementById("btn-gate-reply-toggle");
+      const btnGateOpen = document.getElementById("btn-gate-open");
+      const gateReplyRow = document.getElementById("gate-reply-row");
+      const gateReplyInput = document.getElementById("gate-reply-input");
+      const btnGateReplySend = document.getElementById("btn-gate-reply-send");
+      const recentBox = document.getElementById("recent-box");
+      const chipsEl = document.getElementById("chips");
+      const inputEl = document.getElementById("prompt");
       const statusEl = document.getElementById("status");
-      const labelEl = document.getElementById("target-label");
+      const btnSend = document.getElementById("btn-send");
+      const btnTask = document.getElementById("btn-task");
+
+      const MAX_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024;
+      const MAX_ATTACHMENTS = 5;
+
+      let targets = [{ kind: "manager", id: "manager", name: "Manager", canSend: true }];
+      let selectedTargetKey = "manager:manager";
+      let currentSessionId = null;
+      let pendingGates = [];
+      let pendingGatesTotal = 0;
+      let attachments = []; // { id, filename, filePath, previewDataUrl, contentBase64, isImage }
+      let busy = false;
+      let resizeRaf = 0;
+
+      function setStatus(text, kind) {
+        statusEl.className = "status" + (kind ? " " + kind : "");
+        statusEl.textContent = text || "";
+      }
+
+      function scheduleResize() {
+        if (resizeRaf) cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          const contentHeight = Math.ceil(rootEl.scrollHeight);
+          const clamped = Math.max(180, Math.min(480, contentHeight));
+          api.resizeQuickAsk(clamped).catch(() => {});
+        });
+      }
+
+      function autoGrowPrompt() {
+        inputEl.style.height = "auto";
+        const next = Math.max(76, Math.min(138, inputEl.scrollHeight));
+        inputEl.style.height = next + "px";
+        scheduleResize();
+      }
+
+      function targetKey(t) {
+        return t.kind === "planner" ? `planner:${t.taskId || t.id}` : `manager:${t.id}`;
+      }
+
+      function getSelectedTarget() {
+        return (
+          targets.find((t) => targetKey(t) === selectedTargetKey) || {
+            kind: "manager",
+            id: "manager",
+            name: "Manager",
+            canSend: true,
+          }
+        );
+      }
+
+      function toTargetRef(t) {
+        if (t.kind === "planner") {
+          return { kind: "planner", taskId: t.taskId };
+        }
+        return { kind: "manager", id: t.id };
+      }
+
+      function renderTargets() {
+        const prev = selectedTargetKey;
+        targetSelect.textContent = "";
+
+        const managers = targets.filter((t) => t.kind === "manager");
+        const planners = targets.filter((t) => t.kind === "planner");
+
+        if (managers.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = "Managers";
+          for (const m of managers) {
+            const opt = document.createElement("option");
+            opt.value = targetKey(m);
+            opt.textContent = m.id === "manager" ? `${m.name} (Default)` : m.name;
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (planners.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = "Active Tasks";
+          for (const p of planners) {
+            const opt = document.createElement("option");
+            opt.value = targetKey(p);
+            const suffix = p.status ? ` · ${p.status}` : "";
+            opt.textContent = `${p.name}${suffix}`;
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (targets.some((t) => targetKey(t) === prev)) {
+          targetSelect.value = prev;
+          selectedTargetKey = prev;
+        } else if (targets.length > 0) {
+          selectedTargetKey = targetKey(targets[0]);
+          targetSelect.value = selectedTargetKey;
+        }
+      }
+
+      function renderGateBanner() {
+        const top = pendingGates[0];
+        if (!top) {
+          gateBanner.classList.remove("visible");
+          gateReplyRow.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+
+        const extra = pendingGatesTotal > 1 ? ` (+${pendingGatesTotal - 1} more)` : "";
+        gateTitleEl.textContent = `Pending Gate · ${top.taskName}: ${top.topic}${extra}`;
+        gateQuestionEl.textContent = top.question || "Waiting for your decision";
+
+        if (top.quickApproveOption) {
+          btnGateApprove.style.display = "inline-block";
+          const label =
+            top.quickApproveOption.length > 18
+              ? top.quickApproveOption.slice(0, 17) + "…"
+              : top.quickApproveOption;
+          btnGateApprove.textContent = `Approve (${label})`;
+        } else {
+          btnGateApprove.style.display = "none";
+        }
+
+        gateBanner.classList.add("visible");
+        scheduleResize();
+      }
+
+      function renderRecentMessages(messages) {
+        recentBox.textContent = "";
+        if (!Array.isArray(messages) || messages.length === 0) {
+          recentBox.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+        const recent = messages.slice(-3);
+        for (const msg of recent) {
+          const row = document.createElement("div");
+          row.className = "recent-item";
+
+          const roleEl = document.createElement("span");
+          const isUser = msg.role === "user" || msg.role === "operator";
+          roleEl.className = "recent-role" + (isUser ? " user" : "");
+          roleEl.textContent = isUser ? "You" : "Agent";
+
+          const textEl = document.createElement("span");
+          textEl.className = "recent-text";
+          textEl.textContent = String(msg.content || "").replace(/\s+/g, " ").trim();
+
+          row.appendChild(roleEl);
+          row.appendChild(textEl);
+          recentBox.appendChild(row);
+        }
+        recentBox.classList.add("visible");
+        scheduleResize();
+      }
+
+      function renderChips() {
+        chipsEl.textContent = "";
+        if (attachments.length === 0) {
+          chipsEl.classList.remove("visible");
+          scheduleResize();
+          return;
+        }
+        for (const item of attachments) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          chip.title = item.filePath || item.filename;
+
+          if (item.previewDataUrl) {
+            const img = document.createElement("img");
+            img.className = "chip-thumb";
+            img.src = item.previewDataUrl;
+            img.alt = item.filename;
+            chip.appendChild(img);
+          }
+
+          const name = document.createElement("span");
+          name.className = "chip-name";
+          name.textContent = item.filename;
+          chip.appendChild(name);
+
+          const removeBtn = document.createElement("button");
+          removeBtn.className = "chip-remove";
+          removeBtn.type = "button";
+          removeBtn.textContent = "×";
+          removeBtn.setAttribute("aria-label", `Remove ${item.filename}`);
+          removeBtn.addEventListener("click", () => {
+            attachments = attachments.filter((a) => a.id !== item.id);
+            renderChips();
+          });
+          chip.appendChild(removeBtn);
+
+          chipsEl.appendChild(chip);
+        }
+        chipsEl.classList.add("visible");
+        scheduleResize();
+      }
+
+      function readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(reader.error || new Error("Failed to read file"));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function addFileAttachment(file, fallbackName) {
+        if (attachments.length >= MAX_ATTACHMENTS) {
+          setStatus(`Up to ${MAX_ATTACHMENTS} attachments per message`, "error");
+          return;
+        }
+        const filePath = api.getPathForFile(file) || "";
+        const filename = file.name || fallbackName || "attachment";
+        const isImage = Boolean(file.type && file.type.startsWith("image/"));
+        let previewDataUrl = "";
+        let contentBase64 = "";
+
+        if (isImage && file.size <= MAX_IMAGE_UPLOAD_BYTES) {
+          try {
+            const dataUrl = await readFileAsDataUrl(file);
+            previewDataUrl = dataUrl;
+            const commaIdx = dataUrl.indexOf(",");
+            if (commaIdx >= 0) {
+              contentBase64 = dataUrl.slice(commaIdx + 1);
+            }
+          } catch {
+            // Keep filename/path even if preview read fails
+          }
+        }
+
+        attachments.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          filename,
+          filePath,
+          previewDataUrl,
+          contentBase64,
+          isImage,
+        });
+        renderChips();
+      }
+
+      function composeFinalText(rawText, targetKind) {
+        const lines = [];
+        const trimmed = rawText.trim();
+        if (trimmed) {
+          lines.push(trimmed);
+        }
+        const pathNotes = [];
+        for (const att of attachments) {
+          if (att.filePath) {
+            pathNotes.push(`[Attached file: ${att.filePath}]`);
+          } else if (targetKind !== "manager" && att.filename) {
+            pathNotes.push(`[Attached: ${att.filename}]`);
+          }
+        }
+        if (pathNotes.length > 0) {
+          lines.push(pathNotes.join("\n"));
+        }
+        if (lines.length === 0 && attachments.length > 0) {
+          lines.push(`Attached: ${attachments.map((a) => a.filename).join(", ")}`);
+        }
+        return lines.join("\n\n");
+      }
+
+      async function loadRecentForCurrentTarget() {
+        const target = getSelectedTarget();
+        currentSessionId = null;
+        try {
+          const res = await api.getQuickAskMessages(toTargetRef(target));
+          if (res.ok) {
+            currentSessionId = res.sessionId || null;
+            renderRecentMessages(res.messages || []);
+          } else {
+            renderRecentMessages([]);
+          }
+        } catch {
+          renderRecentMessages([]);
+        }
+      }
+
+      async function refreshContext() {
+        try {
+          const [targetsRes, gatesRes] = await Promise.all([
+            api.getQuickAskTargets(),
+            api.getQuickAskPendingGates(),
+          ]);
+          if (targetsRes && Array.isArray(targetsRes.targets) && targetsRes.targets.length > 0) {
+            targets = targetsRes.targets;
+            renderTargets();
+          }
+          if (gatesRes && Array.isArray(gatesRes.gates)) {
+            pendingGates = gatesRes.gates;
+            pendingGatesTotal = gatesRes.total || gatesRes.gates.length;
+            renderGateBanner();
+          }
+          await loadRecentForCurrentTarget();
+        } catch {
+          // Non-fatal when server is offline
+        }
+        scheduleResize();
+      }
 
       function applyState(s) {
         if (!s) return;
@@ -126,39 +785,251 @@
           document.documentElement.dataset.theme = s.resolvedTheme;
         }
         if (s.activeServer) {
-          labelEl.textContent = `Quick Ask → ${s.activeServer.name} Manager`;
+          serverBadge.textContent = s.activeServer.name || s.activeServer.url;
+        }
+        if (Array.isArray(s.waitingUserGates)) {
+          pendingGates = s.waitingUserGates;
+          pendingGatesTotal = s.waitingUserGatesTotal || s.waitingUserGates.length;
+          renderGateBanner();
         }
       }
-      api.getState().then(applyState).catch(() => {});
-      api.onStateChanged(applyState);
 
       async function send(openAfter) {
-        const text = input.value.trim();
+        if (busy) return;
+        const target = getSelectedTarget();
+        const text = composeFinalText(inputEl.value, target.kind);
         if (!text) return;
-        statusEl.className = "status";
-        statusEl.textContent = "Sending…";
-        const res = await api.submitQuickAsk(text, openAfter);
-        if (res.ok) {
-          input.value = "";
-          statusEl.className = "status ok";
-          statusEl.textContent = "Sent to Manager";
-          setTimeout(() => api.closeQuickAsk(), 250);
-        } else {
-          statusEl.className = "status error";
-          statusEl.textContent = res.error || "Failed to send";
+
+        const uploadAttachments =
+          target.kind === "manager"
+            ? attachments
+                .filter((a) => a.contentBase64)
+                .map((a) => ({ filename: a.filename, content_base64: a.contentBase64 }))
+            : [];
+
+        busy = true;
+        btnSend.disabled = true;
+        btnTask.disabled = true;
+        setStatus(`Sending to ${target.name}…`);
+
+        try {
+          const res = await api.submitQuickAsk({
+            text,
+            target: toTargetRef(target),
+            sessionId: target.kind === "manager" ? currentSessionId : null,
+            attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+            openMainAfter: Boolean(openAfter),
+          });
+          if (res.ok) {
+            inputEl.value = "";
+            attachments = [];
+            renderChips();
+            autoGrowPrompt();
+            setStatus(`Sent to ${target.name}`, "ok");
+            setTimeout(() => api.closeQuickAsk(), 220);
+          } else {
+            setStatus(res.error || "Failed to send", "error");
+          }
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : "Failed to send", "error");
+        } finally {
+          busy = false;
+          btnSend.disabled = false;
+          btnTask.disabled = false;
         }
       }
 
-      document.getElementById("btn-send").addEventListener("click", () => send(true));
-      document.getElementById("btn-cancel").addEventListener("click", () => api.closeQuickAsk());
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          api.closeQuickAsk();
-        } else if (e.key === "Enter" && !e.shiftKey) {
+      async function launchDirectTask() {
+        if (busy) return;
+        const requirement = composeFinalText(inputEl.value, "task");
+        if (!requirement) return;
+
+        busy = true;
+        btnSend.disabled = true;
+        btnTask.disabled = true;
+        setStatus("Creating task…");
+
+        try {
+          const res = await api.createDirectTask({ requirement, openMainAfter: true });
+          if (res.ok) {
+            inputEl.value = "";
+            attachments = [];
+            renderChips();
+            autoGrowPrompt();
+            setStatus(`Task created (${res.taskId})`, "ok");
+            setTimeout(() => api.closeQuickAsk(), 220);
+          } else {
+            setStatus(res.error || "Failed to create task", "error");
+          }
+        } catch (err) {
+          setStatus(err instanceof Error ? err.message : "Failed to create task", "error");
+        } finally {
+          busy = false;
+          btnSend.disabled = false;
+          btnTask.disabled = false;
+        }
+      }
+
+      async function submitGateReply(text, agendaItemId, option) {
+        const top = pendingGates[0];
+        if (!top || busy) return;
+        const trimmed = String(text || "").trim();
+        if (!trimmed) return;
+
+        busy = true;
+        setStatus("Replying to gate…");
+        try {
+          const res = await api.replyQuickAskGate({
+            taskId: top.taskId,
+            step: top.step,
+            text: trimmed,
+            agendaItemId: agendaItemId ?? null,
+            option: option ?? null,
+          });
+          if (res.ok) {
+            gateReplyInput.value = "";
+            gateReplyRow.classList.remove("visible");
+            setStatus("Gate reply sent", "ok");
+            await refreshContext();
+          } else {
+            setStatus(res.error || "Gate reply failed", "error");
+          }
+        } finally {
+          busy = false;
+        }
+      }
+
+      // Wire events
+      targetSelect.addEventListener("change", () => {
+        selectedTargetKey = targetSelect.value;
+        void loadRecentForCurrentTarget();
+        inputEl.focus();
+      });
+
+      btnSend.addEventListener("click", () => void send(false));
+      btnTask.addEventListener("click", () => void launchDirectTask());
+
+      btnGateOpen.addEventListener("click", () => {
+        const top = pendingGates[0];
+        const hash = top ? `#tasks/${encodeURIComponent(top.taskId)}` : "#gates";
+        void api.openMainRoute(hash);
+        void api.closeQuickAsk();
+      });
+
+      btnGateApprove.addEventListener("click", () => {
+        const top = pendingGates[0];
+        if (!top || !top.quickApproveOption) return;
+        void submitGateReply(
+          top.quickApproveOption,
+          top.agendaItemId,
+          top.agendaItemId ? top.quickApproveOption : null,
+        );
+      });
+
+      btnGateReplyToggle.addEventListener("click", () => {
+        const willShow = !gateReplyRow.classList.contains("visible");
+        gateReplyRow.classList.toggle("visible", willShow);
+        if (willShow) {
+          gateReplyInput.focus();
+        }
+        scheduleResize();
+      });
+
+      btnGateReplySend.addEventListener("click", () => {
+        void submitGateReply(gateReplyInput.value, null, null);
+      });
+
+      gateReplyInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
           e.preventDefault();
-          send(e.metaKey || e.ctrlKey);
+          void submitGateReply(gateReplyInput.value, null, null);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          gateReplyRow.classList.remove("visible");
+          inputEl.focus();
+          scheduleResize();
         }
       });
+
+      inputEl.addEventListener("input", autoGrowPrompt);
+
+      inputEl.addEventListener("paste", (e) => {
+        const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+        const imageItems = items.filter((item) => item.kind === "file" && item.type.startsWith("image/"));
+        if (imageItems.length === 0) return;
+        e.preventDefault();
+        for (let i = 0; i < imageItems.length; i += 1) {
+          const file = imageItems[i].getAsFile();
+          if (file) {
+            const ext = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+            void addFileAttachment(file, `clipboard-${Date.now()}-${i + 1}.${ext}`);
+          }
+        }
+      });
+
+      let dragDepth = 0;
+      rootEl.addEventListener("dragenter", (e) => {
+        e.preventDefault();
+        dragDepth += 1;
+        rootEl.classList.add("drag-over");
+      });
+      rootEl.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      });
+      rootEl.addEventListener("dragleave", (e) => {
+        e.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) {
+          rootEl.classList.remove("drag-over");
+        }
+      });
+      rootEl.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dragDepth = 0;
+        rootEl.classList.remove("drag-over");
+        const dropped = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+        for (const file of dropped) {
+          void addFileAttachment(file, file.name);
+        }
+        inputEl.focus();
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          void api.closeQuickAsk();
+        }
+      });
+
+      inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          if (e.shiftKey && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            void launchDirectTask();
+          } else if (!e.shiftKey) {
+            e.preventDefault();
+            void send(e.metaKey || e.ctrlKey);
+          }
+        }
+      });
+
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(() => scheduleResize());
+        ro.observe(rootEl);
+      }
+
+      api.getState().then(applyState).catch(() => {});
+      api.onStateChanged(applyState);
+      api.onQuickAskShown(() => {
+        setStatus("");
+        void refreshContext();
+        setTimeout(() => inputEl.focus(), 30);
+      });
+
+      void refreshContext();
+      scheduleResize();
     </script>
   </body>
 </html>

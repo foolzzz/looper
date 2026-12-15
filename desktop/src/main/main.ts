@@ -21,10 +21,18 @@ import {
   shell,
 } from "electron";
 import {
+  type QuickAskAttachmentPayload,
+  type QuickAskTargetRef,
   type ServerLiveSummary,
+  createDirectTask,
   discoverLocalServerUrl,
+  fetchAttentionCountIfEnabled,
+  fetchOperatorChatTargets,
   fetchServerSummary,
+  fetchTargetRecentMessages,
+  fetchWaitingUserGates,
   readOperatorToken,
+  replyToGate,
   requestLocalSignInUrl,
   resolveRuntimeRoot,
   sendQuickAskMessage,
@@ -35,6 +43,11 @@ import {
   runLooperServiceAction,
 } from "../core/local-service";
 import {
+  type DesktopNotificationEventKind,
+  extractHashFromUrl,
+  shouldSuppressForFocusedWindows,
+} from "../core/notification-policy";
+import {
   LOCAL_SERVER_ID,
   type LooperServerEntry,
   ServerStore,
@@ -43,6 +56,21 @@ import {
   selectReachableEndpoint,
 } from "../core/server-store";
 import { verifyPinnedOrSystemCert } from "../core/tls-pinning";
+import {
+  type TrayGateItem,
+  type TrayMenuAction,
+  type TrayMenuNode,
+  buildTrayPresentation,
+  computeNeedsYouCount,
+} from "../core/tray-controller";
+import {
+  DEFAULT_WINDOW_HEIGHT,
+  DEFAULT_WINDOW_WIDTH,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  loadWindowState,
+  saveWindowState,
+} from "../core/window-state";
 import {
   type WorktreeAppId,
   detectInstalledApps,
@@ -55,6 +83,11 @@ import { checkForUpdates, isTrustedReleaseUrl } from "../core/update-checker";
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
 const OFFLINE_RETRY_MS = 3_000;
+const WINDOW_STATE_SAVE_DEBOUNCE_MS = 250;
+const QUICK_ASK_WIDTH = 680;
+const QUICK_ASK_INITIAL_HEIGHT = 260;
+const QUICK_ASK_MIN_HEIGHT = 180;
+const QUICK_ASK_MAX_HEIGHT = 480;
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 const SCREENSHOT_DIR_INDEX = process.argv.indexOf("--capture-screenshots");
 const SCREENSHOT_DIR =
@@ -85,10 +118,15 @@ let isQuitting = false;
 let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
 let offlineRetryTimer: NodeJS.Timeout | null = null;
-let lastAttentionCount = 0;
+let windowStateSaveTimer: NodeJS.Timeout | null = null;
+let lastNormalMainBounds: { x: number; y: number; width: number; height: number } | null = null;
+let lastNeedsYouCount = 0;
+let lastWaitingGateKeys = new Set<string>();
+let currentTrayIconVariant: "normal" | "attention" | null = null;
 let pendingDeepLinkUri: string | null = null;
 let activeWorkspacePartitionId: string | null = null;
 
+const popOutWindows = new Set<BrowserWindow>();
 const configuredPartitions = new Set<string>();
 const activeServerTokens = new Map<string, string>();
 const activeServerResolvedUrls = new Map<string, string>();
@@ -102,6 +140,9 @@ let latestSummary: ServerLiveSummary = {
   managerBusy: false,
   poolProviders: [],
 };
+let latestWaitingUserGates: TrayGateItem[] = [];
+let latestWaitingUserGatesTotal = 0;
+let latestAttentionTotal: number | null = null;
 const desktopServiceManager = new DesktopServiceManager();
 let latestDesktopServiceRunning = false;
 
@@ -126,25 +167,45 @@ function pngChunk(type: string, data: Buffer): Buffer {
 }
 
 /**
- * Generate a crisp 18x18 monochrome ring template PNG in memory for the macOS Menu Bar Tray.
+ * Generate a crisp 18x18 ring PNG in memory for the macOS Menu Bar Tray.
+ * In "normal" mode, renders as a macOS template image; in "attention" mode, adds
+ * a vivid amber badge dot in the upper-right corner.
  */
-function createTrayTemplateIcon(): Electron.NativeImage {
+function createTrayIcon(variant: "normal" | "attention" = "normal"): Electron.NativeImage {
   const size = 18;
   const rows: Buffer[] = [];
   const cx = (size - 1) / 2;
   const cy = (size - 1) / 2;
+  const dotCx = 13.6;
+  const dotCy = 4.2;
+  const isAttention = variant === "attention";
+  const ringShade = isAttention && nativeTheme.shouldUseDarkColors ? 240 : 24;
+
   for (let y = 0; y < size; y += 1) {
     const row = Buffer.alloc(1 + size * 4, 0);
     for (let x = 0; x < size; x += 1) {
+      const idx = 1 + x * 4;
+      const dotDist = Math.hypot(x - dotCx, y - dotCy);
+      if (isAttention && dotDist <= 3.1) {
+        // Amber attention badge (#f59e0b)
+        row[idx] = 245;
+        row[idx + 1] = 158;
+        row[idx + 2] = 11;
+        row[idx + 3] = 255;
+        continue;
+      }
+      if (isAttention && dotDist <= 4.1) {
+        // Cutout halo around amber dot so the badge reads crisply
+        continue;
+      }
       const dist = Math.hypot(x - cx, y - cy);
       // Clean double-loop ring silhouette (outer ring + inner dot)
       const inRing = dist >= 4.2 && dist <= 7.2;
       const inCenter = dist <= 1.8;
       if (inRing || inCenter) {
-        const idx = 1 + x * 4;
-        row[idx] = 0;
-        row[idx + 1] = 0;
-        row[idx + 2] = 0;
+        row[idx] = isAttention ? ringShade : 0;
+        row[idx + 1] = isAttention ? ringShade : 0;
+        row[idx + 2] = isAttention ? ringShade : 0;
         row[idx + 3] = 255;
       }
     }
@@ -164,7 +225,7 @@ function createTrayTemplateIcon(): Electron.NativeImage {
   ]);
   const img = nativeImage.createFromBuffer(png, { scaleFactor: 1.0 });
   if (process.platform === "darwin") {
-    img.setTemplateImage(true);
+    img.setTemplateImage(!isAttention);
   }
   return img;
 }
@@ -319,7 +380,24 @@ function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
   if (pairWindow && !pairWindow.isDestroyed()) {
     pairWindow.setBackgroundColor(bg);
   }
+  for (const win of popOutWindows) {
+    if (!win.isDestroyed()) {
+      win.setBackgroundColor(bg);
+    }
+  }
+  if (tray && currentTrayIconVariant === "attention") {
+    tray.setImage(createTrayIcon("attention"));
+  }
   broadcastShellState();
+}
+
+function getCurrentNeedsYouCount(): number {
+  return computeNeedsYouCount({
+    reachable: latestSummary.reachable,
+    attentionTotal: latestAttentionTotal,
+    waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    attentionTasksCount: latestSummary.attentionTasks,
+  });
 }
 
 function buildShellState() {
@@ -342,6 +420,9 @@ function buildShellState() {
       url: s.url,
     })),
     summary: latestSummary,
+    needsYouCount: getCurrentNeedsYouCount(),
+    waitingUserGates: latestWaitingUserGates,
+    waitingUserGatesTotal: latestWaitingUserGatesTotal,
   };
 }
 
@@ -502,21 +583,115 @@ async function getCookieHeaderForServer(server: LooperServerEntry, targetUrl: st
   }
 }
 
-async function pollSummaryNow(): Promise<ServerLiveSummary> {
+async function getActiveServerAuthParams() {
   const server = getActiveServer();
-  const targetUrl = getEffectiveUrl(server);
-  const bearer = getBearerForServer(server);
-  const cookieHeader = bearer ? null : await getCookieHeaderForServer(server, targetUrl);
-  const summary = await fetchServerSummary({
-    baseUrl: targetUrl,
-    bearerToken: bearer,
+  const baseUrl = getEffectiveUrl(server);
+  const bearerToken = getBearerForServer(server);
+  const cookieHeader = bearerToken ? null : await getCookieHeaderForServer(server, baseUrl);
+  return {
+    server,
+    baseUrl,
+    bearerToken,
     cookieHeader,
     pinnedSha256: server.certSha256,
+  };
+}
+
+function getFocusedLooperWindows(): Array<{ focused: boolean; url: string | null }> {
+  const list: Array<{ focused: boolean; url: string | null }> = [];
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const url =
+      workspaceView && !workspaceView.webContents.isDestroyed()
+        ? workspaceView.webContents.getURL()
+        : null;
+    list.push({
+      focused: mainWindow.isVisible() && mainWindow.isFocused(),
+      url,
+    });
+  }
+  for (const win of popOutWindows) {
+    if (win.isDestroyed()) continue;
+    list.push({
+      focused: win.isVisible() && win.isFocused(),
+      url: win.webContents.isDestroyed() ? null : win.webContents.getURL(),
+    });
+  }
+  return list;
+}
+
+function dispatchQuietAwareNotification(params: {
+  title: string;
+  body: string;
+  eventKind: DesktopNotificationEventKind;
+  targetHash?: string | null;
+}): boolean {
+  if (IS_HEADLESS_MODE || !Notification.isSupported()) {
+    return false;
+  }
+  const suppressed = shouldSuppressForFocusedWindows({
+    windows: getFocusedLooperWindows(),
+    eventKind: params.eventKind,
+    targetHash: params.targetHash,
+  });
+  if (suppressed) {
+    return false;
+  }
+  const notif = new Notification({
+    title: params.title,
+    body: params.body,
+  });
+  notif.on("click", () => {
+    navigateMainWindowToHash(params.targetHash ?? undefined);
+  });
+  notif.show();
+  return true;
+}
+
+async function pollSummaryNow(): Promise<ServerLiveSummary> {
+  const { server, baseUrl, bearerToken, cookieHeader, pinnedSha256 } = await getActiveServerAuthParams();
+  const summary = await fetchServerSummary({
+    baseUrl,
+    bearerToken,
+    cookieHeader,
+    pinnedSha256,
   });
 
-  const previousAttention = lastAttentionCount;
+  const previousNeedsYou = lastNeedsYouCount;
+  const previousGateKeys = lastWaitingGateKeys;
   latestSummary = summary;
-  lastAttentionCount = summary.reachable ? summary.attentionTasks : 0;
+
+  if (summary.reachable) {
+    const [gatesResult, attentionCount] = await Promise.all([
+      fetchWaitingUserGates({
+        baseUrl,
+        bearerToken,
+        cookieHeader,
+        pinnedSha256,
+        limit: 3,
+      }),
+      fetchAttentionCountIfEnabled({
+        baseUrl,
+        bearerToken,
+        cookieHeader,
+        pinnedSha256,
+      }),
+    ]);
+    latestWaitingUserGates = gatesResult.gates;
+    latestWaitingUserGatesTotal = gatesResult.total;
+    latestAttentionTotal = attentionCount;
+  } else {
+    latestWaitingUserGates = [];
+    latestWaitingUserGatesTotal = 0;
+    latestAttentionTotal = null;
+  }
+
+  const nextNeedsYou = getCurrentNeedsYouCount();
+  const nextGateKeys = new Set(latestWaitingUserGates.map((g) => `${g.taskId}/${g.step}`));
+  const newlyAddedGates = latestWaitingUserGates.filter(
+    (g) => !previousGateKeys.has(`${g.taskId}/${g.step}`),
+  );
+  lastNeedsYouCount = nextNeedsYou;
+  lastWaitingGateKeys = nextGateKeys;
 
   if (!IS_HEADLESS_MODE && server.kind === "local") {
     try {
@@ -528,29 +703,167 @@ async function pollSummaryNow(): Promise<ServerLiveSummary> {
   }
 
   if (process.platform === "darwin" && app.dock) {
-    app.dock.setBadge(summary.reachable && summary.attentionTasks > 0 ? String(summary.attentionTasks) : "");
+    app.dock.setBadge(summary.reachable && nextNeedsYou > 0 ? String(nextNeedsYou) : "");
   }
 
-  if (
-    !IS_HEADLESS_MODE &&
-    summary.reachable &&
-    summary.attentionTasks > previousAttention &&
-    Notification.isSupported()
-  ) {
-    const diff = summary.attentionTasks - previousAttention;
-    const notif = new Notification({
-      title: `Looper · ${server.name}`,
-      body:
-        diff === 1
-          ? `1 task needs your attention (${summary.attentionTasks} total).`
-          : `${diff} tasks need your attention (${summary.attentionTasks} total).`,
-    });
-    notif.on("click", () => showAndFocusMainWindow());
-    notif.show();
+  if (summary.reachable) {
+    if (newlyAddedGates.length > 0 && previousNeedsYou >= 0) {
+      const firstGate = newlyAddedGates[0];
+      const targetHash =
+        newlyAddedGates.length === 1
+          ? `#tasks/${encodeURIComponent(firstGate.taskId)}`
+          : "#gates";
+      dispatchQuietAwareNotification({
+        title: `Looper · ${server.name}`,
+        body:
+          newlyAddedGates.length === 1
+            ? `Gate waiting: ${firstGate.taskName} — ${firstGate.topic}`
+            : `${newlyAddedGates.length} new gates waiting for your input (${latestWaitingUserGatesTotal} total).`,
+        eventKind: "gate",
+        targetHash,
+      });
+    } else if (nextNeedsYou > previousNeedsYou) {
+      const diff = nextNeedsYou - previousNeedsYou;
+      dispatchQuietAwareNotification({
+        title: `Looper · ${server.name}`,
+        body:
+          diff === 1
+            ? `1 item needs your attention (${nextNeedsYou} total).`
+            : `${diff} items need your attention (${nextNeedsYou} total).`,
+        eventKind: "attention",
+        targetHash: "#work",
+      });
+    }
   }
 
   broadcastShellState();
   return summary;
+}
+
+function normalizeNavHash(raw?: string | null): string {
+  if (!raw) return "";
+  const cleaned = raw.replace(/[\r\n]/g, "").trim();
+  if (!cleaned) return "";
+  const withoutLeadingSlash = cleaned.startsWith("/") ? cleaned.slice(1) : cleaned;
+  return withoutLeadingSlash.startsWith("#") ? withoutLeadingSlash : `#${withoutLeadingSlash}`;
+}
+
+function navigateMainWindowToHash(hash?: string): void {
+  showAndFocusMainWindow();
+  const normalized = normalizeNavHash(hash);
+  if (!normalized || !workspaceView || workspaceView.webContents.isDestroyed()) {
+    return;
+  }
+  const server = getActiveServer();
+  const targetOrigin = new URL(getEffectiveUrl(server)).origin;
+  const currentUrl = workspaceView.webContents.getURL();
+  try {
+    if (currentUrl && new URL(currentUrl).origin === targetOrigin) {
+      void workspaceView.webContents.executeJavaScript(
+        `window.location.hash = ${JSON.stringify(normalized)};`,
+      );
+      return;
+    }
+  } catch {
+    // Fall through to full loadURL
+  }
+  void workspaceView.webContents.loadURL(`${targetOrigin}/${normalized}`);
+}
+
+async function openPopOutWindow(options?: {
+  hash?: string;
+  title?: string;
+}): Promise<{ ok: boolean; windowId?: number; error?: string }> {
+  try {
+    const server = getActiveServer();
+    const targetUrl = getEffectiveUrl(server);
+    const origin = new URL(targetUrl).origin;
+    const partitionName = `persist:looper-${server.id}`;
+    configureServerPartition(server, targetUrl);
+
+    let normalizedHash = normalizeNavHash(options?.hash);
+    if (!normalizedHash && workspaceView && !workspaceView.webContents.isDestroyed()) {
+      const currentUrl = workspaceView.webContents.getURL();
+      try {
+        if (currentUrl && new URL(currentUrl).origin === origin) {
+          normalizedHash = normalizeNavHash(extractHashFromUrl(currentUrl));
+        }
+      } catch {
+        // Ignore malformed current URL
+      }
+    }
+
+    const fullUrl = normalizedHash ? `${origin}/${normalizedHash}` : origin;
+    const cascadeOffset = (popOutWindows.size % 6) * 28;
+    const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const width = Math.min(1180, cursorDisplay.workArea.width);
+    const height = Math.min(820, cursorDisplay.workArea.height);
+    const x = Math.round(
+      cursorDisplay.workArea.x + Math.max(0, (cursorDisplay.workArea.width - width) / 2) + cascadeOffset,
+    );
+    const y = Math.round(
+      cursorDisplay.workArea.y + Math.max(0, (cursorDisplay.workArea.height - height) / 2) + cascadeOffset,
+    );
+
+    const win = new BrowserWindow({
+      width,
+      height,
+      minWidth: 720,
+      minHeight: 520,
+      x,
+      y,
+      backgroundColor: getShellBgColor(),
+      title: options?.title?.trim() || `Looper · ${server.name}`,
+      webPreferences: {
+        partition: partitionName,
+        preload: PRELOAD_WORKSPACE,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          void shell.openExternal(url);
+        }
+      } catch {
+        // Ignore malformed URLs
+      }
+      return { action: "deny" };
+    });
+
+    popOutWindows.add(win);
+    win.on("closed", () => {
+      popOutWindows.delete(win);
+    });
+
+    if (server.kind === "local") {
+      const existingCookies = await getCookieHeaderForServer(server, targetUrl);
+      if (!existingCookies) {
+        const token = readOperatorToken(resolveRuntimeRoot());
+        if (token) {
+          try {
+            const signInUrl = await requestLocalSignInUrl(targetUrl, token);
+            await win.loadURL(signInUrl);
+            if (normalizedHash && !win.isDestroyed()) {
+              await win.loadURL(fullUrl);
+            }
+            return { ok: true, windowId: win.id };
+          } catch {
+            // Fall through to direct loadURL
+          }
+        }
+      }
+    }
+
+    await win.loadURL(fullUrl);
+    return { ok: true, windowId: win.id };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function showAndFocusMainWindow(): void {
@@ -575,23 +888,63 @@ function toggleMainWindow(): void {
   }
 }
 
+function positionQuickAskWindow(win: BrowserWindow, height: number): void {
+  const clampedHeight = Math.round(
+    Math.min(Math.max(height, QUICK_ASK_MIN_HEIGHT), QUICK_ASK_MAX_HEIGHT),
+  );
+  const cursorPoint = screen.getCursorScreenPoint();
+  const display = screen.getDisplayNearestPoint(cursorPoint);
+  const width = Math.min(QUICK_ASK_WIDTH, display.workArea.width);
+  const x = Math.round(display.workArea.x + (display.workArea.width - width) / 2);
+  const preferredY = Math.round(display.workArea.y + display.workArea.height * 0.2);
+  const maxY = display.workArea.y + Math.max(0, display.workArea.height - clampedHeight);
+  const y = Math.min(preferredY, maxY);
+  win.setBounds({ x, y, width, height: clampedHeight }, false);
+}
+
+function resizeQuickAskWindow(desiredHeight: number): void {
+  if (!quickAskWindow || quickAskWindow.isDestroyed()) return;
+  const clampedHeight = Math.round(
+    Math.min(Math.max(desiredHeight, QUICK_ASK_MIN_HEIGHT), QUICK_ASK_MAX_HEIGHT),
+  );
+  const bounds = quickAskWindow.getBounds();
+  const display = screen.getDisplayMatching(bounds);
+  const maxHeight = Math.min(QUICK_ASK_MAX_HEIGHT, display.workArea.height);
+  const finalHeight = Math.min(clampedHeight, maxHeight);
+  const maxY = display.workArea.y + Math.max(0, display.workArea.height - finalHeight);
+  const nextY = Math.min(bounds.y, maxY);
+  if (bounds.height !== finalHeight || bounds.y !== nextY) {
+    quickAskWindow.setBounds(
+      {
+        x: bounds.x,
+        y: nextY,
+        width: bounds.width,
+        height: finalHeight,
+      },
+      false,
+    );
+  }
+}
+
 function openQuickAskWindow(): void {
   if (quickAskWindow && !quickAskWindow.isDestroyed()) {
     if (quickAskWindow.isVisible()) {
       quickAskWindow.hide();
       return;
     }
+    positionQuickAskWindow(quickAskWindow, quickAskWindow.getBounds().height);
     quickAskWindow.show();
     quickAskWindow.focus();
+    quickAskWindow.webContents.send("looper-shell:quick-ask-shown");
     return;
   }
 
   const cursorPoint = screen.getCursorScreenPoint();
   const display = screen.getDisplayNearestPoint(cursorPoint);
-  const width = 620;
-  const height = 196;
+  const width = Math.min(QUICK_ASK_WIDTH, display.workArea.width);
+  const height = QUICK_ASK_INITIAL_HEIGHT;
   const x = Math.round(display.workArea.x + (display.workArea.width - width) / 2);
-  const y = Math.round(display.workArea.y + display.workArea.height * 0.24);
+  const y = Math.round(display.workArea.y + display.workArea.height * 0.2);
 
   quickAskWindow = new BrowserWindow({
     width,
@@ -747,139 +1100,341 @@ async function handleCheckForUpdates(): Promise<void> {
   }
 }
 
+function executeTrayAction(action: TrayMenuAction): void {
+  switch (action.type) {
+    case "open-workbench":
+      navigateMainWindowToHash(action.hash);
+      return;
+    case "open-quick-ask":
+      openQuickAskWindow();
+      return;
+    case "open-gate":
+      navigateMainWindowToHash(action.hash);
+      return;
+    case "approve-gate":
+      void (async () => {
+        try {
+          const auth = await getActiveServerAuthParams();
+          await replyToGate({
+            ...auth,
+            taskId: action.taskId,
+            step: action.step,
+            text: action.text,
+            agendaItemId: action.agendaItemId,
+            option: action.option,
+          });
+          await pollSummaryNow();
+        } catch {
+          // If direct reply failed (e.g. gate state changed), open the gate in Looper.
+          navigateMainWindowToHash(`#tasks/${encodeURIComponent(action.taskId)}`);
+        }
+      })();
+      return;
+    case "switch-server":
+      if (serverStore) {
+        serverStore.setActive(action.serverId);
+        void attachActiveServer();
+      }
+      return;
+    case "open-pair-dialog":
+      openPairDialog();
+      return;
+    case "service-action":
+      void runLooperServiceAction(action.action).then(() => attachActiveServer());
+      return;
+    case "open-serve-log":
+      void shell.openPath(resolveServeLogPath(resolveRuntimeRoot()));
+      return;
+    case "toggle-desktop-service": {
+      const op = latestDesktopServiceRunning
+        ? desktopServiceManager.stop()
+        : desktopServiceManager.start();
+      void op.then((res) => {
+        latestDesktopServiceRunning = res.running;
+        updateTrayMenu();
+      });
+      return;
+    }
+    case "refresh-desktop-service":
+      void desktopServiceManager.status().then((st) => {
+        latestDesktopServiceRunning = st.running;
+        updateTrayMenu();
+      });
+      return;
+    case "check-updates":
+      void handleCheckForUpdates();
+      return;
+    case "quit":
+      isQuitting = true;
+      app.quit();
+      return;
+  }
+}
+
+function toElectronMenuItems(nodes: TrayMenuNode[]): Electron.MenuItemConstructorOptions[] {
+  return nodes.map((node) => {
+    if (node.type === "separator") {
+      return { type: "separator" };
+    }
+    const item: Electron.MenuItemConstructorOptions = {
+      label: node.label,
+      type: node.type === "radio" ? "radio" : "normal",
+      enabled: node.enabled,
+      checked: node.checked,
+      accelerator: node.accelerator,
+    };
+    if (node.submenu) {
+      item.submenu = toElectronMenuItems(node.submenu);
+    }
+    if (node.action) {
+      const action = node.action;
+      item.click = () => executeTrayAction(action);
+    }
+    return item;
+  });
+}
+
 function updateTrayMenu(): void {
   if (!tray || !serverStore) return;
   const active = getActiveServer();
   const servers = serverStore.list();
 
-  const poolItems: Electron.MenuItemConstructorOptions[] =
-    latestSummary.poolProviders.length > 0
+  const presentation = buildTrayPresentation({
+    activeServer: {
+      id: active.id,
+      kind: active.kind,
+      name: active.name,
+      url: getEffectiveUrl(active),
+    },
+    servers: servers.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      name: s.name,
+      url: s.url,
+    })),
+    reachable: latestSummary.reachable,
+    version: latestSummary.version,
+    error: latestSummary.error,
+    runningTasksCount: latestSummary.runningTasks,
+    readyTasksCount: latestSummary.readyTasks,
+    attentionTasksCount: latestSummary.attentionTasks,
+    attentionTotal: latestAttentionTotal,
+    waitingUserGates: latestWaitingUserGates,
+    waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    poolProviders: latestSummary.poolProviders,
+    desktopServiceRunning: latestDesktopServiceRunning,
+  });
+
+  if (currentTrayIconVariant !== presentation.iconVariant) {
+    currentTrayIconVariant = presentation.iconVariant;
+    tray.setImage(createTrayIcon(presentation.iconVariant));
+  }
+  if (process.platform === "darwin") {
+    tray.setTitle(presentation.title);
+  }
+  tray.setToolTip(presentation.tooltip);
+  tray.setContextMenu(Menu.buildFromTemplate(toElectronMenuItems(presentation.items)));
+}
+
+function getWindowStateFilePath(): string {
+  return path.join(app.getPath("userData"), "window-state.json");
+}
+
+function flushMainWindowState(): void {
+  if (windowStateSaveTimer) {
+    clearTimeout(windowStateSaveTimer);
+    windowStateSaveTimer = null;
+  }
+  if (IS_HEADLESS_MODE || !mainWindow || mainWindow.isDestroyed()) return;
+  const isMaximized = mainWindow.isMaximized();
+  const bounds = isMaximized && lastNormalMainBounds ? lastNormalMainBounds : mainWindow.getBounds();
+  try {
+    saveWindowState(getWindowStateFilePath(), {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      isMaximized,
+    });
+  } catch {
+    // Non-fatal if userData is unwritable
+  }
+}
+
+function scheduleMainWindowStateSave(): void {
+  if (IS_HEADLESS_MODE || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) {
+    lastNormalMainBounds = mainWindow.getBounds();
+  }
+  if (windowStateSaveTimer) {
+    clearTimeout(windowStateSaveTimer);
+  }
+  windowStateSaveTimer = setTimeout(() => {
+    windowStateSaveTimer = null;
+    flushMainWindowState();
+  }, WINDOW_STATE_SAVE_DEBOUNCE_MS);
+}
+
+function getActiveViewWebContents(): Electron.WebContents | null {
+  const focusedBrowser = BrowserWindow.getFocusedWindow();
+  if (focusedBrowser && !focusedBrowser.isDestroyed() && !focusedBrowser.webContents.isDestroyed()) {
+    return focusedBrowser.webContents;
+  }
+  if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+    return workspaceView.webContents;
+  }
+  return null;
+}
+
+function setupApplicationMenu(): void {
+  const isMac = process.platform === "darwin";
+  const template: Electron.MenuItemConstructorOptions[] = [
+    ...(isMac
       ? [
-          { type: "separator" },
-          { label: "Provider Account Pools", enabled: false },
-          ...latestSummary.poolProviders.map((p) => {
-            const pct = p.highestUtilizationPct !== null ? ` · max ${p.highestUtilizationPct}%` : "";
-            const cool = p.exhaustedCount > 0 ? ` (${p.exhaustedCount} cooling)` : "";
-            return {
-              label: `  ${p.providerId}: ${p.activeCount}/${p.totalCount} active${pct}${cool}`,
-              enabled: false,
-            };
-          }),
+          {
+            label: app.name || "Looper",
+            submenu: [
+              { role: "about" as const },
+              { type: "separator" as const },
+              { label: "Check for Updates…", click: () => void handleCheckForUpdates() },
+              { type: "separator" as const },
+              { label: "Quick Ask…", accelerator: "Alt+Space", click: () => openQuickAskWindow() },
+              { type: "separator" as const },
+              { role: "services" as const },
+              { type: "separator" as const },
+              { role: "hide" as const },
+              { role: "hideOthers" as const },
+              { role: "unhide" as const },
+              { type: "separator" as const },
+              {
+                label: "Quit Looper",
+                accelerator: "CommandOrControl+Q",
+                click: () => {
+                  isQuitting = true;
+                  app.quit();
+                },
+              },
+            ],
+          },
         ]
-      : [];
-
-  const statusLine = latestSummary.reachable
-    ? `Running: ${latestSummary.runningTasks} · Attention: ${latestSummary.attentionTasks} · Ready: ${latestSummary.readyTasks}`
-    : `Offline (${latestSummary.error || "unreachable"})`;
-
-  const menu = Menu.buildFromTemplate([
-    { label: `${active.name}${latestSummary.version ? ` (v${latestSummary.version})` : ""}`, enabled: false },
-    { label: statusLine, enabled: false },
-    ...poolItems,
-    { type: "separator" },
-    { label: "Open Workbench", accelerator: "CommandOrControl+Shift+L", click: () => showAndFocusMainWindow() },
-    { label: "Quick Ask Manager…", accelerator: "Alt+Space", click: () => openQuickAskWindow() },
-    { type: "separator" },
+      : []),
     {
-      label: "Switch Server",
+      label: "Edit",
       submenu: [
-        ...servers.map((s) => ({
-          label: `${s.name} (${s.url})`,
-          type: "radio" as const,
-          checked: s.id === active.id,
-          click: () => {
-            serverStore!.setActive(s.id);
-            void attachActiveServer();
-          },
-        })),
+        { role: "undo" },
+        { role: "redo" },
         { type: "separator" },
-        { label: "+ Add / Pair Remote Server…", click: () => openPairDialog() },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        ...(isMac ? [{ role: "pasteAndMatchStyle" as const }] : []),
+        { role: "delete" },
+        { type: "separator" },
+        { role: "selectAll" },
       ],
     },
     {
-      label: "Local Service",
+      label: "View",
       submenu: [
         {
-          label: "Start Local Looper Service",
-          click: () => {
-            void runLooperServiceAction("start").then(() => attachActiveServer());
-          },
+          label: "Reload",
+          accelerator: "CommandOrControl+R",
+          click: () => getActiveViewWebContents()?.reload(),
         },
         {
-          label: "Restart Local Looper Service",
-          click: () => {
-            void runLooperServiceAction("restart").then(() => attachActiveServer());
-          },
+          label: "Force Reload",
+          accelerator: "CommandOrControl+Shift+R",
+          click: () => getActiveViewWebContents()?.reloadIgnoringCache(),
         },
         {
-          label: "Open serve.log",
+          label: "Toggle Developer Tools",
+          accelerator: isMac ? "Alt+Command+I" : "Ctrl+Shift+I",
           click: () => {
-            void shell.openPath(resolveServeLogPath(resolveRuntimeRoot()));
+            const wc = getActiveViewWebContents();
+            if (wc) {
+              if (wc.isDevToolsOpened()) wc.closeDevTools();
+              else wc.openDevTools({ mode: "detach" });
+            }
           },
         },
         { type: "separator" },
         {
-          label: `桌面控制服务 (Computer Use): ${latestDesktopServiceRunning ? "运行中" : "未启动"}`,
-          submenu: [
-            {
-              label: latestDesktopServiceRunning ? "停止桌面控制服务" : "启动桌面控制服务",
-              click: () => {
-                const action = latestDesktopServiceRunning
-                  ? desktopServiceManager.stop()
-                  : desktopServiceManager.start();
-                void action.then((res) => {
-                  latestDesktopServiceRunning = res.running;
-                  updateTrayMenu();
-                });
-              },
-            },
-            {
-              label: "刷新桌面服务状态",
-              click: () => {
-                void desktopServiceManager.status().then((st) => {
-                  latestDesktopServiceRunning = st.running;
-                  updateTrayMenu();
-                });
-              },
-            },
-          ],
+          label: "Actual Size",
+          accelerator: "CommandOrControl+0",
+          click: () => getActiveViewWebContents()?.setZoomLevel(0),
         },
+        {
+          label: "Zoom In",
+          accelerator: "CommandOrControl+Plus",
+          click: () => {
+            const wc = getActiveViewWebContents();
+            if (wc) wc.setZoomLevel(Math.min(5, wc.getZoomLevel() + 0.5));
+          },
+        },
+        {
+          label: "Zoom Out",
+          accelerator: "CommandOrControl+-",
+          click: () => {
+            const wc = getActiveViewWebContents();
+            if (wc) wc.setZoomLevel(Math.max(-3, wc.getZoomLevel() - 0.5));
+          },
+        },
+        { type: "separator" },
+        { role: "togglefullscreen" },
       ],
     },
-    { type: "separator" },
     {
-      label: "检查更新…",
-      click: () => {
-        void handleCheckForUpdates();
-      },
+      label: "Window",
+      submenu: [
+        {
+          label: "New Pop-out Window",
+          accelerator: "CommandOrControl+Shift+N",
+          click: () => {
+            void openPopOutWindow();
+          },
+        },
+        {
+          label: "Quick Ask",
+          accelerator: "Alt+Space",
+          click: () => openQuickAskWindow(),
+        },
+        { type: "separator" },
+        { role: "minimize" },
+        ...(isMac ? [{ role: "zoom" as const }] : []),
+        { role: "close" },
+        ...(isMac ? [{ type: "separator" as const }, { role: "front" as const }] : []),
+      ],
     },
-    { type: "separator" },
-    {
-      label: "Quit Looper",
-      accelerator: "CommandOrControl+Q",
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      },
-    },
-  ]);
-
-  tray.setToolTip(`Looper (${active.name}) — ${statusLine}`);
-  tray.setContextMenu(menu);
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function createMainWindow(): void {
+  const restored = IS_HEADLESS_MODE
+    ? { width: DEFAULT_WINDOW_WIDTH, height: DEFAULT_WINDOW_HEIGHT, isMaximized: false }
+    : loadWindowState(
+        getWindowStateFilePath(),
+        screen.getAllDisplays().map((d) => d.workArea),
+      );
+
   mainWindow = new BaseWindow({
-    width: 1440,
-    height: 920,
-    minWidth: 960,
-    minHeight: 640,
+    x: restored.x,
+    y: restored.y,
+    width: restored.width,
+    height: restored.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     show: !IS_SMOKE_TEST,
     backgroundColor: getShellBgColor(),
     title: "Looper",
     titleBarStyle: process.platform === "darwin" ? "hidden" : "default",
     trafficLightPosition: process.platform === "darwin" ? { x: 14, y: 11 } : undefined,
   });
+
+  lastNormalMainBounds = mainWindow.getBounds();
+  if (restored.isMaximized && !IS_HEADLESS_MODE) {
+    mainWindow.maximize();
+  }
 
   chromeView = new WebContentsView({
     webPreferences: {
@@ -892,8 +1447,15 @@ function createMainWindow(): void {
   mainWindow.contentView.addChildView(chromeView);
   void chromeView.webContents.loadFile(path.join(SHELL_DIR, "shell.html"));
 
-  mainWindow.on("resize", layoutViews);
+  mainWindow.on("resize", () => {
+    layoutViews();
+    scheduleMainWindowStateSave();
+  });
+  mainWindow.on("move", scheduleMainWindowStateSave);
+  mainWindow.on("maximize", scheduleMainWindowStateSave);
+  mainWindow.on("unmaximize", scheduleMainWindowStateSave);
   mainWindow.on("close", (event) => {
+    flushMainWindowState();
     if (!isQuitting && !IS_HEADLESS_MODE && process.platform === "darwin") {
       event.preventDefault();
       mainWindow?.hide();
@@ -971,6 +1533,116 @@ function registerIpcHandlers(): void {
   ipcMain.handle("looper-shell:close-quick-ask", () => {
     if (quickAskWindow && !quickAskWindow.isDestroyed()) quickAskWindow.hide();
   });
+  ipcMain.handle("looper-shell:open-main-route", (_event, hash?: string) => {
+    navigateMainWindowToHash(hash);
+  });
+  ipcMain.handle("looper-shell:quick-ask-resize", (_event, height: number) => {
+    if (typeof height === "number" && Number.isFinite(height)) {
+      resizeQuickAskWindow(height);
+    }
+  });
+  ipcMain.handle("looper-shell:quick-ask-targets", async () => {
+    try {
+      const auth = await getActiveServerAuthParams();
+      const targets = await fetchOperatorChatTargets(auth);
+      if (targets.length === 0) {
+        return {
+          ok: true,
+          targets: [{ kind: "manager" as const, id: "manager", name: "Manager", canSend: true }],
+        };
+      }
+      return { ok: true, targets };
+    } catch (err) {
+      return {
+        ok: false,
+        targets: [{ kind: "manager" as const, id: "manager", name: "Manager", canSend: true }],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+  ipcMain.handle("looper-shell:quick-ask-messages", async (_event, target: QuickAskTargetRef) => {
+    try {
+      const auth = await getActiveServerAuthParams();
+      const result = await fetchTargetRecentMessages({ ...auth, target, limit: 3 });
+      return { ok: true, sessionId: result.sessionId, messages: result.messages };
+    } catch (err) {
+      return {
+        ok: false,
+        sessionId: null,
+        messages: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+  ipcMain.handle("looper-shell:quick-ask-gates", async () => {
+    try {
+      const auth = await getActiveServerAuthParams();
+      const result = await fetchWaitingUserGates({ ...auth, limit: 3 });
+      latestWaitingUserGates = result.gates;
+      latestWaitingUserGatesTotal = result.total;
+      updateTrayMenu();
+      return { ok: true, gates: result.gates, total: result.total };
+    } catch (err) {
+      return {
+        ok: false,
+        gates: latestWaitingUserGates,
+        total: latestWaitingUserGatesTotal,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+  ipcMain.handle(
+    "looper-shell:quick-ask-gate-reply",
+    async (
+      _event,
+      input: {
+        taskId: string;
+        step: string;
+        text: string;
+        agendaItemId?: string | null;
+        option?: string | null;
+      },
+    ) => {
+      try {
+        const auth = await getActiveServerAuthParams();
+        await replyToGate({
+          ...auth,
+          taskId: input.taskId,
+          step: input.step,
+          text: input.text,
+          agendaItemId: input.agendaItemId,
+          option: input.option,
+        });
+        void pollSummaryNow();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+  ipcMain.handle(
+    "looper-shell:quick-ask-create-task",
+    async (
+      _event,
+      input: { requirement: string; projectId?: string | null; openMainAfter?: boolean },
+    ) => {
+      try {
+        const auth = await getActiveServerAuthParams();
+        const created = await createDirectTask({
+          ...auth,
+          requirement: input.requirement,
+          projectId: input.projectId,
+        });
+        void pollSummaryNow();
+        if (input.openMainAfter !== false) {
+          navigateMainWindowToHash(`#tasks/${encodeURIComponent(created.taskId)}`);
+        }
+        return { ok: true, taskId: created.taskId, projectId: created.projectId };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
   ipcMain.handle("looper-shell:reload-workspace", () => {
     workspaceView?.webContents.reload();
   });
@@ -1004,21 +1676,38 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     "looper-shell:quick-ask-send",
-    async (_event, text: string, openMainAfter: boolean) => {
+    async (
+      _event,
+      input:
+        | string
+        | {
+            text: string;
+            target?: QuickAskTargetRef;
+            sessionId?: string | null;
+            attachments?: QuickAskAttachmentPayload[];
+            openMainAfter?: boolean;
+          },
+      legacyOpenMainAfter?: boolean,
+    ) => {
       try {
-        const server = getActiveServer();
-        const targetUrl = getEffectiveUrl(server);
-        const bearer = getBearerForServer(server);
-        const cookieHeader = bearer ? null : await getCookieHeaderForServer(server, targetUrl);
+        const req =
+          typeof input === "string"
+            ? { text: input, openMainAfter: Boolean(legacyOpenMainAfter) }
+            : input;
+        const auth = await getActiveServerAuthParams();
         await sendQuickAskMessage({
-          baseUrl: targetUrl,
-          text,
-          bearerToken: bearer,
-          cookieHeader,
-          pinnedSha256: server.certSha256,
+          ...auth,
+          text: req.text,
+          target: req.target,
+          sessionId: req.sessionId,
+          attachments: req.attachments,
         });
-        if (openMainAfter) {
-          showAndFocusMainWindow();
+        if (req.openMainAfter) {
+          if (req.target?.kind === "planner" && req.target.taskId) {
+            navigateMainWindowToHash(`#tasks/${encodeURIComponent(req.target.taskId)}`);
+          } else {
+            showAndFocusMainWindow();
+          }
         }
         return { ok: true };
       } catch (err) {
@@ -1066,15 +1755,32 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle(
+    "looper-desktop:pop-out-window",
+    async (_event, options?: { hash?: string; title?: string }) => {
+      return openPopOutWindow(options);
+    },
+  );
+
   const terminalManager = new DesktopTerminalManager({
     onData: (sessionId, data) => {
       if (workspaceView && !workspaceView.webContents.isDestroyed()) {
         workspaceView.webContents.send("looper-desktop:terminal-data", { sessionId, data });
       }
+      for (const win of popOutWindows) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send("looper-desktop:terminal-data", { sessionId, data });
+        }
+      }
     },
     onExit: (sessionId, code) => {
       if (workspaceView && !workspaceView.webContents.isDestroyed()) {
         workspaceView.webContents.send("looper-desktop:terminal-exit", { sessionId, code });
+      }
+      for (const win of popOutWindows) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+          win.webContents.send("looper-desktop:terminal-exit", { sessionId, code });
+        }
       }
     },
   });
@@ -1172,6 +1878,7 @@ app.on("open-url", (event, url) => {
 
 app.on("before-quit", () => {
   isQuitting = true;
+  flushMainWindowState();
   clearOfflineRetry();
   if (pollTimer) {
     clearInterval(pollTimer);
@@ -1282,6 +1989,8 @@ app.whenReady().then(async () => {
   nativeTheme.on("updated", () => {
     if (themePreference === "system") {
       applyNativeTheme("system");
+    } else if (tray && currentTrayIconVariant === "attention") {
+      tray.setImage(createTrayIcon("attention"));
     }
   });
 
@@ -1290,6 +1999,7 @@ app.whenReady().then(async () => {
     : path.join(app.getPath("userData"), "servers.json");
   serverStore = new ServerStore(storePath, localUrl);
 
+  setupApplicationMenu();
   registerIpcHandlers();
   createMainWindow();
 
@@ -1303,7 +2013,8 @@ app.whenReady().then(async () => {
     return;
   }
 
-  tray = new Tray(createTrayTemplateIcon());
+  currentTrayIconVariant = "normal";
+  tray = new Tray(createTrayIcon("normal"));
   updateTrayMenu();
 
   globalShortcut.register("CommandOrControl+Shift+L", toggleMainWindow);

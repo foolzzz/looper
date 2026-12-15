@@ -1,6 +1,0 @@
-### Added
-
-- **Awake-only clock and sleep-aware deadlines**: added `looper/agents/awake_clock.py` using macOS `CLOCK_UPTIME_RAW` via `clock_gettime_nsec_np(8)` (with clean fallback to `time.monotonic()`) and wired `SleepAwareDeadline` into Worker run and waiting timers so host sleep/lid-close does not trigger false timeouts.
-- **Worker rework warm session continuation**: added `resolve_rework_resume_session` and rework-delta prompt continuation for matching same-workspace, same-runtime, same-profile step retries (`attempt > 1`), with automatic same-attempt cold-launch fallback and `metadata.rework_resume` (`"resumed"` / `"fallback_fresh"`) recording.
-- **Keeper zero-gap atomic socket publish**: hardened `KeeperServer.start()` to bind a private `0600` sibling socket (`<sock_path>.tmp.<pid>`), probe for a live listener before replacement, and atomically publish via `os.replace` while cleaning up temporary paths on failure.
-- **Subprocess storm circuit breaker**: added `count_descendants` and `ProcessStormGuard` (`max_descendants=256` default) in `looper/agents/proc_tree.py` and wired a non-blocking Worker monitor that terminates runaway process trees via `proc_tree` with the `process_storm` failure reason.
