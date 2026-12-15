@@ -75,9 +75,9 @@ OPERATIONS = (
         "proactive_delivery.apply_preset",
         "POST",
         "/api/v1/proactive_delivery/apply_preset",
-        "Apply a one-click proactive governance preset atomically.",
-        "Apply a one-click proactive governance preset (digital_employee_balanced or quiet_only) atomically "
-        "across delivery, morning brief, event triage, session routing, inbound coalescing, and mid-turn input. "
+        "Apply a one-click proactive governance preset.",
+        "Apply a one-click proactive governance preset. Updates delivery, morning brief, event triage, "
+        "session routing, inbound coalescing, and mid-turn input atomically (digital_employee_balanced or quiet_only). "
         "Pass dry_run=true to preview the exact setting changes without writing.",
         PRESET_REQUEST,
         PRESET_RESULT,
@@ -90,10 +90,10 @@ OPERATIONS = (
         "attention.acknowledge_stale",
         "POST",
         "/api/v1/attention/acknowledge_stale",
-        "Bulk-acknowledge stale historical attention items safely.",
-        "Bulk-acknowledge ackable historical needs-you items older than older_than_hours (default 72) in the "
-        "reminder layer with a full audit batch_id. Never deletes underlying tasks, gates, intents, or schedules. "
-        "Pass dry_run=true to preview what would be acknowledged.",
+        "Bulk-acknowledge stale historical attention items.",
+        "Bulk-acknowledge stale historical attention items. Marks ackable needs-you items older than "
+        "older_than_hours (default 72) in the reminder layer with a full audit batch_id. Never deletes underlying "
+        "tasks, gates, intents, or schedules. Pass dry_run=true to preview what would be acknowledged.",
         STALE_ACK_REQUEST,
         STALE_ACK_RESULT,
         risk="write",
