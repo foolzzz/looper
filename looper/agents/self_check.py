@@ -516,15 +516,41 @@ async def agy_login_check() -> Check:
 
 async def _ttadk_runtime_rows(*, pool: Any = None) -> list[dict[str, Any]]:
     from ..db import profile_registry
+    from .agent_settings import AgentType
+    from .profile_registry import BUILTIN_PROFILE
 
     if not await profile_registry.launcher_profile_count("ttadk", pool=pool):
         return []
-    return [row for row in await profile_registry.list_runtimes(pool=pool)
+    rows = [row for row in await profile_registry.list_runtimes(pool=pool)
             if row["launcher"] == "ttadk" and row["profile_count"]]
+    if not rows:
+        return []
+    try:
+        in_use = await profile_registry.runtimes_in_use(
+            BUILTIN_PROFILE.id, [role.value for role in AgentType], pool=pool)
+    except Exception:
+        logger.warning("cannot read which TTADK Agent Profiles are actively used", exc_info=True)
+        return [{**row, "active": row.get("active", True)} for row in rows]
+    active_ids = {r["id"] for r in in_use if r.get("id")}
+    active_pairs = {(r["type"], r.get("executable", "")) for r in in_use}
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        if "active" in row:
+            active = bool(row["active"])
+        elif row.get("id") is not None and (active_ids or not in_use):
+            active = row["id"] in active_ids
+        else:
+            active = (row["type"], row.get("executable", "")) in active_pairs
+        result.append({**row, "active": active})
+    return result
 
 
 async def check_ttadk(runtimes: list[dict[str, Any]] | None, *, wait: bool = True) -> Check:
-    """Check the TTADK tools used by saved Agent Profiles, without launching a model."""
+    """Check the TTADK tools used by saved Agent Profiles, without launching a model.
+
+    Auth/launcher failures on saved TTADK profiles that no active role, manager, or task references are
+    reported as ``WARN`` rather than a blocking ``FAIL``.
+    """
     from .runtimes import adapter, ttadk
 
     if runtimes is None:
@@ -532,23 +558,32 @@ async def check_ttadk(runtimes: list[dict[str, Any]] | None, *, wait: bool = Tru
                      "not checked: the Agent Profiles are stored in PostgreSQL, which is unreachable")
     if not runtimes:
         return Check("ttadk", "TTADK", OK, "no Agent Profile uses a TTADK runtime")
-    problems = []
-    status = OK
+    details: list[str] = []
+    fixes: list[str] = []
+    status: CheckStatus = OK
     for runtime in runtimes:
         tool = adapter(runtime["type"]).ttadk_tool
         problem = await ttadk.sign_in_problem(runtime["executable"] or "ttadk", tool, wait=wait)
         if problem is not None:
-            problems.append(problem.message(runtime["type"]))
+            active = bool(runtime.get("active", True))
+            detail = problem.detail(runtime["type"])
+            if not active and problem is not ttadk.TtadkProblem.CHECKING:
+                detail = f"{detail} (no active role, manager, or task uses this profile)"
+            if detail and detail not in details:
+                details.append(detail)
+            fix = problem.fix(runtime["type"])
+            if fix and fix not in fixes:
+                fixes.append(fix)
             if problem is ttadk.TtadkProblem.CHECKING:
                 if status == OK:
                     status = PENDING
-            elif problem is ttadk.TtadkProblem.CHECK_FAILED:
+            elif problem is ttadk.TtadkProblem.CHECK_FAILED or not active:
                 if status in (OK, PENDING):
                     status = WARN
             else:
                 status = FAIL
-    if problems:
-        return Check("ttadk", "TTADK", status, "; ".join(problems))
+    if details:
+        return Check("ttadk", "TTADK", status, "; ".join(details), "; ".join(fixes))
     return Check("ttadk", "TTADK", OK, "signed in for the TTADK runtimes used by Agent Profiles")
 
 

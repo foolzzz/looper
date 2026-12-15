@@ -73,14 +73,19 @@ def test_ttadk_check_reports_usage_and_noninteractive_sign_in(monkeypatch, profi
         calls.append((executable, tool))
         return problem
 
+    async def in_use(*args, **kwargs):
+        return [{"type": "codex", "executable": "custom-ttadk"}]
+
     monkeypatch.setattr(profile_registry, "launcher_profile_count", count)
     monkeypatch.setattr(profile_registry, "list_runtimes", runtimes)
+    monkeypatch.setattr(profile_registry, "runtimes_in_use", in_use)
     monkeypatch.setattr(ttadk, "sign_in_problem", sign_in)
     check = asyncio.run(self_check.ttadk_check())
     assert (check.id, check.status) == ("ttadk", status)
     assert calls == ([("custom-ttadk", "codex")] if profiles else [])
     if problem is not None:
-        assert check.detail == problem.message("codex")
+        assert check.detail == problem.detail("codex")
+        assert check.fix == problem.fix("codex")
 
 
 def test_pending_ttadk_check_does_not_log_a_failure_or_empty_fix(monkeypatch, caplog):
@@ -144,6 +149,7 @@ def test_system_status_refreshes_pending_cold_ttadk_startup_probe(problem, statu
     monkeypatch.setattr(ttadk, "_sign_in_problem", probe)
     monkeypatch.setattr(profile_registry, "launcher_profile_count", AsyncMock(return_value=1))
     monkeypatch.setattr(profile_registry, "list_runtimes", AsyncMock(return_value=runtimes))
+    monkeypatch.setattr(profile_registry, "runtimes_in_use", AsyncMock(return_value=[{"type": "codex", "executable": key[0]}]))
 
     async def check():
         try:
@@ -159,7 +165,8 @@ def test_system_status_refreshes_pending_cold_ttadk_startup_probe(problem, statu
             result = (await AgentHTTPServer._checks_now(server))[0]
             assert result["status"] == status
             if problem is not None:
-                assert result["detail"] == problem.message("codex")
+                assert result["detail"] == problem.detail("codex")
+                assert result["fix"] == problem.fix("codex")
             assert calls == [key]
         finally:
             release.set()
@@ -190,9 +197,13 @@ def test_system_status_does_not_wait_for_ttadk_and_launch_shares_refresh(previou
     async def runtimes(**kwargs):
         return [{"launcher": "ttadk", "profile_count": 1, "type": "cursor-agent", "executable": key[0]}]
 
+    async def in_use(*args, **kwargs):
+        return [{"type": "cursor-agent", "executable": key[0]}]
+
     monkeypatch.setattr(ttadk, "_sign_in_problem", probe)
     monkeypatch.setattr(profile_registry, "launcher_profile_count", count)
     monkeypatch.setattr(profile_registry, "list_runtimes", runtimes)
+    monkeypatch.setattr(profile_registry, "runtimes_in_use", in_use)
     server = SimpleNamespace(_self_checks=[self_check.Check("ttadk", "TTADK", self_check.OK, "old").to_dict()],
                              _worker_pool=None,
                              _login_limiter=SimpleNamespace(recent_failures=lambda: 0))
