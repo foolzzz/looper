@@ -322,3 +322,116 @@ def test_a_failed_turn_context_read_adds_no_health_problem():
 
     found = asyncio.run(self_check.turn_context_off_checks(pool=_StoredSettings([], OSError('down'))))
     assert found == []
+
+
+@pytest.mark.parametrize(
+    ("problem_name", "active", "expected_status"),
+    [
+        ("NOT_SIGNED_IN", False, self_check.WARN),
+        ("NOT_FOUND", False, self_check.WARN),
+        ("NOT_SIGNED_IN", True, self_check.FAIL),
+        ("NOT_FOUND", True, self_check.FAIL),
+        ("CHECK_FAILED", True, self_check.WARN),
+        ("CHECK_FAILED", False, self_check.WARN),
+        ("CHECKING", False, self_check.PENDING),
+    ],
+    ids=[
+        "unused-signed-out",
+        "unused-missing",
+        "active-signed-out",
+        "active-missing",
+        "active-check-failed",
+        "unused-check-failed",
+        "unused-checking",
+    ],
+)
+def test_ttadk_check_downgrades_unused_profiles_and_splits_detail_and_fix(
+    monkeypatch: pytest.MonkeyPatch, problem_name: str, active: bool, expected_status: str,
+) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents.runtimes import ttadk
+
+    problem = getattr(ttadk.TtadkProblem, problem_name)
+    monkeypatch.setattr(ttadk, "sign_in_problem", AsyncMock(return_value=problem))
+
+    result = asyncio.run(
+        self_check.check_ttadk(
+            [{"id": "rt-ttadk-codex", "type": "codex", "executable": "ttadk", "active": active}],
+            wait=False,
+        )
+    )
+    assert result.id == "ttadk"
+    assert result.status == expected_status
+    assert problem.detail("codex") in result.detail
+    if problem is ttadk.TtadkProblem.CHECKING:
+        assert result.fix == ""
+    else:
+        assert result.fix == problem.fix("codex")
+        assert result.fix.strip() != ""
+        # Fix instructions belong in `fix`, not stuffed into `detail`.
+        assert "ttadk auth login sso" not in result.detail
+        assert "install TTADK" not in result.detail
+    if not active and problem is not ttadk.TtadkProblem.CHECKING:
+        assert "no active role, manager, or task" in result.detail
+    else:
+        assert "no active role, manager, or task" not in result.detail
+
+
+def test_ttadk_check_resolves_active_usage_from_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents.runtimes import ttadk
+    from looper.db import profile_registry
+
+    runtimes = [
+        {"id": "rt-native-codex", "launcher": "native", "profile_count": 1, "type": "codex", "executable": "codex"},
+        {"id": "rt-ttadk-codex", "launcher": "ttadk", "profile_count": 1, "type": "codex", "executable": "ttadk"},
+    ]
+    monkeypatch.setattr(profile_registry, "launcher_profile_count", AsyncMock(return_value=1))
+    monkeypatch.setattr(profile_registry, "list_runtimes", AsyncMock(return_value=runtimes))
+    monkeypatch.setattr(ttadk, "sign_in_problem", AsyncMock(return_value=ttadk.TtadkProblem.NOT_SIGNED_IN))
+
+    # Saved TTADK profile exists, but only the built-in runtime is referenced -> WARN.
+    monkeypatch.setattr(
+        profile_registry,
+        "runtimes_in_use",
+        AsyncMock(return_value=[{"id": "rt-claude-code", "type": "claude-code", "executable": "claude"}]),
+    )
+    unused = asyncio.run(self_check.ttadk_check())
+    assert unused.status == self_check.WARN
+    assert unused.fix == ttadk.TtadkProblem.NOT_SIGNED_IN.fix("codex")
+    assert "no active role, manager, or task" in unused.detail
+
+    # Once an active role/manager/task references the TTADK runtime -> FAIL.
+    monkeypatch.setattr(
+        profile_registry,
+        "runtimes_in_use",
+        AsyncMock(return_value=[{"id": "rt-ttadk-codex", "type": "codex", "executable": "ttadk"}]),
+    )
+    active = asyncio.run(self_check.ttadk_check())
+    assert active.status == self_check.FAIL
+    assert active.detail == ttadk.TtadkProblem.NOT_SIGNED_IN.detail("codex")
+    assert active.fix == ttadk.TtadkProblem.NOT_SIGNED_IN.fix("codex")
+
+
+def test_ttadk_check_keeps_fail_when_any_runtime_is_actively_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from looper.agents.runtimes import ttadk
+
+    monkeypatch.setattr(ttadk, "sign_in_problem", AsyncMock(return_value=ttadk.TtadkProblem.NOT_SIGNED_IN))
+    result = asyncio.run(
+        self_check.check_ttadk(
+            [
+                {"id": "rt-ttadk-codex", "type": "codex", "executable": "ttadk", "active": False},
+                {"id": "rt-ttadk-cursor", "type": "cursor-agent", "executable": "ttadk", "active": True},
+            ],
+            wait=False,
+        )
+    )
+    assert result.status == self_check.FAIL
+    assert result.fix.strip() != ""

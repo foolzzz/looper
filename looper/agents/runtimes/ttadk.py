@@ -40,21 +40,39 @@ class TtadkProblem(str, Enum):
     def blocks_launch(self) -> bool:
         return self in (self.NOT_FOUND, self.NOT_SIGNED_IN, self.WRONG_TOOL)
 
-    def message(self, runtime_type: str) -> str:
+    def detail(self, runtime_type: str) -> str:
         if self is self.CHECKING:
             return f"checking TTADK's sign-in for `{runtime_type}`"
         if self is self.WRONG_TOOL:
-            explanation = (f"TTADK's settings make cursor-cli run `{tool_command('cursor-cli')}`, "
-                           "so Looper cannot confirm it is Cursor's CLI")
-        else:
-            explanation = {
-                self.NOT_FOUND: "`ttadk` is not on the server's PATH: install TTADK or add it to PATH",
-                self.NOT_SIGNED_IN: "TTADK has no valid sign-in on this machine: run `ttadk auth login sso` in a terminal",
-                self.CHECK_FAILED: "TTADK's sign-in check timed out or returned unreadable output: "
-                                   "run `ttadk models` in a terminal and check TTADK's sign-in",
-            }[self]
-        return (f"{explanation}, or choose the native `{runtime_type}` runtime for this Agent Profile "
-                "(its runs do not count in TTADK's records)")
+            return (f"TTADK's settings make cursor-cli run `{tool_command('cursor-cli')}`, "
+                    "so Looper cannot confirm it is Cursor's CLI")
+        return {
+            self.NOT_FOUND: "`ttadk` is not on the server's PATH",
+            self.NOT_SIGNED_IN: "TTADK has no valid sign-in on this machine",
+            self.CHECK_FAILED: "TTADK's sign-in check timed out or returned unreadable output",
+        }[self]
+
+    def fix(self, runtime_type: str) -> str:
+        if self is self.CHECKING:
+            return ""
+        fallback = (f"choose the native `{runtime_type}` runtime for this Agent Profile "
+                    "(its runs do not count in TTADK's records)")
+        if self is self.WRONG_TOOL:
+            return f"set cursor-cli to `agent` in TTADK's settings, or {fallback}"
+        action = {
+            self.NOT_FOUND: "install TTADK or add it to PATH",
+            self.NOT_SIGNED_IN: "run `ttadk auth login sso` in a terminal",
+            self.CHECK_FAILED: "run `ttadk models` in a terminal and check TTADK's sign-in",
+        }[self]
+        return f"{action}, or {fallback}"
+
+    def message(self, runtime_type: str) -> str:
+        if self is self.CHECKING:
+            return self.detail(runtime_type)
+        if self is self.WRONG_TOOL:
+            return (f"{self.detail(runtime_type)}, or choose the native `{runtime_type}` runtime for this Agent Profile "
+                    "(its runs do not count in TTADK's records)")
+        return f"{self.detail(runtime_type)}: {self.fix(runtime_type)}"
 
 
 def prefix(executable: str, tool: str) -> list[str]:
