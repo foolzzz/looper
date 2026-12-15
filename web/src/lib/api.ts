@@ -6547,3 +6547,129 @@ export async function fetchTaskPortsList(
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }
+
+export interface TaskGitFile {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface TaskGitCommit {
+  sha: string;
+  subject: string;
+  author: string;
+  at: string;
+}
+
+export interface TaskGitStatusResponse {
+  task_id: string;
+  kind: "ok" | "unavailable";
+  branch: string | null;
+  base_branch: string | null;
+  ahead: number;
+  behind: number;
+  files: TaskGitFile[];
+  commits: TaskGitCommit[];
+  reason: string | null;
+}
+
+export interface TaskGitCommitPushResponse {
+  ok: boolean;
+  commit_sha: string | null;
+  branch: string | null;
+  pushed: boolean;
+  error: string | null;
+}
+
+export interface TaskPrInfo {
+  number: number;
+  url: string;
+  title: string;
+  state: string;
+  merge_state_status: string | null;
+  head_ref: string;
+  base_ref: string;
+}
+
+export interface TaskPrCheck {
+  name: string;
+  state: string;
+  bucket: "pass" | "fail" | "pending" | "skipping" | "cancel" | "unknown";
+  link: string | null;
+  description: string;
+  log_snippet: string | null;
+}
+
+export interface TaskPrReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  path: string | null;
+  line: number | null;
+  state: string | null;
+  url: string | null;
+  created_at: string | null;
+  resolved: boolean;
+}
+
+export interface TaskPrStatusResponse {
+  task_id: string;
+  kind: "ok" | "no_pr" | "gh_unavailable" | "unavailable";
+  pr: TaskPrInfo | null;
+  checks: TaskPrCheck[];
+  review_comments: TaskPrReviewComment[];
+  reason: string | null;
+}
+
+export interface TaskPrCreateResponse {
+  ok: boolean;
+  url: string | null;
+  number: number | null;
+  error: string | null;
+}
+
+export async function fetchTaskGitStatus(taskId: string, signal?: AbortSignal): Promise<TaskGitStatusResponse> {
+  const result = await callV1<TaskGitStatusResponse>("/api/v1/tasks/git_status", { task_id: taskId }, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function commitAndPushTaskGit(params: {
+  task_id: string;
+  paths: string[];
+  message: string;
+  push?: boolean;
+}): Promise<TaskGitCommitPushResponse> {
+  const result = await callV1<TaskGitCommitPushResponse>("/api/v1/tasks/git_commit_push", {
+    task_id: params.task_id,
+    paths: params.paths,
+    message: params.message,
+    push: params.push ?? false,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchTaskPrStatus(taskId: string, signal?: AbortSignal): Promise<TaskPrStatusResponse> {
+  const result = await callV1<TaskPrStatusResponse>("/api/v1/tasks/pr_status", { task_id: taskId }, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function createTaskPr(params: {
+  task_id: string;
+  title: string;
+  body?: string;
+  draft?: boolean;
+  push_first?: boolean;
+}): Promise<TaskPrCreateResponse> {
+  const result = await callV1<TaskPrCreateResponse>("/api/v1/tasks/pr_create", {
+    task_id: params.task_id,
+    title: params.title,
+    body: params.body ?? "",
+    draft: params.draft ?? false,
+    push_first: params.push_first ?? true,
+  });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}

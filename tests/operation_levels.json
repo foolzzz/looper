@@ -585,5 +585,9 @@
  "provider_pool.oauth_start": "machine",
  "provider_pool.oauth_poll": "inside",
  "provider_pool.pin_session_account": "inside",
- "provider_pool.get_session_account": "inside"
+ "provider_pool.get_session_account": "inside",
+ "tasks.git_status": "machine",
+ "tasks.git_commit_push": "machine",
+ "tasks.pr_status": "machine",
+ "tasks.pr_create": "machine"
 }

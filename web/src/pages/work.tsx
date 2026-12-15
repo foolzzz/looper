@@ -15,6 +15,7 @@ import {
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkFileExplorer } from "@/components/work-file-explorer";
+import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkLivePreview } from "@/components/work-live-preview";
 import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
@@ -241,7 +242,7 @@ function WorkPageContent({
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
-  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff" | "files" | "preview">("conversation");
+  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | WorkSplitInspectorTab>("conversation");
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitTab, setSplitTab] = useState<WorkSplitInspectorTab>("files");
   const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
@@ -813,7 +814,7 @@ function WorkPageContent({
   const toggleSplitMode = useCallback(() => {
     setSplitOpen((prev) => {
       if (!prev) {
-        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview") {
+        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
           setSplitTab(taskCenterTab);
         }
         setTaskCenterTab("conversation");
@@ -1068,6 +1069,15 @@ function WorkPageContent({
                       >
                         预览
                       </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr"}
+                        onClick={() => selectCenterView("git_pr")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        Git &amp; PR
+                      </button>
                     </div>
                     </div>
                   )}
@@ -1141,6 +1151,15 @@ function WorkPageContent({
                     if (tab === "files") {
                       return <WorkFileExplorer taskId={taskId} onReferencePath={appendToTaskComposer} />;
                     }
+                    if (tab === "git_pr") {
+                      return (
+                        <WorkGitPrPanel
+                          taskId={taskId}
+                          dispatchMode={globalMode === "task" ? "task" : "planner"}
+                          onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
+                        />
+                      );
+                    }
                     return <WorkLivePreview taskId={taskId} onInsertElementContext={appendToTaskComposer} />;
                   };
 
@@ -1155,7 +1174,7 @@ function WorkPageContent({
                       />
                     );
                   }
-                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview") {
+                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
                     return renderInspector(taskCenterTab);
                   }
                   return conversationPane;

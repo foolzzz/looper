@@ -295,6 +295,10 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "tasks.files_list": MACHINE,  # reads a bounded relative file tree from a local task workspace
     "tasks.file_read": MACHINE,  # reads a confined file preview from a local task workspace
     "tasks.ports_list": MACHINE,  # inspects local loopback listening TCP ports owned by the current UID
+    "tasks.git_status": MACHINE,  # reads git branch, status and recent commits from a local task repository
+    "tasks.git_commit_push": MACHINE,  # stages explicit paths, commits and optionally pushes a local task branch
+    "tasks.pr_status": MACHINE,  # queries PR metadata, CI checks and review comments via the local gh CLI
+    "tasks.pr_create": MACHINE,  # pushes a feature branch and creates a PR via the local gh CLI
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing

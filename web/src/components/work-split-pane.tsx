@@ -1,8 +1,8 @@
 import { useCallback, useRef, useState, type ReactNode } from "react";
-import { Columns2, FileCode2, FolderTree, Globe, X } from "lucide-react";
+import { Columns2, FileCode2, FolderTree, GitPullRequest, Globe, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type WorkSplitInspectorTab = "diff" | "files" | "preview";
+export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr";
 
 const MIN_RATIO = 28;
 const MAX_RATIO = 72;
@@ -17,6 +17,7 @@ const TABS: { id: WorkSplitInspectorTab; label: string; icon: typeof FileCode2 }
   { id: "diff", label: "代码改动", icon: FileCode2 },
   { id: "files", label: "文件与产物", icon: FolderTree },
   { id: "preview", label: "实时预览", icon: Globe },
+  { id: "git_pr", label: "Git & PR", icon: GitPullRequest },
 ];
 
 /**
