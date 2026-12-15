@@ -73,6 +73,9 @@ vi.mock("@/pages/message-stream", () => ({
 vi.mock("@/pages/intents", () => ({
   IntentsPage: () => <div data-mock-page="intents">Embedded Intents</div>,
 }));
+vi.mock("@/pages/digital-employee-hub", () => ({
+  DigitalEmployeeHubPage: () => <div data-mock-page="employee">Embedded Digital Employee Hub</div>,
+}));
 vi.mock("@/pages/memory", () => ({
   MemoryPage: ({ sub = "" }: { sub?: string }) => (
     <div data-mock-page="memory" data-sub={sub}>Embedded Memory {sub}</div>
@@ -238,7 +241,7 @@ describe("Work page shell", () => {
       const nav = host.querySelector("nav");
       expect(nav).not.toBeNull();
       const labels = [...nav!.querySelectorAll("button")].map(b => b.textContent ?? "");
-      expect(labels).toEqual(["Work 工作台"]);
+      expect(labels).toEqual(["Work 工作台", "数字员工"]);
       expect(labels).not.toContain("Chat");
       expect(labels.some(label => label.includes("Needs you"))).toBe(false);
     };
@@ -781,6 +784,29 @@ describe("Work page shell", () => {
     await settle();
     expect(calls.some((c) => c.url.includes("/api/v1/tasks/archive") && c.body.task_id === "t-stop")).toBe(true);
     expect(window.location.hash).toBe("#work/manager");
+  });
+
+  it("renders Digital Employee Hub in-place at #work/view/employee from Sidebar without leaving Work", async () => {
+    window.localStorage.setItem("looper.sidebar.collapsed", "false");
+    window.history.replaceState(null, "", "#work/manager");
+    await render(<App />);
+
+    const workListBefore = host.querySelector("[data-work-list-pane]")!;
+    expect(workListBefore).not.toBeNull();
+
+    const employeeBtn = host.querySelector<HTMLButtonElement>("button[data-sidebar-employee-hub]")!;
+    expect(employeeBtn).not.toBeNull();
+    await act(async () => {
+      employeeBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+
+    expect(window.location.hash).toBe("#work/view/employee");
+    expect(host.querySelector('[data-work-embedded="employee"]')).not.toBeNull();
+    expect(host.querySelector('[data-mock-page="employee"]')?.textContent).toContain("Embedded Digital Employee Hub");
+    expect(host.querySelector('header[aria-label="工作台内嵌视图"]')?.textContent).toContain("数字员工");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
   });
 });
 
