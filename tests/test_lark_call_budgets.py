@@ -331,13 +331,8 @@ def test_down_alert_wait_for_raises_timeout_after_lark_acceptance(monkeypatch, t
                 get=lambda channel: SimpleNamespace(healthcheck=lambda: {"healthy": True}) if channel == "lark" else None,
                 start_state=lambda channel: None, notify=notify,
             )
-            wait_for = asyncio.wait_for
-
-            async def shorten_budget(awaitable, timeout):
-                assert timeout == 20
-                return await wait_for(awaitable, .1)
-
-            monkeypatch.setattr(asyncio, "wait_for", shorten_budget)
+            assert down_alerts.NOTIFY_TIMEOUT_SECONDS == 20
+            monkeypatch.setattr(down_alerts, "NOTIFY_TIMEOUT_SECONDS", 0.1)
             await down_alerts.Monitor(registry, clock=lambda: now).tick()
             assert reading.is_set()
             failures = [record.exc_info for record in caplog.records if record.name == down_alerts.__name__]

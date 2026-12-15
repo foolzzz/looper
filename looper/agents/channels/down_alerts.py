@@ -19,6 +19,7 @@ from .reliable_alerts import ReliableAlertQueue
 
 logger = logging.getLogger(__name__)
 STATE_KEY = "channels.down_state:"
+NOTIFY_TIMEOUT_SECONDS: float = 20
 
 
 @dataclass
@@ -49,8 +50,15 @@ class Monitor:
         self._alert_queue = ReliableAlertQueue(self._send_notify, clock=self.clock)
 
     async def _send_notify(self, channel_id: str, chat_id: str, text: str) -> tuple[bool, str | None]:
-        async with asyncio.timeout(20):
-            return await self.registry.notify(channel_id, chat_id, text)
+        try:
+            async with asyncio.timeout(NOTIFY_TIMEOUT_SECONDS):
+                sent, error = await self.registry.notify(channel_id, chat_id, text)
+        except Exception:
+            logger.warning('channel outage notice via %s failed', channel_id, exc_info=True)
+            raise
+        if not sent:
+            logger.warning('channel outage notice via %s failed: %s', channel_id, error)
+        return sent, error
 
     async def tick(self) -> None:
         # A single owner also serializes a manual check with the periodic pass.
@@ -145,7 +153,7 @@ class Monitor:
                 if target == channel or target in down or not operator:
                     continue
                 dedupe_key = f'channel_down:{channel}:{target}:{operator}:{alert_kind}:{episode_stamp}'
-                outcome = await self._alert_queue.deliver(
+                await self._alert_queue.deliver(
                     source_kind='channel_down',
                     source_id=channel,
                     alert_kind=alert_kind,
@@ -154,10 +162,5 @@ class Monitor:
                     chat_id=operator,
                     message_text=text,
                 )
-                if not outcome.delivered:
-                    logger.warning(
-                        'channel %s %s notice via %s failed: %s (queued=%s)',
-                        channel, change, target, outcome.error, outcome.queued,
-                    )
 
         await self._alert_queue.drain(source_kind='channel_down')
