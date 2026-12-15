@@ -13,6 +13,8 @@ from looper.agents import claude_cli, control_plane as control, output_gate, ove
 from looper.agents.kept_run import DetachKind, KeptRun, KeptRunState, KeptStream
 from looper.agents.tiers.worker import WorkerPool, _Reminders
 from looper.db import connection
+from tests.pi_runtime_support import launch as pi_launch, provider as pi_provider
+from tests.runtime_model_helpers import builtin_launch
 
 
 @pytest.fixture(autouse=True)
@@ -192,7 +194,7 @@ def test_a_dropped_record_write_marks_the_run_dirty(monkeypatch, tmp_path, where
 
     async def run():
         recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
-                                                input_text="synthetic")
+                                                input_text="synthetic", launch=builtin_launch())
         recorder._record_id = 7
         failures = []
         recorder.on_persist_failure = lambda: failures.append(1)
@@ -373,7 +375,6 @@ def test_the_exit_record_survives_until_the_start_clears_it(tmp_path):
 
 def test_a_kept_run_holds_its_keeper_clients_callbacks_with_the_gate(tmp_path):
     from looper.agents.runtimes import CLAUDE_CODE
-    from tests.runtime_model_helpers import builtin_launch
 
     async def run():
         handle = KeptRun(CLAUDE_CODE, ["claude"], launch=builtin_launch(), cwd=tmp_path, session_dir=None,
@@ -400,7 +401,7 @@ def test_a_queue_fed_consumer_is_held_at_the_write_and_stores_every_event_in_ord
         monkeypatch.setattr(llm_records, "append_events", append)
         monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
         recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["pi"], cwd=str(tmp_path),
-                                                input_text="synthetic")
+                                                input_text="synthetic", launch=pi_launch(pi_provider()))
         recorder._record_id = 7
         queue: asyncio.Queue = asyncio.Queue()
 
@@ -441,7 +442,7 @@ def test_a_write_interrupted_by_the_degrade_is_written_again_after_with_the_same
         monkeypatch.setattr(llm_records, "append_events", append)
         monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
         recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
-                                                input_text="synthetic")
+                                                input_text="synthetic", launch=builtin_launch())
         recorder._record_id = 7
         failures: list[int] = []
         recorder.on_persist_failure = lambda: failures.append(1)
@@ -480,7 +481,7 @@ def test_an_event_whose_first_insert_committed_is_stored_once_and_the_run_stays_
         monkeypatch.setattr(llm_records, "append_events", append)
         monkeypatch.setattr(llm_records, "touch_record", AsyncMock())
         recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"], cwd=str(tmp_path),
-                                                input_text="synthetic")
+                                                input_text="synthetic", launch=builtin_launch())
         recorder._record_id = 7
         failures: list[int] = []
         recorder.on_persist_failure = lambda: failures.append(1)
@@ -554,7 +555,8 @@ def test_other_output_driven_writes_are_held_and_retried(monkeypatch, tmp_path, 
         if write == "heartbeat":
             monkeypatch.setattr(llm_records, "touch_record", flaky)
             recorder = claude_cli.ClaudeRunRecorder(agent_id="w", task_id=None, command=["claude"],
-                                                    cwd=str(tmp_path), input_text="synthetic")
+                                                    cwd=str(tmp_path), input_text="synthetic",
+                                                    launch=builtin_launch())
             recorder._record_id = 7
             job = recorder._heartbeat()
         elif write == "activity":

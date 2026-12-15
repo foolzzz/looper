@@ -10,6 +10,7 @@ import pytest
 from looper.agents import admission, claude_cli, cost_guard
 from looper.agents.lanes import Lane
 from looper.db import llm_records, profile_registry, provider_admission, provider_limits
+from tests.runtime_model_helpers import builtin_launch
 
 NOW = datetime(2026, 11, 23, tzinfo=timezone.utc)
 
@@ -176,7 +177,7 @@ def test_recorder_binds_new_record_before_tool_requests(controller, monkeypatch)
         monkeypatch.setattr(llm_records, "start_record", AsyncMock(return_value=52))
         recorder = claude_cli.ClaudeRunRecorder(
             agent_id="manager", task_id=None, command=["synthetic-runtime"],
-            cwd="/workspace", input_text="hello")
+            cwd="/workspace", input_text="hello", launch=builtin_launch())
         monkeypatch.setattr(recorder, "_track", Mock())
         async with controller.slot("account", Lane.INTERACTIVE, owner="manager:chat"):
             await recorder.start()

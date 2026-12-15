@@ -143,6 +143,7 @@ def test_multiturn_charge_trace_and_cleared_context(tmp_path):
 def test_failed_prompt_records_model_and_current_session(tmp_path, monkeypatch, failure):
     from looper.agents.claude_cli import ClaudeRunRecorder
     from tests.db_support import run_db
+    from tests.runtime_model_helpers import builtin_launch
 
     async def exercise(pool):
         async with connection() as (bridge, reader, writer, _):
@@ -152,7 +153,8 @@ def test_failed_prompt_records_model_and_current_session(tmp_path, monkeypatch, 
             if failure == "timeout":
                 bridge.control_timeout = 0.1
             recorder = ClaudeRunRecorder(agent_id="manager", task_id=None, command=descriptor.to_argv(),
-                cwd=str(tmp_path), input_text="hello", session_id="s")
+                cwd=str(tmp_path), input_text="hello", session_id="s",
+                launch=builtin_launch())
             await recorder.start()
             bind(session)
             task = asyncio.create_task(session.run_turn("hello", recorder.record))
