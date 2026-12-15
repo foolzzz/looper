@@ -447,7 +447,12 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "proactive_delivery.apply_preset", "attention.acknowledge_stale", "ledger.summary",
         # Multi-profile cross-review & arbiter orchestrator: operator-only settings & synthesis; no Manager tool.
         "cross_review.presets_list", "cross_review.presets_save",
-        "cross_review.presets_delete", "cross_review.evaluate_findings"}
+        "cross_review.presets_delete", "cross_review.evaluate_findings",
+        # Inter-Employee Collab, Host Connector Vault, Heartbeat & Rule of Three (DE-4): operator-only, no Manager tool.
+        "employee_collab.send", "employee_collab.list", "employee_collab.respond",
+        "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
+        "ledger_heartbeat.run", "ledger_heartbeat.history",
+        "learning_proposals.rule_of_three"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
