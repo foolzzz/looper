@@ -18,6 +18,7 @@ export interface LooperDesktopBridge {
   listApps(): Promise<DesktopWorktreeApp[]>;
   openPath(dirPath: string, appId?: string): Promise<{ ok: boolean; error?: string }>;
   setTheme?(preference: "dark" | "light" | "system"): Promise<void>;
+  setLocale?(locale: "zh" | "en"): Promise<void>;
 }
 
 declare global {

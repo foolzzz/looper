@@ -51,6 +51,7 @@ export interface QuickAskSendInput {
 export interface ShellStatePayload {
   resolvedTheme: "dark" | "light";
   themePreference: "dark" | "light" | "system";
+  locale: "zh" | "en";
   activeServer: {
     id: string;
     kind: "local" | "remote";
@@ -96,6 +97,8 @@ contextBridge.exposeInMainWorld("looperShell", {
   openMainRoute: (hash?: string): Promise<void> =>
     ipcRenderer.invoke("looper-shell:open-main-route", hash ?? ""),
   reloadWorkspace: (): Promise<void> => ipcRenderer.invoke("looper-shell:reload-workspace"),
+  setLocale: (locale: "zh" | "en"): Promise<void> =>
+    ipcRenderer.invoke("looper-desktop:set-locale", locale),
   retryLocalAttach: (): Promise<void> => ipcRenderer.invoke("looper-shell:retry-local-attach"),
   startLocalService: (): Promise<{ ok: boolean; stdout: string; stderr: string }> =>
     ipcRenderer.invoke("looper-shell:service-action", "start"),

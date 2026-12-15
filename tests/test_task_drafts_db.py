@@ -416,8 +416,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.clear_cooldown",
         "provider_pool.oauth_start", "provider_pool.oauth_poll",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
-        # Operator session forking: operator-only message snapshot copy; no Manager tool.
-        "operator_chat.fork_session",
+        # Operator session forking and session rename/archive prefs: operator-only; no Manager tool.
+        "operator_chat.fork_session", "operator_chat.update_session",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
         "tasks.diff",
         # Declarative worktree lifecycle hooks & pluggable remote env provider (Phase E5): operator-only, no Manager tool.
@@ -458,7 +458,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
         # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
         "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
-        "quick_squad.presets_delete", "tasks.room_post"}
+        "quick_squad.presets_delete", "tasks.room_post",
+        # Multi-Model Brainstorm Room: operator-only blind proposals, critique, synthesis & exports; no Manager tool.
+        "brainstorm.list", "brainstorm.get", "brainstorm.create",
+        "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
+        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

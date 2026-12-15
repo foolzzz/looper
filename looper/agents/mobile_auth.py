@@ -85,6 +85,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "provider_pool.oauth_start",
     "provider_pool.pin_session_account",
     "operator_chat.fork_session",
+    "operator_chat.update_session",
     "quick_squad.launch",
     "quick_squad.presets_save",
     "quick_squad.presets_delete",
@@ -122,6 +123,13 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "connector_vault.upsert",
     "connector_vault.delete",
     "ledger_heartbeat.run",
+    "brainstorm.create",
+    "brainstorm.run_round1",
+    "brainstorm.run_critique",
+    "brainstorm.ask",
+    "brainstorm.synthesize",
+    "brainstorm.export_erd",
+    "brainstorm.convert_task",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
