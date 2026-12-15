@@ -18,6 +18,52 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.86] - 2026-12-15
+
+### Added
+
+- **Process-isolated multi-account credential staging & zero-kill live hot-switch**:
+  - Isolated per-account `0700`/`0600` credential staging directories and Compare-And-Swap (CAS) token refresh write-back across all four OAuth login pool runtimes (`agy`, `claude-code`, `codex`, and `grok`), ensuring concurrent processes never clobber sibling accounts or host global credentials.
+  - Durable per-Agent-Profile account bindings (`provider_pool.bind_profile_account`, `provider_pool.profile_bindings`) and durable per-session account pins persisted via `system_settings` with strict `session_pin > profile_binding > quota_pool` precedence.
+  - Zero-kill targeted resident session hot-switch when pinning a session's OAuth account (recycling only idle target handles or deferring busy sessions to the next turn boundary without interrupting unrelated sessions or tasks).
+  - Compact inline `<WorkAccountSwitcher />` pill in the chat composer toolbar and per-Profile default account binding plus one-click host login snapshot controls in Settings → LLM Providers.
+
+- **Multi-Model Brainstorm Room (`多模型脑暴圆桌`)**: added database migration `2740` (`brainstorm_rooms`, `brainstorm_messages`), RFC 0001-compliant brainstorm engine (`looper/agents/brainstorm.py`), operator-only `/api/v1/brainstorm/*` endpoints, and the Work header `<WorkBrainstormModal />` workspace supporting 2–4 configured Agent Profile seats, blind parallel Round 1 proposals, Round 2 cross-critique, `@seat` / `@all` follow-ups bounded by hop and USD budget caps, Moderator consensus synthesis, confined ERD file export under `<work_dir>/docs/`, and 1-click governed task conversion.
+
+- **Unified Digital Employee consolidation engine & legacy session continuity**: Added the operator-only `digital_employees.consolidate_managers` API (`dry_run=true` by default) to idempotently compile scenario Managers into on-demand Playbooks on the primary Digital Employee, migrate task templates, routing rules, chat bindings, owned triggers, routing aliases and active Work Ledger items, normalize legacy default names, and non-destructively retire consolidated instances without deleting chat or task history. Updated the Work sessions sidebar to seamlessly aggregate non-empty legacy scenario sessions alongside unified sessions while creating new sessions on `manager`, and added a one-click preview-and-apply consolidation panel in Settings → Managers.
+
+- **Workbench session rename, archive, and restore across all session types**: added `POST /api/v1/operator_chat/update_session` (backed by `system_settings["chat.session_prefs"]` with transactional read-modify-write) and optional `title`/`state` fields on `operator_chat.sessions`, plus unified inline rename, hover archive controls, and a collapsible archived-sessions drawer in the Work sidebar covering named `op-*` operator sessions, legacy `session-*` web threads, external channel threads, and historical `manager-*` sessions.
+
+- **Isolated multi-AGY OAuth login & switcher flow**: `provider_pool.oauth_start` now accepts `mode: "browser" | "code"` (defaulting to isolated browser loopback login `agy login` without `--no-browser`), adds `provider_pool.oauth_submit_code` with piped stdin for headless `--no-browser` authorization-code login, auto-extracts account email/name from local JWT `id_token` claims (falling back to `AGY Account #N`), exposes a 3-way AGY enrollment bar with code submission and newly added account highlighting in Settings → Providers, and adds `+ 登录新账号` / `+ 导入本机登录` quick actions directly inside the composer `WorkAccountSwitcher` dropdown.
+
+- **Bilingual i18n foundation & Looper Desktop native shell localization**: added the shared `web/src/lib/i18n.ts` locale hook/storage/event foundation (`looper.locale` / `looper:locale-change` / desktop bridge sync) and full Chinese/English bilingual support across `Looper.app` (persisted in `appearance.json`, synchronized via `looper-desktop:set-locale`, with `语言 / Language` switching in the macOS application menu, service dropdown, and tray menu, plus dynamic localization of `shell.html`, `quick-ask.html`, `pair.html`, and `offline.html`).
+
+- **First-class archival for non-active tasks and Settings Manager session archival**:
+  - Added `tasks.archive`, `tasks.unarchive`, and `tasks.archived_list` operator-only `/api/v1` endpoints backed by `system_settings` (`tasks.archived`), allowing `stopped`, `draft`, `init`, `failed`, `cancelled`, and `completed` tasks to be archived while preserving their real status, git history, logs, and lessons (active tasks or tasks with a live Planner are rejected with `409 conflict`).
+  - Excluded archived tasks from `overview` (`attention`, `ready`, and `draft` counts) and from `work_list` open/ended sections so archived stopped/draft/ready tasks no longer clutter active work lists or attention counts.
+  - Added `Archive` / `Unarchive` actions and an `Archived` badge to the `TaskDetail` header for non-active tasks, and added session archive/restore controls plus a collapsible `Archived sessions` section to the Settings `ManagerSessions` panel.
+
+### Changed
+
+- **Agent communication flow and front-desk/back-office boundary documentation**: added the comprehensive Chinese architecture guide (`docs/architecture/agent-communication-flow.zh-CN.md`) covering front-desk vs. back-office responsibilities, end-to-end sequence and data-flow diagrams, the six-stage message lifecycle verified against source modules and PostgreSQL tables, and a communication primitives reference, linked from `docs/architecture/agent-system.md`.
+
+- **Workstation project task tree & self-contained in-place shell**: clicking a project in the Work left sidebar now expands a lazy-loaded, paginated task tree directly beneath that project (with independent chevron toggle and persisted expanded state) while rendering the project page in-place inside the Work center pane (`#work/project/<id>`). Top tabs (`会话 | 概览 | 任务 | 账本 | 定时 | 消息流 | 记忆 | 意图`), Command Palette (`⌘K`) navigation, and internal links across Work (`#projects/...`, `#tasks/...`, `#schedules...`, `#ledger...`, `#gates...`, `#history...`, `#settings...`, `#dashboard`, `#messages...`, `#memory...`, `#intents`) now route in-place under `#work/...` with mobile-safe horizontal scrolling (`overflow-x-auto`) while preserving direct top-level hash deep links.
+- **Unified Work left sidebar hierarchy, User Gates module & draft task management**:
+  - Unified `WorkList` typography (`11.5px` section headers, `12.5px` row titles, `11px` metadata), soft neutral active highlight (`bg-muted/85`), and explicit `前台协同` (`会话`, `待确认门禁`) vs `后台执行` (`项目`, `后台任务`, `最近完成`) visual grouping.
+  - Moved `User Gates` into the Work left sidebar as `待确认门禁` (`WorkUserGates`) and slimmed the global `Sidebar` primary navigation to `Work 工作台` only (plus `⌘K` search, attention pill, Settings, theme switcher, and Sign out).
+  - Fixed unstarted draft/init tasks being misclassified as active (`workAttention` now classifies them as `"unstarted"` in a dedicated collapsible `未启动草稿` group) and added hover/focus-accessible archive (`/api/v1/tasks/done`) and delete (`deleteTask`, 1-click for `draft`, inline confirm for non-draft) actions in `WorkList`, task center headers, and `WorkControls`.
+- **Stable Work left sidebar**: `fitWorkColumns` protects `WORK_LEFT_COLUMN.min` whenever the left pane is open (even when the right detail column is closed), `LIST_IN_FLOW` drops to `640px` for split-screen desktop windows, and the `收起左栏` button moves into `WorkList`'s own top-right header bar to prevent accidental collapses next to center titles.
+- **Unified warm low-glare Light default across web and desktop**: defaulted unset theme preferences to `"light"` across `web/` and `desktop/`, replacing stark white/black surfaces with warm paper ivory (`#f1f0ec` / `#f9f8f5`) in light mode and soft graphite (`#151518` / `#19191d`) in dark mode.
+
+- **Real-time ACP streaming and workspace hook scan caching**: resident ACP sessions now stream `text_delta` and `thinking_delta` `stream_event` updates per chunk instead of buffering until turn completion, and Agy's `workspace_hooks_refusal` caches clean descendant scans with stat-based immediate invalidation to eliminate multi-second per-turn preflight stalls.
+
+- **Bilingual Settings hub & core settings panels (zh/en)**: Added the standard `web/src/lib/i18n.ts` locale runtime (`looper.locale`, cross-tab storage sync, and desktop bridge propagation), bilingual labels and descriptions for every Settings page (`SETTINGS_PAGES` + `SETTINGS_GROUPS`), a top-bar `界面语言 / Interface Language` (`中文 (简体)` / `English`) segmented switcher and grouped section navigation in `SettingsPage`, and complete zh/en localization across the Engine failure handling, Workbench Keyboard Shortcuts, Chat settings, and Role Editor panels.
+
+- **Bilingual (zh/en) localization for Message Stream, Memory, Intents, Ledger, and Agent History**: added `web/src/lib/i18n.ts` and localized all user-visible labels, filters, actions, dialogs, status badges, and empty/error states across `MessageStreamPage`, `MemoryPage`, `IntentsPage`, `LedgerPage`, and `AgentHistoryPage` with reactive locale switching and test coverage.
+
+- **Bilingual (zh/en) localization for Schedules, Tasks, and Project pages**: Added the shared `looper.locale` i18n helper and localized all visible labels, filters, status badges, run history details, and dialogs across `SchedulesPage`, `TasksPage`, and `ProjectPage` (plus their schedule, workspace, and project settings subcomponents), defaulting to `"zh"` for Chinese browser locales and `"en"` otherwise.
+- **Archive and restore for stopped tasks**: Added one-click `Archive` / `归档` and `Restore` / `恢复` actions with an `Archived` / `已归档` toggle view on `TasksPage` and the `ProjectPage` task overview card for `stopped`, `draft`, `init`, `failed`, `cancelled`, and `completed` tasks, with graceful fallback to `/api/v1/tasks/done` on 404.
+
 ## [2.15.85] - 2026-12-15
 
 ### Added
