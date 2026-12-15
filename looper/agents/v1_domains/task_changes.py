@@ -30,8 +30,8 @@ OPERATIONS = (
         # Reads the task's local repository by running read-only git commands.
         level=ActionLevel.MACHINE),
     Operation("tasks.diff", "POST", "/api/v1/tasks/diff", "Read bounded unified diffs for a task's changed files.",
-        "Read bounded unified diffs for a task's changed files (optionally filtered to a single relative path). "
-        "Uses the same repository and branch boundaries as tasks.changes, and caps returned patch size.",
+        "Read bounded unified diffs for a task's changed files. Optionally filters to a single relative path, "
+        "uses the same repository and branch boundaries as tasks.changes, and caps returned patch size.",
         _object({"task_id": {**_STR, "minLength": 1},
                  "path": {**_STR, "minLength": 1},
                  "context_lines": {"type": "integer", "minimum": 0, "maximum": 20, "default": 3}},
