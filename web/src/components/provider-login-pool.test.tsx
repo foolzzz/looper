@@ -126,5 +126,87 @@ describe("ProviderLoginPool", () => {
 
     expect(calls.some((c) => c.path === "/api/v1/provider_pool/import_host")).toBe(true);
     expect(container.textContent).toContain("Backup Agy");
+    expect(container.textContent).toContain("保存当前本机登录快照");
+    expect(container.textContent).toContain("进程级隔离热切换");
+  });
+
+  it("renders Agent Profile default account binding section and calls bind_profile_account", async () => {
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    const accounts = [
+      {
+        account_id: "acct_111111111111",
+        provider_id: "prov-agy-login",
+        runtime_type: "agy",
+        label: "Primary Agy",
+        email_hint: "dev1@example.com",
+        auth_slot: "unified",
+        status: "active",
+        priority: 10,
+        last_used_at: null,
+        last_quota_polled_at: null,
+        last_error: "",
+        created_at: null,
+        cooldowns: [],
+        windows: [],
+      },
+    ];
+    let bindings: Record<string, string> = {};
+
+    mockV1((path, body) => {
+      calls.push({ path, body });
+      if (path === "/api/v1/provider_pool/list") return { accounts };
+      if (path === "/api/v1/profiles/list") {
+        return {
+          profiles: [
+            {
+              profile_id: "prof-agy-main",
+              name: "Agy Main",
+              model: { model_id: "m-1", name: "gemini-4", protocol: "openai-responses", provider_id: "prov-agy-login" },
+              provider: { provider_id: "prov-agy-login", name: "agy-login", vendor_type: "google", auth: "oauth", enabled: true },
+              runtime_type: "agy",
+            },
+          ],
+        };
+      }
+      if (path === "/api/v1/provider_pool/profile_bindings") return { bindings };
+      if (path === "/api/v1/provider_pool/bind_profile_account") {
+        const pid = String(body.profile_id);
+        const aid = body.account_id ? String(body.account_id) : null;
+        if (aid) bindings = { ...bindings, [pid]: aid };
+        else {
+          const next = { ...bindings };
+          delete next[pid];
+          bindings = next;
+        }
+        return { profile_id: pid, account_id: aid };
+      }
+      return {};
+    });
+
+    await act(async () => {
+      root.render(<ProviderLoginPool providerId="prov-agy-login" providerName="agy-login" />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Agent Profile 默认账号绑定");
+    const select = container.querySelector<HTMLSelectElement>('select[aria-label="为 Agy Main 绑定默认账号"]');
+    expect(select).not.toBeNull();
+    expect(select!.value).toBe("");
+
+    await act(async () => {
+      select!.value = "acct_111111111111";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.path === "/api/v1/provider_pool/bind_profile_account" &&
+          c.body.profile_id === "prof-agy-main" &&
+          c.body.account_id === "acct_111111111111",
+      ),
+    ).toBe(true);
+    expect(container.textContent).toContain("已将 Profile「Agy Main」默认绑定至「Primary Agy」");
   });
 });

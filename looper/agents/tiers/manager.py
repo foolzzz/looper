@@ -3278,7 +3278,7 @@ class ManagerAgent:
         agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
-        override = getattr(self, "_pool_account_override", None)
+        override = session.pool_account_override if session.pool_account_override is not None else getattr(self, "_pool_account_override", None)
         if (
             override is not None
             and override.provider_id == agent_settings.profile.provider.id
@@ -3288,6 +3288,7 @@ class ManagerAgent:
         elif agent_settings.pool_account is not None:
             from .. import account_pool
 
+            await account_pool.hydrate_bindings()
             pin_candidates = (
                 *(
                     (f"{self.agent_id}:{operator_thread}", operator_thread)
@@ -3304,6 +3305,7 @@ class ManagerAgent:
                     agent_settings.profile.runtime.type,
                     agent_settings.profile.model,
                     preferred_account_id=pinned,
+                    profile_id=agent_settings.profile.id,
                     touch=False,
                 )
                 if reselected is not None:
@@ -3842,6 +3844,10 @@ class ManagerAgent:
                 session.activity_cursor = token.prepared_ask.activity_cursor
             self._session_totals = self._claude.totals
             await self._save_session_state()
+            if session.account_rotation_pending:
+                session.account_rotation_pending = False
+                await self._claude.stop()
+                session.process = None
 
         if task_id:
             try:
@@ -3880,6 +3886,7 @@ class ManagerAgent:
                         next_acct.account_id,
                         found.cause.value,
                     )
+                    session.pool_account_override = next_acct
                     self._pool_account_override = next_acct
                     await self._claude.stop()
                     return await self._run_turn(
@@ -4009,6 +4016,58 @@ class ManagerAgent:
             await self._router.changed()
         finally:
             self._current.reset(token)
+
+    def _matches_session_pin_key(self, session: ManagerSession, session_key: str) -> bool:
+        target = (session_key or "").strip()
+        if not target:
+            return False
+        candidates = {
+            session.key,
+            f"{self.agent_id}:{session.key}",
+        }
+        route_chat = getattr(session.route, "chat", None)
+        if isinstance(route_chat, str) and route_chat:
+            candidates.add(route_chat)
+            candidates.add(f"{self.agent_id}:{route_chat}")
+        return target in candidates
+
+    async def rotate_session_account(self, session_key: str) -> dict[str, Any]:
+        """Zero-kill hot-switch for a single target session after its pinned OAuth account changes.
+
+        - If the target session is idle and has a live resident process, recycle ONLY that session's
+          idle handle so the next turn starts cleanly in the newly pinned account's isolated staging dir.
+        - If a turn is currently running on the target session, NEVER kill or interrupt it; mark
+          ``account_rotation_pending`` so rotation happens cleanly right after the active turn finishes
+          (or at the next turn boundary via ``Launch.binding_sha256``).
+        - Unrelated sessions, other Managers, running tasks, and host CLI processes are never touched.
+        """
+        matched = [s for s in list(self._sessions.values()) if self._matches_session_pin_key(s, session_key)]
+        if not matched:
+            return {"manager_id": self.agent_id, "session_key": session_key, "action": "ready_next_turn"}
+        results: list[dict[str, Any]] = []
+        for session in matched:
+            session.pool_account_override = None
+            if getattr(self, "_pool_account_override", None) is not None:
+                self._pool_account_override = None
+            if session.turn_lock.locked() or session.running_token is not None or session.lifecycle_gate.locked():
+                session.account_rotation_pending = True
+                results.append({"session_key": session.key, "action": "deferred_to_next_turn"})
+                continue
+            async with session.lifecycle_gate:
+                if session.turn_lock.locked() or session.running_token is not None:
+                    session.account_rotation_pending = True
+                    results.append({"session_key": session.key, "action": "deferred_to_next_turn"})
+                elif session.claude.started:
+                    session.account_rotation_pending = False
+                    await session.claude.stop()
+                    session.process = None
+                    results.append({"session_key": session.key, "action": "recycled_idle"})
+                else:
+                    session.account_rotation_pending = False
+                    session.process = None
+                    results.append({"session_key": session.key, "action": "ready_next_turn"})
+        action = results[0]["action"] if len(results) == 1 else "rotated_multiple"
+        return {"manager_id": self.agent_id, "session_key": session_key, "action": action, "sessions": results}
 
     async def _record_new_session(self, envelope: MessageEnvelope, origin: dict[str, Any],
                                   previous: str | None, chosen: str | None = None) -> None:
