@@ -869,6 +869,7 @@ class Access(enum.Enum):
     AGENT = "agent"
     CLIENT = "client"
     MOBILE = "mobile"
+    WEBHOOK = "webhook"
     OPERATOR = "operator"
     SIGN_IN = "sign_in"
 
@@ -882,6 +883,7 @@ class Area:
 AREAS: tuple[Area, ...] = (
     Area("/api/agent/v1/", Access.AGENT),
     Area("/api/mobile/", Access.MOBILE),
+    Area("/api/webhooks/", Access.WEBHOOK),
     # Before /api/v1/: artifact bytes stay on the operator gate, not the JSON client API.
     Area("/api/v1/evidence/", Access.OPERATOR),
     Area("/api/v1/", Access.CLIENT), Area("/api/", Access.OPERATOR))
