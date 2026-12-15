@@ -1,0 +1,319 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildFileTree, FILE_PATH_DRAG_MIME, filterFileTree, WorkFileExplorer } from "@/components/work-file-explorer";
+import {
+  buildElementSelector,
+  formatDesignElementContext,
+  sanitizePreviewUrl,
+  WorkLivePreview,
+} from "@/components/work-live-preview";
+import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+async function settle() {
+  for (let i = 0; i < 6; i += 1) await act(async () => { await Promise.resolve(); });
+}
+
+beforeEach(() => {
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("WorkSplitPane", () => {
+  it("switches inspector tabs, adjusts ratio via keyboard, and closes", async () => {
+    let tab: WorkSplitInspectorTab = "files";
+    const onTabChange = vi.fn((next: WorkSplitInspectorTab) => { tab = next; });
+    const onClose = vi.fn();
+
+    const renderPane = () => (
+      <WorkSplitPane
+        left={<div>对话主视图</div>}
+        activeTab={tab}
+        onTabChange={onTabChange}
+        onClose={onClose}
+        renderRight={(active) => <div>检查器:{active}</div>}
+      />
+    );
+
+    await act(async () => { root.render(renderPane()); });
+    expect(host.textContent).toContain("对话主视图");
+    expect(host.textContent).toContain("检查器:files");
+
+    const previewTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent?.includes("实时预览"))!;
+    await act(async () => { previewTab.click(); });
+    expect(onTabChange).toHaveBeenCalledWith("preview");
+
+    await act(async () => { root.render(renderPane()); });
+    expect(host.textContent).toContain("检查器:preview");
+
+    const sep = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(sep.getAttribute("aria-valuenow")).toBe("50");
+    await act(async () => {
+      sep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(sep.getAttribute("aria-valuenow")).toBe("53");
+    await act(async () => {
+      sep.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    });
+    expect(sep.getAttribute("aria-valuenow")).toBe("28");
+
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭分屏"]')!;
+    await act(async () => { closeBtn.click(); });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("WorkFileExplorer", () => {
+  it("builds and filters nested file trees", () => {
+    const tree = buildFileTree([
+      { path: "src", kind: "dir", size: 0 },
+      { path: "src/app.tsx", kind: "file", size: 120 },
+      { path: "README.md", kind: "file", size: 42 },
+    ]);
+    expect(tree.map((n) => n.name)).toEqual(["src", "README.md"]);
+    expect(tree[0].children.map((n) => n.path)).toEqual(["src/app.tsx"]);
+
+    const filtered = filterFileTree(tree, "app.tsx");
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].children.map((n) => n.path)).toEqual(["src/app.tsx"]);
+  });
+
+  it("loads tree, previews markdown/image/code, references @path and sets drag payload", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (String(url).includes("/tasks/files_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-1",
+            kind: "ok",
+            truncated: false,
+            reason: null,
+            entries: [
+              { path: "docs", kind: "dir", size: 0 },
+              { path: "docs/guide.md", kind: "file", size: 28 },
+              { path: "logo.png", kind: "file", size: 16 },
+              { path: "index.ts", kind: "file", size: 32 },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/tasks/file_read")) {
+        if (body.path === "docs/guide.md") {
+          return Response.json({
+            status: "ok",
+            result: {
+              task_id: "t-1",
+              kind: "ok",
+              path: "docs/guide.md",
+              encoding: "utf-8",
+              mime_type: "text/markdown",
+              content: "# 使用说明\n\n内容正文",
+              size: 28,
+              truncated: false,
+              binary: false,
+              reason: null,
+            },
+          });
+        }
+        if (body.path === "logo.png") {
+          return Response.json({
+            status: "ok",
+            result: {
+              task_id: "t-1",
+              kind: "ok",
+              path: "logo.png",
+              encoding: "base64",
+              mime_type: "image/png",
+              content: "data:image/png;base64,iVBORw0KGgo=",
+              size: 16,
+              truncated: false,
+              binary: false,
+              reason: null,
+            },
+          });
+        }
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-1",
+            kind: "ok",
+            path: "index.ts",
+            encoding: "utf-8",
+            mime_type: "text/plain",
+            content: "export const ok = true;\n",
+            size: 32,
+            truncated: false,
+            binary: false,
+            reason: null,
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onRef = vi.fn();
+    await act(async () => {
+      root.render(<WorkFileExplorer taskId="t-1" onReferencePath={onRef} />);
+    });
+    await settle();
+
+    // Expand docs folder and preview Markdown.
+    const docsBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "docs")!;
+    await act(async () => { docsBtn.click(); });
+    const mdBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "guide.md")!;
+    await act(async () => { mdBtn.click(); });
+    await settle();
+    expect(host.querySelector("h1")?.textContent).toBe("使用说明");
+
+    // Click "引用到对话 (@path)" button.
+    const refBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("引用到对话 (@path)"))!;
+    await act(async () => { refBtn.click(); });
+    expect(onRef).toHaveBeenCalledWith("@docs/guide.md");
+
+    // Dragging a file sets @path payload.
+    const indexBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "index.ts")!;
+    const setData = vi.fn();
+    const dragEvent = new Event("dragstart", { bubbles: true }) as unknown as DragEvent;
+    Object.defineProperty(dragEvent, "dataTransfer", { value: { setData, effectAllowed: "none" } });
+    await act(async () => { indexBtn.dispatchEvent(dragEvent); });
+    expect(setData).toHaveBeenCalledWith(FILE_PATH_DRAG_MIME, "@index.ts");
+    expect(setData).toHaveBeenCalledWith("text/plain", "@index.ts");
+
+    // Preview image renders <img>.
+    const imgBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "logo.png")!;
+    await act(async () => { imgBtn.click(); });
+    await settle();
+    const img = host.querySelector<HTMLImageElement>("img");
+    expect(img?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+  });
+});
+
+describe("WorkLivePreview", () => {
+  it("validates preview URLs and formats captured element context", () => {
+    expect(sanitizePreviewUrl("localhost:5173")).toEqual({ ok: true, url: "http://localhost:5173/" });
+    expect(sanitizePreviewUrl("javascript:alert(1)").ok).toBe(false);
+
+    const div = document.createElement("div");
+    div.id = "hero";
+    expect(buildElementSelector(div)).toBe("#hero");
+
+    const md = formatDesignElementContext({
+      tagName: "button",
+      selector: "#submit-btn",
+      textSnippet: "立即提交",
+      outerHTMLSnippet: '<button id="submit-btn">立即提交</button>',
+      computedStyles: {
+        display: "inline-flex",
+        color: "rgb(255, 255, 255)",
+        backgroundColor: "rgb(99, 102, 241)",
+        fontSize: "14px",
+        padding: "8px 16px",
+        margin: "0px",
+        width: "96px",
+        height: "36px",
+      },
+      rect: { width: 96, height: 36, x: 12, y: 24 },
+    }, "http://127.0.0.1:5173/");
+    expect(md).toContain("`#submit-btn`");
+    expect(md).toContain("立即提交");
+    expect(md).toContain("96×36px");
+  });
+
+  it("discovers local ports, switches viewport, captures same-origin elements and falls back safely on cross-origin", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/tasks/ports_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            task_id: "t-1",
+            ports: [
+              { port: 5173, host: "127.0.0.1", process: "vite", pid: 4001, url: "http://127.0.0.1:5173" },
+              { port: 3000, host: "[::1]", process: "next", pid: 4002, url: "http://localhost:3000" },
+            ],
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onInsert = vi.fn();
+    await act(async () => {
+      root.render(<WorkLivePreview taskId="t-1" onInsertElementContext={onInsert} />);
+    });
+    await settle();
+
+    // Displays local port pills and auto-selects first port.
+    expect(host.textContent).toContain("127.0.0.1:5173");
+    expect(host.textContent).toContain("localhost:3000");
+    const iframe = host.querySelector<HTMLIFrameElement>("iframe")!;
+    expect(iframe).toBeTruthy();
+
+    // Switch viewport to mobile (390px).
+    const mobileBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("手机"))!;
+    await act(async () => { mobileBtn.click(); });
+    const shell = host.querySelector<HTMLElement>("[data-preview-frame-shell]")!;
+    expect(shell.style.width).toBe("390px");
+
+    // Simulate same-origin iframe document and enable Design Mode.
+    const fakeDoc = document.implementation.createHTMLDocument("preview");
+    const targetBtn = fakeDoc.createElement("button");
+    targetBtn.id = "cta-primary";
+    targetBtn.textContent = "开始体验";
+    fakeDoc.body.appendChild(targetBtn);
+    Object.defineProperty(fakeDoc, "location", { value: { href: "http://127.0.0.1:5173/" }, configurable: true });
+    Object.defineProperty(iframe, "contentDocument", { value: fakeDoc, configurable: true });
+    Object.defineProperty(iframe, "contentWindow", { value: window, configurable: true });
+
+    const designBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Design Mode"))!;
+    await act(async () => { designBtn.click(); });
+    await settle();
+
+    await act(async () => {
+      targetBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+    expect(onInsert).toHaveBeenCalledTimes(1);
+    expect(onInsert.mock.calls[0][0]).toContain("#cta-primary");
+    expect(onInsert.mock.calls[0][0]).toContain("开始体验");
+
+    // Simulate cross-origin SecurityError on iframe.contentDocument access: must not crash and must show fallback bar.
+    Object.defineProperty(iframe, "contentDocument", {
+      get() { throw new DOMException("Blocked a frame with origin", "SecurityError"); },
+      configurable: true,
+    });
+    await act(async () => {
+      iframe.dispatchEvent(new Event("load"));
+    });
+    await settle();
+    expect(host.textContent).toContain("不同源");
+
+    // Manual note fallback + URL quick-insert work cleanly.
+    const noteInput = host.querySelector<HTMLInputElement>('input[aria-label="选中区域/选择器备注"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(noteInput, ".nav-bar 间距太大");
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const insertNoteBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("插入备注到对话"))!;
+    await act(async () => { insertNoteBtn.click(); });
+    expect(onInsert).toHaveBeenCalledTimes(2);
+    expect(onInsert.mock.calls[1][0]).toContain(".nav-bar 间距太大");
+
+    const urlBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("填入当前预览 URL 到对话"))!;
+    await act(async () => { urlBtn.click(); });
+    expect(onInsert).toHaveBeenCalledTimes(3);
+    expect(onInsert.mock.calls[2][0]).toContain("http://127.0.0.1:5173");
+  });
+});

@@ -420,7 +420,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "workspace_env.list_instances", "workspace_env.provision_test", "workspace_env.reap_instance",
         # Event-driven Webhook Gateway (Phase E2): operator-only webhook management & deliveries; no Manager tool.
         "webhooks.list", "webhooks.create", "webhooks.update", "webhooks.delete",
-        "webhooks.rotate_secret", "webhooks.deliveries_list", "webhooks.test_fire"}
+        "webhooks.rotate_secret", "webhooks.deliveries_list", "webhooks.test_fire",
+        # Workbench file explorer & live preview port discovery: operator-only read-only machine ops; no Manager tool.
+        "tasks.files_list", "tasks.file_read", "tasks.ports_list"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
