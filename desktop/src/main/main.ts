@@ -47,6 +47,7 @@ import {
   detectInstalledApps,
   openWorktreeInApp,
 } from "../core/worktree-opener";
+import { DesktopTerminalManager } from "../core/terminal-manager";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -955,6 +956,44 @@ function registerIpcHandlers(): void {
     if (pref === "dark" || pref === "light" || pref === "system") {
       applyNativeTheme(pref, path.join(app.getPath("userData"), "appearance.json"));
     }
+  });
+
+  const terminalManager = new DesktopTerminalManager({
+    onData: (sessionId, data) => {
+      if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+        workspaceView.webContents.send("looper-desktop:terminal-data", { sessionId, data });
+      }
+    },
+    onExit: (sessionId, code) => {
+      if (workspaceView && !workspaceView.webContents.isDestroyed()) {
+        workspaceView.webContents.send("looper-desktop:terminal-exit", { sessionId, code });
+      }
+    },
+  });
+
+  app.on("before-quit", () => {
+    terminalManager.closeAll();
+  });
+
+  ipcMain.handle("looper-desktop:terminal-open", (_event, cwd: string) => {
+    const active = getActiveServer();
+    if (active.kind !== "local") {
+      return { ok: false, error: "Built-in terminal is only available on the Local Looper server" };
+    }
+    try {
+      const info = terminalManager.open(cwd);
+      return { ok: true, sessionId: info.sessionId, cwd: info.cwd };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle("looper-desktop:terminal-write", (_event, sessionId: string, data: string) => {
+    return terminalManager.write(sessionId, data);
+  });
+
+  ipcMain.handle("looper-desktop:terminal-close", (_event, sessionId: string) => {
+    return terminalManager.close(sessionId);
   });
 }
 

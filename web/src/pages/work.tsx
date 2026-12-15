@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw } from "lucide-react";
+import { Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -13,6 +13,8 @@ import {
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
+import { WorkDiffViewer } from "@/components/work-diff-viewer";
+import { WorkTerminalDrawer, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
@@ -235,6 +237,10 @@ function WorkPageContent({
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
+  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff">("conversation");
+  const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const hasDesktopTerminal = Boolean(getDesktopTerminalBridge());
   const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
   const [draftSaving, setDraftSaving] = useState(false);
@@ -346,7 +352,7 @@ function WorkPageContent({
   useEffect(() => {
     if (isUnstartedTask(selected?.status)) setDraftControlId(taskId);
   }, [taskId, selected?.status]);
-  useEffect(() => { setControlBusy(false); setDraftSaving(false); }, [taskId]);
+  useEffect(() => { setControlBusy(false); setDraftSaving(false); setTaskCenterTab("conversation"); setDiffFocusPath(null); setTerminalOpen(false); }, [taskId]);
   useEffect(() => {
     setDrawers(stack => {
       const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
@@ -643,6 +649,21 @@ function WorkPageContent({
   }, [switcher, topDrawer]);
 
   const showAttention = selection.kind === "manager" && !attentionCollapsed;
+  const taskTerminalCwd =
+    (selected?.task_workspace?.worktree?.state === "active" ? selected.task_workspace.worktree.path : "")
+    || selected?.task_workspace?.workspace_dir
+    || selected?.work_dir
+    || "";
+  useEffect(() => {
+    if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.key.toLowerCase() !== "j") return;
+      event.preventDefault();
+      setTerminalOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hasDesktopTerminal, taskId, taskTerminalCwd]);
   const toggleAttention = () => {
     setAttentionCollapsed((prev) => {
       const next = !prev;
@@ -734,7 +755,8 @@ function WorkPageContent({
       <WorkTaskSandbox projectId={selected.project_id ?? null} />
       <WorkGates task={selected} onOpenGate={openGate} />
       <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
-        awaitingWorkspace={awaitingTaskWorkspace(selected.status)} /></div>
+        awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
+        onSelectFile={(path) => { setDiffFocusPath(path); setTaskCenterTab("diff"); }} /></div>
       <WorkCost task={selected} />
     </>
   ) : null;
@@ -875,8 +897,49 @@ function WorkPageContent({
                   <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                 </div>
                 {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
-                <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
-                {stepAgents.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
+                  {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
+                    <div className="flex items-center gap-1.5">
+                    {hasDesktopTerminal && taskTerminalCwd && (
+                      <Button
+                        type="button"
+                        variant={terminalOpen ? "outline" : "ghost"}
+                        size="sm"
+                        aria-pressed={terminalOpen}
+                        onClick={() => setTerminalOpen((prev) => !prev)}
+                        title="切换内置工作区终端 (⌘J)"
+                        className="h-7 gap-1 px-2 text-xs"
+                      >
+                        <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>终端</span>
+                        <kbd className="hidden rounded bg-muted/70 px-1 font-mono text-[10px] sm:inline">⌘J</kbd>
+                      </Button>
+                    )}
+                    <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/80 bg-muted/40 p-0.5">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={taskCenterTab === "conversation"}
+                        onClick={() => setTaskCenterTab("conversation")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        对话
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={taskCenterTab === "diff"}
+                        onClick={() => setTaskCenterTab("diff")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "diff" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        代码改动
+                      </button>
+                    </div>
+                    </div>
+                  )}
+                </div>
+                {stepAgents.length > 0 && taskCenterTab === "conversation" && (
                   <div role="tablist" aria-label="任务智能体会话" className="flex flex-wrap items-center gap-1.5 pt-1">
                     <button
                       type="button"
@@ -911,7 +974,14 @@ function WorkPageContent({
                 disabled={draftSaving} compact onResult={onControlResult} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
-                {selectedStepAgent ? (
+                {taskCenterTab === "diff" ? (
+                  <WorkDiffViewer
+                    taskId={taskId}
+                    initialPath={diffFocusPath}
+                    dispatchMode={globalMode === "task" ? "task" : "planner"}
+                    onSentToAgent={() => setTaskCenterTab("conversation")}
+                  />
+                ) : selectedStepAgent ? (
                   <WorkAgentTranscript
                     taskId={taskId}
                     agent={selectedStepAgent}
@@ -925,6 +995,9 @@ function WorkPageContent({
                     ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
                     : <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />}
               </div>
+              {hasDesktopTerminal && taskTerminalCwd && (
+                <WorkTerminalDrawer cwd={taskTerminalCwd} open={terminalOpen} onClose={() => setTerminalOpen(false)} />
+              )}
             </>
           )}
         </div>

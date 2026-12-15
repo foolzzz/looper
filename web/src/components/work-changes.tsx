@@ -37,8 +37,9 @@ function readError(error: unknown): string {
 }
 
 /** A bounded metadata read, owned only by the visible Work details section. */
-export function WorkChanges({ taskId, visible, pendingWorkspace = false, awaitingWorkspace = false }: {
+export function WorkChanges({ taskId, visible, pendingWorkspace = false, awaitingWorkspace = false, onSelectFile }: {
   taskId: string; visible: boolean; pendingWorkspace?: boolean; awaitingWorkspace?: boolean;
+  onSelectFile?: (path: string) => void;
 }) {
   const [read, setRead] = useState<{ taskId: string; loading: boolean; result?: TaskChanges; error?: string }>();
   const [revision, setRevision] = useState(0);
@@ -87,7 +88,17 @@ export function WorkChanges({ taskId, visible, pendingWorkspace = false, awaitin
         <ul className="space-y-2">
           {files.map(file => <li key={file.path} className="min-w-0 [overflow-wrap:anywhere]">
             <span className="text-xs text-muted-foreground">{STATUS[file.status]}</span>{" "}
-            <span className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]" title={file.old_path !== null ? `${file.old_path} → ${file.path}` : file.path}>{file.old_path !== null && <>{file.old_path}{" → "}</>}{file.path}</span>
+            {onSelectFile ? (
+              <button
+                type="button"
+                onClick={() => onSelectFile(file.path)}
+                className="inline text-left underline-offset-2 hover:text-primary hover:underline"
+              >
+                <span className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]" title={file.old_path !== null ? `${file.old_path} → ${file.path}` : file.path}>{file.old_path !== null && <>{file.old_path}{" → "}</>}{file.path}</span>
+              </button>
+            ) : (
+              <span className="whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]" title={file.old_path !== null ? `${file.old_path} → ${file.path}` : file.path}>{file.old_path !== null && <>{file.old_path}{" → "}</>}{file.path}</span>
+            )}
           </li>)}
         </ul>
       </>}

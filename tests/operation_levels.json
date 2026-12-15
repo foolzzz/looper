@@ -512,6 +512,7 @@
  "tasks.create": "inside",
  "tasks.delete": "inside",
  "tasks.detail": "inside",
+ "tasks.diff": "machine",
  "tasks.failure_history": "inside",
  "tasks.get": "inside",
  "tasks.hold_release": "inside",
