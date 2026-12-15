@@ -1,0 +1,3 @@
+### Added
+
+- **Isolated multi-AGY OAuth login & switcher flow**: `provider_pool.oauth_start` now accepts `mode: "browser" | "code"` (defaulting to isolated browser loopback login `agy login` without `--no-browser`), adds `provider_pool.oauth_submit_code` with piped stdin for headless `--no-browser` authorization-code login, auto-extracts account email/name from local JWT `id_token` claims (falling back to `AGY Account #N`), exposes a 3-way AGY enrollment bar with code submission and newly added account highlighting in Settings → Providers, and adds `+ 登录新账号` / `+ 导入本机登录` quick actions directly inside the composer `WorkAccountSwitcher` dropdown.

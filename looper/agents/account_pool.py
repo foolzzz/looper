@@ -111,6 +111,8 @@ class OAuthLoginJob:
     label: str
     priority: int
     runtime_root: Path
+    mode: str = "browser"  # "browser" | "code"
+    needs_code: bool = False
     state: str = "pending"  # "pending" | "awaiting_auth" | "completed" | "failed"
     auth_url: str | None = None
     account_id: str | None = None
@@ -612,15 +614,29 @@ def parse_agy_credential(raw_text: str) -> ParsedAgyCredential:
     auth_slot = "unified" if unified else "legacy"
     expiry = _parse_iso_expiry(token_obj.get("expiry"))
 
-    id_token = payload.get("id_token") or token_obj.get("id_token")
+    extra_obj = token_obj.get("extra") if isinstance(token_obj.get("extra"), Mapping) else {}
+    id_token = payload.get("id_token") or token_obj.get("id_token") or extra_obj.get("id_token")
     claims = _decode_jwt_claims(id_token)
     email = ""
-    if isinstance(claims.get("email"), str) and "@" in claims["email"]:
-        email = claims["email"].strip()[:320]
-    else:
-        raw_email = payload.get("id_token_email") or token_obj.get("id_token_email")
-        if isinstance(raw_email, str) and "@" in raw_email:
-            email = raw_email.strip()[:320]
+    for candidate in (
+        claims.get("email"),
+        payload.get("id_token_email"),
+        token_obj.get("id_token_email"),
+        payload.get("email"),
+        token_obj.get("email"),
+        payload.get("account_email"),
+        token_obj.get("account_email"),
+        payload.get("user_email"),
+        token_obj.get("user_email"),
+    ):
+        if isinstance(candidate, str) and "@" in candidate and candidate.strip():
+            email = candidate.strip()[:320]
+            break
+    if not email:
+        for name_candidate in (claims.get("name"), payload.get("name"), token_obj.get("name")):
+            if isinstance(name_candidate, str) and name_candidate.strip():
+                email = name_candidate.strip()[:320]
+                break
 
     sub = claims.get("sub") if isinstance(claims.get("sub"), str) and claims.get("sub").strip() else ""
     if sub:
@@ -1185,6 +1201,19 @@ async def _resolve_oauth_provider(provider_id: str) -> tuple[dict[str, Any], str
     return provider, runtime_type
 
 
+async def _next_auto_account_label(provider_id: str, runtime_type: str) -> str:
+    prefix = "AGY Account" if runtime_type == "agy" else f"{runtime_type} Account"
+    try:
+        existing_rows = await db_pool.list_accounts(provider_id)
+    except Exception:
+        existing_rows = []
+    existing_labels = {str(r.get("label") or "") for r in existing_rows}
+    number = len(existing_rows) + 1
+    while f"{prefix} #{number}" in existing_labels:
+        number += 1
+    return f"{prefix} #{number}"
+
+
 async def _upsert_account_vault(
     *,
     provider_id: str,
@@ -1197,6 +1226,7 @@ async def _upsert_account_vault(
     files: Mapping[str, bytes],
     runtime_root: Path,
 ) -> dict[str, Any]:
+    explicit_label = label.strip() if isinstance(label, str) else ""
     existing = await db_pool.find_by_subject(provider_id, subject_hash) if subject_hash else None
     if existing is not None:
         account_id = existing["account_id"]
@@ -1206,7 +1236,7 @@ async def _upsert_account_vault(
             await asyncio.to_thread(_atomic_write_private, account_dir / name, data)
         updated = await db_pool.update_account(
             account_id,
-            label=label or existing["label"],
+            label=explicit_label or existing["label"] or email_hint,
             priority=priority,
             status="active",
             email_hint=email_hint or existing["email_hint"],
@@ -1223,7 +1253,12 @@ async def _upsert_account_vault(
     for name, data in files.items():
         await asyncio.to_thread(_atomic_write_private, account_dir / name, data)
 
-    effective_label = label.strip() if label and label.strip() else (email_hint or f"{runtime_type}-{account_id[-6:]}")
+    if explicit_label:
+        effective_label = explicit_label
+    elif email_hint and email_hint.strip():
+        effective_label = email_hint.strip()
+    else:
+        effective_label = await _next_auto_account_label(provider_id, runtime_type)
     return await db_pool.insert_account(
         account_id=account_id,
         provider_id=provider_id,
@@ -1262,7 +1297,7 @@ async def import_host_credential(
         row = await _upsert_account_vault(
             provider_id=provider_id,
             runtime_type=runtime_type,
-            label=(label or "").strip() or parsed.email_hint or "Agy host login",
+            label=(label or "").strip(),
             priority=priority,
             auth_slot=parsed.auth_slot,
             email_hint=parsed.email_hint,
@@ -1309,7 +1344,7 @@ async def import_raw_credential(
     provider_id: str,
     credential_json: str,
     *,
-    label: str,
+    label: str = "",
     priority: int = 100,
     runtime_root: Path | None = None,
     operator_home: Path | None = None,
@@ -1468,6 +1503,8 @@ def _extract_auth_url(line: str) -> str | None:
 def _prepare_isolated_oauth_dir(
     runtime_type: str,
     executable: str | None = None,
+    *,
+    mode: str = "browser",
 ) -> tuple[Path, list[str], dict[str, str], bytes | None]:
     """Create a mode-0700 isolated temp home and command/env that never touches host Keychain."""
     tmp = Path(tempfile.mkdtemp(prefix=f"looper-pool-oauth-{runtime_type}-"))
@@ -1490,7 +1527,8 @@ def _prepare_isolated_oauth_dir(
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
         }
-        return tmp, [exe, "login", "--no-browser"], env, host_install
+        cmd = [exe, "login", "--no-browser"] if mode == "code" else [exe, "login"]
+        return tmp, cmd, env, host_install
 
     if runtime_type == "claude-code":
         exe = executable or "claude"
@@ -1565,15 +1603,16 @@ async def _run_oauth_login_job(
     proc: asyncio.subprocess.Process | None = None
     try:
         tmp, cmd, env, host_install = await asyncio.to_thread(
-            _prepare_isolated_oauth_dir, job.runtime_type, executable
+            _prepare_isolated_oauth_dir, job.runtime_type, executable, mode=job.mode
         )
         job.temp_dir = tmp
+        stdin_mode = asyncio.subprocess.PIPE if job.needs_code else asyncio.subprocess.DEVNULL
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=stdin_mode,
                 env=env,
                 cwd=str(tmp),
             )
@@ -1602,7 +1641,11 @@ async def _run_oauth_login_job(
                         if url:
                             job.auth_url = url
                             job.state = "awaiting_auth"
-                            job.message = "请打开下方授权链接完成登录"
+                            job.message = (
+                                "请打开下方授权链接完成登录，并将授权码粘贴到下方提交"
+                                if job.needs_code
+                                else "已在浏览器发起隔离登录（也可点击下方链接完成授权）"
+                            )
                 returncode = await proc.wait()
         except TimeoutError:
             if proc.returncode is None:
@@ -1630,7 +1673,7 @@ async def _run_oauth_login_job(
         row = await import_raw_credential(
             job.provider_id,
             cred_json,
-            label=job.label or f"{job.runtime_type} pooled account",
+            label=job.label,
             priority=job.priority,
             runtime_root=job.runtime_root,
         )
@@ -1658,6 +1701,11 @@ async def _run_oauth_login_job(
         job.message = "隔离登录过程中发生错误"
     finally:
         job.finished_at = time.monotonic()
+        if proc is not None and proc.stdin is not None and not proc.stdin.is_closing():
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
@@ -1673,14 +1721,28 @@ async def start_oauth_login(
     *,
     label: str | None = None,
     priority: int = 100,
+    mode: str = "browser",
     runtime_root: Path | None = None,
     executable: str | None = None,
     timeout_seconds: float = 300.0,
 ) -> dict[str, Any]:
     """Start an isolated background OAuth login flow for ``provider_id``."""
+    normalized_mode = (mode or "browser").strip()
+    if normalized_mode not in ("browser", "code"):
+        raise AccountPoolError(f"unsupported oauth login mode: {mode!r}")
     _prune_old_oauth_jobs()
     root = runtime_root if runtime_root is not None else instructions.runtime_root()
     _, runtime_type = await _resolve_oauth_provider(provider_id)
+    needs_code = runtime_type == "agy" and normalized_mode == "code"
+    initial_message = (
+        "正在获取隔离授权链接…"
+        if needs_code
+        else (
+            "正在启动隔离浏览器登录（不影响当前登录）…"
+            if runtime_type == "agy"
+            else "正在启动隔离登录流程…"
+        )
+    )
     job_id = f"oauth_{uuid.uuid4().hex[:12]}"
     job = OAuthLoginJob(
         job_id=job_id,
@@ -1689,6 +1751,9 @@ async def start_oauth_login(
         label=(label or "").strip(),
         priority=int(priority),
         runtime_root=root,
+        mode=normalized_mode,
+        needs_code=needs_code,
+        message=initial_message,
         created_at=time.monotonic(),
     )
     _oauth_jobs[job_id] = job
@@ -1705,6 +1770,7 @@ async def start_oauth_login(
         "state": job.state,
         "auth_url": job.auth_url,
         "message": job.message,
+        "needs_code": job.needs_code,
     }
 
 
@@ -1720,7 +1786,35 @@ def poll_oauth_login(job_id: str) -> dict[str, Any]:
         "account_id": job.account_id,
         "message": job.message,
         "error": job.error,
+        "needs_code": job.needs_code,
     }
+
+
+async def submit_oauth_code(job_id: str, code: str) -> dict[str, Any]:
+    """Write an authorization code to a waiting code-mode isolated OAuth login process."""
+    job = _oauth_jobs.get(job_id)
+    if job is None:
+        raise AccountPoolError(f"oauth login job {job_id!r} not found")
+    cleaned = (code or "").strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise AccountPoolError("authorization code must be a single non-empty line")
+    if job.state in ("completed", "failed"):
+        raise AccountPoolError(f"oauth login job {job_id!r} is already {job.state}")
+    if not job.needs_code:
+        raise AccountPoolError(f"oauth login job {job_id!r} does not accept an authorization code")
+    proc = job.process
+    if proc is None or proc.stdin is None or proc.returncode is not None or proc.stdin.is_closing():
+        raise AccountPoolError("oauth login process is not accepting authorization code input")
+    try:
+        proc.stdin.write((cleaned + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+    except OSError as exc:
+        raise AccountPoolError(
+            f"failed to send authorization code to login process ({type(exc).__name__})"
+        ) from None
+    job.message = "已提交授权码，正在完成登录验证…"
+    await asyncio.sleep(0.05)
+    return poll_oauth_login(job_id)
 
 
 # --- Selection & two-tier failover ---

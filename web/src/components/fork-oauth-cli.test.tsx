@@ -120,7 +120,7 @@ describe("ProviderLoginPool isolated OAuth flow", () => {
     await settle();
 
     const oauthBtn = [...host.querySelectorAll("button")].find((btn) =>
-      btn.textContent?.includes("+ OAuth 登录新账号"),
+      btn.textContent?.includes("浏览器登录新账号"),
     );
     expect(oauthBtn).toBeDefined();
 
@@ -129,7 +129,7 @@ describe("ProviderLoginPool isolated OAuth flow", () => {
     });
     await settle();
 
-    expect(startMock).toHaveBeenCalledWith("prov-agy-login");
+    expect(startMock).toHaveBeenCalledWith("prov-agy-login", { mode: "browser" });
     const link = host.querySelector<HTMLAnchorElement>('a[href="https://auth.example.com/login?state=1"]');
     expect(link).not.toBeNull();
 

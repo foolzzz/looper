@@ -83,6 +83,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "workspace_env.provision_test",
     "workspace_env.reap_instance",
     "provider_pool.oauth_start",
+    "provider_pool.oauth_submit_code",
     "provider_pool.pin_session_account",
     "provider_pool.bind_profile_account",
     "operator_chat.fork_session",
