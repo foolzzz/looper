@@ -1,7 +1,9 @@
 {
   "name": "@looper/desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Looper Desktop — native workstation client for Looper",
+  "author": "Looper Contributors",
+  "homepage": "https://github.com/foolzzz/looper",
   "private": true,
   "main": "dist-cjs/main/main.js",
   "scripts": {
@@ -10,7 +12,7 @@
     "test": "vitest run",
     "start": "npm run build && electron .",
     "pack:mac": "npm run build && electron-builder --mac --dir --arm64",
-    "dist:mac": "npm run build && electron-builder --mac dmg --arm64"
+    "dist:mac": "npm run build && electron-builder --mac dmg zip --arm64"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
