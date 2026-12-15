@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CornerDownLeft, RotateCcw, Square, Terminal, Trash2, X } from "lucide-react";
+import { CornerDownLeft, Play, RotateCcw, Square, Terminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export interface DesktopTerminalBridge {
@@ -22,15 +22,38 @@ export function stripAnsi(raw: string): string {
 }
 
 const MAX_OUTPUT_CHARS = 80_000;
+const SAFE_CLI_SESSION_ID = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+/** Derive a safe native CLI resume command from a run's runtime type and session ID. */
+export function buildCliResumeCommand(
+  runtimeType: string | null | undefined,
+  sessionId?: string | null,
+): string | null {
+  const runtime = (runtimeType || "").trim().toLowerCase();
+  const sid = (sessionId || "").trim();
+  const validSid = sid && SAFE_CLI_SESSION_ID.test(sid) ? sid : null;
+  if (runtime === "claude-code" || runtime === "claude") {
+    return validSid ? `claude --resume ${validSid}` : "claude";
+  }
+  if (runtime === "codex") {
+    return validSid ? `codex resume ${validSid}` : "codex";
+  }
+  if (runtime === "agy") {
+    return "agy";
+  }
+  return null;
+}
 
 export function WorkTerminalDrawer({
   cwd,
   open,
   onClose,
+  resumeCommand,
 }: {
   cwd: string;
   open: boolean;
   onClose: () => void;
+  resumeCommand?: string | null;
 }) {
   const bridge = getDesktopTerminalBridge();
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -40,6 +63,7 @@ export function WorkTerminalDrawer({
   const [command, setCommand] = useState("");
   const [restartToken, setRestartToken] = useState(0);
   const outputRef = useRef<HTMLPreElement>(null);
+  const pendingResumeRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open || !bridge || !cwd) return;
@@ -72,6 +96,11 @@ export function WorkTerminalDrawer({
       }
       openedId = res.sessionId;
       setSessionId(res.sessionId);
+      if (pendingResumeRef.current) {
+        const cmd = pendingResumeRef.current;
+        pendingResumeRef.current = null;
+        void bridge.write(res.sessionId, `${cmd}\r`);
+      }
     }).catch((err: unknown) => {
       if (active) setError(err instanceof Error ? err.message : String(err));
     });
@@ -91,6 +120,20 @@ export function WorkTerminalDrawer({
   }, [output]);
 
   if (!open || !bridge) return null;
+
+  const trimmedResume = (resumeCommand || "").trim();
+
+  const handleResumeNativeCli = () => {
+    if (!trimmedResume) return;
+    if (sessionId && !exited) {
+      void bridge.write(sessionId, `${trimmedResume}\r`);
+      return;
+    }
+    pendingResumeRef.current = trimmedResume;
+    if (exited || error) {
+      setRestartToken((n) => n + 1);
+    }
+  };
 
   const sendLine = (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,6 +155,19 @@ export function WorkTerminalDrawer({
           {exited && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">已退出</span>}
         </div>
         <div className="flex items-center gap-1">
+          {trimmedResume && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 gap-1 px-2 text-[11px]"
+              title={`执行原生 CLI 接管：${trimmedResume}`}
+              onClick={handleResumeNativeCli}
+            >
+              <Play className="h-3 w-3" aria-hidden="true" />
+              接管原生 CLI
+            </Button>
+          )}
           {sessionId && !exited && (
             <Button
               type="button"

@@ -3285,6 +3285,29 @@ class ManagerAgent:
             and agent_settings.pool_account is not None
         ):
             agent_settings = replace(agent_settings, pool_account=override)
+        elif agent_settings.pool_account is not None:
+            from .. import account_pool
+
+            pin_candidates = (
+                *(
+                    (f"{self.agent_id}:{operator_thread}", operator_thread)
+                    if operator_thread
+                    else ()
+                ),
+                f"{self.agent_id}:{session.key}",
+                session.key,
+            )
+            pinned = next((acct for key in pin_candidates if (acct := account_pool.get_pinned_account(key))), None)
+            if pinned and pinned != agent_settings.pool_account.account_id:
+                reselected = await account_pool.select_account_for_launch(
+                    agent_settings.profile.provider.id,
+                    agent_settings.profile.runtime.type,
+                    agent_settings.profile.model,
+                    preferred_account_id=pinned,
+                    touch=False,
+                )
+                if reselected is not None:
+                    agent_settings = replace(agent_settings, pool_account=reselected)
         if own_thread:  # a view of another session must not replace the cache of the session that runs
             self._agent_settings = agent_settings
         return agent_settings

@@ -295,6 +295,7 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
+    "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
 }
 
 

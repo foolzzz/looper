@@ -307,6 +307,7 @@
  "network_pause.get": "inside",
  "network_pause.update": "inside",
  "openapi": "inside",
+ "operator_chat.fork_session": "inside",
  "operator_chat.messages": "inside",
  "operator_chat.reply_events": "inside",
  "operator_chat.save_message": "inside",
@@ -565,5 +566,9 @@
  "provider_pool.update": "inside",
  "provider_pool.remove": "inside",
  "provider_pool.poll_usage": "inside",
- "provider_pool.clear_cooldown": "inside"
+ "provider_pool.clear_cooldown": "inside",
+ "provider_pool.oauth_start": "machine",
+ "provider_pool.oauth_poll": "inside",
+ "provider_pool.pin_session_account": "inside",
+ "provider_pool.get_session_account": "inside"
 }

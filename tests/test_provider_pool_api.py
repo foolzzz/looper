@@ -23,12 +23,21 @@ def test_provider_pool_operations_registered_and_mobile_read_only_guarded():
         "provider_pool.remove",
         "provider_pool.poll_usage",
         "provider_pool.clear_cooldown",
+        "provider_pool.oauth_start",
+        "provider_pool.oauth_poll",
+        "provider_pool.pin_session_account",
+        "provider_pool.get_session_account",
+    }
+    read_only_ops = {
+        "provider_pool.list",
+        "provider_pool.oauth_poll",
+        "provider_pool.get_session_account",
     }
     for op in pool_domain.OPERATIONS:
         assert op.operator_only is True
         found = api_v1.find(op.method, op.path)
         assert found is not None and found.operation_id == op.operation_id
-        if op.operation_id == "provider_pool.list":
+        if op.operation_id in read_only_ops:
             assert mobile_auth.is_read_only_allowed(op) is True
         else:
             assert mobile_auth.is_read_only_allowed(op) is False
