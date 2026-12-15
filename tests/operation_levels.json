@@ -627,6 +627,7 @@
  "workspace_env.reap_instance": "machine",
  "provider_pool.oauth_start": "machine",
  "provider_pool.oauth_poll": "inside",
+ "provider_pool.oauth_submit_code": "inside",
  "provider_pool.pin_session_account": "inside",
  "provider_pool.get_session_account": "inside",
  "provider_pool.bind_profile_account": "inside",

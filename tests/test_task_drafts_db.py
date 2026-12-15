@@ -414,7 +414,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.list", "provider_pool.import_host", "provider_pool.import_credential",
         "provider_pool.update", "provider_pool.remove", "provider_pool.poll_usage",
         "provider_pool.clear_cooldown",
-        "provider_pool.oauth_start", "provider_pool.oauth_poll",
+        "provider_pool.oauth_start", "provider_pool.oauth_poll", "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
         "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
         # Operator session forking: operator-only message snapshot copy; no Manager tool.

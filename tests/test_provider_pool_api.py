@@ -25,6 +25,7 @@ def test_provider_pool_operations_registered_and_mobile_read_only_guarded():
         "provider_pool.clear_cooldown",
         "provider_pool.oauth_start",
         "provider_pool.oauth_poll",
+        "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account",
         "provider_pool.get_session_account",
         "provider_pool.bind_profile_account",
