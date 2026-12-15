@@ -428,7 +428,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Workbench file explorer & live preview port discovery: operator-only read-only machine ops; no Manager tool.
         "tasks.files_list", "tasks.file_read", "tasks.ports_list",
         # Workbench Git & PR / CI closed-loop panel: operator-only local git and gh operations; no Manager tool.
-        "tasks.git_status", "tasks.git_commit_push", "tasks.pr_status", "tasks.pr_create"}
+        "tasks.git_status", "tasks.git_commit_push", "tasks.pr_status", "tasks.pr_create",
+        # Quick Squad launch/presets, dynamic profile listing and operator AgentRoom directive post: no Manager tool.
+        "profiles.list", "quick_squad.launch", "quick_squad.presets_list", "quick_squad.presets_save",
+        "quick_squad.presets_delete", "tasks.room_post"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

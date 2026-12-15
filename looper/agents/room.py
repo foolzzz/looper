@@ -695,6 +695,90 @@ class RoomService:
         self._wake_inboxes(task_id)
         return {"id": stored["id"], "delivery": delivery, "unread": await self._unread(task_id, sender)}
 
+    async def operator_post(
+        self,
+        task_id: str,
+        *,
+        body: str,
+        to: Sequence[str] | None = None,
+        kind: str = MessageKind.ANNOUNCE.value,
+    ) -> dict[str, Any]:
+        """Post an operator directive directly into ``task_id``'s agent room, reminding online seats and waking the
+        Planner when in scope."""
+        context = await self._context(task_id)
+        limits = context.limits
+        allowed_kinds = (MessageKind.ANNOUNCE, MessageKind.INFO, MessageKind.QUESTION)
+        try:
+            message_kind = MessageKind(kind)
+        except ValueError:
+            raise OpError(
+                ErrorCode.INVALID,
+                f"kind must be one of: {', '.join(k.value for k in allowed_kinds)}",
+            ) from None
+        if message_kind not in allowed_kinds:
+            raise OpError(
+                ErrorCode.INVALID,
+                f"kind must be one of: {', '.join(k.value for k in allowed_kinds)}",
+            )
+        text = str(body or "").strip()
+        if not text:
+            raise OpError(ErrorCode.INVALID, "body must not be empty")
+        if len(text) > limits.message_max_chars:
+            raise OpError(
+                ErrorCode.INVALID,
+                f"body has {len(text)} characters; this project allows at most "
+                f"{limits.message_max_chars} (room_message_max_chars)",
+            )
+        names = [str(name).strip() for name in (to or [EVERYONE]) if str(name).strip()]
+        if not names:
+            names = [EVERYONE]
+        everyone = names == [EVERYONE]
+        if EVERYONE in names and not everyone:
+            raise OpError(ErrorCode.INVALID, '"all" goes alone: it already means everyone')
+        if LOOPER in names:
+            raise OpError(ErrorCode.INVALID, "looper is not a member: it writes notices only")
+        operator_seat = Seat("operator", "operator", MemberKind.LOOPER)
+        targets = [] if everyone else self._targets(context, operator_seat, names)
+        to_planner = everyone or any(t.name == PLANNER for t in targets)
+        stored = None
+        async with db_room.task_transaction(task_id) as conn:
+            if await db_room.count(task_id, pool=conn) < limits.messages_per_task:
+                stored = await db_room.add(
+                    task_id,
+                    sender_seat="operator",
+                    sender_kind=MemberKind.LOOPER.value,
+                    kind=message_kind.value,
+                    body=text,
+                    audience=[t.name for t in targets],
+                    audience_all=everyone,
+                    via="looper",
+                    cc_planner=True,
+                    planner_pending=to_planner,
+                    pool=conn,
+                )
+        if stored is None:
+            raise OpError(
+                ErrorCode.RATE_LIMITED,
+                f"this task's room is full ({limits.messages_per_task} messages, room_messages_per_task)",
+            )
+        if to_planner:
+            self._wake_planner(task_id)
+        try:
+            if everyone:
+                online = [m for m in context.members if m.presence is Presence.ONLINE]
+                for member in online:
+                    await self._remind(task_id, member)
+                delivery = [{"to": EVERYONE, "online": [m.seat for m in online]}]
+            else:
+                delivery = await self._deliver(
+                    task_id, context, operator_seat, stored, targets, False, mode=RoomInput.PULL
+                )
+        except Exception:
+            logger.warning("task %s: could not deliver operator room message %s", task_id, stored["id"], exc_info=True)
+            delivery = []
+        self._wake_inboxes(task_id)
+        return {"id": stored["id"], "message": message_view(stored), "delivery": delivery}
+
     async def _refs(self, sender: Seat, files: Sequence[str], commits: Sequence[str]) -> list[dict[str, Any]]:
         files = [str(f).strip() for f in files or () if str(f).strip()]
         commits = [str(c).strip() for c in commits or () if str(c).strip()]
