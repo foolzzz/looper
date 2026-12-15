@@ -213,6 +213,10 @@ public protocol LooperClientProtocol: Sendable {
     func releaseCostHold(taskId: String) async throws
     func sendTestPush(deviceId: String?, dryRun: Bool) async throws -> TestPushResponse
 
+    func listProviderPool(providerId: String?) async throws -> [ProviderPoolAccount]
+    func listSchedules() async throws -> [ScheduleItem]
+    func listWebhooks() async throws -> [WebhookEndpointItem]
+
     func replyGate(
         taskId: String,
         gate: String,
@@ -359,6 +363,10 @@ public extension LooperClientProtocol {
     func sendTestPush(deviceId: String? = nil, dryRun: Bool = false) async throws -> TestPushResponse {
         TestPushResponse(dryRun: dryRun, attempted: 1, sent: dryRun ? 0 : 1, skipped: dryRun ? 1 : 0)
     }
+
+    func listProviderPool(providerId: String? = nil) async throws -> [ProviderPoolAccount] { [] }
+    func listSchedules() async throws -> [ScheduleItem] { [] }
+    func listWebhooks() async throws -> [WebhookEndpointItem] { [] }
 }
 
 /// Async/await HTTP & SSE client for Looper's `/api/mobile/*` and `/api/v1/*` contracts.
@@ -948,6 +956,72 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             body: Payload(device_id: targetDevice, dry_run: dryRun)
         )
         return try await execute(request, expecting: TestPushResponse.self)
+    }
+
+    // MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
+
+    public func listProviderPool(providerId: String? = nil) async throws -> [ProviderPoolAccount] {
+        struct Payload: Encodable {
+            let provider_id: String?
+        }
+        let cleaned = providerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request: URLRequest
+        if let cleaned, !cleaned.isEmpty {
+            request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/provider_pool/list",
+                body: Payload(provider_id: cleaned)
+            )
+        } else {
+            request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/provider_pool/list",
+                body: EmptyResult()
+            )
+        }
+        let response = try await execute(request, expecting: ProviderPoolListResponse.self)
+        return response.accounts
+    }
+
+    public func listSchedules() async throws -> [ScheduleItem] {
+        let primary = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/schedules/list",
+            body: EmptyResult()
+        )
+        do {
+            let response = try await execute(primary, expecting: SchedulesListResponse.self)
+            return response.schedules
+        } catch let error as LooperAPIError where Self.isNotFoundError(error) {
+            let adminFallback = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/schedule_admin/list",
+                body: EmptyResult()
+            )
+            let response = try await execute(adminFallback, expecting: SchedulesListResponse.self)
+            return response.schedules
+        }
+    }
+
+    public func listWebhooks() async throws -> [WebhookEndpointItem] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/webhooks/list",
+            body: EmptyResult()
+        )
+        let response = try await execute(request, expecting: WebhooksListResponse.self)
+        return response.webhooks
+    }
+
+    private static func isNotFoundError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _):
+            return statusCode == 404
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404 || code == "not_found"
+        default:
+            return false
+        }
     }
 
     public func sendManagerMessage(

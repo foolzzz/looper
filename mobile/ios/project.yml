@@ -42,6 +42,8 @@ targets:
       - path: LooperApp
     dependencies:
       - package: LooperKit
+      - target: LooperShareExtension
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.looper.ios
@@ -63,6 +65,8 @@ targets:
           - remote-notification
         NSCameraUsageDescription: "Scan the pairing QR code displayed in your Looper desktop Dashboard under Settings -> Devices."
         NSFaceIDUsageDescription: "Protect your paired Looper servers and approvals with Face ID."
+        NSMicrophoneUsageDescription: "Capture your voice for speech-to-text dictation in Looper."
+        NSSpeechRecognitionUsageDescription: "Dictate instructions and replies directly into Looper Manager chat and task workspaces."
         NSPhotoLibraryUsageDescription: "Attach screenshots or photos to your Looper Manager conversation."
         NSLocalNetworkUsageDescription: "Discover nearby Looper instances on your local network via Bonjour."
         NSBonjourServices:
@@ -79,3 +83,24 @@ targets:
         aps-environment: development
         keychain-access-groups:
           - $(AppIdentifierPrefix)dev.looper.ios
+
+  LooperShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LooperShareExtension
+        excludes:
+          - Info.plist
+    dependencies:
+      - package: LooperKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.looper.ios.share
+        PRODUCT_NAME: LooperShareExtension
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: LooperShareExtension/Info.plist

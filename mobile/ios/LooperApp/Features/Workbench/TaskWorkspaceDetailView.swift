@@ -44,6 +44,11 @@ struct TaskWorkspaceDetailView: View {
     @State private var isLoadingGitPR = false
     @State private var gitPRError: String?
 
+    // Quick instruction & voice dictation composer state
+    @State private var instructionDraft = ""
+    @State private var dictationController = VoiceDictationController()
+    @FocusState private var isInstructionFocused: Bool
+
     init(task: TaskSummary, store: LooperStore) {
         self.initialTask = task
         self.store = store
@@ -80,6 +85,8 @@ struct TaskWorkspaceDetailView: View {
                         gitPRTabContent
                     }
                 }
+
+                taskComposerBar
             }
             .navigationTitle(task.name)
             .navigationBarTitleDisplayMode(.inline)
@@ -599,6 +606,64 @@ struct TaskWorkspaceDetailView: View {
     }
 
     // MARK: - Data Loaders
+
+    private var canSendInstruction: Bool {
+        !isReadOnly && !instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var taskComposerBar: some View {
+        VStack(spacing: 6) {
+            Divider()
+            VoiceDictationStatusStrip(controller: dictationController)
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(
+                    isReadOnly ? "Read-only device" : "给任务发送语音或文字指令...",
+                    text: $instructionDraft,
+                    axis: .vertical
+                )
+                .lineLimit(1 ... 4)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .disabled(isReadOnly)
+                .focused($isInstructionFocused)
+
+                VoiceDictationPill(
+                    controller: dictationController,
+                    text: $instructionDraft,
+                    isDisabled: isReadOnly
+                )
+
+                Button {
+                    sendTaskInstructionDraft()
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(canSendInstruction ? LooperTheme.accent : Color.secondary.opacity(0.4))
+                }
+                .disabled(!canSendInstruction)
+                .accessibilityLabel("Send task instruction")
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
+        .background(LooperTheme.background)
+    }
+
+    private func sendTaskInstructionDraft() {
+        dictationController.stopRecording()
+        let text = instructionDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        instructionDraft = ""
+        isInstructionFocused = false
+        LooperHaptics.impactLight()
+        let targetTask = task
+        dismiss()
+        Task {
+            await store.sendTaskInstruction(task: targetTask, instruction: text)
+        }
+    }
 
     private func reloadActiveTab() async {
         switch selectedTab {

@@ -19,6 +19,7 @@ struct ManagerChatView: View {
     @State private var isSteerModeActive: Bool = false
     @State private var forkStatusNotice: String?
     @State private var attachmentError: String?
+    @State private var dictationController = VoiceDictationController()
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
@@ -80,6 +81,12 @@ struct ManagerChatView: View {
             .navigationBarTitleDisplayMode(.inline)
             .task(id: "\(store.activeServerId?.uuidString ?? "none"):\(store.chatSessionId)") {
                 await store.loadChatHistoryIfNeeded()
+            }
+            .onAppear {
+                consumePendingSharedDraft()
+            }
+            .onChange(of: store.pendingSharedDraft) { _, _ in
+                consumePendingSharedDraft()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -267,6 +274,8 @@ struct ManagerChatView: View {
                     .padding(.horizontal, 16)
             }
 
+            VoiceDictationStatusStrip(controller: dictationController)
+
             if store.isSendingMessage && store.activeServer?.scope.allowsWrites == true {
                 HStack(spacing: 8) {
                     Button {
@@ -330,6 +339,12 @@ struct ManagerChatView: View {
                     .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .focused($isComposerFocused)
 
+                VoiceDictationPill(
+                    controller: dictationController,
+                    text: $draftText,
+                    isDisabled: store.activeServer?.scope.allowsWrites == false
+                )
+
                 if store.isSendingMessage {
                     if isSteerModeActive && canSend {
                         Button {
@@ -378,6 +393,7 @@ struct ManagerChatView: View {
     }
 
     private func sendDraft() {
+        dictationController.stopRecording()
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let attachments = stagedAttachments
@@ -391,6 +407,7 @@ struct ManagerChatView: View {
     }
 
     private func sendSteerDraft() {
+        dictationController.stopRecording()
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draftText = ""
@@ -399,6 +416,20 @@ struct ManagerChatView: View {
         Task {
             await store.steerCurrentTurn(text: text)
         }
+    }
+
+    private func consumePendingSharedDraft() {
+        guard let shared = store.pendingSharedDraft?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !shared.isEmpty else {
+            return
+        }
+        if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draftText = shared
+        } else {
+            draftText += "\n\(shared)"
+        }
+        store.pendingSharedDraft = nil
+        isComposerFocused = true
     }
 
     private func loadPhotoAttachment(_ item: PhotosPickerItem) async {
