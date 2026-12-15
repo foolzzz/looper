@@ -77,6 +77,9 @@ struct LooperApp: App {
                 }
             }
             .onOpenURL { url in
+                if store.handleShareURL(url) {
+                    return
+                }
                 do {
                     _ = try store.handleIncomingURL(url)
                 } catch {

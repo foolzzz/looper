@@ -198,6 +198,23 @@ struct ServersView: View {
                         LabeledContent("Device ID", value: active.deviceId)
                             .font(.footnote.monospaced())
 
+                        NavigationLink {
+                            OpsMonitorView(store: store)
+                        } label: {
+                            HStack {
+                                Label("Ops Monitor", systemImage: "gauge.with.dots.needle.67percent")
+                                Spacer()
+                                let poolCount = store.providerPoolAccounts.count
+                                let schedCount = store.schedules.filter(\.enabled).count
+                                let hookCount = store.webhooks.count
+                                if poolCount + schedCount + hookCount > 0 {
+                                    Text("\(poolCount) pool · \(schedCount) cron · \(hookCount) hooks")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
                         Button {
                             isSendingTestPush = true
                             LooperHaptics.impactLight()
