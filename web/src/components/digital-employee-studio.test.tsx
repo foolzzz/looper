@@ -32,6 +32,16 @@ vi.mock("@/lib/api-digital-employees", async (original) => ({
   listLearningProposals: vi.fn(),
   createLearningProposal: vi.fn(),
   decideLearningProposal: vi.fn(),
+  detectRuleOfThree: vi.fn(),
+  listCollabRequests: vi.fn(),
+  sendCollabRequest: vi.fn(),
+  respondCollabRequest: vi.fn(),
+  listLedgerHeartbeatHistory: vi.fn(),
+  runLedgerHeartbeat: vi.fn(),
+  listConnectorCredentials: vi.fn(),
+  upsertConnectorCredential: vi.fn(),
+  deleteConnectorCredential: vi.fn(),
+  authorizeConnectorCredential: vi.fn(),
 }));
 
 const mocked = vi.mocked(api);
@@ -136,6 +146,44 @@ const SAMPLE_PROPOSAL: api.LearningProposalRecord = {
   updated_at: "2026-12-15T00:00:00Z",
 };
 
+const SAMPLE_COLLAB: api.EmployeeCollabRequestRecord = {
+  collab_id: "col-1",
+  from_manager_id: "manager-ops",
+  to_manager_id: "manager-release",
+  collab_kind: "question",
+  caller_tier: "manager",
+  hop_depth: 1,
+  subject: "Confirm canary status",
+  payload: {},
+  effective_capabilities: ["chat", "files.read"],
+  state: "open",
+  response_text: "",
+  created_at: "2026-12-15T00:00:00Z",
+  updated_at: "2026-12-15T00:00:00Z",
+};
+
+const SAMPLE_HEARTBEAT_RUN: api.LedgerHeartbeatRunRecord = {
+  run_id: "hb-1",
+  manager_id: "manager-ops",
+  checked_at: "2026-12-15T12:00:00Z",
+  due_count: 0,
+  escalated_count: 0,
+  outcome: "HEARTBEAT_OK",
+  details: { scanned_count: 2 },
+};
+
+const SAMPLE_CREDENTIAL: api.HostConnectorCredentialRecord = {
+  credential_id: "cred-1",
+  connector_kind: "github",
+  display_name: "GitHub Webhook Secret",
+  secret_digest: "sha256:abcd",
+  secret_hint: "whsec_ab…89",
+  allowed_managers: ["manager-ops"],
+  action_policy: "ask",
+  rotated_at: "2026-12-15T00:00:00Z",
+  created_at: "2026-12-15T00:00:00Z",
+};
+
 describe("DigitalEmployeeStudio", () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -181,6 +229,52 @@ describe("DigitalEmployeeStudio", () => {
       ready_for_vault_apply: false,
       verified_base_sha256: SAMPLE_PROPOSAL.base_sha256,
     });
+    mocked.detectRuleOfThree.mockResolvedValue({
+      threshold: 3,
+      scanned_count: 3,
+      candidates: [
+        {
+          manager_id: "manager-ops",
+          target_kind: "playbook",
+          normalized_tag: "incident-triage",
+          count: 3,
+          threshold: 3,
+          recommendation: "promote_to_deterministic_rule",
+          status_breakdown: { pending: 2, applied: 1 },
+          proposal_ids: ["lp-1", "lp-2", "lp-3"],
+          sample_titles: ["Add timeout triage step"],
+          latest_updated_at: "2026-12-15T00:00:00Z",
+        },
+      ],
+    });
+    mocked.listCollabRequests.mockResolvedValue([SAMPLE_COLLAB]);
+    mocked.respondCollabRequest.mockResolvedValue({
+      ...SAMPLE_COLLAB,
+      state: "answered",
+      response_text: "Canary is healthy",
+    });
+    mocked.listLedgerHeartbeatHistory.mockResolvedValue([SAMPLE_HEARTBEAT_RUN]);
+    mocked.runLedgerHeartbeat.mockResolvedValue({
+      run_id: "hb-2",
+      manager_id: "manager-ops",
+      outcome: "HEARTBEAT_OK",
+      notify: false,
+      checked_at: "2026-12-15T12:05:00Z",
+      scanned_count: 2,
+      due_count: 0,
+      escalated_count: 0,
+      sla_hours: 24,
+      escalated: [],
+    });
+    mocked.listConnectorCredentials.mockResolvedValue([SAMPLE_CREDENTIAL]);
+    mocked.authorizeConnectorCredential.mockResolvedValue({
+      credential_id: "cred-1",
+      manager_id: "manager-ops",
+      decision: "ask",
+      reason: "manager 'manager-ops' requires operator confirmation (ask policy)",
+      credential: SAMPLE_CREDENTIAL,
+    });
+    mocked.deleteConnectorCredential.mockResolvedValue(SAMPLE_CREDENTIAL);
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -203,6 +297,9 @@ describe("DigitalEmployeeStudio", () => {
     expect(mocked.listEntityWatches).not.toHaveBeenCalled();
     expect(mocked.listInboundEvents).not.toHaveBeenCalled();
     expect(mocked.listLearningProposals).not.toHaveBeenCalled();
+    expect(mocked.listCollabRequests).not.toHaveBeenCalled();
+    expect(mocked.listLedgerHeartbeatHistory).not.toHaveBeenCalled();
+    expect(mocked.listConnectorCredentials).not.toHaveBeenCalled();
     expect(host.textContent).toContain("Digital Employee Studio");
   });
 
@@ -275,5 +372,47 @@ describe("DigitalEmployeeStudio", () => {
       decision: "approve",
       reviewer_note: "",
     });
+    await click(button("Rule of Three Check"));
+    expect(mocked.detectRuleOfThree).toHaveBeenCalledWith({
+      manager_id: "manager-ops",
+      threshold: 3,
+    });
+    expect(host.textContent).toContain("promote_to_deterministic_rule");
+
+    // Collab & Heartbeat and Host Vault tabs stay lazy until clicked.
+    expect(mocked.listCollabRequests).not.toHaveBeenCalled();
+    expect(mocked.listLedgerHeartbeatHistory).not.toHaveBeenCalled();
+    expect(mocked.listConnectorCredentials).not.toHaveBeenCalled();
+
+    // Collab & Heartbeat tab: lazy-loads collaboration & heartbeat runs, runs quiet HEARTBEAT_OK patrol, answers question.
+    await click(button("协作 & 心跳"));
+    expect(mocked.listCollabRequests).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 50 });
+    expect(mocked.listLedgerHeartbeatHistory).toHaveBeenCalledWith("manager-ops", expect.any(AbortSignal), { limit: 20 });
+    expect(host.textContent).toContain("Confirm canary status");
+    expect(host.textContent).toContain("HEARTBEAT_OK");
+    await click(button("Run Heartbeat"));
+    expect(mocked.runLedgerHeartbeat).toHaveBeenCalledWith({
+      manager_id: "manager-ops",
+      sla_hours: 24,
+      persist: true,
+    });
+    await click(button("Answer"));
+    expect(mocked.respondCollabRequest).toHaveBeenCalledWith({
+      collab_id: "col-1",
+      state: "answered",
+      response_text: "",
+    });
+
+    // Host Connector Vault tab: lazy-loads redacted credentials and checks manager access gate.
+    await click(button("宿主凭据库"));
+    expect(mocked.listConnectorCredentials).toHaveBeenCalledWith(expect.any(AbortSignal), { limit: 100 });
+    expect(host.textContent).toContain("GitHub Webhook Secret");
+    expect(host.textContent).toContain("whsec_ab…89");
+    await click(button("Check Access"));
+    expect(mocked.authorizeConnectorCredential).toHaveBeenCalledWith({
+      credential_id: "cred-1",
+      manager_id: "manager-ops",
+    });
+    expect(host.textContent).toContain("requires operator confirmation");
   });
 });

@@ -441,7 +441,12 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
-        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide"}
+        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
+        # Inter-Employee Collab, Host Connector Vault, Heartbeat & Rule of Three (DE-4): operator-only, no Manager tool.
+        "employee_collab.send", "employee_collab.list", "employee_collab.respond",
+        "connector_vault.list", "connector_vault.upsert", "connector_vault.delete", "connector_vault.authorize",
+        "ledger_heartbeat.run", "ledger_heartbeat.history",
+        "learning_proposals.rule_of_three"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

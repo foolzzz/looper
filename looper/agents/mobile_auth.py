@@ -91,6 +91,11 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "inbound_bus.github_ingest",
     "learning_proposals.create",
     "learning_proposals.decide",
+    "employee_collab.send",
+    "employee_collab.respond",
+    "connector_vault.upsert",
+    "connector_vault.delete",
+    "ledger_heartbeat.run",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
