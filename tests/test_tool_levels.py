@@ -292,9 +292,14 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "tasks.body_resend": EXTERNAL,  # re-sends missing body parts to the task's origin chat
     "tasks.changes": MACHINE,  # reads a local task repository with read-only git commands
     "tasks.diff": MACHINE,  # reads bounded unified diffs from a local task repository with read-only git commands
+    "tasks.files_list": MACHINE,  # reads a bounded relative file tree from a local task workspace
+    "tasks.file_read": MACHINE,  # reads a confined file preview from a local task workspace
+    "tasks.ports_list": MACHINE,  # inspects local loopback listening TCP ports owned by the current UID
     "task_manager_direct_sandbox.update": MACHINE,  # decides whether the task Manager's shell may run unsandboxed
     "process_confinement.update": MACHINE,  # stores the operator confinement switch; launches nothing
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
+    "workspace_env.provision_test": MACHINE,  # launches local/SSH/recipe environment provision command
+    "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
 }
 

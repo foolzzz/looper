@@ -184,8 +184,16 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const handleDrop = (e: DragEvent<HTMLFormElement>) => {
-    if (!attachmentsEnabled || disabled) return;
+    if (disabled) return;
     setDragging(false);
+    const draggedPath = e.dataTransfer?.getData("application/x-looper-file-path")?.trim();
+    if (draggedPath) {
+      e.preventDefault();
+      const next = draft.trim() ? `${draft.trimEnd()} ${draggedPath}` : draggedPath;
+      onDraft(next);
+      return;
+    }
+    if (!attachmentsEnabled) return;
     const files = [...(e.dataTransfer?.files ?? [])];
     if (files.length > 0) {
       e.preventDefault();
@@ -452,7 +460,9 @@ export function ChatComposer(props: ChatComposerProps) {
           submit();
         }}
         onDragOver={(e) => {
-          if (!attachmentsEnabled || disabled) return;
+          if (disabled) return;
+          const hasPath = e.dataTransfer?.types?.includes("application/x-looper-file-path");
+          if (!attachmentsEnabled && !hasPath) return;
           e.preventDefault();
           if (!dragging) setDragging(true);
         }}
