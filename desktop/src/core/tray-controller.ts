@@ -34,6 +34,15 @@ export interface TrayGateItem {
   agendaItemId: string | null;
   /** Non-null when this gate can be approved with a single clear confirmation reply. */
   quickApproveOption: string | null;
+  /** Non-null when the open agenda exposes a clear reject/decline option. */
+  quickRejectOption?: string | null;
+}
+
+export interface TrayRunningTaskItem {
+  taskId: string;
+  name: string;
+  projectName?: string | null;
+  status: string;
 }
 
 export interface TrayServerOption {
@@ -64,6 +73,7 @@ export interface TrayStatusInput {
   attentionTotal: number | null;
   waitingUserGates: TrayGateItem[];
   waitingUserGatesTotal: number;
+  runningTasks?: TrayRunningTaskItem[];
   poolProviders?: TrayPoolProviderSummary[];
   desktopServiceRunning?: boolean;
   locale?: DesktopLocale;
@@ -80,7 +90,16 @@ export type TrayMenuAction =
       agendaItemId: string | null;
       option: string | null;
     }
+  | {
+      type: "reject-gate";
+      taskId: string;
+      step: string;
+      text: string;
+      agendaItemId: string | null;
+      option: string | null;
+    }
   | { type: "open-gate"; taskId: string; step: string; hash: string }
+  | { type: "stop-task"; taskId: string }
   | { type: "switch-server"; serverId: string }
   | { type: "open-pair-dialog" }
   | { type: "service-action"; action: "start" | "restart" }
@@ -113,6 +132,11 @@ export interface TrayPresentation {
 
 const SIMPLE_APPROVE_PATTERN =
   /^(approve|approved|confirm|confirmed|yes|ok|okay|proceed|accept|allow|continue|lgtm|批准|同意|确认|通过|允许|继续)\b/i;
+
+const SIMPLE_REJECT_PATTERN =
+  /^(reject|rejected|decline|declined|deny|denied|no|cancel|cancelled|hold|stop|abort|驳回|拒绝|不同意|取消|中止|暂缓)\b/i;
+
+const MAX_TRAY_RUNNING_TASKS = 8;
 
 function truncateLabel(text: string, maxLength: number): string {
   const compact = text.replace(/\s+/g, " ").trim();
@@ -160,6 +184,29 @@ export function findSimpleApproveOption(
   return { agendaItemId, option: null };
 }
 
+/**
+ * Determine whether a gate's open agenda exposes an explicit single-question Reject/Decline option.
+ */
+export function findSimpleRejectOption(
+  agenda: TrayGateAgendaItem[] | null | undefined,
+): { agendaItemId: string | null; option: string | null } {
+  const items = Array.isArray(agenda) ? agenda : [];
+  const openItems = items.filter((item) => item && item.status === "open");
+  if (openItems.length !== 1) {
+    return { agendaItemId: null, option: null };
+  }
+  const single = openItems[0];
+  const agendaItemId = typeof single.id === "string" && single.id.trim() ? single.id.trim() : null;
+  const options = Array.isArray(single.options)
+    ? single.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
+    : [];
+  const matching = options.find((opt) => SIMPLE_REJECT_PATTERN.test(opt.trim()));
+  if (matching) {
+    return { agendaItemId, option: matching.trim() };
+  }
+  return { agendaItemId, option: null };
+}
+
 export function extractTrayGateItem(row: RawGateListRow): TrayGateItem | null {
   const taskId = typeof row.task?.task_id === "string" ? row.task.task_id.trim() : "";
   const step = typeof row.gate?.step === "string" ? row.gate.step.trim() : "";
@@ -180,6 +227,7 @@ export function extractTrayGateItem(row: RawGateListRow): TrayGateItem | null {
     ? firstOpen!.options.filter((opt): opt is string => typeof opt === "string" && opt.trim().length > 0)
     : [];
   const approve = findSimpleApproveOption(agenda);
+  const reject = findSimpleRejectOption(agenda);
 
   return {
     taskId,
@@ -191,6 +239,7 @@ export function extractTrayGateItem(row: RawGateListRow): TrayGateItem | null {
     openedAt: typeof row.gate?.opened_at === "string" ? row.gate.opened_at : null,
     agendaItemId: approve.agendaItemId,
     quickApproveOption: approve.option,
+    quickRejectOption: reject.option,
   };
 }
 
@@ -283,8 +332,26 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
           },
         });
       }
+      const rejectOption =
+        typeof gate.quickRejectOption === "string" && gate.quickRejectOption.trim()
+          ? gate.quickRejectOption.trim()
+          : null;
+      const rejectFallbackText = tx("已从桌面菜单栏驳回", "Rejected from Desktop Tray");
       submenu.push({
-        label: tx("在 Looper 中打开", "Open in Looper"),
+        label: rejectOption
+          ? tx(`驳回 (${truncateLabel(rejectOption, 28)})`, `Reject (${truncateLabel(rejectOption, 28)})`)
+          : tx("驳回", "Reject"),
+        action: {
+          type: "reject-gate",
+          taskId: gate.taskId,
+          step: gate.step,
+          text: rejectOption ?? rejectFallbackText,
+          agendaItemId: rejectOption ? gate.agendaItemId : null,
+          option: rejectOption && gate.agendaItemId ? rejectOption : null,
+        },
+      });
+      submenu.push({
+        label: tx("打开详情", "Open Gate"),
         action: {
           type: "open-gate",
           taskId: gate.taskId,
@@ -310,15 +377,54 @@ export function buildTrayPresentation(input: TrayStatusInput): TrayPresentation 
     });
   }
 
-  // Running Tasks indicator
-  items.push({
-    label: tx(
-      `运行中任务: ${input.reachable ? input.runningTasksCount : 0}`,
-      `Running Tasks: ${input.reachable ? input.runningTasksCount : 0}`,
-    ),
-    enabled: input.reachable,
-    action: { type: "open-workbench", hash: "#work" },
-  });
+  // Active Running Tasks submenu (up to 8 tasks) or flat count indicator when empty
+  const activeRunningTasks = input.reachable && Array.isArray(input.runningTasks)
+    ? input.runningTasks.slice(0, MAX_TRAY_RUNNING_TASKS)
+    : [];
+  const runningDisplayCount = input.reachable
+    ? Math.max(input.runningTasksCount, activeRunningTasks.length)
+    : 0;
+  if (activeRunningTasks.length > 0) {
+    const runningSubmenu: TrayMenuNode[] = activeRunningTasks.map((task) => {
+      const taskHash = `#work/task/${encodeURIComponent(task.taskId)}`;
+      const projectPrefix = task.projectName?.trim() ? `[${task.projectName.trim()}] ` : "";
+      const statusSuffix = task.status?.trim() ? ` · ${task.status.trim()}` : "";
+      const taskSubmenu: TrayMenuNode[] = [
+        {
+          label: tx("在工作台打开", "Open in Workbench"),
+          action: { type: "open-workbench", hash: taskHash },
+        },
+        {
+          label: tx("停止任务", "Stop Task"),
+          action: { type: "stop-task", taskId: task.taskId },
+        },
+      ];
+      return {
+        label: truncateLabel(`${projectPrefix}${task.name}${statusSuffix}`, 52),
+        submenu: taskSubmenu,
+      };
+    });
+    runningSubmenu.push(
+      { type: "separator" },
+      {
+        label: tx("打开全部运行中任务…", "View All Running Tasks…"),
+        action: { type: "open-workbench", hash: "#work" },
+      },
+    );
+    items.push({
+      label: tx(`运行中任务 (${runningDisplayCount})`, `Running Tasks (${runningDisplayCount})`),
+      submenu: runningSubmenu,
+    });
+  } else {
+    items.push({
+      label: tx(
+        `运行中任务: ${runningDisplayCount}`,
+        `Running Tasks: ${runningDisplayCount}`,
+      ),
+      enabled: input.reachable,
+      action: { type: "open-workbench", hash: "#work" },
+    });
+  }
 
   // Provider Account Pools (if available)
   const poolProviders = input.poolProviders ?? [];
