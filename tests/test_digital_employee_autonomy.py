@@ -464,6 +464,7 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.apply_role_template",
         "digital_employees.scratchpad_tidy",
         "digital_employees.scratchpad_undo",
+        "digital_employees.consolidate_managers",
     }
     assert set(ops) == expected_read | expected_write
     for op_id, op in ops.items():
