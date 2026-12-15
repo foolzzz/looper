@@ -31,7 +31,10 @@ export type WorkEmbeddedViewPage =
   | "gates"
   | "history"
   | "settings"
-  | "dashboard";
+  | "dashboard"
+  | "messages"
+  | "memory"
+  | "intents";
 
 export type WorkSelection =
   | { kind: "manager"; managerId?: string; sessionId?: string }
@@ -68,7 +71,12 @@ export type WorkSelection =
 
 ## 3. 核心交互与组件设计
 
-### 3.1 左栏项目任务树（`WorkList`）
+### 3.1 左栏信息层级、待确认门禁与项目任务树（`WorkList`）
+
+工作台左栏统一采用紧凑和谐的排版尺度（分区标题 `11.5px` + 柔和计数胶囊、条目主标题 `12.5px`、次级元信息 `11px`、选中态采用柔和中性高亮 `bg-muted/85`），并以两层轻量概念分区组织模块：
+
+- **前台协同**：`会话`（`WorkAgentSessions`）与新增的 `待确认门禁`（`WorkUserGates`，复用 `useWaitingGates()` + `fetchGates` 并监听 `looper:gates-changed`，右侧提供「查看全部门禁」入口原地打开 `#work/view/gates`，点击具体门禁原地打开对应任务）。
+- **后台执行**：`项目` 任务树、`后台任务`（保留 `aria-label="进行中任务"` 兼容既有断言）与 `最近完成`。其中 `workAttention` 将无未决门禁的 `draft`/`init` 任务显式归类为 `"unstarted"`，独立折叠展示在 `未启动草稿 · N` 子组中，不再误入进行中列表；任务行通过独立于 `<a>` 的兄弟操作槽（绝不按钮嵌套链接）提供悬停/聚焦/触屏可见的「归档」（`/api/v1/tasks/done`）与「删除」（`draft` 一键直删、其余任务行内「确认 / 取消」不弹窗；活跃任务先停止再删），任务中心区顶栏与 `WorkControls` 同步提供未启动草稿与非运行中任务的清理入口。
 
 保持 `<section aria-label="项目">`（`WorkCollapsibleSection id="projects"`）语义与项目名称结构不变，每个项目行采用「独立折叠箭头 + 项目主链接」组合：
 
@@ -88,12 +96,12 @@ export type WorkSelection =
 - **任务顶栏「打开任务页面」**：保留 `href="#tasks/<taskId>"` 语义属性，点击时通过原地回调路由到 `#work/view/tasks/<taskId>`，直接展开完整任务详情而不脱离工作台。
 - **捕获阶段哈希链接拦截器（`onClickCapture`）**：挂载于 `WorkPage` 根容器，拦截工作台主画布与辅助栏中任意普通左键点击的 `<a href="#...">`，经 `workSubFromHash(href)` 映射后调用 `event.preventDefault()` 与 `onNavigate(mapped)`；同时跳过左栏自有导航与显式自处理链接，避免重复触发，并兼容子组件中的 `stopPropagation()`（如计划任务徽标、失败检查跳转等）。
 
-### 3.3 顶部选项卡与命令面板原地切换（`App.tsx`）
+### 3.3 顶部全工作台选项卡、命令面板原地切换与全局侧栏瘦身（`App.tsx` / `Sidebar`）
 
-- `<WorkTopTabs>` 同时结合 `route.page` 与 `route.sub` 计算激活态：当 `route.page === "work"` 且 `workSelection(route.sub)` 命中 `view/tasks`、`view/ledger`、`view/schedules` 时高亮对应选项卡，其余工作台子路由高亮「会话」。
-- 当用户已在 `Work 工作台`（`route.page === "work"`）点击顶部选项卡时，原地切换至 `#work/manager`、`#work/view/tasks`、`#work/view/ledger`、`#work/view/schedules`，`WorkList` 不会卸载重建；
-- 当用户已在 `Work 工作台` 通过命令面板（`⌘K`）选择页面（`tasks` / `ledger` / `schedules` / `gates` / `history` / `dashboard`）或设置项，或按下 `⌘,` 时，统一路由到 `#work/view/<page>` 或 `#work/view/settings/<id>`，不再跳出工作台；
-- 当用户通过外部深链直接位于 `#tasks`、`#ledger`、`#schedules` 时，原有顶层路由与切换行为保持完全兼容。
+- `<WorkTopTabs>` 收敛全部工作台家族视图选项卡：`会话`、`概览`、`任务`、`账本`（启用或激活时）、`定时`、`消息流`、`记忆`、`意图`（启用或激活时），容器使用 `min-w-0 max-w-full overflow-x-auto overscroll-x-contain whitespace-nowrap` 防止 `375px` 移动端视口发生横向溢出；同时结合 `route.page` 与 `route.sub` 计算激活态。
+- 全局 `Sidebar` 的主导航仅保留 `Work 工作台`（`WORK_FAMILY_PAGES` 覆盖 `work / dashboard / tasks / ledger / gates / schedules / messages / memory / intents`），保留顶部 `⌘K` 搜索、`GlobalAttentionPill` 及底部 `Settings`、外观切换与退出入口。
+- 当用户已在 `Work 工作台`（`route.page === "work"`）点击顶部选项卡或通过命令面板（`⌘K`）/ `⌘,` 切换页面与设置时，一律原地路由至 `#work/manager` 或 `#work/view/<page>`，`WorkList` 不会卸载重建；
+- 当用户通过外部深链直接位于 `#dashboard`、`#tasks`、`#ledger`、`#schedules`、`#messages`、`#memory`、`#intents` 等顶层路径时，原有直达路由与切换行为保持完全兼容。
 
 ### 3.4 左栏稳态保护与防误触收起
 
