@@ -1,6 +1,6 @@
 # RFC：对标 Orca 源码的 Looper 架构优势对比与能力补充方案（v0）
 
-- **状态：** 规划中（基于 `stablyai/orca` 与 `foolzzz/looper` 源码级逐模块对照形成；各子能力进入编码前需补充细化 ERD）
+- **状态：** Phase E1–E5 核心能力均已落地并交付对应细化 ERD（见 `provider-account-pool-v0.zh-CN.md`、`orca-interaction-ux-v1.zh-CN.md`、`phase-e2-webhooks-and-attention-v0.zh-CN.md`、`phase-e3-engine-resilience-and-rework-resume-v0.zh-CN.md`、`phase-e4-computer-use-and-mobile-hysteresis-v0.zh-CN.md`、`phase-e5-workspace-hooks-and-remote-env-v0.zh-CN.md`）
 - **相关：**
   - [总体架构文档](../agent-system.md)（三层编排、Managed Browser Mode A、Mode C Desktop Service、HTTP API）
   - [产品与界面设计](../../design.md)（`web/` 信息密度与克制交互规范）

@@ -11,6 +11,7 @@ import { ChatSettingsSection } from "@/components/chat-settings";
 import { MorningBriefSettingsSection } from "@/components/morning-brief-settings";
 import { ChannelsSection } from "@/components/channel-settings";
 import { RoutingSettingsSection } from "@/components/routing-settings";
+import { WebhooksSettingsSection } from "@/components/webhooks-settings";
 import { ConfigTransferCard } from "@/components/config-transfer";
 import { ManagersSection } from "@/components/managers-settings";
 import { ModelUsesSection } from "@/components/model-uses";
@@ -61,6 +62,8 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
     "bot connection, credential and allowlist changes take effect after the server restarts. Chat bindings and Only bound chats apply immediately. Channels admit listed senders by default; a Lark chat binding can admit everyone in that chat. Each Manager can have its own bots; a bot's Manager is set when it is added.",
   routing:
     "Deterministic R2 routing rules, interactive dry-run simulator, and global message routing metrics.",
+  webhooks:
+    "事件驱动入站 Webhooks 网关：通过 HMAC-SHA256 验签、where 过滤、pick 裁剪与 subjectFrom 主题折叠自动投递到管家会话或项目任务。",
   chat: "How the chat with the Manager behaves, on the dashboard and on the channels.",
   security: "对外动作审查、不可信内容围栏与审计。两个开关独立保存，默认关闭。",
   browser: "Managed Chromium (Mode A) feature switches, host allowlists, write policy, login state, and action audit.",
@@ -102,6 +105,7 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "catalog" && <CatalogCard />}
       {page === "channels" && <ChannelsSection />}
       {page === "routing" && <RoutingSettingsSection />}
+      {page === "webhooks" && <WebhooksSettingsSection />}
       {page === "chat" && <><ChatSettingsSection /><MorningBriefSettingsSection /></>}
       {page === "security" && (inner === "audit" ? <OutboundReviewAudit /> : <>
         <SecuritySettingsSection />

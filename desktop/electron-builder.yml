@@ -10,10 +10,24 @@ protocols:
   - name: Looper Pairing
     schemes:
       - looper
+afterSign: scripts/notarize.mjs
 mac:
   category: public.app-category.developer-tools
+  icon: assets/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  # Local ad-hoc builds remain unsigned by default (identity: null).
+  # Pass LOOPER_MAC_SIGN_IDENTITY or CSC_NAME via scripts/release-macos.sh
+  # (or -c.mac.identity="Developer ID Application: ...") to produce a signed build.
   identity: null
   target:
-    - target: dir
+    - target: dmg
       arch:
         - arm64
+    - target: zip
+      arch:
+        - arm64
+dmg:
+  title: Looper
