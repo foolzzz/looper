@@ -33,6 +33,14 @@ public enum LooperAPIError: Error, LocalizedError, Sendable, Equatable {
         return false
     }
 
+    /// Extracts a typed `ConfirmationChallenge` when this error is `.needsConfirmation`.
+    public var confirmationChallenge: ConfirmationChallenge? {
+        if case .needsConfirmation(let confirmationId, let impact) = self {
+            return ConfirmationChallenge(confirmationId: confirmationId, impact: impact)
+        }
+        return nil
+    }
+
     public var isFatalAuthError: Bool {
         switch self {
         case .unauthorized, .missingToken, .httpsRequired, .deviceReadOnly, .forbidden:
@@ -141,7 +149,22 @@ public protocol LooperClientProtocol: Sendable {
     ) async throws -> (endpoint: ServerEndpoint, snapshot: BootstrapSnapshot)
     func fetchTaskDetail(taskId: String) async throws -> TaskSummary
     func fetchChatHistory(sessionId: String, limit: Int) async throws -> ChatHistoryResponse
+    func fetchChatHistory(sessionId: String, managerId: String?, limit: Int) async throws -> ChatHistoryResponse
     func fetchHealth() async throws -> ServerHealthSummary
+
+    func confirmAction(id: String) async throws -> EmptyResult
+
+    func listManagers() async throws -> [ManagerInfo]
+    func listManagerSessions(managerId: String?) async throws -> [ManagerSessionInfo]
+    func createManagerSession(name: String, profileId: String?) async throws -> ManagerSessionInfo
+    func renameManagerSession(sessionId: String, name: String) async throws -> ManagerSessionInfo
+    func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo
+    func forkOperatorSession(
+        sessionId: String,
+        manager: String?,
+        upToMessageId: String?,
+        title: String?
+    ) async throws -> ForkSessionResponse
 
     func sendManagerMessage(
         text: String,
@@ -152,8 +175,47 @@ public protocol LooperClientProtocol: Sendable {
         delivery: String?
     ) async throws -> ChatSendResponse
 
+    func sendOperatorMessage(
+        text: String,
+        sessionId: String?,
+        managerId: String?,
+        messageId: String?,
+        attachments: [ChatAttachmentUpload],
+        language: String,
+        delivery: ChatDeliveryMode?
+    ) async throws -> ChatSendResponse
+
     func streamManagerReply(correlationId: String) -> AsyncThrowingStream<ManagerReplyEvent, any Error>
     func stopManagerTurn(messageId: String) async throws
+
+    func fetchTaskDiff(taskId: String, path: String?) async throws -> TaskDiffResponse
+    func listTaskFiles(taskId: String, path: String?) async throws -> TaskFilesListResponse
+    func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse
+    func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse
+    func fetchTaskPRStatus(taskId: String) async throws -> TaskPRStatusResponse
+    func controlTask(taskId: String, action: String) async throws
+
+    func listDesktopApprovals() async throws -> [DesktopApprovalItem]
+    func approveDesktopApproval(
+        id: String,
+        scope: DesktopApprovalScope,
+        kind: String,
+        bindingHash: String?
+    ) async throws -> DesktopApprovalDecisionResponse
+    func denyDesktopApproval(
+        id: String,
+        kind: String,
+        bindingHash: String?
+    ) async throws -> DesktopApprovalDecisionResponse
+
+    func listCostHolds() async throws -> [CostHoldItem]
+    func decideCostHold(holdId: Int, decision: String, newLimitUsd: Double?) async throws -> CostHoldItem
+    func releaseCostHold(taskId: String) async throws
+    func sendTestPush(deviceId: String?, dryRun: Bool) async throws -> TestPushResponse
+
+    func listProviderPool(providerId: String?) async throws -> [ProviderPoolAccount]
+    func listSchedules() async throws -> [ScheduleItem]
+    func listWebhooks() async throws -> [WebhookEndpointItem]
 
     func replyGate(
         taskId: String,
@@ -205,6 +267,106 @@ public extension LooperClientProtocol {
         }
         return (endpoint, resolved.snapshot)
     }
+
+    func fetchChatHistory(sessionId: String, managerId: String?, limit: Int) async throws -> ChatHistoryResponse {
+        try await fetchChatHistory(sessionId: sessionId, limit: limit)
+    }
+
+    func confirmAction(id: String) async throws -> EmptyResult {
+        EmptyResult()
+    }
+
+    func listManagers() async throws -> [ManagerInfo] { [] }
+    func listManagerSessions(managerId: String? = nil) async throws -> [ManagerSessionInfo] { [] }
+    func createManagerSession(name: String, profileId: String? = nil) async throws -> ManagerSessionInfo {
+        ManagerSessionInfo(key: "operator:web:op-stub", kind: "operator", name: name, sessionId: "op-stub")
+    }
+    func renameManagerSession(sessionId: String, name: String) async throws -> ManagerSessionInfo {
+        ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: name, sessionId: sessionId)
+    }
+    func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo {
+        ManagerSessionInfo(key: "operator:web:\(sessionId)", kind: "operator", name: sessionId, sessionId: sessionId, state: "archived")
+    }
+    func forkOperatorSession(
+        sessionId: String,
+        manager: String? = nil,
+        upToMessageId: String? = nil,
+        title: String? = nil
+    ) async throws -> ForkSessionResponse {
+        ForkSessionResponse(
+            sessionId: "op-fork-\(UUID().uuidString.prefix(8).lowercased())",
+            manager: manager ?? "manager",
+            sourceSessionId: sessionId,
+            copiedCount: 0,
+            title: title ?? "Fork"
+        )
+    }
+
+    func sendOperatorMessage(
+        text: String,
+        sessionId: String? = nil,
+        managerId: String? = nil,
+        messageId: String? = nil,
+        attachments: [ChatAttachmentUpload] = [],
+        language: String = "zh",
+        delivery: ChatDeliveryMode? = nil
+    ) async throws -> ChatSendResponse {
+        try await sendManagerMessage(
+            text: text,
+            sessionId: sessionId,
+            messageId: messageId,
+            attachments: attachments,
+            language: language,
+            delivery: delivery?.rawValue
+        )
+    }
+
+    func fetchTaskDiff(taskId: String, path: String? = nil) async throws -> TaskDiffResponse {
+        TaskDiffResponse(taskId: taskId)
+    }
+    func listTaskFiles(taskId: String, path: String? = nil) async throws -> TaskFilesListResponse {
+        TaskFilesListResponse(taskId: taskId)
+    }
+    func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse {
+        TaskFileContentResponse(taskId: taskId, path: path)
+    }
+    func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
+        TaskGitStatusResponse(taskId: taskId)
+    }
+    func fetchTaskPRStatus(taskId: String) async throws -> TaskPRStatusResponse {
+        TaskPRStatusResponse(taskId: taskId, kind: "no_pr")
+    }
+    func controlTask(taskId: String, action: String) async throws {}
+
+    func listDesktopApprovals() async throws -> [DesktopApprovalItem] { [] }
+    func approveDesktopApproval(
+        id: String,
+        scope: DesktopApprovalScope = .once,
+        kind: String = "action",
+        bindingHash: String? = nil
+    ) async throws -> DesktopApprovalDecisionResponse {
+        DesktopApprovalDecisionResponse(status: "ok")
+    }
+    func denyDesktopApproval(
+        id: String,
+        kind: String = "action",
+        bindingHash: String? = nil
+    ) async throws -> DesktopApprovalDecisionResponse {
+        DesktopApprovalDecisionResponse(status: "ok", approvedByOperator: false, confirmed: false)
+    }
+
+    func listCostHolds() async throws -> [CostHoldItem] { [] }
+    func decideCostHold(holdId: Int, decision: String, newLimitUsd: Double? = nil) async throws -> CostHoldItem {
+        CostHoldItem(holdId: holdId, scopeRef: "", state: decision == "continue" ? "continued" : "stopped")
+    }
+    func releaseCostHold(taskId: String) async throws {}
+    func sendTestPush(deviceId: String? = nil, dryRun: Bool = false) async throws -> TestPushResponse {
+        TestPushResponse(dryRun: dryRun, attempted: 1, sent: dryRun ? 0 : 1, skipped: dryRun ? 1 : 0)
+    }
+
+    func listProviderPool(providerId: String? = nil) async throws -> [ProviderPoolAccount] { [] }
+    func listSchedules() async throws -> [ScheduleItem] { [] }
+    func listWebhooks() async throws -> [WebhookEndpointItem] { [] }
 }
 
 /// Async/await HTTP & SSE client for Looper's `/api/mobile/*` and `/api/v1/*` contracts.
@@ -375,14 +537,28 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
     }
 
     public func fetchChatHistory(sessionId: String, limit: Int = 50) async throws -> ChatHistoryResponse {
+        try await fetchChatHistory(sessionId: sessionId, managerId: nil, limit: limit)
+    }
+
+    public func fetchChatHistory(
+        sessionId: String,
+        managerId: String? = nil,
+        limit: Int = 50
+    ) async throws -> ChatHistoryResponse {
         struct Payload: Encodable {
             let session_id: String
+            let manager: String?
             let limit: Int
         }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let request = try authenticatedRequest(
             method: "POST",
             path: "/api/v1/operator_chat/messages",
-            body: Payload(session_id: sessionId, limit: limit)
+            body: Payload(
+                session_id: sessionId,
+                manager: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                limit: limit
+            )
         )
         return try await execute(request, expecting: ChatHistoryResponse.self)
     }
@@ -394,6 +570,458 @@ public final class LooperAPIClient: LooperClientProtocol, Sendable {
             body: EmptyResult()
         )
         return try await execute(request, expecting: ServerHealthSummary.self)
+    }
+
+    /// Confirms a pending `202 needs_confirmation` challenge via `POST /api/v1/confirm`.
+    @discardableResult
+    public func confirmAction(id: String) async throws -> EmptyResult {
+        struct ConfirmPayload: Encodable {
+            let confirmation_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/confirm",
+            body: ConfirmPayload(confirmation_id: id)
+        )
+        return try await executeAllowingEmpty(request)
+    }
+
+    // MARK: - M3 Managers, Sessions, Fork & Steer
+
+    public func listManagers() async throws -> [ManagerInfo] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/managers/list",
+            body: EmptyResult()
+        )
+        let response = try await execute(request, expecting: ManagerListResponse.self)
+        return response.managers
+    }
+
+    public func listManagerSessions(managerId: String? = nil) async throws -> [ManagerSessionInfo] {
+        struct Payload: Encodable {
+            let manager_id: String?
+        }
+        let cleaned = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/manager_sessions/list",
+            body: Payload(manager_id: (cleaned?.isEmpty == false) ? cleaned : nil)
+        )
+        let response = try await execute(request, expecting: ManagerSessionListResponse.self)
+        return response.sessions
+    }
+
+    public func createManagerSession(
+        name: String,
+        profileId: String? = nil
+    ) async throws -> ManagerSessionInfo {
+        struct Payload: Encodable {
+            let name: String
+            let profile_id: String?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/manager_sessions/create",
+            body: Payload(name: name, profile_id: profileId)
+        )
+        return try await execute(request, expecting: ManagerSessionInfo.self)
+    }
+
+    public func renameManagerSession(
+        sessionId: String,
+        name: String
+    ) async throws -> ManagerSessionInfo {
+        struct Payload: Encodable {
+            let session_id: String
+            let name: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/manager_sessions/rename",
+            body: Payload(session_id: sessionId, name: name)
+        )
+        return try await execute(request, expecting: ManagerSessionInfo.self)
+    }
+
+    public func archiveManagerSession(sessionId: String) async throws -> ManagerSessionInfo {
+        struct Payload: Encodable {
+            let session_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/manager_sessions/archive",
+            body: Payload(session_id: sessionId)
+        )
+        return try await execute(request, expecting: ManagerSessionInfo.self)
+    }
+
+    public func forkOperatorSession(
+        sessionId: String,
+        manager: String? = nil,
+        upToMessageId: String? = nil,
+        title: String? = nil
+    ) async throws -> ForkSessionResponse {
+        struct Payload: Encodable {
+            let session_id: String
+            let manager: String?
+            let up_to_message_id: String?
+            let title: String?
+        }
+        let cleanedManager = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/operator_chat/fork_session",
+            body: Payload(
+                session_id: sessionId,
+                manager: (cleanedManager?.isEmpty == false) ? cleanedManager : nil,
+                up_to_message_id: upToMessageId,
+                title: (cleanedTitle?.isEmpty == false) ? cleanedTitle : nil
+            )
+        )
+        return try await execute(request, expecting: ForkSessionResponse.self)
+    }
+
+    public func sendOperatorMessage(
+        text: String,
+        sessionId: String? = nil,
+        managerId: String? = nil,
+        messageId: String? = nil,
+        attachments: [ChatAttachmentUpload] = [],
+        language: String = "zh",
+        delivery: ChatDeliveryMode? = nil
+    ) async throws -> ChatSendResponse {
+        struct TargetPayload: Encodable {
+            let kind: String
+            let id: String
+        }
+        struct Payload: Encodable {
+            let text: String
+            let session_id: String?
+            let message_id: String?
+            let target: TargetPayload?
+            let language: String
+            let delivery: String?
+            let attachments: [ChatAttachmentUpload]?
+        }
+        let cleanedManager = managerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target: TargetPayload? = (cleanedManager?.isEmpty == false && cleanedManager != "manager")
+            ? TargetPayload(kind: "manager", id: cleanedManager!)
+            : nil
+        let payload = Payload(
+            text: text,
+            session_id: sessionId,
+            message_id: messageId,
+            target: target,
+            language: language,
+            delivery: delivery?.rawValue,
+            attachments: attachments.isEmpty ? nil : attachments
+        )
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/operator_chat/send",
+            body: payload
+        )
+        return try await execute(request, expecting: ChatSendResponse.self)
+    }
+
+    // MARK: - M3 Task Workspace (Diff, Files, Git, PR & Controls)
+
+    public func fetchTaskDiff(taskId: String, path: String? = nil) async throws -> TaskDiffResponse {
+        struct Payload: Encodable {
+            let task_id: String
+            let path: String?
+        }
+        let cleanedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/diff",
+            body: Payload(task_id: taskId, path: (cleanedPath?.isEmpty == false) ? cleanedPath : nil)
+        )
+        return try await execute(request, expecting: TaskDiffResponse.self)
+    }
+
+    public func listTaskFiles(taskId: String, path: String? = nil) async throws -> TaskFilesListResponse {
+        struct Payload: Encodable {
+            let task_id: String
+            let max_entries: Int
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/files_list",
+            body: Payload(task_id: taskId, max_entries: 500)
+        )
+        let response = try await execute(request, expecting: TaskFilesListResponse.self)
+        guard let filterPrefix = path?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !filterPrefix.isEmpty else {
+            return response
+        }
+        let normalizedPrefix = filterPrefix.hasSuffix("/") ? filterPrefix : "\(filterPrefix)/"
+        let filtered = response.entries.filter {
+            $0.path == filterPrefix || $0.path.hasPrefix(normalizedPrefix)
+        }
+        return TaskFilesListResponse(
+            taskId: response.taskId,
+            kind: response.kind,
+            entries: filtered,
+            truncated: response.truncated,
+            reason: response.reason
+        )
+    }
+
+    public func readTaskFile(taskId: String, path: String) async throws -> TaskFileContentResponse {
+        struct Payload: Encodable {
+            let task_id: String
+            let path: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/file_read",
+            body: Payload(task_id: taskId, path: path)
+        )
+        return try await execute(request, expecting: TaskFileContentResponse.self)
+    }
+
+    public func fetchTaskGitStatus(taskId: String) async throws -> TaskGitStatusResponse {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/git_status",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: TaskGitStatusResponse.self)
+    }
+
+    public func fetchTaskPRStatus(taskId: String) async throws -> TaskPRStatusResponse {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/tasks/pr_status",
+            body: Payload(task_id: taskId)
+        )
+        return try await execute(request, expecting: TaskPRStatusResponse.self)
+    }
+
+    public func controlTask(taskId: String, action: String) async throws {
+        struct Payload: Encodable {
+            let task_id: String
+        }
+        let allowed = ["start", "stop", "restart", "cancel"]
+        let safeAction = allowed.contains(action) ? action : "stop"
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/task_control/\(safeAction)",
+            body: Payload(task_id: taskId)
+        )
+        _ = try await executeAllowingEmpty(request)
+    }
+
+    // MARK: - M3 Mode C Desktop Approvals, Cost Holds & Test Push
+
+    public func listDesktopApprovals() async throws -> [DesktopApprovalItem] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/browser/desktop_pending_list",
+            body: EmptyResult()
+        )
+        let pending = try await execute(request, expecting: DesktopPendingResponse.self)
+        return pending.items
+    }
+
+    public func approveDesktopApproval(
+        id: String,
+        scope: DesktopApprovalScope = .once,
+        kind: String = "action",
+        bindingHash: String? = nil
+    ) async throws -> DesktopApprovalDecisionResponse {
+        if kind == "grant" || scope == .session {
+            struct GrantPayload: Encodable {
+                let grant_request_id: String
+                let decision: String
+            }
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/desktop_grant_decide",
+                body: GrantPayload(grant_request_id: id, decision: "approve")
+            )
+            return try await execute(request, expecting: DesktopApprovalDecisionResponse.self)
+        }
+        struct ConfirmPayload: Encodable {
+            let confirmation_id: String
+            let decision: String
+            let expected_binding_hash: String?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/browser/desktop_confirm",
+            body: ConfirmPayload(
+                confirmation_id: id,
+                decision: "approve",
+                expected_binding_hash: bindingHash
+            )
+        )
+        return try await execute(request, expecting: DesktopApprovalDecisionResponse.self)
+    }
+
+    public func denyDesktopApproval(
+        id: String,
+        kind: String = "action",
+        bindingHash: String? = nil
+    ) async throws -> DesktopApprovalDecisionResponse {
+        if kind == "grant" {
+            struct GrantPayload: Encodable {
+                let grant_request_id: String
+                let decision: String
+            }
+            let request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/browser/desktop_grant_decide",
+                body: GrantPayload(grant_request_id: id, decision: "reject")
+            )
+            return try await execute(request, expecting: DesktopApprovalDecisionResponse.self)
+        }
+        struct ConfirmPayload: Encodable {
+            let confirmation_id: String
+            let decision: String
+            let expected_binding_hash: String?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/browser/desktop_confirm",
+            body: ConfirmPayload(
+                confirmation_id: id,
+                decision: "reject",
+                expected_binding_hash: bindingHash
+            )
+        )
+        return try await execute(request, expecting: DesktopApprovalDecisionResponse.self)
+    }
+
+    public func listCostHolds() async throws -> [CostHoldItem] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/cost_holds/list",
+            body: EmptyResult()
+        )
+        let response = try await execute(request, expecting: CostHoldsListResponse.self)
+        return response.holds
+    }
+
+    public func decideCostHold(
+        holdId: Int,
+        decision: String,
+        newLimitUsd: Double? = nil
+    ) async throws -> CostHoldItem {
+        struct Payload: Encodable {
+            let hold_id: Int
+            let decision: String
+            let new_limit_usd: Double?
+        }
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/cost_holds/decide",
+            body: Payload(hold_id: holdId, decision: decision, new_limit_usd: newLimitUsd)
+        )
+        return try await execute(request, expecting: CostHoldItem.self)
+    }
+
+    public func releaseCostHold(taskId: String) async throws {
+        let holds = try await listCostHolds()
+        guard let matching = holds.first(where: {
+            $0.state == "pending" && ($0.scopeRef == taskId || $0.taskIds.contains(taskId))
+        }) else {
+            throw LooperAPIError.apiError(
+                code: "not_found",
+                message: "No pending cost hold found for task \(taskId).",
+                statusCode: 404
+            )
+        }
+        _ = try await decideCostHold(holdId: matching.holdId, decision: "continue", newLimitUsd: nil)
+    }
+
+    public func sendTestPush(deviceId: String? = nil, dryRun: Bool = false) async throws -> TestPushResponse {
+        struct Payload: Encodable {
+            let device_id: String?
+            let dry_run: Bool
+        }
+        let targetDevice = deviceId ?? profile?.deviceId
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/mobile_devices/test_push",
+            body: Payload(device_id: targetDevice, dry_run: dryRun)
+        )
+        return try await execute(request, expecting: TestPushResponse.self)
+    }
+
+    // MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
+
+    public func listProviderPool(providerId: String? = nil) async throws -> [ProviderPoolAccount] {
+        struct Payload: Encodable {
+            let provider_id: String?
+        }
+        let cleaned = providerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request: URLRequest
+        if let cleaned, !cleaned.isEmpty {
+            request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/provider_pool/list",
+                body: Payload(provider_id: cleaned)
+            )
+        } else {
+            request = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/provider_pool/list",
+                body: EmptyResult()
+            )
+        }
+        let response = try await execute(request, expecting: ProviderPoolListResponse.self)
+        return response.accounts
+    }
+
+    public func listSchedules() async throws -> [ScheduleItem] {
+        let primary = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/schedules/list",
+            body: EmptyResult()
+        )
+        do {
+            let response = try await execute(primary, expecting: SchedulesListResponse.self)
+            return response.schedules
+        } catch let error as LooperAPIError where Self.isNotFoundError(error) {
+            let adminFallback = try authenticatedRequest(
+                method: "POST",
+                path: "/api/v1/schedule_admin/list",
+                body: EmptyResult()
+            )
+            let response = try await execute(adminFallback, expecting: SchedulesListResponse.self)
+            return response.schedules
+        }
+    }
+
+    public func listWebhooks() async throws -> [WebhookEndpointItem] {
+        let request = try authenticatedRequest(
+            method: "POST",
+            path: "/api/v1/webhooks/list",
+            body: EmptyResult()
+        )
+        let response = try await execute(request, expecting: WebhooksListResponse.self)
+        return response.webhooks
+    }
+
+    private static func isNotFoundError(_ error: LooperAPIError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _):
+            return statusCode == 404
+        case .apiError(let code, _, let statusCode):
+            return statusCode == 404 || code == "not_found"
+        default:
+            return false
+        }
     }
 
     public func sendManagerMessage(

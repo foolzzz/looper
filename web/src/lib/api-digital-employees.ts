@@ -122,6 +122,67 @@ export interface ScratchpadUndoResult {
   restored_entry_ids: string[];
 }
 
+export type InboundSourceKind = "channel" | "webhook" | "github" | "schedule" | "message_stream";
+export type InboundEventDecision =
+  | "dispatched"
+  | "deduped"
+  | "self_loop_ignored"
+  | "bot_filtered"
+  | "human_takeover_paused"
+  | "unmatched";
+
+export interface InboundEventLogRecord {
+  event_id: string;
+  dedupe_key: string;
+  source_kind: InboundSourceKind;
+  source_ref: string;
+  subject_key: string;
+  author_id: string;
+  is_self_bot: boolean;
+  routed_manager_id: string | null;
+  watch_id: string | null;
+  decision: InboundEventDecision;
+  payload_summary: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface InboundDispatchResult {
+  decision: InboundEventDecision;
+  deduped: boolean;
+  event: InboundEventLogRecord;
+  routed_manager_id: string | null;
+  watch: EntityWatchRecord | null;
+  effective_capabilities: string[];
+  reason: string;
+}
+
+export type LearningTargetKind = "playbook" | "knowledge_note" | "routing_rule";
+export type LearningProposalStatus = "pending" | "approved" | "rejected" | "applied";
+export type LearningProposalDecision = "approve" | "reject";
+
+export interface LearningProposalRecord {
+  proposal_id: string;
+  manager_id: string;
+  target_kind: LearningTargetKind;
+  target_ref: string;
+  title: string;
+  rationale: string;
+  base_sha256: string;
+  proposed_diff: string;
+  proposed_content: string;
+  status: LearningProposalStatus;
+  reviewer_note: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface LearningProposalDecideResult {
+  proposal: LearningProposalRecord;
+  applied_playbook: DigitalEmployeePlaybook | null;
+  ready_for_vault_apply: boolean;
+  verified_base_sha256: string;
+}
+
 function isPending(result: unknown): result is V1PendingConfirmation {
   return (
     typeof result === "object"
@@ -384,6 +445,116 @@ export async function undoScratchpadTidy(input: {
   return unwrap(
     await callV1<ScratchpadUndoResult>(
       "/api/v1/digital_employees/scratchpad_undo",
+      input,
+    ),
+  );
+}
+
+export async function listInboundEvents(
+  managerId: string,
+  signal?: AbortSignal,
+  filters?: { source_kind?: InboundSourceKind; decision?: InboundEventDecision; limit?: number },
+): Promise<InboundEventLogRecord[]> {
+  const res = unwrap(
+    await callV1<{ events: InboundEventLogRecord[] }>(
+      "/api/v1/inbound_bus/events_list",
+      { manager_id: managerId, ...filters },
+      { signal },
+    ),
+  );
+  return res.events;
+}
+
+export async function ingestInboundEvent(input: {
+  source_kind: InboundSourceKind;
+  dedupe_key: string;
+  source_ref?: string;
+  subject_key?: string;
+  author_id?: string;
+  is_bot?: boolean;
+  is_human_takeover_signal?: boolean;
+  routed_manager_id?: string | null;
+  entity_kind?: string;
+  entity_ref?: string;
+  fingerprint?: string;
+  title?: string;
+  body?: string;
+  payload_summary?: Record<string, unknown>;
+  manager_capabilities?: string[];
+  source_capability_ceiling?: string[];
+  bot_identities?: string[];
+}): Promise<InboundDispatchResult> {
+  return unwrap(
+    await callV1<InboundDispatchResult>(
+      "/api/v1/inbound_bus/ingest",
+      input,
+    ),
+  );
+}
+
+export async function ingestGitHubEvent(input: {
+  event_type: string;
+  payload: Record<string, unknown>;
+  delivery_id?: string;
+  signature_header?: string;
+  webhook_secret?: string;
+  raw_body?: string;
+  fingerprint_scope?: string;
+  routed_manager_id?: string | null;
+  manager_capabilities?: string[];
+  source_capability_ceiling?: string[];
+  bot_identities?: string[];
+}): Promise<InboundDispatchResult> {
+  return unwrap(
+    await callV1<InboundDispatchResult>(
+      "/api/v1/inbound_bus/github_ingest",
+      input,
+    ),
+  );
+}
+
+export async function listLearningProposals(
+  managerId: string,
+  signal?: AbortSignal,
+  filters?: { target_kind?: LearningTargetKind; status?: LearningProposalStatus; limit?: number },
+): Promise<LearningProposalRecord[]> {
+  const res = unwrap(
+    await callV1<{ proposals: LearningProposalRecord[] }>(
+      "/api/v1/learning_proposals/list",
+      { manager_id: managerId, ...filters },
+      { signal },
+    ),
+  );
+  return res.proposals;
+}
+
+export async function createLearningProposal(input: {
+  manager_id: string;
+  target_kind: LearningTargetKind;
+  target_ref: string;
+  title: string;
+  rationale?: string;
+  current_content?: string;
+  proposed_content: string;
+}): Promise<LearningProposalRecord> {
+  const res = unwrap(
+    await callV1<{ proposal: LearningProposalRecord }>(
+      "/api/v1/learning_proposals/create",
+      input,
+    ),
+  );
+  return res.proposal;
+}
+
+export async function decideLearningProposal(input: {
+  proposal_id: string;
+  decision: LearningProposalDecision;
+  reviewer_note?: string;
+  current_content?: string;
+}): Promise<LearningProposalDecideResult> {
+  return unwrap(
+    await callV1<LearningProposalDecideResult>(
+      "/api/v1/learning_proposals/decide",
       input,
     ),
   );

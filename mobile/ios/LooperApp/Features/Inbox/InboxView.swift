@@ -16,6 +16,13 @@ struct InboxView: View {
         return nil
     }
 
+    private var hasAnyInboxItems: Bool {
+        if let snapshot = store.snapshot, snapshot.totalInboxCount > 0 {
+            return true
+        }
+        return !store.pendingDesktopApprovals.isEmpty || !store.pendingCostHolds.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -23,7 +30,7 @@ struct InboxView: View {
                     UnpairedPromptView {
                         store.selectedTab = .servers
                     }
-                } else if let snapshot = store.snapshot, snapshot.totalInboxCount > 0 {
+                } else if hasAnyInboxItems {
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 14) {
@@ -36,7 +43,10 @@ struct InboxView: View {
                                             .foregroundStyle(LooperTheme.danger)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                         Button("Retry") {
-                                            Task { await store.refreshBootstrap() }
+                                            Task {
+                                                await store.refreshBootstrap()
+                                                await store.refreshInboxExtras()
+                                            }
                                         }
                                         .font(.caption.weight(.semibold))
                                         .buttonStyle(.bordered)
@@ -46,7 +56,28 @@ struct InboxView: View {
                                     .background(LooperTheme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                                 }
 
-                                if !snapshot.pendingGates.isEmpty {
+                                if !store.pendingDesktopApprovals.isEmpty {
+                                    sectionHeader("Desktop Approvals (Mode C)", count: store.pendingDesktopApprovals.count)
+                                    ForEach(store.pendingDesktopApprovals) { item in
+                                        DesktopApprovalCard(
+                                            item: item,
+                                            isReadOnly: store.activeServer?.scope.allowsWrites == false,
+                                            isHighlighted: store.highlightedDesktopApprovalId == item.id,
+                                            onApproveOnce: {
+                                                Task { await store.approveDesktopApproval(item, scope: .once) }
+                                            },
+                                            onApproveSession: {
+                                                Task { await store.approveDesktopApproval(item, scope: .session) }
+                                            },
+                                            onDeny: {
+                                                Task { await store.denyDesktopApproval(item) }
+                                            }
+                                        )
+                                        .id("desktop-\(item.id)")
+                                    }
+                                }
+
+                                if let snapshot = store.snapshot, !snapshot.pendingGates.isEmpty {
                                     sectionHeader("User Gates", count: snapshot.pendingGates.count)
                                     ForEach(snapshot.pendingGates) { gate in
                                         GateApprovalCard(
@@ -68,7 +99,7 @@ struct InboxView: View {
                                     }
                                 }
 
-                                if !snapshot.pendingClientRequests.isEmpty {
+                                if let snapshot = store.snapshot, !snapshot.pendingClientRequests.isEmpty {
                                     sectionHeader("Client Confirmations", count: snapshot.pendingClientRequests.count)
                                     ForEach(snapshot.pendingClientRequests) { request in
                                         ClientConfirmCard(
@@ -86,13 +117,35 @@ struct InboxView: View {
                                     }
                                 }
 
-                                if !snapshot.costHoldTasks.isEmpty {
+                                if !store.pendingCostHolds.isEmpty {
+                                    sectionHeader("Cost Holds", count: store.pendingCostHolds.count)
+                                    ForEach(store.pendingCostHolds) { hold in
+                                        PendingCostHoldCard(
+                                            hold: hold,
+                                            isReadOnly: store.activeServer?.scope.allowsWrites == false,
+                                            onContinue: {
+                                                Task { await store.decideCostHold(hold, decision: "continue") }
+                                            },
+                                            onStop: {
+                                                Task { await store.decideCostHold(hold, decision: "stop") }
+                                            }
+                                        )
+                                        .id("costhold-\(hold.holdId)")
+                                    }
+                                } else if let snapshot = store.snapshot, !snapshot.costHoldTasks.isEmpty {
                                     sectionHeader("Cost Holds", count: snapshot.costHoldTasks.count)
                                     ForEach(snapshot.costHoldTasks) { task in
-                                        CostHoldCard(task: task) {
-                                            store.highlightedTaskId = task.taskId
-                                            store.selectedTab = .workbench
-                                        }
+                                        CostHoldCard(
+                                            task: task,
+                                            isReadOnly: store.activeServer?.scope.allowsWrites == false,
+                                            onRelease: {
+                                                Task { await store.releaseCostHold(taskId: task.taskId) }
+                                            },
+                                            onInspect: {
+                                                store.highlightedTaskId = task.taskId
+                                                store.selectedTab = .workbench
+                                            }
+                                        )
                                         .id("hold-\(task.taskId)")
                                     }
                                 }
@@ -102,6 +155,7 @@ struct InboxView: View {
                         .background(LooperTheme.groupedBackground)
                         .refreshable {
                             await store.refreshBootstrap()
+                            await store.refreshInboxExtras()
                         }
                         .onChange(of: store.highlightedGateId) { _, gateId in
                             if let gateId {
@@ -111,6 +165,11 @@ struct InboxView: View {
                         .onChange(of: store.highlightedClientRequestId) { _, requestId in
                             if let requestId {
                                 withAnimation { proxy.scrollTo("cr-\(requestId)", anchor: .top) }
+                            }
+                        }
+                        .onChange(of: store.highlightedDesktopApprovalId) { _, desktopId in
+                            if let desktopId {
+                                withAnimation { proxy.scrollTo("desktop-\(desktopId)", anchor: .top) }
                             }
                         }
                     }
@@ -179,10 +238,16 @@ struct InboxView: View {
                 }
             }
             .navigationTitle("Needs You")
+            .task(id: store.activeServerId) {
+                await store.refreshInboxExtras()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await store.refreshBootstrap() }
+                        Task {
+                            await store.refreshBootstrap()
+                            await store.refreshInboxExtras()
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -384,8 +449,151 @@ private struct ClientConfirmCard: View {
     }
 }
 
+private struct DesktopApprovalCard: View {
+    let item: DesktopApprovalItem
+    let isReadOnly: Bool
+    let isHighlighted: Bool
+    let onApproveOnce: () -> Void
+    let onApproveSession: () -> Void
+    let onDeny: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.bundleId)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(item.title)
+                        .font(.headline)
+                }
+                Spacer()
+                StatusPill(item.kind == "grant" ? "Desktop Grant" : "Desktop Action", color: LooperTheme.info)
+            }
+
+            if !item.detail.isEmpty {
+                Text(item.detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+            }
+
+            if item.requiresForeground || item.isSecure {
+                HStack(spacing: 8) {
+                    if item.requiresForeground {
+                        Label("Foreground Required", systemImage: "macwindow")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(LooperTheme.warning)
+                    }
+                    if item.isSecure {
+                        Label("Secure Field", systemImage: "lock.shield")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(LooperTheme.danger)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    LooperHaptics.success()
+                    if item.kind == "grant" {
+                        onApproveSession()
+                    } else {
+                        onApproveOnce()
+                    }
+                } label: {
+                    Label(
+                        item.kind == "grant" ? "Approve Session" : "Approve Once",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LooperTheme.success)
+                .disabled(isReadOnly)
+
+                Button(role: .destructive) {
+                    LooperHaptics.warning()
+                    onDeny()
+                } label: {
+                    Label("Deny", systemImage: "xmark.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isReadOnly)
+            }
+        }
+        .padding(16)
+        .background(LooperTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(isHighlighted ? LooperTheme.accent : LooperTheme.separator.opacity(0.3), lineWidth: isHighlighted ? 2 : 0.5)
+        )
+    }
+}
+
+private struct PendingCostHoldCard: View {
+    let hold: CostHoldItem
+    let isReadOnly: Bool
+    let onContinue: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(hold.scope.capitalized) · \(hold.scopeRef)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Text("Cost Hold #\(hold.holdId)")
+                        .font(.headline)
+                }
+                Spacer()
+                StatusPill("Cost Hold", color: LooperTheme.danger)
+            }
+
+            if let spent = hold.spentUsd, let limit = hold.limitUsd {
+                Text(String(format: "Spent $%.2f / Limit $%.2f (%@)", spent, limit, hold.reason))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Reason: \(hold.reason)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    LooperHaptics.success()
+                    onContinue()
+                } label: {
+                    Label("继续放行", systemImage: "play.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LooperTheme.success)
+                .disabled(isReadOnly)
+
+                Button(role: .destructive) {
+                    LooperHaptics.warning()
+                    onStop()
+                } label: {
+                    Label("停止", systemImage: "stop.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isReadOnly)
+            }
+        }
+        .padding(16)
+        .background(LooperTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
 private struct CostHoldCard: View {
     let task: TaskSummary
+    let isReadOnly: Bool
+    let onRelease: () -> Void
     let onInspect: () -> Void
 
     var body: some View {
@@ -398,21 +606,106 @@ private struct CostHoldCard: View {
             }
 
             if let cost = task.costUsd {
-                Text(String(format: "Current spend: $%.2f. Open task detail to review budget or resume.", cost))
+                Text(String(format: "Current spend: $%.2f. Release hold or inspect task details.", cost))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
-            Button {
-                LooperHaptics.impactLight()
-                onInspect()
-            } label: {
-                Label("Inspect Task", systemImage: "arrow.right.circle.fill")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 10) {
+                Button {
+                    LooperHaptics.success()
+                    onRelease()
+                } label: {
+                    Label("继续放行", systemImage: "play.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LooperTheme.success)
+                .disabled(isReadOnly)
+
+                Button {
+                    LooperHaptics.impactLight()
+                    onInspect()
+                } label: {
+                    Label("查看任务", systemImage: "arrow.right.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
         }
         .padding(16)
         .background(LooperTheme.cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+/// Unified modal confirmation sheet presented whenever any `/api/v1/*` action returns HTTP `202 needs_confirmation`.
+struct ConfirmationChallengeSheet: View {
+    let challenge: ConfirmationChallenge
+    @Bindable var store: LooperStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var isConfirming: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundStyle(LooperTheme.warning)
+                    .padding(.top, 12)
+
+                Text(challenge.actionTitle ?? "需要操作者二次确认")
+                    .font(.title3.weight(.semibold))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(challenge.impact.isEmpty ? "请确认是否执行此高影响操作。" : challenge.impact)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Text("Confirmation ID: \(challenge.confirmationId)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                Spacer()
+
+                HStack(spacing: 12) {
+                    Button("取消", role: .cancel) {
+                        store.dismissPendingConfirmation()
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+                    .disabled(isConfirming)
+
+                    Button {
+                        isConfirming = true
+                        LooperHaptics.success()
+                        Task {
+                            await store.confirmPendingAction()
+                            isConfirming = false
+                            dismiss()
+                        }
+                    } label: {
+                        Group {
+                            if isConfirming {
+                                ProgressView()
+                            } else {
+                                Label("确认执行", systemImage: "checkmark.circle.fill")
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LooperTheme.warning)
+                    .disabled(isConfirming)
+                }
+            }
+            .padding(20)
+            .navigationTitle("操作确认 (202)")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium])
     }
 }

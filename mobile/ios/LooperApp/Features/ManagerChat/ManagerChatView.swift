@@ -15,7 +15,11 @@ struct ManagerChatView: View {
     @State private var stagedAttachments: [ChatAttachmentUpload] = []
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var isShowingFileImporter: Bool = false
+    @State private var isShowingSessionSwitcher: Bool = false
+    @State private var isSteerModeActive: Bool = false
+    @State private var forkStatusNotice: String?
     @State private var attachmentError: String?
+    @State private var dictationController = VoiceDictationController()
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
@@ -48,6 +52,26 @@ struct ManagerChatView: View {
                         .padding(.vertical, 8)
                         .background(LooperTheme.danger.opacity(0.1))
                     }
+                    if let forkStatusNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .foregroundStyle(LooperTheme.accent)
+                            Text(forkStatusNotice)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                self.forkStatusNotice = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(LooperTheme.accent.opacity(0.1))
+                    }
                     chatTranscript
                     composerBar
                 }
@@ -58,29 +82,62 @@ struct ManagerChatView: View {
             .task(id: "\(store.activeServerId?.uuidString ?? "none"):\(store.chatSessionId)") {
                 await store.loadChatHistoryIfNeeded()
             }
+            .onAppear {
+                consumePendingSharedDraft()
+            }
+            .onChange(of: store.pendingSharedDraft) { _, _ in
+                consumePendingSharedDraft()
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if store.activeServer != nil {
+                        Button {
+                            LooperHaptics.impactLight()
+                            isShowingSessionSwitcher = true
+                            Task { await store.loadManagersAndSessions() }
+                        } label: {
+                            Image(systemName: "line.3.horizontal")
+                        }
+                        .accessibilityLabel("Switch Manager or Session")
+                    }
+                }
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Text(store.activeServer?.name ?? "Looper")
                             .font(.headline)
-                    if let snapshot = store.snapshot {
-                        HStack(spacing: 4) {
-                            Text("Manager · \(snapshot.routingMode.capitalized) (\(snapshot.managersCount))")
+                        if let snapshot = store.snapshot {
+                            HStack(spacing: 4) {
+                                Text("\(store.activeManagerName) · \(store.activeSessionTitle)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("· \(store.activeTransportLabel)")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(transportSubtitleColor)
+                            }
+                        } else if store.activeServer != nil {
+                            Text(connectionSubtitle)
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("· \(store.activeTransportLabel)")
-                                .font(.caption2.weight(.medium))
                                 .foregroundStyle(transportSubtitleColor)
                         }
-                    } else if store.activeServer != nil {
-                        Text(connectionSubtitle)
-                            .font(.caption2)
-                            .foregroundStyle(transportSubtitleColor)
-                    }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if !store.messages.isEmpty {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if store.activeServer != nil && !store.messages.isEmpty {
+                        Button {
+                            LooperHaptics.impactLight()
+                            Task {
+                                if let forked = await store.forkCurrentSession() {
+                                    LooperHaptics.success()
+                                    forkStatusNotice = "已分叉为新会话「\(forked.title)」(\(forked.copiedCount) 条消息)"
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.triangle.branch")
+                        }
+                        .disabled(store.activeServer?.scope.allowsWrites == false)
+                        .accessibilityLabel("Fork session")
+
                         Button {
                             LooperHaptics.impactLight()
                             store.startNewConversation()
@@ -90,6 +147,9 @@ struct ManagerChatView: View {
                         .accessibilityLabel("New conversation")
                     }
                 }
+            }
+            .sheet(isPresented: $isShowingSessionSwitcher) {
+                ManagerSessionSwitcherSheet(store: store)
             }
             .fileImporter(
                 isPresented: $isShowingFileImporter,
@@ -169,6 +229,7 @@ struct ManagerChatView: View {
             }
             .onChange(of: store.isSendingMessage) { wasSending, isNowSending in
                 if wasSending && !isNowSending {
+                    isSteerModeActive = false
                     LooperHaptics.success()
                 }
             }
@@ -213,6 +274,42 @@ struct ManagerChatView: View {
                     .padding(.horizontal, 16)
             }
 
+            VoiceDictationStatusStrip(controller: dictationController)
+
+            if store.isSendingMessage && store.activeServer?.scope.allowsWrites == true {
+                HStack(spacing: 8) {
+                    Button {
+                        LooperHaptics.impactLight()
+                        isSteerModeActive.toggle()
+                        if isSteerModeActive {
+                            isComposerFocused = true
+                        }
+                    } label: {
+                        Label(
+                            isSteerModeActive ? "Steer (中段纠偏) · 开启" : "Steer (中段纠偏)",
+                            systemImage: isSteerModeActive ? "bolt.circle.fill" : "bolt.circle"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSteerModeActive ? .white : LooperTheme.warning)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSteerModeActive ? LooperTheme.warning : LooperTheme.warning.opacity(0.14),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Toggle mid-turn steer")
+
+                    Text(isSteerModeActive ? "发送后将立即注入当前推理轮次" : "开启后可在流式输出中途发送纠偏指令")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+            }
+
             HStack(alignment: .bottom, spacing: 10) {
                 Menu {
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
@@ -230,7 +327,11 @@ struct ManagerChatView: View {
                 }
                 .disabled(store.isSendingMessage || store.activeServer?.scope.allowsWrites == false)
 
-                TextField("Ask Looper...", text: $draftText, axis: .vertical)
+                TextField(
+                    isSteerModeActive ? "输入中段纠偏指令..." : "Ask Looper...",
+                    text: $draftText,
+                    axis: .vertical
+                )
                     .lineLimit(1 ... 6)
                     .textFieldStyle(.plain)
                     .padding(.horizontal, 12)
@@ -238,7 +339,24 @@ struct ManagerChatView: View {
                     .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .focused($isComposerFocused)
 
+                VoiceDictationPill(
+                    controller: dictationController,
+                    text: $draftText,
+                    isDisabled: store.activeServer?.scope.allowsWrites == false
+                )
+
                 if store.isSendingMessage {
+                    if isSteerModeActive && canSend {
+                        Button {
+                            sendSteerDraft()
+                        } label: {
+                            Image(systemName: "bolt.circle.fill")
+                                .font(.title2)
+                                .foregroundStyle(LooperTheme.warning)
+                        }
+                        .accessibilityLabel("Send steer message")
+                    }
+
                     Button {
                         LooperHaptics.impactMedium()
                         Task { await store.stopCurrentTurn() }
@@ -275,6 +393,7 @@ struct ManagerChatView: View {
     }
 
     private func sendDraft() {
+        dictationController.stopRecording()
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let attachments = stagedAttachments
@@ -285,6 +404,32 @@ struct ManagerChatView: View {
         Task {
             await store.sendMessage(text: text, attachments: attachments)
         }
+    }
+
+    private func sendSteerDraft() {
+        dictationController.stopRecording()
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draftText = ""
+        isComposerFocused = false
+        LooperHaptics.impactMedium()
+        Task {
+            await store.steerCurrentTurn(text: text)
+        }
+    }
+
+    private func consumePendingSharedDraft() {
+        guard let shared = store.pendingSharedDraft?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !shared.isEmpty else {
+            return
+        }
+        if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            draftText = shared
+        } else {
+            draftText += "\n\(shared)"
+        }
+        store.pendingSharedDraft = nil
+        isComposerFocused = true
     }
 
     private func loadPhotoAttachment(_ item: PhotosPickerItem) async {
@@ -592,5 +737,189 @@ struct UnpairedPromptView: View {
             Button("Pair a Server", action: onPairTapped)
                 .buttonStyle(.borderedProminent)
         }
+    }
+}
+
+/// Manager & Session Switcher sheet supporting switching Managers, creating/renaming/archiving sessions, and forking.
+private struct ManagerSessionSwitcherSheet: View {
+    @Bindable var store: LooperStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var newSessionName: String = ""
+    @State private var renamingSession: ManagerSessionInfo?
+    @State private var renameDraft: String = ""
+    @State private var isCreating: Bool = false
+
+    private var isReadOnly: Bool {
+        store.activeServer?.scope.allowsWrites == false
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Managers") {
+                    if store.managers.isEmpty {
+                        HStack {
+                            Label("Default Manager", systemImage: "sparkles")
+                            Spacer()
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(LooperTheme.accent)
+                        }
+                    } else {
+                        ForEach(store.managers) { manager in
+                            Button {
+                                LooperHaptics.impactLight()
+                                Task {
+                                    await store.selectManager(manager.id)
+                                    dismiss()
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(manager.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if manager.state?.busy == true {
+                                                StatusPill("busy", color: LooperTheme.warning)
+                                            }
+                                        }
+                                        if !manager.description.isEmpty {
+                                            Text(manager.description)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if store.selectedManagerId == manager.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(LooperTheme.accent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Sessions") {
+                    if !isReadOnly && store.selectedManagerId == "manager" {
+                        HStack(spacing: 8) {
+                            TextField("新会话名称...", text: $newSessionName)
+                                .textFieldStyle(.plain)
+                            Button {
+                                let name = newSessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !name.isEmpty else { return }
+                                isCreating = true
+                                Task {
+                                    defer { isCreating = false }
+                                    if await store.createSession(name: name) != nil {
+                                        newSessionName = ""
+                                        LooperHaptics.success()
+                                        dismiss()
+                                    }
+                                }
+                            } label: {
+                                if isCreating {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Text("新建")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(newSessionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                        }
+                    }
+
+                    ForEach(store.managerSessions) { session in
+                        let targetId = session.sessionId ?? session.key
+                        Button {
+                            LooperHaptics.impactLight()
+                            Task {
+                                await store.selectSession(targetId)
+                                dismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(session.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(session.isArchived ? .secondary : .primary)
+                                        if session.resident {
+                                            StatusPill("live", color: LooperTheme.success)
+                                        }
+                                        if session.isArchived {
+                                            StatusPill("archived", color: .secondary)
+                                        }
+                                    }
+                                    if let cost = session.costUsd {
+                                        Text(String(format: "$%.2f · %@", cost, session.kind))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if store.chatSessionId == targetId {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(LooperTheme.accent)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if !isReadOnly, let sid = session.sessionId, !session.isArchived {
+                                Button(role: .destructive) {
+                                    Task { await store.archiveSession(sessionId: sid) }
+                                } label: {
+                                    Label("归档", systemImage: "archivebox")
+                                }
+                                Button {
+                                    renamingSession = session
+                                    renameDraft = session.name
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
+                                .tint(LooperTheme.info)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Managers & Sessions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await store.loadManagersAndSessions() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .alert(
+                "重命名会话",
+                isPresented: Binding(
+                    get: { renamingSession != nil },
+                    set: { if !$0 { renamingSession = nil } }
+                )
+            ) {
+                TextField("会话名称", text: $renameDraft)
+                Button("取消", role: .cancel) { renamingSession = nil }
+                Button("保存") {
+                    if let sid = renamingSession?.sessionId {
+                        let cleaned = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            Task { await store.renameSession(sessionId: sid, name: cleaned) }
+                        }
+                    }
+                    renamingSession = nil
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

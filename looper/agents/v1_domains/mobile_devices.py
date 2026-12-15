@@ -168,6 +168,38 @@ OPERATIONS = (
         credential_write=True,
     ),
     Operation(
+        "mobile_devices.test_push",
+        "POST",
+        "/api/v1/mobile_devices/test_push",
+        _summary(
+            "Trigger a safe test push notification (or dry-run check) to a paired mobile device or all active devices. Operator only."
+        ),
+        "Trigger a safe test push notification (or dry-run check) to a paired mobile device or all active devices. Operator only.",
+        _object(
+            {
+                "device_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "dry_run": _BOOL,
+                "title": {"type": "string", "maxLength": 80},
+                "body": {"type": "string", "maxLength": 160},
+            },
+            [],
+            closed=True,
+        ),
+        _object(
+            {
+                "dry_run": _BOOL,
+                "attempted": _INT,
+                "sent": _INT,
+                "failed": _INT,
+                "skipped": _INT,
+                "results": _array(PUSH_TEST_ITEM),
+            },
+            closed=True,
+        ),
+        risk="write",
+        operator_only=True,
+    ),
+    Operation(
         "mobile_push.status",
         "POST",
         "/api/v1/mobile_push/status",
@@ -401,7 +433,7 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             raise RequestError(STATUS[ErrorCode.INVALID], str(exc)) from None
         return _plain(result)
 
-    if op_id == "mobile_push.test":
+    if op_id in ("mobile_push.test", "mobile_devices.test_push"):
         result = await mobile_push.send_event(
             "test",
             "test",

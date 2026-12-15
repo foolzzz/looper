@@ -569,10 +569,13 @@ async def operator_decide_desktop_grant(
     runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     """Operator-only approval or rejection of a pending Mode C app grant request."""
+    from .. import mobile_push
     from ..browser.desktop import runtime as desktop_runtime
 
     runtime = desktop_runtime.get_runtime(runtime_root)
-    return await runtime.decide_grant(grant_request_id, decision)
+    result = await runtime.decide_grant(grant_request_id, decision)
+    mobile_push.schedule_dismiss(grant_request_id, event_kind="desktop_approval")
+    return result
 
 
 async def operator_confirm_desktop(
@@ -583,11 +586,14 @@ async def operator_confirm_desktop(
     runtime_root: Path | None = None,
 ) -> dict[str, Any]:
     """Operator-only approval or rejection of a pending Mode C bound action confirmation."""
+    from .. import mobile_push
     from ..browser.desktop import runtime as desktop_runtime
 
     runtime = desktop_runtime.get_runtime(runtime_root)
-    return await runtime.confirm_action(
+    result = await runtime.confirm_action(
         confirmation_id,
         decision,
         expected_binding_hash=expected_binding_hash,
     )
+    mobile_push.schedule_dismiss(confirmation_id, event_kind="desktop_approval")
+    return result

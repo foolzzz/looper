@@ -465,6 +465,15 @@ async def post_message(
         await bus.publish(MessageEnvelope.create(
             source=source, target=planner_address(task_id), message_type=MessageType.GATE_MESSAGE,
             payload={"task_id": task_id, "gate": label}))
+    from . import mobile_push
+    dismiss_id = str(gate.get("gate_id") or gate["step_id"])
+    mobile_push.schedule_dismiss(
+        dismiss_id,
+        event_kind="gate_opened",
+        collapse_id=mobile_push.collapse_id_for_event(
+            "gate_opened", dismiss_id, task_id=task_id, step_key=label
+        ),
+    )
     return {"task_id": task_id, "gate": gate_view(gate, await task_gate_chat(task)), "message": _message_view(added),
             "delivered": "queued" if has_planner else "kept"}
 

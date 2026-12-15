@@ -15,6 +15,8 @@ struct ServersView: View {
     @State private var isConfirmingDisconnect: Bool = false
     @State private var pairingError: String?
     @State private var isPairing: Bool = false
+    @State private var isSendingTestPush: Bool = false
+    @State private var isProbingDirect: Bool = false
     @State private var newEndpointURLText: String = ""
     @State private var newEndpointKindSelection: EndpointKindSelection = .auto
     @State private var newEndpointPinText: String = ""
@@ -120,6 +122,30 @@ struct ServersView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        LabeledContent("Hysteresis") {
+                            Text(store.hysteresisStatusSummary)
+                                .font(.caption)
+                                .foregroundStyle(store.activeEndpointMode == .relay ? LooperTheme.warning : LooperTheme.success)
+                        }
+                        if store.connectionState == .connected && store.activeEndpointMode == .relay {
+                            Button {
+                                isProbingDirect = true
+                                LooperHaptics.impactLight()
+                                Task {
+                                    _ = await store.probeDirectForPromotionNow()
+                                    isProbingDirect = false
+                                }
+                            } label: {
+                                HStack {
+                                    Label("立即探测直连 (Probe Direct LAN)", systemImage: "antenna.radiowaves.left.and.right")
+                                    Spacer()
+                                    if isProbingDirect {
+                                        ProgressView().controlSize(.small)
+                                    }
+                                }
+                            }
+                            .disabled(isProbingDirect)
+                        }
                         if store.isUsingPlaintextLAN {
                             Label(
                                 "Plaintext private LAN HTTP (no TLS). Recommended only on trusted home/VPN networks.",
@@ -171,6 +197,51 @@ struct ServersView: View {
                         }
                         LabeledContent("Device ID", value: active.deviceId)
                             .font(.footnote.monospaced())
+
+                        NavigationLink {
+                            OpsMonitorView(store: store)
+                        } label: {
+                            HStack {
+                                Label("Ops Monitor", systemImage: "gauge.with.dots.needle.67percent")
+                                Spacer()
+                                let poolCount = store.providerPoolAccounts.count
+                                let schedCount = store.schedules.filter(\.enabled).count
+                                let hookCount = store.webhooks.count
+                                if poolCount + schedCount + hookCount > 0 {
+                                    Text("\(poolCount) pool · \(schedCount) cron · \(hookCount) hooks")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Button {
+                            isSendingTestPush = true
+                            LooperHaptics.impactLight()
+                            Task {
+                                let res = await store.sendTestPush()
+                                isSendingTestPush = false
+                                if (res?.sent ?? 0) > 0 {
+                                    LooperHaptics.success()
+                                } else {
+                                    LooperHaptics.warning()
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label("发送测试推送", systemImage: "bell.badge.fill")
+                                Spacer()
+                                if isSendingTestPush {
+                                    ProgressView().controlSize(.small)
+                                } else if let summary = store.lastTestPushSummary {
+                                    Text(summary)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .disabled(isSendingTestPush || !active.scope.allowsWrites)
                     }
 
                     Section {

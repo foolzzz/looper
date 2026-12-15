@@ -4,13 +4,16 @@ import UserNotifications
 #if canImport(UIKit)
 import UIKit
 
-/// Bridges APNs device token registration and notification tap deep-links into `LooperStore`.
+/// Bridges APNs device token registration, Face ID-authenticated lock-screen interactive approvals,
+/// silent cross-device dismissal, and notification tap deep-links into `LooperStore`.
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate, @unchecked Sendable {
     @MainActor var onDeviceToken: ((String, Bool) -> Void)?
     @MainActor var onPushRoute: ((PushNotificationRoute) -> Void)?
 
     @MainActor private var bufferedToken: (token: String, sandbox: Bool)?
     @MainActor private var bufferedRoute: PushNotificationRoute?
+
+    nonisolated private static let tokenStoreService = "dev.looper.ios.device-tokens"
 
     func application(
         _ application: UIApplication,
@@ -75,6 +78,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // Simulator and declined permissions reach here safely without crashing.
     }
 
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let route = PushNotificationRoute.parse(userInfo: userInfo) else {
+            completionHandler(.noData)
+            return
+        }
+        if case .dismiss(let entityId) = route.destination {
+            let collapseId = route.collapseId
+            let completion = SendableBox(completionHandler)
+            Task { [weak self] in
+                await Self.clearNotificationsAndSyncBadge(
+                    entityId: entityId,
+                    collapseId: collapseId
+                )
+                await MainActor.run {
+                    self?.onPushRoute?(route)
+                    completion.value(.newData)
+                }
+            }
+            return
+        }
+        completionHandler(.noData)
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     nonisolated func userNotificationCenter(
@@ -86,18 +116,98 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let actionIdentifier = response.actionIdentifier
+        let requestIdentifier = response.notification.request.identifier
         let userInfo = response.notification.request.content.userInfo
-        guard let route = PushNotificationRoute.parse(userInfo: userInfo) else { return }
-        await MainActor.run { [weak self] in
-            guard let self else { return }
-            if let handler = self.onPushRoute {
-                handler(route)
+        let decision = InteractiveNotificationDecision.parse(
+            actionIdentifier: actionIdentifier,
+            userInfo: userInfo
+        )
+        let route = PushNotificationRoute.parse(userInfo: userInfo)
+        let completion = SendableBox(completionHandler)
+
+        if let decision {
+            let router = PushNotificationDecisionRouter(
+                profileStore: UserDefaultsServerProfileStore(),
+                tokenStore: KeychainTokenStore(service: Self.tokenStoreService)
+            )
+            let collapseId = route?.collapseId
+            Task { [weak self] in
+                let outcome = await router.execute(decision)
+                if case .executed = outcome {
+                    await Self.clearNotificationsAndSyncBadge(
+                        entityId: decision.entityId,
+                        collapseId: collapseId,
+                        extraRequestIdentifier: requestIdentifier
+                    )
+                    let dismissRoute = PushNotificationRoute.dismiss(
+                        entityId: decision.entityId,
+                        deviceId: decision.deviceId,
+                        collapseId: collapseId
+                    )
+                    await MainActor.run {
+                        self?.onPushRoute?(dismissRoute)
+                    }
+                }
+                await MainActor.run {
+                    completion.value()
+                }
+            }
+            return
+        }
+
+        guard let route else {
+            completionHandler()
+            return
+        }
+        Task { @MainActor [weak self] in
+            if let self {
+                if let handler = self.onPushRoute {
+                    handler(route)
+                } else {
+                    self.bufferedRoute = route
+                }
+            }
+            completion.value()
+        }
+    }
+
+    @MainActor
+    private static func clearNotificationsAndSyncBadge(
+        entityId: String,
+        collapseId: String?,
+        extraRequestIdentifier: String? = nil
+    ) async {
+        let center = UNUserNotificationCenter.current()
+        var ids = PushNotificationDecisionRouter.dismissCandidateIdentifiers(
+            forEntityId: entityId,
+            collapseId: collapseId
+        )
+        if let extra = extraRequestIdentifier, !extra.isEmpty, !ids.contains(extra) {
+            ids.append(extra)
+        }
+
+        let delivered = await center.deliveredNotifications()
+        var remainingCount = 0
+        for notification in delivered {
+            let reqId = notification.request.identifier
+            let parsed = PushNotificationRoute.parse(userInfo: notification.request.content.userInfo)
+            let matchesEntity = parsed?.entityId == entityId || ids.contains(reqId)
+            if matchesEntity {
+                if !ids.contains(reqId) {
+                    ids.append(reqId)
+                }
             } else {
-                self.bufferedRoute = route
+                remainingCount += 1
             }
         }
+
+        center.removeDeliveredNotifications(withIdentifiers: ids)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        try? await center.setBadgeCount(remainingCount)
     }
 
     private func requestPushAuthorizationIfNeeded(
@@ -113,21 +223,85 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     private func registerNotificationCategories(center: UNUserNotificationCenter) {
+        let approveGate = UNNotificationAction(
+            identifier: NotificationActionID.approveGate,
+            title: "Approve",
+            options: [.authenticationRequired]
+        )
+        let rejectGate = UNNotificationAction(
+            identifier: NotificationActionID.rejectGate,
+            title: "Reject",
+            options: [.authenticationRequired, .destructive]
+        )
+        let approveDesktopOnce = UNNotificationAction(
+            identifier: NotificationActionID.approveDesktopOnce,
+            title: "Approve Once",
+            options: [.authenticationRequired]
+        )
+        let denyDesktop = UNNotificationAction(
+            identifier: NotificationActionID.denyDesktop,
+            title: "Deny",
+            options: [.authenticationRequired, .destructive]
+        )
         let openAction = UNNotificationAction(
-            identifier: "LOOPER_OPEN",
+            identifier: NotificationActionID.openInLooper,
             title: "Open in Looper",
             options: [.foreground]
         )
-        let eventKinds = ["gate_opened", "client_confirm", "cost_hold", "task_completed"]
-        let categories = Set(eventKinds.map { identifier in
+
+        let categories: Set<UNNotificationCategory> = [
             UNNotificationCategory(
-                identifier: identifier,
+                identifier: NotificationCategoryID.gateDecision,
+                actions: [approveGate, rejectGate],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.gateOpenedAlias,
+                actions: [approveGate, rejectGate, openAction],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.desktopApproval,
+                actions: [approveDesktopOnce, denyDesktop],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.desktopApprovalAlias,
+                actions: [approveDesktopOnce, denyDesktop, openAction],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.clientConfirm,
                 actions: [openAction],
                 intentIdentifiers: [],
                 options: []
-            )
-        })
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.costHold,
+                actions: [openAction],
+                intentIdentifiers: [],
+                options: []
+            ),
+            UNNotificationCategory(
+                identifier: NotificationCategoryID.taskCompleted,
+                actions: [openAction],
+                intentIdentifiers: [],
+                options: []
+            ),
+        ]
         center.setNotificationCategories(categories)
+    }
+}
+
+/// Transfers non-Sendable UIKit/UserNotifications completion closures across structured concurrency boundaries.
+private final class SendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) {
+        self.value = value
     }
 }
 #endif

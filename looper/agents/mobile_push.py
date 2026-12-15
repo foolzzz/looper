@@ -55,11 +55,19 @@ DEFAULT_COOLDOWN_SECONDS = 300
 MAX_TITLE_CHARS = 80
 MAX_BODY_CHARS = 160
 
-CONFIGURABLE_EVENTS = ("gate_opened", "client_confirm", "cost_hold", "task_completed", "oncall_alert")
+CONFIGURABLE_EVENTS = (
+    "gate_opened",
+    "client_confirm",
+    "cost_hold",
+    "desktop_approval",
+    "task_completed",
+    "oncall_alert",
+)
 DEFAULT_EVENTS: dict[str, bool] = {
     "gate_opened": True,
     "client_confirm": True,
     "cost_hold": True,
+    "desktop_approval": True,
     "task_completed": True,
     "oncall_alert": True,
 }
@@ -229,6 +237,29 @@ def sign_apns_jwt(
     return token
 
 
+def collapse_id_for_event(
+    event_kind: str,
+    entity_id: str,
+    *,
+    task_id: str | None = None,
+    step_key: str | None = None,
+) -> str | None:
+    """Compute a deterministic APNs ``apns-collapse-id`` (<= 64 bytes) for collapsible notifications."""
+    if event_kind == "gate_opened":
+        if task_id and step_key:
+            raw = f"gate:{task_id}:{step_key}"
+        else:
+            raw = f"gate:{entity_id}"
+        return raw[:64]
+    if event_kind == "desktop_approval":
+        return f"desktop:{entity_id}"[:64]
+    if event_kind == "cost_hold":
+        return f"cost_hold:{entity_id}"[:64]
+    if event_kind == "client_confirm":
+        return f"client_confirm:{entity_id}"[:64]
+    return None
+
+
 def build_apns_payload(
     *,
     device_id: str,
@@ -236,6 +267,10 @@ def build_apns_payload(
     entity_id: str,
     title: str,
     body: str = "",
+    task_id: str | None = None,
+    step_key: str | None = None,
+    collapse_id: str | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct a privacy-safe APNs JSON payload with multi-Looper routing metadata."""
     safe_title = _sanitize_text(title, limit=MAX_TITLE_CHARS) or "Looper"
@@ -243,17 +278,116 @@ def build_apns_payload(
     alert: dict[str, str] = {"title": safe_title}
     if safe_body:
         alert["body"] = safe_body
+    looper_meta: dict[str, Any] = {
+        "device_id": device_id,
+        "event_kind": event_kind,
+        "entity_id": str(entity_id or "")[:128],
+    }
+    if task_id:
+        looper_meta["task_id"] = str(task_id)[:128]
+    if step_key:
+        looper_meta["step_key"] = str(step_key)[:128]
+    if collapse_id:
+        looper_meta["apns-collapse-id"] = str(collapse_id)[:64]
+    if extra:
+        for key, value in extra.items():
+            if key in looper_meta or value is None:
+                continue
+            if isinstance(value, bool):
+                looper_meta[key] = value
+            elif isinstance(value, (int, float)):
+                looper_meta[key] = value
+            else:
+                looper_meta[key] = _sanitize_text(str(value), limit=128)
     return {
         "aps": {
             "alert": alert,
             "sound": "default",
             "category": event_kind,
         },
-        "looper": {
-            "device_id": device_id,
-            "event_kind": event_kind,
-            "entity_id": str(entity_id or "")[:128],
+        "looper": looper_meta,
+    }
+
+
+def build_gate_opened_payload(
+    *,
+    device_id: str,
+    entity_id: str,
+    task_id: str,
+    step_key: str,
+    title: str,
+    body: str = "",
+    collapse_id: str | None = None,
+) -> dict[str, Any]:
+    """Construct an APNs payload for a ``gate_opened`` notification with task/step metadata and collapse id."""
+    resolved_collapse = collapse_id or collapse_id_for_event(
+        "gate_opened", entity_id, task_id=task_id, step_key=step_key
+    )
+    return build_apns_payload(
+        device_id=device_id,
+        event_kind="gate_opened",
+        entity_id=entity_id,
+        title=title,
+        body=body,
+        task_id=task_id,
+        step_key=step_key,
+        collapse_id=resolved_collapse,
+    )
+
+
+def build_desktop_approval_payload(
+    *,
+    device_id: str,
+    entity_id: str,
+    bundle_id: str,
+    action_kind: str = "action",
+    title: str | None = None,
+    body: str = "",
+    requires_foreground: bool = False,
+    collapse_id: str | None = None,
+) -> dict[str, Any]:
+    """Construct a privacy-safe APNs payload for a Mode C desktop control approval request."""
+    safe_bundle = _sanitize_text(bundle_id, limit=128) or "desktop"
+    safe_kind = _sanitize_text(action_kind, limit=32) or "action"
+    resolved_title = title or f"Desktop Approval · {safe_bundle}"
+    resolved_body = body or f"Approve {safe_kind} on {safe_bundle}"
+    resolved_collapse = collapse_id or collapse_id_for_event("desktop_approval", entity_id)
+    return build_apns_payload(
+        device_id=device_id,
+        event_kind="desktop_approval",
+        entity_id=entity_id,
+        title=resolved_title,
+        body=resolved_body,
+        collapse_id=resolved_collapse,
+        extra={
+            "bundle_id": safe_bundle,
+            "action_kind": safe_kind,
+            "requires_foreground": bool(requires_foreground),
         },
+    )
+
+
+def build_silent_dismiss_payload(
+    *,
+    device_id: str,
+    dismiss_entity_id: str,
+    event_kind: str = "gate_opened",
+    collapse_id: str | None = None,
+) -> dict[str, Any]:
+    """Construct a silent background APNs payload to dismiss a resolved Gate/Approval across paired devices."""
+    looper_meta: dict[str, Any] = {
+        "device_id": device_id,
+        "event_kind": "dismiss",
+        "dismiss_entity_id": str(dismiss_entity_id or "")[:128],
+        "source_event_kind": _sanitize_text(event_kind, limit=64) or "gate_opened",
+    }
+    if collapse_id:
+        looper_meta["apns-collapse-id"] = str(collapse_id)[:64]
+    return {
+        "aps": {
+            "content-available": 1,
+        },
+        "looper": looper_meta,
     }
 
 
@@ -440,6 +574,10 @@ async def send_event(
     *,
     title: str,
     body: str = "",
+    task_id: str | None = None,
+    step_key: str | None = None,
+    collapse_id: str | None = None,
+    extra: Mapping[str, Any] | None = None,
     device_id: str | None = None,
     dry_run: bool = False,
     runtime_root: Path | None = None,
@@ -559,12 +697,19 @@ async def send_event(
 
             push_token = device["push_token"]
             url = _apns_endpoint(device["push_provider"], cfg["environment"], push_token)
+            effective_collapse = collapse_id or collapse_id_for_event(
+                event_kind, entity_id, task_id=task_id, step_key=step_key
+            )
             payload = build_apns_payload(
                 device_id=dev_id,
                 event_kind=event_kind,
                 entity_id=entity_id,
                 title=title,
                 body=body,
+                task_id=task_id,
+                step_key=step_key,
+                collapse_id=collapse_id,
+                extra=extra,
             )
             req_headers = {
                 "authorization": f"bearer {jwt_token}",
@@ -572,6 +717,8 @@ async def send_event(
                 "apns-push-type": "alert",
                 "apns-priority": "10",
             }
+            if effective_collapse:
+                req_headers["apns-collapse-id"] = effective_collapse
             try:
                 resp = await client.post(url, json=payload, headers=req_headers)
                 if resp.status_code == 200:
@@ -628,12 +775,120 @@ async def send_event(
     }
 
 
+async def send_silent_dismiss(
+    dismiss_entity_id: str,
+    *,
+    event_kind: str = "gate_opened",
+    collapse_id: str | None = None,
+    exclude_device_id: str | None = None,
+    runtime_root: Path | None = None,
+    pool: Any = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Emit a silent background APNs push (`content-available: 1`) to dismiss a resolved entity across devices."""
+    cfg = await load_config(pool=pool)
+    if not cfg["enabled"]:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": 0, "results": []}
+
+    targets = await db_mobile_devices.list_push_targets(pool=pool)
+    if exclude_device_id:
+        targets = [d for d in targets if d["device_id"] != exclude_device_id]
+    if not targets:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": 0, "results": []}
+
+    root = runtime_root or _runtime_root
+    if not (cfg["team_id"] and cfg["key_id"] and cfg["bundle_id"] and cfg["p8_key_path"]) or root is None:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": 0, "skipped": len(targets), "results": []}
+
+    try:
+        p8_pem, _ = await validate_p8_key(cfg["p8_key_path"], root)
+        jwt_token = sign_apns_jwt(
+            team_id=cfg["team_id"],
+            key_id=cfg["key_id"],
+            p8_pem=p8_pem,
+            clock=clock,
+        )
+    except PushConfigError:
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": len(targets), "skipped": 0, "results": []}
+
+    if transport is None and not h2_available():
+        return {"dry_run": False, "attempted": 0, "sent": 0, "failed": len(targets), "skipped": 0, "results": []}
+
+    client_kwargs: dict[str, Any] = {"timeout": 10.0}
+    if transport is not None:
+        client_kwargs["transport"] = transport
+    else:
+        client_kwargs["http2"] = True
+
+    effective_collapse = collapse_id or collapse_id_for_event(event_kind, dismiss_entity_id)
+    outcomes_list: list[DeliveryOutcome] = []
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        for device in targets:
+            dev_id = device["device_id"]
+            url = _apns_endpoint(device["push_provider"], cfg["environment"], device["push_token"])
+            payload = build_silent_dismiss_payload(
+                device_id=dev_id,
+                dismiss_entity_id=dismiss_entity_id,
+                event_kind=event_kind,
+                collapse_id=effective_collapse,
+            )
+            req_headers = {
+                "authorization": f"bearer {jwt_token}",
+                "apns-topic": cfg["bundle_id"],
+                "apns-push-type": "background",
+                "apns-priority": "5",
+            }
+            if effective_collapse:
+                req_headers["apns-collapse-id"] = effective_collapse
+            try:
+                resp = await client.post(url, json=payload, headers=req_headers)
+                if resp.status_code == 200:
+                    outcomes_list.append(DeliveryOutcome(dev_id, "sent", apns_status=200))
+                else:
+                    apns_reason = ""
+                    try:
+                        body_json = resp.json()
+                        if isinstance(body_json, Mapping):
+                            apns_reason = str(body_json.get("reason") or "")
+                    except ValueError:
+                        pass
+                    error_code = f"apns_{resp.status_code}" + (f"_{apns_reason}" if apns_reason else "")
+                    token_cleared = False
+                    if resp.status_code == 410 or (resp.status_code == 400 and apns_reason == "BadDeviceToken"):
+                        token_cleared = await db_mobile_devices.clear_push_token(dev_id, pool=pool)
+                    outcomes_list.append(
+                        DeliveryOutcome(
+                            dev_id,
+                            "failed",
+                            apns_status=resp.status_code,
+                            error_code=error_code,
+                            token_cleared=token_cleared,
+                        )
+                    )
+            except Exception as exc:
+                outcomes_list.append(DeliveryOutcome(dev_id, "failed", error_code=type(exc).__name__))
+
+    return {
+        "dry_run": False,
+        "attempted": len(outcomes_list),
+        "sent": sum(1 for item in outcomes_list if item.status == "sent"),
+        "failed": sum(1 for item in outcomes_list if item.status == "failed"),
+        "skipped": sum(1 for item in outcomes_list if item.status == "skipped"),
+        "results": [item.to_dict() for item in outcomes_list],
+    }
+
+
 def schedule_notify(
     event_kind: str,
     entity_id: str,
     *,
     title: str,
     body: str = "",
+    task_id: str | None = None,
+    step_key: str | None = None,
+    collapse_id: str | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> None:
     """Best-effort, non-blocking background hook for runtime events. Never raises."""
     if _runtime_root is None:
@@ -645,10 +900,52 @@ def schedule_notify(
 
     async def _run() -> None:
         try:
-            await send_event(event_kind, entity_id, title=title, body=body, runtime_root=_runtime_root)
+            await send_event(
+                event_kind,
+                entity_id,
+                title=title,
+                body=body,
+                task_id=task_id,
+                step_key=step_key,
+                collapse_id=collapse_id,
+                extra=extra,
+                runtime_root=_runtime_root,
+            )
         except Exception:
             logger.debug("mobile push hook ignored error for %s/%s", event_kind, entity_id, exc_info=True)
 
     task = loop.create_task(_run(), name=f"mobile-push-{event_kind}")
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+def schedule_dismiss(
+    dismiss_entity_id: str,
+    *,
+    event_kind: str = "gate_opened",
+    collapse_id: str | None = None,
+    exclude_device_id: str | None = None,
+) -> None:
+    """Best-effort, non-blocking silent dismissal broadcast when a Gate/Approval resolves."""
+    if _runtime_root is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run() -> None:
+        try:
+            await send_silent_dismiss(
+                dismiss_entity_id,
+                event_kind=event_kind,
+                collapse_id=collapse_id,
+                exclude_device_id=exclude_device_id,
+                runtime_root=_runtime_root,
+            )
+        except Exception:
+            logger.debug("mobile silent dismiss ignored error for %s/%s", event_kind, dismiss_entity_id, exc_info=True)
+
+    task = loop.create_task(_run(), name=f"mobile-push-dismiss-{event_kind}")
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
