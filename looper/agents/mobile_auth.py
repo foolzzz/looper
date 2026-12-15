@@ -63,6 +63,9 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "provider_pool.remove",
     "provider_pool.poll_usage",
     "provider_pool.clear_cooldown",
+    "workspace_env.update_project",
+    "workspace_env.provision_test",
+    "workspace_env.reap_instance",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

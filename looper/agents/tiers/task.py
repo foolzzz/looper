@@ -722,8 +722,9 @@ class TaskRouter:
         async def note(kind: str, text: str) -> None:
             await db_activity.insert_activity(task_id=task.task_id, worker="planner", kind=kind, category=db_activity.ActivityCategory.PROGRESS, summary=text[:500])
 
-        row = {"id": task.task_id, "work_dir": task.work_dir, "workspace_dir": task.workspace_dir,
-               "workspace_mode": task.workspace_mode, "workspace_base": task.workspace_base}
+        row = {"id": task.task_id, "project_id": (project or {}).get("id") or "", "work_dir": task.work_dir,
+               "workspace_dir": task.workspace_dir, "workspace_mode": task.workspace_mode,
+               "workspace_base": task.workspace_base}
         return await task_workspaces.prepare(row, runtime_root=self._runtime_root,
                                              links=ProjectExecution.from_row(project).link_paths, note=note)
 

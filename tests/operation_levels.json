@@ -565,5 +565,10 @@
  "provider_pool.update": "inside",
  "provider_pool.remove": "inside",
  "provider_pool.poll_usage": "inside",
- "provider_pool.clear_cooldown": "inside"
+ "provider_pool.clear_cooldown": "inside",
+ "workspace_env.get_project": "inside",
+ "workspace_env.update_project": "inside",
+ "workspace_env.list_instances": "inside",
+ "workspace_env.provision_test": "machine",
+ "workspace_env.reap_instance": "machine"
 }
