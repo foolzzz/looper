@@ -301,6 +301,30 @@ export async function getSessionPoolAccount(
   return result;
 }
 
+export async function bindProfilePoolAccount(
+  profileId: string,
+  accountId: string | null,
+): Promise<{ profile_id: string; account_id: string | null }> {
+  const result = await callV1<{ profile_id: string; account_id: string | null }>(
+    "/api/v1/provider_pool/bind_profile_account",
+    { profile_id: profileId, account_id: accountId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchProfilePoolBindings(
+  signal?: AbortSignal,
+): Promise<Record<string, string>> {
+  const result = await callV1<{ bindings: Record<string, string> }>(
+    "/api/v1/provider_pool/profile_bindings",
+    {},
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.bindings ?? {};
+}
+
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */
 export const READY_STATUS = "init";
 export const READY_LABEL = "Ready — not started";
