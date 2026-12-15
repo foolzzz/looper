@@ -1,0 +1,358 @@
+name: iOS Tests
+
+# Path-scoped 2-tier Hybrid iOS CI:
+# - Triggers only when mobile/ios/** or this workflow changes (plus manual workflow_dispatch),
+#   consuming zero macOS minutes on backend, web, or desktop pull requests.
+# - Routes trusted same-repo runs to the local Mac self-hosted runner (`mac-looper`) when online
+#   and idle, with automatic fallback to GitHub Hosted macOS (`macos-15-intel` for LooperKit
+#   Swift 6 package tests, `macos-15` for unsigned LooperApp Release archive verification).
+on:
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - ".github/workflows/ios-tests.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Where iOS jobs run: auto (mac-looper when online and idle, else hosted macOS), hosted, or mac-looper"
+        type: choice
+        options: [auto, hosted, mac-looper]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-tests-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runner }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  route:
+    name: Pick iOS runner and scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      kit_runner: ${{ steps.route.outputs.kit_runner }}
+      app_runner: ${{ steps.route.outputs.app_runner }}
+      app_changed: ${{ steps.route.outputs.app_changed }}
+      reason: ${{ steps.route.outputs.reason }}
+    steps:
+      - name: Checkout repository for path diff
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Collect changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          : > "$RUNNER_TEMP/ios-changed-paths.txt"
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
+            # Disable rename detection so moving app/workflow files still runs app archive verification.
+            git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ios-changed-paths.txt"
+          fi
+
+      - name: Decide iOS runners and scope
+        id: route
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          REQUESTED_RUNNER: ${{ inputs.runner }}
+          ACTOR: ${{ github.actor }}
+          OWN_RUN_ID: ${{ github.run_id }}
+          MAC_RUNNER_ONLINE: ${{ vars.MAC_RUNNER_ONLINE }}
+          MAC_RUNNER_CAP: ${{ vars.MAC_RUNNER_CAP }}
+          MAC_HOSTED_FALLBACK: ${{ vars.MAC_HOSTED_FALLBACK }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CHANGED_PATHS_FILE: ${{ runner.temp }}/ios-changed-paths.txt
+        run: |
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import datetime as dt
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+          from pathlib import Path
+
+          MAC_RUNNER = "mac-looper"
+          DEFAULT_KIT_HOSTED = "macos-15-intel"
+          DEFAULT_APP_HOSTED = "macos-15"
+          UNHEALTHY_WAIT_MIN = 2.0
+          MAX_RUNS = 40
+          HOSTED_MACOS_RE = re.compile(r"^macos-[A-Za-z0-9._-]+$")
+          APP_PATH_PREFIXES = (
+              "mobile/ios/LooperApp/",
+              "mobile/ios/LooperShareExtension/",
+              "mobile/ios/LooperWidgetsExtension/",
+              "mobile/ios/scripts/",
+          )
+          APP_EXACT_PATHS = (
+              "mobile/ios/project.yml",
+              ".github/workflows/ios-tests.yml",
+          )
+
+
+          def parse_hosted_fallback(raw: str | None) -> tuple[str, str]:
+              text = (raw or "").strip()
+              if text and HOSTED_MACOS_RE.match(text):
+                  return text, text
+              return DEFAULT_KIT_HOSTED, DEFAULT_APP_HOSTED
+
+
+          def parse_cap(raw: str | None) -> int:
+              text = (raw or "").strip()
+              if not text:
+                  return 1
+              if text.isascii() and text.isdigit():
+                  return int(text)
+              return 0
+
+
+          def detect_app_changed(event_name: str, changed_paths: list[str]) -> bool:
+              if event_name != "pull_request":
+                  return True
+              for raw in changed_paths:
+                  path = raw.strip()
+                  if not path:
+                      continue
+                  if path in APP_EXACT_PATHS or path.startswith(APP_PATH_PREFIXES):
+                      return True
+              return False
+
+
+          def _parse_ts(ts: str | None) -> dt.datetime | None:
+              if not ts:
+                  return None
+              return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+          def inspect_mac_runner(fetch, repo: str, now: dt.datetime, own_run_id: str = "") -> tuple[int, float]:
+              run_ids: set[int] = set()
+              for status in ("in_progress", "queued"):
+                  payload = fetch(f"/repos/{repo}/actions/runs?status={status}&per_page=100")
+                  for run in payload.get("workflow_runs") or []:
+                      run_id = run.get("id")
+                      if isinstance(run_id, int):
+                          run_ids.add(run_id)
+              if len(run_ids) > MAX_RUNS:
+                  raise RuntimeError(f"{len(run_ids)} active runs exceed MAX_RUNS={MAX_RUNS}")
+
+              in_flight = 0
+              longest_wait = 0.0
+              for run_id in sorted(run_ids):
+                  if own_run_id and str(run_id) == str(own_run_id):
+                      continue
+                  jobs_payload = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")
+                  for job in jobs_payload.get("jobs") or []:
+                      labels = job.get("labels") or []
+                      if MAC_RUNNER not in labels:
+                          continue
+                      status = job.get("status") or ""
+                      if status in ("queued", "in_progress", "waiting", "pending"):
+                          in_flight += 1
+                      created = _parse_ts(job.get("created_at"))
+                      if created is None:
+                          continue
+                      if status in ("queued", "waiting", "pending"):
+                          wait_end = now
+                      else:
+                          wait_end = _parse_ts(job.get("started_at")) or _parse_ts(job.get("completed_at")) or now
+                      wait_min = max(0.0, (wait_end - created).total_seconds() / 60.0)
+                      longest_wait = max(longest_wait, wait_min)
+              return in_flight, longest_wait
+
+
+          def decide_runners(
+              *,
+              event_name: str,
+              head_repo: str,
+              base_repo: str,
+              requested_runner: str,
+              actor: str,
+              mac_runner_online: str,
+              mac_runner_cap: str,
+              mac_hosted_fallback: str = "",
+              fetch=None,
+              now: dt.datetime | None = None,
+              own_run_id: str = "",
+          ) -> tuple[str, str, str]:
+              hosted_kit, hosted_app = parse_hosted_fallback(mac_hosted_fallback)
+
+              if event_name == "pull_request" and head_repo != base_repo:
+                  return hosted_kit, hosted_app, "fork pull request: hosted"
+              if event_name not in ("pull_request", "workflow_dispatch"):
+                  return hosted_kit, hosted_app, f"event {event_name}: hosted"
+              if actor.endswith("[bot]"):
+                  return hosted_kit, hosted_app, f"bot actor {actor}: hosted"
+
+              mode = (requested_runner or "auto").strip() if event_name == "workflow_dispatch" else "auto"
+              if mode == "hosted":
+                  return hosted_kit, hosted_app, "dispatch runner=hosted"
+              if mode not in ("auto", MAC_RUNNER):
+                  return hosted_kit, hosted_app, f"unknown runner input {mode!r}: hosted"
+
+              if (mac_runner_online or "").strip() != "1":
+                  return hosted_kit, hosted_app, "MAC_RUNNER_ONLINE != 1: hosted"
+
+              cap = parse_cap(mac_runner_cap)
+              if cap <= 0:
+                  return hosted_kit, hosted_app, f"MAC_RUNNER_CAP={cap} <= 0: hosted"
+
+              if mode == MAC_RUNNER:
+                  return MAC_RUNNER, MAC_RUNNER, f"dispatch runner={MAC_RUNNER}"
+
+              if fetch is None or not base_repo:
+                  return hosted_kit, hosted_app, "mac-looper API state unavailable: hosted"
+
+              try:
+                  in_flight, longest_wait = inspect_mac_runner(
+                      fetch,
+                      base_repo,
+                      now or dt.datetime.now(dt.timezone.utc),
+                      own_run_id=own_run_id,
+                  )
+              except Exception as exc:
+                  return hosted_kit, hosted_app, f"mac-looper API error ({type(exc).__name__}): hosted"
+
+              if longest_wait > UNHEALTHY_WAIT_MIN:
+                  return (
+                      hosted_kit,
+                      hosted_app,
+                      f"mac-looper unhealthy (wait {longest_wait:.1f}m > {UNHEALTHY_WAIT_MIN:.0f}m): hosted",
+                  )
+              if in_flight >= cap:
+                  return (
+                      hosted_kit,
+                      hosted_app,
+                      f"mac-looper busy (in_flight={in_flight} >= cap={cap}): hosted",
+                  )
+              return (
+                  MAC_RUNNER,
+                  MAC_RUNNER,
+                  f"mac-looper online and idle (in_flight={in_flight}, cap={cap}, wait={longest_wait:.1f}m)",
+              )
+
+
+          def _make_fetcher(api_url: str, token: str):
+              base = (api_url or "https://api.github.com").rstrip("/")
+
+              def fetch(path: str) -> dict:
+                  req = urllib.request.Request(
+                      f"{base}{path}",
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "Authorization": f"Bearer {token}",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "User-Agent": "looper-ios-ci-router",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+
+              return fetch
+
+
+          def main() -> int:
+              event_name = os.environ.get("EVENT_NAME", "")
+              paths_file = os.environ.get("CHANGED_PATHS_FILE", "")
+              changed_paths: list[str] = []
+              if paths_file and Path(paths_file).is_file():
+                  changed_paths = Path(paths_file).read_text(encoding="utf-8").splitlines()
+
+              app_changed = detect_app_changed(event_name, changed_paths)
+              token = os.environ.get("GITHUB_TOKEN", "")
+              api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+              fetcher = _make_fetcher(api_url, token) if token else None
+
+              kit_runner, app_runner, reason = decide_runners(
+                  event_name=event_name,
+                  head_repo=os.environ.get("HEAD_REPO", ""),
+                  base_repo=os.environ.get("BASE_REPO", ""),
+                  requested_runner=os.environ.get("REQUESTED_RUNNER", "auto"),
+                  actor=os.environ.get("ACTOR", ""),
+                  mac_runner_online=os.environ.get("MAC_RUNNER_ONLINE", ""),
+                  mac_runner_cap=os.environ.get("MAC_RUNNER_CAP", ""),
+                  mac_hosted_fallback=os.environ.get("MAC_HOSTED_FALLBACK", ""),
+                  fetch=fetcher,
+                  own_run_id=os.environ.get("OWN_RUN_ID", ""),
+              )
+
+              print(
+                  f"ios-route: kit_runner={kit_runner} app_runner={app_runner} "
+                  f"app_changed={str(app_changed).lower()} ({reason})",
+                  file=sys.stderr,
+              )
+
+              output_path = os.environ.get("GITHUB_OUTPUT", "")
+              if output_path:
+                  with open(output_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"kit_runner={kit_runner}\n")
+                      fh.write(f"app_runner={app_runner}\n")
+                      fh.write(f"app_changed={'true' if app_changed else 'false'}\n")
+                      fh.write(f"reason={reason}\n")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+
+  looperkit-tests:
+    name: LooperKit Swift 6 package tests
+    needs: route
+    permissions:
+      contents: read
+    runs-on: ${{ needs.route.outputs.kit_runner || 'macos-15-intel' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test LooperKit
+        run: |
+          set -euo pipefail
+          cd mobile/ios/LooperKit
+          swift --version
+          swift build
+          if xcodebuild -version >/dev/null 2>&1; then
+            swift test
+          else
+            swift test --disable-xctest --enable-swift-testing \
+              -Xswiftc -F -Xswiftc /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+              -Xlinker -F -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+              -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks \
+              -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
+          fi
+
+  ios-app-verify:
+    name: LooperApp unsigned iOS archive check
+    needs: route
+    if: ${{ needs.route.outputs.app_changed == 'true' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
+    runs-on: ${{ needs.route.outputs.app_runner || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure XcodeGen is installed
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+      - name: Verify LooperApp unsigned iOS Release archive
+        run: |
+          set -euo pipefail
+          bash mobile/ios/scripts/ship-testflight.sh --verify-only
