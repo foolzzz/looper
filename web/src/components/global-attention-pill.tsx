@@ -1,0 +1,87 @@
+import { useEffect, useState } from "react";
+import { BellRing } from "lucide-react";
+import { fetchAttention } from "@/lib/api-attention";
+import { cn } from "@/lib/utils";
+
+const POLL_INTERVAL_MS = 30_000;
+
+interface GlobalAttentionPillProps {
+  collapsed?: boolean;
+  onJumpWork: () => void;
+}
+
+/** Compact soft sidebar pill surfacing pending operator attention count outside <nav>. */
+export function GlobalAttentionPill({ collapsed = false, onJumpWork }: GlobalAttentionPillProps) {
+  const [total, setTotal] = useState<number>(0);
+
+  useEffect(() => {
+    let live = true;
+    let activeController: AbortController | null = null;
+
+    const load = () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      fetchAttention(controller.signal).then(
+        (summary) => {
+          if (live) setTotal(Math.max(0, Number(summary?.total) || 0));
+        },
+        () => {
+          if (live) setTotal(0);
+        },
+      );
+    };
+
+    load();
+    const timer = window.setInterval(load, POLL_INTERVAL_MS);
+    const onRefresh = () => load();
+    window.addEventListener("looper:attention-changed", onRefresh);
+    window.addEventListener("looper:gates-changed", onRefresh);
+    return () => {
+      live = false;
+      activeController?.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("looper:attention-changed", onRefresh);
+      window.removeEventListener("looper:gates-changed", onRefresh);
+    };
+  }, []);
+
+  if (total <= 0) return null;
+
+  const badgeText = total > 99 ? "99+" : String(total);
+  const label = `${total} 项待你处理，点击前往工作台`;
+
+  const handleClick = () => {
+    if (typeof window !== "undefined") {
+      window.location.hash = "#work";
+    }
+    onJumpWork();
+  };
+
+  return (
+    <div className={cn("shrink-0 px-2 pt-2", collapsed && "lg:px-2")}>
+      <button
+        type="button"
+        data-global-attention-pill=""
+        onClick={handleClick}
+        aria-label={label}
+        title={label}
+        className={cn(
+          "relative flex w-full items-center gap-2 rounded-full border border-warning/35 bg-warning/15 px-2.5 py-1.5 text-xs font-medium text-warning transition-colors hover:bg-warning/25 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          collapsed && "lg:justify-center lg:px-0 lg:py-2",
+        )}
+      >
+        <BellRing className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>待你处理</span>
+        <span
+          className={cn(
+            "shrink-0 rounded-full bg-warning/20 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-none",
+            collapsed && "lg:absolute lg:right-0.5 lg:top-0.5 lg:px-1 lg:text-[10px]",
+          )}
+        >
+          {badgeText}
+        </span>
+      </button>
+    </div>
+  );
+}

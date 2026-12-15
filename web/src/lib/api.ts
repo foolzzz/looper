@@ -6258,6 +6258,127 @@ export async function joinRemoteAccessRelay(params: {
   return result;
 }
 
+export type WorkspaceEnvProviderKind = "local" | "ssh_devbox" | "recipe";
+export type WorkspaceEnvInstanceState =
+  | "provisioning"
+  | "ready"
+  | "suspended"
+  | "destroying"
+  | "destroyed"
+  | "failed";
+
+export interface WorkspaceEnvConfig {
+  project_id: string;
+  hooks_enabled: boolean;
+  copy_files: string[];
+  setup_command: string;
+  teardown_command: string;
+  hook_timeout_seconds: number;
+  provider_kind: WorkspaceEnvProviderKind;
+  ssh_host: string;
+  remote_workdir: string;
+  create_command: string;
+  resume_command: string;
+  suspend_command: string;
+  destroy_command: string;
+  updated_at: string | null;
+}
+
+export interface WorkspaceEnvRepoYamlSummary {
+  found: boolean;
+  source: string | null;
+  error: string | null;
+}
+
+export interface WorkspaceEnvInstance {
+  instance_id: string;
+  project_id: string;
+  task_id: string | null;
+  provider_kind: WorkspaceEnvProviderKind;
+  state: WorkspaceEnvInstanceState;
+  endpoint_meta: Record<string, unknown>;
+  last_error: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface WorkspaceEnvProvisionResult {
+  ok: boolean;
+  instance: WorkspaceEnvInstance;
+  stdout: string;
+  stderr: string;
+  error: string;
+  duration_ms: number;
+}
+
+export interface WorkspaceEnvReapResult {
+  ok: boolean;
+  instance: WorkspaceEnvInstance;
+  stdout: string;
+  stderr: string;
+  error: string;
+}
+
+export async function fetchProjectWorkspaceEnv(
+  projectId: string,
+): Promise<{ config: WorkspaceEnvConfig; repo_yaml: WorkspaceEnvRepoYamlSummary }> {
+  const result = await callV1<{ config: WorkspaceEnvConfig; repo_yaml: WorkspaceEnvRepoYamlSummary }>(
+    "/api/v1/workspace_env/get_project",
+    { project_id: projectId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function updateProjectWorkspaceEnv(
+  projectId: string,
+  patch: Partial<Omit<WorkspaceEnvConfig, "project_id" | "updated_at">>,
+): Promise<WorkspaceEnvConfig> {
+  const result = await callV1<{ config: WorkspaceEnvConfig }>(
+    "/api/v1/workspace_env/update_project",
+    { project_id: projectId, ...patch },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.config;
+}
+
+export async function listWorkspaceEnvInstances(params: {
+  project_id?: string;
+  task_id?: string;
+  include_destroyed?: boolean;
+  limit?: number;
+} = {}): Promise<WorkspaceEnvInstance[]> {
+  const result = await callV1<{ instances: WorkspaceEnvInstance[] }>(
+    "/api/v1/workspace_env/list_instances",
+    params,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.instances;
+}
+
+export async function provisionWorkspaceEnvTest(
+  projectId: string,
+  taskId?: string | null,
+): Promise<WorkspaceEnvProvisionResult> {
+  const result = await callV1<WorkspaceEnvProvisionResult>(
+    "/api/v1/workspace_env/provision_test",
+    { project_id: projectId, ...(taskId != null ? { task_id: taskId } : {}) },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function reapWorkspaceEnvInstance(
+  instanceId: string,
+): Promise<WorkspaceEnvReapResult> {
+  const result = await callV1<WorkspaceEnvReapResult>(
+    "/api/v1/workspace_env/reap_instance",
+    { instance_id: instanceId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 export interface TaskFileEntry {
   path: string;
   kind: "file" | "dir";

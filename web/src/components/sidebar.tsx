@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
+import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
@@ -206,6 +207,8 @@ export function Sidebar({
           </button>
         </div>
       )}
+
+      <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
 
       <nav className="shrink-0 px-2 py-3 space-y-0.5">
         {navItems.map(({ page, label, icon: Icon }) => {
