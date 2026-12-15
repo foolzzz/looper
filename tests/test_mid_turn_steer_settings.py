@@ -26,8 +26,13 @@ def reset(monkeypatch):
     (False, True, "manager", MidTurnMode.ON_DEMAND),
     (True, False, "manager", MidTurnMode.ALL),
     (True, True, "manager", MidTurnMode.ALL),
-    (True, True, "manager-other", MidTurnMode.OFF),
-    (False, True, "manager-other", MidTurnMode.OFF),
+    (False, False, "manager-other", MidTurnMode.OFF),
+    (True, True, "manager-other", MidTurnMode.ALL),
+    (False, True, "manager-other", MidTurnMode.ON_DEMAND),
+    (False, False, "planner-task-1", MidTurnMode.OFF),
+    (False, True, "planner-task-1", MidTurnMode.ON_DEMAND),
+    (True, False, "task-manager-task-1", MidTurnMode.ALL),
+    (True, True, "", MidTurnMode.OFF),
 ])
 def test_mode_table(monkeypatch, enabled, on_demand, manager, expected):
     monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", enabled)

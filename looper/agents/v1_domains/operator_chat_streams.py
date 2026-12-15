@@ -139,11 +139,11 @@ async def run(server, operation, arguments, principal, headers):
         raise OpError(ErrorCode.CONFLICT if exc.status == HTTP_409 else ErrorCode.INVALID, str(exc)) from None
     delivery = arguments.get("delivery")
     if delivery == "steer":
-        from ..managers_api import DEFAULT_MANAGER_ID
         from ..mid_turn_input import MidTurnMode, mode
 
-        if target.agent_type != "manager" or target.agent_id != DEFAULT_MANAGER_ID:
-            raise OpError(ErrorCode.INVALID, "delivery=steer goes only to the default Manager", field="delivery")
+        if target.agent_type not in ("manager", "planner", "task_manager"):
+            raise OpError(ErrorCode.INVALID, "delivery=steer goes only to a Manager, Planner or task agent",
+                          field="delivery")
         if arguments.get("attachments"):
             raise OpError(ErrorCode.INVALID, "delivery=steer cannot carry attachments", field="delivery")
         if mode(target.agent_id) is MidTurnMode.OFF:

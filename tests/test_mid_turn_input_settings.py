@@ -144,3 +144,62 @@ def test_update_is_high_risk_with_an_explicit_impact(settings, value, expected):
         assert "running" in impact
         assert settings == ({}, [])
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("agent_id", ["manager", "manager-coding", "manager-ops", "planner-task-1", "task-manager-task-1", "worker@s1"])
+def test_full_role_mid_turn_preserves_default_off_and_inherits_enabled_modes(monkeypatch, agent_id):
+    from looper.agents import mid_turn_input
+    from looper.agents.mid_turn_input import MidTurnMode
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", False, raising=False)
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", False, raising=False)
+    assert mid_turn_input.mode(agent_id) is MidTurnMode.OFF
+    assert mid_turn_input.enabled(agent_id) is False
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", True, raising=False)
+    assert mid_turn_input.mode(agent_id) is MidTurnMode.ON_DEMAND
+    assert mid_turn_input.enabled(agent_id) is True
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", True, raising=False)
+    assert mid_turn_input.mode(agent_id) is MidTurnMode.ALL
+    assert mid_turn_input.enabled(agent_id) is True
+
+
+def test_blank_agent_id_stays_off_even_when_enabled(monkeypatch):
+    from looper.agents import mid_turn_input
+    from looper.agents.mid_turn_input import MidTurnMode
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", True, raising=False)
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", True, raising=False)
+    assert mid_turn_input.mode("") is MidTurnMode.OFF
+    assert mid_turn_input.mode("   ") is MidTurnMode.OFF
+
+
+def test_can_steer_supports_specialist_manager_and_task_role_when_enabled(monkeypatch):
+    from looper.agents import mid_turn_input
+    from looper.agents.runtimes import Capability
+
+    class _SteerableRuntime:
+        async def write_mid_turn(self, text: str, *, message_id: str | None = None) -> bool:
+            return True
+
+    def make_agent(agent_id: str, *, caps: set[Capability]):
+        session = SimpleNamespace(
+            claude_runtime=SimpleNamespace(capabilities=caps),
+            claude=_SteerableRuntime(),
+        )
+        return SimpleNamespace(agent_id=agent_id, _session_now=lambda: session)
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_input_enabled", False, raising=False)
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", False, raising=False)
+    specialist = make_agent("manager-specialist", caps={Capability.MID_TURN_INPUT})
+    task_role = make_agent("planner-task-42", caps={Capability.MID_TURN_INPUT})
+    unsupported = make_agent("manager-specialist", caps=set())
+
+    assert mid_turn_input.can_steer(specialist) is False
+    assert mid_turn_input.can_steer(task_role) is False
+
+    monkeypatch.setattr(chat_settings, "_mid_turn_on_demand", True, raising=False)
+    assert mid_turn_input.can_steer(specialist) is True
+    assert mid_turn_input.can_steer(task_role) is True
+    assert mid_turn_input.can_steer(unsupported) is False
