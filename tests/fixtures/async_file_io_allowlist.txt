@@ -41,7 +41,6 @@ looper/agents/keeper/process.py	Keeper.run	os.open	0	existing
 looper/agents/keeper/process.py	Keeper.run	os.fsync	0	existing
 looper/agents/keeper/process.py	Keeper.run	os.fsync	1	existing
 looper/agents/keeper/process.py	Keeper.run	os.fsync	2	existing
-looper/agents/keeper/server.py	KeeperServer.start	os.chmod	0	existing
 looper/agents/keeper/server.py	KeeperServer.close	.unlink	0	existing
 looper/agents/keeper/server.py	_Connection.tail	.open	0	existing
 looper/agents/kept_run.py	KeptRun.attach	.stat	0	existing
