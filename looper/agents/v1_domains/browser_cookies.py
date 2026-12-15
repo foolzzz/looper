@@ -7,6 +7,9 @@ import asyncio
 from .. import browser_cookie_import
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _STR, _array, _object
+from ..ops import optional_capabilities
+
+ENABLED_BY = optional_capabilities.browser_v1_enabled
 
 _NUM = {"type": "number"}
 

@@ -87,6 +87,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "operator_chat.fork_session",
     "tasks.git_commit_push",
     "tasks.pr_create",
+    "tasks.file_write",
     "tasks.attachment_upload",
     "tasks.attachment_delete",
     "browser.cookie_import_validate",

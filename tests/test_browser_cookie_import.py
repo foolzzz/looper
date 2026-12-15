@@ -11,7 +11,20 @@ from types import SimpleNamespace
 import pytest
 
 from looper.agents import api_v1, browser_cookie_import, mobile_auth
+from looper.agents.browser import browser_settings
 from looper.agents.ops import ErrorCode, PublicOpError
+
+
+@pytest.fixture(autouse=True)
+def _enable_browser_v1(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(browser_settings, "_enabled", True)
+    api_v1._default_document.cache_clear()
+    api_v1._index.cache_clear()
+    try:
+        yield
+    finally:
+        api_v1._default_document.cache_clear()
+        api_v1._index.cache_clear()
 
 
 def _sample_cookies() -> list[dict]:
@@ -250,3 +263,18 @@ def test_v1_domain_dispatch_credential_write_and_mobile_read_only_denial(tmp_pat
     assert len(listed["domains"]) == 1 and listed["domains"][0]["domain"] == "app.example.com"
     cleared = asyncio.run(domain.run(server, clear_op, {"domain": "app.example.com"}, api_v1.OPERATOR, {}))
     assert cleared == {"cleared_domains": ["app.example.com"]}
+
+
+def test_cookie_import_v1_operations_hidden_when_browser_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_settings, "_enabled", False)
+    api_v1._default_document.cache_clear()
+    api_v1._index.cache_clear()
+    try:
+        assert api_v1.find("POST", "/api/v1/browser/cookie_import_validate") is None
+        assert api_v1.find("POST", "/api/v1/browser/cookie_import_save") is None
+        assert api_v1.find("POST", "/api/v1/browser/cookie_import_list") is None
+        assert api_v1.find("POST", "/api/v1/browser/cookie_import_clear") is None
+        assert all("cookie_import" not in op.operation_id for op in api_v1.operations())
+    finally:
+        api_v1._default_document.cache_clear()
+        api_v1._index.cache_clear()

@@ -426,8 +426,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Event-driven Webhook Gateway (Phase E2): operator-only webhook management & deliveries; no Manager tool.
         "webhooks.list", "webhooks.create", "webhooks.update", "webhooks.delete",
         "webhooks.rotate_secret", "webhooks.deliveries_list", "webhooks.test_fire",
-        # Workbench file explorer & live preview port discovery: operator-only read-only machine ops; no Manager tool.
-        "tasks.files_list", "tasks.file_read", "tasks.ports_list",
+        # Workbench file explorer & live preview port discovery: operator-only machine ops; no Manager tool.
+        "tasks.files_list", "tasks.file_read", "tasks.file_write", "tasks.ports_list",
         # Workbench Git & PR / CI closed-loop panel: operator-only local git and gh operations; no Manager tool.
         "tasks.git_status", "tasks.git_commit_push", "tasks.pr_status", "tasks.pr_create",
         # Digital Employee Core Engine (DE-2): operator-only Playbooks, EntityWatch, Trust, Templates & Scratchpad; no Manager tool.
@@ -443,10 +443,8 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
-        # Task multimodal workspace attachments & Mode A controlled domain cookie import: operator-only; no Manager tool.
-        "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete",
-        "browser.cookie_import_validate", "browser.cookie_import_save",
-        "browser.cookie_import_list", "browser.cookie_import_clear"}
+        # Task multimodal workspace attachments: operator-only; no Manager tool.
+        "tasks.attachments_list", "tasks.attachment_upload", "tasks.attachment_delete"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
