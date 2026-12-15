@@ -614,5 +614,9 @@
  "tasks.git_status": "machine",
  "tasks.git_commit_push": "machine",
  "tasks.pr_status": "machine",
- "tasks.pr_create": "machine"
+ "tasks.pr_create": "machine",
+ "cross_review.presets_list": "inside",
+ "cross_review.presets_save": "inside",
+ "cross_review.presets_delete": "inside",
+ "cross_review.evaluate_findings": "inside"
 }

@@ -442,7 +442,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.scratchpad_tidy", "digital_employees.scratchpad_undo",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
-        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide"}
+        "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",
+        # Multi-profile cross-review & arbiter orchestrator: operator-only settings & synthesis; no Manager tool.
+        "cross_review.presets_list", "cross_review.presets_save",
+        "cross_review.presets_delete", "cross_review.evaluate_findings"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
