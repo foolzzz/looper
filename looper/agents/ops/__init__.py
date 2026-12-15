@@ -90,7 +90,6 @@ class ErrorCode(str, Enum):
 class ErrorDetails(TypedDict, total=False):
     current_version: int
     current_run_no: int
-    current_sha256: str
     manager_id: str
     state: str
     phase: str | None

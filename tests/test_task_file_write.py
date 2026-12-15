@@ -103,11 +103,11 @@ def test_file_write_conflict_returns_409_with_current_sha256_and_preserves_disk(
 
     err = exc_info.value
     assert err.code is ErrorCode.CONFLICT
-    assert err.details == {"current_sha256": current_sha}
+    assert err.details == {"reason": "sha256_mismatch", "state": current_sha}
     status, payload = api_v1.error(err.code, str(err), details=err.details)
     assert status == "409 Conflict"
     assert payload["error"]["code"] == "conflict"
-    assert payload["error"]["details"]["current_sha256"] == current_sha
+    assert payload["error"]["details"]["state"] == current_sha
     # Agent's edit MUST remain untouched on disk.
     assert target.read_text(encoding="utf-8") == agent_edit
 

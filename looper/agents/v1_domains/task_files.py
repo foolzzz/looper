@@ -94,7 +94,7 @@ OPERATIONS = (
         "tasks.file_write",
         "POST",
         "/api/v1/tasks/file_write",
-        "Write UTF-8 text to a file in a task's workspace with optimistic locking.",
+        "Write UTF-8 text to an existing file in a task's workspace.",
         "Write UTF-8 text to an existing file in a task's workspace. Refuses path traversal, symlink escapes, "
         "binary files, payloads over 1 MiB, and stale expected_sha256 digests with 409 conflict.",
         _object(

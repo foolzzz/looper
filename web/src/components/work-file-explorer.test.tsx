@@ -211,7 +211,7 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
               error: {
                 code: "conflict",
                 message: "file changed on disk since last read",
-                details: { current_sha256: "2".repeat(64) },
+                details: { reason: "sha256_mismatch", state: "2".repeat(64) },
               },
             }),
             { status: 409, headers: { "Content-Type": "application/json" } },

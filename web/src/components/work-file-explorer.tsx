@@ -361,7 +361,7 @@ export function WorkFileExplorer({
       if (err instanceof V1Error && (err.status === 409 || err.code === "conflict")) {
         setConflictInfo({
           message: err.message || "文件已被并发修改，请重新加载最新版本后再保存。",
-          currentSha256: err.details?.current_sha256,
+          currentSha256: err.details?.state,
         });
       } else {
         setSaveError(

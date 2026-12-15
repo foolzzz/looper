@@ -491,7 +491,7 @@ def _write_file_content_sync(
         raise OpError(
             ErrorCode.CONFLICT,
             "file has changed since it was loaded; reload before saving",
-            details={"current_sha256": current_sha256},
+            details={"reason": "sha256_mismatch", "state": current_sha256},
         )
 
     tmp_path: str | None = None
