@@ -15,6 +15,7 @@ import {
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkTerminalDrawer, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
@@ -807,6 +808,7 @@ function WorkPageContent({
               ? "flex h-full min-h-0 w-full flex-1 flex-col bg-background"
               : "flex h-full min-h-0 min-w-0 flex-1 flex-col"}
         >
+          <DesktopApprovalBanner />
           {selection.kind === "manager" ? (
             <>
               <header aria-label="当前任务" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-3">

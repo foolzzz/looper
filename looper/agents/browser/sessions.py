@@ -31,7 +31,13 @@ from .policy import (
     validate_ref,
     validate_url,
 )
-from .snapshot import PageSnapshot, build_snapshot, fence_web_content, redact_arguments
+from .snapshot import (
+    PageSnapshot,
+    build_snapshot,
+    compute_snapshot_delta,
+    fence_web_content,
+    redact_arguments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +76,8 @@ class _ActiveSession:
     tab_urls: dict[str, str] = field(default_factory=dict)
     tab_titles: dict[str, str] = field(default_factory=dict)
     tab_snapshots: dict[str, PageSnapshot] = field(default_factory=dict)
+    tab_last_snapshot_text: dict[str, str] = field(default_factory=dict)
+    tab_last_snapshot_url: dict[str, str] = field(default_factory=dict)
     generation: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -358,12 +366,16 @@ class BrowserRuntime:
             session.tab_urls.pop(tab_id, None)
             session.tab_titles.pop(tab_id, None)
             session.tab_snapshots.pop(tab_id, None)
+            session.tab_last_snapshot_text.pop(tab_id, None)
+            session.tab_last_snapshot_url.pop(tab_id, None)
             return _err("login_expired", check.message, final_url=final_url)
         # Redirected outside allowlist: close/blank tab and return domain_not_allowed.
         await self._get_driver().blank_or_close_tab(session.owner_key, tab_id)
         session.tab_urls.pop(tab_id, None)
         session.tab_titles.pop(tab_id, None)
         session.tab_snapshots.pop(tab_id, None)
+        session.tab_last_snapshot_text.pop(tab_id, None)
+        session.tab_last_snapshot_url.pop(tab_id, None)
         return _err(check.code, check.message, final_url=final_url)
 
     async def _ensure_fresh_snapshot(
@@ -677,6 +689,7 @@ class BrowserRuntime:
         started = self._clock()
         tab_id = str(arguments.get("tab") or "")
         max_chars = arguments.get("max_chars")
+        use_delta = bool(arguments.get("delta", False))
         url = session.tab_urls.get(tab_id)
         host = extract_host(url)
         decision = evaluate_policy(
@@ -713,17 +726,42 @@ class BrowserRuntime:
             await self._finish_audit(session, action_id, result=redirect_err["code"], url=raw.url, started_monotonic=started)
             return {**redirect_err, "action_id": action_id}
 
+        prev_text = session.tab_last_snapshot_text.get(tab_id, "")
+        prev_url = session.tab_last_snapshot_url.get(tab_id, "")
         snap = build_snapshot(url=raw.url, title=raw.title, raw_elements=raw.elements, max_chars=max_chars)
         session.tab_urls[tab_id] = snap.url
         session.tab_titles[tab_id] = snap.title
         session.tab_snapshots[tab_id] = snap
+        session.tab_last_snapshot_text[tab_id] = snap.raw_text
+        session.tab_last_snapshot_url[tab_id] = snap.url
+
+        if use_delta:
+            body_text, is_delta = compute_snapshot_delta(
+                prev_text,
+                snap.raw_text,
+                prev_url=prev_url,
+                curr_url=snap.url,
+            )
+            if is_delta:
+                content_text, content_truncated = fence_web_content(
+                    body_text,
+                    url=snap.url,
+                    captured_at=snap.captured_at,
+                    max_chars=max_chars,
+                )
+            else:
+                content_text, content_truncated = snap.fenced_text, snap.truncated
+        else:
+            is_delta = False
+            content_text, content_truncated = snap.fenced_text, snap.truncated
+
         await self._finish_audit(
             session,
             action_id,
             result="ok",
             url=snap.url,
             started_monotonic=started,
-            snapshot_chars_delta=len(snap.fenced_text),
+            snapshot_chars_delta=len(content_text),
         )
         return _ok({
             "action_id": action_id,
@@ -731,9 +769,10 @@ class BrowserRuntime:
             "url": snap.url,
             "title": _fence_title(snap.title, snap.url),
             "snapshot_hash": snap.snapshot_hash,
-            "truncated": snap.truncated,
-            "content": snap.fenced_text,
+            "truncated": content_truncated,
+            "content": content_text,
             "element_count": len(snap.elements),
+            "is_delta": is_delta,
         })
 
     async def _extract_text(
@@ -1697,5 +1736,7 @@ class BrowserRuntime:
         session.tab_urls.pop(tab_id, None)
         session.tab_titles.pop(tab_id, None)
         session.tab_snapshots.pop(tab_id, None)
+        session.tab_last_snapshot_text.pop(tab_id, None)
+        session.tab_last_snapshot_url.pop(tab_id, None)
         await self._finish_audit(session, action_id, result="ok", url=url, started_monotonic=started)
         return _ok({"action_id": action_id, "closed": tab_id})

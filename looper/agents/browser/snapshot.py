@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import re
@@ -165,6 +166,64 @@ def fence_web_content(
         "[/UNTRUSTED WEB CONTENT]"
     )
     return fenced, truncated
+
+
+def compute_snapshot_delta(
+    prev_text: str,
+    curr_text: str,
+    *,
+    prev_url: str,
+    curr_url: str,
+    churn_threshold: float = 0.6,
+) -> tuple[str, bool]:
+    """Compute a compact line-level snapshot delta when the URL is unchanged and churn <= ``churn_threshold``.
+
+    Preserves ``[ref=eN]`` / ``[eN]`` element identifiers on every changed line.
+    Returns ``(text, is_delta)``; falls back to full ``(curr_text, False)`` on first
+    snapshot, URL change, or when line churn exceeds ``churn_threshold``.
+    """
+    if not prev_text or prev_url != curr_url:
+        return curr_text, False
+
+    prev_lines = prev_text.splitlines()
+    curr_lines = curr_text.splitlines()
+    if not prev_lines and not curr_lines:
+        return "[snapshot_delta] unchanged: 0 added: 0 removed: 0", True
+
+    matcher = difflib.SequenceMatcher(None, prev_lines, curr_lines, autojunk=False)
+    unchanged = 0
+    added = 0
+    removed = 0
+    diff_lines: list[str] = []
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            unchanged += i2 - i1
+        elif tag == "delete":
+            for line in prev_lines[i1:i2]:
+                diff_lines.append(f"- {line}")
+                removed += 1
+        elif tag == "insert":
+            for line in curr_lines[j1:j2]:
+                diff_lines.append(f"+ {line}")
+                added += 1
+        elif tag == "replace":
+            for line in prev_lines[i1:i2]:
+                diff_lines.append(f"- {line}")
+                removed += 1
+            for line in curr_lines[j1:j2]:
+                diff_lines.append(f"+ {line}")
+                added += 1
+
+    denom = max(len(prev_lines), len(curr_lines), 1)
+    churn = 1.0 - (unchanged / denom)
+    if churn > churn_threshold:
+        return curr_text, False
+
+    header = f"[snapshot_delta] unchanged: {unchanged} added: {added} removed: {removed}"
+    if not diff_lines:
+        return header, True
+    return "\n".join([header, *diff_lines]), True
 
 
 def compute_snapshot_hash(url: str, elements: Sequence[ElementFacts]) -> str:

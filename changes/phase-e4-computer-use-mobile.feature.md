@@ -1,0 +1,7 @@
+### Added
+
+- Added Mode A incremental browser snapshot delta support (`compute_snapshot_delta` and optional `delta` parameter on `browser_snapshot`, defaulting to `False`), returning compact line diffs preserving `[ref=eN]` identifiers when the URL is unchanged and churn is <= 60%.
+- Added fail-closed Mode C dangerous shortcut blocking (`is_blocked_key_combo`) rejecting OS-destructive key combinations (`cmd+q`, `command+q`, `meta+q`, `ctrl+cmd+q`, `cmd+alt+esc`, `cmd+option+esc`, `cmd+shift+q`, `alt+f4`) with error code `dangerous_shortcut` before reaching any desktop driver.
+- Upgraded `BrowserSettingsSection` with Mode A / Mode B / Mode C controls, `Looper.app` `looper desktop-service` status and 1-click start/stop controls, and pending Mode C desktop approval actions, plus mounted a compact `DesktopApprovalBanner` in the Work view for inline approval without leaving chat.
+- Added `DesktopServiceManager` in `Looper.app` (using `execFile` / `spawn(..., { shell: false })`), exposed `window.looperDesktop.desktopService` strictly for local server views, and added a macOS Menu Bar Tray toggle for the Computer Use daemon.
+- Added `EndpointHysteresisPolicy` and `EndpointHysteresisTracker` to iOS `LooperKit`'s `ConnectionManager` requiring 3 consecutive `<400ms` direct probes spaced `>=10s` apart before promoting from relay and enforcing a `60s` dwell cooldown after direct-to-relay fallback.

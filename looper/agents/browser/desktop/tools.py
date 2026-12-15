@@ -43,6 +43,7 @@ from .policy import (
     REDACTED_VALUE,
     VALID_GRANT_SCOPES,
     DesktopPolicy,
+    is_blocked_key_combo,
 )
 from .service import ACTIVE_INDICATOR
 
@@ -537,6 +538,14 @@ class DesktopToolRunner:
                 "code": "forbidden",
                 "message": f"tool {tool_name!r} is not callable by the model",
             }
+        if tool_name == "desktop_press":
+            raw_key = args.get("key")
+            if isinstance(raw_key, str) and is_blocked_key_combo(raw_key):
+                return {
+                    "status": "error",
+                    "code": "dangerous_shortcut",
+                    "message": f"dangerous shortcut {raw_key!r} is blocked by desktop policy",
+                }
         if err := _validate_args_against_spec(spec, args):
             return err
 

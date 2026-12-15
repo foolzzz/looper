@@ -148,6 +148,195 @@ public final class NWPathMonitorAdapter: NetworkPathMonitoring, @unchecked Senda
 }
 #endif
 
+/// Configurable hysteresis thresholds preventing direct ↔ relay endpoint flapping on edge Wi-Fi.
+public struct EndpointHysteresisPolicy: Sendable, Equatable, Hashable {
+    /// Consecutive fast direct probes required before recommending silent promotion back to direct.
+    public let requiredConsecutiveSuccesses: Int
+    /// Maximum direct probe latency (in milliseconds) eligible to count toward promotion.
+    public let maxDirectLatencyMs: Double
+    /// Minimum interval (in seconds) between counted direct probes.
+    public let minProbeSpacingSeconds: TimeInterval
+    /// Minimum dwell cooldown (in seconds) on relay after falling back from direct.
+    public let fallbackDwellCooldownSeconds: TimeInterval
+
+    public static let `default` = EndpointHysteresisPolicy(
+        requiredConsecutiveSuccesses: 3,
+        maxDirectLatencyMs: 400.0,
+        minProbeSpacingSeconds: 10.0,
+        fallbackDwellCooldownSeconds: 60.0
+    )
+
+    public init(
+        requiredConsecutiveSuccesses: Int = 3,
+        maxDirectLatencyMs: Double = 400.0,
+        minProbeSpacingSeconds: TimeInterval = 10.0,
+        fallbackDwellCooldownSeconds: TimeInterval = 60.0
+    ) {
+        self.requiredConsecutiveSuccesses = max(1, requiredConsecutiveSuccesses)
+        self.maxDirectLatencyMs = max(1.0, maxDirectLatencyMs)
+        self.minProbeSpacingSeconds = max(0.0, minProbeSpacingSeconds)
+        self.fallbackDwellCooldownSeconds = max(0.0, fallbackDwellCooldownSeconds)
+    }
+}
+
+/// High-level active transport mode tracked for direct/relay hysteresis.
+public enum ActiveEndpointMode: String, Sendable, Equatable, Hashable {
+    case direct
+    case relay
+
+    public init(endpointKind: EndpointKind) {
+        switch endpointKind {
+        case .directLAN, .directPublic:
+            self = .direct
+        case .relay:
+            self = .relay
+        }
+    }
+}
+
+/// Decision returned when evaluating a direct probe while currently active on relay.
+public enum DirectPromotionDecision: Sendable, Equatable {
+    case alreadyDirect
+    case inDwellCooldown(remainingSeconds: TimeInterval)
+    case probeTooSoon(remainingSeconds: TimeInterval)
+    case probeRejectedReset
+    case accumulating(consecutiveSuccesses: Int, required: Int)
+    case promoteToDirect
+}
+
+/// Pure, deterministic, thread-safe hysteresis state machine with an injectable clock.
+public final class EndpointHysteresisTracker: @unchecked Sendable {
+    public let policy: EndpointHysteresisPolicy
+    private let clock: @Sendable () -> Date
+    private let lock = NSLock()
+
+    private var _activeMode: ActiveEndpointMode
+    private var _dwellUntil: Date?
+    private var _consecutiveDirectSuccesses: Int = 0
+    private var _lastCountedProbeAt: Date?
+
+    public init(
+        policy: EndpointHysteresisPolicy = .default,
+        initialMode: ActiveEndpointMode = .direct,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.policy = policy
+        self._activeMode = initialMode
+        self.clock = now
+    }
+
+    public func currentTime() -> Date {
+        clock()
+    }
+
+    public var activeMode: ActiveEndpointMode {
+        lock.withLock { _activeMode }
+    }
+
+    public var consecutiveDirectSuccesses: Int {
+        lock.withLock { _consecutiveDirectSuccesses }
+    }
+
+    public func remainingDwellSeconds(at date: Date? = nil) -> TimeInterval {
+        let now = date ?? clock()
+        return lock.withLock {
+            guard _activeMode == .relay, let until = _dwellUntil else { return 0 }
+            return max(0, until.timeIntervalSince(now))
+        }
+    }
+
+    public func isInDwellCooldown(at date: Date? = nil) -> Bool {
+        remainingDwellSeconds(at: date) > 0
+    }
+
+    public func shouldAllowDirectAttempt(at date: Date? = nil) -> Bool {
+        let now = date ?? clock()
+        return lock.withLock {
+            if _activeMode == .direct {
+                return true
+            }
+            guard let until = _dwellUntil else { return true }
+            return until.timeIntervalSince(now) <= 0
+        }
+    }
+
+    /// Transitions to relay mode and starts the post-fallback dwell cooldown (`60s` by default).
+    public func recordFallbackToRelay(at date: Date? = nil) {
+        let now = date ?? clock()
+        lock.withLock {
+            _activeMode = .relay
+            _dwellUntil = now.addingTimeInterval(policy.fallbackDwellCooldownSeconds)
+            _consecutiveDirectSuccesses = 0
+            _lastCountedProbeAt = nil
+        }
+    }
+
+    /// Records the currently active endpoint; triggers dwell cooldown when transitioning direct → relay.
+    public func recordActiveEndpoint(_ endpoint: ServerEndpoint, at date: Date? = nil) {
+        recordActiveMode(ActiveEndpointMode(endpointKind: endpoint.kind), at: date)
+    }
+
+    /// Records the active mode; triggers dwell cooldown when transitioning direct → relay.
+    public func recordActiveMode(_ mode: ActiveEndpointMode, at date: Date? = nil) {
+        let now = date ?? clock()
+        lock.withLock {
+            if _activeMode == .direct && mode == .relay {
+                _activeMode = .relay
+                _dwellUntil = now.addingTimeInterval(policy.fallbackDwellCooldownSeconds)
+                _consecutiveDirectSuccesses = 0
+                _lastCountedProbeAt = nil
+            } else if mode == .direct {
+                _activeMode = .direct
+                _dwellUntil = nil
+                _consecutiveDirectSuccesses = 0
+                _lastCountedProbeAt = nil
+            }
+        }
+    }
+
+    /// Evaluates a direct probe observed while active on relay.
+    public func recordDirectProbe(
+        succeeded: Bool,
+        latencyMs: Double,
+        at date: Date? = nil
+    ) -> DirectPromotionDecision {
+        let now = date ?? clock()
+        return lock.withLock {
+            if _activeMode == .direct {
+                return .alreadyDirect
+            }
+            if let until = _dwellUntil {
+                let remaining = until.timeIntervalSince(now)
+                if remaining > 0 {
+                    _consecutiveDirectSuccesses = 0
+                    _lastCountedProbeAt = nil
+                    return .inDwellCooldown(remainingSeconds: remaining)
+                }
+            }
+            guard succeeded, latencyMs.isFinite, latencyMs >= 0, latencyMs < policy.maxDirectLatencyMs else {
+                _consecutiveDirectSuccesses = 0
+                _lastCountedProbeAt = nil
+                return .probeRejectedReset
+            }
+            if let last = _lastCountedProbeAt {
+                let elapsed = now.timeIntervalSince(last)
+                if elapsed < policy.minProbeSpacingSeconds {
+                    return .probeTooSoon(remainingSeconds: policy.minProbeSpacingSeconds - elapsed)
+                }
+            }
+            _consecutiveDirectSuccesses += 1
+            _lastCountedProbeAt = now
+            if _consecutiveDirectSuccesses >= policy.requiredConsecutiveSuccesses {
+                return .promoteToDirect
+            }
+            return .accumulating(
+                consecutiveSuccesses: _consecutiveDirectSuccesses,
+                required: policy.requiredConsecutiveSuccesses
+            )
+        }
+    }
+}
+
 /// Direct-first multi-endpoint selector and prober.
 ///
 /// - On Wi-Fi / wired / VPN networks: probes `.directLAN` endpoints first (in parallel when multiple
@@ -155,6 +344,7 @@ public final class NWPathMonitorAdapter: NetworkPathMonitoring, @unchecked Senda
 ///   and `.relay` when unreachable.
 /// - On Cellular (5G/LTE): skips `.directLAN` when `.directPublic` or `.relay` endpoints exist,
 ///   connecting directly to remote endpoints without wasting probe time.
+/// - Enforces direct/relay hysteresis via `EndpointHysteresisTracker` to eliminate edge Wi-Fi flapping.
 /// - Never swallows authentication or policy errors (`401` / `403`).
 public struct ConnectionManager: Sendable {
     public static let defaultLANProbeTimeoutSeconds: TimeInterval = 0.8
@@ -162,13 +352,24 @@ public struct ConnectionManager: Sendable {
 
     public let lanProbeTimeoutSeconds: TimeInterval
     public let remoteProbeTimeoutSeconds: TimeInterval
+    public let hysteresisPolicy: EndpointHysteresisPolicy
+    public let hysteresisTracker: EndpointHysteresisTracker
 
     public init(
         lanProbeTimeoutSeconds: TimeInterval = ConnectionManager.defaultLANProbeTimeoutSeconds,
-        remoteProbeTimeoutSeconds: TimeInterval = ConnectionManager.defaultRemoteProbeTimeoutSeconds
+        remoteProbeTimeoutSeconds: TimeInterval = ConnectionManager.defaultRemoteProbeTimeoutSeconds,
+        hysteresisPolicy: EndpointHysteresisPolicy = .default,
+        hysteresisTracker: EndpointHysteresisTracker? = nil,
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.lanProbeTimeoutSeconds = max(0.05, lanProbeTimeoutSeconds)
         self.remoteProbeTimeoutSeconds = max(0.1, remoteProbeTimeoutSeconds)
+        self.hysteresisPolicy = hysteresisTracker?.policy ?? hysteresisPolicy
+        self.hysteresisTracker = hysteresisTracker ?? EndpointHysteresisTracker(
+            policy: hysteresisPolicy,
+            initialMode: .direct,
+            now: clock
+        )
     }
 
     /// Computes the ordered list of candidate endpoints for a given network interface.
@@ -224,15 +425,47 @@ public struct ConnectionManager: Sendable {
 
         let lanCandidates = ordered.filter { $0.kind == .directLAN }
         let remoteCandidates = ordered.filter { $0.kind != .directLAN }
+        let relayCandidates = ordered.filter { $0.kind == .relay }
 
         var lastError: (any Error)?
         var tunnelOfflineError: LooperAPIError?
+
+        // While dwelling on relay after a direct fallback, prefer relay first to prevent edge Wi-Fi flapping.
+        if !hysteresisTracker.shouldAllowDirectAttempt(), !relayCandidates.isEmpty {
+            for candidate in relayCandidates {
+                do {
+                    let snapshot = try await runWithTimeout(seconds: remoteProbeTimeoutSeconds) {
+                        try await probe(candidate, remoteProbeTimeoutSeconds)
+                    }
+                    hysteresisTracker.recordActiveEndpoint(candidate)
+                    return (candidate, snapshot)
+                } catch let apiError as LooperAPIError {
+                    if apiError.isAuthOrPolicyError {
+                        throw apiError
+                    }
+                    if case .tunnelOffline = apiError {
+                        tunnelOfflineError = apiError
+                        lastError = apiError
+                        continue
+                    }
+                    if apiError.isRetryableEndpointError {
+                        lastError = apiError
+                        continue
+                    }
+                    throw apiError
+                } catch {
+                    lastError = error
+                    continue
+                }
+            }
+        }
 
         // 1. Direct LAN fast probe (800ms ceiling, parallel when multiple LAN endpoints exist).
         if !lanCandidates.isEmpty {
             let lanResult = await probeLANCandidates(lanCandidates, probe: probe)
             switch lanResult {
             case .success(let endpoint, let snapshot):
+                hysteresisTracker.recordActiveEndpoint(endpoint)
                 return (endpoint, snapshot)
             case .authFailure(let authError):
                 throw authError
@@ -252,6 +485,7 @@ public struct ConnectionManager: Sendable {
                 let snapshot = try await runWithTimeout(seconds: remoteProbeTimeoutSeconds) {
                     try await probe(candidate, remoteProbeTimeoutSeconds)
                 }
+                hysteresisTracker.recordActiveEndpoint(candidate)
                 return (candidate, snapshot)
             } catch let apiError as LooperAPIError {
                 if apiError.isAuthOrPolicyError {
@@ -277,6 +511,54 @@ public struct ConnectionManager: Sendable {
             throw tunnelOfflineError
         }
         throw lastError ?? LooperAPIError.networkError("No reachable endpoint for \(profile.name).")
+    }
+
+    /// Evaluates a background direct probe while active on relay using `hysteresisTracker`.
+    /// Promotes back to direct only after `requiredConsecutiveSuccesses` fast probes (`< maxDirectLatencyMs`)
+    /// spaced at least `minProbeSpacingSeconds` apart outside the post-fallback dwell cooldown.
+    public func probeDirectForPromotion<Snapshot: Sendable>(
+        for profile: ServerProfile,
+        network: NetworkInterfaceClass,
+        probe: @escaping @Sendable (ServerEndpoint, TimeInterval) async throws -> Snapshot
+    ) async -> (decision: DirectPromotionDecision, endpoint: ServerEndpoint?, snapshot: Snapshot?) {
+        if hysteresisTracker.activeMode == .direct {
+            return (.alreadyDirect, nil, nil)
+        }
+        let remainingDwell = hysteresisTracker.remainingDwellSeconds()
+        if remainingDwell > 0 {
+            return (.inDwellCooldown(remainingSeconds: remainingDwell), nil, nil)
+        }
+        let directCandidates = Self.orderedEndpoints(for: profile, network: network).filter { $0.kind != .relay }
+        guard !directCandidates.isEmpty else {
+            return (hysteresisTracker.recordDirectProbe(succeeded: false, latencyMs: .infinity), nil, nil)
+        }
+
+        let startedAt = hysteresisTracker.currentTime()
+        for candidate in directCandidates {
+            let timeout = candidate.kind == .directLAN ? lanProbeTimeoutSeconds : remoteProbeTimeoutSeconds
+            do {
+                let snapshot = try await runWithTimeout(seconds: timeout) {
+                    try await probe(candidate, timeout)
+                }
+                let finishedAt = hysteresisTracker.currentTime()
+                let latencyMs = max(0, finishedAt.timeIntervalSince(startedAt) * 1000.0)
+                let decision = hysteresisTracker.recordDirectProbe(
+                    succeeded: true,
+                    latencyMs: latencyMs,
+                    at: finishedAt
+                )
+                if decision == .promoteToDirect {
+                    hysteresisTracker.recordActiveEndpoint(candidate, at: finishedAt)
+                    return (.promoteToDirect, candidate, snapshot)
+                }
+                return (decision, candidate, snapshot)
+            } catch {
+                continue
+            }
+        }
+
+        let decision = hysteresisTracker.recordDirectProbe(succeeded: false, latencyMs: .infinity)
+        return (decision, nil, nil)
     }
 
     private func probeLANCandidates<Snapshot: Sendable>(

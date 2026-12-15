@@ -44,6 +44,7 @@ from .policy import (
     ObservedElement,
     classify_ax_effect,
     compute_action_binding_hash,
+    is_blocked_key_combo,
     normalize_bundle_id,
     requires_operator_confirmation,
 )
@@ -1163,14 +1164,28 @@ class DesktopService:
             "click",
             "type",
             "press",
+            "hotkey",
             "select",
             "coordinate_click",
         }:
             return "bad_request", {"reason": "invalid_action"}
 
         key: str | None = None
-        if action_name == "press":
+        if action_name in ("press", "hotkey"):
             raw_key = body.get("key")
+            raw_keys = body.get("keys")
+            raw_modifiers = body.get("modifiers")
+            combo_to_check: Any = None
+            if raw_keys is not None:
+                combo_to_check = raw_keys
+            elif isinstance(raw_key, str) and isinstance(raw_modifiers, (list, tuple)):
+                combo_to_check = [*raw_modifiers, raw_key]
+            elif isinstance(raw_key, str):
+                combo_to_check = raw_key
+            if combo_to_check is not None and is_blocked_key_combo(combo_to_check):
+                return "dangerous_shortcut", {"reason": "dangerous_shortcut"}
+            if action_name == "hotkey":
+                return "bad_request", {"reason": "unsupported_action"}
             if not isinstance(raw_key, str) or raw_key not in ALLOWED_PRESS_KEYS:
                 return "bad_request", {"reason": "invalid_key"}
             key = raw_key

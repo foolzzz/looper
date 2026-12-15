@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import threading
 import time
@@ -110,6 +111,92 @@ ALLOWED_PRESS_KEYS: frozenset[str] = SAFE_NAVIGATION_KEYS | frozenset({
     "Return",
     "Space",
 })
+
+_KEY_SYMBOL_EXPANSIONS: tuple[tuple[str, str], ...] = (
+    ("\u2318", " cmd "),  # ⌘
+    ("\u2325", " alt "),  # ⌥
+    ("\u2303", " ctrl "),  # ⌃
+    ("\u21e7", " shift "),  # ⇧
+    ("\u238b", " esc "),  # ⎋
+)
+
+_KEY_ALIASES: Mapping[str, str] = {
+    "cmd": "cmd",
+    "command": "cmd",
+    "meta": "cmd",
+    "super": "cmd",
+    "win": "cmd",
+    "windows": "cmd",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "ctl": "ctrl",
+    "alt": "alt",
+    "option": "alt",
+    "opt": "alt",
+    "shift": "shift",
+    "esc": "esc",
+    "escape": "esc",
+    "del": "delete",
+    "delete": "delete",
+}
+
+_KEY_SPLIT_RE = re.compile(r"[+\-,\s]+")
+
+BLOCKED_KEY_COMBOS: frozenset[frozenset[str]] = frozenset({
+    frozenset({"cmd", "q"}),  # Quit application (cmd+q / command+q / meta+q)
+    frozenset({"ctrl", "cmd", "q"}),  # Lock screen (macOS)
+    frozenset({"cmd", "alt", "esc"}),  # Force Quit dialog (cmd+alt+esc / cmd+option+esc)
+    frozenset({"cmd", "shift", "q"}),  # Log out macOS session
+    frozenset({"cmd", "alt", "shift", "q"}),  # Immediate log out without confirmation
+    frozenset({"alt", "f4"}),  # Close window / quit app
+    frozenset({"ctrl", "alt", "delete"}),  # System interrupt
+    frozenset({"cmd", "ctrl", "eject"}),  # Reboot
+    frozenset({"cmd", "alt", "eject"}),  # Sleep
+    frozenset({"cmd", "ctrl", "power"}),  # Force restart
+})
+
+
+def _tokenize_key_combo(raw: str) -> list[str]:
+    text = raw
+    for symbol, replacement in _KEY_SYMBOL_EXPANSIONS:
+        if symbol in text:
+            text = text.replace(symbol, replacement)
+    tokens: list[str] = []
+    for part in _KEY_SPLIT_RE.split(text.strip().lower()):
+        if not part:
+            continue
+        tokens.append(_KEY_ALIASES.get(part, part))
+    return tokens
+
+
+def normalize_key_combo(keys: str | Iterable[str] | None) -> frozenset[str] | None:
+    """Normalize a key string or sequence into canonical lowercase key tokens, or ``None`` if malformed."""
+    if keys is None:
+        return frozenset()
+    if isinstance(keys, str):
+        return frozenset(_tokenize_key_combo(keys))
+    if isinstance(keys, (bytes, bytearray, Mapping)):
+        return None
+    if isinstance(keys, Iterable):
+        tokens: list[str] = []
+        for item in keys:
+            if not isinstance(item, str):
+                return None
+            tokens.extend(_tokenize_key_combo(item))
+        return frozenset(tokens)
+    return None
+
+
+def is_blocked_key_combo(keys: str | Iterable[str] | None) -> bool:
+    """Fail-closed check rejecting OS-destructive key combinations before reaching any desktop driver."""
+    if keys is None:
+        return False
+    normalized = normalize_key_combo(keys)
+    if normalized is None:
+        return True
+    if not normalized:
+        return False
+    return normalized in BLOCKED_KEY_COMBOS
 
 VALID_GRANT_SCOPES: frozenset[str] = frozenset({"read", "control"})
 

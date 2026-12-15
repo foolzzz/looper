@@ -59,6 +59,7 @@ RESPONSE_CODES = frozenset({
     "cross_session",
     "bad_request",
     "timeout",
+    "dangerous_shortcut",
 })
 
 # Present on a request, these are a caller's claim about who it is. They never
