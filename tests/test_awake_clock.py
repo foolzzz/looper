@@ -126,6 +126,7 @@ def test_worker_awake_monotonic_preserves_monkeypatches(monkeypatch: pytest.Monk
         assert worker._awake_monotonic() == pytest.approx(888.0)
 
 
+@pytest.mark.darwin_kernel
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS native CLOCK_UPTIME_RAW check")
 def test_darwin_native_clock_loader_resolves() -> None:
     fn = awake_clock._darwin_clock_gettime_nsec_np()
