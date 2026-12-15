@@ -88,6 +88,12 @@ def runner_arch(machine: str | None = None) -> tuple[str, str]:
     raise ValueError(f"Unsupported macOS architecture: {raw!r}")
 
 
+def toolcache_arch(machine: str | None = None) -> str:
+    """Return `@actions/tool-cache` architecture name (`arm64` or `x64`)."""
+    asset_arch, _ = runner_arch(machine)
+    return "arm64" if asset_arch == "osx-arm64" else "x64"
+
+
 def stable_python_executable(system_python: Path = _SYSTEM_PYTHON) -> str:
     """Prefer macOS's stable `/usr/bin/python3` over an ephemeral worktree venv."""
     if system_python.exists() and os.access(str(system_python), os.X_OK):
@@ -118,6 +124,7 @@ def ensure_sandbox_dirs(cache_dir: Path) -> dict[str, Path]:
         "xdg_config": resolved / "sandbox-home" / ".config",
         "tmp": resolved / "tmp",
         "work": resolved / "work",
+        "toolcache": resolved / "work" / "_tool",
         "xdg_cache": resolved / "xdg-cache",
         "uv_cache": resolved / "uv-cache",
         "uv_python": resolved / "uv-python",
@@ -200,6 +207,7 @@ def build_scrubbed_env(
                 path_dirs.append(uv_dir)
 
     username = _resolve_user(user)
+    toolcache_dir = resolved_cache / "work" / "_tool"
     env: dict[str, str] = {
         "HOME": str(sandbox_home),
         "TMPDIR": str(resolved_cache / "tmp"),
@@ -207,6 +215,8 @@ def build_scrubbed_env(
         "XDG_CACHE_HOME": str(resolved_cache / "xdg-cache"),
         "UV_CACHE_DIR": str(resolved_cache / "uv-cache"),
         "UV_PYTHON_INSTALL_DIR": str(resolved_cache / "uv-python"),
+        "RUNNER_TOOL_CACHE": str(toolcache_dir),
+        "AGENT_TOOLSDIRECTORY": str(toolcache_dir),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "SHELL": "/bin/zsh",
@@ -220,6 +230,104 @@ def build_scrubbed_env(
         env["DEVELOPER_DIR"] = dev_dir
 
     return env
+
+
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def seed_python_toolcache(
+    cache_dir: Path,
+    *,
+    minor: str = "3.11",
+    scrubbed_env: Mapping[str, str] | None = None,
+    machine: str | None = None,
+) -> Path | None:
+    """Seed `<cache_dir>/work/_tool/Python/<X.Y.Z>/<arch>` for `actions/setup-python`.
+
+    GitHub's `actions/python-versions` macOS tarballs run a `setup.sh` that hardcodes
+    `/Users/runner/hostedtoolcache`, which fails with `Permission denied` on a
+    self-hosted macOS runner. Pre-populating `_tool/Python/<X.Y.Z>/<arch>` (plus the
+    sibling `<arch>.complete` marker) from `uv`'s standalone relocatable CPython
+    build lets `actions/setup-python` hit the local tool cache without downloading.
+    """
+    tool_arch = toolcache_arch(machine)
+    python_tool_root = cache_dir.expanduser().resolve() / "work" / "_tool" / "Python"
+    if python_tool_root.is_dir():
+        for ver_dir in sorted(python_tool_root.glob(f"{minor}.*"), reverse=True):
+            candidate = ver_dir / tool_arch
+            marker = ver_dir / f"{tool_arch}.complete"
+            if (candidate / "bin" / "python").exists() and marker.exists():
+                return candidate
+
+    env_map = dict(scrubbed_env) if scrubbed_env is not None else None
+    uv_bin = shutil.which("uv", path=(env_map or {}).get("PATH")) or shutil.which("uv")
+    if not uv_bin:
+        return None
+
+    install_proc = subprocess.run(
+        [uv_bin, "python", "install", minor],
+        env=env_map,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if install_proc.returncode != 0:
+        return None
+
+    find_proc = subprocess.run(
+        [uv_bin, "python", "find", "--no-project", "--managed-python", minor],
+        env=env_map,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw_py = (find_proc.stdout or "").strip()
+    if find_proc.returncode != 0 or not raw_py:
+        return None
+
+    py_exe = Path(raw_py).expanduser().resolve()
+    if not py_exe.is_file():
+        return None
+    py_root = py_exe.parent.parent
+
+    ver_proc = subprocess.run(
+        [str(py_exe), "-c", "import platform; print(platform.python_version())"],
+        env=env_map,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    full_ver = (ver_proc.stdout or "").strip()
+    if ver_proc.returncode != 0 or not _SEMVER_RE.match(full_ver):
+        return None
+
+    dest = python_tool_root / full_ver / tool_arch
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(py_root, dest, symlinks=True, dirs_exist_ok=True)
+
+    py_link = dest / "bin" / "python"
+    if not py_link.exists():
+        target = f"python{minor}" if (dest / "bin" / f"python{minor}").exists() else py_exe.name
+        py_link.symlink_to(target)
+
+    pip_check = subprocess.run(
+        [str(py_link), "-m", "pip", "--version"],
+        env=env_map,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if pip_check.returncode != 0:
+        subprocess.run(
+            [str(py_link), "-m", "ensurepip", "--upgrade"],
+            env=env_map,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    (dest.parent / f"{tool_arch}.complete").write_text("", encoding="utf-8")
+    return dest
 
 
 def build_launchd_plist(
@@ -436,6 +544,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         extra_path_dirs=detect_extra_path_dirs(),
         developer_dir=detect_developer_dir(),
     )
+    seed_python_toolcache(cache_dir, scrubbed_env=scrubbed_env)
 
     labels = f"self-hosted,macOS,{label_arch},{RUNNER_LABEL}"
     config_cmd = [
@@ -483,6 +592,12 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise RuntimeError(f"LaunchAgent plist not found at {plist_path}; run 'install' first")
 
     ensure_sandbox_dirs(cache_dir)
+    scrubbed_env = build_scrubbed_env(
+        cache_dir,
+        extra_path_dirs=detect_extra_path_dirs(),
+        developer_dir=detect_developer_dir(),
+    )
+    seed_python_toolcache(cache_dir, scrubbed_env=scrubbed_env)
     if launchctl_is_loaded():
         _run_checked(["launchctl", "kickstart", f"{launchd_domain()}/{LAUNCHD_LABEL}"])
     else:
@@ -619,6 +734,7 @@ def cmd_run_wrapped(args: argparse.Namespace) -> int:
         extra_path_dirs=detect_extra_path_dirs(),
         developer_dir=detect_developer_dir(),
     )
+    seed_python_toolcache(cache_dir, scrubbed_env=env)
     os.chdir(install_dir)
     os.execve("/bin/bash", ["/bin/bash", str(run_sh)], env)
     return 0  # pragma: no cover

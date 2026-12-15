@@ -90,6 +90,8 @@ def test_build_scrubbed_env_strips_secrets_and_isolates_paths(tmp_path: Path) ->
     assert scrubbed["XDG_CACHE_HOME"] == str(resolved_cache / "xdg-cache")
     assert scrubbed["UV_CACHE_DIR"] == str(resolved_cache / "uv-cache")
     assert scrubbed["UV_PYTHON_INSTALL_DIR"] == str(resolved_cache / "uv-python")
+    assert scrubbed["RUNNER_TOOL_CACHE"] == str(resolved_cache / "work" / "_tool")
+    assert scrubbed["AGENT_TOOLSDIRECTORY"] == str(resolved_cache / "work" / "_tool")
     assert scrubbed["LANG"] == "C.UTF-8"
     assert scrubbed["LC_ALL"] == "C.UTF-8"
     assert scrubbed["SHELL"] == "/bin/zsh"
@@ -378,21 +380,30 @@ def test_run_wrapped_creates_0700_dirs_and_execves_scrubbed_env(
         exec_capture["argv"] = argv
         exec_capture["env"] = env
 
+    seed_calls: list[Path] = []
     monkeypatch.setattr(ctl.os, "execve", fake_execve)
     monkeypatch.setattr(ctl, "detect_developer_dir", lambda: "/Applications/Xcode.app/Contents/Developer")
+    monkeypatch.setattr(
+        ctl,
+        "seed_python_toolcache",
+        lambda cdir, **kwargs: seed_calls.append(cdir) or None,
+    )
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/leaked.sock")
     monkeypatch.setenv("LOOPER_API_TOKEN", "leaked-token")
 
     rc = ctl.main(["run-wrapped", "--install-dir", str(install_dir), "--cache-dir", str(cache_dir)])
     assert rc == 0
+    assert seed_calls == [cache_dir.resolve()]
     assert exec_capture["path"] == "/bin/bash"
     assert exec_capture["argv"] == ["/bin/bash", str(run_sh.resolve())]
     assert "SSH_AUTH_SOCK" not in exec_capture["env"]
     assert "LOOPER_API_TOKEN" not in exec_capture["env"]
     assert exec_capture["env"]["HOME"] == str((cache_dir / "sandbox-home").resolve())
     assert exec_capture["env"]["TMPDIR"] == str((cache_dir / "tmp").resolve())
+    assert exec_capture["env"]["RUNNER_TOOL_CACHE"] == str((cache_dir / "work" / "_tool").resolve())
+    assert exec_capture["env"]["AGENT_TOOLSDIRECTORY"] == str((cache_dir / "work" / "_tool").resolve())
 
-    for subdir in ("sandbox-home", "tmp", "work", "xdg-cache", "uv-cache", "uv-python", "logs"):
+    for subdir in ("sandbox-home", "tmp", "work", "work/_tool", "xdg-cache", "uv-cache", "uv-python", "logs"):
         path = cache_dir / subdir
         assert path.is_dir()
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
@@ -488,4 +499,58 @@ def test_status_reports_local_and_github_state_as_json(
     assert out["variables"] == {"MAC_RUNNER_ONLINE": "1", "MAC_RUNNER_CAP": "1"}
     assert len(out["github_runners"]) == 1
     assert out["github_runners"][0]["status"] == "online"
+
+
+def test_seed_python_toolcache_copies_standalone_python_and_is_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    fake_py_root = tmp_path / "uv-python" / "cpython-3.11.15-macos-aarch64-none"
+    (fake_py_root / "bin").mkdir(parents=True)
+    fake_py_bin = fake_py_root / "bin" / "python3.11"
+    fake_py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py_bin.chmod(0o755)
+    (fake_py_root / "lib").mkdir()
+    (fake_py_root / "lib" / "marker.txt").write_text("ok", encoding="utf-8")
+
+    fake_uv_dir = tmp_path / "bin"
+    fake_uv_dir.mkdir()
+    fake_uv = fake_uv_dir / "uv"
+    fake_uv.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, cwd=None, env=None, capture_output=False, text=False, check=False):
+        calls.append(list(cmd))
+        if cmd[1:3] == ["python", "install"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1:3] == ["python", "find"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{fake_py_bin}\n", stderr="")
+        if len(cmd) >= 2 and cmd[1] == "-c":
+            return subprocess.CompletedProcess(cmd, 0, stdout="3.11.15\n", stderr="")
+        if cmd[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no pip")
+        if cmd[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="installed pip", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(ctl.subprocess, "run", fake_run)
+    env = ctl.build_scrubbed_env(cache_dir, extra_path_dirs=[str(fake_uv_dir)], user="runneruser")
+
+    seeded = ctl.seed_python_toolcache(cache_dir, minor="3.11", scrubbed_env=env, machine="arm64")
+    expected_dir = cache_dir.resolve() / "work" / "_tool" / "Python" / "3.11.15" / "arm64"
+    assert seeded == expected_dir
+    assert (expected_dir / "bin" / "python").is_symlink()
+    assert (expected_dir / "lib" / "marker.txt").read_text(encoding="utf-8") == "ok"
+    assert (expected_dir.parent / "arm64.complete").exists()
+    assert any(c[1:4] == ["-m", "ensurepip", "--upgrade"] for c in calls)
+
+    # Second call hits existing cache immediately without invoking uv again.
+    calls.clear()
+    second = ctl.seed_python_toolcache(cache_dir, minor="3.11", scrubbed_env=env, machine="arm64")
+    assert second == expected_dir
+    assert calls == []
+
 
