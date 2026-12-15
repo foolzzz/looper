@@ -52,12 +52,18 @@ async def _http_post(
         }
         raw_head = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()) + "\r\n"
         writer.write(raw_head.encode("utf-8") + body)
-        await writer.drain()
+        try:
+            await writer.drain()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
         async with asyncio.timeout(5 * time_scale()):
             raw = (await reader.read()).decode("utf-8", errors="replace")
     finally:
         writer.close()
-        await writer.wait_closed()
+        try:
+            await writer.wait_closed()
+        except (ConnectionResetError, BrokenPipeError):
+            pass
     head, _, resp_body = raw.partition("\r\n\r\n")
     lines = head.split("\r\n")
     parsed_headers: dict[str, str] = {}
