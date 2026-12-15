@@ -88,6 +88,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "tasks.git_commit_push",
     "tasks.pr_create",
     "tasks.file_write",
+    "proactive_delivery.apply_preset",
+    "attention.acknowledge_stale",
     "digital_employees.playbooks_upsert",
     "digital_employees.playbooks_delete",
     "digital_employees.triggers_bind",
