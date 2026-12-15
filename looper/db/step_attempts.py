@@ -86,6 +86,33 @@ async def previous_worker_run(attempt_id: int, task_id: str, step_id: str, *, po
     return result
 
 
+async def previous_worker_attempts(
+    task_id: str,
+    step_id: str,
+    *,
+    before_attempt_id: int | None = None,
+    limit: int = 5,
+    pool: Database | None = None,
+) -> list[dict]:
+    """Recent Worker attempts for ``(task_id, step_id)``, oldest first (last item is immediately preceding)."""
+    rows = await (pool or get_pool()).fetch(
+        "SELECT a.id AS attempt_id, a.attempt, a.profile_id, a.run_outcome, a.failure_kind, "
+        "r.session_id, r.status, r.error, r.metadata "
+        "FROM step_attempts a JOIN llm_records r ON r.id=a.worker_record_id AND r.attempt_id=a.id "
+        "WHERE a.task_id=$1 AND a.step_id=$2 "
+        "AND ($3::bigint IS NULL OR a.id < $3) "
+        "ORDER BY a.id DESC LIMIT $4",
+        task_id, step_id, before_attempt_id, limit,
+    )
+    items: list[dict] = []
+    for row in reversed(rows):
+        entry = dict(row)
+        if isinstance(entry.get("metadata"), str):
+            entry["metadata"] = json.loads(entry["metadata"])
+        items.append(entry)
+    return items
+
+
 async def link_record(attempt_id: int, record_id: int, *, pool: Database | None = None) -> None:
     await (pool or get_pool()).execute('UPDATE llm_records SET attempt_id=$1 WHERE id=$2', attempt_id, record_id)
 

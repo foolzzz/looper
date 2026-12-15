@@ -234,6 +234,73 @@ export async function clearPoolCooldown(accountId: string, quotaGroup?: PoolQuot
   return result.account;
 }
 
+export type PoolOAuthJobState = "pending" | "awaiting_auth" | "completed" | "failed";
+
+export interface PoolOAuthStartResult {
+  job_id: string;
+  provider_id: string;
+  runtime_type: "agy" | "claude-code" | "codex" | "grok";
+  state: PoolOAuthJobState;
+  auth_url: string | null;
+  message: string;
+}
+
+export interface PoolOAuthPollResult {
+  job_id: string;
+  state: PoolOAuthJobState;
+  auth_url: string | null;
+  account_id: string | null;
+  message: string;
+  error: string | null;
+}
+
+export async function startPoolOAuthLogin(
+  providerId: string,
+  options?: { label?: string | null; priority?: number },
+): Promise<PoolOAuthStartResult> {
+  const body: Record<string, unknown> = { provider_id: providerId };
+  if (options?.label !== undefined) body.label = options.label;
+  if (options?.priority !== undefined) body.priority = options.priority;
+  const result = await callV1<PoolOAuthStartResult>("/api/v1/provider_pool/oauth_start", body);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function pollPoolOAuthLogin(jobId: string, signal?: AbortSignal): Promise<PoolOAuthPollResult> {
+  const result = await callV1<PoolOAuthPollResult>(
+    "/api/v1/provider_pool/oauth_poll",
+    { job_id: jobId },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function pinSessionPoolAccount(
+  sessionKey: string,
+  accountId: string | null,
+): Promise<{ session_key: string; account_id: string | null }> {
+  const result = await callV1<{ session_key: string; account_id: string | null }>(
+    "/api/v1/provider_pool/pin_session_account",
+    { session_key: sessionKey, account_id: accountId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function getSessionPoolAccount(
+  sessionKey: string,
+  signal?: AbortSignal,
+): Promise<{ session_key: string; account_id: string | null }> {
+  const result = await callV1<{ session_key: string; account_id: string | null }>(
+    "/api/v1/provider_pool/get_session_account",
+    { session_key: sessionKey },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 /** A ready task's status: created (from the dashboard or by the Manager) and never started. */
 export const READY_STATUS = "init";
 export const READY_LABEL = "Ready — not started";
@@ -1090,6 +1157,32 @@ export class ForeignConversationError extends Error {
 function foreignConversation(error: unknown): ForeignConversationError | null {
   if (!(error instanceof V1Error) || error.status !== 409 || typeof error.details?.manager_id !== "string") return null;
   return new ForeignConversationError(error.message, error.details.manager_id);
+}
+
+export interface ForkSessionResult {
+  session_id: string;
+  manager: string;
+  source_session_id: string;
+  copied_count: number;
+  title: string;
+}
+
+/** Fork a Manager conversation from any message into a new session with copied history (up to 200 messages). */
+export async function forkOperatorSession(params: {
+  session_id: string;
+  manager?: string;
+  up_to_message_id?: number | string | null;
+  title?: string | null;
+}): Promise<ForkSessionResult> {
+  const body: Record<string, unknown> = { session_id: params.session_id };
+  if (params.manager) body.manager = params.manager;
+  if (params.up_to_message_id !== undefined && params.up_to_message_id !== null) {
+    body.up_to_message_id = params.up_to_message_id;
+  }
+  if (params.title !== undefined && params.title !== null) body.title = params.title;
+  const result = await callV1<ForkSessionResult>("/api/v1/operator_chat/fork_session", body);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
 }
 
 /** A session's newest messages (up to 200), oldest first. With `managerId`, a session of another Manager is a
@@ -6254,6 +6347,203 @@ export async function joinRemoteAccessRelay(params: {
   join_secret: string;
 }): Promise<RemoteAccessStatus> {
   const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/relay_join", params);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export type WorkspaceEnvProviderKind = "local" | "ssh_devbox" | "recipe";
+export type WorkspaceEnvInstanceState =
+  | "provisioning"
+  | "ready"
+  | "suspended"
+  | "destroying"
+  | "destroyed"
+  | "failed";
+
+export interface WorkspaceEnvConfig {
+  project_id: string;
+  hooks_enabled: boolean;
+  copy_files: string[];
+  setup_command: string;
+  teardown_command: string;
+  hook_timeout_seconds: number;
+  provider_kind: WorkspaceEnvProviderKind;
+  ssh_host: string;
+  remote_workdir: string;
+  create_command: string;
+  resume_command: string;
+  suspend_command: string;
+  destroy_command: string;
+  updated_at: string | null;
+}
+
+export interface WorkspaceEnvRepoYamlSummary {
+  found: boolean;
+  source: string | null;
+  error: string | null;
+}
+
+export interface WorkspaceEnvInstance {
+  instance_id: string;
+  project_id: string;
+  task_id: string | null;
+  provider_kind: WorkspaceEnvProviderKind;
+  state: WorkspaceEnvInstanceState;
+  endpoint_meta: Record<string, unknown>;
+  last_error: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface WorkspaceEnvProvisionResult {
+  ok: boolean;
+  instance: WorkspaceEnvInstance;
+  stdout: string;
+  stderr: string;
+  error: string;
+  duration_ms: number;
+}
+
+export interface WorkspaceEnvReapResult {
+  ok: boolean;
+  instance: WorkspaceEnvInstance;
+  stdout: string;
+  stderr: string;
+  error: string;
+}
+
+export async function fetchProjectWorkspaceEnv(
+  projectId: string,
+): Promise<{ config: WorkspaceEnvConfig; repo_yaml: WorkspaceEnvRepoYamlSummary }> {
+  const result = await callV1<{ config: WorkspaceEnvConfig; repo_yaml: WorkspaceEnvRepoYamlSummary }>(
+    "/api/v1/workspace_env/get_project",
+    { project_id: projectId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function updateProjectWorkspaceEnv(
+  projectId: string,
+  patch: Partial<Omit<WorkspaceEnvConfig, "project_id" | "updated_at">>,
+): Promise<WorkspaceEnvConfig> {
+  const result = await callV1<{ config: WorkspaceEnvConfig }>(
+    "/api/v1/workspace_env/update_project",
+    { project_id: projectId, ...patch },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.config;
+}
+
+export async function listWorkspaceEnvInstances(params: {
+  project_id?: string;
+  task_id?: string;
+  include_destroyed?: boolean;
+  limit?: number;
+} = {}): Promise<WorkspaceEnvInstance[]> {
+  const result = await callV1<{ instances: WorkspaceEnvInstance[] }>(
+    "/api/v1/workspace_env/list_instances",
+    params,
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result.instances;
+}
+
+export async function provisionWorkspaceEnvTest(
+  projectId: string,
+  taskId?: string | null,
+): Promise<WorkspaceEnvProvisionResult> {
+  const result = await callV1<WorkspaceEnvProvisionResult>(
+    "/api/v1/workspace_env/provision_test",
+    { project_id: projectId, ...(taskId != null ? { task_id: taskId } : {}) },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function reapWorkspaceEnvInstance(
+  instanceId: string,
+): Promise<WorkspaceEnvReapResult> {
+  const result = await callV1<WorkspaceEnvReapResult>(
+    "/api/v1/workspace_env/reap_instance",
+    { instance_id: instanceId },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export interface TaskFileEntry {
+  path: string;
+  kind: "file" | "dir";
+  size: number;
+}
+
+export interface TaskFileTreeResponse {
+  task_id: string;
+  kind: "ok" | "unavailable";
+  entries: TaskFileEntry[];
+  truncated: boolean;
+  reason: "workspace_missing" | "io_error" | null;
+}
+
+export interface TaskFileReadResponse {
+  task_id: string;
+  kind: "ok" | "unavailable";
+  path: string;
+  encoding: "utf-8" | "base64" | null;
+  mime_type: string | null;
+  content: string;
+  size: number;
+  truncated: boolean;
+  binary: boolean;
+  reason: "workspace_missing" | "not_found" | "not_a_file" | "io_error" | null;
+}
+
+export interface TaskLocalPort {
+  port: number;
+  host: string;
+  process: string;
+  pid: number;
+  url: string;
+}
+
+export interface TaskPortsResponse {
+  task_id: string;
+  ports: TaskLocalPort[];
+}
+
+export async function fetchTaskFilesList(
+  taskId: string,
+  maxEntries = 500,
+  signal?: AbortSignal,
+): Promise<TaskFileTreeResponse> {
+  const result = await callV1<TaskFileTreeResponse>(
+    "/api/v1/tasks/files_list",
+    { task_id: taskId, max_entries: maxEntries },
+    { signal },
+  );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchTaskFileRead(
+  taskId: string,
+  path: string,
+  maxBytes?: number,
+  signal?: AbortSignal,
+): Promise<TaskFileReadResponse> {
+  const body: Record<string, unknown> = { task_id: taskId, path };
+  if (typeof maxBytes === "number") body.max_bytes = maxBytes;
+  const result = await callV1<TaskFileReadResponse>("/api/v1/tasks/file_read", body, { signal });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function fetchTaskPortsList(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskPortsResponse> {
+  const result = await callV1<TaskPortsResponse>("/api/v1/tasks/ports_list", { task_id: taskId }, { signal });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

@@ -1,5 +1,5 @@
-import { useEffect, useId, useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, Copy, PauseCircle, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, Clock, Copy, ExternalLink, Loader2, LogIn, PauseCircle, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,9 +8,12 @@ import {
   fetchProviderPoolAccounts,
   importCredentialPoolAccount,
   importHostPoolAccount,
+  pollPoolOAuthLogin,
   pollPoolUsage,
   removePoolAccount,
+  startPoolOAuthLogin,
   updatePoolAccount,
+  type PoolOAuthJobState,
   type ProviderPoolAccount,
   type ProviderPoolWindow,
 } from "@/lib/api";
@@ -223,6 +226,16 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
   const [priority, setPriority] = useState("100");
   const [credentialJson, setCredentialJson] = useState("");
   const [copiedCli, setCopiedCli] = useState(false);
+  const [oauthJob, setOauthJob] = useState<{
+    jobId: string;
+    state: PoolOAuthJobState;
+    authUrl: string | null;
+    accountId: string | null;
+    message: string;
+    error: string | null;
+  } | null>(null);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const reloadRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
 
   const cliCommand = `looper provider-pool login --provider ${providerId}`;
 
@@ -235,12 +248,53 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
       if (!signal?.aborted) setError(errorText(err));
     }
   };
+  reloadRef.current = reload;
 
   useEffect(() => {
     const controller = new AbortController();
+    setOauthJob(null);
     void reload(controller.signal);
     return () => controller.abort();
   }, [providerId]);
+
+  useEffect(() => {
+    if (!oauthJob || oauthJob.state === "completed" || oauthJob.state === "failed") return;
+    let alive = true;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void pollPoolOAuthLogin(oauthJob.jobId, ctrl.signal)
+        .then(async (res) => {
+          if (!alive || ctrl.signal.aborted) return;
+          setOauthJob({
+            jobId: res.job_id,
+            state: res.state,
+            authUrl: res.auth_url,
+            accountId: res.account_id,
+            message: res.message,
+            error: res.error,
+          });
+          if (res.state === "completed") {
+            setNotice(res.message || "OAuth 登录完成并已导入账号。");
+            await reloadRef.current();
+          } else if (res.state === "failed" && res.error) {
+            setError(res.error);
+          }
+        })
+        .catch((err: unknown) => {
+          if (!alive || ctrl.signal.aborted) return;
+          setOauthJob((prev) =>
+            prev
+              ? { ...prev, state: "failed", error: errorText(err), message: "轮询登录状态失败" }
+              : null,
+          );
+        });
+    }, 1200);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [oauthJob]);
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -252,6 +306,33 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
       setError(errorText(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStartOAuthLogin = () =>
+    void runAction(async () => {
+      const started = await startPoolOAuthLogin(providerId);
+      setOauthJob({
+        jobId: started.job_id,
+        state: started.state,
+        authUrl: started.auth_url,
+        accountId: null,
+        message: started.message,
+        error: null,
+      });
+      if (started.state === "completed") {
+        setNotice(started.message || "OAuth 登录完成并已导入账号。");
+        await reload();
+      }
+    });
+
+  const handleCopyAuthUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedAuthUrl(true);
+      setTimeout(() => setCopiedAuthUrl(false), 1800);
+    } catch {
+      setCopiedAuthUrl(false);
     }
   };
 
@@ -315,6 +396,16 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
+            onClick={handleStartOAuthLogin}
+          >
+            <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+            + OAuth 登录新账号
+          </Button>
           <Button type="button" size="sm" variant="outline" disabled={busy} onClick={handleImportHost}>
             Import host login
           </Button>
@@ -339,6 +430,57 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
           {copiedCli ? "Copied" : "Copy"}
         </Button>
       </div>
+
+      {oauthJob && (
+        <div
+          role="status"
+          aria-label="隔离 OAuth 登录状态"
+          className="space-y-2 rounded-md border border-primary/30 bg-background p-3 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-foreground">
+              {(oauthJob.state === "pending" || oauthJob.state === "awaiting_auth") && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
+              )}
+              {oauthJob.state === "completed" && (
+                <CheckCircle2 className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+              )}
+              {oauthJob.state === "failed" && (
+                <AlertTriangle className="h-3.5 w-3.5 text-destructive" aria-hidden="true" />
+              )}
+              <span>{oauthJob.message || "正在进行隔离 OAuth 登录…"}</span>
+            </div>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label="关闭 OAuth 登录面板"
+              className="h-6 w-6"
+              onClick={() => setOauthJob(null)}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
+          </div>
+          {oauthJob.authUrl && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2.5 py-1.5">
+              <a
+                href={oauthJob.authUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-w-0 flex-1 items-center gap-1 truncate font-mono text-primary underline-offset-2 hover:underline"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">{oauthJob.authUrl}</span>
+              </a>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void handleCopyAuthUrl(oauthJob.authUrl!)}>
+                <Copy className="mr-1 h-3 w-3" aria-hidden="true" />
+                {copiedAuthUrl ? "已复制" : "复制链接"}
+              </Button>
+            </div>
+          )}
+          {oauthJob.error && <p className="break-words text-destructive">{oauthJob.error}</p>}
+        </div>
+      )}
 
       {notice && (
         <p role="status" className="text-xs text-foreground">

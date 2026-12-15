@@ -14,6 +14,8 @@ _QUOTA_GROUP = {"type": "string", "enum": ["all", "gemini", "3p"]}
 _STATUS = {"type": "string", "enum": ["active", "paused", "signed_out"]}
 _MUTABLE_STATUS = {"type": "string", "enum": ["active", "paused"]}
 _AUTH_SLOT = {"type": "string", "enum": ["default", "legacy", "unified"]}
+_OAUTH_STATE = {"type": "string", "enum": ["pending", "awaiting_auth", "completed", "failed"]}
+_NON_EMPTY_STR = {"type": "string", "minLength": 1}
 
 POOL_COOLDOWN = _object(
     {
@@ -168,6 +170,66 @@ OPERATIONS = (
         credential_write=False,
         level=ActionLevel.INSIDE,
     ),
+    _op(
+        "oauth_start",
+        "Start an isolated background OAuth login flow for a provider pool; operator only.",
+        _object(
+            {"provider_id": _NON_EMPTY_STR, "label": _NULL_STR, "priority": _INT},
+            ["provider_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "job_id": _STR,
+                "provider_id": _STR,
+                "runtime_type": {"type": "string", "enum": ["agy", "claude-code", "codex", "grok"]},
+                "state": _OAUTH_STATE,
+                "auth_url": _NULL_STR,
+                "message": _STR,
+            },
+            closed=True,
+        ),
+        risk="write",
+        credential_write=True,
+        level=ActionLevel.MACHINE,
+    ),
+    _op(
+        "oauth_poll",
+        "Poll status of a background isolated OAuth login job; operator only.",
+        _object({"job_id": _NON_EMPTY_STR}, ["job_id"], closed=True),
+        _object(
+            {
+                "job_id": _STR,
+                "state": _OAUTH_STATE,
+                "auth_url": _NULL_STR,
+                "account_id": _NULL_STR,
+                "message": _STR,
+                "error": _NULL_STR,
+            },
+            closed=True,
+        ),
+        risk="read",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
+    _op(
+        "pin_session_account",
+        "Pin or clear a preferred pooled OAuth account for a session; operator only.",
+        _object({"session_key": _NON_EMPTY_STR, "account_id": _NULL_STR}, ["session_key"], closed=True),
+        _object({"session_key": _STR, "account_id": _NULL_STR}, closed=True),
+        risk="write",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
+    _op(
+        "get_session_account",
+        "Get the pinned pooled OAuth account for a session; operator only.",
+        _object({"session_key": _NON_EMPTY_STR}, ["session_key"], closed=True),
+        _object({"session_key": _STR, "account_id": _NULL_STR}, closed=True),
+        risk="read",
+        credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
@@ -231,6 +293,32 @@ async def run(server, operation, arguments, principal, headers):
                 account_id=arguments.get("account_id"),
             )
             return {"accounts": accounts}
+
+        if action == "oauth_start":
+            return await account_pool.start_oauth_login(
+                arguments["provider_id"],
+                label=arguments.get("label"),
+                priority=int(arguments.get("priority", 100)),
+                runtime_root=runtime_root,
+            )
+
+        if action == "oauth_poll":
+            return account_pool.poll_oauth_login(arguments["job_id"])
+
+        if action == "pin_session_account":
+            session_key = arguments["session_key"].strip()
+            raw_account_id = arguments.get("account_id")
+            account_id = raw_account_id.strip() if isinstance(raw_account_id, str) and raw_account_id.strip() else None
+            if account_id is not None:
+                row = await db_pool.get_account(account_id)
+                if row is None:
+                    raise PublicOpError(ErrorCode.NOT_FOUND, "pool account not found")
+            pinned = account_pool.pin_session_account(session_key, account_id)
+            return {"session_key": session_key, "account_id": pinned}
+
+        if action == "get_session_account":
+            session_key = arguments["session_key"].strip()
+            return {"session_key": session_key, "account_id": account_pool.get_pinned_account(session_key)}
 
         # clear_cooldown
         account_id = arguments["account_id"]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal } from "lucide-react";
+import { Columns2, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
+import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
 import {
   channelBadgeLabel,
@@ -14,8 +14,11 @@ import {
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
+import { WorkFileExplorer } from "@/components/work-file-explorer";
 import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
-import { WorkTerminalDrawer, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import { WorkLivePreview } from "@/components/work-live-preview";
+import { WorkSplitPane, type WorkSplitInspectorTab } from "@/components/work-split-pane";
+import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
@@ -29,7 +32,7 @@ import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
-import { fetchChatTargets, fetchTaskDetail, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
+import { fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
@@ -239,9 +242,13 @@ function WorkPageContent({
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
-  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff" | "git_pr">("conversation");
+  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | WorkSplitInspectorTab>("conversation");
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [splitTab, setSplitTab] = useState<WorkSplitInspectorTab>("files");
   const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [taskResumeCommand, setTaskResumeCommand] = useState<string | null>(null);
+  const [forkingSession, setForkingSession] = useState(false);
   const hasDesktopTerminal = Boolean(getDesktopTerminalBridge());
   const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
@@ -354,7 +361,7 @@ function WorkPageContent({
   useEffect(() => {
     if (isUnstartedTask(selected?.status)) setDraftControlId(taskId);
   }, [taskId, selected?.status]);
-  useEffect(() => { setControlBusy(false); setDraftSaving(false); setTaskCenterTab("conversation"); setDiffFocusPath(null); setTerminalOpen(false); }, [taskId]);
+  useEffect(() => { setControlBusy(false); setDraftSaving(false); setTaskCenterTab("conversation"); setSplitOpen(false); setDiffFocusPath(null); setTerminalOpen(false); }, [taskId]);
   useEffect(() => {
     setDrawers(stack => {
       const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
@@ -608,6 +615,21 @@ function WorkPageContent({
       setRestoringSession(false);
     }
   }, [restoringSession, bumpSessions]);
+  const handleForkManagerMessage = useCallback(async (message: WorkPaneMessage, sessionId: string) => {
+    if (forkingSession || !sessionId) return;
+    setForkingSession(true);
+    try {
+      const result = await forkOperatorSession({
+        session_id: sessionId,
+        manager: activeManagerId,
+        up_to_message_id: message.id,
+      });
+      openManagerSession(result.manager || activeManagerId, result.session_id);
+      bumpSessions();
+    } finally {
+      setForkingSession(false);
+    }
+  }, [activeManagerId, forkingSession, openManagerSession, bumpSessions]);
 
   const openSwitcher = useCallback(() => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -656,6 +678,37 @@ function WorkPageContent({
     || selected?.task_workspace?.workspace_dir
     || selected?.work_dir
     || "";
+  useEffect(() => {
+    if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) {
+      setTaskResumeCommand(null);
+      return;
+    }
+    let alive = true;
+    fetchLlmRecords({
+      task_id: taskId,
+      ...(selectedTaskAgentId ? { agent_id: selectedTaskAgentId } : {}),
+      limit: 10,
+    }).then((records) => {
+      if (!alive) return;
+      let derived: string | null = null;
+      for (const rec of records) {
+        const meta = (rec.metadata ?? {}) as Record<string, unknown>;
+        const profile = (meta.profile ?? meta.agent ?? {}) as Record<string, unknown>;
+        const runtime = (profile.runtime ?? {}) as Record<string, unknown>;
+        const runtimeType = typeof runtime.type === "string" ? runtime.type : null;
+        const candidate = buildCliResumeCommand(runtimeType, rec.session_id);
+        if (candidate) {
+          derived = candidate;
+          break;
+        }
+      }
+      setTaskResumeCommand(derived);
+    }).catch(() => {
+      if (alive) setTaskResumeCommand(null);
+    });
+    return () => { alive = false; };
+  }, [hasDesktopTerminal, taskId, taskTerminalCwd, selectedTaskAgentId, selected?.status]);
+
   useEffect(() => {
     if (!hasDesktopTerminal || !taskId || !taskTerminalCwd) return;
     const onKey = (event: KeyboardEvent) => {
@@ -741,6 +794,49 @@ function WorkPageContent({
     return next;
   }, [taskId]);
 
+  const appendToTaskComposer = useCallback((snippet: string) => {
+    if (!taskId || !snippet.trim()) return;
+    const identity = globalMode === "task"
+      ? ({ kind: "task", taskId } as const)
+      : ({ kind: "planner", taskId } as const);
+    const key = workConversationKey(identity);
+    const existing = conversations.read(key).draft;
+    const separator = existing.trim() ? (snippet.includes("\n") ? "\n\n" : " ") : "";
+    conversations.patch(key, { draft: `${existing.trimEnd()}${separator}${snippet}` });
+    if (!splitOpen && taskCenterTab !== "conversation") {
+      setTaskCenterTab("conversation");
+    }
+    window.setTimeout(() => {
+      conversation.current?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"]')?.focus();
+    }, 0);
+  }, [taskId, globalMode, conversations, splitOpen, taskCenterTab]);
+
+  const toggleSplitMode = useCallback(() => {
+    setSplitOpen((prev) => {
+      if (!prev) {
+        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
+          setSplitTab(taskCenterTab);
+        }
+        setTaskCenterTab("conversation");
+        return true;
+      }
+      return false;
+    });
+  }, [taskCenterTab]);
+
+  const selectCenterView = useCallback((next: "conversation" | WorkSplitInspectorTab) => {
+    if (next === "conversation") {
+      setSplitOpen(false);
+      setTaskCenterTab("conversation");
+      return;
+    }
+    if (splitOpen) {
+      setSplitTab(next);
+    } else {
+      setTaskCenterTab(next);
+    }
+  }, [splitOpen]);
+
   const detailBody = selected ? (
     <>
       <WorkSteps task={selected} onOpenGate={step => openGate(step.step_key)} />
@@ -758,7 +854,11 @@ function WorkPageContent({
       <WorkGates task={selected} onOpenGate={openGate} />
       <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
         awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
-        onSelectFile={(path) => { setDiffFocusPath(path); setTaskCenterTab("diff"); }} /></div>
+        onSelectFile={(path) => {
+          setDiffFocusPath(path);
+          if (splitOpen) setSplitTab("diff");
+          else setTaskCenterTab("diff");
+        }} /></div>
       <WorkCost task={selected} />
     </>
   ) : null;
@@ -870,6 +970,7 @@ function WorkPageContent({
                 mentions={projectMentions}
                 onSessionChange={(nextSid) => openManagerSession(activeManagerId, nextSid)}
                 onMessageActivity={bumpSessions}
+                onForkFromMessage={handleForkManagerMessage}
               />
             </>
           ) : !selected ? (
@@ -903,7 +1004,7 @@ function WorkPageContent({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                     {hasDesktopTerminal && taskTerminalCwd && (
                       <Button
                         type="button"
@@ -919,31 +1020,61 @@ function WorkPageContent({
                         <kbd className="hidden rounded bg-muted/70 px-1 font-mono text-[10px] sm:inline">⌘J</kbd>
                       </Button>
                     )}
+                    <Button
+                      type="button"
+                      variant={splitOpen ? "outline" : "ghost"}
+                      size="sm"
+                      aria-pressed={splitOpen}
+                      onClick={toggleSplitMode}
+                      title={splitOpen ? "关闭双栏分屏" : "开启双栏分屏（对话 + 检查器）"}
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>分屏</span>
+                    </Button>
                     <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/80 bg-muted/40 p-0.5">
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={taskCenterTab === "conversation"}
-                        onClick={() => setTaskCenterTab("conversation")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        aria-selected={!splitOpen && taskCenterTab === "conversation"}
+                        onClick={() => selectCenterView("conversation")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${!splitOpen && taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         对话
                       </button>
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={taskCenterTab === "diff"}
-                        onClick={() => setTaskCenterTab("diff")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "diff" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        aria-selected={splitOpen ? splitTab === "diff" : taskCenterTab === "diff"}
+                        onClick={() => selectCenterView("diff")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "diff" : taskCenterTab === "diff") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         代码改动
                       </button>
                       <button
                         type="button"
                         role="tab"
-                        aria-selected={taskCenterTab === "git_pr"}
-                        onClick={() => setTaskCenterTab("git_pr")}
-                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "git_pr" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                        aria-selected={splitOpen ? splitTab === "files" : taskCenterTab === "files"}
+                        onClick={() => selectCenterView("files")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "files" : taskCenterTab === "files") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        文件
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={splitOpen ? splitTab === "preview" : taskCenterTab === "preview"}
+                        onClick={() => selectCenterView("preview")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        预览
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr"}
+                        onClick={() => selectCenterView("git_pr")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "git_pr" : taskCenterTab === "git_pr") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
                       >
                         Git &amp; PR
                       </button>
@@ -951,7 +1082,7 @@ function WorkPageContent({
                     </div>
                   )}
                 </div>
-                {stepAgents.length > 0 && taskCenterTab === "conversation" && (
+                {stepAgents.length > 0 && (splitOpen || taskCenterTab === "conversation") && (
                   <div role="tablist" aria-label="任务智能体会话" className="flex flex-wrap items-center gap-1.5 pt-1">
                     <button
                       type="button"
@@ -986,35 +1117,76 @@ function WorkPageContent({
                 disabled={draftSaving} compact onResult={onControlResult} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
-                {taskCenterTab === "diff" ? (
-                  <WorkDiffViewer
-                    taskId={taskId}
-                    initialPath={diffFocusPath}
-                    dispatchMode={globalMode === "task" ? "task" : "planner"}
-                    onSentToAgent={() => setTaskCenterTab("conversation")}
-                  />
-                ) : taskCenterTab === "git_pr" ? (
-                  <WorkGitPrPanel
-                    taskId={taskId}
-                    dispatchMode={globalMode === "task" ? "task" : "planner"}
-                    onSentToAgent={() => setTaskCenterTab("conversation")}
-                  />
-                ) : selectedStepAgent ? (
-                  <WorkAgentTranscript
-                    taskId={taskId}
-                    agent={selectedStepAgent}
-                    canSendToPlanner={Boolean(plannerAgent?.can_send)}
-                    onSentToPlanner={() => openTaskAgent(taskId)}
-                  />
-                ) : isUnstartedTask(selected.status) ? <div className="min-h-0 flex-1 overflow-y-auto"><WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
-                  disabled={controlBusy} onBusy={setDraftSaving} /></div>
-                  : !globalMode ? <p role="status" className="p-4">正在检查对话可用性</p>
-                  : globalMode === "task"
-                    ? <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
-                    : <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />}
+                {(() => {
+                  const conversationPane = selectedStepAgent ? (
+                    <WorkAgentTranscript
+                      taskId={taskId}
+                      agent={selectedStepAgent}
+                      canSendToPlanner={Boolean(plannerAgent?.can_send)}
+                      onSentToPlanner={() => openTaskAgent(taskId)}
+                    />
+                  ) : isUnstartedTask(selected.status) ? (
+                    <div className="min-h-0 flex-1 overflow-y-auto">
+                      <WorkDraft key={taskId} task={selected} onRefresh={refreshDetail} disabled={controlBusy} onBusy={setDraftSaving} />
+                    </div>
+                  ) : !globalMode ? (
+                    <p role="status" className="p-4">正在检查对话可用性</p>
+                  ) : globalMode === "task" ? (
+                    <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
+                  ) : (
+                    <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />
+                  );
+
+                  const renderInspector = (tab: WorkSplitInspectorTab) => {
+                    if (tab === "diff") {
+                      return (
+                        <WorkDiffViewer
+                          taskId={taskId}
+                          initialPath={diffFocusPath}
+                          dispatchMode={globalMode === "task" ? "task" : "planner"}
+                          onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
+                        />
+                      );
+                    }
+                    if (tab === "files") {
+                      return <WorkFileExplorer taskId={taskId} onReferencePath={appendToTaskComposer} />;
+                    }
+                    if (tab === "git_pr") {
+                      return (
+                        <WorkGitPrPanel
+                          taskId={taskId}
+                          dispatchMode={globalMode === "task" ? "task" : "planner"}
+                          onSentToAgent={() => { if (!splitOpen) setTaskCenterTab("conversation"); }}
+                        />
+                      );
+                    }
+                    return <WorkLivePreview taskId={taskId} onInsertElementContext={appendToTaskComposer} />;
+                  };
+
+                  if (splitOpen && !isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status)) {
+                    return (
+                      <WorkSplitPane
+                        left={conversationPane}
+                        activeTab={splitTab}
+                        onTabChange={setSplitTab}
+                        onClose={() => setSplitOpen(false)}
+                        renderRight={renderInspector}
+                      />
+                    );
+                  }
+                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr") {
+                    return renderInspector(taskCenterTab);
+                  }
+                  return conversationPane;
+                })()}
               </div>
               {hasDesktopTerminal && taskTerminalCwd && (
-                <WorkTerminalDrawer cwd={taskTerminalCwd} open={terminalOpen} onClose={() => setTerminalOpen(false)} />
+                <WorkTerminalDrawer
+                  cwd={taskTerminalCwd}
+                  open={terminalOpen}
+                  onClose={() => setTerminalOpen(false)}
+                  resumeCommand={taskResumeCommand || buildCliResumeCommand(profileSnapshot?.effective?.runtime, null)}
+                />
               )}
             </>
           )}

@@ -86,6 +86,8 @@ export interface WorkConversationProps {
   /** Server `turn_state`. Absent unless this pane is a task thread. */
   turnState?: "idle" | "running" | "interrupted";
   banner?: string;
+  /** Manager view only: fork a new session up to this message. */
+  onForkFromMessage?: (message: WorkPaneMessage) => void;
 }
 
 export const WORK_COMPOSER_COPY: ComposerCopy = {
@@ -320,7 +322,10 @@ export function WorkConversation(props: WorkConversationProps) {
           : (history !== "error" || shown.length > 0) && shown.map(message => <div key={message.id} data-feed-key={`message:${message.id}`}
             data-row-time={Date.parse(message.created_at ?? "") || undefined} className="shrink-0">
             {position.divider === `message:${message.id}` && <WorkSinceAway />}
-            <WorkMessageRow message={message} />
+            <WorkMessageRow
+              message={message}
+              onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
+            />
           </div>)}
       </div>
       <SelectionQuoteButton
@@ -380,9 +385,26 @@ export function WorkConversation(props: WorkConversationProps) {
 }
 
 /** Manager adapter mounts only while the Work page selects a Manager (default or fleet). */
-export function ManagerWorkConversation(props: UseWorkManagerConversationOptions & { mentions?: ComposerMentionItem[] } = {}) {
-  const { mentions, ...hookOptions } = props;
-  return <WorkConversation {...useWorkManagerConversation(hookOptions)} mentions={mentions} />;
+export function ManagerWorkConversation(
+  props: UseWorkManagerConversationOptions & {
+    mentions?: ComposerMentionItem[];
+    onForkFromMessage?: (message: WorkPaneMessage, sessionId: string) => void | Promise<void>;
+  } = {},
+) {
+  const { mentions, onForkFromMessage, ...hookOptions } = props;
+  const conversation = useWorkManagerConversation(hookOptions);
+  const currentSessionId = conversation.identity.kind === "manager" ? (conversation.identity.sessionId ?? "") : "";
+  return (
+    <WorkConversation
+      {...conversation}
+      mentions={mentions}
+      onForkFromMessage={
+        onForkFromMessage && currentSessionId
+          ? (message) => void onForkFromMessage(message, currentSessionId)
+          : undefined
+      }
+    />
+  );
 }
 
 /** Task-thread adapter. The Work page mounts it only while `tasks.conversations.enabled` is on. */

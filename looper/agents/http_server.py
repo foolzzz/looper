@@ -40,7 +40,7 @@ from ..ops_config import OpsConfig
 from . import (
     api_v1, attention, config_imports, config_transfer, direct_tls, keeper, kept_dirs, knowledge,
     links, mobile_auth, mobile_push, operator_auth, overview, projects, request_guard,
-    self_check,
+    self_check, webhooks,
 )
 from .remote_access import RemoteAccessController
 from .broadcast import Broadcaster
@@ -149,6 +149,7 @@ def _serialize(obj: Any) -> Any:
 
 
 HTTP_200 = "200 OK"
+HTTP_202 = "202 Accepted"
 HTTP_303 = "303 See Other"
 HTTP_400 = "400 Bad Request"
 HTTP_401 = "401 Unauthorized"
@@ -159,6 +160,7 @@ HTTP_409 = "409 Conflict"
 HTTP_413 = "413 Content Too Large"
 HTTP_500 = "500 Internal Server Error"
 HTTP_429 = "429 Too Many Requests"
+HTTP_502 = "502 Bad Gateway"
 HTTP_503 = "503 Service Unavailable"
 # same-origin, not no-referrer: under no-referrer a browser sends `Origin: null` with the form's POST,
 # which the same-origin check refuses. Nothing leaves for another site either way.
@@ -206,6 +208,7 @@ def _stat_or_read_static(
 AGENT_API = "/api/agent/v1/"
 _RE_AGENT_OP = re.compile(r"^/api/agent/v1/ops/([a-z_]{1,64})$")
 _RE_EVIDENCE = re.compile(r"^/api/v1/evidence/([^/]+)/([^/]+)/([^/]+)$")
+_RE_WEBHOOK = re.compile(r"^/api/webhooks/([^/]+)$")
 # asyncpg rejects a run id outside signed 64-bit as a database error. Refuse it before querying.
 _INT64_MAX = 2**63 - 1
 
@@ -834,6 +837,8 @@ class AgentHTTPServer:
                    else REQUEST_BODY_MAX_BYTES)
             if area is operator_auth.Access.SIGN_IN:
                 cap = 4096
+            elif area is operator_auth.Access.WEBHOOK:
+                cap = webhooks.WEBHOOK_BODY_MAX_BYTES
             body = b""
             try:
                 content_length = int(headers.get("content-length", "0"))
@@ -878,6 +883,8 @@ class AgentHTTPServer:
                 await self._handle_mobile_api(
                     method, path, query, headers, body, peer_host, local, reader, writer, is_tls=is_tls
                 )
+            elif area is operator_auth.Access.WEBHOOK:
+                await self._handle_webhook_api(method, path, headers, body, writer)
             elif area is operator_auth.Access.AGENT:
                 await self._handle_agent_api(method, path, headers, body, writer)
             elif area is operator_auth.Access.CLIENT:
@@ -1792,6 +1799,38 @@ class AgentHTTPServer:
 
         mobile_auth.log_auth_rejected(reason="invalid", path=path, peer_host=peer_host)
         return None, False, (HTTP_401, {"error": "unauthorized"})
+
+    async def _handle_webhook_api(
+        self,
+        method: str,
+        path: str,
+        headers: Mapping[str, str],
+        body: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        if method != "POST":
+            writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+        match = _RE_WEBHOOK.fullmatch(path)
+        if match is None:
+            writer.write(_json_response(HTTP_404, {"error": "webhook_not_found"}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+        webhook_id = urllib.parse.unquote(match.group(1))
+        status_code, payload = await webhooks.process_inbound_webhook(self, webhook_id, body, headers)
+        status_line = {
+            200: HTTP_200,
+            202: HTTP_202,
+            400: HTTP_400,
+            401: HTTP_401,
+            403: HTTP_403,
+            404: HTTP_404,
+            413: HTTP_413,
+            502: HTTP_502,
+        }.get(status_code, HTTP_500)
+        writer.write(_json_response(status_line, _serialize(payload), headers=V1_HEADERS))
+        await writer.drain()
 
     async def _handle_mobile_api(
         self,

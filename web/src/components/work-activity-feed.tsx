@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { GitFork } from "lucide-react";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
@@ -245,11 +246,18 @@ const WORK_STEER_LABELS: Record<SteerState, string> = {
   disconnected: "连接中断，未确认是否回答；没看到回答请重发",
 };
 
-export function WorkMessageRow({ message }: { message: WorkPaneMessage }) {
+export function WorkMessageRow({
+  message,
+  onFork,
+}: {
+  message: WorkPaneMessage;
+  onFork?: (message: WorkPaneMessage) => void;
+}) {
   const known = message.role === "user" || message.role === "assistant";
+  const showFork = Boolean(onFork && known && !message.streaming);
   return (
     <div data-message-id={message.id} data-role={message.role} data-steer-state={message.steerState}
-      className={cn("flex", message.role === "user" ? "justify-end" : "justify-start")}>
+      className={cn("group flex flex-col", message.role === "user" ? "items-end" : "items-start")}>
       <div className={cn("min-w-0 max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed [overflow-wrap:anywhere]",
         message.role === "user" ? "border border-border bg-card text-card-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
           : known ? "bg-muted/55 text-foreground" : "text-muted-foreground")}>
@@ -263,6 +271,20 @@ export function WorkMessageRow({ message }: { message: WorkPaneMessage }) {
         )}
         {message.outcome === "stopped" && <p className="mt-1.5 text-xs text-muted-foreground">已停止</p>}
       </div>
+      {showFork && (
+        <div className="mt-1 flex items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <button
+            type="button"
+            onClick={() => onFork?.(message)}
+            aria-label="分叉会话"
+            title="从此消息分叉新会话"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <GitFork className="h-3 w-3" aria-hidden="true" />
+            <span>分叉会话</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

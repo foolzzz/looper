@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -414,3 +415,87 @@ async def messages_page(session_id: str, *, after: str | None = None, limit: int
         "SELECT message_id, role, content, created_at FROM chat_messages WHERE session_id = $1 AND id > $2 "
         "ORDER BY id LIMIT $3", session_id, after_id, limit + 1)
     return [dict(r) for r in rows[:limit]], len(rows) > limit
+
+
+async def resolve_message_row_id(
+    session_id: str,
+    up_to_message_id: int | str,
+    *,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Resolve an integer row id or string ``message_id`` within ``session_id``."""
+    if type(up_to_message_id) is int:
+        if up_to_message_id <= 0:
+            raise ValueError("up_to_message_id must be positive")
+        return up_to_message_id
+    if not isinstance(up_to_message_id, str) or not up_to_message_id.strip():
+        raise ValueError("up_to_message_id must be a positive integer or non-empty message_id")
+    row_id = await (pool or get_pool()).fetchval(
+        "SELECT id FROM chat_messages WHERE session_id = $1 AND message_id = $2",
+        session_id,
+        up_to_message_id,
+    )
+    if row_id is None:
+        raise UnknownCursor(up_to_message_id)
+    return int(row_id)
+
+
+async def copy_session_messages(
+    source_session_id: str,
+    target_session_id: str,
+    *,
+    up_to_message_id: int | str | None = None,
+    limit: int = 200,
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Copy up to ``limit`` (capped at 200) messages from ``source_session_id`` into ``target_session_id``
+    in chronological storage order, stopping at ``up_to_message_id`` when provided."""
+    effective_limit = max(1, min(int(limit), 200))
+    pool = pool or get_pool()
+    cutoff_id = (
+        await resolve_message_row_id(source_session_id, up_to_message_id, pool=pool)
+        if up_to_message_id is not None
+        else None
+    )
+    rows = await pool.fetch(
+        """
+        SELECT message_id, role, content, channel, created_at, delivery_failure, delivery_error FROM (
+            SELECT id, message_id, role, content, channel, created_at, delivery_failure, delivery_error
+            FROM chat_messages
+            WHERE session_id = $1 AND ($2::bigint IS NULL OR id <= $2)
+            ORDER BY id DESC
+            LIMIT $3
+        ) sub
+        ORDER BY id ASC
+        """,
+        source_session_id,
+        cutoff_id,
+        effective_limit,
+    )
+    if not rows:
+        return 0
+    prefix = uuid.uuid4().hex[:8]
+    async with _connection(pool) as conn:
+        own = not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            for idx, row in enumerate(rows):
+                copied_msg_id = f"fork-{prefix}-{idx}"
+                await conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        session_id, message_id, role, content, channel, created_at,
+                        delivery_failure, delivery_error
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (session_id, message_id) DO NOTHING
+                    """,
+                    target_session_id,
+                    copied_msg_id,
+                    row["role"],
+                    row["content"],
+                    row["channel"] or "web",
+                    row["created_at"],
+                    row["delivery_failure"],
+                    row["delivery_error"],
+                )
+    return len(rows)

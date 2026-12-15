@@ -413,8 +413,20 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.list", "provider_pool.import_host", "provider_pool.import_credential",
         "provider_pool.update", "provider_pool.remove", "provider_pool.poll_usage",
         "provider_pool.clear_cooldown",
+        "provider_pool.oauth_start", "provider_pool.oauth_poll",
+        "provider_pool.pin_session_account", "provider_pool.get_session_account",
+        # Operator session forking: operator-only message snapshot copy; no Manager tool.
+        "operator_chat.fork_session",
         # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
         "tasks.diff",
+        # Declarative worktree lifecycle hooks & pluggable remote env provider (Phase E5): operator-only, no Manager tool.
+        "workspace_env.get_project", "workspace_env.update_project",
+        "workspace_env.list_instances", "workspace_env.provision_test", "workspace_env.reap_instance",
+        # Event-driven Webhook Gateway (Phase E2): operator-only webhook management & deliveries; no Manager tool.
+        "webhooks.list", "webhooks.create", "webhooks.update", "webhooks.delete",
+        "webhooks.rotate_secret", "webhooks.deliveries_list", "webhooks.test_fire",
+        # Workbench file explorer & live preview port discovery: operator-only read-only machine ops; no Manager tool.
+        "tasks.files_list", "tasks.file_read", "tasks.ports_list",
         # Workbench Git & PR / CI closed-loop panel: operator-only local git and gh operations; no Manager tool.
         "tasks.git_status", "tasks.git_commit_push", "tasks.pr_status", "tasks.pr_create"}
     assert old - ids == set()
