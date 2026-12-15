@@ -2,15 +2,79 @@
 
 import asyncio
 import base64
+import errno
 import logging
 import os
 import signal
+import socket
+from pathlib import Path
 
 from . import CHUNK, SOCKET, SOCKET_PATH_MAX, STDERR, STDIN, STDOUT, EndReason
 from .protocol import (MAX_FRAME_BYTES, MAX_STDIN_BYTES, PROTOCOL_VERSIONS, ErrorCode,
                        KeeperError, KeeperSignal, Stream, decode_data, encode, negotiate, read_frame)
 
 logger = logging.getLogger(__name__)
+
+_SOCKET_PROBE_TIMEOUT_SEC = 0.2
+_SOCKET_BACKLOG = 128
+
+
+def _is_socket_live(path: Path) -> bool:
+    """Return True if a live keeper is currently listening on ``path``."""
+    if not os.path.lexists(path):
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(_SOCKET_PROBE_TIMEOUT_SEC)
+        probe.connect(os.fsencode(path))
+        return True
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except (TimeoutError, BlockingIOError):
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINPROGRESS):
+            return True
+        return False
+    finally:
+        probe.close()
+
+
+def _temp_socket_path(path: Path) -> Path:
+    """Sibling temporary socket path ``<sock_path>.tmp.<pid>`` within ``SOCKET_PATH_MAX``."""
+    candidate = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    if len(os.fsencode(candidate)) <= SOCKET_PATH_MAX:
+        return candidate
+    short = path.with_name(f".k{os.getpid()}")
+    if len(os.fsencode(short)) <= SOCKET_PATH_MAX:
+        return short
+    raise OSError("socket path too long")
+
+
+def _bind_socket_atomically(path: Path) -> socket.socket:
+    """Bind a private ``0600`` sibling socket, check liveness, and publish via ``os.replace``."""
+    if len(os.fsencode(path)) > SOCKET_PATH_MAX:
+        raise OSError("socket path too long")
+    tmp_path = _temp_socket_path(path)
+    tmp_path.unlink(missing_ok=True)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.bind(os.fsencode(tmp_path))
+        os.chmod(tmp_path, 0o600)
+        sock.listen(_SOCKET_BACKLOG)
+        sock.setblocking(False)
+        if _is_socket_live(path):
+            raise OSError(errno.EADDRINUSE, "live keeper already listening on socket", str(path))
+        os.replace(tmp_path, path)
+    except BaseException:
+        sock.close()
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return sock
+
+
+def _unlink_quiet(path: Path) -> None:
+    path.unlink(missing_ok=True)
 
 
 class KeeperServer:
@@ -24,10 +88,13 @@ class KeeperServer:
         self.listener = None
 
     async def start(self):
-        if len(os.fsencode(self.path)) > SOCKET_PATH_MAX:
-            raise OSError("socket path too long")
-        self.listener = await asyncio.start_unix_server(self._accept, path=self.path, limit=MAX_FRAME_BYTES)
-        os.chmod(self.path, 0o600)
+        sock = await asyncio.to_thread(_bind_socket_atomically, self.path)
+        try:
+            self.listener = await asyncio.start_unix_server(self._accept, sock=sock, limit=MAX_FRAME_BYTES)
+        except BaseException:
+            sock.close()
+            await asyncio.to_thread(_unlink_quiet, self.path)
+            raise
         self.keeper._write_state(socket=str(self.path))
 
     async def _accept(self, reader, writer):
