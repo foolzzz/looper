@@ -17,7 +17,18 @@ const api = vi.hoisted(() => ({
   fetchGateThread: vi.fn(),
 }));
 vi.mock("@/lib/api", async (original) => ({ ...await original<typeof import("@/lib/api")>(), ...api }));
-vi.mock("@/components/work-list", () => ({ WorkList: () => <aside>Tasks</aside> }));
+vi.mock("@/components/work-list", () => ({
+  WorkList: ({ onCollapseLeft }: { onCollapseLeft?: () => void }) => (
+    <aside>
+      Tasks
+      {onCollapseLeft && (
+        <button type="button" aria-label="收起左栏" onClick={onCollapseLeft}>
+          收起左栏
+        </button>
+      )}
+    </aside>
+  ),
+}));
 vi.mock("@/components/work-switcher", () => ({ WorkSwitcher: () => null }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -107,12 +118,18 @@ describe("work window columns", () => {
 
     const leftPane = host.querySelector('aside[data-work-list-pane]') as HTMLElement;
     expect(leftPane.hidden).toBe(false);
+    // Collapse button lives inside the left pane, not next to the center title.
+    const centerHeader = host.querySelector('header[aria-label="当前任务"]')!;
+    expect(centerHeader.querySelector('button[aria-label="收起左栏"]')).toBeNull();
+    expect(leftPane.querySelector('button[aria-label="收起左栏"]')).not.toBeNull();
 
-    // Collapse Work left pane via icon button.
+    // Collapse Work left pane via icon button inside WorkList.
     await act(async () => { button("收起左栏")?.click(); });
     expect(leftPane.hidden).toBe(true);
     expect(localStorage.getItem("looper.work.leftCollapsed")).toBe("true");
     expect(host.querySelector('[aria-label="调整左栏宽度"]')).toBeNull();
+    // Center header now shows the expand button.
+    expect(centerHeader.querySelector('button[aria-label="展开左栏"]')).not.toBeNull();
 
     // Expand again via Cmd+\ shortcut.
     await act(async () => {
@@ -120,6 +137,7 @@ describe("work window columns", () => {
     });
     expect(leftPane.hidden).toBe(false);
     expect(localStorage.getItem("looper.work.leftCollapsed")).toBe("false");
+    expect(centerHeader.querySelector('button[aria-label="展开左栏"]')).toBeNull();
   });
 
   it("restores clamped column widths and a separate collapsed state", async () => {
@@ -227,9 +245,14 @@ describe("work window breakpoints and drawers", () => {
     expect(path.className).toContain("[overflow-wrap:anywhere]");
   });
 
-  it("opens drawers from the narrow page, traps focus, and closes only the top layer", async () => {
+  it("keeps the left list in flow at 700px and opens drawers below 640px, trapping focus and closing only the top layer", async () => {
     window.innerWidth = 700;
     await show(<WorkPage sub="task/task%201" onNavigate={vi.fn()} />);
+    const inFlowList = host.querySelector('aside[aria-label="任务列表"]') as HTMLElement;
+    expect(inFlowList.hidden).toBe(false);
+    expect(inFlowList.className).not.toContain("fixed");
+
+    await reopen(600);
     const heading = host.querySelector("h1") as HTMLElement;
     const project = heading.parentElement?.parentElement?.querySelector("p") as HTMLElement;
     const link = host.querySelector('a[href="#tasks/task%201"]') as HTMLAnchorElement;

@@ -24,6 +24,7 @@ import { SettingsPage } from "@/pages/settings";
 import { AgentHistoryPage, historyHref, isHistoryRole } from "@/pages/agent-history";
 import { ProjectPage } from "@/pages/project";
 import { WorkPage } from "@/pages/work";
+import { workProjectSub, workSelection, workSubFromHash, workViewSub } from "@/lib/work";
 import { DEFAULT_SETTINGS_PAGE, isSettingsPage, type SettingsPageId } from "@/lib/settings-pages";
 
 const PAGES = new Set<Page>(["dashboard", "work", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
@@ -66,6 +67,19 @@ const WORK_TABS: { page: "work" | "tasks" | "ledger" | "schedules"; label: strin
 ];
 
 const WORK_TAB_PAGES = new Set<Page>(["work", "tasks", "ledger", "schedules"]);
+
+function workTopTabFor(route: Route): "work" | "tasks" | "ledger" | "schedules" {
+  if (route.page === "tasks" || route.page === "ledger" || route.page === "schedules") {
+    return route.page;
+  }
+  if (route.page === "work") {
+    const sel = workSelection(route.sub);
+    if (sel?.kind === "view" && (sel.page === "tasks" || sel.page === "ledger" || sel.page === "schedules")) {
+      return sel.page;
+    }
+  }
+  return "work";
+}
 
 function WorkTopTabs({
   activePage,
@@ -194,12 +208,16 @@ function App() {
         e.preventDefault();
         setPaletteOpen(false);
         setNavOpen(false);
-        navigateSub("settings", DEFAULT_SETTINGS_PAGE);
+        if (route.page === "work") {
+          navigateSub("work", workViewSub("settings", DEFAULT_SETTINGS_PAGE));
+        } else {
+          navigateSub("settings", DEFAULT_SETTINGS_PAGE);
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigateSub]);
+  }, [navigateSub, route.page]);
 
   // Once the session ended nothing else renders: unmounting the pages stops every poller and stream.
   if (useSessionEnded()) {
@@ -213,16 +231,21 @@ function App() {
   return (
     <WaitingGatesProvider>
     <LedgerProvider>
-    <div className="flex h-dvh w-screen overflow-hidden bg-[var(--surface-shell)]">
+    <div className="flex h-dvh w-screen overflow-hidden bg-[var(--surface-bg)] lg:bg-[var(--surface-shell)]">
       <Sidebar
         activePage={route.page}
         activeSettingsPage={route.page === "settings" ? (route.sub.split("/")[0] as SettingsPageId) : null}
         activeProjectId={
           route.page === "projects"
             ? route.sub.split("/")[0] || null
-            : route.page === "tasks" && !route.sub
-              ? new URLSearchParams(route.query).get("project")
-              : null
+            : route.page === "work"
+              ? (() => {
+                  const sel = workSelection(route.sub);
+                  return sel?.kind === "project" ? sel.projectId : null;
+                })()
+              : route.page === "tasks" && !route.sub
+                ? new URLSearchParams(route.query).get("project")
+                : null
         }
         onNavigate={(p) => {
           setNavOpen(false);
@@ -271,7 +294,17 @@ function App() {
         <DrainBanner />
         <DegradedBanner />
         {!hideChrome && WORK_TAB_PAGES.has(route.page) && (
-          <WorkTopTabs activePage={route.page} onSelect={navigate} />
+          <WorkTopTabs
+            activePage={workTopTabFor(route)}
+            onSelect={(tab) => {
+              if (route.page === "work") {
+                if (tab === "work") navigateSub("work", "manager");
+                else navigateSub("work", workViewSub(tab));
+              } else {
+                navigate(tab);
+              }
+            }}
+          />
         )}
         <main className="min-h-0 flex-1 overflow-hidden">
           {route.page === "dashboard" && (
@@ -282,7 +315,7 @@ function App() {
               <WorkPage
                 sub={route.sub}
                 onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)}
-                onOpenProject={(id) => navigateSub("projects", id)}
+                onOpenProject={(id) => navigateSub("work", workProjectSub(id))}
                 onFullScreenChange={setWorkFullScreen}
                 commandPaletteManaged
               />
@@ -352,9 +385,34 @@ function App() {
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
-        onNavigatePage={(p) => { setNavOpen(false); navigate(p); }}
+        onNavigatePage={(p) => {
+          setNavOpen(false);
+          if (route.page === "work") {
+            if (p === "work") {
+              navigateSub("work", "manager");
+              return;
+            }
+            const mapped = workSubFromHash(`#${p}`);
+            if (mapped !== null) {
+              navigateSub("work", mapped);
+              return;
+            }
+            if (p === "dashboard") {
+              navigateSub("work", workViewSub("dashboard"));
+              return;
+            }
+          }
+          navigate(p);
+        }}
         onNavigateWork={(sub) => { setNavOpen(false); navigateSub("work", sub); }}
-        onOpenSettings={(id) => { setNavOpen(false); navigateSub("settings", id); }}
+        onOpenSettings={(id) => {
+          setNavOpen(false);
+          if (route.page === "work") {
+            navigateSub("work", workViewSub("settings", id));
+            return;
+          }
+          navigateSub("settings", id);
+        }}
       />
     </div>
     </LedgerProvider>

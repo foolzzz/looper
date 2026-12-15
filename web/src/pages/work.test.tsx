@@ -12,7 +12,7 @@ import { V1Error } from "@/lib/v1";
 import { useLedger } from "@/lib/use-ledger";
 import { useProjects } from "@/lib/use-projects";
 import { WorkPage } from "@/pages/work";
-import type { WorkTask } from "@/lib/work";
+import { workProjectSub, workSelection, workSubFromHash, workViewSub, type WorkTask } from "@/lib/work";
 
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
@@ -37,16 +37,68 @@ vi.mock("@/lib/session", async (original) => ({
   useSessionEnded: () => false,
 }));
 vi.mock("@/pages/dashboard", () => ({ DashboardPage: () => <div>Dashboard view</div> }));
-vi.mock("@/pages/gates", () => ({ GatesPage: () => null }));
-vi.mock("@/pages/schedules", () => ({ SchedulesPage: () => null }));
+vi.mock("@/pages/tasks", async (original) => ({
+  ...await original<typeof import("@/pages/tasks")>(),
+  TasksPage: ({ sub, query, onNavigate }: { sub: string; query: string; onNavigate?: (sub: string, query?: string) => void }) => (
+    <div data-mock-page="tasks" data-sub={sub} data-query={query}>
+      <span>Embedded Tasks {sub}|{query}</span>
+      <a href="#schedules/s-1" onClick={(e) => e.stopPropagation()}>Schedule badge</a>
+      <a href="#tasks/t-b1?tab=pipeline&step=w1" onClick={(e) => e.stopPropagation()}>Failed check</a>
+      <button type="button" onClick={() => onNavigate?.("", "project=p-beta")}>Filter Beta</button>
+    </div>
+  ),
+}));
+vi.mock("@/pages/gates", () => ({
+  GatesPage: ({ query, onQuery }: { query: string; onQuery: (q: string) => void }) => (
+    <div data-mock-page="gates" data-query={query}>
+      <span>Embedded Gates {query}</span>
+      <button type="button" onClick={() => onQuery("state=open")}>Open gates</button>
+    </div>
+  ),
+}));
+vi.mock("@/pages/schedules", () => ({
+  SchedulesPage: ({ sub, query, onNavigate }: { sub: string; query: string; onNavigate: (sub: string, query?: string) => void }) => (
+    <div data-mock-page="schedules" data-sub={sub} data-query={query}>
+      <span>Embedded Schedules {sub}|{query}</span>
+      <a href="#projects/p-beta">Schedule project</a>
+      <button type="button" onClick={() => onNavigate("s-2")}>Open s-2</button>
+    </div>
+  ),
+}));
 vi.mock("@/pages/message-stream", () => ({ MessageStreamPage: () => null }));
 vi.mock("@/pages/intents", () => ({ IntentsPage: () => null }));
 vi.mock("@/pages/memory", () => ({ MemoryPage: () => null }));
-vi.mock("@/pages/ledger", () => ({ LedgerPage: () => null }));
-vi.mock("@/pages/settings", () => ({ SettingsPage: () => null }));
-vi.mock("@/pages/project", () => ({ ProjectPage: () => null }));
+vi.mock("@/pages/ledger", () => ({
+  LedgerPage: ({ query = "", onQuery }: { query?: string; onQuery: (q: string, replace?: boolean) => void }) => (
+    <div data-mock-page="ledger" data-query={query}>
+      <span>Embedded Ledger {query}</span>
+      <button type="button" onClick={() => onQuery("status=done")}>Done ledger</button>
+    </div>
+  ),
+}));
+vi.mock("@/pages/settings", () => ({
+  SettingsPage: ({ sub }: { sub: string }) => <div data-mock-page="settings" data-sub={sub}>Embedded Settings {sub}</div>,
+}));
+vi.mock("@/pages/project", () => ({
+  ProjectPage: ({ sub, onNavigate }: { sub: string; onNavigate: (sub: string) => void }) => (
+    <div data-mock-page="project" data-sub={sub}>
+      <span>Embedded Project {sub}</span>
+      <button type="button" onClick={() => onNavigate(`${sub.split("/")[0]}/knowledge`)}>Knowledge tab</button>
+      <a href="#tasks?project=p-beta">All tasks in this project</a>
+      <a href="#tasks/t-b1">Open task beta</a>
+      <a href="#tasks/t-b1?tab=pipeline&step=w1">Step w1</a>
+      <a href="#schedules">Schedules link</a>
+      <a href="#ledger?status=open">Ledger link</a>
+      <a href="#gates?state=open">Gates link</a>
+      <a href="#history/worker-1?task=t-b1">History link</a>
+      <a href="#settings/providers">Settings link</a>
+    </div>
+  ),
+}));
 vi.mock("@/pages/agent-history", () => ({
-  AgentHistoryPage: () => null,
+  AgentHistoryPage: ({ sub, query = "" }: { sub: string; query?: string }) => (
+    <div data-mock-page="history" data-sub={sub} data-query={query}>Embedded History {sub}|{query}</div>
+  ),
   historyHref: () => "#history",
   isHistoryRole: () => false,
 }));
@@ -396,6 +448,156 @@ describe("Work page shell", () => {
     await render(<WorkPage sub="task/t-b1" onNavigate={() => {}} />);
     expect(host.querySelector('[aria-label="数字员工模型"]')).toBeNull();
     expect(host.textContent).not.toContain("boom");
+  });
+
+  it("parses project and embedded view sub-routes and maps internal hashes into Work", () => {
+    expect(workProjectSub("p-beta")).toBe("project/p-beta");
+    expect(workProjectSub("p-beta", "knowledge")).toBe("project/p-beta/knowledge");
+    expect(workViewSub("tasks")).toBe("view/tasks");
+    expect(workViewSub("tasks", "", "project=p-beta")).toBe("view/tasks?project=p-beta");
+    expect(workViewSub("tasks", "t-b1", "tab=pipeline&step=w1")).toBe("view/tasks/t-b1?tab=pipeline&step=w1");
+
+    expect(workSelection("project/p-beta")).toEqual({ kind: "project", projectId: "p-beta", projectSub: "p-beta" });
+    expect(workSelection("project/p-beta/schedules/s-1")).toEqual({ kind: "project", projectId: "p-beta", projectSub: "p-beta/schedules/s-1" });
+    expect(workSelection("view/tasks?project=p-beta")).toEqual({ kind: "view", page: "tasks", sub: "", query: "project=p-beta" });
+    expect(workSelection("view/tasks/t-b1?tab=pipeline&step=w1")).toEqual({ kind: "view", page: "tasks", sub: "t-b1", query: "tab=pipeline&step=w1" });
+    expect(workSelection("view/ledger?status=done")).toEqual({ kind: "view", page: "ledger", sub: "", query: "status=done" });
+    expect(workSelection("view/schedules/s-1")).toEqual({ kind: "view", page: "schedules", sub: "s-1", query: "" });
+    expect(workSelection("view/history/worker-1?task=t-b1")).toEqual({ kind: "view", page: "history", sub: "worker-1", query: "task=t-b1" });
+    expect(workSelection("view/settings/providers")).toEqual({ kind: "view", page: "settings", sub: "providers", query: "" });
+
+    expect(workSubFromHash("#projects/p-beta/knowledge")).toBe("project/p-beta/knowledge");
+    expect(workSubFromHash("#tasks/t-b1")).toBe("task/t-b1");
+    expect(workSubFromHash("#tasks")).toBe("view/tasks");
+    expect(workSubFromHash("#tasks?project=p-beta")).toBe("view/tasks?project=p-beta");
+    expect(workSubFromHash("#tasks/t-b1?tab=pipeline&step=w1")).toBe("view/tasks/t-b1?tab=pipeline&step=w1");
+    expect(workSubFromHash("#schedules/s-1")).toBe("view/schedules/s-1");
+    expect(workSubFromHash("#ledger?item=L-1")).toBe("view/ledger?item=L-1");
+    expect(workSubFromHash("#gates?state=open")).toBe("view/gates?state=open");
+    expect(workSubFromHash("#history/worker-1?task=t-b1")).toBe("view/history/worker-1?task=t-b1");
+    expect(workSubFromHash("#settings/providers")).toBe("view/settings/providers");
+    expect(workSubFromHash("#work/task/t-b1")).toBe("task/t-b1");
+    expect(workSubFromHash("#dashboard")).toBe("view/dashboard");
+    expect(workSubFromHash("#messages")).toBeNull();
+    expect(workSubFromHash("https://example.com")).toBeNull();
+  });
+
+  it("opens ProjectPage in-place while expanding project task tree, intercepts all internal links, and keeps WorkList mounted", async () => {
+    vi.mocked(fetchTasks).mockResolvedValue({
+      tasks: [
+        {
+          task_id: "t-b1", name: "Beta new", requirement: "Beta new", goal_id: "g-1", status: "running",
+          group: "in_progress", phase: "executing", planner_id: null, correlation_id: "c-1",
+          created_at: "2026-11-24T01:00:00Z", completed_at: null, project_id: "p-beta", project_name: "Beta",
+          work_dir: "", schedule_id: null, schedule_name: null, continues_schedule_session: false,
+        },
+      ],
+      next_before: null,
+      counts: {},
+      hidden_scheduled: 0,
+    });
+    window.history.replaceState(null, "", "#work/manager");
+    await render(<App />);
+
+    const workListBefore = host.querySelector("[data-work-list-pane]")!;
+    expect(workListBefore).not.toBeNull();
+
+    // Clicking project Beta expands its task tree AND renders ProjectPage in-place inside Work.
+    const projLink = workListBefore.querySelector<HTMLAnchorElement>('a[href="#work/project/p-beta"]')!;
+    await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+
+    expect(window.location.hash).toBe("#work/project/p-beta");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+    expect(workListBefore.querySelector('[role="group"][aria-label="Beta 的任务"] a[href="#work/task/t-b1"]')).not.toBeNull();
+    expect(host.querySelector('[data-mock-page="project"]')?.getAttribute("data-sub")).toBe("p-beta");
+    expect(window.sessionStorage.getItem("looper.work.selection")).toBe("project/p-beta");
+
+    // Switching ProjectPage tab stays inside #work/project/p-beta/knowledge.
+    const knowledgeBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "Knowledge tab")!;
+    await act(async () => { knowledgeBtn.click(); });
+    await settle();
+    expect(window.location.hash).toBe("#work/project/p-beta/knowledge");
+    expect(host.querySelector('[data-mock-page="project"]')?.getAttribute("data-sub")).toBe("p-beta/knowledge");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Clicking internal links inside ProjectPage stays inside #work/...
+    const clickAnchor = async (href: string) => {
+      const a = host.querySelector<HTMLAnchorElement>(`[data-work-embedded] a[href="${href}"]`)!;
+      expect(a).not.toBeNull();
+      await act(async () => { a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+      await settle();
+    };
+
+    await clickAnchor("#tasks?project=p-beta");
+    expect(window.location.hash).toBe("#work/view/tasks?project=p-beta");
+    expect(host.querySelector('[data-mock-page="tasks"]')?.getAttribute("data-query")).toBe("project=p-beta");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Clicking a link whose own handler calls stopPropagation() (e.g. ScheduledBadge / FailedChecksLine) is still caught in capture phase.
+    await clickAnchor("#schedules/s-1");
+    expect(window.location.hash).toBe("#work/view/schedules/s-1");
+    expect(host.querySelector('[data-mock-page="schedules"]')?.getAttribute("data-sub")).toBe("s-1");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Clicking #projects/p-beta inside embedded Schedules returns to #work/project/p-beta.
+    await clickAnchor("#projects/p-beta");
+    expect(window.location.hash).toBe("#work/project/p-beta");
+
+    // Clicking #tasks/t-b1?tab=pipeline&step=w1 opens embedded TasksPage with sub carrying query and 1-click return button.
+    await clickAnchor("#tasks/t-b1?tab=pipeline&step=w1");
+    expect(window.location.hash).toBe("#work/view/tasks/t-b1?tab=pipeline&step=w1");
+    expect(host.querySelector('[data-mock-page="tasks"]')?.getAttribute("data-sub")).toBe("t-b1?tab=pipeline&step=w1");
+    const backBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("返回任务对话"))!;
+    expect(backBtn).not.toBeNull();
+
+    // Clicking "← 返回任务对话" returns to #work/task/t-b1.
+    await act(async () => { backBtn.click(); });
+    await settle();
+    expect(window.location.hash).toBe("#work/task/t-b1");
+    expect(host.querySelector('[aria-label="当前任务"] h1')?.textContent).toBe("Beta new");
+
+    // Clicking "打开任务页面" opens embedded TasksPage at #work/view/tasks/t-b1 instead of escaping #work.
+    const openTaskPageLink = host.querySelector<HTMLAnchorElement>('a[href="#tasks/t-b1"]')!;
+    await act(async () => { openTaskPageLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    expect(window.location.hash).toBe("#work/view/tasks/t-b1");
+    expect(host.querySelector('[data-mock-page="tasks"]')?.getAttribute("data-sub")).toBe("t-b1");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Clicking child task in the expanded project tree switches back to #work/task/t-b1 in-place.
+    const treeTaskLink = workListBefore.querySelector<HTMLAnchorElement>('[role="group"][aria-label="Beta 的任务"] a[href="#work/task/t-b1"]')!;
+    await act(async () => { treeTaskLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    expect(window.location.hash).toBe("#work/task/t-b1");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
+
+    // Check remaining embedded view links (#ledger, #gates, #history, #settings) via ProjectPage.
+    await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    await clickAnchor("#ledger?status=open");
+    expect(window.location.hash).toBe("#work/view/ledger?status=open");
+    expect(host.querySelector('[data-mock-page="ledger"]')?.getAttribute("data-query")).toBe("status=open");
+
+    await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    await clickAnchor("#gates?state=open");
+    expect(window.location.hash).toBe("#work/view/gates?state=open");
+    expect(host.querySelector('[data-mock-page="gates"]')?.getAttribute("data-query")).toBe("state=open");
+
+    await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    await clickAnchor("#history/worker-1?task=t-b1");
+    expect(window.location.hash).toBe("#work/view/history/worker-1?task=t-b1");
+    expect(host.querySelector('[data-mock-page="history"]')?.getAttribute("data-sub")).toBe("worker-1");
+    expect(host.querySelector('[data-mock-page="history"]')?.getAttribute("data-query")).toBe("task=t-b1");
+
+    await act(async () => { projLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+    await settle();
+    await clickAnchor("#settings/providers");
+    expect(window.location.hash).toBe("#work/view/settings/providers");
+    expect(host.querySelector('[data-mock-page="settings"]')?.getAttribute("data-sub")).toBe("providers");
+    expect(host.querySelector("[data-work-list-pane]")).toBe(workListBefore);
   });
 });
 

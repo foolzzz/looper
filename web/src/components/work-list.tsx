@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Folder, Loader2, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
+import { fetchTasks, isActiveTask, type Project, type TaskInfo } from "@/lib/api";
+import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
 import { isPlainClick, WorkTaskLink } from "@/components/work-row";
 import { WorkAgentSessions } from "@/components/work-agent-sessions";
@@ -17,6 +19,7 @@ import {
   waitingHeading,
   waitingTotal,
   workAttention,
+  workProjectSub,
   workStorage,
   type WorkSelection,
   type WorkTask,
@@ -50,6 +53,7 @@ export function WorkList({
   onOpenManager,
   onSelectSession,
   onOpenProject,
+  onCollapseLeft,
   onFinder,
   onFind,
 }: {
@@ -61,6 +65,7 @@ export function WorkList({
   onOpenManager: (managerId?: string) => void;
   onSelectSession?: (managerId: string, sessionId: string) => void;
   onOpenProject?: (projectId: string) => void;
+  onCollapseLeft?: () => void;
   onFinder: (available: boolean) => void;
   onFind: () => void;
 }) {
@@ -72,10 +77,46 @@ export function WorkList({
   const [waitingOpen, setWaitingOpen] = useState(false);
   const [finder, setFinder] = useState<boolean | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
+  const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => workStorage.expandedProjects());
   const scroller = useRef<HTMLDivElement>(null);
   const newSessionBtnRef = useRef<HTMLButtonElement>(null);
   const restored = useRef(false);
   const scrollTarget = useRef(workStorage.scroll());
+
+  const selectedProjectId = selection.kind === "project" ? selection.projectId : "";
+  const prevSelectedProjectRef = useRef<string>("");
+  useEffect(() => {
+    if (selectedProjectId && selectedProjectId !== prevSelectedProjectRef.current) {
+      setExpandedProjectIds((prev) => {
+        if (prev.includes(selectedProjectId)) return prev;
+        const next = [...prev, selectedProjectId];
+        workStorage.setExpandedProjects(next);
+        return next;
+      });
+    }
+    prevSelectedProjectRef.current = selectedProjectId;
+  }, [selectedProjectId]);
+
+  const expandedProjects = useMemo(() => new Set(expandedProjectIds), [expandedProjectIds]);
+
+  const expandProject = (projectId: string) => {
+    setExpandedProjectIds((prev) => {
+      if (prev.includes(projectId)) return prev;
+      const next = [...prev, projectId];
+      workStorage.setExpandedProjects(next);
+      return next;
+    });
+  };
+
+  const toggleProjectExpanded = (projectId: string) => {
+    setExpandedProjectIds((prev) => {
+      const next = prev.includes(projectId)
+        ? prev.filter((id) => id !== projectId)
+        : [...prev, projectId];
+      workStorage.setExpandedProjects(next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -135,10 +176,11 @@ export function WorkList({
 
   const navigateProject = (projectId: string) => {
     saveScroll();
+    workStorage.setLastProject(projectId);
     if (onOpenProject) {
       onOpenProject(projectId);
     } else {
-      window.location.hash = `projects/${encodeURIComponent(projectId)}`;
+      window.location.hash = `work/${workProjectSub(projectId)}`;
     }
   };
 
@@ -149,6 +191,20 @@ export function WorkList({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
+      {onCollapseLeft && (
+        <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/60 px-3">
+          <span className="text-[11px] font-medium text-muted-foreground">工作台</span>
+          <button
+            type="button"
+            onClick={onCollapseLeft}
+            aria-label="收起左栏"
+            title="收起左栏 (⌘\)"
+            className={HEADER_ICON_BTN}
+          >
+            <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
         <WorkAgentSessions
           selection={selection}
@@ -167,6 +223,7 @@ export function WorkList({
           title="项目"
           count={projects && projects.length > 0 ? projects.length : undefined}
           defaultOpen={true}
+          forceOpen={selection.kind === "project"}
           bodyClassName="px-2 pb-2"
           actions={
             <button
@@ -187,38 +244,80 @@ export function WorkList({
           ) : (
             <div className="space-y-0.5">
               {projects.map((p) => {
-                const href = `#projects/${encodeURIComponent(p.project_id)}`;
+                const expanded = expandedProjects.has(p.project_id);
+                const isCurrentProject = selectedProjectId === p.project_id;
+                const href = `#work/${workProjectSub(p.project_id)}`;
                 return (
-                  <a
-                    key={p.project_id}
-                    href={href}
-                    onClick={(event) => {
-                      if (!isPlainClick(event)) return;
-                      event.preventDefault();
-                      navigateProject(p.project_id);
-                    }}
-                    title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
-                    className={cn(
-                      "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 pointer-coarse:min-h-11 text-xs text-foreground/85 transition-colors hover:bg-accent/75 hover:text-foreground",
-                      FOCUS,
+                  <div key={p.project_id} data-project-tree-item={p.project_id}>
+                    <div className="flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleProjectExpanded(p.project_id)}
+                        aria-label={expanded ? "收起项目任务" : "展开项目任务"}
+                        aria-expanded={expanded}
+                        title={expanded ? "收起项目任务" : "展开项目任务"}
+                        className={cn(
+                          "flex h-6 w-5 shrink-0 pointer-coarse:h-11 pointer-coarse:w-8 items-center justify-center rounded-md text-muted-foreground/80 transition-colors hover:bg-accent/75 hover:text-foreground",
+                          FOCUS,
+                        )}
+                      >
+                        {expanded
+                          ? <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          : <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                      </button>
+                      <a
+                        href={href}
+                        aria-current={isCurrentProject ? "page" : undefined}
+                        onClick={(event) => {
+                          if (!isPlainClick(event)) return;
+                          event.preventDefault();
+                          if (isCurrentProject) {
+                            toggleProjectExpanded(p.project_id);
+                          } else {
+                            expandProject(p.project_id);
+                          }
+                          navigateProject(p.project_id);
+                        }}
+                        title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
+                        className={cn(
+                          "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-xs transition-colors",
+                          isCurrentProject
+                            ? "bg-primary/10 text-primary font-medium"
+                            : "text-foreground/85 hover:bg-accent/75 hover:text-foreground",
+                          FOCUS,
+                        )}
+                      >
+                        {expanded || isCurrentProject
+                          ? <FolderOpen className={cn("h-3.5 w-3.5 shrink-0", isCurrentProject ? "text-primary" : "text-muted-foreground")} aria-hidden="true" />
+                          : <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
+                        <span className="min-w-0 flex-1 truncate text-left font-medium">{p.name}</span>
+                        <SandboxExemptBadge project={p} className="shrink-0" />
+                        {p.active_count > 0 ? (
+                          <span className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums text-primary">
+                            <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                            {p.active_count}
+                            <span className="sr-only"> active</span>
+                          </span>
+                        ) : (
+                          <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                            {p.task_count}
+                            <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
+                          </span>
+                        )}
+                      </a>
+                    </div>
+                    {expanded && (
+                      <ProjectTaskTree
+                        project={p}
+                        selectedTaskId={selectedTaskId}
+                        onOpenTask={(taskId) => {
+                          saveScroll();
+                          workStorage.setLastProject(p.project_id);
+                          onOpenTask(taskId);
+                        }}
+                      />
                     )}
-                  >
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate text-left font-medium">{p.name}</span>
-                    <SandboxExemptBadge project={p} className="shrink-0" />
-                    {p.active_count > 0 ? (
-                      <span className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums text-primary">
-                        <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
-                        {p.active_count}
-                        <span className="sr-only"> active</span>
-                      </span>
-                    ) : (
-                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                        {p.task_count}
-                        <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
-                      </span>
-                    )}
-                  </a>
+                  </div>
                 );
               })}
             </div>
@@ -286,6 +385,7 @@ export function WorkList({
           onClose={() => setCreatingProject(false)}
           onCreated={(project) => {
             setCreatingProject(false);
+            expandProject(project.project_id);
             navigateProject(project.project_id);
           }}
         />,
@@ -390,6 +490,179 @@ function More({ loading, onClick }: { loading: boolean; onClick: () => void }) {
   return (
     <div className="px-3 py-1.5">
       <Button type="button" variant="outline" size="sm" disabled={loading} onClick={onClick}>加载更多</Button>
+    </div>
+  );
+}
+
+const TREE_RUNNING_STATUSES = new Set(["running", "executing", "assigned", "planning", "verifying"]);
+const TREE_NEEDS_YOU_STATUSES = new Set(["waiting_user", "awaiting_budget"]);
+
+function projectTaskSortBucket(task: TaskInfo): number {
+  if (TREE_NEEDS_YOU_STATUSES.has(task.status) || task.group === "needs_you") return 0;
+  if (TREE_RUNNING_STATUSES.has(task.status) || isActiveTask(task) || task.status === "waiting" || task.status === "pending") return 1;
+  if (task.status === "init" || task.status === "draft") return 2;
+  return 3;
+}
+
+function sortProjectTreeTasks(tasks: TaskInfo[]): TaskInfo[] {
+  return [...tasks].sort((a, b) => {
+    const bucketDiff = projectTaskSortBucket(a) - projectTaskSortBucket(b);
+    if (bucketDiff !== 0) return bucketDiff;
+    return (b.created_at || "").localeCompare(a.created_at || "");
+  });
+}
+
+function ProjectTaskStatusIndicator({ status }: { status: string }) {
+  if (TREE_RUNNING_STATUSES.has(status)) {
+    return <Loader2 className="h-3 w-3 shrink-0 motion-safe:animate-spin text-primary" aria-hidden="true" />;
+  }
+  const color = TREE_NEEDS_YOU_STATUSES.has(status) || status === "pending" || status === "stopped" || status === "stopping" || status === "handing_back"
+    ? "bg-warning"
+    : status === "completed"
+      ? "bg-success"
+      : status === "failed"
+        ? "bg-destructive"
+        : "bg-muted-foreground/70";
+  return <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", color)} />;
+}
+
+function ProjectTaskTree({
+  project,
+  selectedTaskId,
+  onOpenTask,
+}: {
+  project: Project;
+  selectedTaskId: string;
+  onOpenTask: (taskId: string) => void;
+}) {
+  const [items, setItems] = useState<TaskInfo[]>([]);
+  const [nextBefore, setNextBefore] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    const token = ++seqRef.current;
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    fetchTasks({ projectId: project.project_id, limit: 50, excludeScheduled: false })
+      .then((page) => {
+        if (!alive || seqRef.current !== token) return;
+        setItems(page.tasks ?? []);
+        setNextBefore(page.next_before ?? null);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!alive || seqRef.current !== token) return;
+        setError(errorText(err));
+        setLoading(false);
+      });
+    return () => { alive = false; };
+  }, [project.project_id, project.task_count, project.active_count, reloadToken]);
+
+  const loadMore = () => {
+    if (!nextBefore || loadingMore) return;
+    const token = ++seqRef.current;
+    setLoadingMore(true);
+    setError(null);
+    fetchTasks({ projectId: project.project_id, limit: 50, before: nextBefore, excludeScheduled: false })
+      .then((page) => {
+        if (seqRef.current !== token) return;
+        setItems((prev) => {
+          const seen = new Set(prev.map((item) => item.task_id));
+          const merged = [...prev];
+          for (const task of page.tasks ?? []) {
+            if (!seen.has(task.task_id)) {
+              seen.add(task.task_id);
+              merged.push(task);
+            }
+          }
+          return merged;
+        });
+        setNextBefore(page.next_before ?? null);
+        setLoadingMore(false);
+      })
+      .catch((err: unknown) => {
+        if (seqRef.current !== token) return;
+        setError(errorText(err));
+        setLoadingMore(false);
+      });
+  };
+
+  const sorted = useMemo(() => sortProjectTreeTasks(items), [items]);
+  const hasMore = Boolean(nextBefore);
+
+  return (
+    <div
+      role="group"
+      aria-label={`${project.name} 的任务`}
+      className="ml-3.5 mt-0.5 space-y-0.5 border-l border-border/60 pl-2"
+    >
+      {loading && items.length === 0 ? (
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">正在加载任务…</p>
+      ) : error && items.length === 0 ? (
+        <div role="alert" className="flex items-center gap-2 px-2 py-1 text-[11px] text-destructive">
+          <span className="min-w-0 flex-1 truncate">{error}</span>
+          <button
+            type="button"
+            onClick={() => setReloadToken((n) => n + 1)}
+            className={cn("shrink-0 text-foreground underline", FOCUS)}
+          >
+            重试
+          </button>
+        </div>
+      ) : sorted.length === 0 ? (
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">暂无任务</p>
+      ) : (
+        <>
+          {sorted.map((task) => {
+            const title = task.name || task.requirement || task.task_id;
+            const current = selectedTaskId === task.task_id;
+            return (
+              <a
+                key={task.task_id}
+                href={`#work/task/${encodeURIComponent(task.task_id)}`}
+                aria-current={current ? "page" : undefined}
+                title={title}
+                onClick={(event) => {
+                  if (!isPlainClick(event)) return;
+                  event.preventDefault();
+                  onOpenTask(task.task_id);
+                }}
+                className={cn(
+                  "flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-xs transition-colors",
+                  current
+                    ? "bg-primary/10 font-medium text-primary"
+                    : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
+                  FOCUS,
+                )}
+              >
+                <ProjectTaskStatusIndicator status={task.status} />
+                <span className="min-w-0 flex-1 truncate">{title}</span>
+              </a>
+            );
+          })}
+          {error && (
+            <p role="alert" className="px-2 py-0.5 text-[11px] text-destructive">{error}</p>
+          )}
+          {hasMore && (
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={loadMore}
+              className={cn(
+                "w-full rounded-md px-2 py-1 text-left text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground disabled:opacity-50",
+                FOCUS,
+              )}
+            >
+              {loadingMore ? "加载中…" : "加载更多"}
+            </button>
+          )}
+        </>
+      )}
     </div>
   );
 }

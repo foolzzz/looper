@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Columns2, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Terminal, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
@@ -30,6 +30,7 @@ import {
 import { WorkTerminalDrawer, buildCliResumeCommand, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
+import { isPlainClick } from "@/components/work-row";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
 import { WorkGates } from "@/components/work-gates";
@@ -45,11 +46,19 @@ import { fetchChatTargets, fetchLlmRecords, fetchTaskDetail, forkOperatorSession
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
-import { TaskStatusMark } from "@/pages/tasks";
+import { TasksPage, TaskStatusMark } from "@/pages/tasks";
+import { DashboardPage } from "@/pages/dashboard";
+import { ProjectPage } from "@/pages/project";
+import { LedgerPage } from "@/pages/ledger";
+import { SchedulesPage } from "@/pages/schedules";
+import { GatesPage } from "@/pages/gates";
+import { AgentHistoryPage } from "@/pages/agent-history";
+import { SettingsPage } from "@/pages/settings";
 import {
   awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
-  workSelection, workStatusLabel, workStorage, workTaskSub,
+  workProjectSub, workSelection, workStatusLabel, workStorage, workSubFromHash, workTaskSub, workViewSub,
+  type WorkEmbeddedViewPage,
 } from "@/lib/work";
 import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { isGateShown } from "@/lib/gates";
@@ -64,6 +73,15 @@ const ICON_BTN = "flex h-7 w-7 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 
 const ICON_BTN_ACTIVE = "bg-accent text-foreground";
 const MARK_SEEN_GAP_MS = 5000;
 const ENDED_TASK = new Set(["completed", "failed", "cancelled", "stopped"]);
+const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, string> = {
+  tasks: "任务",
+  ledger: "账本",
+  schedules: "定时任务",
+  gates: "审批关卡",
+  history: "执行历史",
+  settings: "系统设置",
+  dashboard: "概览",
+};
 
 function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
   const effectiveName = view.choices.find(choice => choice.profile_id === view.effective.profile_id)?.label
@@ -103,7 +121,7 @@ function detailEpochOf(epochs: Map<string, number>, id: string): number {
 }
 
 const THREE_COLUMNS = "(min-width: 1100px)";
-const LIST_IN_FLOW = "(min-width: 800px)";
+const LIST_IN_FLOW = "(min-width: 640px)";
 type Drawer = "list" | "detail";
 const FOCUSABLE = "button:not(:disabled), a[href], summary";
 
@@ -337,13 +355,13 @@ function WorkPageContent({
   const listOpen = !listInFlow && drawers.includes("list");
   const topDrawer = drawers.filter(item => (item === "list" ? listOpen : detailOpen)).at(-1) ?? null;
 
-  // A bare #work restores the last selection. #work/manager and #work/task/… win over storage.
+  // A bare #work restores the last selection. #work/manager, #work/task/… and #work/project/… win over storage.
   useEffect(() => {
     if (sub !== "" || restored.current) return;
     restored.current = true;
     const saved = workStorage.selection();
     if (saved && saved !== "manager") {
-      if (saved.startsWith("manager/") || saved.startsWith("task/")) onNavigate(saved, true);
+      if (saved.startsWith("manager/") || saved.startsWith("task/") || saved.startsWith("project/")) onNavigate(saved, true);
       else onNavigate(`task/${encodeURIComponent(saved)}`, true);
     } else if (saved === "manager") onNavigate("manager", true);
   }, [sub, onNavigate]);
@@ -565,14 +583,17 @@ function WorkPageContent({
     };
   }, [taskId, taskOpen, taskEnded, active, rememberSeen]);
 
+  const projectSubToSave = selection.kind === "project" ? `project/${selection.projectSub}` : "";
   useEffect(() => {
     if (sub === "") return;
     if (selection.kind === "manager") {
       workStorage.setSelection(workManagerSub(selection.managerId, selection.sessionId));
-    } else {
+    } else if (selection.kind === "task") {
       workStorage.setSelection(taskId);
+    } else if (selection.kind === "project") {
+      workStorage.setSelection(projectSubToSave);
     }
-  }, [sub, selection.kind, selection.kind === "manager" ? selection.managerId : "", selection.kind === "manager" ? selection.sessionId : "", taskId]);
+  }, [sub, selection.kind, selection.kind === "manager" ? selection.managerId : "", selection.kind === "manager" ? selection.sessionId : "", taskId, projectSubToSave]);
 
   useEffect(() => {
     if (selection.kind !== "manager") return;
@@ -605,6 +626,27 @@ function WorkPageContent({
 
   const openTask = useCallback((id: string) => {
     onNavigate(`task/${encodeURIComponent(id)}`);
+  }, [onNavigate]);
+  const openProject = useCallback((projectId: string) => {
+    if (onOpenProject) {
+      onOpenProject(projectId);
+    } else {
+      onNavigate(workProjectSub(projectId));
+    }
+  }, [onOpenProject, onNavigate]);
+  const handleWorkLinkCapture = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || !isPlainClick(event)) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const anchor = target.closest<HTMLAnchorElement>("a[href]");
+    if (!anchor) return;
+    if (anchor.closest("[data-work-list-pane]") || anchor.hasAttribute("data-work-nav-self")) return;
+    const href = anchor.getAttribute("href");
+    if (!href) return;
+    const mapped = workSubFromHash(href);
+    if (mapped === null) return;
+    event.preventDefault();
+    onNavigate(mapped);
   }, [onNavigate]);
   const openTaskAgent = useCallback((id: string, agentId?: string) => {
     onNavigate(workTaskSub(id, agentId));
@@ -744,6 +786,10 @@ function WorkPageContent({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [hasDesktopTerminal, taskId, taskTerminalCwd]);
+  const collapseLeft = useCallback((collapsed: boolean) => {
+    setLeftCollapsed(collapsed);
+    workStorage.setLeftCollapsed(collapsed);
+  }, []);
   const toggleLeftPane = useCallback(() => {
     setLeftCollapsed((prev) => {
       const next = !prev;
@@ -825,20 +871,18 @@ function WorkPageContent({
       >
         <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
       </button>
-    ) : (
+    ) : leftCollapsed ? (
       <button
         type="button"
-        onClick={toggleLeftPane}
-        aria-label={leftCollapsed ? "展开左栏" : "收起左栏"}
-        title={leftCollapsed ? "展开左栏 (⌘\\)" : "收起左栏 (⌘\\)"}
-        aria-pressed={!leftCollapsed}
+        onClick={() => collapseLeft(false)}
+        aria-label="展开左栏"
+        title="展开左栏 (⌘\)"
+        aria-pressed={false}
         className={ICON_BTN}
       >
-        {leftCollapsed
-          ? <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
-          : <PanelLeftClose className="h-4 w-4" aria-hidden="true" />}
+        <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
       </button>
-    )
+    ) : null
   ) : null;
 
   const [profileState, setProfileState] = useState<{ taskId: string; snapshot: TaskManagerSnapshot } | null>(null);
@@ -1044,9 +1088,10 @@ function WorkPageContent({
   })() : null;
 
   const hideListAside = isFull || (listInFlow ? leftCollapsed : !listOpen);
+  const preferredProjectId = selection.kind === "project" ? selection.projectId : (selected?.project_id ?? null);
 
   return (
-    <div className="flex h-full min-h-0 w-full min-w-0 overflow-x-hidden">
+    <div onClickCapture={handleWorkLinkCapture} className="flex h-full min-h-0 w-full min-w-0 overflow-x-hidden">
       <aside
         ref={listRef}
         data-work-list-pane=""
@@ -1073,11 +1118,12 @@ function WorkPageContent({
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
           sessionRefreshToken={sessionRefreshToken}
-          preferredProjectId={selected?.project_id ?? null}
+          preferredProjectId={preferredProjectId}
           onOpenTask={openTask}
           onOpenManager={openManager}
           onSelectSession={openManagerSession}
-          onOpenProject={onOpenProject}
+          onOpenProject={openProject}
+          onCollapseLeft={listInFlow ? () => collapseLeft(true) : undefined}
           onFinder={onFinder}
           onFind={openSwitcher}
         />
@@ -1167,7 +1213,92 @@ function WorkPageContent({
                 onForkFromMessage={handleForkManagerMessage}
               />
             </>
-          ) : !selected ? (
+          ) : selection.kind === "project" ? (() => {
+            const activeProjectName = projects?.find((p) => p.project_id === selection.projectId)?.name ?? selection.projectId;
+            return (
+              <>
+                <header aria-label="当前项目" className="flex h-11 shrink-0 items-center gap-1.5 border-b border-border/70 px-3">
+                  {listButton}
+                  <nav aria-label="项目路径" className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
+                    <span className="shrink-0 text-xs text-muted-foreground">项目</span>
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" aria-hidden="true" />
+                    <span className="min-w-0 truncate font-semibold text-foreground" title={activeProjectName}>{activeProjectName}</span>
+                  </nav>
+                </header>
+                <div data-work-embedded="project" className="min-h-0 flex-1 overflow-y-auto">
+                  <ProjectPage
+                    key={selection.projectId}
+                    sub={selection.projectSub}
+                    onNavigate={(nextProjectSub) => onNavigate(`project/${nextProjectSub}`)}
+                  />
+                </div>
+              </>
+            );
+          })() : selection.kind === "view" ? (() => {
+            const embeddedTaskId = selection.page === "tasks" && selection.sub
+              ? decodeURIComponent(selection.sub.split("/")[0] ?? "")
+              : "";
+            return (
+              <>
+                <header aria-label="工作台内嵌视图" className="flex h-11 shrink-0 items-center gap-2 border-b border-border/70 px-3">
+                  {listButton}
+                  {embeddedTaskId && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => openTask(embeddedTaskId)}
+                      className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      ← 返回任务对话
+                    </Button>
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
+                    {EMBEDDED_VIEW_LABELS[selection.page]}
+                  </span>
+                </header>
+                <div data-work-embedded={selection.page} className="min-h-0 flex-1 overflow-y-auto">
+                  {selection.page === "tasks" && (
+                    <TasksPage
+                      sub={selection.sub && selection.query ? `${selection.sub}?${selection.query}` : selection.sub}
+                      query={selection.sub ? "" : selection.query}
+                      onNavigate={(nextSub, nextQuery) => onNavigate(workViewSub("tasks", nextSub, nextQuery ?? ""))}
+                    />
+                  )}
+                  {selection.page === "ledger" && (
+                    <LedgerPage
+                      query={selection.query}
+                      onQuery={(q, replace) => onNavigate(workViewSub("ledger", "", q), replace)}
+                    />
+                  )}
+                  {selection.page === "schedules" && (
+                    <SchedulesPage
+                      sub={selection.sub}
+                      query={selection.query}
+                      onNavigate={(nextSub, nextQuery) => onNavigate(workViewSub("schedules", nextSub, nextQuery ?? ""))}
+                    />
+                  )}
+                  {selection.page === "gates" && (
+                    <div className="p-6">
+                      <GatesPage
+                        query={selection.query}
+                        onQuery={(q) => onNavigate(workViewSub("gates", "", q))}
+                      />
+                    </div>
+                  )}
+                  {selection.page === "history" && (
+                    <AgentHistoryPage sub={selection.sub} query={selection.query} />
+                  )}
+                  {selection.page === "settings" && (
+                    <SettingsPage sub={selection.sub} />
+                  )}
+                  {selection.page === "dashboard" && (
+                    <div className="p-6"><DashboardPage /></div>
+                  )}
+                </div>
+              </>
+            );
+          })() : !selected ? (
             <div className="flex min-h-0 flex-1 flex-col">
               {listButton && <div className="flex h-11 shrink-0 items-center border-b border-border/70 px-3">{listButton}</div>}
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -1260,7 +1391,19 @@ function WorkPageContent({
                 </div>
                 {selected.project_name && <p className="truncate text-xs text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
+                  <a
+                    className={`${LINK} block max-w-full truncate`}
+                    title={`#tasks/${taskId}`}
+                    href={`#tasks/${encodeURIComponent(taskId)}`}
+                    data-work-nav-self=""
+                    onClick={(event) => {
+                      if (!isPlainClick(event)) return;
+                      event.preventDefault();
+                      onNavigate(workViewSub("tasks", encodeURIComponent(taskId)));
+                    }}
+                  >
+                    打开任务页面
+                  </a>
                   {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
                     <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/70 bg-muted/40 p-0.5">
                       <button
@@ -1482,7 +1625,7 @@ function WorkPageContent({
         open={quickSquadOpen}
         onClose={() => setQuickSquadOpen(false)}
         projects={projects ?? []}
-        preferredProjectId={selected?.project_id ?? null}
+        preferredProjectId={preferredProjectId}
         onLaunched={(newTaskId) => {
           setQuickSquadOpen(false);
           openTask(newTaskId);
