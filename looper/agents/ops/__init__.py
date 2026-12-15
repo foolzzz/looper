@@ -84,12 +84,16 @@ class ErrorCode(str, Enum):
     UNAVAILABLE = "unavailable"  # Looper could not do it now (its database); the call may be tried again
     RATE_LIMITED = "rate_limited"  # over a limit of how often or how much (a room's); the message says when
     BLOCKED = "blocked"  # the outbound review stopped it (``ops.review``): it did not run
+    FINGERPRINT_DRIFTED = "fingerprint_drifted"  # watched entity fingerprint changed before execution
 
 
 class ErrorDetails(TypedDict, total=False):
     current_version: int
     current_run_no: int
     manager_id: str
+    watch_id: str
+    expected_fingerprint: str
+    actual_fingerprint: str
     state: str
     phase: str | None
     method: str | None
