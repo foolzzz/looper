@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Maximize2, Minimize2 } from "lucide-react";
+import { Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation } from "@/components/work-conversation";
 import { WorkAttention } from "@/components/work-attention";
+import {
+  channelBadgeLabel,
+  createNewAgentSession,
+  fetchManagerRoster,
+  fetchUnifiedManagerSessions,
+  restoreOperatorSession,
+  type ManagerRosterItem,
+  type UnifiedManagerSession,
+} from "@/components/work-agent-sessions";
+import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
@@ -15,15 +25,15 @@ import { WorkCost } from "@/components/work-cost";
 import { WorkControls, type WorkControlResult } from "@/components/work-controls";
 import { WorkDraft } from "@/components/work-draft";
 import { openWorkGate } from "@/components/work-activity-feed";
-import { fetchTaskDetail, isActiveTask, streamTaskActivity, TaskDetailError, type TaskDetail, type UserGate } from "@/lib/api";
+import { fetchChatTargets, fetchTaskDetail, isActiveTask, streamTaskActivity, TaskDetailError, type ChatTargetInfo, type TaskDetail, type UserGate } from "@/lib/api";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 import { TaskStatusMark } from "@/pages/tasks";
 import {
   awaitingTaskWorkspace, fitWorkColumns, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
-  taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workStatusLabel,
-  workSelection, workStorage,
+  taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
+  workSelection, workStatusLabel, workStorage, workTaskSub,
 } from "@/lib/work";
 import { getTaskManagerProfile, type TaskManagerProfileView } from "@/lib/task-manager-profile";
 import { isGateShown } from "@/lib/gates";
@@ -171,11 +181,21 @@ function ColumnHandle({ label, edge, value, min, max, onChange }: {
 
 /** Centre shows Manager, or the selected task. Task conversations on uses the task thread; off keeps the Planner. */
 export function WorkPage({
-  sub, onNavigate, onFullScreenChange,
-}: { sub: string; onNavigate: (sub: string, replace?: boolean) => void; onFullScreenChange?: (full: boolean) => void }) {
+  sub, onNavigate, onFullScreenChange, commandPaletteManaged = false,
+}: {
+  sub: string;
+  onNavigate: (sub: string, replace?: boolean) => void;
+  onFullScreenChange?: (full: boolean) => void;
+  commandPaletteManaged?: boolean;
+}) {
   return (
     <WorkConversationStateProvider>
-      <WorkPageContent sub={sub} onNavigate={onNavigate} onFullScreenChange={onFullScreenChange} />
+      <WorkPageContent
+        sub={sub}
+        onNavigate={onNavigate}
+        onFullScreenChange={onFullScreenChange}
+        commandPaletteManaged={commandPaletteManaged}
+      />
     </WorkConversationStateProvider>
   );
 }
@@ -184,10 +204,12 @@ function WorkPageContent({
   sub,
   onNavigate,
   onFullScreenChange,
+  commandPaletteManaged,
 }: {
   sub: string;
   onNavigate: (sub: string, replace?: boolean) => void;
   onFullScreenChange?: (full: boolean) => void;
+  commandPaletteManaged: boolean;
 }) {
   const conversations = useWorkConversationStore();
   const [detail, setDetail] = useState<{ id: string; task?: TaskDetail; error?: string; missing?: boolean }>({ id: "" });
@@ -198,6 +220,13 @@ function WorkPageContent({
   const [leftPref, setLeftPref] = useState(() => workStorage.colLeft());
   const [rightPref, setRightPref] = useState(() => workStorage.colRight());
   const [rightCollapsed, setRightCollapsed] = useState(() => workStorage.rightCollapsed());
+  const [attentionCollapsed, setAttentionCollapsed] = useState(() => workStorage.attentionCollapsed());
+  const [sessionRefreshToken, setSessionRefreshToken] = useState(0);
+  const [managerRoster, setManagerRoster] = useState<ManagerRosterItem[]>([]);
+  const [activeSessions, setActiveSessions] = useState<UnifiedManagerSession[]>([]);
+  const [creatingSession, setCreatingSession] = useState(false);
+  const [restoringSession, setRestoringSession] = useState(false);
+  const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
   const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
   const [draftSaving, setDraftSaving] = useState(false);
@@ -274,13 +303,20 @@ function WorkPageContent({
     if (sub !== "" || restored.current) return;
     restored.current = true;
     const saved = workStorage.selection();
-    if (saved && saved !== "manager") onNavigate(`task/${encodeURIComponent(saved)}`, true);
-    else if (saved === "manager") onNavigate("manager", true);
+    if (saved && saved !== "manager") {
+      if (saved.startsWith("manager/") || saved.startsWith("task/")) onNavigate(saved, true);
+      else onNavigate(`task/${encodeURIComponent(saved)}`, true);
+    } else if (saved === "manager") onNavigate("manager", true);
   }, [sub, onNavigate]);
 
   const explicit = workSelection(sub);
   const selection = explicit ?? { kind: "manager" as const };
+  const activeManagerId = selection.kind === "manager" ? (selection.managerId || "manager") : "manager";
+  const activeManagerSessionId = selection.kind === "manager"
+    ? (selection.sessionId || workStorage.managerSession(activeManagerId) || undefined)
+    : undefined;
   const taskId = selection.kind === "task" ? selection.taskId : "";
+  const selectedTaskAgentId = selection.kind === "task" ? selection.agentId : undefined;
   const [globalMode, setGlobalMode] = useState<"task" | "planner" | null>(null);
   useEffect(() => {
     const ctrl = new AbortController();
@@ -483,15 +519,79 @@ function WorkPageContent({
 
   useEffect(() => {
     if (sub === "") return;
-    workStorage.setSelection(selection.kind === "manager" ? "manager" : taskId);
-  }, [sub, selection.kind, taskId]);
+    if (selection.kind === "manager") {
+      workStorage.setSelection(workManagerSub(selection.managerId, selection.sessionId));
+    } else {
+      workStorage.setSelection(taskId);
+    }
+  }, [sub, selection.kind, selection.kind === "manager" ? selection.managerId : "", selection.kind === "manager" ? selection.sessionId : "", taskId]);
+
+  useEffect(() => {
+    if (selection.kind !== "manager") return;
+    const ctrl = new AbortController();
+    let live = true;
+    fetchManagerRoster(ctrl.signal).then((items) => {
+      if (live) setManagerRoster(items);
+    }).catch(() => {});
+    fetchUnifiedManagerSessions(activeManagerId, ctrl.signal).then((rows) => {
+      if (live) setActiveSessions(rows);
+    }).catch(() => {});
+    return () => { live = false; ctrl.abort(); };
+  }, [selection.kind, activeManagerId, sessionRefreshToken]);
+
+  useEffect(() => {
+    if (!taskId) {
+      setTaskAgents([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    let live = true;
+    fetchChatTargets(ctrl.signal).then((targets) => {
+      if (!live || ctrl.signal.aborted) return;
+      setTaskAgents(targets.filter((t) => t.task_id === taskId));
+    }).catch(() => {
+      if (live) setTaskAgents([]);
+    });
+    return () => { live = false; ctrl.abort(); };
+  }, [taskId]);
 
   const openTask = useCallback((id: string) => {
     onNavigate(`task/${encodeURIComponent(id)}`);
   }, [onNavigate]);
-  const openManager = useCallback(() => {
-    onNavigate("manager");
+  const openTaskAgent = useCallback((id: string, agentId?: string) => {
+    onNavigate(workTaskSub(id, agentId));
   }, [onNavigate]);
+  const openManager = useCallback((managerId?: string) => {
+    onNavigate(workManagerSub(managerId));
+  }, [onNavigate]);
+  const openManagerSession = useCallback((managerId: string, sessionId: string) => {
+    workStorage.setManagerSession(managerId, sessionId);
+    onNavigate(workManagerSub(managerId, sessionId));
+  }, [onNavigate]);
+  const bumpSessions = useCallback(() => {
+    setSessionRefreshToken((n) => n + 1);
+  }, []);
+  const handleCreateHeaderSession = useCallback(async () => {
+    if (creatingSession) return;
+    setCreatingSession(true);
+    try {
+      const sid = await createNewAgentSession(activeManagerId);
+      openManagerSession(activeManagerId, sid);
+      bumpSessions();
+    } finally {
+      setCreatingSession(false);
+    }
+  }, [activeManagerId, creatingSession, openManagerSession, bumpSessions]);
+  const handleRestoreHeaderSession = useCallback(async (sid: string) => {
+    if (restoringSession) return;
+    setRestoringSession(true);
+    try {
+      const ok = await restoreOperatorSession(sid);
+      if (ok) bumpSessions();
+    } finally {
+      setRestoringSession(false);
+    }
+  }, [restoringSession, bumpSessions]);
 
   const openSwitcher = useCallback(() => {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -505,6 +605,7 @@ function WorkPageContent({
   }, []);
 
   useEffect(() => {
+    if (commandPaletteManaged) return;
     const onKey = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k" || event.repeat) return;
       if (!finder) return;
@@ -516,7 +617,7 @@ function WorkPageContent({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [finder, switcher, openSwitcher, full]);
+  }, [commandPaletteManaged, finder, switcher, openSwitcher, full]);
 
   useEffect(() => {
     if (full === "api") setSwitcher(false);
@@ -533,7 +634,20 @@ function WorkPageContent({
     return () => window.removeEventListener("keydown", onKey);
   }, [switcher, topDrawer]);
 
-  const showAttention = selection.kind === "manager";
+  const showAttention = selection.kind === "manager" && !attentionCollapsed;
+  const toggleAttention = () => {
+    setAttentionCollapsed((prev) => {
+      const next = !prev;
+      workStorage.setAttentionCollapsed(next);
+      return next;
+    });
+  };
+  const activeManagerInfo = managerRoster.find((m) => m.id === activeManagerId);
+  const activeManagerLabel = activeManagerInfo?.name || (activeManagerId === "manager" ? "管家" : activeManagerId);
+  const currentSessionMeta = activeSessions.find((s) => s.sessionId === activeManagerSessionId);
+  const stepAgents = taskAgents.filter((t) => t.kind === "worker" || t.kind === "reviewer");
+  const plannerAgent = taskAgents.find((t) => t.kind === "planner");
+  const selectedStepAgent = selectedTaskAgentId ? stepAgents.find((t) => t.id === selectedTaskAgentId) : undefined;
   const rootPx = rootRem();
   // The attention column sits beside the manager conversation from the `xl` breakpoint (80rem) up.
   const attentionBeside = showAttention && viewportPx >= 80 * rootPx - 0.5;
@@ -641,9 +755,12 @@ function WorkPageContent({
         <div className="min-h-0 flex-1">
         <WorkList
           selection={selection}
+          activeManagerSessionId={activeManagerSessionId}
+          sessionRefreshToken={sessionRefreshToken}
           preferredProjectId={selected?.project_id ?? null}
           onOpenTask={openTask}
           onOpenManager={openManager}
+          onSelectSession={openManagerSession}
           onFinder={onFinder}
           onFind={openSwitcher}
         />
@@ -662,12 +779,64 @@ function WorkPageContent({
         >
           {selection.kind === "manager" ? (
             <>
-              <header aria-label="当前任务" className="flex shrink-0 items-center gap-2 border-b border-border p-4">
+              <header aria-label="当前任务" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-3">
                 {!isFull && listButton}
-                <h1 className="min-w-0 flex-1 truncate text-lg font-semibold" title="管家">管家</h1>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <h1 className="truncate text-lg font-semibold" title={activeManagerLabel}>{activeManagerLabel}</h1>
+                  {currentSessionMeta && (
+                    <span className="hidden items-center gap-1.5 truncate rounded-md border border-border/80 bg-muted/45 px-2 py-0.5 text-xs text-muted-foreground sm:inline-flex">
+                      <span className="truncate max-w-[14rem]">{currentSessionMeta.title}</span>
+                      <span className="shrink-0 text-[10px] opacity-80">{channelBadgeLabel(currentSessionMeta.channel)}</span>
+                    </span>
+                  )}
+                  {currentSessionMeta?.state === "archived" && activeManagerId === "manager" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={restoringSession}
+                      onClick={() => void handleRestoreHeaderSession(currentSessionMeta.sessionId)}
+                      className="h-7 gap-1 px-2 text-xs"
+                    >
+                      <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                      恢复会话
+                    </Button>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={creatingSession}
+                  onClick={() => void handleCreateHeaderSession()}
+                  title="与当前智能体新建会话"
+                  className="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">新建会话</span>
+                </Button>
+                {!isFull && (
+                  <button
+                    type="button"
+                    onClick={toggleAttention}
+                    aria-label={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
+                    title={attentionCollapsed ? "展开待关注栏" : "收起待关注栏"}
+                    aria-pressed={!attentionCollapsed}
+                    className="hidden xl:flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    {attentionCollapsed
+                      ? <PanelRightOpen className="h-4 w-4" aria-hidden="true" />
+                      : <PanelRightClose className="h-4 w-4" aria-hidden="true" />}
+                  </button>
+                )}
                 <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
               </header>
-              <ManagerWorkConversation />
+              <ManagerWorkConversation
+                managerId={activeManagerId}
+                sessionId={selection.sessionId}
+                onSessionChange={(nextSid) => openManagerSession(activeManagerId, nextSid)}
+                onMessageActivity={bumpSessions}
+              />
             </>
           ) : !selected ? (
             <div className="flex min-h-0 flex-1 flex-col">
@@ -698,6 +867,34 @@ function WorkPageContent({
                 </div>
                 {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
                 <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
+                {stepAgents.length > 0 && (
+                  <div role="tablist" aria-label="任务智能体会话" className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!selectedStepAgent}
+                      onClick={() => openTaskAgent(taskId)}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${!selectedStepAgent ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
+                    >
+                      规划者会话
+                    </button>
+                    {stepAgents.map((agent) => {
+                      const activeTab = selectedStepAgent?.id === agent.id;
+                      return (
+                        <button
+                          key={agent.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeTab}
+                          onClick={() => openTaskAgent(taskId, agent.id)}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${activeTab ? "bg-primary/12 text-primary" : "bg-muted/50 text-muted-foreground hover:bg-accent hover:text-foreground"}`}
+                        >
+                          {taskAgentShortLabel(agent)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {gateError && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{gateError}</p>}
                 {detail.error && <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">任务刷新失败： {detail.error}</p>}
               </header>
@@ -705,7 +902,14 @@ function WorkPageContent({
                 disabled={draftSaving} compact onResult={onControlResult} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
-                {isUnstartedTask(selected.status) ? <div className="min-h-0 flex-1 overflow-y-auto"><WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
+                {selectedStepAgent ? (
+                  <WorkAgentTranscript
+                    taskId={taskId}
+                    agent={selectedStepAgent}
+                    canSendToPlanner={Boolean(plannerAgent?.can_send)}
+                    onSentToPlanner={() => openTaskAgent(taskId)}
+                  />
+                ) : isUnstartedTask(selected.status) ? <div className="min-h-0 flex-1 overflow-y-auto"><WorkDraft key={taskId} task={selected} onRefresh={refreshDetail}
                   disabled={controlBusy} onBusy={setDraftSaving} /></div>
                   : !globalMode ? <p role="status" className="p-4">正在检查对话可用性</p>
                   : globalMode === "task"

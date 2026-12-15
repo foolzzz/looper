@@ -3,6 +3,7 @@ import { Menu } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useThemePreference } from "@/lib/theme";
 import { Sidebar, SIDEBAR_ID, type Page } from "@/components/sidebar";
+import { CommandPalette } from "@/components/command-palette";
 import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
 import { DegradedBanner } from "@/components/degraded-banner";
@@ -80,6 +81,7 @@ function App() {
 
   // Below the lg breakpoint the sidebar collapses into a drawer; choosing a page or project closes it.
   const [navOpen, setNavOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [workFullScreen, setWorkFullScreen] = useState(false);
   const hideChrome = route.page === "work" && workFullScreen;
   useEffect(() => {
@@ -110,6 +112,24 @@ function App() {
     } else window.location.hash = hash;
     setRoute(readHash());
   }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || !(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if (key === ",") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setNavOpen(false);
+        navigateSub("settings", DEFAULT_SETTINGS_PAGE);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navigateSub]);
 
   // Once the session ended nothing else renders: unmounting the pages stops every poller and stream.
   if (useSessionEnded()) {
@@ -145,6 +165,10 @@ function App() {
         onOpenSettings={(id) => {
           setNavOpen(false);
           navigateSub("settings", id);
+        }}
+        onOpenCommandPalette={() => {
+          setNavOpen(false);
+          setPaletteOpen(true);
         }}
         open={navOpen}
         onClose={() => setNavOpen(false)}
@@ -186,6 +210,7 @@ function App() {
                 sub={route.sub}
                 onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)}
                 onFullScreenChange={setWorkFullScreen}
+                commandPaletteManaged
               />
             </div>
           )}
@@ -250,6 +275,13 @@ function App() {
         </main>
       </div>
       </div>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onNavigatePage={(p) => { setNavOpen(false); navigate(p); }}
+        onNavigateWork={(sub) => { setNavOpen(false); navigateSub("work", sub); }}
+        onOpenSettings={(id) => { setNavOpen(false); navigateSub("settings", id); }}
+      />
     </div>
     </LedgerProvider>
     </WaitingGatesProvider>

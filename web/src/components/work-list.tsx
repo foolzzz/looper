@@ -3,7 +3,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { LABEL } from "@/components/registry-ui";
 import { useProjects } from "@/lib/use-projects";
-import { isPlainClick, WorkTaskLink } from "@/components/work-row";
+import { WorkTaskLink } from "@/components/work-row";
+import { WorkAgentSessions } from "@/components/work-agent-sessions";
 import {
   createDraft,
   DRAFTS_UNAVAILABLE,
@@ -19,6 +20,7 @@ import {
   workAttention,
   workStorage,
   type WorkSchedule,
+  type WorkSelection,
   type WorkTask,
 } from "@/lib/work";
 import { errorText } from "@/lib/use-action";
@@ -42,16 +44,22 @@ const STATUSES: [string, string][] = [
 
 export function WorkList({
   selection,
+  activeManagerSessionId,
+  sessionRefreshToken = 0,
   preferredProjectId,
   onOpenTask,
   onOpenManager,
+  onSelectSession,
   onFinder,
   onFind,
 }: {
-  selection: { kind: "manager" } | { kind: "task"; taskId: string };
+  selection: WorkSelection;
+  activeManagerSessionId?: string;
+  sessionRefreshToken?: number;
   preferredProjectId: string | null;
   onOpenTask: (taskId: string) => void;
-  onOpenManager: () => void;
+  onOpenManager: (managerId?: string) => void;
+  onSelectSession?: (managerId: string, sessionId: string) => void;
   onFinder: (available: boolean) => void;
   onFind: () => void;
 }) {
@@ -174,19 +182,14 @@ export function WorkList({
           onClick={() => { if (finder !== false) onFind(); }}
         />
         {finder === false && <p id="work-find-reason" className="text-xs text-muted-foreground">{FIND_UNAVAILABLE}</p>}
-        <a
-          href="#work/manager"
-          aria-current={selection.kind === "manager" ? "page" : undefined}
-          onClick={(event) => {
-            if (!isPlainClick(event)) return;
-            event.preventDefault();
-            saveScroll();
-            onOpenManager();
-          }}
-          className={`flex items-center rounded-md px-3 py-2 text-sm font-medium pointer-coarse:min-h-11 ${FOCUS} ${selection.kind === "manager" ? "bg-primary/10 text-primary" : "hover:bg-accent"}`}
-        >
-          管家
-        </a>
+        <WorkAgentSessions
+          selection={selection}
+          activeManagerSessionId={activeManagerSessionId}
+          refreshToken={sessionRefreshToken}
+          onOpenManager={onOpenManager}
+          onSelectSession={onSelectSession}
+          onBeforeNavigate={saveScroll}
+        />
       </div>
       <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <section aria-label="进行中任务" aria-busy={open.loading} className="border-b border-border pb-2">
@@ -255,7 +258,7 @@ function AttentionGroups({
   paging: boolean;
   counts: Record<string, number> | null;
   needsYouTotal: number | null;
-  selection: { kind: "manager" } | { kind: "task"; taskId: string };
+  selection: WorkSelection;
   waitingOpen: boolean;
   onToggleWaiting: () => void;
   onOpenTask: (task: WorkTask) => void;

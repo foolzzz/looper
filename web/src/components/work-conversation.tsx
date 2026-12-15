@@ -15,7 +15,7 @@ import { historyFrom, joinStaged, pullBack, type SteerState } from "@/lib/compos
 import { randomId } from "@/lib/ids";
 import type { SteerRollback } from "@/lib/steer";
 import { useReplyStream } from "@/lib/use-reply-stream";
-import { useWorkManagerConversation } from "@/lib/use-work-manager-conversation";
+import { useWorkManagerConversation, type UseWorkManagerConversationOptions } from "@/lib/use-work-manager-conversation";
 import { useWorkTaskConversation, type TaskConversationInput } from "@/lib/work-task-conversation";
 import { errorText } from "@/lib/use-action";
 import { clearWorkConversationMemory, useWorkConversationState, useWorkConversationViewport } from "@/lib/use-work-conversation-state";
@@ -270,7 +270,9 @@ export function WorkConversation(props: WorkConversationProps) {
     phase, replying, draft, onDraft, staged, onStaged, inputHistory, onSend, onStop, notice, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable,
   } = props;
-  const ownerKey = identity.kind === "manager" ? `manager:${identity.sessionId ?? ""}` : `${identity.kind}:${identity.taskId}`;
+  const ownerKey = identity.kind === "manager"
+    ? `${identity.managerId && identity.managerId !== "manager" ? `manager:${identity.managerId}` : "manager"}:${identity.sessionId ?? ""}`
+    : `${identity.kind}:${identity.taskId}`;
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
   const jump = useJumpToLatest(position.viewport);
   if (missing) return <p role="status" data-identity={ownerKey}>{NOT_FOUND}</p>;
@@ -348,9 +350,9 @@ export function WorkConversation(props: WorkConversationProps) {
   );
 }
 
-/** Manager adapter mounts only while the gated Work page selects Manager. */
-export function ManagerWorkConversation() {
-  return <WorkConversation {...useWorkManagerConversation()} />;
+/** Manager adapter mounts only while the Work page selects a Manager (default or fleet). */
+export function ManagerWorkConversation(props: UseWorkManagerConversationOptions = {}) {
+  return <WorkConversation {...useWorkManagerConversation(props)} />;
 }
 
 /** Task-thread adapter. The Work page mounts it only while `tasks.conversations.enabled` is on. */

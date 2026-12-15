@@ -18,6 +18,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Search,
   Sun,
   Moon,
   Monitor,
@@ -59,6 +60,8 @@ interface SidebarProps {
   onNavigate: (page: Page) => void;
   onOpenProject: (projectId: string) => void;
   onOpenSettings: (page: SettingsPageId) => void;
+  /** Optional trigger for the global Cmd+K command palette. */
+  onOpenCommandPalette?: () => void;
   /** Below the lg breakpoint the sidebar is a drawer: shown only while open. */
   open: boolean;
   onClose: () => void;
@@ -84,6 +87,7 @@ export function Sidebar({
   onNavigate,
   onOpenProject,
   onOpenSettings,
+  onOpenCommandPalette,
   open,
   onClose,
   hidden = false,
@@ -183,6 +187,25 @@ export function Sidebar({
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      {onOpenCommandPalette && (
+        <div className={cn("shrink-0 px-2 pt-2", collapsed && "lg:px-2")}>
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            aria-label="打开命令面板"
+            title={collapsed ? "搜索智能体、会话与任务 (⌘K)" : "搜索智能体、会话与任务"}
+            className={cn(
+              "flex w-full items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              collapsed && "lg:justify-center lg:px-0 lg:py-2",
+            )}
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>搜索 / 跳转…</span>
+            <kbd className={cn("shrink-0 rounded bg-muted/70 px-1 py-0.5 font-mono text-[10px]", collapsed && "lg:hidden")}>⌘K</kbd>
+          </button>
+        </div>
+      )}
 
       <nav className="shrink-0 px-2 py-3 space-y-0.5">
         {navItems.map(({ page, label, icon: Icon }) => {
