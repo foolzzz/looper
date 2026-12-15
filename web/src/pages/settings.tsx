@@ -27,6 +27,7 @@ import { SecuritySettingsSection } from "@/components/security-settings";
 import { ProcessConfinementSettings } from "@/components/process-confinement-settings";
 import { OutboundReviewAudit } from "@/components/outbound-review-audit";
 import { BrowserSettingsSection } from "@/components/browser-settings";
+import { ShortcutSettingsSection } from "@/components/shortcut-settings";
 import {
   AGENT_PROFILE,
   DEFAULT_SETTINGS_PAGE,
@@ -79,6 +80,8 @@ const DESCRIPTIONS: Record<Exclude<SettingsPageId, "roles">, React.ReactNode> = 
     "One file with the role settings, the providers and Agent Profiles, the catalog with its files and MCP servers, " +
     "global installs, channels, scenario Managers, their task templates, the scheduler's settings and the " +
     "default Manager's persona.",
+  shortcuts:
+    "Customize Workbench keyboard shortcuts locally in this browser, detect binding conflicts, and restore defaults.",
 };
 
 /** One Settings page (#settings/<page>[/<sub>]); the sidebar's Settings group lists them. */
@@ -118,6 +121,7 @@ export function SettingsPage({ sub }: { sub: string }) {
       {page === "recording" && <LlmrecSettingsSection />}
       {page === "gateway" && <GatewaySettingsSection />}
       {page === "transfer" && <ConfigTransferCard />}
+      {page === "shortcuts" && <ShortcutSettingsSection />}
     </div>
   );
 }
