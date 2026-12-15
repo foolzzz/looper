@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_STATUS_FILTERS, TasksPage } from "@/pages/tasks";
+import { ARCHIVABLE_TASK_STATUSES, DEFAULT_STATUS_FILTERS, TasksPage } from "@/pages/tasks";
+import { applyLocale, LOCALE_STORAGE_KEY } from "@/lib/i18n";
 import { deleteTask, fetchChatTargets, fetchTasks, fetchTaskDetail, fetchWorkflows, previewWorkflow, fetchProjectsList, startTask, stopTask, type Workflow, type Project, type TaskDetail, type TaskInfo, type TasksPage as TaskPage } from "@/lib/api";
 import { V1Error } from "@/lib/v1";
 
@@ -746,5 +747,96 @@ describe("task list polling and pagination", () => {
     await act(async () => { rejectStop(new Error("Stop failed")); });
     expect(stopBtn.disabled).toBe(false);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Stop failed");
+  });
+
+  it("renders TasksPage in zh when looper.locale is zh and switches cleanly to en", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+    await show("status=all");
+    const stoppedTask = { ...first, task_id: "stopped-zh", name: "中文停止任务", status: "stopped", group: "attention" as const };
+    await finish(0, { ...page([stoppedTask]), counts: { stopped: 1 } });
+
+    const zhText = container.textContent ?? "";
+    expect(zhText).toContain("任务");
+    expect(zhText).toContain("新建任务");
+    expect(zhText).toContain("刷新");
+    expect(zhText).toContain("全部项目");
+    expect(zhText).toContain("隐藏定时任务");
+    expect(zhText).toContain("已停止");
+    expect(zhText).toContain("开始");
+    expect(zhText).toContain("从头开始");
+    expect(zhText).toContain("归档");
+    expect(zhText).toContain("已归档");
+
+    await act(async () => {
+      applyLocale("en");
+    });
+    const enText = container.textContent ?? "";
+    expect(enText).toContain("Tasks");
+    expect(enText).toContain("New Task");
+    expect(enText).toContain("Refresh");
+    expect(enText).toContain("All projects");
+    expect(enText).toContain("Hide tasks from schedules");
+    expect(enText).toContain("Stopped");
+    expect(enText).toContain("Archive");
+    expect(enText).toContain("Archived");
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+  });
+
+  it("archives a stopped task, falls back to done on 404, and restores via Archived chip without extra fetchTasks calls", async () => {
+    expect(ARCHIVABLE_TASK_STATUSES.has("stopped")).toBe(true);
+    expect(ARCHIVABLE_TASK_STATUSES.has("draft")).toBe(true);
+    expect(ARCHIVABLE_TASK_STATUSES.has("init")).toBe(true);
+    expect(ARCHIVABLE_TASK_STATUSES.has("failed")).toBe(true);
+    expect(ARCHIVABLE_TASK_STATUSES.has("cancelled")).toBe(true);
+    expect(ARCHIVABLE_TASK_STATUSES.has("completed")).toBe(true);
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+    await show("status=all");
+    const stoppedTask = { ...first, task_id: "stopped-archive-1", name: "可归档停止任务", status: "stopped", group: "attention" as const };
+    await finish(0, { ...page([stoppedTask]), counts: { stopped: 1 } });
+    const fetchTasksCountBefore = vi.mocked(fetchTasks).mock.calls.length;
+
+    const apiCalls: { url: string; body: unknown }[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      apiCalls.push({ url, body });
+      if (url === "/api/v1/tasks/archive") {
+        return new Response(JSON.stringify({ status: "error", error: { code: "not_found", message: "Not found" } }), { status: 404 });
+      }
+      if (url === "/api/v1/tasks/done" || url === "/api/v1/tasks/unarchive") {
+        return Response.json({ status: "ok", result: { ok: true } });
+      }
+      if (url === "/api/v1/tasks/archived_list") {
+        return Response.json({ status: "ok", result: { tasks: [stoppedTask] } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const archiveBtn = button("归档");
+    expect(archiveBtn).toBeDefined();
+    await act(async () => { archiveBtn!.click(); });
+
+    expect(apiCalls.map((c) => c.url)).toEqual(["/api/v1/tasks/archive", "/api/v1/tasks/done"]);
+    expect(apiCalls[0].body).toEqual({ task_id: "stopped-archive-1" });
+    expect(container.textContent).not.toContain("可归档停止任务");
+    expect(vi.mocked(fetchTasks).mock.calls.length).toBe(fetchTasksCountBefore);
+
+    const archivedChip = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("已归档"));
+    expect(archivedChip).toBeDefined();
+    await act(async () => { archivedChip!.click(); });
+
+    expect(apiCalls.some((c) => c.url === "/api/v1/tasks/archived_list")).toBe(true);
+    expect(container.textContent).toContain("可归档停止任务");
+    expect(vi.mocked(fetchTasks).mock.calls.length).toBe(fetchTasksCountBefore);
+
+    const restoreBtn = button("恢复");
+    expect(restoreBtn).toBeDefined();
+    await act(async () => { restoreBtn!.click(); });
+
+    expect(apiCalls.some((c) => c.url === "/api/v1/tasks/unarchive")).toBe(true);
+    expect(container.textContent).toContain("暂无已归档任务");
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   });
 });
