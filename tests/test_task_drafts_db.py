@@ -412,7 +412,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Provider Multi-Account Login Pool (Phase E1): operator-only pool management & quota polling; no Manager tool.
         "provider_pool.list", "provider_pool.import_host", "provider_pool.import_credential",
         "provider_pool.update", "provider_pool.remove", "provider_pool.poll_usage",
-        "provider_pool.clear_cooldown"}
+        "provider_pool.clear_cooldown",
+        # Built-in task diff viewer: operator-only read-only git diff; no Manager tool.
+        "tasks.diff"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

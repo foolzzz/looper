@@ -13,6 +13,7 @@ import {
   type UnifiedManagerSession,
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
+import { WorkDiffViewer } from "@/components/work-diff-viewer";
 import { WorkList } from "@/components/work-list";
 import { WorkSwitcher } from "@/components/work-switcher";
 import { WorkChanges } from "@/components/work-changes";
@@ -235,6 +236,8 @@ function WorkPageContent({
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
+  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff">("conversation");
+  const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
   const [viewportPx, setViewportPx] = useState(() => window.innerWidth);
   const [draftControlId, setDraftControlId] = useState("");
   const [draftSaving, setDraftSaving] = useState(false);
@@ -346,7 +349,7 @@ function WorkPageContent({
   useEffect(() => {
     if (isUnstartedTask(selected?.status)) setDraftControlId(taskId);
   }, [taskId, selected?.status]);
-  useEffect(() => { setControlBusy(false); setDraftSaving(false); }, [taskId]);
+  useEffect(() => { setControlBusy(false); setDraftSaving(false); setTaskCenterTab("conversation"); setDiffFocusPath(null); }, [taskId]);
   useEffect(() => {
     setDrawers(stack => {
       const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
@@ -734,7 +737,8 @@ function WorkPageContent({
       <WorkTaskSandbox projectId={selected.project_id ?? null} />
       <WorkGates task={selected} onOpenGate={openGate} />
       <div className="p-4"><WorkChanges taskId={taskId} visible pendingWorkspace={isUnstartedTask(selected.status)}
-        awaitingWorkspace={awaitingTaskWorkspace(selected.status)} /></div>
+        awaitingWorkspace={awaitingTaskWorkspace(selected.status)}
+        onSelectFile={(path) => { setDiffFocusPath(path); setTaskCenterTab("diff"); }} /></div>
       <WorkCost task={selected} />
     </>
   ) : null;
@@ -875,8 +879,32 @@ function WorkPageContent({
                   <WorkFullScreenButton full={isFull} onToggle={handleToggleFull} />
                 </div>
                 {selected.project_name && <p className="truncate text-sm text-muted-foreground" title={selected.project_name}>{selected.project_name}</p>}
-                <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
-                {stepAgents.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <a className={`${LINK} block max-w-full truncate`} title={`#tasks/${taskId}`} href={`#tasks/${encodeURIComponent(taskId)}`}>打开任务页面</a>
+                  {!isUnstartedTask(selected.status) && !awaitingTaskWorkspace(selected.status) && (
+                    <div role="tablist" aria-label="任务工作区视图" className="inline-flex rounded-lg border border-border/80 bg-muted/40 p-0.5">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={taskCenterTab === "conversation"}
+                        onClick={() => setTaskCenterTab("conversation")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "conversation" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        对话
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={taskCenterTab === "diff"}
+                        onClick={() => setTaskCenterTab("diff")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "diff" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        代码改动
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {stepAgents.length > 0 && taskCenterTab === "conversation" && (
                   <div role="tablist" aria-label="任务智能体会话" className="flex flex-wrap items-center gap-1.5 pt-1">
                     <button
                       type="button"
@@ -911,7 +939,14 @@ function WorkPageContent({
                 disabled={draftSaving} compact onResult={onControlResult} />}
               <div ref={conversation} data-work-detail="" className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <div data-work-now="" className="shrink-0 empty:hidden border-b border-border px-4" />
-                {selectedStepAgent ? (
+                {taskCenterTab === "diff" ? (
+                  <WorkDiffViewer
+                    taskId={taskId}
+                    initialPath={diffFocusPath}
+                    dispatchMode={globalMode === "task" ? "task" : "planner"}
+                    onSentToAgent={() => setTaskCenterTab("conversation")}
+                  />
+                ) : selectedStepAgent ? (
                   <WorkAgentTranscript
                     taskId={taskId}
                     agent={selectedStepAgent}
