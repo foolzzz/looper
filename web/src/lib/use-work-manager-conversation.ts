@@ -227,7 +227,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
       thread.turnCap = {
         ids: [turn.message_id, turn.client_message_id].filter((id): id is string => !!id),
         canInterrupt: turn.can_interrupt,
-        canSteer: managerId === "manager" && turn.can_steer === true,
+        canSteer: turn.can_steer === true,
       };
     };
     const stopPoll = () => {
@@ -450,7 +450,7 @@ export function useWorkManagerConversation(options?: UseWorkManagerConversationO
             thread.turnCap = {
               ids: [id],
               canInterrupt: event.payload.can_stop === true,
-              canSteer: managerId === "manager" && event.payload.can_steer === true,
+              canSteer: event.payload.can_steer === true,
             };
           }
           else if (event.kind === "agent.phase") thread.phase = String(event.payload.label || "");

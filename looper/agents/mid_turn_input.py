@@ -40,9 +40,7 @@ class MidTurnMode(str, Enum):
 
 
 def mode(manager_id: str) -> MidTurnMode:
-    from .managers_api import DEFAULT_MANAGER_ID
-
-    if manager_id != DEFAULT_MANAGER_ID:
+    if not manager_id or not str(manager_id).strip():
         return MidTurnMode.OFF
     if chat_settings.mid_turn_input_enabled():
         return MidTurnMode.ALL

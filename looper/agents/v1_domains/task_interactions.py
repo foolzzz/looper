@@ -1,6 +1,7 @@
 """Task-page interactions, reusing the gate, wait, role and room cores."""
 
 from .. import role_api, room, wait_service, waits
+from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 from ..message import channel_address
 from ..ops import API_CHANNEL, ErrorCode, OpError
@@ -84,6 +85,30 @@ OPERATIONS = (
         "after": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": room.TASK_VIEW_LIMIT}},
         ["task_id"], closed=True), ROOM_VIEW, "read"),
+    Operation(
+        "tasks.room_post",
+        "POST",
+        "/api/v1/tasks/room_post",
+        "Post an operator directive into a task's AgentRoom.",
+        "Post an operator directive into a task's AgentRoom. Broadcasts or addresses a running task's online seats "
+        "and wakes the Planner when addressed.",
+        _object({
+            "task_id": {**_STR, "minLength": 1},
+            "to": {**_array({**_STR, "minLength": 1}), "minItems": 1, "maxItems": 20},
+            "kind": {"type": "string", "enum": ["announce", "info", "question"]},
+            "body": {**_STR, "minLength": 1, "maxLength": 4000},
+        }, ["task_id", "body"], closed=True),
+        _object({
+            "id": _INT,
+            "message": _object({"id": _INT, "from": _STR, "to": {"oneOf": [{"const": room.EVERYONE}, _array(_STR)]},
+                                "kind": _enum(room.MessageKind), "body": _STR, "via": _STR, "at": _STR},
+                               ["id", "from", "to", "kind", "body"]),
+            "delivery": _array({"type": "object"}),
+        }, closed=True),
+        risk="write",
+        operator_only=True,
+        level=ActionLevel.INSIDE,
+    ),
 )
 
 
@@ -104,6 +129,21 @@ async def run(server, operation, arguments, principal, headers):
                 limit=arguments.get("limit", room.TASK_VIEW_LIMIT))
             if result is None:
                 raise OpError(ErrorCode.NOT_FOUND, "task not found")
+        elif operation.operation_id == "tasks.room_post":
+            room_ops = getattr(server, "_room_ops", None)
+            service = getattr(room_ops, "_room", None) if room_ops is not None else None
+            if service is None:
+                supervisor = getattr(server, "_supervisor", None)
+                service = room.RoomService(
+                    bus=getattr(supervisor, "bus", None),
+                    worker_pool=getattr(server, "_worker_pool", None),
+                )
+            result = await service.operator_post(
+                task_id,
+                body=arguments["body"],
+                to=arguments.get("to") or [room.EVERYONE],
+                kind=arguments.get("kind") or room.MessageKind.ANNOUNCE.value,
+            )
         elif operation.operation_id == "tasks.role_update":
             result = await role_api.edit_task_role(
                 task_id, arguments["key"], {k: v for k, v in arguments.items() if k not in ("task_id", "key")},

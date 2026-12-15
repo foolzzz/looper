@@ -62,16 +62,20 @@ RESULTS = {
 }
 
 
-def _op(action, request, result, risk="write", *, client_confirm=SELF):
+def _op(action, request, result, risk="write", *, client_confirm=SELF, operator_only=False):
     name = f"profiles.{action}"
-    description = {"create": "Create an Agent Profile.", "update": "Patch an Agent Profile.",
+    description = {"list": "List configured Agent Profiles.",
+                   "create": "Create an Agent Profile.", "update": "Patch an Agent Profile.",
                    "delete": "Delete an unused Agent Profile.",
                    "prompt_preview": "Preview an Agent Profile's prompt without starting a runtime or writing files."}[action]
     return Operation(name, "POST", "/api/v1/" + name.replace(".", "/"), description, description,
-                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm)
+                     request, result, risk=risk, confirms=risk == "high", client_confirm=client_confirm,
+                     operator_only=operator_only)
 
 
 OPERATIONS = (
+    _op("list", _object({}, closed=True), _object({"profiles": _array(AGENT_PROFILE)}, closed=True), "read",
+        operator_only=True),
     _op("create", _object(_FIELDS, ["name", "runtime_id", "model_id"], closed=True), PROFILE_RESULT),
     _op("update", _object({"profile_id": _STR, "fields": PROFILE_PATCH}, closed=True), PROFILE_RESULT,
         client_confirm=OPERATOR("custom_prompt")),
@@ -104,6 +108,9 @@ async def impact(server, operation, arguments, principal, headers):
 async def run(server, operation, arguments, principal, headers):
     await _selection(operation, arguments, principal)
     name = operation.operation_id
+    if name == "profiles.list":
+        view = await answered(profile_registry.registry_view(server_claude=getattr(server, "_claude_bin", "claude")))
+        return {"profiles": view["profiles"]}
     if name == "profiles.prompt_preview":
         return await answered(prompt_preview.preview(arguments["profile_id"], arguments["role"],
                                                      arguments.get("project_id")))

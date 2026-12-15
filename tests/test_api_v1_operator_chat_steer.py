@@ -65,12 +65,38 @@ def test_steer_with_mid_turn_off_is_a_conflict_and_nothing_is_stored(tmp_path, s
 @pytest.mark.parametrize("body", [
     {"target": {"kind": "manager", "id": "manager-other"}},
     {"target": {"kind": "planner", "task_id": "running"}},
-    {"attachments": [{"filename": "a.txt", "content_base64": "eA=="}]},
 ])
-def test_steer_is_invalid_for_other_targets_and_attachments(tmp_path, state, modes, monkeypatch, body):
+def test_steer_works_for_specialist_managers_and_planners_when_enabled(tmp_path, state, modes, monkeypatch, body):
+    from looper.agents import projects
+
     modes(on_demand=True)
     monkeypatch.setattr(chat_targets.db_managers, "get_manager", AsyncMock(return_value={"deleted_at": None}))
+    async def _fake_supplement(task_id, text, *, wake=None, **_kwargs):
+        return await wake(1)
+    monkeypatch.setattr(projects, "add_task_supplement", _fake_supplement)
     status, _, answer = asyncio.run(send({"delivery": "steer", **body})(tmp_path, state))
+    assert status == 200 and answer["result"]["correlation_id"]
+    (envelope,) = state.published
+    assert envelope.payload["delivery"] == "steer"
+
+
+@pytest.mark.parametrize("body", [
+    {"target": {"kind": "manager", "id": "manager-other"}},
+    {"target": {"kind": "planner", "task_id": "running"}},
+])
+def test_steer_conflicts_for_specialist_managers_and_planners_when_off(tmp_path, state, modes, monkeypatch, body):
+    monkeypatch.setattr(chat_targets.db_managers, "get_manager", AsyncMock(return_value={"deleted_at": None}))
+    status, _, answer = asyncio.run(send({"delivery": "steer", **body})(tmp_path, state))
+    assert status == 409 and answer["error"]["code"] == "mid_turn_input_off"
+    assert state.published == []
+    chat.save_message.assert_not_awaited()
+
+
+def test_steer_is_invalid_with_attachments(tmp_path, state, modes):
+    modes(on_demand=True)
+    status, _, answer = asyncio.run(
+        send({"delivery": "steer", "attachments": [{"filename": "a.txt", "content_base64": "eA=="}]})(tmp_path, state)
+    )
     assert status == 400 and answer["error"]["code"] == "invalid" and answer["error"]["field"] == "delivery"
     assert state.published == []
     chat.save_message.assert_not_awaited()

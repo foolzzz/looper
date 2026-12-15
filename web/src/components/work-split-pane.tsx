@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Columns2, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, X } from "lucide-react";
+import { Columns2, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr";
+export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room";
 
 export interface PersistedWorkSplitState {
   open: boolean;
@@ -13,7 +13,7 @@ export interface PersistedWorkSplitState {
 const MIN_RATIO = 28;
 const MAX_RATIO = 72;
 const DEFAULT_RATIO = 50;
-const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr"]);
+const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room"]);
 
 function clampRatio(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_RATIO;
@@ -79,6 +79,7 @@ const TABS: { id: WorkSplitInspectorTab; label: string; icon: typeof FileCode2 }
   { id: "files", label: "文件与产物", icon: FolderTree },
   { id: "preview", label: "实时预览", icon: Globe },
   { id: "git_pr", label: "Git & PR", icon: GitPullRequest },
+  { id: "room", label: "协作室", icon: MessagesSquare },
 ];
 
 /**

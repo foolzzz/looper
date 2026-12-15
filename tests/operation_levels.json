@@ -375,6 +375,7 @@
  "profile_source.update": "inside",
  "profiles.create": "inside",
  "profiles.delete": "inside",
+ "profiles.list": "inside",
  "profiles.prompt_preview": "inside",
  "profiles.update": "inside",
  "project_admin.create": "inside",
@@ -635,5 +636,10 @@
  "cross_review.presets_list": "inside",
  "cross_review.presets_save": "inside",
  "cross_review.presets_delete": "inside",
- "cross_review.evaluate_findings": "inside"
+ "cross_review.evaluate_findings": "inside",
+ "tasks.room_post": "inside",
+ "quick_squad.launch": "inside",
+ "quick_squad.presets_list": "inside",
+ "quick_squad.presets_save": "inside",
+ "quick_squad.presets_delete": "inside"
 }

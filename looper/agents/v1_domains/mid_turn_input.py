@@ -1,4 +1,4 @@
-"""Operator-only control of new messages joining the default Manager's running user turn."""
+"""Operator-only control of new messages joining running Manager and task role turns."""
 
 from .. import chat_settings
 from ..action_levels import ActionLevel
@@ -29,7 +29,7 @@ async def impact(server, operation, arguments, principal, headers):
     enabled = chat_settings.DEFAULT_MID_TURN_INPUT_ENABLED if value is None else value
     return (f"Set {chat_settings.MID_TURN_INPUT_KEY} to {str(enabled).lower()}"
             f"{' (built-in default)' if value is None else ''}? "
-            "On, eligible new operator messages join the default Manager's running user turn on a "
+            "On, eligible new operator messages join running Manager and task role turns on a "
             "supporting runtime; off, they queue for the next turn.")
 
 

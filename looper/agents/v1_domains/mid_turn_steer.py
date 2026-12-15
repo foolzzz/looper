@@ -29,7 +29,7 @@ async def impact(server, operation, arguments, principal, headers):
     on_demand = chat_settings.DEFAULT_MID_TURN_ON_DEMAND if value is None else value
     return (f"Set {chat_settings.MID_TURN_ON_DEMAND_KEY} to {str(on_demand).lower()}"
             f"{' (built-in default)' if value is None else ''}? "
-            "On, a message sent with delivery=steer joins the default Manager's running user turn on a "
+            "On, a message sent with delivery=steer joins running Manager and task role turns on a "
             "supporting runtime; messages without it queue for the next turn unless the global "
             "mid-turn input setting is on.")
 
