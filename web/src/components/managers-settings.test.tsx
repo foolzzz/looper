@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ManagersSection } from "@/components/managers-settings";
 import * as api from "@/lib/api";
 import { MANAGER_EXAMPLE } from "@/lib/manager-example";
+import * as v1 from "@/lib/v1";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -343,5 +344,88 @@ describe("Managers settings", () => {
     // happy-dom's URL cannot build a file: URL, so the path is relative to web/, where vitest runs.
     const file = "../docs/examples/manager-github-pr-review.json";
     expect(MANAGER_EXAMPLE).toEqual(JSON.parse(fs.readFileSync(file, "utf8")));
+  });
+
+  it("hides consolidation panel when no scenario Managers exist", async () => {
+    m.fetchManagers.mockResolvedValue([DEFAULT]);
+    await render();
+    expect(container.querySelector("[data-manager-consolidation]")).toBeNull();
+  });
+
+  it("previews and applies consolidation with explicit_only unchecked by default and reloads on confirm", async () => {
+    const mockCallV1 = vi.mocked(v1.callV1);
+    const previewResponse = {
+      dry_run: true,
+      applied: false,
+      target_manager_id: "manager",
+      sources_to_consolidate: [
+        { manager_id: "manager-review", name: "Review", routing_mode: "global", enabled: true, already_retired: false },
+      ],
+      skipped_sources: [
+        { manager_id: "manager-priv", name: "Private", routing_mode: "explicit_only", enabled: true, reason: "explicit_only" },
+      ],
+      playbooks_to_upsert: [
+        { source_manager_id: "manager-review", slug: "consolidated-review", title: "Review", trigger_keywords: ["review"], sop_markdown: "Review things.", action: "create" },
+      ],
+      templates_to_migrate: [],
+      routing_updates: [],
+      trigger_updates: [],
+      ledger_items_to_merge: [],
+      aliases_to_add: ["review"],
+      aliases_overflow: [],
+      rename_default: { from: "Manager", to: "数字员工", will_rename: true, skipped_reason: null },
+      retired_manager_ids: ["manager-review"],
+    };
+    const applyResponse = { ...previewResponse, dry_run: false, applied: true };
+    mockCallV1.mockImplementation(async (path: string, body?: unknown) => {
+      if (path === "/api/v1/manager_sessions/list") return { routing_enabled: false, sessions: [] };
+      if (path === "/api/v1/digital_employees/consolidate_managers") {
+        const req = (body ?? {}) as { dry_run?: boolean };
+        return req.dry_run ? previewResponse : applyResponse;
+      }
+      throw new Error("unavailable");
+    });
+
+    m.fetchManagers.mockResolvedValue([DEFAULT, manager()]);
+    await render();
+
+    const panel = container.querySelector("[data-manager-consolidation]")!;
+    expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain("归并至唯一数字员工");
+
+    const explicitCheckbox = panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(explicitCheckbox.checked).toBe(false);
+    expect(button("确认执行归并")).toBeUndefined();
+
+    // 1. Preview dry_run=true, include_explicit_only=false.
+    await click(button("预览归并方案"));
+    expect(mockCallV1).toHaveBeenCalledWith(
+      "/api/v1/digital_employees/consolidate_managers",
+      { dry_run: true, include_explicit_only: false },
+    );
+    expect(panel.textContent).toContain("归并预览（未写入）");
+    expect(panel.textContent).toContain("manager-review");
+    expect(panel.textContent).toContain("仅显式调用 (explicit_only)");
+    expect(panel.textContent).toContain("Manager → 数字员工");
+    expect(button("确认执行归并")).toBeDefined();
+
+    // 2. Toggling explicit_only clears stale preview and sends include_explicit_only=true.
+    await click(explicitCheckbox);
+    expect(explicitCheckbox.checked).toBe(true);
+    expect(button("确认执行归并")).toBeUndefined();
+    await click(button("预览归并方案"));
+    expect(mockCallV1).toHaveBeenCalledWith(
+      "/api/v1/digital_employees/consolidate_managers",
+      { dry_run: true, include_explicit_only: true },
+    );
+
+    // 3. Confirming runs dry_run=false and triggers reload.
+    await click(button("确认执行归并"));
+    expect(mockCallV1).toHaveBeenCalledWith(
+      "/api/v1/digital_employees/consolidate_managers",
+      { dry_run: false, include_explicit_only: true },
+    );
+    expect(panel.textContent).toContain("归并已完成");
+    expect(m.fetchManagers).toHaveBeenCalledTimes(2);
   });
 });
