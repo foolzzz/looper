@@ -419,7 +419,13 @@ function ProviderRow({ provider, registry, admissionEnabled }: { provider: Provi
           {fetching && <div className={EDIT_BOX}><ProviderModelPicker provider={provider} registry={registry} onDone={() => setFetching(false)} /></div>}
           {expanded && <div className="pt-2"><ModelsSection provider={provider} registry={registry} /></div>}
           {quota && <ProviderQuota providerId={provider.provider_id} />}
-          {poolOpen && canPool && <ProviderLoginPool providerId={provider.provider_id} providerName={provider.name} />}
+          {poolOpen && canPool && (
+            <ProviderLoginPool
+              providerId={provider.provider_id}
+              providerName={provider.name}
+              runtimeType={provider.oauth_runtime_type ?? undefined}
+            />
+          )}
         </>
       }
     >

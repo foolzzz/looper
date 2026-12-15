@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { AlertTriangle, Camera, CheckCircle2, Clock, Copy, ExternalLink, Link2, Loader2, LogIn, PauseCircle, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
+import { AlertTriangle, Camera, CheckCircle2, Clock, Copy, ExternalLink, KeyRound, Link2, Loader2, LogIn, PauseCircle, Plus, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,13 +15,16 @@ import {
   pollPoolUsage,
   removePoolAccount,
   startPoolOAuthLogin,
+  submitPoolOAuthCode,
   updatePoolAccount,
   type AgentProfile,
   type PoolOAuthJobState,
+  type PoolOAuthMode,
   type ProviderPoolAccount,
   type ProviderPoolWindow,
 } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
+import { cn } from "@/lib/utils";
 
 const POOL_RUNTIMES = new Set(["agy", "claude-code", "codex", "grok"]);
 
@@ -106,6 +109,7 @@ function AccountStatusBadge({ account }: { account: ProviderPoolAccount }) {
 function PoolAccountRow({
   account,
   busy,
+  highlighted = false,
   onPoll,
   onTogglePause,
   onSavePriority,
@@ -114,6 +118,7 @@ function PoolAccountRow({
 }: {
   account: ProviderPoolAccount;
   busy: boolean;
+  highlighted?: boolean;
   onPoll: () => void;
   onTogglePause: () => void;
   onSavePriority: (priority: number) => void;
@@ -127,12 +132,25 @@ function PoolAccountRow({
   const priorityChanged = Number.isInteger(parsedPriority) && parsedPriority !== account.priority;
 
   return (
-    <li className="space-y-2.5 rounded-md border border-border bg-background/60 p-3">
+    <li
+      data-highlighted={highlighted ? "true" : undefined}
+      className={cn(
+        "space-y-2.5 rounded-md border p-3 transition-colors",
+        highlighted
+          ? "border-primary bg-primary/5 ring-2 ring-primary/25"
+          : "border-border bg-background/60",
+      )}
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="truncate text-sm font-medium">{account.label}</span>
             <AccountStatusBadge account={account} />
+            {highlighted && (
+              <Badge variant="default" className="text-[11px]">
+                新账号
+              </Badge>
+            )}
             {account.auth_slot !== "default" && (
               <Badge variant="outline" className="font-mono text-[11px]">
                 {account.auth_slot}
@@ -219,7 +237,15 @@ function PoolAccountRow({
 }
 
 /** Multi-account OAuth login pool manager expanded inside an OAuth Provider row. */
-export function ProviderLoginPool({ providerId, providerName }: { providerId: string; providerName: string }) {
+export function ProviderLoginPool({
+  providerId,
+  providerName,
+  runtimeType,
+}: {
+  providerId: string;
+  providerName: string;
+  runtimeType?: string;
+}) {
   const formId = useId();
   const [accounts, setAccounts] = useState<ProviderPoolAccount[] | null>(null);
   const [error, setError] = useState("");
@@ -237,11 +263,22 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
     accountId: string | null;
     message: string;
     error: string | null;
+    needsCode: boolean;
   } | null>(null);
+  const [authCode, setAuthCode] = useState("");
+  const [submittingCode, setSubmittingCode] = useState(false);
+  const [highlightedAccountId, setHighlightedAccountId] = useState<string | null>(null);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [profileBindings, setProfileBindings] = useState<Record<string, string>>({});
   const reloadRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
+
+  const isAgy =
+    runtimeType === "agy" ||
+    (!runtimeType &&
+      (providerId.toLowerCase().includes("agy") ||
+        providerName.toLowerCase().includes("agy") ||
+        (accounts ?? []).some((a) => a.runtime_type === "agy")));
 
   const cliCommand = `looper provider-pool login --provider ${providerId}`;
 
@@ -279,6 +316,8 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
   useEffect(() => {
     const controller = new AbortController();
     setOauthJob(null);
+    setAuthCode("");
+    setHighlightedAccountId(null);
     void reload(controller.signal);
     return () => controller.abort();
   }, [providerId]);
@@ -298,8 +337,11 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
             accountId: res.account_id,
             message: res.message,
             error: res.error,
+            needsCode: Boolean(res.needs_code ?? oauthJob.needsCode),
           });
           if (res.state === "completed") {
+            if (res.account_id) setHighlightedAccountId(res.account_id);
+            setAuthCode("");
             setNotice(res.message || "OAuth 登录完成并已导入账号。");
             await reloadRef.current();
           } else if (res.state === "failed" && res.error) {
@@ -335,9 +377,11 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
     }
   };
 
-  const handleStartOAuthLogin = () =>
+  const handleStartOAuthLogin = (mode: PoolOAuthMode = "browser") =>
     void runAction(async () => {
-      const started = await startPoolOAuthLogin(providerId);
+      setAuthCode("");
+      const started = await startPoolOAuthLogin(providerId, { mode });
+      const needsCode = Boolean(started.needs_code ?? (isAgy && mode === "code"));
       setOauthJob({
         jobId: started.job_id,
         state: started.state,
@@ -345,12 +389,49 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
         accountId: null,
         message: started.message,
         error: null,
+        needsCode,
       });
       if (started.state === "completed") {
         setNotice(started.message || "OAuth 登录完成并已导入账号。");
         await reload();
       }
     });
+
+  const handleSubmitAuthCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!oauthJob || submittingCode) return;
+    const cleaned = authCode.trim();
+    if (!cleaned) {
+      setError("请先粘贴浏览器返回的授权码。");
+      return;
+    }
+    setSubmittingCode(true);
+    setError("");
+    try {
+      const res = await submitPoolOAuthCode(oauthJob.jobId, cleaned);
+      setAuthCode("");
+      setOauthJob({
+        jobId: res.job_id,
+        state: res.state,
+        authUrl: res.auth_url,
+        accountId: res.account_id,
+        message: res.message,
+        error: res.error,
+        needsCode: Boolean(res.needs_code ?? oauthJob.needsCode),
+      });
+      if (res.state === "completed") {
+        if (res.account_id) setHighlightedAccountId(res.account_id);
+        setNotice(res.message || "OAuth 登录完成并已导入账号。");
+        await reload();
+      } else if (res.state === "failed" && res.error) {
+        setError(res.error);
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSubmittingCode(false);
+    }
+  };
 
   const handleCopyAuthUrl = async (url: string) => {
     try {
@@ -365,6 +446,7 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
   const handleImportHost = () =>
     void runAction(async () => {
       const res = await importHostPoolAccount(providerId);
+      setHighlightedAccountId(res.account.account_id);
       setNotice(`已保存当前本机登录快照 (${res.imported_from}) 为「${res.account.label}」— 独立隔离目录存储，不干扰其他进程。`);
       await reload();
     });
@@ -412,6 +494,7 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
       setPriority("100");
       setCredentialJson("");
       setAdding(false);
+      setHighlightedAccountId(created.account_id);
       setNotice(`Added pooled account "${created.label}".`);
       await reload();
     });
@@ -440,29 +523,71 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            type="button"
-            size="sm"
-            variant="default"
-            disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
-            onClick={handleStartOAuthLogin}
-          >
-            <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-            + OAuth 登录新账号
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="border-primary/40"
-            disabled={busy}
-            onClick={handleImportHost}
-            title="从本机 CLI 登录状态原子复制快照到独立隔离目录，无需 kill 运行中的进程"
-          >
-            <Camera className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-            保存当前本机登录快照
-            <span className="sr-only">Import host login</span>
-          </Button>
+          {isAgy ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
+                onClick={() => handleStartOAuthLogin("browser")}
+                title="拉起隔离 agy login，在浏览器完成 Google OAuth 并自动导入，绝不影响当前宿主机登录"
+              >
+                <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                浏览器登录新账号 (隔离，不影响当前登录)
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
+                onClick={() => handleStartOAuthLogin("code")}
+                title="适用于远端无浏览器环境：生成授权链接，复制粘贴授权码即可完成隔离登录"
+              >
+                <KeyRound className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                授权码登录 (远端无浏览器)
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="border-primary/40"
+                disabled={busy}
+                onClick={handleImportHost}
+                title="从本机当前 AGY 登录状态原子复制快照到独立隔离目录，无需 kill 运行中的进程"
+              >
+                <Camera className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                导入本机当前 AGY 登录
+                <span className="sr-only">Import host login</span>
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
+                onClick={() => handleStartOAuthLogin("browser")}
+              >
+                <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                + OAuth 登录新账号
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="border-primary/40"
+                disabled={busy}
+                onClick={handleImportHost}
+                title="从本机 CLI 登录状态原子复制快照到独立隔离目录，无需 kill 运行中的进程"
+              >
+                <Camera className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                保存当前本机登录快照
+                <span className="sr-only">Import host login</span>
+              </Button>
+            </>
+          )}
           <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setAdding((v) => !v)}>
             <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
             Add credential
@@ -540,6 +665,23 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
                 {copiedAuthUrl ? "已复制" : "复制链接"}
               </Button>
             </div>
+          )}
+          {oauthJob.needsCode && oauthJob.state !== "completed" && oauthJob.state !== "failed" && (
+            <form onSubmit={(e) => void handleSubmitAuthCode(e)} className="flex flex-wrap items-center gap-2 pt-1">
+              <Input
+                value={authCode}
+                onChange={(e) => setAuthCode(e.target.value)}
+                placeholder="粘贴浏览器返回的 OAuth 授权码"
+                aria-label="粘贴 OAuth 授权码"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={submittingCode}
+                className="h-8 min-w-[14rem] flex-1 font-mono text-xs"
+              />
+              <Button type="submit" size="sm" disabled={submittingCode || !authCode.trim()}>
+                {submittingCode ? "提交中…" : "提交授权码"}
+              </Button>
+            </form>
           )}
           {oauthJob.error && <p className="break-words text-destructive">{oauthJob.error}</p>}
         </div>
@@ -624,6 +766,7 @@ export function ProviderLoginPool({ providerId, providerName }: { providerId: st
               key={account.account_id}
               account={account}
               busy={busy}
+              highlighted={highlightedAccountId === account.account_id}
               onPoll={() =>
                 void runAction(async () => {
                   await pollPoolUsage({ account_id: account.account_id });
