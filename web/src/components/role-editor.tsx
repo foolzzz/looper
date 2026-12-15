@@ -16,6 +16,7 @@ import {
   type RoleTemplate,
   type RoleTemplates,
 } from "@/lib/api";
+import { useLocale, type Locale } from "@/lib/i18n";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { useRegistry } from "@/lib/use-registry";
 
@@ -26,7 +27,10 @@ type Kind = PlannerRole["kind"];
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const TEXTAREA =
   "w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const builtinName = (kind: Kind) => (kind === "work" ? "Worker" : "Reviewer");
+const builtinName = (kind: Kind, locale: Locale) =>
+  locale === "zh"
+    ? (kind === "work" ? "执行者" : "评审者")
+    : (kind === "work" ? "Worker" : "Reviewer");
 
 /** The profiles the project's Planners may choose that can run a role of `kind`; null while they load. */
 function useAllowedProfiles(projectId: string | null, kind: Kind) {
@@ -68,13 +72,14 @@ function ItemChecks({
   onChange: (items: string[]) => void;
 }) {
   const id = useId();
+  const { tx } = useLocale();
   const gone = named.filter((item) => !available?.some((a) => a.id === item.id));
   const shown = [...(available ?? []), ...gone];
   const toggle = (itemId: string, on: boolean) =>
     onChange(on ? [...value, itemId] : value.filter((v) => v !== itemId));
   return (
     <fieldset className="space-y-1" aria-describedby={`${id}-help`}>
-      <legend className={LABEL}>Items</legend>
+      <legend className={LABEL}>{tx("挂载能力项", "Items")}</legend>
       {shown.length > 0 && (
         <div className="flex flex-wrap gap-x-4 gap-y-1">
           {shown.map((item) => (
@@ -86,17 +91,25 @@ function ItemChecks({
                 onChange={(e) => toggle(item.id, e.target.checked)}
               />
               {itemName(item)}
-              {gone.includes(item) && <Badge variant="warning">not installed for roles now</Badge>}
+              {gone.includes(item) && (
+                <Badge variant="warning">{tx("当前未安装给角色使用", "not installed for roles now")}</Badge>
+              )}
             </label>
           ))}
         </div>
       )}
       <p id={`${id}-help`} className="text-xs text-muted-foreground">
         {available === null
-          ? "Loading the items installed for roles…"
+          ? tx("正在加载已安装给角色的能力项…", "Loading the items installed for roles…")
           : available.length === 0
-            ? "No skill or MCP server is installed for roles here: install one for \"roles naming it\" in the Skills tab."
-            : "Skills and MCP servers its runs load besides the built-in role's."}
+            ? tx(
+                "当前项目没有可供角色指定的能力项：请先在 Skills 标签页中以「供指定角色使用」方式安装 Skill 或 MCP 服务。",
+                "No skill or MCP server is installed for roles here: install one for \"roles naming it\" in the Skills tab.",
+              )
+            : tx(
+                "除内置角色默认加载项外，此角色运行时额外加载的 Skill 和 MCP 服务。",
+                "Skills and MCP servers its runs load besides the built-in role's.",
+              )}
       </p>
     </fieldset>
   );
@@ -126,17 +139,19 @@ function DefinitionFields({
   named: RoleItem[];
 }) {
   const id = useId();
+  const { locale, tx } = useLocale();
   const profiles = useAllowedProfiles(projectId, kind);
   const { registry } = useRegistry();
   const set = (field: keyof Definition) => (e: { target: { value: string } }) =>
     onChange({ ...draft, [field]: e.target.value });
   // A profile the list no longer holds stays chosen until the user picks another, so saving says why.
   const listed = profiles?.some((p) => p.profile_id === draft.profile_id);
+  const builtin = builtinName(kind, locale);
   return (
     <>
       <div className="space-y-1">
         <label htmlFor={`${id}-prompt`} className={LABEL}>
-          Role prompt
+          {tx("角色提示词", "Role prompt")}
         </label>
         <textarea
           id={`${id}-prompt`}
@@ -151,7 +166,7 @@ function DefinitionFields({
       </div>
       <div className="space-y-1">
         <label htmlFor={`${id}-harness`} className={LABEL}>
-          Harness
+          {tx("行为约束（Harness）", "Harness")}
         </label>
         <textarea
           id={`${id}-harness`}
@@ -163,12 +178,15 @@ function DefinitionFields({
           className={TEXTAREA}
         />
         <p id={`${id}-harness-help`} className="text-xs text-muted-foreground">
-          Empty: the working style that applies. The boundaries always follow it.
+          {tx(
+            "留空则继承当前生效的工作风格约束；系统安全边界始终附加在其后。",
+            "Empty: the working style that applies. The boundaries always follow it.",
+          )}
         </p>
       </div>
       <div className="space-y-1">
         <label htmlFor={`${id}-profile`} className={LABEL}>
-          {AGENT_PROFILE.name}
+          {tx(AGENT_PROFILE.nameZh, AGENT_PROFILE.name)}
         </label>
         <select
           id={`${id}-profile`}
@@ -178,23 +196,29 @@ function DefinitionFields({
           aria-describedby={`${id}-profile-help`}
           className={SELECT}
         >
-          <option value="">As the built-in {builtinName(kind)}</option>
+          <option value="">{tx(`跟随内置${builtin}`, `As the built-in ${builtin}`)}</option>
           {draft.profile_id && profiles && !listed && (
-            <option value={draft.profile_id}>Not on the project&apos;s list</option>
+            <option value={draft.profile_id}>{tx("不在当前项目允许列表中", "Not on the project's list")}</option>
           )}
           {profiles?.map((p) => {
             const profile = registry?.profiles.find((profile) => profile.profile_id === p.profile_id);
             return (
               <option key={p.profile_id} value={p.profile_id}>
-                {p.name}{profile?.provider.enabled === false ? " · provider disabled" : ""}
+                {p.name}{profile?.provider.enabled === false ? tx(" · 供应商已停用", " · provider disabled") : ""}
               </option>
             );
           })}
         </select>
         <p id={`${id}-profile-help`} className="text-xs text-muted-foreground">
           {profiles?.length === 0
-            ? `No ${AGENT_PROFILE.name} can run this role: it runs as the built-in ${builtinName(kind)}.`
-            : `Any ${AGENT_PROFILE.name} the project allows its Planners (${AGENT_PROFILE.plural} tab).`}
+            ? tx(
+                `当前没有可运行此角色的 ${AGENT_PROFILE.nameZh}：将跟随内置${builtin}运行。`,
+                `No ${AGENT_PROFILE.name} can run this role: it runs as the built-in ${builtin}.`,
+              )
+            : tx(
+                `可选择项目允许规划者使用的任意 ${AGENT_PROFILE.nameZh}（见「${AGENT_PROFILE.pluralZh}」标签页）。`,
+                `Any ${AGENT_PROFILE.name} the project allows its Planners (${AGENT_PROFILE.plural} tab).`,
+              )}
         </p>
       </div>
       <ItemChecks
@@ -235,6 +259,7 @@ export function TaskRoleEditor({
   role: PlannerRole;
   onSaved: () => void;
 }) {
+  const { tx } = useLocale();
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Definition>({ role_prompt: "", harness: "", profile_id: "", items: [] });
   const available = useRoleItems(open ? projectId : null);
@@ -273,13 +298,20 @@ export function TaskRoleEditor({
   };
   if (!open) {
     return (
-      <Button ref={editRef} type="button" variant="outline" size="sm" onClick={start} aria-label={`Edit role ${role.id}`}>
-        <Pencil className="h-3.5 w-3.5" /> Edit
+      <Button
+        ref={editRef}
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={start}
+        aria-label={tx(`编辑角色 ${role.id}`, `Edit role ${role.id}`)}
+      >
+        <Pencil className="h-3.5 w-3.5" /> {tx("编辑", "Edit")}
       </Button>
     );
   }
   return (
-    <form onSubmit={save} className={`${EDIT_BOX} space-y-3`} aria-label={`Edit role ${role.id}`}>
+    <form onSubmit={save} className={`${EDIT_BOX} space-y-3`} aria-label={tx(`编辑角色 ${role.id}`, `Edit role ${role.id}`)}>
       <DefinitionFields
         projectId={projectId}
         kind={role.kind}
@@ -290,10 +322,17 @@ export function TaskRoleEditor({
         named={role.items}
       />
       <p className="text-xs text-muted-foreground">
-        Saving writes v{role.version + 1} by you. The steps that start from then on run it; the task&apos;s Planner is
-        told, and cannot change this role afterwards.
+        {tx(
+          `保存后将由你写入 v${role.version + 1}。此后启动的步骤将使用该版本；任务规划者会收到通知，且之后不可再修改此角色。`,
+          `Saving writes v${role.version + 1} by you. The steps that start from then on run it; the task's Planner is told, and cannot change this role afterwards.`,
+        )}
       </p>
-      <FormFooter error={error} busy={busy} submit={`Save v${role.version + 1}`} onCancel={() => setOpen(false)} />
+      <FormFooter
+        error={error}
+        busy={busy}
+        submit={tx(`保存 v${role.version + 1}`, `Save v${role.version + 1}`)}
+        onCancel={() => setOpen(false)}
+      />
     </form>
   );
 }
@@ -322,6 +361,7 @@ function TemplateForm({
   onCancel: () => void;
 }) {
   const id = useId();
+  const { tx } = useLocale();
   const [draft, setDraft] = useState<TemplateDraft>(
     template
       ? { key: template.key, kind: template.kind, description: template.description, role_prompt: template.role_prompt,
@@ -352,11 +392,19 @@ function TemplateForm({
     }
   };
   return (
-    <form onSubmit={save} className="space-y-3" aria-label={template ? `Edit role template ${template.key}` : "New role template"}>
+    <form
+      onSubmit={save}
+      className="space-y-3"
+      aria-label={
+        template
+          ? tx(`编辑角色模板 ${template.key}`, `Edit role template ${template.key}`)
+          : tx("新建角色模板", "New role template")
+      }
+    >
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1">
           <label htmlFor={`${id}-key`} className={LABEL}>
-            Key
+            {tx("标识键（Key）", "Key")}
           </label>
           <Input
             id={`${id}-key`}
@@ -366,17 +414,20 @@ function TemplateForm({
             autoFocus={!template}
             required
             maxLength={32}
-            placeholder="e.g. security-review"
+            placeholder={tx("例如 security-review", "e.g. security-review")}
             aria-describedby={`${id}-key-help`}
             className="font-mono"
           />
           <p id={`${id}-key-help`} className="text-xs text-muted-foreground">
-            Letters, digits, &apos;-&apos;, &apos;_&apos; or &apos;.&apos;; the id a copied role gets.
+            {tx(
+              "仅支持字母、数字、'-'、'_' 或 '.'；复制为任务角色后作为其 ID。",
+              "Letters, digits, '-', '_' or '.'; the id a copied role gets.",
+            )}
           </p>
         </div>
         <div className="space-y-1">
           <label htmlFor={`${id}-kind`} className={LABEL}>
-            Kind
+            {tx("角色类型", "Kind")}
           </label>
           <select
             id={`${id}-kind`}
@@ -384,25 +435,32 @@ function TemplateForm({
             onChange={(e) => setDraft({ ...draft, kind: e.target.value as Kind, profile_id: "" })}
             className={SELECT}
           >
-            <option value="work">Work: runs a step in the built-in Worker&apos;s place</option>
-            <option value="review">Review: reviews a step after the built-in Reviewer</option>
+            <option value="work">
+              {tx("执行（Work）：代替内置执行者运行步骤", "Work: runs a step in the built-in Worker's place")}
+            </option>
+            <option value="review">
+              {tx("评审（Review）：在内置评审者之后验收步骤", "Review: reviews a step after the built-in Reviewer")}
+            </option>
           </select>
         </div>
       </div>
       <div className="space-y-1">
         <label htmlFor={`${id}-description`} className={LABEL}>
-          When it fits
+          {tx("适用场景", "When it fits")}
         </label>
         <Input
           id={`${id}-description`}
           value={draft.description}
           onChange={(e) => setDraft({ ...draft, description: e.target.value })}
           maxLength={300}
-          placeholder="e.g. steps that change authentication or permissions"
+          placeholder={tx("例如：涉及认证或权限改动的步骤", "e.g. steps that change authentication or permissions")}
           aria-describedby={`${id}-description-help`}
         />
         <p id={`${id}-description-help`} className="text-xs text-muted-foreground">
-          The Planner reads this line with the template&apos;s key to decide whether a step needs it.
+          {tx(
+            "规划者会结合模板标识键阅读此说明，以判断某一步是否需要套用该模板。",
+            "The Planner reads this line with the template's key to decide whether a step needs it.",
+          )}
         </p>
       </div>
       <DefinitionFields
@@ -415,7 +473,12 @@ function TemplateForm({
         available={available}
         named={template?.items ?? []}
       />
-      <FormFooter error={error} busy={busy} submit={template ? "Save" : "Add template"} onCancel={onCancel} />
+      <FormFooter
+        error={error}
+        busy={busy}
+        submit={template ? tx("保存", "Save") : tx("添加模板", "Add template")}
+        onCancel={onCancel}
+      />
     </form>
   );
 }
@@ -433,11 +496,21 @@ function TemplateRow({
   available: RoleItem[];
   onTemplates: (templates: RoleTemplates) => void;
 }) {
+  const { locale, tx } = useLocale();
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const remove = async () => {
-    if (!confirm(`Delete role template "${template.key}"? Task roles copied from it keep their versions.`)) return;
+    if (
+      !confirm(
+        tx(
+          `确定删除角色模板「${template.key}」？已复制为任务角色的版本会保留。`,
+          `Delete role template "${template.key}"? Task roles copied from it keep their versions.`,
+        ),
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       onTemplates(await deleteRoleTemplate(projectId, template.key));
@@ -446,26 +519,35 @@ function TemplateRow({
       setBusy(false);
     }
   };
+  const builtin = builtinName(template.kind, locale);
   return (
     <Row
       title={
         <>
           <span className="break-all font-mono text-sm font-semibold">{template.key}</span>
-          <Badge variant="outline">{template.kind === "work" ? "Work" : "Review"}</Badge>
+          <Badge variant="outline">
+            {template.kind === "work" ? tx("执行", "Work") : tx("评审", "Review")}
+          </Badge>
           <span className="text-xs">
-            <span className="text-muted-foreground">Profile</span>{" "}
-            {template.profile ? template.profile.name : `as the built-in ${builtinName(template.kind)}`}
+            <span className="text-muted-foreground">{tx("配置方案", "Profile")}</span>{" "}
+            {template.profile ? template.profile.name : tx(`跟随内置${builtin}`, `as the built-in ${builtin}`)}
           </span>
           {template.profile && !template.profile.allowed && (
-            <Badge variant="warning" title="The project no longer allows this profile: a copy leaves it out">
-              not allowed now
+            <Badge
+              variant="warning"
+              title={tx(
+                "当前项目已不再允许此配置方案：复制为任务角色时将忽略该项",
+                "The project no longer allows this profile: a copy leaves it out",
+              )}
+            >
+              {tx("当前不允许", "not allowed now")}
             </Badge>
           )}
         </>
       }
       actions={
         <EditDelete
-          what="role template"
+          what={tx("角色模板", "role template")}
           name={template.key}
           editing={editing}
           busy={busy}
@@ -494,10 +576,12 @@ function TemplateRow({
         </>
       }
     >
-      <p className="text-xs">{template.description || <span className="text-muted-foreground">No description</span>}</p>
+      <p className="text-xs">
+        {template.description || <span className="text-muted-foreground">{tx("暂无说明", "No description")}</span>}
+      </p>
       {template.items.length > 0 && (
         <p className="text-xs">
-          <span className="text-muted-foreground">Items</span> {template.items.map(itemName).join(", ")}
+          <span className="text-muted-foreground">{tx("能力项", "Items")}</span> {template.items.map(itemName).join(", ")}
         </p>
       )}
       <p className="line-clamp-2 whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
@@ -510,6 +594,7 @@ function TemplateRow({
 /** The project's role templates, which its tasks' Planners copy as task roles; whether they can depends on the
  * project's Planner roles setting. */
 export function ProjectRoleTemplates({ projectId, rolesOn }: { projectId: string; rolesOn: boolean }) {
+  const { tx } = useLocale();
   const [data, setData] = useState<RoleTemplates | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -522,19 +607,21 @@ export function ProjectRoleTemplates({ projectId, rolesOn }: { projectId: string
     };
   }, [projectId]);
   if (error) return <p role="alert" className="text-sm text-destructive">{error}</p>;
-  if (!data) return <p className="text-sm text-muted-foreground">Loading…</p>;
+  if (!data) return <p className="text-sm text-muted-foreground">{tx("正在加载…", "Loading…")}</p>;
   return (
     <div className="space-y-3">
       {!rolesOn && (
         <p role="status" className="rounded-md border border-warning/40 px-3 py-2 text-xs">
-          Planner roles are off for this project, so its Planners define no roles and use no template. Turn them on in
-          the Settings tab.
+          {tx(
+            "当前项目已关闭「规划者自定义角色」，因此规划者不会定义任务角色或套用模板。可在项目「设置」标签页中开启。",
+            "Planner roles are off for this project, so its Planners define no roles and use no template. Turn them on in the Settings tab.",
+          )}
         </p>
       )}
       <RegistryList
-        title="Role templates"
-        hint="A task's Planner copies one when a step fits it."
-        addLabel="New template"
+        title={tx("角色模板", "Role templates")}
+        hint={tx("当任务步骤匹配时，任务规划者会自动复制对应模板。", "A task's Planner copies one when a step fits it.")}
+        addLabel={tx("新建模板", "New template")}
         form={(close) => (
           <TemplateForm
             projectId={projectId}
@@ -550,7 +637,7 @@ export function ProjectRoleTemplates({ projectId, rolesOn }: { projectId: string
         )}
       >
         {data.templates.length === 0 && (
-          <li className="px-5 py-3 text-xs text-muted-foreground">No templates yet.</li>
+          <li className="px-5 py-3 text-xs text-muted-foreground">{tx("暂无角色模板。", "No templates yet.")}</li>
         )}
         {data.templates.map((template) => (
           <TemplateRow
