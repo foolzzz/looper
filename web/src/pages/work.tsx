@@ -14,6 +14,7 @@ import {
 } from "@/components/work-agent-sessions";
 import { WorkAgentTranscript, taskAgentShortLabel } from "@/components/work-agent-transcript";
 import { WorkDiffViewer } from "@/components/work-diff-viewer";
+import { WorkGitPrPanel } from "@/components/work-git-pr-panel";
 import { WorkTerminalDrawer, getDesktopTerminalBridge } from "@/components/work-terminal-drawer";
 import { DesktopApprovalBanner } from "@/components/desktop-approval-banner";
 import { WorkList } from "@/components/work-list";
@@ -238,7 +239,7 @@ function WorkPageContent({
   const [creatingSession, setCreatingSession] = useState(false);
   const [restoringSession, setRestoringSession] = useState(false);
   const [taskAgents, setTaskAgents] = useState<ChatTargetInfo[]>([]);
-  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff">("conversation");
+  const [taskCenterTab, setTaskCenterTab] = useState<"conversation" | "diff" | "git_pr">("conversation");
   const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const hasDesktopTerminal = Boolean(getDesktopTerminalBridge());
@@ -937,6 +938,15 @@ function WorkPageContent({
                       >
                         代码改动
                       </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={taskCenterTab === "git_pr"}
+                        onClick={() => setTaskCenterTab("git_pr")}
+                        className={`rounded-md px-2.5 py-0.5 text-xs font-medium transition-colors ${taskCenterTab === "git_pr" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        Git &amp; PR
+                      </button>
                     </div>
                     </div>
                   )}
@@ -980,6 +990,12 @@ function WorkPageContent({
                   <WorkDiffViewer
                     taskId={taskId}
                     initialPath={diffFocusPath}
+                    dispatchMode={globalMode === "task" ? "task" : "planner"}
+                    onSentToAgent={() => setTaskCenterTab("conversation")}
+                  />
+                ) : taskCenterTab === "git_pr" ? (
+                  <WorkGitPrPanel
+                    taskId={taskId}
                     dispatchMode={globalMode === "task" ? "task" : "planner"}
                     onSentToAgent={() => setTaskCenterTab("conversation")}
                   />

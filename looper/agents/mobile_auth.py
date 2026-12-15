@@ -63,6 +63,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "provider_pool.remove",
     "provider_pool.poll_usage",
     "provider_pool.clear_cooldown",
+    "tasks.git_commit_push",
+    "tasks.pr_create",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator

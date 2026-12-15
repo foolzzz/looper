@@ -565,5 +565,9 @@
  "provider_pool.update": "inside",
  "provider_pool.remove": "inside",
  "provider_pool.poll_usage": "inside",
- "provider_pool.clear_cooldown": "inside"
+ "provider_pool.clear_cooldown": "inside",
+ "tasks.git_status": "machine",
+ "tasks.git_commit_push": "machine",
+ "tasks.pr_status": "machine",
+ "tasks.pr_create": "machine"
 }
