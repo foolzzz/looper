@@ -116,6 +116,7 @@ def test_mobile_v1_operations_are_operator_only(monkeypatch, tmp_path):
         "mobile_devices.list",
         "mobile_devices.update",
         "mobile_devices.revoke",
+        "mobile_devices.test_push",
         "mobile_push.status",
         "mobile_push.configure",
         "mobile_push.test",

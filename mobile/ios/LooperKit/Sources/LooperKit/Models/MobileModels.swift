@@ -66,6 +66,35 @@ public struct EmptyResult: Codable, Sendable, Equatable {
     public init() {}
 }
 
+/// Unified challenge payload returned when a `/api/v1/*` call answers HTTP `202 needs_confirmation`.
+public struct ConfirmationChallenge: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { confirmationId }
+
+    public let confirmationId: String
+    public let impact: String
+    public let expiresInSeconds: Int?
+    public let actionTitle: String?
+
+    enum CodingKeys: String, CodingKey {
+        case confirmationId = "confirmation_id"
+        case impact
+        case expiresInSeconds = "expires_in_seconds"
+        case actionTitle = "action_title"
+    }
+
+    public init(
+        confirmationId: String,
+        impact: String,
+        expiresInSeconds: Int? = nil,
+        actionTitle: String? = nil
+    ) {
+        self.confirmationId = confirmationId
+        self.impact = impact
+        self.expiresInSeconds = expiresInSeconds
+        self.actionTitle = actionTitle
+    }
+}
+
 // MARK: - Pairing & Push Token Registration
 
 public struct PairExchangeRequest: Codable, Sendable, Equatable {
@@ -944,13 +973,1017 @@ public struct ChatHistoryResponse: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - M3 Managers, Sessions & Delivery Modes
+
+public enum ChatDeliveryMode: String, Codable, Sendable, Equatable {
+    case queue
+    case steer
+}
+
+public struct ManagerRuntimeState: Codable, Sendable, Equatable {
+    public let running: Bool
+    public let busy: Bool
+    public let healthy: Bool
+    public let sync: String?
+
+    public init(running: Bool = true, busy: Bool = false, healthy: Bool = true, sync: String? = "ok") {
+        self.running = running
+        self.busy = busy
+        self.healthy = healthy
+        self.sync = sync
+    }
+}
+
+public struct ManagerSpendSummary: Codable, Sendable, Equatable {
+    public let todayUsd: Double
+    public let last7dUsd: Double
+    public let runsToday: Int
+
+    enum CodingKeys: String, CodingKey {
+        case todayUsd = "today_usd"
+        case last7dUsd = "last_7d_usd"
+        case runsToday = "runs_today"
+    }
+
+    public init(todayUsd: Double = 0, last7dUsd: Double = 0, runsToday: Int = 0) {
+        self.todayUsd = todayUsd
+        self.last7dUsd = last7dUsd
+        self.runsToday = runsToday
+    }
+}
+
+public struct ManagerInfo: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let enabled: Bool
+    public let builtin: Bool
+    public let routingMode: String
+    public let state: ManagerRuntimeState?
+    public let spend: ManagerSpendSummary?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case description
+        case enabled
+        case builtin
+        case routingMode = "routing_mode"
+        case state
+        case spend
+    }
+
+    public init(
+        id: String,
+        name: String,
+        description: String = "",
+        enabled: Bool = true,
+        builtin: Bool = false,
+        routingMode: String = "global",
+        state: ManagerRuntimeState? = nil,
+        spend: ManagerSpendSummary? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.enabled = enabled
+        self.builtin = builtin
+        self.routingMode = routingMode
+        self.state = state
+        self.spend = spend
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        self.description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.builtin = try container.decodeIfPresent(Bool.self, forKey: .builtin) ?? false
+        self.routingMode = try container.decodeIfPresent(String.self, forKey: .routingMode) ?? "global"
+        self.state = try container.decodeIfPresent(ManagerRuntimeState.self, forKey: .state)
+        self.spend = try container.decodeIfPresent(ManagerSpendSummary.self, forKey: .spend)
+    }
+}
+
+public struct ManagerListResponse: Codable, Sendable, Equatable {
+    public let managers: [ManagerInfo]
+    public let maxEnabled: Int
+
+    enum CodingKeys: String, CodingKey {
+        case managers
+        case maxEnabled = "max_enabled"
+    }
+
+    public init(managers: [ManagerInfo], maxEnabled: Int = 10) {
+        self.managers = managers
+        self.maxEnabled = maxEnabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.managers = try container.decodeIfPresent([ManagerInfo].self, forKey: .managers) ?? []
+        self.maxEnabled = try container.decodeIfPresent(Int.self, forKey: .maxEnabled) ?? 10
+    }
+}
+
+public struct ManagerSessionInfo: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { sessionId ?? key }
+
+    public let key: String
+    public let kind: String
+    public let name: String
+    public let sessionId: String?
+    public let state: String?
+    public let resident: Bool
+    public let lastActiveAt: String?
+    public let costUsd: Double?
+    public let retired: Bool
+    public let profileId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case kind
+        case name
+        case sessionId = "session_id"
+        case state
+        case resident
+        case lastActiveAt = "last_active_at"
+        case costUsd = "cost_usd"
+        case retired
+        case profileId = "profile_id"
+    }
+
+    public var isArchived: Bool {
+        state == "archived" || retired
+    }
+
+    public init(
+        key: String,
+        kind: String = "operator",
+        name: String,
+        sessionId: String? = nil,
+        state: String? = "active",
+        resident: Bool = false,
+        lastActiveAt: String? = nil,
+        costUsd: Double? = nil,
+        retired: Bool = false,
+        profileId: String? = nil
+    ) {
+        self.key = key
+        self.kind = kind
+        self.name = name
+        self.sessionId = sessionId
+        self.state = state
+        self.resident = resident
+        self.lastActiveAt = lastActiveAt
+        self.costUsd = costUsd
+        self.retired = retired
+        self.profileId = profileId
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.key = try container.decode(String.self, forKey: .key)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "operator"
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? key
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId)
+        self.state = try container.decodeIfPresent(String.self, forKey: .state)
+        self.resident = try container.decodeIfPresent(Bool.self, forKey: .resident) ?? false
+        self.lastActiveAt = try container.decodeIfPresent(String.self, forKey: .lastActiveAt)
+        self.costUsd = try container.decodeIfPresent(Double.self, forKey: .costUsd)
+        self.retired = try container.decodeIfPresent(Bool.self, forKey: .retired) ?? false
+        self.profileId = try container.decodeIfPresent(String.self, forKey: .profileId)
+    }
+}
+
+public struct ManagerSessionListResponse: Codable, Sendable, Equatable {
+    public let routingEnabled: Bool
+    public let sessions: [ManagerSessionInfo]
+
+    enum CodingKeys: String, CodingKey {
+        case routingEnabled = "routing_enabled"
+        case sessions
+    }
+
+    public init(routingEnabled: Bool = true, sessions: [ManagerSessionInfo] = []) {
+        self.routingEnabled = routingEnabled
+        self.sessions = sessions
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.routingEnabled = try container.decodeIfPresent(Bool.self, forKey: .routingEnabled) ?? true
+        self.sessions = try container.decodeIfPresent([ManagerSessionInfo].self, forKey: .sessions) ?? []
+    }
+}
+
+public struct ForkSessionResponse: Codable, Sendable, Equatable {
+    public let sessionId: String
+    public let manager: String
+    public let sourceSessionId: String
+    public let copiedCount: Int
+    public let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case manager
+        case sourceSessionId = "source_session_id"
+        case copiedCount = "copied_count"
+        case title
+    }
+
+    public init(
+        sessionId: String,
+        manager: String = "manager",
+        sourceSessionId: String,
+        copiedCount: Int = 0,
+        title: String
+    ) {
+        self.sessionId = sessionId
+        self.manager = manager
+        self.sourceSessionId = sourceSessionId
+        self.copiedCount = copiedCount
+        self.title = title
+    }
+}
+
+// MARK: - M3 Task Workspace (Diff, Files, Git & PR)
+
+public struct TaskDiffFile: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { path }
+
+    public let path: String
+    public let status: String
+    public let oldPath: String?
+    public let binary: Bool
+    public let truncated: Bool
+    public let additions: Int
+    public let deletions: Int
+    public let patch: String
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case status
+        case oldPath = "old_path"
+        case binary
+        case truncated
+        case additions
+        case deletions
+        case patch
+    }
+
+    public init(
+        path: String,
+        status: String = "modified",
+        oldPath: String? = nil,
+        binary: Bool = false,
+        truncated: Bool = false,
+        additions: Int = 0,
+        deletions: Int = 0,
+        patch: String = ""
+    ) {
+        self.path = path
+        self.status = status
+        self.oldPath = oldPath
+        self.binary = binary
+        self.truncated = truncated
+        self.additions = additions
+        self.deletions = deletions
+        self.patch = patch
+    }
+}
+
+public struct TaskDiffResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let kind: String
+    public let scope: String?
+    public let files: [TaskDiffFile]
+    public let truncated: Bool
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case kind
+        case scope
+        case files
+        case truncated
+        case reason
+    }
+
+    public init(
+        taskId: String,
+        kind: String = "ok",
+        scope: String? = "task_branch",
+        files: [TaskDiffFile] = [],
+        truncated: Bool = false,
+        reason: String? = nil
+    ) {
+        self.taskId = taskId
+        self.kind = kind
+        self.scope = scope
+        self.files = files
+        self.truncated = truncated
+        self.reason = reason
+    }
+}
+
+public struct TaskFileEntry: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { path }
+
+    public let path: String
+    public let kind: String
+    public let size: Int
+
+    public var isDirectory: Bool { kind == "dir" }
+
+    public init(path: String, kind: String = "file", size: Int = 0) {
+        self.path = path
+        self.kind = kind
+        self.size = size
+    }
+}
+
+public struct TaskFilesListResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let kind: String
+    public let entries: [TaskFileEntry]
+    public let truncated: Bool
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case kind
+        case entries
+        case truncated
+        case reason
+    }
+
+    public init(
+        taskId: String,
+        kind: String = "ok",
+        entries: [TaskFileEntry] = [],
+        truncated: Bool = false,
+        reason: String? = nil
+    ) {
+        self.taskId = taskId
+        self.kind = kind
+        self.entries = entries
+        self.truncated = truncated
+        self.reason = reason
+    }
+}
+
+public struct TaskFileContentResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let kind: String
+    public let path: String
+    public let encoding: String?
+    public let mimeType: String?
+    public let content: String
+    public let size: Int
+    public let truncated: Bool
+    public let binary: Bool
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case kind
+        case path
+        case encoding
+        case mimeType = "mime_type"
+        case content
+        case size
+        case truncated
+        case binary
+        case reason
+    }
+
+    public init(
+        taskId: String,
+        kind: String = "ok",
+        path: String,
+        encoding: String? = "utf-8",
+        mimeType: String? = "text/plain",
+        content: String = "",
+        size: Int = 0,
+        truncated: Bool = false,
+        binary: Bool = false,
+        reason: String? = nil
+    ) {
+        self.taskId = taskId
+        self.kind = kind
+        self.path = path
+        self.encoding = encoding
+        self.mimeType = mimeType
+        self.content = content
+        self.size = size
+        self.truncated = truncated
+        self.binary = binary
+        self.reason = reason
+    }
+}
+
+public struct TaskGitFile: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { "\(staged ? "s" : "u"):\(path)" }
+
+    public let path: String
+    public let status: String
+    public let staged: Bool
+
+    public init(path: String, status: String = "modified", staged: Bool = false) {
+        self.path = path
+        self.status = status
+        self.staged = staged
+    }
+}
+
+public struct TaskGitCommit: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { sha }
+
+    public let sha: String
+    public let subject: String
+    public let author: String
+    public let at: String
+
+    public init(sha: String, subject: String, author: String = "", at: String = "") {
+        self.sha = sha
+        self.subject = subject
+        self.author = author
+        self.at = at
+    }
+}
+
+public struct TaskGitStatusResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let kind: String
+    public let branch: String?
+    public let baseBranch: String?
+    public let ahead: Int
+    public let behind: Int
+    public let files: [TaskGitFile]
+    public let commits: [TaskGitCommit]
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case kind
+        case branch
+        case baseBranch = "base_branch"
+        case ahead
+        case behind
+        case files
+        case commits
+        case reason
+    }
+
+    public init(
+        taskId: String,
+        kind: String = "ok",
+        branch: String? = nil,
+        baseBranch: String? = nil,
+        ahead: Int = 0,
+        behind: Int = 0,
+        files: [TaskGitFile] = [],
+        commits: [TaskGitCommit] = [],
+        reason: String? = nil
+    ) {
+        self.taskId = taskId
+        self.kind = kind
+        self.branch = branch
+        self.baseBranch = baseBranch
+        self.ahead = ahead
+        self.behind = behind
+        self.files = files
+        self.commits = commits
+        self.reason = reason
+    }
+}
+
+public struct TaskPRInfo: Codable, Sendable, Equatable {
+    public let number: Int
+    public let url: String
+    public let title: String
+    public let state: String
+    public let mergeStateStatus: String?
+    public let headRef: String
+    public let baseRef: String
+
+    enum CodingKeys: String, CodingKey {
+        case number
+        case url
+        case title
+        case state
+        case mergeStateStatus = "merge_state_status"
+        case headRef = "head_ref"
+        case baseRef = "base_ref"
+    }
+
+    public init(
+        number: Int,
+        url: String,
+        title: String,
+        state: String = "OPEN",
+        mergeStateStatus: String? = nil,
+        headRef: String = "",
+        baseRef: String = "main"
+    ) {
+        self.number = number
+        self.url = url
+        self.title = title
+        self.state = state
+        self.mergeStateStatus = mergeStateStatus
+        self.headRef = headRef
+        self.baseRef = baseRef
+    }
+}
+
+public struct TaskPRCheck: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { "\(name):\(state)" }
+
+    public let name: String
+    public let state: String
+    public let bucket: String
+    public let link: String?
+    public let description: String
+    public let logSnippet: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case state
+        case bucket
+        case link
+        case description
+        case logSnippet = "log_snippet"
+    }
+
+    public var isFailing: Bool { bucket == "fail" }
+
+    public init(
+        name: String,
+        state: String = "SUCCESS",
+        bucket: String = "pass",
+        link: String? = nil,
+        description: String = "",
+        logSnippet: String? = nil
+    ) {
+        self.name = name
+        self.state = state
+        self.bucket = bucket
+        self.link = link
+        self.description = description
+        self.logSnippet = logSnippet
+    }
+}
+
+public struct TaskPRReviewComment: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let author: String
+    public let body: String
+    public let path: String?
+    public let line: Int?
+    public let state: String?
+    public let url: String?
+    public let createdAt: String?
+    public let resolved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case author
+        case body
+        case path
+        case line
+        case state
+        case url
+        case createdAt = "created_at"
+        case resolved
+    }
+
+    public init(
+        id: String,
+        author: String,
+        body: String,
+        path: String? = nil,
+        line: Int? = nil,
+        state: String? = nil,
+        url: String? = nil,
+        createdAt: String? = nil,
+        resolved: Bool = false
+    ) {
+        self.id = id
+        self.author = author
+        self.body = body
+        self.path = path
+        self.line = line
+        self.state = state
+        self.url = url
+        self.createdAt = createdAt
+        self.resolved = resolved
+    }
+}
+
+public struct TaskPRStatusResponse: Codable, Sendable, Equatable {
+    public let taskId: String
+    public let kind: String
+    public let pr: TaskPRInfo?
+    public let checks: [TaskPRCheck]
+    public let reviewComments: [TaskPRReviewComment]
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case kind
+        case pr
+        case checks
+        case reviewComments = "review_comments"
+        case reason
+    }
+
+    public var failingChecks: [TaskPRCheck] {
+        checks.filter(\.isFailing)
+    }
+
+    public init(
+        taskId: String,
+        kind: String = "ok",
+        pr: TaskPRInfo? = nil,
+        checks: [TaskPRCheck] = [],
+        reviewComments: [TaskPRReviewComment] = [],
+        reason: String? = nil
+    ) {
+        self.taskId = taskId
+        self.kind = kind
+        self.pr = pr
+        self.checks = checks
+        self.reviewComments = reviewComments
+        self.reason = reason
+    }
+}
+
+// MARK: - M3 Mode C Desktop Approvals, Cost Holds & Test Push
+
+public enum DesktopApprovalScope: String, Codable, Sendable, Equatable {
+    case once
+    case session
+}
+
+public struct DesktopGrantRequest: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { grantRequestId }
+
+    public let grantRequestId: String
+    public let bundleId: String
+    public let scope: String
+    public let ownerKey: String
+    public let expiresAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case grantRequestId = "grant_request_id"
+        case bundleId = "bundle_id"
+        case scope
+        case ownerKey = "owner_key"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        grantRequestId: String,
+        bundleId: String,
+        scope: String = "session",
+        ownerKey: String = "",
+        expiresAt: Double = 0
+    ) {
+        self.grantRequestId = grantRequestId
+        self.bundleId = bundleId
+        self.scope = scope
+        self.ownerKey = ownerKey
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct DesktopActionConfirmation: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { confirmationId }
+
+    public let confirmationId: String
+    public let bindingHash: String
+    public let effect: String
+    public let bundleId: String
+    public let ref: String?
+    public let role: String?
+    public let isSecure: Bool
+    public let requiresForeground: Bool
+    public let modelStatedPurpose: String?
+    public let ownerKey: String
+    public let expiresAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case confirmationId = "confirmation_id"
+        case bindingHash = "binding_hash"
+        case effect
+        case bundleId = "bundle_id"
+        case ref
+        case role
+        case isSecure = "is_secure"
+        case requiresForeground = "requires_foreground"
+        case modelStatedPurpose = "model_stated_purpose"
+        case ownerKey = "owner_key"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        confirmationId: String,
+        bindingHash: String = "",
+        effect: String = "action",
+        bundleId: String,
+        ref: String? = nil,
+        role: String? = nil,
+        isSecure: Bool = false,
+        requiresForeground: Bool = false,
+        modelStatedPurpose: String? = nil,
+        ownerKey: String = "",
+        expiresAt: Double = 0
+    ) {
+        self.confirmationId = confirmationId
+        self.bindingHash = bindingHash
+        self.effect = effect
+        self.bundleId = bundleId
+        self.ref = ref
+        self.role = role
+        self.isSecure = isSecure
+        self.requiresForeground = requiresForeground
+        self.modelStatedPurpose = modelStatedPurpose
+        self.ownerKey = ownerKey
+        self.expiresAt = expiresAt
+    }
+}
+
+/// Unified Mode C Desktop Approval item displayed in InboxView (covers both app grants and bound action confirmations).
+public struct DesktopApprovalItem: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let kind: String // "grant" | "action"
+    public let bundleId: String
+    public let title: String
+    public let detail: String
+    public let scope: String?
+    public let bindingHash: String?
+    public let requiresForeground: Bool
+    public let isSecure: Bool
+    public let expiresAt: Double
+
+    public init(
+        id: String,
+        kind: String,
+        bundleId: String,
+        title: String,
+        detail: String = "",
+        scope: String? = nil,
+        bindingHash: String? = nil,
+        requiresForeground: Bool = false,
+        isSecure: Bool = false,
+        expiresAt: Double = 0
+    ) {
+        self.id = id
+        self.kind = kind
+        self.bundleId = bundleId
+        self.title = title
+        self.detail = detail
+        self.scope = scope
+        self.bindingHash = bindingHash
+        self.requiresForeground = requiresForeground
+        self.isSecure = isSecure
+        self.expiresAt = expiresAt
+    }
+
+    public init(grant: DesktopGrantRequest) {
+        self.init(
+            id: grant.grantRequestId,
+            kind: "grant",
+            bundleId: grant.bundleId,
+            title: "Desktop Access · \(grant.bundleId)",
+            detail: "Requested scope: \(grant.scope)",
+            scope: grant.scope,
+            bindingHash: nil,
+            requiresForeground: false,
+            isSecure: false,
+            expiresAt: grant.expiresAt
+        )
+    }
+
+    public init(confirmation: DesktopActionConfirmation) {
+        let targetHint = [confirmation.role, confirmation.ref].compactMap { $0 }.joined(separator: " ")
+        let detail = confirmation.modelStatedPurpose ?? (targetHint.isEmpty ? confirmation.effect : targetHint)
+        self.init(
+            id: confirmation.confirmationId,
+            kind: "action",
+            bundleId: confirmation.bundleId,
+            title: "\(confirmation.effect.capitalized) · \(confirmation.bundleId)",
+            detail: detail,
+            scope: "once",
+            bindingHash: confirmation.bindingHash,
+            requiresForeground: confirmation.requiresForeground,
+            isSecure: confirmation.isSecure,
+            expiresAt: confirmation.expiresAt
+        )
+    }
+}
+
+public struct DesktopPendingResponse: Codable, Sendable, Equatable {
+    public let grants: [DesktopGrantRequest]
+    public let confirmations: [DesktopActionConfirmation]
+
+    public var items: [DesktopApprovalItem] {
+        grants.map(DesktopApprovalItem.init(grant:)) + confirmations.map(DesktopApprovalItem.init(confirmation:))
+    }
+
+    public init(grants: [DesktopGrantRequest] = [], confirmations: [DesktopActionConfirmation] = []) {
+        self.grants = grants
+        self.confirmations = confirmations
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.grants = try container.decodeIfPresent([DesktopGrantRequest].self, forKey: .grants) ?? []
+        self.confirmations = try container.decodeIfPresent([DesktopActionConfirmation].self, forKey: .confirmations) ?? []
+    }
+}
+
+public struct DesktopApprovalDecisionResponse: Codable, Sendable, Equatable {
+    public let status: String
+    public let code: String?
+    public let message: String?
+    public let approvedByOperator: Bool?
+    public let confirmed: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case code
+        case message
+        case approvedByOperator = "approved_by_operator"
+        case confirmed
+    }
+
+    public init(
+        status: String = "ok",
+        code: String? = nil,
+        message: String? = nil,
+        approvedByOperator: Bool? = true,
+        confirmed: Bool? = true
+    ) {
+        self.status = status
+        self.code = code
+        self.message = message
+        self.approvedByOperator = approvedByOperator
+        self.confirmed = confirmed
+    }
+}
+
+public struct CostHoldItem: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { String(holdId) }
+
+    public let holdId: Int
+    public let scope: String
+    public let scopeRef: String
+    public let currency: String?
+    public let limitUsd: Double?
+    public let spentUsd: Double?
+    public let reason: String
+    public let state: String
+    public let taskIds: [String]
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case holdId = "id"
+        case scope
+        case scopeRef = "scope_ref"
+        case currency
+        case limitUsd = "limit_usd"
+        case spentUsd = "spent_usd"
+        case reason
+        case state
+        case taskIds = "task_ids"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        holdId: Int,
+        scope: String = "task",
+        scopeRef: String,
+        currency: String? = "USD",
+        limitUsd: Double? = nil,
+        spentUsd: Double? = nil,
+        reason: String = "cap",
+        state: String = "pending",
+        taskIds: [String] = [],
+        createdAt: String = ""
+    ) {
+        self.holdId = holdId
+        self.scope = scope
+        self.scopeRef = scopeRef
+        self.currency = currency
+        self.limitUsd = limitUsd
+        self.spentUsd = spentUsd
+        self.reason = reason
+        self.state = state
+        self.taskIds = taskIds
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.holdId = try container.decode(Int.self, forKey: .holdId)
+        self.scope = try container.decodeIfPresent(String.self, forKey: .scope) ?? "task"
+        self.scopeRef = try container.decodeIfPresent(String.self, forKey: .scopeRef) ?? ""
+        self.currency = try container.decodeIfPresent(String.self, forKey: .currency)
+        self.limitUsd = try container.decodeIfPresent(Double.self, forKey: .limitUsd)
+        self.spentUsd = try container.decodeIfPresent(Double.self, forKey: .spentUsd)
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? "cap"
+        self.state = try container.decodeIfPresent(String.self, forKey: .state) ?? "pending"
+        self.taskIds = try container.decodeIfPresent([String].self, forKey: .taskIds) ?? []
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+    }
+}
+
+public struct CostHoldsListResponse: Codable, Sendable, Equatable {
+    public let holds: [CostHoldItem]
+
+    public init(holds: [CostHoldItem] = []) {
+        self.holds = holds
+    }
+}
+
+public struct TestPushItemResult: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { deviceId }
+
+    public let deviceId: String
+    public let status: String
+    public let apnsStatus: Int?
+    public let errorCode: String
+    public let tokenCleared: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId = "device_id"
+        case status
+        case apnsStatus = "apns_status"
+        case errorCode = "error_code"
+        case tokenCleared = "token_cleared"
+    }
+
+    public init(
+        deviceId: String,
+        status: String,
+        apnsStatus: Int? = nil,
+        errorCode: String = "",
+        tokenCleared: Bool = false
+    ) {
+        self.deviceId = deviceId
+        self.status = status
+        self.apnsStatus = apnsStatus
+        self.errorCode = errorCode
+        self.tokenCleared = tokenCleared
+    }
+}
+
+public struct TestPushResponse: Codable, Sendable, Equatable {
+    public let dryRun: Bool
+    public let attempted: Int
+    public let sent: Int
+    public let failed: Int
+    public let skipped: Int
+    public let results: [TestPushItemResult]
+
+    enum CodingKeys: String, CodingKey {
+        case dryRun = "dry_run"
+        case attempted
+        case sent
+        case failed
+        case skipped
+        case results
+    }
+
+    public init(
+        dryRun: Bool = false,
+        attempted: Int = 0,
+        sent: Int = 0,
+        failed: Int = 0,
+        skipped: Int = 0,
+        results: [TestPushItemResult] = []
+    ) {
+        self.dryRun = dryRun
+        self.attempted = attempted
+        self.sent = sent
+        self.failed = failed
+        self.skipped = skipped
+        self.results = results
+    }
+}
+
 // MARK: - APNs Deep-Link Routing
 
 public enum PushNotificationDestination: Sendable, Equatable, Hashable {
     case gate(id: String)
     case clientRequest(id: String)
+    case desktopApproval(id: String)
     case task(id: String)
     case costHold(taskId: String)
+    case dismiss(entityId: String)
     case managerChat
 }
 
@@ -961,17 +1994,20 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
     public let deviceId: String?
     public let eventKind: String?
     public let entityId: String?
+    public let collapseId: String?
 
     public init(
         destination: PushNotificationDestination,
         deviceId: String? = nil,
         eventKind: String? = nil,
-        entityId: String? = nil
+        entityId: String? = nil,
+        collapseId: String? = nil
     ) {
         self.destination = destination
         self.deviceId = deviceId
         self.eventKind = eventKind
         self.entityId = entityId
+        self.collapseId = collapseId
     }
 
     public static func gate(id: String, deviceId: String? = nil) -> PushNotificationRoute {
@@ -980,6 +2016,14 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
 
     public static func clientRequest(id: String, deviceId: String? = nil) -> PushNotificationRoute {
         PushNotificationRoute(destination: .clientRequest(id: id), deviceId: deviceId, eventKind: "client_confirm", entityId: id)
+    }
+
+    public static func desktopApproval(id: String, deviceId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .desktopApproval(id: id), deviceId: deviceId, eventKind: "desktop_approval", entityId: id)
+    }
+
+    public static func dismiss(entityId: String, deviceId: String? = nil, collapseId: String? = nil) -> PushNotificationRoute {
+        PushNotificationRoute(destination: .dismiss(entityId: entityId), deviceId: deviceId, eventKind: "dismiss", entityId: entityId, collapseId: collapseId)
     }
 
     public static func task(id: String, deviceId: String? = nil) -> PushNotificationRoute {
@@ -994,16 +2038,20 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
         PushNotificationRoute(destination: .managerChat, deviceId: deviceId)
     }
 
+    /// Extracts the `looper` nested dictionary from an APNs `userInfo` payload, falling back to top-level keys.
+    public static func extractLooperPayload(from userInfo: [AnyHashable: Any]) -> [AnyHashable: Any] {
+        if let nested = userInfo["looper"] as? [AnyHashable: Any] {
+            return nested
+        }
+        if let nested = userInfo["looper"] as? [String: Any] {
+            return Dictionary(uniqueKeysWithValues: nested.map { (AnyHashable($0.key), $0.value) })
+        }
+        return userInfo
+    }
+
     /// Parses APNs `userInfo`, checking `userInfo["looper"]` first and falling back to top-level keys.
     public static func parse(userInfo: [AnyHashable: Any]) -> PushNotificationRoute? {
-        let payload: [AnyHashable: Any]
-        if let nested = userInfo["looper"] as? [AnyHashable: Any] {
-            payload = nested
-        } else if let nested = userInfo["looper"] as? [String: Any] {
-            payload = Dictionary(uniqueKeysWithValues: nested.map { (AnyHashable($0.key), $0.value) })
-        } else {
-            payload = userInfo
-        }
+        let payload = extractLooperPayload(from: userInfo)
 
         guard let rawKind = (payload["event_kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawKind.isEmpty else {
@@ -1016,6 +2064,10 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
         let rawEntityId = (payload["entity_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entityId = (rawEntityId?.isEmpty == false) ? rawEntityId : nil
 
+        let rawCollapseId = (payload["apns-collapse-id"] as? String ?? payload["collapse_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let collapseId = (rawCollapseId?.isEmpty == false) ? rawCollapseId : nil
+
         switch rawKind {
         case "gate_opened":
             guard let entityId else { return nil }
@@ -1023,7 +2075,8 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
                 destination: .gate(id: entityId),
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
             )
         case "client_confirm":
             guard let entityId else { return nil }
@@ -1031,7 +2084,27 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
                 destination: .clientRequest(id: entityId),
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
+            )
+        case "desktop_approval":
+            guard let entityId else { return nil }
+            return PushNotificationRoute(
+                destination: .desktopApproval(id: entityId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: entityId,
+                collapseId: collapseId
+            )
+        case "dismiss":
+            let rawDismiss = (payload["dismiss_entity_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let dismissId = (rawDismiss?.isEmpty == false ? rawDismiss : entityId) else { return nil }
+            return PushNotificationRoute(
+                destination: .dismiss(entityId: dismissId),
+                deviceId: deviceId,
+                eventKind: rawKind,
+                entityId: dismissId,
+                collapseId: collapseId
             )
         case "task_completed":
             guard let entityId else { return nil }
@@ -1039,7 +2112,8 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
                 destination: .task(id: entityId),
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
             )
         case "cost_hold":
             guard let entityId else { return nil }
@@ -1047,22 +2121,752 @@ public struct PushNotificationRoute: Sendable, Equatable, Hashable {
                 destination: .costHold(taskId: entityId),
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
             )
         case "oncall_alert", "test", "manager_message":
             return PushNotificationRoute(
                 destination: .managerChat,
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
             )
         default:
             return PushNotificationRoute(
                 destination: .managerChat,
                 deviceId: deviceId,
                 eventKind: rawKind,
-                entityId: entityId
+                entityId: entityId,
+                collapseId: collapseId
             )
         }
+    }
+}
+
+// MARK: - M4 Lock-Screen Interactive Notification Categories & Actions
+
+/// Canonical `UNNotificationCategory` identifiers registered by Looper iOS.
+public enum NotificationCategoryID {
+    public static let gateDecision = "GATE_DECISION"
+    public static let desktopApproval = "DESKTOP_APPROVAL"
+    /// Event-kind aliases emitted by APNs payloads.
+    public static let gateOpenedAlias = "gate_opened"
+    public static let desktopApprovalAlias = "desktop_approval"
+    public static let clientConfirm = "client_confirm"
+    public static let costHold = "cost_hold"
+    public static let taskCompleted = "task_completed"
+}
+
+/// Canonical `UNNotificationAction` identifiers for Face ID-authenticated lock-screen approvals.
+public enum NotificationActionID {
+    public static let approveGate = "APPROVE_GATE"
+    public static let rejectGate = "REJECT_GATE"
+    public static let approveDesktopOnce = "APPROVE_DESKTOP_ONCE"
+    public static let denyDesktop = "DENY_DESKTOP"
+    public static let openInLooper = "LOOPER_OPEN"
+}
+
+/// Authenticated background decision parsed from an interactive lock-screen notification response.
+public enum InteractiveNotificationDecision: Sendable, Equatable, Hashable {
+    case approveGate(taskId: String, gate: String, deviceId: String?, entityId: String)
+    case rejectGate(taskId: String, gate: String, deviceId: String?, entityId: String)
+    case approveDesktopOnce(id: String, kind: String, bindingHash: String?, deviceId: String?)
+    case denyDesktop(id: String, kind: String, bindingHash: String?, deviceId: String?)
+
+    public var deviceId: String? {
+        switch self {
+        case .approveGate(_, _, let deviceId, _),
+             .rejectGate(_, _, let deviceId, _),
+             .approveDesktopOnce(_, _, _, let deviceId),
+             .denyDesktop(_, _, _, let deviceId):
+            return deviceId
+        }
+    }
+
+    public var entityId: String {
+        switch self {
+        case .approveGate(_, _, _, let entityId),
+             .rejectGate(_, _, _, let entityId):
+            return entityId
+        case .approveDesktopOnce(let id, _, _, _),
+             .denyDesktop(let id, _, _, _):
+            return id
+        }
+    }
+
+    /// Parses a `UNNotificationResponse.actionIdentifier` and `userInfo` into an executable background decision.
+    /// Returns `nil` for default taps, dismiss actions, or malformed payloads lacking required identifiers.
+    public static func parse(
+        actionIdentifier: String,
+        userInfo: [AnyHashable: Any]
+    ) -> InteractiveNotificationDecision? {
+        let payload = PushNotificationRoute.extractLooperPayload(from: userInfo)
+        let rawDeviceId = (payload["device_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId = (rawDeviceId?.isEmpty == false) ? rawDeviceId : nil
+
+        switch actionIdentifier {
+        case NotificationActionID.approveGate, NotificationActionID.rejectGate:
+            guard let (taskId, gate, entityId) = extractGateTarget(from: payload) else {
+                return nil
+            }
+            if actionIdentifier == NotificationActionID.approveGate {
+                return .approveGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId)
+            }
+            return .rejectGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId)
+
+        case NotificationActionID.approveDesktopOnce, NotificationActionID.denyDesktop:
+            let rawId = (
+                payload["entity_id"] as? String
+                    ?? payload["confirmation_id"] as? String
+                    ?? payload["grant_request_id"] as? String
+            )?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let id = rawId, !id.isEmpty else {
+                return nil
+            }
+            let rawKind = (payload["action_kind"] as? String ?? payload["kind"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let kind = (rawKind?.isEmpty == false) ? rawKind! : "action"
+            let rawBinding = (payload["binding_hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bindingHash = (rawBinding?.isEmpty == false) ? rawBinding : nil
+
+            if actionIdentifier == NotificationActionID.approveDesktopOnce {
+                return .approveDesktopOnce(id: id, kind: kind, bindingHash: bindingHash, deviceId: deviceId)
+            }
+            return .denyDesktop(id: id, kind: kind, bindingHash: bindingHash, deviceId: deviceId)
+
+        default:
+            return nil
+        }
+    }
+
+    private static func extractGateTarget(from payload: [AnyHashable: Any]) -> (taskId: String, gate: String, entityId: String)? {
+        let rawTaskId = (payload["task_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawStepKey = (payload["step_key"] as? String ?? payload["gate"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawEntityId = (payload["entity_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let taskId = rawTaskId, !taskId.isEmpty, let stepKey = rawStepKey, !stepKey.isEmpty {
+            let entityId = (rawEntityId?.isEmpty == false) ? rawEntityId! : "\(taskId):\(stepKey)"
+            return (taskId, stepKey, entityId)
+        }
+
+        if let entityId = rawEntityId, !entityId.isEmpty {
+            if let colonIndex = entityId.firstIndex(of: ":") {
+                let taskPart = String(entityId[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let gatePart = String(entityId[entityId.index(after: colonIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !taskPart.isEmpty && !gatePart.isEmpty {
+                    return (taskPart, gatePart, entityId)
+                }
+            }
+            if let taskId = rawTaskId, !taskId.isEmpty {
+                return (taskId, entityId, entityId)
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - M4 Share Extension Deep-Link Payload
+
+/// Shared text and/or URL handed off from `LooperShareExtension` via `looper://share?text=...&url=...`.
+public struct IncomingSharePayload: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let text: String?
+    public let url: URL?
+
+    public init(id: UUID = UUID(), text: String? = nil, url: URL? = nil) {
+        self.id = id
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.text = (trimmedText?.isEmpty == false) ? trimmedText : nil
+        self.url = url
+    }
+
+    /// Pre-filled draft text ready for the Manager Chat composer.
+    public var composedDraft: String {
+        switch (text, url?.absoluteString) {
+        case (let text?, let urlString?):
+            if text.contains(urlString) {
+                return text
+            }
+            return "\(text)\n\(urlString)"
+        case (let text?, nil):
+            return text
+        case (nil, let urlString?):
+            return urlString
+        case (nil, nil):
+            return ""
+        }
+    }
+
+    /// Parses a `looper://share?text=...&url=...` URL.
+    public static func parse(url: URL) -> IncomingSharePayload? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "looper",
+              components.host?.lowercased() == "share" else {
+            return nil
+        }
+        let queryItems = components.queryItems ?? []
+        let rawText = queryItems.first(where: { $0.name == "text" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawURL = queryItems.first(where: { $0.name == "url" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let cleanedText = (rawText?.isEmpty == false) ? rawText : nil
+        let parsedURL: URL? = (rawURL?.isEmpty == false) ? URL(string: rawURL!) : nil
+
+        // If `url` was non-empty but could not parse as URL, preserve it as text.
+        if cleanedText == nil && parsedURL == nil {
+            if let fallback = rawURL, !fallback.isEmpty {
+                return IncomingSharePayload(text: fallback, url: nil)
+            }
+            return nil
+        }
+        return IncomingSharePayload(text: cleanedText, url: parsedURL)
+    }
+
+    /// Builds a `looper://share?text=...&url=...` deep-link URL for handoff from the Share Extension.
+    public static func buildDeeplinkURL(text: String?, url: String?, maxTextLength: Int = 4_000) -> URL? {
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasText = trimmedText?.isEmpty == false
+        let hasURL = trimmedURL?.isEmpty == false
+        guard hasText || hasURL else { return nil }
+
+        var components = URLComponents()
+        components.scheme = "looper"
+        components.host = "share"
+        var items: [URLQueryItem] = []
+        if let trimmedText, !trimmedText.isEmpty {
+            let clipped = trimmedText.count > maxTextLength
+                ? String(trimmedText.prefix(maxTextLength))
+                : trimmedText
+            items.append(URLQueryItem(name: "text", value: clipped))
+        }
+        if let trimmedURL, !trimmedURL.isEmpty {
+            items.append(URLQueryItem(name: "url", value: trimmedURL))
+        }
+        components.queryItems = items
+        return components.url
+    }
+}
+
+// MARK: - M4 Ops Monitor (Provider Pool, Schedules & Webhooks)
+
+public struct ProviderPoolCooldown: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { "\(quotaGroup):\(reason):\(cooldownUntil ?? "unknown")" }
+
+    public let quotaGroup: String
+    public let reason: String
+    public let cooldownUntil: String?
+    public let untilKnown: Bool
+    public let backoffStep: Int
+
+    enum CodingKeys: String, CodingKey {
+        case quotaGroup = "quota_group"
+        case reason
+        case cooldownUntil = "cooldown_until"
+        case untilKnown = "until_known"
+        case backoffStep = "backoff_step"
+    }
+
+    public init(
+        quotaGroup: String = "all",
+        reason: String = "",
+        cooldownUntil: String? = nil,
+        untilKnown: Bool = false,
+        backoffStep: Int = 0
+    ) {
+        self.quotaGroup = quotaGroup
+        self.reason = reason
+        self.cooldownUntil = cooldownUntil
+        self.untilKnown = untilKnown
+        self.backoffStep = backoffStep
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.quotaGroup = try container.decodeIfPresent(String.self, forKey: .quotaGroup) ?? "all"
+        self.reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        self.cooldownUntil = try container.decodeIfPresent(String.self, forKey: .cooldownUntil)
+        self.untilKnown = try container.decodeIfPresent(Bool.self, forKey: .untilKnown) ?? false
+        self.backoffStep = try container.decodeIfPresent(Int.self, forKey: .backoffStep) ?? 0
+    }
+}
+
+public struct ProviderPoolWindow: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { "\(quotaGroup):\(windowName)" }
+
+    public let windowName: String
+    public let quotaGroup: String
+    public let status: String
+    public let utilization: Double?
+    public let resetsAt: String?
+    public let windowMinutes: Int?
+    public let source: String
+    public let observedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case windowName = "window_name"
+        case quotaGroup = "quota_group"
+        case status
+        case utilization
+        case resetsAt = "resets_at"
+        case windowMinutes = "window_minutes"
+        case source
+        case observedAt = "observed_at"
+    }
+
+    public init(
+        windowName: String,
+        quotaGroup: String = "all",
+        status: String = "allowed",
+        utilization: Double? = nil,
+        resetsAt: String? = nil,
+        windowMinutes: Int? = nil,
+        source: String = "",
+        observedAt: String? = nil
+    ) {
+        self.windowName = windowName
+        self.quotaGroup = quotaGroup
+        self.status = status
+        self.utilization = utilization
+        self.resetsAt = resetsAt
+        self.windowMinutes = windowMinutes
+        self.source = source
+        self.observedAt = observedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.windowName = try container.decodeIfPresent(String.self, forKey: .windowName) ?? "window"
+        self.quotaGroup = try container.decodeIfPresent(String.self, forKey: .quotaGroup) ?? "all"
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "allowed"
+        self.utilization = try container.decodeIfPresent(Double.self, forKey: .utilization)
+        self.resetsAt = try container.decodeIfPresent(String.self, forKey: .resetsAt)
+        self.windowMinutes = try container.decodeIfPresent(Int.self, forKey: .windowMinutes)
+        self.source = try container.decodeIfPresent(String.self, forKey: .source) ?? ""
+        self.observedAt = try container.decodeIfPresent(String.self, forKey: .observedAt)
+    }
+}
+
+public struct ProviderPoolAccount: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { accountId }
+
+    public let accountId: String
+    public let providerId: String
+    public let runtimeType: String
+    public let label: String
+    public let emailHint: String
+    public let authSlot: String
+    public let status: String
+    public let priority: Int
+    public let lastUsedAt: String?
+    public let lastQuotaPolledAt: String?
+    public let lastError: String
+    public let createdAt: String?
+    public let cooldowns: [ProviderPoolCooldown]
+    public let windows: [ProviderPoolWindow]
+
+    enum CodingKeys: String, CodingKey {
+        case accountId = "account_id"
+        case providerId = "provider_id"
+        case runtimeType = "runtime_type"
+        case label
+        case emailHint = "email_hint"
+        case authSlot = "auth_slot"
+        case status
+        case priority
+        case lastUsedAt = "last_used_at"
+        case lastQuotaPolledAt = "last_quota_polled_at"
+        case lastError = "last_error"
+        case createdAt = "created_at"
+        case cooldowns
+        case windows
+    }
+
+    public var isCoolingDown: Bool {
+        !cooldowns.isEmpty
+    }
+
+    public var highestUtilization: Double? {
+        windows.compactMap(\.utilization).max()
+    }
+
+    public var effectiveHealthLabel: String {
+        if status != "active" {
+            return status
+        }
+        if isCoolingDown {
+            return "cooldown"
+        }
+        if windows.contains(where: { $0.status == "rejected" }) {
+            return "throttled"
+        }
+        if windows.contains(where: { $0.status == "warning" }) {
+            return "warning"
+        }
+        return "active"
+    }
+
+    public init(
+        accountId: String,
+        providerId: String,
+        runtimeType: String = "claude-code",
+        label: String,
+        emailHint: String = "",
+        authSlot: String = "default",
+        status: String = "active",
+        priority: Int = 100,
+        lastUsedAt: String? = nil,
+        lastQuotaPolledAt: String? = nil,
+        lastError: String = "",
+        createdAt: String? = nil,
+        cooldowns: [ProviderPoolCooldown] = [],
+        windows: [ProviderPoolWindow] = []
+    ) {
+        self.accountId = accountId
+        self.providerId = providerId
+        self.runtimeType = runtimeType
+        self.label = label
+        self.emailHint = emailHint
+        self.authSlot = authSlot
+        self.status = status
+        self.priority = priority
+        self.lastUsedAt = lastUsedAt
+        self.lastQuotaPolledAt = lastQuotaPolledAt
+        self.lastError = lastError
+        self.createdAt = createdAt
+        self.cooldowns = cooldowns
+        self.windows = windows
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let accountId = try container.decode(String.self, forKey: .accountId)
+        self.accountId = accountId
+        self.providerId = try container.decodeIfPresent(String.self, forKey: .providerId) ?? ""
+        self.runtimeType = try container.decodeIfPresent(String.self, forKey: .runtimeType) ?? ""
+        self.label = try container.decodeIfPresent(String.self, forKey: .label) ?? accountId
+        self.emailHint = try container.decodeIfPresent(String.self, forKey: .emailHint) ?? ""
+        self.authSlot = try container.decodeIfPresent(String.self, forKey: .authSlot) ?? "default"
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        self.priority = try container.decodeIfPresent(Int.self, forKey: .priority) ?? 100
+        self.lastUsedAt = try container.decodeIfPresent(String.self, forKey: .lastUsedAt)
+        self.lastQuotaPolledAt = try container.decodeIfPresent(String.self, forKey: .lastQuotaPolledAt)
+        self.lastError = try container.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        self.cooldowns = try container.decodeIfPresent([ProviderPoolCooldown].self, forKey: .cooldowns) ?? []
+        self.windows = try container.decodeIfPresent([ProviderPoolWindow].self, forKey: .windows) ?? []
+    }
+}
+
+public struct ProviderPoolListResponse: Codable, Sendable, Equatable {
+    public let accounts: [ProviderPoolAccount]
+
+    public init(accounts: [ProviderPoolAccount] = []) {
+        self.accounts = accounts
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.accounts = try container.decodeIfPresent([ProviderPoolAccount].self, forKey: .accounts) ?? []
+    }
+}
+
+public struct ScheduleRunSummary: Codable, Sendable, Equatable {
+    public let runId: String
+    public let status: String
+    public let trigger: String?
+    public let firedAt: String?
+    public let finishedAt: String?
+    public let summary: String?
+    public let error: String?
+    public let costUsd: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case runId = "run_id"
+        case status
+        case trigger
+        case firedAt = "fired_at"
+        case at
+        case finishedAt = "finished_at"
+        case summary
+        case error
+        case costUsd = "cost_usd"
+    }
+
+    public init(
+        runId: String,
+        status: String,
+        trigger: String? = nil,
+        firedAt: String? = nil,
+        finishedAt: String? = nil,
+        summary: String? = nil,
+        error: String? = nil,
+        costUsd: Double? = nil
+    ) {
+        self.runId = runId
+        self.status = status
+        self.trigger = trigger
+        self.firedAt = firedAt
+        self.finishedAt = finishedAt
+        self.summary = summary
+        self.error = error
+        self.costUsd = costUsd
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.runId = try container.decode(String.self, forKey: .runId)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        self.trigger = try container.decodeIfPresent(String.self, forKey: .trigger)
+        self.firedAt = try container.decodeIfPresent(String.self, forKey: .firedAt)
+            ?? container.decodeIfPresent(String.self, forKey: .at)
+        self.finishedAt = try container.decodeIfPresent(String.self, forKey: .finishedAt)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        self.error = try container.decodeIfPresent(String.self, forKey: .error)
+        self.costUsd = try container.decodeIfPresent(Double.self, forKey: .costUsd)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(runId, forKey: .runId)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(trigger, forKey: .trigger)
+        try container.encodeIfPresent(firedAt, forKey: .firedAt)
+        try container.encodeIfPresent(finishedAt, forKey: .finishedAt)
+        try container.encodeIfPresent(summary, forKey: .summary)
+        try container.encodeIfPresent(error, forKey: .error)
+        try container.encodeIfPresent(costUsd, forKey: .costUsd)
+    }
+}
+
+public struct ScheduleItem: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { scheduleId }
+
+    public let scheduleId: String
+    public let name: String
+    public let projectId: String?
+    public let projectName: String?
+    public let managerId: String?
+    public let managerName: String?
+    public let kind: String
+    public let cron: String
+    public let timezone: String
+    public let description: String
+    public let enabled: Bool
+    public let nextFireAt: String?
+    public let lastFiredAt: String?
+    public let lastSuccessAt: String?
+    public let consecutiveFailures: Int
+    public let spentTodayUsd: Double?
+    public let dailyBudgetUsd: Double?
+    public let lastRun: ScheduleRunSummary?
+
+    enum CodingKeys: String, CodingKey {
+        case scheduleId = "schedule_id"
+        case name
+        case projectId = "project_id"
+        case projectName = "project_name"
+        case project
+        case managerId = "manager_id"
+        case managerName = "manager_name"
+        case kind
+        case cron
+        case timezone
+        case description
+        case enabled
+        case nextFireAt = "next_fire_at"
+        case lastFiredAt = "last_fired_at"
+        case lastSuccessAt = "last_success_at"
+        case consecutiveFailures = "consecutive_failures"
+        case spentTodayUsd = "spent_today_usd"
+        case dailyBudgetUsd = "daily_budget_usd"
+        case lastRun = "last_run"
+    }
+
+    public init(
+        scheduleId: String,
+        name: String,
+        projectId: String? = nil,
+        projectName: String? = nil,
+        managerId: String? = nil,
+        managerName: String? = nil,
+        kind: String = "agent",
+        cron: String = "",
+        timezone: String = "UTC",
+        description: String = "",
+        enabled: Bool = true,
+        nextFireAt: String? = nil,
+        lastFiredAt: String? = nil,
+        lastSuccessAt: String? = nil,
+        consecutiveFailures: Int = 0,
+        spentTodayUsd: Double? = nil,
+        dailyBudgetUsd: Double? = nil,
+        lastRun: ScheduleRunSummary? = nil
+    ) {
+        self.scheduleId = scheduleId
+        self.name = name
+        self.projectId = projectId
+        self.projectName = projectName
+        self.managerId = managerId
+        self.managerName = managerName
+        self.kind = kind
+        self.cron = cron
+        self.timezone = timezone
+        self.description = description
+        self.enabled = enabled
+        self.nextFireAt = nextFireAt
+        self.lastFiredAt = lastFiredAt
+        self.lastSuccessAt = lastSuccessAt
+        self.consecutiveFailures = consecutiveFailures
+        self.spentTodayUsd = spentTodayUsd
+        self.dailyBudgetUsd = dailyBudgetUsd
+        self.lastRun = lastRun
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let scheduleId = try container.decode(String.self, forKey: .scheduleId)
+        self.scheduleId = scheduleId
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? scheduleId
+        self.projectId = try container.decodeIfPresent(String.self, forKey: .projectId)
+        self.projectName = try container.decodeIfPresent(String.self, forKey: .projectName)
+            ?? container.decodeIfPresent(String.self, forKey: .project)
+        self.managerId = try container.decodeIfPresent(String.self, forKey: .managerId)
+        self.managerName = try container.decodeIfPresent(String.self, forKey: .managerName)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "agent"
+        self.cron = try container.decodeIfPresent(String.self, forKey: .cron) ?? ""
+        self.timezone = try container.decodeIfPresent(String.self, forKey: .timezone) ?? "UTC"
+        self.description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.nextFireAt = try container.decodeIfPresent(String.self, forKey: .nextFireAt)
+        self.lastFiredAt = try container.decodeIfPresent(String.self, forKey: .lastFiredAt)
+        self.lastSuccessAt = try container.decodeIfPresent(String.self, forKey: .lastSuccessAt)
+        self.consecutiveFailures = try container.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+        self.spentTodayUsd = try container.decodeIfPresent(Double.self, forKey: .spentTodayUsd)
+        self.dailyBudgetUsd = try container.decodeIfPresent(Double.self, forKey: .dailyBudgetUsd)
+        self.lastRun = try container.decodeIfPresent(ScheduleRunSummary.self, forKey: .lastRun)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(scheduleId, forKey: .scheduleId)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(projectId, forKey: .projectId)
+        try container.encodeIfPresent(projectName, forKey: .projectName)
+        try container.encodeIfPresent(managerId, forKey: .managerId)
+        try container.encodeIfPresent(managerName, forKey: .managerName)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(cron, forKey: .cron)
+        try container.encode(timezone, forKey: .timezone)
+        try container.encode(description, forKey: .description)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encodeIfPresent(nextFireAt, forKey: .nextFireAt)
+        try container.encodeIfPresent(lastFiredAt, forKey: .lastFiredAt)
+        try container.encodeIfPresent(lastSuccessAt, forKey: .lastSuccessAt)
+        try container.encode(consecutiveFailures, forKey: .consecutiveFailures)
+        try container.encodeIfPresent(spentTodayUsd, forKey: .spentTodayUsd)
+        try container.encodeIfPresent(dailyBudgetUsd, forKey: .dailyBudgetUsd)
+        try container.encodeIfPresent(lastRun, forKey: .lastRun)
+    }
+}
+
+public struct SchedulesListResponse: Codable, Sendable, Equatable {
+    public let schedules: [ScheduleItem]
+
+    public init(schedules: [ScheduleItem] = []) {
+        self.schedules = schedules
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schedules = try container.decodeIfPresent([ScheduleItem].self, forKey: .schedules) ?? []
+    }
+}
+
+public struct WebhookEndpointItem: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { webhookId }
+
+    public let webhookId: String
+    public let name: String
+    public let enabled: Bool
+    public let secretHint: String
+    public let signatureHeader: String
+    public let targetKind: String
+    public let targetManagerId: String
+    public let targetProjectId: String?
+    public let endpointPath: String
+    public let createdAt: String?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case webhookId = "webhook_id"
+        case name
+        case enabled
+        case secretHint = "secret_hint"
+        case signatureHeader = "signature_header"
+        case targetKind = "target_kind"
+        case targetManagerId = "target_manager_id"
+        case targetProjectId = "target_project_id"
+        case endpointPath = "endpoint_path"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        webhookId: String,
+        name: String,
+        enabled: Bool = true,
+        secretHint: String = "",
+        signatureHeader: String = "X-Hub-Signature-256",
+        targetKind: String = "manager",
+        targetManagerId: String = "manager",
+        targetProjectId: String? = nil,
+        endpointPath: String = "",
+        createdAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.webhookId = webhookId
+        self.name = name
+        self.enabled = enabled
+        self.secretHint = secretHint
+        self.signatureHeader = signatureHeader
+        self.targetKind = targetKind
+        self.targetManagerId = targetManagerId
+        self.targetProjectId = targetProjectId
+        self.endpointPath = endpointPath
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let webhookId = try container.decode(String.self, forKey: .webhookId)
+        self.webhookId = webhookId
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? webhookId
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.secretHint = try container.decodeIfPresent(String.self, forKey: .secretHint) ?? ""
+        self.signatureHeader = try container.decodeIfPresent(String.self, forKey: .signatureHeader) ?? "X-Hub-Signature-256"
+        self.targetKind = try container.decodeIfPresent(String.self, forKey: .targetKind) ?? "manager"
+        self.targetManagerId = try container.decodeIfPresent(String.self, forKey: .targetManagerId) ?? "manager"
+        self.targetProjectId = try container.decodeIfPresent(String.self, forKey: .targetProjectId)
+        self.endpointPath = try container.decodeIfPresent(String.self, forKey: .endpointPath) ?? ""
+        self.createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+public struct WebhooksListResponse: Codable, Sendable, Equatable {
+    public let webhooks: [WebhookEndpointItem]
+
+    public init(webhooks: [WebhookEndpointItem] = []) {
+        self.webhooks = webhooks
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.webhooks = try container.decodeIfPresent([WebhookEndpointItem].self, forKey: .webhooks) ?? []
     }
 }

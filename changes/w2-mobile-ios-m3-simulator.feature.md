@@ -1,0 +1,7 @@
+### Added
+
+- **iOS Mobile M3 Workspace, Manager Sessions & Mode M Simulator Driver**:
+  - Enriched direct APNs push payloads (`looper/agents/mobile_push.py`) with Mode C `desktop_approval` builder, `task_id` / `step_key` / `apns-collapse-id` metadata on `gate_opened`, silent cross-device dismissal payloads (`content-available: 1` + `dismiss_entity_id`) on Gate/Cost Hold/Desktop approval resolution, and `mobile_devices.test_push` (`/api/v1/mobile_devices/test_push`) plus explicit read-only device denials for desktop approvals and manager session mutations.
+  - Extended `LooperKit` (`MobileModels`, `LooperAPIClient`, `LooperStore`) with typed `/api/v1/*` APIs for Managers, Manager Sessions, session forking, mid-turn `steer` delivery, task Diff / Files / Git & PR inspection, Mode C desktop approvals, cost hold release, test push, unified `202 needs_confirmation` handling (`ConfirmationChallenge` + `confirmAction`), and periodic 20s direct-promotion probing via `EndpointHysteresisTracker`.
+  - Upgraded `LooperApp` SwiftUI views with a Manager & Session switcher sheet, session Fork and live Steer toggle chip in `ManagerChatView`, a 4-tab `TaskWorkspaceDetailView` (Control / collapsible Diff / Files preview / Git & PR with 1-click CI fix), Mode C Desktop Approval & Cost Hold cards plus unified `202 needs_confirmation` sheet in `InboxView`, and hysteresis status + test push trigger in `ServersView`.
+  - Added `mobile/ios/scripts/simulator-driver.py` (`build`, `boot`, `launch`, `screenshot`, `smoke`) for reproducible Mode M iOS Simulator verification.

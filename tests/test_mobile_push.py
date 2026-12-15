@@ -216,3 +216,179 @@ def test_apns_delivery_dedup_and_410_400_token_cleanup(monkeypatch, tmp_path: Pa
         assert d1_after is not None and d1_after["push_token"] is None
 
     run_db(check, monkeypatch)
+
+
+def test_desktop_approval_gate_opened_and_silent_dismiss_payloads():
+    # 1. desktop_approval is enabled in CONFIGURABLE_EVENTS & builds privacy-safe payload.
+    assert "desktop_approval" in mobile_push.CONFIGURABLE_EVENTS
+    assert mobile_push.DEFAULT_EVENTS["desktop_approval"] is True
+    desktop = mobile_push.build_desktop_approval_payload(
+        device_id="dev-112233",
+        entity_id="dc-99",
+        bundle_id="com.apple.Safari",
+        action_kind="click",
+        requires_foreground=True,
+    )
+    assert desktop["aps"]["category"] == "desktop_approval"
+    assert desktop["aps"]["sound"] == "default"
+    assert desktop["looper"]["event_kind"] == "desktop_approval"
+    assert desktop["looper"]["entity_id"] == "dc-99"
+    assert desktop["looper"]["bundle_id"] == "com.apple.Safari"
+    assert desktop["looper"]["action_kind"] == "click"
+    assert desktop["looper"]["requires_foreground"] is True
+    assert desktop["looper"]["apns-collapse-id"] == "desktop:dc-99"
+
+    # 2. gate_opened includes task_id, step_key, and deterministic apns-collapse-id.
+    gate = mobile_push.build_gate_opened_payload(
+        device_id="dev-112233",
+        entity_id="42",
+        task_id="task-77",
+        step_key="release-approval",
+        title="Gate 待批 · release-approval",
+        body="Ship v2.16?",
+    )
+    assert gate["aps"]["category"] == "gate_opened"
+    assert gate["looper"]["task_id"] == "task-77"
+    assert gate["looper"]["step_key"] == "release-approval"
+    assert gate["looper"]["apns-collapse-id"] == "gate:task-77:release-approval"
+
+    # 3. Silent cross-device dismissal payload uses content-available: 1 and dismiss_entity_id.
+    dismiss = mobile_push.build_silent_dismiss_payload(
+        device_id="dev-112233",
+        dismiss_entity_id="42",
+        event_kind="gate_opened",
+        collapse_id="gate:task-77:release-approval",
+    )
+    assert dismiss["aps"] == {"content-available": 1}
+    assert dismiss["looper"]["event_kind"] == "dismiss"
+    assert dismiss["looper"]["dismiss_entity_id"] == "42"
+    assert dismiss["looper"]["source_event_kind"] == "gate_opened"
+    assert dismiss["looper"]["apns-collapse-id"] == "gate:task-77:release-approval"
+
+
+def test_mobile_devices_test_push_registered_and_read_only_denied():
+    from looper.agents import api_v1, mobile_auth
+
+    op = api_v1.find("POST", "/api/v1/mobile_devices/test_push")
+    assert op is not None
+    assert op.operation_id == "mobile_devices.test_push"
+    assert op.operator_only is True
+    assert op.risk == "write"
+    assert mobile_auth.is_read_only_allowed(op) is False
+
+    # Verify explicit read-only denials for Mode C desktop & manager session mutations.
+    for denied in (
+        "browser.desktop_approve_once",
+        "browser.desktop_approve_session",
+        "browser.desktop_deny",
+        "browser.desktop_grant_decide",
+        "browser.desktop_confirm",
+        "manager_sessions.create",
+        "manager_sessions.rename",
+        "manager_sessions.archive",
+        "manager_sessions.restore",
+        "manager_sessions.reset",
+        "mobile_devices.test_push",
+    ):
+        assert denied in mobile_auth._READ_ONLY_DENIED_OPS
+
+    for existing_op_id in (
+        "manager_sessions.create",
+        "manager_sessions.rename",
+        "manager_sessions.archive",
+        "manager_sessions.restore",
+        "manager_sessions.reset",
+    ):
+        existing_op = next(o for o in api_v1.operations() if o.operation_id == existing_op_id)
+        assert mobile_auth.is_read_only_allowed(existing_op) is False
+
+
+def test_send_event_and_silent_dismiss_headers_with_mock_transport(monkeypatch, tmp_path: Path):
+    import asyncio
+
+    mobile_push.clear_jwt_cache()
+    p8_path = tmp_path / "apns" / "AuthKey.p8"
+    _make_p8(p8_path, mode=0o600)
+
+    cfg = {
+        "enabled": True,
+        "team_id": "TEAM123456",
+        "key_id": "KEY1234567",
+        "bundle_id": "dev.looper.ios",
+        "p8_key_path": "apns/AuthKey.p8",
+        "environment": "production",
+        "events": dict(mobile_push.DEFAULT_EVENTS),
+        "cooldown_seconds": 300,
+    }
+    devices = [
+        {"device_id": "dev-a", "push_provider": "apns", "push_token": "tok-a"},
+        {"device_id": "dev-b", "push_provider": "apns_sandbox", "push_token": "tok-b"},
+    ]
+
+    async def fake_load_config(*, pool=None):
+        return cfg
+
+    async def fake_list_push_targets(*, device_id=None, pool=None):
+        if device_id:
+            return [d for d in devices if d["device_id"] == device_id]
+        return list(devices)
+
+    async def fake_was_sent(*args, **kwargs):
+        return False
+
+    async def fake_record(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(mobile_push, "load_config", fake_load_config)
+    monkeypatch.setattr(db_mobile, "list_push_targets", fake_list_push_targets)
+    monkeypatch.setattr(db_mobile, "was_push_sent_recently", fake_was_sent)
+    monkeypatch.setattr(db_mobile, "record_push_delivery", fake_record)
+
+    captured: list[tuple[str, dict[str, str], dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((str(request.url), dict(request.headers), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run():
+        res_gate = await mobile_push.send_event(
+            "gate_opened",
+            "g-9",
+            title="Gate 待批",
+            body="Approve?",
+            task_id="t-1",
+            step_key="ship",
+            device_id="dev-a",
+            runtime_root=tmp_path,
+            transport=transport,
+        )
+        assert res_gate["sent"] == 1
+        assert len(captured) == 1
+        _, hdrs, body = captured[0]
+        assert hdrs["apns-collapse-id"] == "gate:t-1:ship"
+        assert hdrs["apns-push-type"] == "alert"
+        assert body["looper"]["task_id"] == "t-1"
+        assert body["looper"]["step_key"] == "ship"
+
+        captured.clear()
+        res_dismiss = await mobile_push.send_silent_dismiss(
+            "g-9",
+            event_kind="gate_opened",
+            collapse_id="gate:t-1:ship",
+            exclude_device_id="dev-a",
+            runtime_root=tmp_path,
+            transport=transport,
+        )
+        assert res_dismiss["sent"] == 1
+        assert len(captured) == 1
+        url, dhdrs, dbody = captured[0]
+        assert url.endswith("/tok-b")
+        assert dhdrs["apns-push-type"] == "background"
+        assert dhdrs["apns-priority"] == "5"
+        assert dhdrs["apns-collapse-id"] == "gate:t-1:ship"
+        assert dbody["aps"] == {"content-available": 1}
+        assert dbody["looper"]["dismiss_entity_id"] == "g-9"
+
+    asyncio.run(run())

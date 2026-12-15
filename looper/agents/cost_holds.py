@@ -328,6 +328,8 @@ async def decide(hold_id, decision, new_limit_usd=None, *, via, platform=None, p
         if cost_guard.current().config.mode.value == 'enforce':
             await cost_guard.refresh()
     await _apply(row, decision, platform or _platform, pool)
+    from . import mobile_push
+    mobile_push.schedule_dismiss(str(row["id"]), event_kind="cost_hold")
     return row
 
 
