@@ -49,13 +49,13 @@ describe("viewport scroll lock", () => {
   };
 
   it("locks html, body, and #root in index.css without document-level scrolling or overscroll", () => {
-    const css = fs.readFileSync(path.resolve(process.cwd(), "src/index.css"), "utf8");
-    const htmlBodyBlock = /html,\s*body\s*\{([^}]*)\}/m.exec(css)?.[1] ?? "";
+    const indexCss = fs.readFileSync(path.join(__dirname, "index.css"), "utf8");
+    const htmlBodyBlock = /html,\s*body\s*\{([^}]*)\}/m.exec(indexCss)?.[1] ?? "";
     expect(htmlBodyBlock).toContain("height: 100%");
     expect(htmlBodyBlock).toContain("overflow: hidden");
     expect(htmlBodyBlock).toContain("overscroll-behavior: none");
 
-    const rootBlock = /#root\s*\{([^}]*)\}/m.exec(css)?.[1] ?? "";
+    const rootBlock = /#root\s*\{([^}]*)\}/m.exec(indexCss)?.[1] ?? "";
     expect(rootBlock).toContain("position: relative");
     expect(rootBlock).toContain("max-height: 100dvh");
     expect(rootBlock).toContain("overflow: hidden");
