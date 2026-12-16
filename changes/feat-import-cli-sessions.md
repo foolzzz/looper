@@ -1,2 +1,0 @@
-### Added
-- **Local CLI Session Importer**: Added `/api/v1/session_import/list` and `/api/v1/session_import/import_session` plus a Work sidebar icon button and `⌘K` Command Palette action to discover and import local `Claude Code`, `Codex`, `Agy`, `Pi`, and `Grok` transcripts into named Looper Manager sessions with full chat history, provenance deduplication, deleted-worktree resilience, and cross-model handoff context.

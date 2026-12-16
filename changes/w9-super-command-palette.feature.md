@@ -1,3 +1,0 @@
-### Added
-
-- **Workstation Super Command Palette 2.0 (`⌘K` / `Ctrl+K`)**: upgraded `CommandPalette` with full Chinese/English (`zh` / `en`) copy via `useWorkLocale()`, a top high-priority Waiting Gates group when user approvals are pending, a Quick Actions group (one-click language toggle, refresh all pooled OAuth account quotas, and fast jumps to User Gates, Work Ledger, Schedules, and Provider Login Pool), an Account Pool group displaying runtime badges, remaining quota percentages, and direct cooldown clearing, plus fuzzy-searchable Digital Employee Playbooks with graceful fallback when optional endpoints are empty or unavailable.
