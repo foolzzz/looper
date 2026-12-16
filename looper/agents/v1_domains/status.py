@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from ... import __version__
 from ..api_v1 import Operation, _array, _object, _STR, _NULL_STR, _INT, _BOOL
 
-from .. import completion_service
+from .. import completion_service, incident_recorder
 from ..channels.lark_inbox import CatchupDropReason
 from ..channels.startup_gate import outbound_startup_status
 from .drain import DRAIN
@@ -118,6 +118,7 @@ async def run(server, operation, arguments, principal, headers):
             },
         }
     result = await server._status_result(headers)
+    await incident_recorder.reconcile_status_checks(result.get("checks") or ())
     if principal.kind != "operator":
         result["can_sign_out"] = False
     return result

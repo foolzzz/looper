@@ -12,6 +12,17 @@ const intentsMock = vi.hoisted(() => ({ enabled: false }));
 vi.mock("@/lib/api-leads", () => ({
   intentsSettingsGet: vi.fn(async () => ({ enabled: intentsMock.enabled, subscriptions: [] })),
 }));
+const incidentsSummaryMock = vi.hoisted(() => ({
+  open: 0,
+  acknowledged: 0,
+  resolved: 0,
+  active: 0,
+  latest_active: null as unknown,
+}));
+vi.mock("@/lib/api-incidents", () => ({
+  INCIDENTS_CHANGED_EVENT: "looper:incidents-changed",
+  fetchIncidentSummary: vi.fn(async () => ({ ...incidentsSummaryMock })),
+}));
 vi.mock("@/components/sidebar", () => ({ Sidebar: () => null, SIDEBAR_ID: "sidebar" }));
 vi.mock("@/components/claude-check-banner", () => ({ ClaudeCheckBanner: () => null }));
 vi.mock("@/components/drain-banner", () => ({ DrainBanner: () => null }));
@@ -168,6 +179,8 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
     ledgerMock.enabled = true;
     ledgerMock.count = 4;
     intentsMock.enabled = true;
+    incidentsSummaryMock.open = 2;
+    incidentsSummaryMock.active = 2;
     const container = document.createElement("div");
     const root = createRoot(container);
     try {
@@ -184,10 +197,11 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
 
       const tabs = [...tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
       expect(tabs.map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual([
-        "会话", "概览", "任务", "账本", "定时", "消息流", "记忆", "意图",
+        "会话", "概览", "任务", "账本", "定时", "消息流", "记忆", "意图", "故障",
       ]);
       expect(tabs[0].getAttribute("aria-selected")).toBe("true");
       expect(tablist.querySelector('[aria-label="4 项待你处理"]')?.textContent).toBe("4");
+      expect(tablist.querySelector('[aria-label="2 项活跃故障"]')?.textContent).toBe("2");
 
       const clickTab = async (name: string, expectedHash: string) => {
         const btn = [...container.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="工作台视图"] [role="tab"]')].find(
@@ -206,6 +220,7 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
       await clickTab("消息流", "#work/view/messages");
       await clickTab("记忆", "#work/view/memory");
       await clickTab("意图", "#work/view/intents");
+      await clickTab("故障", "#work/view/incidents");
       await clickTab("会话", "#work/manager");
 
       // Direct top-level deep link #tasks still works independently, and top tabs switch cleanly from it.
@@ -236,6 +251,8 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
       ledgerMock.enabled = false;
       ledgerMock.count = null;
       intentsMock.enabled = false;
+      incidentsSummaryMock.open = 0;
+      incidentsSummaryMock.active = 0;
       act(() => root.unmount());
     }
   });

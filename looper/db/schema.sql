@@ -2757,3 +2757,37 @@ CREATE INDEX IF NOT EXISTS idx_subscription_deliveries_uncertain ON subscription
     WHERE state = 'uncertain';
 CREATE INDEX IF NOT EXISTS idx_intent_posts_uncertain ON intent_posts (updated_at) WHERE state = 'uncertain';
 CREATE INDEX IF NOT EXISTS idx_manager_events_uncertain ON manager_events (created_at) WHERE delivery = 'uncertain';
+
+-- Built-in system incidents and alert ledger (looper/db/system_incidents.py).
+-- Active incidents are deduplicated by dedup_key; resolved history is retained for auditability.
+CREATE TABLE IF NOT EXISTS system_incidents (
+    incident_id      TEXT PRIMARY KEY,
+    dedup_key        TEXT NOT NULL,
+    source           TEXT NOT NULL,
+    component        TEXT NOT NULL,
+    severity         TEXT NOT NULL
+                     CHECK (severity IN ('info', 'warn', 'error', 'critical')),
+    state            TEXT NOT NULL DEFAULT 'open'
+                     CHECK (state IN ('open', 'acknowledged', 'resolved')),
+    summary          TEXT NOT NULL,
+    detail_json      TEXT NOT NULL DEFAULT '{}',
+    remediation      TEXT NOT NULL DEFAULT '',
+    occurrences      INTEGER NOT NULL DEFAULT 1
+                     CHECK (occurrences >= 1),
+    first_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    acknowledged_at  TIMESTAMPTZ,
+    acknowledged_by  TEXT,
+    resolved_at      TIMESTAMPTZ,
+    resolution_note  TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_system_incidents_active_dedup
+    ON system_incidents (dedup_key)
+    WHERE state <> 'resolved';
+CREATE INDEX IF NOT EXISTS idx_system_incidents_state_last_seen
+    ON system_incidents (state, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_system_incidents_source_active
+    ON system_incidents (source, dedup_key)
+    WHERE state <> 'resolved';
+CREATE INDEX IF NOT EXISTS idx_system_incidents_component_last_seen
+    ON system_incidents (component, last_seen_at DESC);

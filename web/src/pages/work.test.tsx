@@ -688,7 +688,7 @@ describe("Work page shell", () => {
     const enTabLabels = [...enTablist.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) =>
       b.textContent?.replace(/\d+$/, "").trim(),
     );
-    expect(enTabLabels).toEqual(["Sessions", "Overview", "Tasks", "Ledger", "Schedules", "Messages", "Memory", "Intents"]);
+    expect(enTabLabels).toEqual(["Sessions", "Overview", "Tasks", "Ledger", "Schedules", "Messages", "Memory", "Intents", "Incidents"]);
     expect(host.textContent).toContain("Collaboration");
     expect(host.textContent).toContain("Background");
     expect(host.textContent).toContain("Background tasks");
