@@ -85,6 +85,13 @@ def _resolve_workspace_root_sync(
     return resolved_base, None
 
 
+async def resolve_workspace_root(
+    directory: str, subdir: str | None = None,
+) -> tuple[Path | None, str | None]:
+    """Resolve an existing workspace directory off the event loop without mutating it."""
+    return await asyncio.to_thread(_resolve_workspace_root_sync, directory, subdir)
+
+
 async def _resolve_task_root(task_id: str) -> tuple[Path | None, str | None]:
     """Resolve the active workspace root for ``task_id`` using the same confinement rules as ``task_changes``."""
     task = await tasks.get_task(task_id)
@@ -98,9 +105,9 @@ async def _resolve_task_root(task_id: str) -> tuple[Path | None, str | None]:
             return None, "workspace_missing"
         directory = str(row.get("path") or "")
         subdir = str(row.get("subdir") or "") or None
-        return await asyncio.to_thread(_resolve_workspace_root_sync, directory, subdir)
+        return await resolve_workspace_root(directory, subdir)
     directory = str(task.get("workspace_dir") or task.get("work_dir") or "")
-    return await asyncio.to_thread(_resolve_workspace_root_sync, directory, None)
+    return await resolve_workspace_root(directory, None)
 
 
 def _walk_file_tree_sync(root: Path, max_entries: int) -> tuple[list[dict[str, Any]], bool]:
@@ -174,6 +181,29 @@ def _walk_file_tree_sync(root: Path, max_entries: int) -> tuple[list[dict[str, A
     return entries, truncated
 
 
+async def read_directory_tree(
+    root: Path, *, max_entries: int = DEFAULT_MAX_ENTRIES,
+) -> dict[str, Any]:
+    """Read a bounded relative directory tree inside ``root``."""
+    if type(max_entries) is not int or not 1 <= max_entries <= HARD_MAX_ENTRIES:
+        raise ValueError(f"max_entries must be an integer from 1 to {HARD_MAX_ENTRIES}")
+    try:
+        entries, truncated = await asyncio.to_thread(_walk_file_tree_sync, root, max_entries)
+    except OSError:
+        return {
+            "kind": "unavailable",
+            "entries": [],
+            "truncated": False,
+            "reason": "io_error",
+        }
+    return {
+        "kind": "ok",
+        "entries": entries,
+        "truncated": truncated,
+        "reason": None,
+    }
+
+
 async def read_file_tree(task_id: str, *, max_entries: int = DEFAULT_MAX_ENTRIES) -> dict[str, Any]:
     """Read a bounded relative directory tree inside a task's workspace/worktree."""
     if type(max_entries) is not int or not 1 <= max_entries <= HARD_MAX_ENTRIES:
@@ -187,23 +217,8 @@ async def read_file_tree(task_id: str, *, max_entries: int = DEFAULT_MAX_ENTRIES
             "truncated": False,
             "reason": reason or "workspace_missing",
         }
-    try:
-        entries, truncated = await asyncio.to_thread(_walk_file_tree_sync, root, max_entries)
-    except OSError:
-        return {
-            "task_id": task_id,
-            "kind": "unavailable",
-            "entries": [],
-            "truncated": False,
-            "reason": "io_error",
-        }
-    return {
-        "task_id": task_id,
-        "kind": "ok",
-        "entries": entries,
-        "truncated": truncated,
-        "reason": None,
-    }
+    result = await read_directory_tree(root, max_entries=max_entries)
+    return {"task_id": task_id, **result}
 
 
 def _open_confined_file_fd(resolved_root: Path, parts: tuple[str, ...]) -> int:
@@ -250,8 +265,8 @@ def _decode_utf8_text(raw: bytes, *, truncated: bool) -> str | None:
         return None
 
 
-def _read_file_content_sync(
-    task_id: str, root: Path, rel_path: str, max_bytes: int,
+def _read_directory_file_sync(
+    root: Path, rel_path: str, max_bytes: int,
 ) -> dict[str, Any]:
     resolved_root = root.resolve(strict=True)
     candidate = resolved_root / rel_path
@@ -264,7 +279,6 @@ def _read_file_content_sync(
             raise ValueError("path must not traverse symlinks") from None
         if exc.errno in (errno.ENOENT, errno.ENOTDIR):
             return {
-                "task_id": task_id,
                 "kind": "unavailable",
                 "path": rel_path,
                 "encoding": None,
@@ -277,7 +291,6 @@ def _read_file_content_sync(
                 "reason": "not_found",
             }
         return {
-            "task_id": task_id,
             "kind": "unavailable",
             "path": rel_path,
             "encoding": None,
@@ -295,12 +308,11 @@ def _read_file_content_sync(
         resolved_candidate = candidate.resolve(strict=True)
         if not resolved_candidate.is_relative_to(resolved_root):
             os.close(fd)
-            raise ValueError("path escapes task workspace")
+            raise ValueError("path escapes workspace")
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             os.close(fd)
             return {
-                "task_id": task_id,
                 "kind": "unavailable",
                 "path": rel_path,
                 "encoding": None,
@@ -330,7 +342,6 @@ def _read_file_content_sync(
         raise
     except OSError:
         return {
-            "task_id": task_id,
             "kind": "unavailable",
             "path": rel_path,
             "encoding": None,
@@ -351,7 +362,6 @@ def _read_file_content_sync(
         mime_type = IMAGE_MIME_TYPES[suffix]
         encoded = base64.b64encode(raw).decode("ascii")
         return {
-            "task_id": task_id,
             "kind": "ok",
             "path": rel_path,
             "encoding": "base64",
@@ -367,7 +377,6 @@ def _read_file_content_sync(
     text = _decode_utf8_text(raw, truncated=truncated)
     if text is None:
         return {
-            "task_id": task_id,
             "kind": "ok",
             "path": rel_path,
             "encoding": None,
@@ -384,7 +393,6 @@ def _read_file_content_sync(
         mimetypes.guess_type(rel_path)[0] or "text/plain"
     )
     return {
-        "task_id": task_id,
         "kind": "ok",
         "path": rel_path,
         "encoding": "utf-8",
@@ -396,6 +404,18 @@ def _read_file_content_sync(
         "sha256": file_sha256,
         "reason": None,
     }
+
+
+async def read_directory_file(
+    root: Path, rel_path: str, *, max_bytes: int = DEFAULT_MAX_BYTES,
+) -> dict[str, Any]:
+    """Read a bounded preview of one confined relative file inside ``root``."""
+    if type(max_bytes) is not int or not 1 <= max_bytes <= HARD_MAX_BYTES:
+        raise ValueError(f"max_bytes must be an integer from 1 to {HARD_MAX_BYTES}")
+    normalized = _normalize_rel_path(rel_path)
+    if normalized is None:
+        raise ValueError("path must be a relative path inside the workspace")
+    return await asyncio.to_thread(_read_directory_file_sync, root, normalized, max_bytes)
 
 
 async def read_file_content(
@@ -422,7 +442,8 @@ async def read_file_content(
             "sha256": None,
             "reason": reason or "workspace_missing",
         }
-    return await asyncio.to_thread(_read_file_content_sync, task_id, root, normalized, max_bytes)
+    result = await asyncio.to_thread(_read_directory_file_sync, root, normalized, max_bytes)
+    return {"task_id": task_id, **result}
 
 
 def _write_file_content_sync(
@@ -527,6 +548,25 @@ def _write_file_content_sync(
     }
 
 
+async def write_directory_file(
+    root: Path,
+    rel_path: str,
+    content: str,
+    expected_sha256: str,
+) -> dict[str, Any]:
+    """Atomically write UTF-8 text to an existing confined file inside ``root``."""
+    normalized = _normalize_rel_path(rel_path)
+    if normalized is None:
+        raise OpError(
+            ErrorCode.INVALID_PATH,
+            "path must be a relative path inside the workspace",
+            field="path",
+        )
+    if not isinstance(expected_sha256, str) or not expected_sha256.strip():
+        raise OpError(ErrorCode.INVALID, "expected_sha256 is required", field="expected_sha256")
+    return await asyncio.to_thread(_write_file_content_sync, root, normalized, content, expected_sha256)
+
+
 async def write_file_content(
     task_id: str,
     path: str,
@@ -549,7 +589,7 @@ async def write_file_content(
             ErrorCode.CONFLICT,
             f"task workspace is unavailable ({reason or 'workspace_missing'})",
         )
-    return await asyncio.to_thread(_write_file_content_sync, root, normalized, content, expected_sha256)
+    return await write_directory_file(root, normalized, content, expected_sha256)
 
 
 def _parse_lsof_local_ports(
