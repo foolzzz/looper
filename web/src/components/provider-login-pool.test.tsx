@@ -321,4 +321,112 @@ describe("ProviderLoginPool", () => {
     ).toBe(true);
     expect(container.textContent).toContain("已将 Profile「Agy Main」默认绑定至「Primary Agy」");
   });
+
+  it("formats Claude & GPT labels accurately, sorts Gemini first, toggles remaining/used, and auto-polls stale quota once", async () => {
+    window.localStorage.clear();
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    const staleAccounts = [
+      {
+        account_id: "acct_aaaaaaaaaaaa",
+        provider_id: "prov-agy-login",
+        runtime_type: "agy",
+        label: "sample@example.com",
+        email_hint: "sample@example.com",
+        auth_slot: "unified",
+        status: "active",
+        priority: 100,
+        last_used_at: "2026-12-16T00:31:32+00:00",
+        last_quota_polled_at: "2026-12-16T00:30:00+00:00",
+        last_error: "",
+        created_at: "2026-12-16T00:00:00+00:00",
+        cooldowns: [],
+        windows: [
+          {
+            window_name: "agy_claude_and_gpt_models_5h",
+            quota_group: "3p",
+            status: "allowed",
+            utilization: 0.0,
+            resets_at: null,
+            window_minutes: 300,
+            source: "agy_usage",
+            observed_at: "2026-12-16T00:30:00+00:00",
+          },
+          {
+            window_name: "agy_claude_and_gpt_models_weekly",
+            quota_group: "3p",
+            status: "allowed",
+            utilization: 0.0,
+            resets_at: null,
+            window_minutes: 10080,
+            source: "agy_usage",
+            observed_at: "2026-12-16T00:30:00+00:00",
+          },
+          {
+            window_name: "agy_gemini_models_weekly",
+            quota_group: "gemini",
+            status: "warning",
+            utilization: 0.97,
+            resets_at: "2099-12-18T03:03:28+00:00",
+            window_minutes: 10080,
+            source: "agy_usage",
+            observed_at: "2026-12-16T00:30:00+00:00",
+          },
+          {
+            window_name: "agy_gemini_models_5h",
+            quota_group: "gemini",
+            status: "allowed",
+            utilization: 0.12,
+            resets_at: "2099-12-16T03:51:24+00:00",
+            window_minutes: 300,
+            source: "agy_usage",
+            observed_at: "2026-12-16T00:30:00+00:00",
+          },
+        ],
+      },
+    ];
+
+    mockV1((path, body) => {
+      calls.push({ path, body });
+      if (path === "/api/v1/provider_pool/list") return { accounts: staleAccounts };
+      if (path === "/api/v1/provider_pool/poll_usage") return { accounts: staleAccounts };
+      if (path === "/api/v1/profiles/list") return { profiles: [] };
+      if (path === "/api/v1/provider_pool/profile_bindings") return { bindings: {} };
+      return {};
+    });
+
+    await act(async () => {
+      root.render(<ProviderLoginPool providerId="prov-agy-login" providerName="agy-login" runtimeType="agy" />);
+    });
+    await flush();
+
+    // Auto-polled stale quota exactly once on mount.
+    expect(calls.filter((c) => c.path === "/api/v1/provider_pool/poll_usage")).toHaveLength(1);
+
+    const bars = Array.from(container.querySelectorAll<HTMLElement>('[role="progressbar"]'));
+    expect(bars.map((b) => b.getAttribute("aria-label"))).toEqual([
+      "Gemini Models · 5h",
+      "Gemini Models · Weekly",
+      "Claude & GPT Models · 5h",
+      "Claude & GPT Models · Weekly",
+    ]);
+    expect(container.textContent).not.toContain("And Gpt Models");
+    expect(container.textContent).toContain("剩余 88% (12% used)");
+    expect(container.textContent).toContain("剩余 3% (97% used)");
+    expect(container.textContent).toContain("剩余 100% (0% used) · 未使用");
+    expect(bars[0].getAttribute("aria-valuenow")).toBe("88");
+    expect(bars[1].getAttribute("aria-valuenow")).toBe("3");
+
+    // Toggle to "used" display mode and verify persistence.
+    const usedBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("显示已用"),
+    );
+    expect(usedBtn).toBeTruthy();
+    await act(async () => { usedBtn!.click(); });
+    await flush();
+
+    expect(window.localStorage.getItem("looper.pool.quotaDisplayMode")).toBe("used");
+    expect(container.textContent).toContain("12% used (剩余 88%)");
+    expect(bars[0].getAttribute("aria-valuenow")).toBe("12");
+    expect(bars[1].getAttribute("aria-valuenow")).toBe("97");
+  });
 });

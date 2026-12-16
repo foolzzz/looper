@@ -1,0 +1,2 @@
+### Fixed
+- Provider login pool quota bars now preserve the `Claude` segment in `agy_claude_and_gpt_models_*` labels (`Claude & GPT Models · 5h / Weekly` instead of `And Gpt Models`), sort primary `Gemini Models` windows ahead of secondary 3P pools, default to intuitive remaining-quota percentages alongside used percentages with a persisted Remaining/Used toggle, auto-refresh stale snapshots on mount, and expand the Antigravity Accounts panel by default in Settings → Providers.

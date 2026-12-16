@@ -32,42 +32,174 @@ export function supportsLoginPool(auth: string, oauthRuntimeType?: string | null
   return auth === "oauth" && !!oauthRuntimeType && POOL_RUNTIMES.has(oauthRuntimeType);
 }
 
-const formatTime = (value: string | null) => (value ? new Date(value).toLocaleString() : "—");
+const QUOTA_DISPLAY_STORAGE_KEY = "looper.pool.quotaDisplayMode";
+const STALE_QUOTA_MS = 60_000;
 
-function formatWindowName(window: ProviderPoolWindow): string {
-  return window.window_name
-    .replace(/^agy_/, "")
-    .replace(/^claude_/, "")
-    .replaceAll("_", " ");
+export type PoolQuotaDisplayMode = "remaining" | "used";
+
+function readQuotaDisplayMode(): PoolQuotaDisplayMode {
+  try {
+    const raw = window.localStorage.getItem(QUOTA_DISPLAY_STORAGE_KEY);
+    if (raw === "used" || raw === "remaining") return raw;
+  } catch {
+    // Fall back to default when storage is unavailable.
+  }
+  return "remaining";
 }
 
-function PoolQuotaBar({ window }: { window: ProviderPoolWindow }) {
-  const pct = window.utilization === null ? null : Math.max(0, Math.min(100, Math.round(window.utilization * 100)));
+function persistQuotaDisplayMode(mode: PoolQuotaDisplayMode): void {
+  try {
+    window.localStorage.setItem(QUOTA_DISPLAY_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
+const formatTime = (value: string | null) => (value ? new Date(value).toLocaleString() : "—");
+
+function formatResetCountdown(resetsAt: string | null, nowMs: number): string | null {
+  if (!resetsAt) return null;
+  const targetMs = Date.parse(resetsAt);
+  if (!Number.isFinite(targetMs)) return `resets ${formatTime(resetsAt)}`;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return `已到重置时间 (${formatTime(resetsAt)})`;
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m 后重置 (${formatTime(resetsAt)})`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return `${totalHours}h${remMinutes > 0 ? `${remMinutes}m` : ""} 后重置 (${formatTime(resetsAt)})`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return `${days}d${remHours > 0 ? `${remHours}h` : ""} 后重置 (${formatTime(resetsAt)})`;
+}
+
+const KNOWN_WINDOW_LABELS: Record<string, string> = {
+  agy_gemini_models_5h: "Gemini Models · 5h",
+  agy_gemini_models_weekly: "Gemini Models · Weekly",
+  agy_claude_and_gpt_models_5h: "Claude & GPT Models · 5h",
+  agy_claude_and_gpt_models_weekly: "Claude & GPT Models · Weekly",
+  claude_5h: "Claude · 5h",
+  claude_weekly: "Claude · Weekly",
+};
+
+const ACRONYM_TOKENS: Record<string, string> = {
+  gpt: "GPT",
+  ai: "AI",
+  api: "API",
+  "3p": "3P",
+  "5h": "5h",
+};
+
+export function formatWindowName(window: ProviderPoolWindow): string {
+  const key = window.window_name.trim().toLowerCase();
+  if (KNOWN_WINDOW_LABELS[key]) return KNOWN_WINDOW_LABELS[key];
+  // Strip at most ONE leading runtime prefix so `agy_claude_and_gpt_models_5h`
+  // never loses its `claude` segment.
+  const stripped = window.window_name.replace(/^(?:agy|claude|codex|grok)_/i, "");
+  const parts = stripped.split("_").filter(Boolean);
+  const tail = parts[parts.length - 1]?.toLowerCase();
+  const hasWindowSuffix = tail === "5h" || tail === "weekly";
+  const bodyParts = hasWindowSuffix ? parts.slice(0, -1) : parts;
+  const formatToken = (tok: string) => {
+    const lower = tok.toLowerCase();
+    if (ACRONYM_TOKENS[lower]) return ACRONYM_TOKENS[lower];
+    if (lower === "and") return "&";
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  };
+  const body = bodyParts.map(formatToken).join(" ");
+  if (hasWindowSuffix) {
+    const suffix = tail === "5h" ? "5h" : "Weekly";
+    return body ? `${body} · ${suffix}` : suffix;
+  }
+  return body || window.window_name;
+}
+
+export function sortPoolWindows(windows: readonly ProviderPoolWindow[]): ProviderPoolWindow[] {
+  const groupRank = (win: ProviderPoolWindow): number => {
+    const g = (win.quota_group || "").toLowerCase();
+    const n = win.window_name.toLowerCase();
+    if (g === "gemini" || n.startsWith("agy_gemini")) return 0;
+    if (g === "all" || g === "") return 1;
+    if (g === "3p" || n.includes("claude") || n.includes("gpt")) return 2;
+    return 3;
+  };
+  return [...windows].sort((a, b) => {
+    const ga = groupRank(a);
+    const gb = groupRank(b);
+    if (ga !== gb) return ga - gb;
+    const ma = a.window_minutes ?? Number.MAX_SAFE_INTEGER;
+    const mb = b.window_minutes ?? Number.MAX_SAFE_INTEGER;
+    if (ma !== mb) return ma - mb;
+    return a.window_name.localeCompare(b.window_name);
+  });
+}
+
+function accountNeedsQuotaRefresh(account: ProviderPoolAccount, nowMs: number): boolean {
+  if (account.status !== "active") return false;
+  if (!account.last_quota_polled_at) return true;
+  const polledMs = Date.parse(account.last_quota_polled_at);
+  if (!Number.isFinite(polledMs) || nowMs - polledMs > STALE_QUOTA_MS) return true;
+  if (account.last_used_at) {
+    const usedMs = Date.parse(account.last_used_at);
+    if (Number.isFinite(usedMs) && usedMs > polledMs) return true;
+  }
+  return account.windows.some((win) => {
+    if (!win.resets_at) return false;
+    const resetMs = Date.parse(win.resets_at);
+    return Number.isFinite(resetMs) && resetMs <= nowMs;
+  });
+}
+
+function PoolQuotaBar({
+  window,
+  displayMode,
+}: {
+  window: ProviderPoolWindow;
+  displayMode: PoolQuotaDisplayMode;
+}) {
+  const usedPct = window.utilization === null ? null : Math.max(0, Math.min(100, Math.round(window.utilization * 100)));
+  const remainingPct = usedPct === null ? null : 100 - usedPct;
+  const barPct = displayMode === "remaining" ? remainingPct : usedPct;
   const barTone =
-    window.status === "rejected" || (pct !== null && pct >= 100)
+    window.status === "rejected" || (usedPct !== null && usedPct >= 100)
       ? "bg-destructive"
-      : window.status === "warning" || (pct !== null && pct >= 90)
+      : window.status === "warning" || (usedPct !== null && usedPct >= 90)
         ? "bg-warning"
         : "bg-primary";
+  const label = formatWindowName(window);
+  const resetText = formatResetCountdown(window.resets_at, Date.now());
+  const pctSummary =
+    usedPct === null || remainingPct === null
+      ? "Unknown"
+      : displayMode === "remaining"
+        ? `剩余 ${remainingPct}% (${usedPct}% used)`
+        : `${usedPct}% used (剩余 ${remainingPct}%)`;
+  const trailingMeta = resetText
+    ? ` · ${resetText}`
+    : usedPct === 0
+      ? " · 未使用"
+      : "";
 
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="font-medium capitalize">{formatWindowName(window)}</span>
+        <span className="font-medium">{label}</span>
         <span className="tabular-nums text-muted-foreground">
-          {pct === null ? "Unknown" : `${pct}% used`}
-          {window.resets_at ? ` · resets ${formatTime(window.resets_at)}` : ""}
+          {pctSummary}
+          {trailingMeta}
         </span>
       </div>
       <div
         role="progressbar"
-        aria-label={formatWindowName(window)}
-        aria-valuenow={pct ?? 0}
+        aria-label={label}
+        aria-valuenow={barPct ?? 0}
         aria-valuemin={0}
         aria-valuemax={100}
         className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
       >
-        <div className={`h-full transition-all duration-200 ${barTone}`} style={{ width: `${pct ?? 0}%` }} />
+        <div className={`h-full transition-all duration-200 ${barTone}`} style={{ width: `${barPct ?? 0}%` }} />
       </div>
     </div>
   );
@@ -110,6 +242,7 @@ function PoolAccountRow({
   account,
   busy,
   highlighted = false,
+  quotaDisplayMode,
   onPoll,
   onTogglePause,
   onSavePriority,
@@ -119,6 +252,7 @@ function PoolAccountRow({
   account: ProviderPoolAccount;
   busy: boolean;
   highlighted?: boolean;
+  quotaDisplayMode: PoolQuotaDisplayMode;
   onPoll: () => void;
   onTogglePause: () => void;
   onSavePriority: (priority: number) => void;
@@ -223,8 +357,8 @@ function PoolAccountRow({
 
       {account.windows.length > 0 ? (
         <div className="grid gap-2 sm:grid-cols-2">
-          {account.windows.map((win) => (
-            <PoolQuotaBar key={win.window_name} window={win} />
+          {sortPoolWindows(account.windows).map((win) => (
+            <PoolQuotaBar key={win.window_name} window={win} displayMode={quotaDisplayMode} />
           ))}
         </div>
       ) : (
@@ -271,7 +405,14 @@ export function ProviderLoginPool({
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [profileBindings, setProfileBindings] = useState<Record<string, string>>({});
+  const [quotaDisplayMode, setQuotaDisplayMode] = useState<PoolQuotaDisplayMode>(readQuotaDisplayMode);
+  const autoPolledProviderRef = useRef<string | null>(null);
   const reloadRef = useRef<(signal?: AbortSignal) => Promise<void>>(async () => {});
+
+  const handleQuotaDisplayMode = (mode: PoolQuotaDisplayMode) => {
+    setQuotaDisplayMode(mode);
+    persistQuotaDisplayMode(mode);
+  };
 
   const isAgy =
     runtimeType === "agy" ||
@@ -310,11 +451,27 @@ export function ProviderLoginPool({
     if (bindingsRes.status === "fulfilled" && bindingsRes.value && typeof bindingsRes.value === "object") {
       setProfileBindings(bindingsRes.value);
     }
+    if (
+      autoPolledProviderRef.current !== providerId &&
+      rows.some((acct) => accountNeedsQuotaRefresh(acct, Date.now()))
+    ) {
+      autoPolledProviderRef.current = providerId;
+      void pollPoolUsage({ provider_id: providerId })
+        .then((refreshed) => {
+          if (!signal?.aborted && Array.isArray(refreshed) && refreshed.length > 0) {
+            setAccounts(refreshed);
+          }
+        })
+        .catch(() => {
+          // Background refresh is best-effort; cached windows remain visible.
+        });
+    }
   };
   reloadRef.current = reload;
 
   useEffect(() => {
     const controller = new AbortController();
+    autoPolledProviderRef.current = null;
     setOauthJob(null);
     setAuthCode("");
     setHighlightedAccountId(null);
@@ -592,6 +749,38 @@ export function ProviderLoginPool({
             <Plus className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
             Add credential
           </Button>
+          <div
+            role="group"
+            aria-label="Quota display mode"
+            className="inline-flex items-center rounded-md border border-border bg-background/70 p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              aria-pressed={quotaDisplayMode === "remaining"}
+              onClick={() => handleQuotaDisplayMode("remaining")}
+              className={cn(
+                "rounded px-2 py-0.5 transition-colors",
+                quotaDisplayMode === "remaining"
+                  ? "bg-primary/15 font-medium text-primary"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              显示剩余
+            </button>
+            <button
+              type="button"
+              aria-pressed={quotaDisplayMode === "used"}
+              onClick={() => handleQuotaDisplayMode("used")}
+              className={cn(
+                "rounded px-2 py-0.5 transition-colors",
+                quotaDisplayMode === "used"
+                  ? "bg-primary/15 font-medium text-primary"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              显示已用
+            </button>
+          </div>
           <Button type="button" size="sm" variant="ghost" disabled={busy || !accounts?.length} onClick={handlePollAll}>
             <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
             Refresh all
@@ -767,6 +956,7 @@ export function ProviderLoginPool({
               account={account}
               busy={busy}
               highlighted={highlightedAccountId === account.account_id}
+              quotaDisplayMode={quotaDisplayMode}
               onPoll={() =>
                 void runAction(async () => {
                   await pollPoolUsage({ account_id: account.account_id });
