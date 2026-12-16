@@ -134,6 +134,8 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "brainstorm.synthesize",
     "brainstorm.export_erd",
     "brainstorm.convert_task",
+    "prompt_diet.apply",
+    "prompt_diet.rollback",
 })
 
 # Strictly private LAN / CGNAT / ULA / link-local ranges allowed only when the operator
