@@ -36,6 +36,7 @@ from . import (
     session_visibility,
     trust_graduation,
 )
+from .agent_settings import resolve as resolve_agent_settings
 from .managers_api import DEFAULT_MANAGER_ID
 from .profile_registry import AgentProfile, ResolvedAgentProfile
 from .system_prompt import is_recommended
@@ -113,7 +114,7 @@ async def _resolve_profile_summary(profile_override_id: str | None) -> dict[str,
     try:
         raw_layers = await agent_setting_layers.list_layers(None)
         layers = agent_settings.index_layers(raw_layers, None)
-        resolved = agent_settings.resolve("manager", layers, None)
+        resolved = resolve_agent_settings("manager", layers, None)
         if profile_override_id:
             row = await db_profiles.get_profile(profile_override_id)
             if row is not None:
