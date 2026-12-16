@@ -1,0 +1,117 @@
+{
+  "license_sentence": "Claude Code and agy are not included in this image. On first start, the container downloads them from their official sources into a persistent volume; each tool is subject to its own license terms, which the operator running the container accepts. Set LOOPER_INSTALL_CLAUDE_CODE=0 or LOOPER_INSTALL_AGY=0 to skip either download.",
+  "volume": "/var/lib/looper-agent-clis",
+  "clis": [
+    {
+      "name": "codex",
+      "version": "0.174.0",
+      "licence": "Apache-2.0",
+      "licence_source": "https://github.com/openai/codex/tree/rust-v0.174.0",
+      "licence_dir": "codex",
+      "bundled": true,
+      "install": "tar-tree",
+      "binary": "codex",
+      "dest": "/opt/codex",
+      "link_target": "/opt/codex/bin/codex",
+      "require": ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg", "codex-resources/bwrap"],
+      "chmod_if_present": ["bin/codex-exec-server"],
+      "sources": {
+        "amd64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "c354d08714521549f1b7f68de00c1eceab1672ef621f421e803ba056a7a51013"
+        },
+        "arm64": {
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "9f1bb312a958178ac3e08a1cadb39a9f1a7eaa8db49de69108e53c4500a5e90a"
+        }
+      }
+    },
+    {
+      "name": "dsh",
+      "version": "0.2.2-rc.5",
+      "licence": "MIT",
+      "licence_source": "https://www.npmjs.com/package/@deepseek-ai/dsh",
+      "bundled": true,
+      "install": "npm",
+      "package": "@deepseek-ai/dsh",
+      "binary": "dsh",
+      "prefix": "/opt/looper-dsh",
+      "link_target": "/opt/looper-dsh/bin/dsh",
+      "checksum": "none published; recorded on install",
+      "integrity": "sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==",
+      "recorded_sha256": "67da5a3c458f46cd278e0eec6ad0e3a44e99fd13087c6f11a1b362268900a52c",
+      "sources": {
+        "amd64": {
+          "url": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.5.tgz",
+          "sha256": null
+        },
+        "arm64": {
+          "url": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.5.tgz",
+          "sha256": null
+        }
+      }
+    },
+    {
+      "name": "grok",
+      "version": "1.0.104",
+      "licence": "Apache-2.0",
+      "licence_source": "https://github.com/xai-org/grok-build/tree/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8",
+      "licence_dir": "grok",
+      "bundled": true,
+      "install": "file",
+      "binary": "grok",
+      "checksum": "none published; recorded on install",
+      "sources": {
+        "amd64": {
+          "url": "https://x.ai/cli/grok-1.0.104-linux-x86_64",
+          "sha256": null,
+          "recorded_sha256": "04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1"
+        },
+        "arm64": {
+          "url": "https://x.ai/cli/grok-1.0.104-linux-aarch64",
+          "sha256": null,
+          "recorded_sha256": "001c0e0e1cafe59eebc10fee070037efe3df2b96484e50e502671c7f5a88391d"
+        }
+      }
+    },
+    {
+      "name": "claude-code",
+      "version": "2.1.337",
+      "licence": "Proprietary",
+      "bundled": false,
+      "install": "file",
+      "binary": "claude",
+      "env": "LOOPER_INSTALL_CLAUDE_CODE",
+      "sources": {
+        "amd64": {
+          "url": "https://downloads.claude.ai/claude-code-releases/2.1.337/linux-x64/claude",
+          "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"
+        },
+        "arm64": {
+          "url": "https://downloads.claude.ai/claude-code-releases/2.1.337/linux-arm64/claude",
+          "sha256": "1159d8c5981163c3c988f8f543f0314ae2decee19d9c97926bad203ce93fb5ca"
+        }
+      }
+    },
+    {
+      "name": "agy",
+      "version": "1.5.25",
+      "licence": "Proprietary",
+      "bundled": false,
+      "install": "tar-member",
+      "member": "antigravity",
+      "binary": "agy",
+      "env": "LOOPER_INSTALL_AGY",
+      "sources": {
+        "amd64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_linux_x64.tar.gz",
+          "sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210"
+        },
+        "arm64": {
+          "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_linux_arm64.tar.gz",
+          "sha256": "b0b2245872d8d1663d62567ecb8c58138c92597aca8ebaabcdfa30b03bfb9115"
+        }
+      }
+    }
+  ]
+}

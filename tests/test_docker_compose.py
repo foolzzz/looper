@@ -35,10 +35,15 @@ def test_compose_deployment_defaults():
     assert name == "postgres"
     assert len(digest) == 64 and int(digest, 16) > 0
     assert "ports" not in postgres
+    assert looper["environment"]["LOOPER_INSTALL_CLAUDE_CODE"] == "${LOOPER_INSTALL_CLAUDE_CODE:-1}"
+    assert looper["environment"]["LOOPER_INSTALL_AGY"] == "${LOOPER_INSTALL_AGY:-1}"
+    assert looper["healthcheck"]["start_period"] == "300s"
     assert looper["volumes"] == [
         "runtime:/var/lib/looper",
+        "agent-clis:/var/lib/looper-agent-clis",
         "./docker/compose:/opt/looper-compose:ro",
     ]
+    assert "agent-clis" in compose["volumes"]
     assert postgres["volumes"] == [
         "database:/var/lib/postgresql/data",
         "./docker/compose/init-db.sh:/docker-entrypoint-initdb.d/10-looper.sh:ro",

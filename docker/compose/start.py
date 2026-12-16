@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 from urllib.parse import quote
 
@@ -22,7 +23,24 @@ def database_url():
 SERVE_ARGS = ["serve", "--runtime-root", ROOT, "--host", "0.0.0.0", "--port", "8767"]
 
 
+def install_agent_clis():
+    """Install Claude Code and agy when enabled. A failure must not stop Looper.
+
+    ``LOOPER_AGENT_CLI_INSTALLER`` overrides the installer path for tests only.
+    """
+    script = os.environ.get(
+        "LOOPER_AGENT_CLI_INSTALLER",
+        "/usr/local/lib/looper-docker/install_agent_clis.py",
+    )
+    if not os.path.isfile(script):
+        return
+    completed = subprocess.run([sys.executable, script, "--on-start"])
+    if completed.returncode != 0:
+        print("agent-clis: installer failed; starting Looper anyway", file=sys.stderr)
+
+
 def main():
+    install_agent_clis()
     os.environ["LOOPER_DATABASE_URL"] = database_url()
     os.execvp("looper", ["looper", *SERVE_ARGS])
 

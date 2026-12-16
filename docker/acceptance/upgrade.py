@@ -90,6 +90,7 @@ class Stack:
         self.env = os.environ | {
             "LOOPER_SECRETS_DIR": str(directory), "LOOPER_PULL_POLICY": "never",
             "LOOPER_PORT": str(20000 + secrets.randbelow(20000)),
+            "LOOPER_INSTALL_CLAUDE_CODE": "0", "LOOPER_INSTALL_AGY": "0",
         }
         self.project = f"looper-acceptance-{secrets.token_hex(5)}"
         self.base_url = f"http://127.0.0.1:{self.env['LOOPER_PORT']}"

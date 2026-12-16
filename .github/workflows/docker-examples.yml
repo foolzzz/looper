@@ -24,7 +24,7 @@ jobs:
   claude-code-amd64:
     name: Claude Code (linux/amd64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PLATFORM: linux/amd64
     steps: &claude-code-steps
@@ -92,7 +92,9 @@ jobs:
           docker compose up -d --no-build --pull never --wait --wait-timeout 150
           first="$(docker compose ps -q looper)"
           docker inspect "$first" | jq -e --arg project "$PWD" --arg secrets "$LOOPER_SECRETS_DIR" '
-            .[0].Mounts | length == 4 and
+            .[0].Mounts | length == 5 and
+            any(.[]; .Type == "volume" and .Name == "claude-example_agent-clis" and
+              .Destination == "/var/lib/looper-agent-clis") and
             any(.[]; .Type == "volume" and .Name == "claude-example_claude_config" and
               .Destination == "/var/lib/looper-cli/claude" and .RW) and
             any(.[]; .Type == "volume" and .Name == "claude-example_runtime" and .Destination == "/var/lib/looper") and
@@ -131,7 +133,7 @@ jobs:
   claude-code-arm64:
     name: Claude Code (linux/arm64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PLATFORM: linux/arm64
     steps: *claude-code-steps

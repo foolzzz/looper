@@ -15,6 +15,21 @@
 !runners/
 !web/
 
+# Agent CLI manifest, installer, and vendored licence notices.
+!docker
+!docker/**
+
+# Compose secrets, acceptance fixtures, examples, and the bind-mounted helper
+# stay out of the image build context.
+docker/acceptance
+docker/acceptance/**
+docker/compose
+docker/compose/**
+docker/examples
+docker/examples/**
+docker/secrets
+docker/secrets/**
+
 # Re-exclude VCS metadata, secrets, credentials, local state, caches, and build outputs recursively
 **/.git
 **/.env*

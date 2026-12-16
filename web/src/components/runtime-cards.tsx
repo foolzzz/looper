@@ -97,7 +97,11 @@ function RuntimeCard({ type, runtime, launcher }: { type: RuntimeType | undefine
           {runtime?.version ? (
             <span className="font-mono">{runtime.version}</span>
           ) : !runtime?.probe_error ? (
-            <span className="text-muted-foreground">{runtime ? "not checked yet: Re-detect" : "not found"}</span>
+            runtime || !type?.probe_error ? (
+              <span className="text-muted-foreground">{runtime ? "not checked yet: Re-detect" : "not found"}</span>
+            ) : (
+              <span className="text-warning">{type.probe_error}</span>
+            )
           ) : null}
           {runtime?.probe_error && !inProcess ? (
             <span className="text-warning">{runtime.version ? " · " : ""}{runtime.probe_error}</span>
