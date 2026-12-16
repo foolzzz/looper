@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LedgerPage } from "@/pages/ledger";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 import { ledgerPage, ledgerGet, ledgerAdd, ledgerAction, type LedgerItem, type LedgerPageResult } from "@/lib/api-ledger";
 import { useLedger } from "@/lib/use-ledger";
 import { V1Error } from "@/lib/v1";
@@ -41,6 +42,7 @@ async function input(label: string, value: string) {
   });
 }
 beforeEach(() => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
   query = "";
   host = document.createElement("div");
   document.body.append(host);
@@ -54,6 +56,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   vi.resetAllMocks();
 });
 describe("Ledger page", () => {
@@ -74,7 +77,7 @@ describe("Ledger page", () => {
   it("renders off loading empty filtered-empty error and forbidden honestly", async () => {
     vi.mocked(useLedger).mockReturnValue({ ...state, enabled: false });
     await render();
-    expect(host.textContent).toContain("Settings → Chat");
+    expect(host.textContent).toContain("设置 → 对话");
     expect(ledgerPage).not.toHaveBeenCalled();
     vi.mocked(useLedger).mockReturnValue({ ...state, enabled: null });
     await render();
@@ -260,5 +263,35 @@ describe("Ledger page", () => {
     await input("到期", "2026-12-01");
     await press("保存");
     expect(ledgerAction).toHaveBeenLastCalledWith({ item: "L-0001", action: "amend", fields: { due: "2026-12-01" } });
+  });
+  it("renders complete English UI without leftover Chinese in en locale and pure Chinese in zh locale", async () => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    const englishItem = item({ title: "Review release notes", detail: "Check every section", added_via: "dashboard" });
+    vi.mocked(ledgerPage).mockImplementation(async (args = {}) => (args.section === "attention" ? page([englishItem]) : page()));
+    vi.mocked(ledgerGet).mockResolvedValue({
+      item: englishItem,
+      events: [{
+        id: 1, action: "add", actor_kind: "user", actor_id: null, relayed_by: null, via: "dashboard",
+        session_label: null, quote: null, note: "Initial entry", changes: null, created_at: "2026-11-23T10:00:00Z",
+      }],
+    });
+    await render("item=L-0001");
+    expect(host.textContent).toContain("Ledger");
+    expect(host.textContent).toContain("New item");
+    expect(host.textContent).toContain("Needs your call");
+    expect(host.textContent).toContain("In progress");
+    expect(host.textContent).toContain("Recent decisions");
+    expect(host.textContent).toContain("Event timeline");
+    expect(host.textContent).toContain("Complete");
+    expect(host.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+
+    await act(async () => { applyLocale("zh"); });
+    expect(host.textContent).toContain("账本");
+    expect(host.textContent).toContain("新增事项");
+    expect(host.textContent).toContain("要你拍板");
+    expect(host.textContent).toContain("事件时间线");
+    expect(host.textContent).not.toContain("Settings →");
+    expect(host.textContent).not.toContain("Needs your call");
+    expect(host.textContent).not.toContain("Event timeline");
   });
 });

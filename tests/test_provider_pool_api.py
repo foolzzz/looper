@@ -25,6 +25,7 @@ def test_provider_pool_operations_registered_and_mobile_read_only_guarded():
         "provider_pool.clear_cooldown",
         "provider_pool.oauth_start",
         "provider_pool.oauth_poll",
+        "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account",
         "provider_pool.get_session_account",
         "provider_pool.bind_profile_account",
@@ -132,3 +133,41 @@ def test_provider_login_pool_migration_and_api_round_trip(tmp_path: Path, monkey
             await connection.close_pool()
 
     asyncio.run(scenario())
+
+
+def test_pool_cli_with_db_loads_ops_config_with_flags(tmp_path: Path, monkeypatch):
+    import argparse
+    from types import SimpleNamespace
+    from looper import ops_config
+    from looper.agents import pool_cli
+    from looper.db import connection
+
+    seen: dict[str, object] = {}
+
+    def fake_load(flags, **kwargs):
+        assert isinstance(flags, ops_config.Flags)
+        seen["flags"] = flags
+        return SimpleNamespace(database_url="postgresql://example.invalid/looper")
+
+    async def fake_init_pool(dsn: str):
+        seen["dsn"] = dsn
+
+    async def fake_close_pool():
+        seen["closed"] = True
+
+    monkeypatch.setattr(ops_config, "load", fake_load)
+    monkeypatch.setattr(connection, "init_pool", fake_init_pool)
+    monkeypatch.setattr(connection, "close_pool", fake_close_pool)
+
+    async def body(root: Path):
+        seen["root"] = root
+        return 0
+
+    args = argparse.Namespace(runtime_root=str(tmp_path), config=str(tmp_path / "ops" / "server.toml"))
+    rc = asyncio.run(pool_cli._with_db(args, body))
+    assert rc == 0
+    assert seen["flags"].runtime_root == str(tmp_path.resolve())
+    assert seen["flags"].config == str(tmp_path / "ops" / "server.toml")
+    assert seen["dsn"] == "postgresql://example.invalid/looper"
+    assert seen["closed"] is True
+    assert seen["root"] == tmp_path.resolve()

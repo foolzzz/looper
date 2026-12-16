@@ -126,8 +126,120 @@ describe("ProviderLoginPool", () => {
 
     expect(calls.some((c) => c.path === "/api/v1/provider_pool/import_host")).toBe(true);
     expect(container.textContent).toContain("Backup Agy");
-    expect(container.textContent).toContain("保存当前本机登录快照");
+    expect(container.textContent).toContain("浏览器登录新账号 (隔离，不影响当前登录)");
+    expect(container.textContent).toContain("授权码登录 (远端无浏览器)");
+    expect(container.textContent).toContain("导入本机当前 AGY 登录");
     expect(container.textContent).toContain("进程级隔离热切换");
+  });
+
+  it("supports AGY code-mode login with oauth_submit_code and highlights the newly imported account", async () => {
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    let accounts: Record<string, unknown>[] = [];
+
+    mockV1((path, body) => {
+      calls.push({ path, body });
+      if (path === "/api/v1/provider_pool/list") return { accounts };
+      if (path === "/api/v1/provider_pool/oauth_start") {
+        return {
+          job_id: "oauth_code99",
+          provider_id: "prov-agy-login",
+          runtime_type: "agy",
+          state: "awaiting_auth",
+          auth_url: "https://accounts.google.com/o/oauth2/v2/auth?state=code99",
+          message: "请打开下方授权链接完成登录，并将授权码粘贴到下方提交",
+          needs_code: true,
+        };
+      }
+      if (path === "/api/v1/provider_pool/oauth_submit_code") {
+        accounts = [
+          {
+            account_id: "acct_333333333333",
+            provider_id: "prov-agy-login",
+            runtime_type: "agy",
+            label: "remote@example.com",
+            email_hint: "remote@example.com",
+            auth_slot: "unified",
+            status: "active",
+            priority: 100,
+            last_used_at: null,
+            last_quota_polled_at: null,
+            last_error: "",
+            created_at: null,
+            cooldowns: [],
+            windows: [],
+          },
+        ];
+        return {
+          job_id: "oauth_code99",
+          state: "completed",
+          auth_url: "https://accounts.google.com/o/oauth2/v2/auth?state=code99",
+          account_id: "acct_333333333333",
+          message: "已成功导入账号「remote@example.com」",
+          error: null,
+          needs_code: true,
+        };
+      }
+      if (path === "/api/v1/profiles/list") return { profiles: [] };
+      if (path === "/api/v1/provider_pool/profile_bindings") return { bindings: {} };
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <ProviderLoginPool providerId="prov-agy-login" providerName="agy-login" runtimeType="agy" />,
+      );
+    });
+    await flush();
+
+    const codeLoginBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("授权码登录 (远端无浏览器)"),
+    );
+    expect(codeLoginBtn).toBeTruthy();
+
+    await act(async () => {
+      codeLoginBtn!.click();
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.path === "/api/v1/provider_pool/oauth_start" &&
+          c.body.provider_id === "prov-agy-login" &&
+          c.body.mode === "code",
+      ),
+    ).toBe(true);
+
+    const codeInput = container.querySelector<HTMLInputElement>('input[aria-label="粘贴 OAuth 授权码"]');
+    expect(codeInput).not.toBeNull();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      nativeSetter?.call(codeInput, "4/0A-sample-code");
+      codeInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+
+    const submitBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("提交授权码"),
+    );
+    expect(submitBtn).toBeTruthy();
+    await act(async () => {
+      submitBtn!.click();
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.path === "/api/v1/provider_pool/oauth_submit_code" &&
+          c.body.job_id === "oauth_code99" &&
+          c.body.code === "4/0A-sample-code",
+      ),
+    ).toBe(true);
+    expect(container.textContent).toContain("remote@example.com");
+    const highlightedRow = container.querySelector('li[data-highlighted="true"]');
+    expect(highlightedRow).not.toBeNull();
+    expect(highlightedRow!.textContent).toContain("remote@example.com");
   });
 
   it("renders Agent Profile default account binding section and calls bind_profile_account", async () => {

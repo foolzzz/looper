@@ -276,7 +276,9 @@ import json, os, pathlib, sys, time
 home = pathlib.Path(os.environ["HOME"])
 env_info = {{
     "HOME": os.environ.get("HOME"),
+    "USERPROFILE": os.environ.get("USERPROFILE"),
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+    "AGY_CLI_DISABLE_AUTO_UPDATE": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
     "argv": sys.argv[1:],
 }}
 pathlib.Path({str(env_dump)!r}).write_text(json.dumps(env_info), encoding="utf-8")
@@ -318,9 +320,13 @@ token_payload = {{
         stored_accounts[row["account_id"]] = row
         return row
 
+    async def fake_list_accounts(provider_id: str | None = None):
+        return list(stored_accounts.values())
+
     monkeypatch.setattr(db_registry, "get_provider", fake_get_provider)
     monkeypatch.setattr(db_pool, "find_by_subject", fake_find_by_subject)
     monkeypatch.setattr(db_pool, "insert_account", fake_insert_account)
+    monkeypatch.setattr(db_pool, "list_accounts", fake_list_accounts)
 
     async def scenario():
         started = await account_pool.start_oauth_login(
@@ -334,6 +340,7 @@ token_payload = {{
         job_id = started["job_id"]
         assert started["provider_id"] == "prov-agy-login"
         assert started["runtime_type"] == "agy"
+        assert started["needs_code"] is False
         assert started["state"] in ("pending", "awaiting_auth", "completed")
 
         # Wait for background job to complete via poll_oauth_login
@@ -347,13 +354,16 @@ token_payload = {{
         assert latest["state"] == "completed", latest
         assert latest["auth_url"] == "https://auth.example.com/oauth/authorize?state=abc123"
         assert latest["account_id"] is not None
+        assert latest["needs_code"] is False
         assert latest["error"] is None
 
-        # Verify isolated env never pointed at real HOME and forced file storage
+        # Verify browser mode (default) runs `agy login` without `--no-browser` in isolated HOME
         dumped = json.loads(env_dump.read_text(encoding="utf-8"))
         assert dumped["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+        assert dumped["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
         assert dumped["HOME"] != str(Path.home())
-        assert "--no-browser" in dumped["argv"]
+        assert dumped["USERPROFILE"] == dumped["HOME"]
+        assert dumped["argv"] == ["login"]
         # Temp dir was wiped after completion
         assert not Path(dumped["HOME"]).exists()
 
@@ -364,6 +374,223 @@ token_payload = {{
         assert token_file.is_file()
         assert (token_file.stat().st_mode & 0o777) == 0o600
         assert "ya29.isolated-access" not in json.dumps(latest)
+
+    asyncio.run(scenario())
+
+
+def test_background_isolated_oauth_code_mode_writes_stdin_and_extracts_jwt_email(tmp_path: Path, monkeypatch):
+    import base64
+
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": "google-sub-code-99", "email": "remote-dev@example.com", "name": "Remote Dev"}).encode()
+    ).decode().rstrip("=")
+    fake_id_token = f"{header}.{payload}.sig"
+
+    fake_cli = tmp_path / "fake-agy-code-cli"
+    stdin_dump = tmp_path / "stdin_dump.json"
+    fake_cli.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ["HOME"])
+print("Visit this URL: https://accounts.google.com/o/oauth2/v2/auth?state=code-mode", flush=True)
+code = sys.stdin.readline()
+if not code:
+    sys.exit(9)
+pathlib.Path({str(stdin_dump)!r}).write_text(
+    json.dumps({{"argv": sys.argv[1:], "code": code.strip()}}),
+    encoding="utf-8",
+)
+cli_dir = home / ".gemini" / "antigravity-cli"
+cli_dir.mkdir(parents=True, exist_ok=True)
+(cli_dir / "antigravity-oauth-token-unified-session").write_bytes(b"")
+token_payload = {{
+    "auth_method": "consumer",
+    "unified": True,
+    "id_token": {fake_id_token!r},
+    "token": {{
+        "access_token": "ya29.code-mode-access",
+        "refresh_token": "1//code-mode-refresh",
+        "expiry": "2026-12-28T00:00:00Z",
+    }},
+}}
+(cli_dir / "antigravity-oauth-token-unified").write_text(json.dumps(token_payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    stored_accounts: dict[str, dict[str, Any]] = {}
+
+    async def fake_get_provider(provider_id: str):
+        return {"id": provider_id, "auth": "oauth", "oauth_runtime_type": "agy"}
+
+    async def fake_find_by_subject(provider_id: str, subject_hash: str):
+        return None
+
+    async def fake_insert_account(**kwargs):
+        row = {**kwargs, "last_used_at": None, "last_quota_polled_at": None, "last_error": "", "created_at": None}
+        stored_accounts[row["account_id"]] = row
+        return row
+
+    async def fake_list_accounts(provider_id: str | None = None):
+        return list(stored_accounts.values())
+
+    monkeypatch.setattr(db_registry, "get_provider", fake_get_provider)
+    monkeypatch.setattr(db_pool, "find_by_subject", fake_find_by_subject)
+    monkeypatch.setattr(db_pool, "insert_account", fake_insert_account)
+    monkeypatch.setattr(db_pool, "list_accounts", fake_list_accounts)
+
+    submit_op = api_v1.find("POST", "/api/v1/provider_pool/oauth_submit_code")
+    assert submit_op is not None
+    assert submit_op.operation_id == "provider_pool.oauth_submit_code"
+    assert submit_op.operator_only is True
+    assert submit_op.credential_write is True
+    assert submit_op.risk == "write"
+    assert submit_op.level is ActionLevel.INSIDE
+    assert mobile_auth.is_read_only_allowed(submit_op) is False
+
+    async def scenario():
+        started = await account_pool.start_oauth_login(
+            "prov-agy-login",
+            mode="code",
+            runtime_root=runtime_root,
+            executable=str(fake_cli),
+            timeout_seconds=10.0,
+        )
+        job_id = started["job_id"]
+        assert started["needs_code"] is True
+
+        # Wait until auth_url is captured and process is blocked waiting on stdin
+        polled = account_pool.poll_oauth_login(job_id)
+        for _ in range(40):
+            if polled["auth_url"]:
+                break
+            await asyncio.sleep(0.05)
+            polled = account_pool.poll_oauth_login(job_id)
+        assert polled["state"] == "awaiting_auth"
+        assert polled["needs_code"] is True
+        assert polled["auth_url"] == "https://accounts.google.com/o/oauth2/v2/auth?state=code-mode"
+
+        # Submit authorization code via API domain handler
+        submitted = await pool_domain.run(
+            SimpleNamespace(_runtime_root=runtime_root),
+            submit_op,
+            {"job_id": job_id, "code": "  4/0A-remote-auth-code  "},
+            None,
+            {},
+        )
+        assert submitted["job_id"] == job_id
+
+        latest = submitted
+        for _ in range(60):
+            if latest["state"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+            latest = account_pool.poll_oauth_login(job_id)
+
+        assert latest["state"] == "completed", latest
+        assert latest["account_id"] is not None
+        assert latest["error"] is None
+
+        dumped = json.loads(stdin_dump.read_text(encoding="utf-8"))
+        assert dumped["argv"] == ["login", "--no-browser"]
+        assert dumped["code"] == "4/0A-remote-auth-code"
+
+        # Auto-labeled from JWT id_token email because no explicit label was passed
+        acct = stored_accounts[latest["account_id"]]
+        assert acct["email_hint"] == "remote-dev@example.com"
+        assert acct["label"] == "remote-dev@example.com"
+
+        # Submitting again to a completed job raises INVALID
+        with pytest.raises(OpError) as completed_exc:
+            await pool_domain.run(
+                SimpleNamespace(_runtime_root=runtime_root),
+                submit_op,
+                {"job_id": job_id, "code": "duplicate-code"},
+                None,
+                {},
+            )
+        assert completed_exc.value.code is ErrorCode.INVALID
+
+        # Submitting to an unknown job returns NOT_FOUND
+        with pytest.raises(OpError) as missing_exc:
+            await pool_domain.run(
+                SimpleNamespace(_runtime_root=runtime_root),
+                submit_op,
+                {"job_id": "oauth_doesnotexist", "code": "abc"},
+                None,
+                {},
+            )
+        assert missing_exc.value.code is ErrorCode.NOT_FOUND
+
+    asyncio.run(scenario())
+
+
+def test_agy_credential_jwt_name_fallback_and_auto_numbered_label(tmp_path: Path, monkeypatch):
+    import base64
+
+    def _jwt(claims: dict[str, Any]) -> str:
+        hdr = base64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).decode().rstrip("=")
+        bdy = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"{hdr}.{bdy}.sig"
+
+    stored: list[dict[str, Any]] = []
+
+    async def fake_get_provider(provider_id: str):
+        return {"id": provider_id, "auth": "oauth", "oauth_runtime_type": "agy"}
+
+    async def fake_find_by_subject(provider_id: str, subject_hash: str):
+        return next((r for r in stored if r["subject_hash"] == subject_hash), None)
+
+    async def fake_insert_account(**kwargs):
+        row = {**kwargs, "last_used_at": None, "last_quota_polled_at": None, "last_error": "", "created_at": None}
+        stored.append(row)
+        return row
+
+    async def fake_list_accounts(provider_id: str | None = None):
+        return list(stored)
+
+    monkeypatch.setattr(db_registry, "get_provider", fake_get_provider)
+    monkeypatch.setattr(db_pool, "find_by_subject", fake_find_by_subject)
+    monkeypatch.setattr(db_pool, "insert_account", fake_insert_account)
+    monkeypatch.setattr(db_pool, "list_accounts", fake_list_accounts)
+
+    async def scenario():
+        # 1. No email and no name -> auto-numbered AGY Account #1
+        cred1 = json.dumps({
+            "auth_method": "consumer",
+            "unified": True,
+            "token": {"access_token": "ya29.anon-1", "refresh_token": "1//anon-1"},
+        })
+        row1 = await account_pool.import_raw_credential("prov-agy-login", cred1, label="", runtime_root=tmp_path)
+        assert row1["email_hint"] == ""
+        assert row1["label"] == "AGY Account #1"
+
+        # 2. JWT id_token with name only (in token.extra.id_token) -> uses name
+        cred2 = json.dumps({
+            "auth_method": "consumer",
+            "unified": True,
+            "token": {
+                "access_token": "ya29.named-2",
+                "refresh_token": "1//named-2",
+                "extra": {"id_token": _jwt({"sub": "sub-named-2", "name": "Alice Workspace"})},
+            },
+        })
+        row2 = await account_pool.import_raw_credential("prov-agy-login", cred2, label="", runtime_root=tmp_path)
+        assert row2["email_hint"] == "Alice Workspace"
+        assert row2["label"] == "Alice Workspace"
+
+        # 3. Another anonymous account -> auto-numbered AGY Account #3 (since 2 accounts already exist)
+        cred3 = json.dumps({
+            "auth_method": "consumer",
+            "unified": True,
+            "token": {"access_token": "ya29.anon-3", "refresh_token": "1//anon-3"},
+        })
+        row3 = await account_pool.import_raw_credential("prov-agy-login", cred3, label="", runtime_root=tmp_path)
+        assert row3["label"] == "AGY Account #3"
 
     asyncio.run(scenario())
 

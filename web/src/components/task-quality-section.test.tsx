@@ -61,6 +61,7 @@ describe("the dashboard's 任务质量 group", () => {
   let root: Root;
   beforeEach(() => {
     vi.resetAllMocks();
+    window.localStorage.setItem("looper.locale", "zh");
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { enabled: false, last_checked: null, rules: [] } })));
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     vi.mocked(fetchTaskMetrics).mockResolvedValue(metrics());
@@ -73,6 +74,7 @@ describe("the dashboard's 任务质量 group", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.removeItem("looper.locale");
     vi.unstubAllGlobals();
   });
   const show = async () => { await act(async () => root.render(<TaskQualitySection />)); };
@@ -172,6 +174,18 @@ describe("the dashboard's 任务质量 group", () => {
     expect(text()).toContain("记录始于");
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("3 个 Worker 运行没有记下尝试");
   });
+
+  it("renders English task quality labels when locale is en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    await show();
+    expect(container.querySelector('section[aria-label="Task quality"]')).toBeTruthy();
+    expect(text()).toContain("Last 7 days vs. previous 28 days");
+    expect(text()).toContain("Task success rate");
+    expect(text()).toContain("Insufficient sample (n=12)");
+    expect(text()).toContain("Provider $0.7500");
+    expect(text()).toContain("Equivalent unknown (4)");
+    expect(text()).not.toMatch(/[\u4e00-\u9fff]/);
+  });
 });
 
 describe("number words", () => {
@@ -180,6 +194,7 @@ describe("number words", () => {
     expect(durationText(45_000)).toBe("45 s");
     expect(durationText(3_900_000)).toBe("1 h 5 min");
     expect(meanCostText(mean(null))).toBe("–");
-    expect(meanCostText(mean(null, 2))).toBe("未知（2 个）");
+    expect(meanCostText(mean(null, 2), "zh")).toBe("未知（2 个）");
+    expect(meanCostText(mean(null, 2), "en")).toBe("unknown (2)");
   });
 });

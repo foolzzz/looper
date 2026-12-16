@@ -73,6 +73,7 @@ describe("WorkAccountSwitcher", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -168,7 +169,7 @@ describe("WorkAccountSwitcher", () => {
     await flush();
     expect(pinMock).toHaveBeenLastCalledWith("manager:op-42", null);
 
-    // Reopen and click "保存当前本机登录快照"
+    // Reopen and click "+ 导入本机登录"
     fetchMock.mockResolvedValue([
       ...SAMPLE_ACCOUNTS,
       {
@@ -184,7 +185,7 @@ describe("WorkAccountSwitcher", () => {
     await flush();
 
     const snapBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((el) =>
-      el.textContent?.includes("保存当前本机登录快照"),
+      el.textContent?.includes("+ 导入本机登录"),
     );
     expect(snapBtn).toBeDefined();
     await act(async () => {
@@ -193,6 +194,105 @@ describe("WorkAccountSwitcher", () => {
     await flush();
 
     expect(importMock).toHaveBeenCalledWith("prov-agy-login");
-    expect(container.textContent).toContain("已保存本机登录快照「本机快照 C」");
+    expect(container.textContent).toContain("已导入本机登录「本机快照 C」");
+  });
+
+  it("starts isolated browser OAuth login from dropdown, refreshes list on completion, and switches immediately", async () => {
+    vi.useFakeTimers();
+    const newAccount: api.ProviderPoolAccount = {
+      ...SAMPLE_ACCOUNTS[0],
+      account_id: "acct_dddddddddddd",
+      label: "gamma@example.com",
+      email_hint: "gamma@example.com",
+      priority: 100,
+    };
+    const fetchMock = vi
+      .spyOn(api, "fetchProviderPoolAccounts")
+      .mockResolvedValueOnce(SAMPLE_ACCOUNTS)
+      .mockResolvedValueOnce([...SAMPLE_ACCOUNTS, newAccount]);
+    vi.spyOn(api, "getSessionPoolAccount").mockResolvedValue({
+      session_key: "manager:op-77",
+      account_id: null,
+    });
+    const startMock = vi.spyOn(api, "startPoolOAuthLogin").mockResolvedValue({
+      job_id: "oauth_quick1",
+      provider_id: "prov-agy-login",
+      runtime_type: "agy",
+      state: "awaiting_auth",
+      auth_url: "https://accounts.google.com/o/oauth2/v2/auth?state=quick1",
+      message: "已在浏览器发起隔离登录（也可点击下方链接完成授权）",
+      needs_code: false,
+    });
+    const pollMock = vi.spyOn(api, "pollPoolOAuthLogin").mockResolvedValue({
+      job_id: "oauth_quick1",
+      state: "completed",
+      auth_url: "https://accounts.google.com/o/oauth2/v2/auth?state=quick1",
+      account_id: "acct_dddddddddddd",
+      message: "已成功导入账号「gamma@example.com」",
+      error: null,
+      needs_code: false,
+    });
+    const pinMock = vi.spyOn(api, "pinSessionPoolAccount").mockResolvedValue({
+      session_key: "manager:op-77",
+      account_id: "acct_dddddddddddd",
+    });
+
+    await act(async () => {
+      root.render(
+        <WorkAccountSwitcher
+          sessionKey="manager:op-77"
+          providerId="prov-agy-login"
+          runtimeType="agy"
+        />,
+      );
+    });
+    await flush();
+
+    // Open dropdown and click "+ 登录新账号"
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="切换当前会话 OAuth 账号"]')!.click();
+    });
+    await flush();
+
+    const loginBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((el) =>
+      el.textContent?.includes("+ 登录新账号"),
+    );
+    expect(loginBtn).toBeDefined();
+
+    await act(async () => {
+      loginBtn!.click();
+    });
+    await flush();
+
+    expect(startMock).toHaveBeenCalledWith("prov-agy-login", { mode: "browser" });
+    const link = container.querySelector<HTMLAnchorElement>(
+      'a[href="https://accounts.google.com/o/oauth2/v2/auth?state=quick1"]',
+    );
+    expect(link).not.toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1300);
+    });
+    await flush();
+
+    expect(pollMock).toHaveBeenCalledWith("oauth_quick1", expect.any(AbortSignal));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // New account appears highlighted right inside the dropdown and can be clicked to switch
+    const newOption = [...container.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((el) =>
+      el.textContent?.includes("gamma@example.com"),
+    );
+    expect(newOption).toBeDefined();
+    expect(newOption!.getAttribute("data-highlighted")).toBe("true");
+
+    await act(async () => {
+      newOption!.click();
+    });
+    await flush();
+
+    expect(pinMock).toHaveBeenCalledWith("manager:op-77", "acct_dddddddddddd");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="切换当前会话 OAuth 账号"]')!.textContent).toContain(
+      "gamma@example.com",
+    );
   });
 });

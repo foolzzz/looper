@@ -1,10 +1,26 @@
 import { useEffect, useRef, useState } from "react";
-import { Camera, Check, ChevronDown, ExternalLink, KeyRound, UserCircle2 } from "lucide-react";
+import {
+  AlertTriangle,
+  Camera,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  LogIn,
+  UserCircle2,
+  X,
+} from "lucide-react";
 import {
   fetchProviderPoolAccounts,
   getSessionPoolAccount,
   importHostPoolAccount,
   pinSessionPoolAccount,
+  pollPoolOAuthLogin,
+  startPoolOAuthLogin,
+  type PoolOAuthJobState,
   type ProviderPoolAccount,
 } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
@@ -78,6 +94,16 @@ export function WorkAccountSwitcher({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ kind: "status" | "error"; text: string } | null>(null);
+  const [highlightedAccountId, setHighlightedAccountId] = useState<string | null>(null);
+  const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const [oauthJob, setOauthJob] = useState<{
+    jobId: string;
+    state: PoolOAuthJobState;
+    authUrl: string | null;
+    accountId: string | null;
+    message: string;
+    error: string | null;
+  } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const normalizedSessionKey = (sessionKey || "").trim();
@@ -87,6 +113,8 @@ export function WorkAccountSwitcher({
     if (!normalizedSessionKey || !runtimeEligible) {
       setAccounts(null);
       setPinnedAccountId(null);
+      setOauthJob(null);
+      setHighlightedAccountId(null);
       return;
     }
     const ctrl = new AbortController();
@@ -112,6 +140,51 @@ export function WorkAccountSwitcher({
       ctrl.abort();
     };
   }, [normalizedSessionKey, providerId, runtimeType, runtimeEligible]);
+
+  useEffect(() => {
+    if (!oauthJob || oauthJob.state === "completed" || oauthJob.state === "failed") return;
+    let alive = true;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void pollPoolOAuthLogin(oauthJob.jobId, ctrl.signal)
+        .then(async (res) => {
+          if (!alive || ctrl.signal.aborted) return;
+          setOauthJob({
+            jobId: res.job_id,
+            state: res.state,
+            authUrl: res.auth_url,
+            accountId: res.account_id,
+            message: res.message,
+            error: res.error,
+          });
+          if (res.state === "completed") {
+            const refreshed = await fetchProviderPoolAccounts(providerId || undefined);
+            if (!alive) return;
+            setAccounts(refreshed);
+            if (res.account_id) setHighlightedAccountId(res.account_id);
+            setToast({
+              kind: "status",
+              text: res.message || "新账号已导入，点击即可一键切换",
+            });
+          } else if (res.state === "failed" && res.error) {
+            setToast({ kind: "error", text: res.error });
+          }
+        })
+        .catch((err: unknown) => {
+          if (!alive || ctrl.signal.aborted) return;
+          const msg = errorText(err);
+          setOauthJob((prev) =>
+            prev ? { ...prev, state: "failed", error: msg, message: "轮询登录状态失败" } : null,
+          );
+          setToast({ kind: "error", text: msg });
+        });
+    }, 1200);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [oauthJob, providerId]);
 
   useEffect(() => {
     if (!open) return;
@@ -172,6 +245,45 @@ export function WorkAccountSwitcher({
     }
   };
 
+  const oauthInFlight =
+    oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed";
+
+  const handleStartOAuthLogin = async () => {
+    if (busy || oauthInFlight || !effectiveProviderId) return;
+    setBusy(true);
+    setToast(null);
+    try {
+      const started = await startPoolOAuthLogin(effectiveProviderId, { mode: "browser" });
+      setOauthJob({
+        jobId: started.job_id,
+        state: started.state,
+        authUrl: started.auth_url,
+        accountId: null,
+        message: started.message,
+        error: null,
+      });
+      if (started.state === "completed") {
+        const refreshed = await fetchProviderPoolAccounts(providerId || undefined);
+        setAccounts(refreshed);
+        setToast({ kind: "status", text: started.message || "新账号已导入，点击即可一键切换" });
+      }
+    } catch (err) {
+      setToast({ kind: "error", text: errorText(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyAuthUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedAuthUrl(true);
+      setTimeout(() => setCopiedAuthUrl(false), 1800);
+    } catch {
+      setCopiedAuthUrl(false);
+    }
+  };
+
   const handleSaveHostSnapshot = async () => {
     if (busy || !effectiveProviderId) return;
     setBusy(true);
@@ -180,9 +292,10 @@ export function WorkAccountSwitcher({
       const imported = await importHostPoolAccount(effectiveProviderId);
       const refreshed = await fetchProviderPoolAccounts(providerId || undefined);
       setAccounts(refreshed);
+      setHighlightedAccountId(imported.account.account_id);
       setToast({
         kind: "status",
-        text: `已保存本机登录快照「${imported.account.label}」（进程隔离存储）`,
+        text: `已导入本机登录「${imported.account.label}」（进程隔离存储）`,
       });
     } catch (err) {
       setToast({ kind: "error", text: errorText(err) });
@@ -203,10 +316,14 @@ export function WorkAccountSwitcher({
         onClick={() => setOpen((prev) => !prev)}
         className="inline-flex h-7 max-w-[14rem] items-center gap-1.5 rounded-full border border-border/80 bg-muted/45 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
       >
-        <span
-          className={cn("h-2 w-2 shrink-0 rounded-full", DOT_CLASS[health])}
-          aria-hidden="true"
-        />
+        {oauthInFlight ? (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" aria-hidden="true" />
+        ) : (
+          <span
+            className={cn("h-2 w-2 shrink-0 rounded-full", DOT_CLASS[health])}
+            aria-hidden="true"
+          />
+        )}
         {activePinned ? (
           <UserCircle2 className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
         ) : (
@@ -269,6 +386,7 @@ export function WorkAccountSwitcher({
 
             {matchingAccounts.map((acct) => {
               const isPinned = pinnedAccountId === acct.account_id;
+              const isHighlighted = highlightedAccountId === acct.account_id;
               const acctHealth = accountHealth(acct);
               const statusSuffix =
                 acct.status === "signed_out"
@@ -284,11 +402,16 @@ export function WorkAccountSwitcher({
                   type="button"
                   role="option"
                   aria-selected={isPinned}
+                  data-highlighted={isHighlighted ? "true" : undefined}
                   disabled={busy}
                   onClick={() => void handleSelectAccount(acct)}
                   className={cn(
                     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
-                    isPinned ? "bg-primary/10 text-primary" : "text-foreground hover:bg-accent",
+                    isPinned
+                      ? "bg-primary/10 text-primary"
+                      : isHighlighted
+                        ? "bg-primary/5 ring-1 ring-primary/35 text-foreground hover:bg-accent"
+                        : "text-foreground hover:bg-accent",
                   )}
                 >
                   <span
@@ -296,7 +419,14 @@ export function WorkAccountSwitcher({
                     aria-hidden="true"
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{acct.label}</span>
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <span className="truncate">{acct.label}</span>
+                      {isHighlighted && (
+                        <span className="shrink-0 rounded bg-primary/15 px-1 py-0.2 text-[10px] font-medium text-primary">
+                          新
+                        </span>
+                      )}
+                    </span>
                     <span className="block truncate text-[11px] text-muted-foreground">
                       {acct.email_hint || acct.account_id}
                       {statusSuffix}
@@ -308,17 +438,79 @@ export function WorkAccountSwitcher({
             })}
           </div>
 
+          {oauthJob && (
+            <div
+              role="status"
+              aria-label="隔离 OAuth 登录进度"
+              className="mt-1 space-y-1.5 rounded-lg border border-primary/30 bg-muted/30 p-2 text-[11px]"
+            >
+              <div className="flex items-start justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                  {oauthInFlight && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" aria-hidden="true" />}
+                  {oauthJob.state === "completed" && (
+                    <CheckCircle2 className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+                  )}
+                  {oauthJob.state === "failed" && (
+                    <AlertTriangle className="h-3 w-3 shrink-0 text-destructive" aria-hidden="true" />
+                  )}
+                  <span className="break-words">{oauthJob.message || "正在发起隔离浏览器登录…"}</span>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭登录状态提示"
+                  onClick={() => setOauthJob(null)}
+                  className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+              {oauthJob.authUrl && (
+                <div className="flex items-center gap-1.5 rounded border border-border/80 bg-background/80 px-2 py-1">
+                  <a
+                    href={oauthJob.authUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-w-0 flex-1 items-center gap-1 truncate font-mono text-[10px] text-primary hover:underline"
+                  >
+                    <ExternalLink className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{oauthJob.authUrl}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAuthUrl(oauthJob.authUrl!)}
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <Copy className="h-2.5 w-2.5" aria-hidden="true" />
+                    {copiedAuthUrl ? "已复制" : "复制"}
+                  </button>
+                </div>
+              )}
+              {oauthJob.error && <p className="break-words text-[10px] text-destructive">{oauthJob.error}</p>}
+            </div>
+          )}
+
           <div className="mt-1 space-y-0.5 border-t border-border/70 pt-1">
             {effectiveProviderId && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleSaveHostSnapshot()}
-                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-50"
-              >
-                <Camera className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
-                <span>保存当前本机登录快照</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={busy || oauthInFlight}
+                  onClick={() => void handleStartOAuthLogin()}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-primary transition-colors hover:bg-accent disabled:opacity-50"
+                >
+                  <LogIn className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>+ 登录新账号</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSaveHostSnapshot()}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                >
+                  <Camera className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
+                  <span>+ 导入本机登录</span>
+                </button>
+              </>
             )}
             <a
               href="#settings/providers"

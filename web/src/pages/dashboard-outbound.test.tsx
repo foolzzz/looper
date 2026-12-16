@@ -37,6 +37,7 @@ describe("Dashboard outbound figures", () => {
   let root: Root;
   beforeEach(() => {
     vi.resetAllMocks();
+    window.localStorage.clear();
     vi.mocked(fetchOverview).mockResolvedValue({
       tasks: { other_statuses: {} }, agents: { manager: null, planners: [], workers: [], reviewers: [] },
       projects: [], idle_projects: 0, health: { unhealthy: [] },
@@ -51,24 +52,39 @@ describe("Dashboard outbound figures", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.clear();
   });
-  async function show(metrics: ManagerMetrics = base) {
+  async function show(metrics: ManagerMetrics = base, label = "Outbound") {
     vi.mocked(fetchManagerMetrics).mockResolvedValue(metrics);
     await act(async () => root.render(<DashboardPage />));
-    return container.querySelector('[aria-label="出站"]')!;
+    return container.querySelector(`[aria-label="${label}"]`)!;
   }
 
   it("renders channel counts below the tiles and explains the shorter in-memory window", async () => {
     const outbound = await show();
+    expect(outbound).not.toBeNull();
+    for (const part of ["演示渠道", "Queued 3", "Backoffs 4", "Breaker opens 1", "Failed 3", "Uncertain 2", "Closed"]) {
+      expect(outbound.textContent).toContain(part);
+    }
+    expect(outbound.textContent).toContain("since ");
+    expect(outbound.textContent).toContain("Backoffs & breaker");
+    expect(outbound.querySelector("time")?.dateTime).toBe(base.outbound_started_at);
+    const group = container.querySelector('section[aria-label="Manager"]')!;
+    expect(group.innerHTML.indexOf("Proactive messages</p>")).toBeLessThan(group.innerHTML.indexOf('aria-label="Outbound"'));
+    expect(group.innerHTML.indexOf('aria-label="Outbound"')).toBeLessThan(group.innerHTML.indexOf("<table"));
+  });
+
+  it("renders Chinese outbound labels when looper.locale is zh", async () => {
+    window.localStorage.setItem("looper.locale", "zh");
+    const outbound = await show(base, "出站");
     expect(outbound).not.toBeNull();
     for (const part of ["演示渠道", "排队 3", "退避 4", "熔断 1", "失败 3", "不确定 2", "未熔断"]) {
       expect(outbound.textContent).toContain(part);
     }
     expect(outbound.textContent).toContain("自 ");
     expect(outbound.textContent).toContain("退避、熔断");
-    expect(outbound.querySelector("time")?.dateTime).toBe(base.outbound_started_at);
-    const group = container.querySelector('section[aria-label="Manager"]')!;
-    expect(group.innerHTML.indexOf("Proactive messages</p>")).toBeLessThan(group.innerHTML.indexOf('aria-label="出站"'));
+    const group = container.querySelector('section[aria-label="数字员工"]')!;
+    expect(group.innerHTML.indexOf("主动消息</p>")).toBeLessThan(group.innerHTML.indexOf('aria-label="出站"'));
     expect(group.innerHTML.indexOf('aria-label="出站"')).toBeLessThan(group.innerHTML.indexOf("<table"));
   });
 
@@ -78,10 +94,10 @@ describe("Dashboard outbound figures", () => {
     attention: boolean;
     state: string;
   }>([
-    { breaker_state: "open" as const, failed_24h: {}, attention: true, state: "已熔断" },
-    { breaker_state: "closed" as const, failed_24h: { rejected: 1 }, attention: true, state: "未熔断" },
-    { breaker_state: "half_open" as const, failed_24h: {}, attention: false, state: "探测中" },
-    { breaker_state: null, failed_24h: {}, attention: false, state: "未运行" },
+    { breaker_state: "open" as const, failed_24h: {}, attention: true, state: "Open" },
+    { breaker_state: "closed" as const, failed_24h: { rejected: 1 }, attention: true, state: "Closed" },
+    { breaker_state: "half_open" as const, failed_24h: {}, attention: false, state: "Half-open" },
+    { breaker_state: null, failed_24h: {}, attention: false, state: "Not running" },
   ])("marks attention for $breaker_state with $failed_24h", async ({ attention, state, ...changes }) => {
     const outbound = await show({ ...base, outbound: [{ ...channel, ...changes }] });
     const row = outbound.querySelector("li")!;
@@ -91,21 +107,21 @@ describe("Dashboard outbound figures", () => {
 
   it("keeps outbound figures when turn metrics are disabled", async () => {
     const outbound = await show({ ...base, enabled: false, outbound_since_start: false });
-    expect(outbound.textContent).toContain("排队 3");
-    expect(outbound.textContent).not.toContain("自 ");
+    expect(outbound.textContent).toContain("Queued 3");
+    expect(outbound.textContent).not.toContain("since ");
     expect(container.textContent).toContain("Metrics are off");
   });
 
   it("shows a muted off line with a direct link to Chat settings", async () => {
     const outbound = await show({ ...base, outbound: { enabled: false } });
-    expect(outbound.textContent).toContain("出站网关未启用");
+    expect(outbound.textContent).toContain("Outbound gateway is off");
     expect(outbound.querySelector('a[href="#settings/chat"]')).not.toBeNull();
     expect(outbound.querySelector("li")).toBeNull();
   });
 
   it("names the empty channel state without implying delivery success", async () => {
     const outbound = await show({ ...base, outbound: [] });
-    expect(outbound.textContent).toContain("暂无出站渠道");
+    expect(outbound.textContent).toContain("No outbound channels");
     expect(outbound.querySelector("li")).toBeNull();
   });
 });

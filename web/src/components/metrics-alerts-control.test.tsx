@@ -16,6 +16,7 @@ describe("quality alert switch", () => {
   let root: Root;
   let fetcher: ReturnType<typeof vi.fn>;
   beforeEach(() => {
+    window.localStorage.setItem("looper.locale", "zh");
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     fetcher = vi.fn().mockImplementation(async () => ok(settings()));
     vi.stubGlobal("fetch", fetcher);
@@ -26,6 +27,7 @@ describe("quality alert switch", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.removeItem("looper.locale");
     vi.unstubAllGlobals();
   });
   const show = async () => act(async () => root.render(<MetricsAlertsControl />));
@@ -92,5 +94,15 @@ describe("quality alert switch", () => {
     await click("重试");
     expect(toggle().disabled).toBe(false);
     expect(container.textContent).toContain("尚未检查");
+  });
+
+  it("renders English quality alert copy when locale is en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    fetcher.mockResolvedValue(ok(settings(false, "2026-11-23")));
+    await show();
+    expect(container.querySelector('[aria-label="Quality alert settings"]')).not.toBeNull();
+    expect(container.textContent).toContain("Quality regression alerts · Off");
+    expect(container.textContent).toContain("Last checked: 2026-11-23");
+    expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
   });
 });
