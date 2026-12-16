@@ -158,9 +158,19 @@ struct EndpointHysteresisTests {
             Issue.record("Expected inDwellCooldown, got \(dwellProbe.decision)")
         }
 
-        // 3. After 60s dwell expires, 3 fast probes spaced 10s apart silently promote back to directLAN.
+        // 3. After 60s dwell expires, normal resolveReachableEndpoint STILL routes directly to relay
+        // without stalling on an unreachable LAN probe; promotion back to direct happens only via
+        // evaluateDirectPromotionProbe (3 consecutive <400ms probes) or if relay itself fails.
         clock.advance(by: 40) // total t+60s
-        let p1 = await manager.probeDirectForPromotion(for: profile, network: .wifi) { _, _ in
+        let afterDwellResolve = try await manager.resolveReachableEndpoint(for: profile, network: .wifi) { endpoint, _ in
+            #expect(endpoint.kind == .relay)
+            return "relay-without-lan-stall"
+        }
+        #expect(afterDwellResolve.endpoint.kind == .relay)
+        #expect(afterDwellResolve.snapshot == "relay-without-lan-stall")
+        #expect(tracker.activeMode == .relay)
+
+        let p1 = await manager.evaluateDirectPromotionProbe(for: profile, network: .wifi) { _, _ in
             clock.advance(by: 0.05) // 50ms latency
             return "lan-1"
         }
@@ -168,7 +178,7 @@ struct EndpointHysteresisTests {
         #expect(tracker.activeMode == .relay)
 
         clock.advance(by: 10)
-        let p2 = await manager.probeDirectForPromotion(for: profile, network: .wifi) { _, _ in
+        let p2 = await manager.evaluateDirectPromotionProbe(for: profile, network: .wifi) { _, _ in
             clock.advance(by: 0.08) // 80ms latency
             return "lan-2"
         }
@@ -176,13 +186,57 @@ struct EndpointHysteresisTests {
         #expect(tracker.activeMode == .relay)
 
         clock.advance(by: 10)
-        let p3 = await manager.probeDirectForPromotion(for: profile, network: .wifi) { _, _ in
+        let p3 = await manager.evaluateDirectPromotionProbe(for: profile, network: .wifi) { _, _ in
             clock.advance(by: 0.06) // 60ms latency
             return "lan-3"
         }
         #expect(p3.decision == .promoteToDirect)
         #expect(p3.endpoint?.kind == .directLAN)
         #expect(p3.snapshot == "lan-3")
+        #expect(tracker.activeMode == .direct)
+    }
+
+    @Test("Default LAN probe timeout is 3.5s and relay failure falls back to direct LAN")
+    func defaultTimeoutAndRelayFailureFallback() async throws {
+        #expect(ConnectionManager.defaultLANProbeTimeoutSeconds == 3.5)
+
+        let clock = MutableClock()
+        let tracker = EndpointHysteresisTracker(policy: .default, initialMode: .relay, now: { clock.now })
+        let manager = ConnectionManager(
+            lanProbeTimeoutSeconds: 0.2,
+            remoteProbeTimeoutSeconds: 1.0,
+            hysteresisTracker: tracker
+        )
+
+        let lanURL = URL(string: "https://192.168.1.20:8767")!
+        let relayURL = URL(string: "https://mac.relay.example.com")!
+        let profile = try ServerProfile(
+            name: "Studio Mac",
+            endpoints: [
+                try ServerEndpoint(url: lanURL, kind: .directLAN),
+                try ServerEndpoint(url: relayURL, kind: .relay),
+            ],
+            deviceId: "dev-relay-fail"
+        )
+
+        // When relay itself fails while active on relay, resolve falls back to directLAN and promotes to .direct.
+        final class KindRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [EndpointKind] = []
+            func append(_ kind: EndpointKind) { lock.withLock { items.append(kind) } }
+            var values: [EndpointKind] { lock.withLock { items } }
+        }
+        let probedKinds = KindRecorder()
+        let resolved = try await manager.resolveReachableEndpoint(for: profile, network: .wifi) { endpoint, _ in
+            probedKinds.append(endpoint.kind)
+            if endpoint.kind == .relay {
+                throw LooperAPIError.networkError("Relay unreachable")
+            }
+            return "recovered-via-lan"
+        }
+        #expect(resolved.endpoint.kind == .directLAN)
+        #expect(resolved.snapshot == "recovered-via-lan")
+        #expect(probedKinds.values == [.relay, .directLAN])
         #expect(tracker.activeMode == .direct)
     }
 }

@@ -1168,6 +1168,18 @@ public struct ManagerSessionInfo: Identifiable, Codable, Sendable, Equatable {
         state == "archived" || retired
     }
 
+    /// True when this session can be safely selected in the mobile/web operator chat switcher
+    /// (excludes non-web channel threads like `group:*` / `dm:*` that lack a web `sessionId`).
+    public var isSelectableOperatorSession: Bool {
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return true
+        }
+        if key.hasPrefix("group:") || key.hasPrefix("dm:") {
+            return false
+        }
+        return kind == "operator" || kind == "main"
+    }
+
     public init(
         key: String,
         kind: String = "operator",
@@ -2289,15 +2301,15 @@ public enum NotificationActionID {
 
 /// Authenticated background decision parsed from an interactive lock-screen notification response.
 public enum InteractiveNotificationDecision: Sendable, Equatable, Hashable {
-    case approveGate(taskId: String, gate: String, deviceId: String?, entityId: String)
-    case rejectGate(taskId: String, gate: String, deviceId: String?, entityId: String)
+    case approveGate(taskId: String, gate: String, deviceId: String?, entityId: String, agendaItem: String? = nil)
+    case rejectGate(taskId: String, gate: String, deviceId: String?, entityId: String, agendaItem: String? = nil)
     case approveDesktopOnce(id: String, kind: String, bindingHash: String?, deviceId: String?)
     case denyDesktop(id: String, kind: String, bindingHash: String?, deviceId: String?)
 
     public var deviceId: String? {
         switch self {
-        case .approveGate(_, _, let deviceId, _),
-             .rejectGate(_, _, let deviceId, _),
+        case .approveGate(_, _, let deviceId, _, _),
+             .rejectGate(_, _, let deviceId, _, _),
              .approveDesktopOnce(_, _, _, let deviceId),
              .denyDesktop(_, _, _, let deviceId):
             return deviceId
@@ -2306,8 +2318,8 @@ public enum InteractiveNotificationDecision: Sendable, Equatable, Hashable {
 
     public var entityId: String {
         switch self {
-        case .approveGate(_, _, _, let entityId),
-             .rejectGate(_, _, _, let entityId):
+        case .approveGate(_, _, _, let entityId, _),
+             .rejectGate(_, _, _, let entityId, _):
             return entityId
         case .approveDesktopOnce(let id, _, _, _),
              .denyDesktop(let id, _, _, _):
@@ -2330,10 +2342,12 @@ public enum InteractiveNotificationDecision: Sendable, Equatable, Hashable {
             guard let (taskId, gate, entityId) = extractGateTarget(from: payload) else {
                 return nil
             }
+            let rawAgendaItem = (payload["agenda_item"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let agendaItem = (rawAgendaItem?.isEmpty == false) ? rawAgendaItem : nil
             if actionIdentifier == NotificationActionID.approveGate {
-                return .approveGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId)
+                return .approveGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId, agendaItem: agendaItem)
             }
-            return .rejectGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId)
+            return .rejectGate(taskId: taskId, gate: gate, deviceId: deviceId, entityId: entityId, agendaItem: agendaItem)
 
         case NotificationActionID.approveDesktopOnce, NotificationActionID.denyDesktop:
             let rawId = (

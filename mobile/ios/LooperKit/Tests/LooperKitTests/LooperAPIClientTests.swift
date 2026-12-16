@@ -310,10 +310,21 @@ struct LooperAPIClientTests {
         let mock = MockURLSession(handlers: [
             { request in
                 #expect(request.url?.host == "tunnel.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
                 throw URLError(.cannotConnectToHost)
             },
             { request in
                 #expect(request.url?.host == "work-mac.tailnet.ts.net")
+                #expect(request.url?.path == "/api/mobile/ping")
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer looper_dev_multi01")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"ok":true}"#
+                )
+            },
+            { request in
+                #expect(request.url?.host == "work-mac.tailnet.ts.net")
+                #expect(request.url?.path == "/api/mobile/bootstrap")
                 #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer looper_dev_multi01")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
@@ -327,7 +338,7 @@ struct LooperAPIClientTests {
 
         #expect(resolved.url.absoluteString == "https://work-mac.tailnet.ts.net")
         #expect(resolved.snapshot.eventSeq == "ts:12")
-        #expect(mock.requests.count == 2)
+        #expect(mock.requests.count == 3)
     }
 
     @Test("Multi-endpoint failover stops immediately on 401 unauthorized without trying alternates")
@@ -553,5 +564,136 @@ struct LooperAPIClientTests {
         } catch {
             Issue.record("Expected LooperAPIError.decodingError, got \(error)")
         }
+    }
+
+    @Test("resolveReachableEndpoint falls back to /api/mobile/bootstrap when older server returns 404 on /api/mobile/ping")
+    func ping404FallsBackToBootstrap() async throws {
+        let profile = try ServerProfile(
+            name: "Legacy Mac",
+            baseURL: URL(string: "https://legacy.example.com")!,
+            alternateURLs: [URL(string: "https://backup.example.com")!],
+            deviceId: "dev-legacy-ping"
+        )
+        let store = InMemoryTokenStore(initial: [profile.tokenKey: "looper_dev_legacyping"])
+        let mock = MockURLSession(handlers: [
+            { request in
+                #expect(request.url?.host == "legacy.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    json: #"{"error":"not_found"}"#
+                )
+            },
+            { request in
+                #expect(request.url?.host == "legacy.example.com")
+                #expect(request.url?.path == "/api/mobile/bootstrap")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"server_version":"2.15.0","event_seq":"legacy:9"}"#
+                )
+            },
+        ])
+
+        let client = LooperAPIClient(profile: profile, tokenStore: store, session: mock)
+        let resolved = try await client.resolveReachableEndpoint(for: profile)
+        #expect(resolved.url.absoluteString == "https://legacy.example.com")
+        #expect(resolved.snapshot.eventSeq == "legacy:9")
+        // Should not fetch /api/mobile/bootstrap a second time after the 404 fallback already returned it.
+        #expect(mock.requests.count == 2)
+    }
+
+    @Test("Maps private_lan_http_disabled to dedicated actionable error message and routes controlTask to /api/v1/ops/task_control/")
+    func mapsPrivateLanHttpDisabledAndControlTaskPath() async throws {
+        let (profile, store) = try makeProfileAndStore()
+        let mock = MockURLSession(handlers: [
+            // 1. Flat /api/mobile 403 private_lan_http_disabled
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    json: #"{"error":"private_lan_http_disabled"}"#
+                )
+            },
+            // 2. /api/v1 envelope 403 with details.reason = private_lan_http_disabled
+            { request in
+                MockURLSession.jsonResponse(
+                    url: request.url!,
+                    statusCode: 403,
+                    json: #"{"status":"error","error":{"code":"forbidden","message":"blocked","details":{"reason":"private_lan_http_disabled"}}}"#
+                )
+            },
+            // 3. controlTask -> /api/v1/ops/task_control/restart
+            { request in
+                #expect(request.httpMethod == "POST")
+                #expect(request.url?.path == "/api/v1/ops/task_control/restart")
+                let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+                #expect(body?["task_id"] as? String == "task-77")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"status":"ok","result":{}}"#
+                )
+            },
+        ])
+
+        let client = LooperAPIClient(profile: profile, tokenStore: store, session: mock)
+
+        let expectedMessage = "Plaintext LAN HTTP is disabled on your Looper host. Enable 'Allow Private LAN HTTP' in Settings → Mobile Devices, or enable self-signed TLS."
+        do {
+            _ = try await client.fetchBootstrap()
+            Issue.record("Expected privateLanHttpDisabled")
+        } catch let error as LooperAPIError {
+            #expect(error == .privateLanHttpDisabled)
+            #expect(error.localizedDescription == expectedMessage)
+        }
+
+        do {
+            _ = try await client.fetchHealth()
+            Issue.record("Expected privateLanHttpDisabled")
+        } catch let error as LooperAPIError {
+            #expect(error == .privateLanHttpDisabled)
+            #expect(error.localizedDescription == expectedMessage)
+        }
+
+        try await client.controlTask(taskId: "task-77", action: "restart")
+    }
+
+    @Test("mapManagerReplyEvent handles system.event and task.event refused/error payloads visibly")
+    func mapsSystemAndTaskReplyEvents() {
+        let refusedSystem = SSEEvent(
+            event: "system.event",
+            data: #"{"kind":"refused","message":"Repository policy refused this turn."}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(refusedSystem)
+                == .final(text: "Repository policy refused this turn.", outcome: "refused")
+        )
+
+        let errorSystem = SSEEvent(
+            event: "system.event",
+            data: #"{"type":"error","error":"Provider quota exhausted"}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(errorSystem)
+                == .final(text: "Provider quota exhausted", outcome: "error")
+        )
+
+        let refusedTask = SSEEvent(
+            event: "task.event",
+            data: #"{"kind":"refused","reason":"Sandbox unavailable"}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(refusedTask)
+                == .final(text: "Sandbox unavailable", outcome: "refused")
+        )
+
+        let errorTask = SSEEvent(
+            event: "task.event",
+            data: #"{"kind":"error","message":"Worker exited with status 1"}"#
+        )
+        #expect(
+            LooperAPIClient.mapManagerReplyEvent(errorTask)
+                == .phase(label: "Worker exited with status 1", activity: "error", tool: nil)
+        )
     }
 }

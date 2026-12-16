@@ -51,15 +51,10 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
         suggestedName: String? = nil,
         alternateURLs: [URL] = [],
         pinnedCertSHA256: String? = nil,
-        endpoints explicitEndpoints: [ServerEndpoint]? = nil
+        endpointKinds: [EndpointKind?] = [],
+        endpoints explicitEndpoints: [ServerEndpoint]? = nil,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
     ) throws {
-        let normalizedPrimary: URL
-        do {
-            normalizedPrimary = try ServerProfile.validateAndNormalizeURL(serverURL)
-        } catch let error as ServerURLValidationError {
-            throw PairingURIError.invalidServerURL(error)
-        }
-
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidCode(trimmedCode) else {
             throw PairingURIError.invalidCodeFormat
@@ -77,6 +72,17 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             normalizedPin = nil
         }
 
+        let normalizedPrimary: URL
+        do {
+            normalizedPrimary = try ServerProfile.validateAndNormalizeURL(
+                serverURL,
+                preferHTTPS: normalizedPin != nil,
+                allowLoopback: allowLoopback
+            )
+        } catch let error as ServerURLValidationError {
+            throw PairingURIError.invalidServerURL(error)
+        }
+
         let builtEndpoints: [ServerEndpoint]
         if let explicitEndpoints, !explicitEndpoints.isEmpty {
             var deduped: [ServerEndpoint] = []
@@ -86,7 +92,8 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
                     validated = try ServerEndpoint(
                         url: ep.url,
                         kind: ep.kind,
-                        pinnedCertSHA256: ep.pinnedCertSHA256
+                        pinnedCertSHA256: ep.pinnedCertSHA256,
+                        allowLoopback: allowLoopback
                     )
                 } catch ServerURLValidationError.invalidCertificateFingerprint(let raw) {
                     throw PairingURIError.invalidFingerprint(raw)
@@ -99,21 +106,30 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             }
             builtEndpoints = deduped
         } else {
-            var normalizedURLs: [URL] = [normalizedPrimary]
-            for alt in alternateURLs {
+            var normalizedEntries: [(url: URL, explicitKind: EndpointKind?)] = [
+                (url: normalizedPrimary, explicitKind: endpointKinds.first ?? nil)
+            ]
+            for (idx, alt) in alternateURLs.enumerated() {
+                let kindIndex = idx + 1
+                let explicitKind: EndpointKind? = kindIndex < endpointKinds.count ? endpointKinds[kindIndex] : nil
                 let candidate: URL
                 do {
-                    candidate = try ServerProfile.validateAndNormalizeURL(alt)
+                    candidate = try ServerProfile.validateAndNormalizeURL(
+                        alt,
+                        preferHTTPS: normalizedPin != nil && explicitKind != .relay,
+                        allowLoopback: allowLoopback
+                    )
                 } catch let error as ServerURLValidationError {
                     throw PairingURIError.invalidServerURL(error)
                 }
-                if !normalizedURLs.contains(candidate) {
-                    normalizedURLs.append(candidate)
+                if !normalizedEntries.contains(where: { $0.url == candidate }) {
+                    normalizedEntries.append((url: candidate, explicitKind: explicitKind))
                 }
             }
             builtEndpoints = try Self.buildEndpoints(
-                urls: normalizedURLs,
-                topLevelFingerprint: normalizedPin
+                entries: normalizedEntries,
+                topLevelFingerprint: normalizedPin,
+                allowLoopback: allowLoopback
             )
         }
 
@@ -127,21 +143,27 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
     }
 
     /// Parses a deep-link `URL` delivered by iOS `.onOpenURL`.
-    public static func parse(url: URL) throws -> PairingURI {
-        try parse(url.absoluteString)
+    public static func parse(
+        url: URL,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
+    ) throws -> PairingURI {
+        try parse(url.absoluteString, allowLoopback: allowLoopback)
     }
 
     /// Parses either:
-    /// - a `looper://pair?url=<encoded>&code=<code>[&name=<label>][&alt=<url>][&fp=<sha256>]` URI, or
-    /// - a pasted JSON object with `url`, `code`, optional `name`, `alt`/`endpoints`, and `fp`/`cert_sha256`.
-    public static func parse(_ rawString: String) throws -> PairingURI {
+    /// - a `looper://pair?url=<encoded>&code=<code>[&name=<label>][&alt=<url>][&ek=<kinds>][&fp=<sha256>]` URI, or
+    /// - a pasted JSON object with `url`, `code`, optional `name`, `alt`/`endpoints`, `ek`, and `fp`/`cert_sha256`.
+    public static func parse(
+        _ rawString: String,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
+    ) throws -> PairingURI {
         let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw PairingURIError.invalidURI
         }
 
         if trimmed.hasPrefix("{") {
-            return try parseJSONPayload(trimmed)
+            return try parseJSONPayload(trimmed, allowLoopback: allowLoopback)
         }
 
         guard let components = URLComponents(string: trimmed) else {
@@ -169,21 +191,43 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             throw PairingURIError.missingCode
         }
 
-        guard let parsedURL = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            throw PairingURIError.invalidServerURL(.invalidURL(rawURL))
+        let rawFP = queryItems.first(where: { $0.name == "fp" || $0.name == "cert_sha256" })?.value
+        let hasFP = rawFP?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+
+        let rawEK = queryItems.first(where: { $0.name == "ek" })?.value
+        let parsedKinds = parseEndpointKindsList(rawEK)
+
+        let parsedURL: URL
+        do {
+            parsedURL = try ServerProfile.validateAndNormalizeURL(
+                rawURL,
+                preferHTTPS: hasFP && (parsedKinds.first ?? nil) != .relay,
+                allowLoopback: allowLoopback
+            )
+        } catch let error as ServerURLValidationError {
+            throw PairingURIError.invalidServerURL(error)
         }
 
         var altURLs: [URL] = []
+        var altIndex = 1
         for item in queryItems where item.name == "alt" {
             let trimmedAlt = item.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !trimmedAlt.isEmpty else { continue }
-            guard let parsedAlt = URL(string: trimmedAlt) else {
-                throw PairingURIError.invalidServerURL(.invalidURL(trimmedAlt))
+            let altExplicitKind: EndpointKind? = altIndex < parsedKinds.count ? parsedKinds[altIndex] : nil
+            let parsedAlt: URL
+            do {
+                parsedAlt = try ServerProfile.validateAndNormalizeURL(
+                    trimmedAlt,
+                    preferHTTPS: hasFP && altExplicitKind != .relay,
+                    allowLoopback: allowLoopback
+                )
+            } catch let error as ServerURLValidationError {
+                throw PairingURIError.invalidServerURL(error)
             }
             altURLs.append(parsedAlt)
+            altIndex += 1
         }
 
-        let rawFP = queryItems.first(where: { $0.name == "fp" || $0.name == "cert_sha256" })?.value
         let suggestedName = queryItems.first(where: { $0.name == "name" })?.value
 
         return try PairingURI(
@@ -191,11 +235,16 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             code: rawCode,
             suggestedName: suggestedName,
             alternateURLs: altURLs,
-            pinnedCertSHA256: rawFP
+            pinnedCertSHA256: rawFP,
+            endpointKinds: parsedKinds,
+            allowLoopback: allowLoopback
         )
     }
 
-    private static func parseJSONPayload(_ rawJSON: String) throws -> PairingURI {
+    private static func parseJSONPayload(
+        _ rawJSON: String,
+        allowLoopback: Bool
+    ) throws -> PairingURI {
         enum StringOrArray: Decodable {
             case single(String)
             case many([String])
@@ -248,6 +297,7 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             let server_name: String?
             let alt: StringOrArray?
             let alternate_urls: [String]?
+            let ek: StringOrArray?
             let endpoints: [EndpointEntryDTO]?
             let fp: String?
             let cert_sha256: String?
@@ -277,6 +327,17 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             normalizedTopLevelFP = nil
         }
 
+        let jsonExplicitKinds: [EndpointKind?] = {
+            guard let ekValues = dto.ek?.values else { return [] }
+            if ekValues.count == 1 {
+                return parseEndpointKindsList(ekValues[0])
+            }
+            return ekValues.map { raw in
+                let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return cleaned.isEmpty ? nil : EndpointKind(rawValue: cleaned)
+            }
+        }()
+
         var specs: [RawEndpointSpec] = []
         func appendIfNew(_ spec: RawEndpointSpec?) {
             guard let spec else { return }
@@ -287,34 +348,57 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
 
         if let rawPrimary = (dto.url ?? dto.server_url)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawPrimary.isEmpty {
-            appendIfNew(try parseRawEndpointSpec(rawPrimary))
+            appendIfNew(try parseRawEndpointSpec(
+                rawPrimary,
+                kind: (jsonExplicitKinds.first ?? nil)?.rawValue,
+                preferHTTPS: normalizedTopLevelFP != nil,
+                allowLoopback: allowLoopback
+            ))
         }
 
         if let endpointEntries = dto.endpoints {
             for entry in endpointEntries {
                 switch entry {
                 case .urlString(let str):
-                    appendIfNew(try parseRawEndpointSpec(str))
+                    appendIfNew(try parseRawEndpointSpec(str, preferHTTPS: normalizedTopLevelFP != nil, allowLoopback: allowLoopback))
                 case .object(let obj):
+                    let objFP = obj.fp ?? obj.cert_sha256 ?? obj.pinned_cert_sha256
                     appendIfNew(
                         try parseRawEndpointSpec(
                             obj.url,
                             kind: obj.kind,
-                            fp: obj.fp ?? obj.cert_sha256 ?? obj.pinned_cert_sha256
+                            fp: objFP,
+                            preferHTTPS: (objFP?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false),
+                            allowLoopback: allowLoopback
                         )
                     )
                 }
             }
         }
 
+        var altCursor = 1
         if let altValues = dto.alt?.values {
             for alt in altValues {
-                appendIfNew(try parseRawEndpointSpec(alt))
+                let kindHint: EndpointKind? = altCursor < jsonExplicitKinds.count ? jsonExplicitKinds[altCursor] : nil
+                appendIfNew(try parseRawEndpointSpec(
+                    alt,
+                    kind: kindHint?.rawValue,
+                    preferHTTPS: normalizedTopLevelFP != nil && kindHint != .relay,
+                    allowLoopback: allowLoopback
+                ))
+                altCursor += 1
             }
         }
         if let altList = dto.alternate_urls {
             for alt in altList {
-                appendIfNew(try parseRawEndpointSpec(alt))
+                let kindHint: EndpointKind? = altCursor < jsonExplicitKinds.count ? jsonExplicitKinds[altCursor] : nil
+                appendIfNew(try parseRawEndpointSpec(
+                    alt,
+                    kind: kindHint?.rawValue,
+                    preferHTTPS: normalizedTopLevelFP != nil && kindHint != .relay,
+                    allowLoopback: allowLoopback
+                ))
+                altCursor += 1
             }
         }
 
@@ -338,12 +422,15 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             } else {
                 effectiveFP = Self.shouldBindTopLevelFingerprint(
                     url: spec.url,
-                    kind: kind,
-                    hasDirectLANInSet: hasDirectLAN,
-                    totalEndpoints: specs.count
+                    kind: kind
                 ) ? normalizedTopLevelFP : nil
             }
-            builtEndpoints.append(try ServerEndpoint(url: spec.url, kind: kind, pinnedCertSHA256: effectiveFP))
+            builtEndpoints.append(try ServerEndpoint(
+                url: spec.url,
+                kind: kind,
+                pinnedCertSHA256: effectiveFP,
+                allowLoopback: allowLoopback
+            ))
         }
 
         return try PairingURI(
@@ -352,7 +439,8 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
             suggestedName: dto.name ?? dto.server_name,
             alternateURLs: Array(builtEndpoints.dropFirst().map(\.url)),
             pinnedCertSHA256: normalizedTopLevelFP,
-            endpoints: builtEndpoints
+            endpoints: builtEndpoints,
+            allowLoopback: allowLoopback
         )
     }
 
@@ -365,16 +453,19 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
     private static func parseRawEndpointSpec(
         _ rawURLString: String,
         kind: String? = nil,
-        fp: String? = nil
+        fp: String? = nil,
+        preferHTTPS: Bool = false,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
     ) throws -> RawEndpointSpec? {
         let trimmedURL = rawURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else { return nil }
-        guard let parsed = URL(string: trimmedURL) else {
-            throw PairingURIError.invalidServerURL(.invalidURL(trimmedURL))
-        }
         let normalized: URL
         do {
-            normalized = try ServerProfile.validateAndNormalizeURL(parsed)
+            normalized = try ServerProfile.validateAndNormalizeURL(
+                trimmedURL,
+                preferHTTPS: preferHTTPS,
+                allowLoopback: allowLoopback
+            )
         } catch let error as ServerURLValidationError {
             throw PairingURIError.invalidServerURL(error)
         }
@@ -392,44 +483,60 @@ public struct PairingURI: Identifiable, Sendable, Equatable {
         return RawEndpointSpec(url: normalized, explicitKind: parsedKind, explicitFP: normalizedFP)
     }
 
+    private static func parseEndpointKindsList(_ rawEK: String?) -> [EndpointKind?] {
+        guard let rawEK = rawEK?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEK.isEmpty else {
+            return []
+        }
+        return rawEK
+            .split(separator: ",", omittingEmptySubsequences: false)
+            .map { segment in
+                let cleaned = segment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return cleaned.isEmpty ? nil : EndpointKind(rawValue: cleaned)
+            }
+    }
+
     private static func buildEndpoints(
-        urls: [URL],
-        topLevelFingerprint: String?
+        entries: [(url: URL, explicitKind: EndpointKind?)],
+        topLevelFingerprint: String?,
+        allowLoopback: Bool
     ) throws -> [ServerEndpoint] {
-        let hasDirectLAN = urls.contains { ServerProfile.isDirectLANHost($0.host ?? "") }
-        return try urls.map { url in
-            let kind = ServerEndpoint.inferKind(for: url, hasDirectLANPeer: hasDirectLAN)
+        let hasDirectLAN = entries.contains { entry in
+            if let explicitKind = entry.explicitKind {
+                return explicitKind == .directLAN
+            }
+            return ServerProfile.isDirectLANHost(entry.url.host ?? "")
+        }
+        return try entries.map { entry in
+            let kind = entry.explicitKind ?? ServerEndpoint.inferKind(for: entry.url, hasDirectLANPeer: hasDirectLAN)
             let boundFP = shouldBindTopLevelFingerprint(
-                url: url,
-                kind: kind,
-                hasDirectLANInSet: hasDirectLAN,
-                totalEndpoints: urls.count
+                url: entry.url,
+                kind: kind
             ) ? topLevelFingerprint : nil
-            return try ServerEndpoint(url: url, kind: kind, pinnedCertSHA256: boundFP)
+            return try ServerEndpoint(
+                url: entry.url,
+                kind: kind,
+                pinnedCertSHA256: boundFP,
+                allowLoopback: allowLoopback
+            )
         }
     }
 
-    /// Binds a top-level `fp=` SHA-256 fingerprint only to `https://` direct endpoints,
-    /// never overriding standard CA verification on public Relay endpoints.
+    /// Binds a top-level `fp=` SHA-256 fingerprint to any `https://` direct endpoint (`.directLAN` or
+    /// `.directPublic`, including custom domains and MagicDNS hosts paired with self-signed TLS),
+    /// while omitting the pin on explicit `.relay` endpoints so standard CA verification applies.
     private static func shouldBindTopLevelFingerprint(
         url: URL,
-        kind: EndpointKind,
-        hasDirectLANInSet: Bool,
-        totalEndpoints: Int
+        kind: EndpointKind
     ) -> Bool {
         guard url.scheme?.lowercased() == "https" else {
             return false
         }
         switch kind {
-        case .directLAN:
+        case .directLAN, .directPublic:
             return true
         case .relay:
             return false
-        case .directPublic:
-            if let host = url.host, ServerProfile.isIPAddressLiteral(host) {
-                return true
-            }
-            return !hasDirectLANInSet && totalEndpoints == 1
         }
     }
 

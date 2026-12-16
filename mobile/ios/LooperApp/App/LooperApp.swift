@@ -13,6 +13,7 @@ struct LooperApp: App {
 
     @State private var store: LooperStore
     @State private var isUnlocked: Bool
+    @State private var lastScenePhase: ScenePhase = .active
     @State private var authErrorMessage: String?
     @State private var incomingURLError: String?
 
@@ -57,9 +58,15 @@ struct LooperApp: App {
                 }
                 await syncIfUnlocked()
             }
-            .onChange(of: scenePhase) { _, newPhase in
+            .onChange(of: scenePhase) { oldPhase, newPhase in
                 switch newPhase {
                 case .active:
+                    let returningFromBackground = lastScenePhase == .background || oldPhase == .background
+                    lastScenePhase = .active
+                    let needsReconnect = store.connectionState != .connected || !store.isEventStreamActive
+                    guard returningFromBackground || needsReconnect || isLocked else {
+                        break
+                    }
                     Task {
                         if isLocked {
                             await authenticateWithBiometrics()
@@ -67,17 +74,27 @@ struct LooperApp: App {
                         await syncIfUnlocked()
                     }
                 case .background:
+                    lastScenePhase = .background
                     store.stopEventStream()
                     store.stopNetworkMonitoring()
                     if faceIDLockEnabled {
                         isUnlocked = false
                     }
-                default:
+                case .inactive:
+                    // Preserve `lastScenePhase` across transient `.inactive` transitions
+                    // (Control Center, Face ID, Local Network permission dialog) so
+                    // `.active -> .inactive -> .active` never churns a healthy SSE stream,
+                    // while `.background -> .inactive -> .active` still triggers full resync.
+                    break
+                @unknown default:
                     break
                 }
             }
             .onOpenURL { url in
                 if store.handleShareURL(url) {
+                    return
+                }
+                if store.handleDeepLinkURL(url) {
                     return
                 }
                 do {
@@ -115,7 +132,7 @@ struct LooperApp: App {
         store.startNetworkMonitoring()
         await store.handleForegroundResume()
         guard !isLocked, store.activeServer != nil else { return }
-        if store.connectionState == .connected {
+        if store.connectionState == .connected && !store.isEventStreamActive {
             store.startEventStream()
         }
     }

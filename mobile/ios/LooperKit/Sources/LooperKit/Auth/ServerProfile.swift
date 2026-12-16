@@ -37,6 +37,7 @@ public enum EndpointKind: String, Codable, Sendable, Equatable, Hashable, CaseIt
 public enum ServerURLValidationError: Error, LocalizedError, Sendable, Equatable {
     case invalidURL(String)
     case insecureScheme(String)
+    case loopbackNotAllowedOnDevice(String)
     case missingHost
     case credentialsNotAllowed
     case invalidCertificateFingerprint(String)
@@ -47,6 +48,8 @@ public enum ServerURLValidationError: Error, LocalizedError, Sendable, Equatable
             return "Invalid server URL: \(raw)"
         case .insecureScheme(let host):
             return "HTTPS is required for public server '\(host)'. Plain HTTP is only allowed for localhost or private LAN addresses (RFC1918, CGNAT, ULA/link-local, or .local)."
+        case .loopbackNotAllowedOnDevice(let host):
+            return "Cannot connect to loopback address '\(host)' from a physical iOS device because your Looper server is listening on your Mac's local loopback 127.0.0.1. Use your Mac's LAN IP (e.g. 192.168.x.x:8767), Tailscale IP, or Tunnel HTTPS URL instead."
         case .missingHost:
             return "Server URL must include a host."
         case .credentialsNotAllowed:
@@ -74,9 +77,15 @@ public struct ServerEndpoint: Identifiable, Codable, Sendable, Equatable, Hashab
     public init(
         url: URL,
         kind: EndpointKind? = nil,
-        pinnedCertSHA256: String? = nil
+        pinnedCertSHA256: String? = nil,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
     ) throws {
-        let normalizedURL = try ServerProfile.validateAndNormalizeURL(url)
+        let hasPin = pinnedCertSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let normalizedURL = try ServerProfile.validateAndNormalizeURL(
+            url,
+            preferHTTPS: hasPin,
+            allowLoopback: allowLoopback
+        )
         let resolvedKind = kind ?? Self.inferKind(for: normalizedURL)
 
         let normalizedPin: String?
@@ -454,11 +463,91 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Equatable, Hashabl
         endpoints = endpoints.filter { seen.insert($0.url).inserted }
     }
 
+    /// Default loopback policy: allowed on macOS tests and iOS Simulator, rejected on physical iOS devices
+    /// where `127.0.0.1` / `localhost` / `::1` would resolve to the phone itself instead of the Mac host.
+    public static var defaultAllowLoopback: Bool {
+        #if !targetEnvironment(simulator) && os(iOS)
+        return false
+        #else
+        return true
+        #endif
+    }
+
+    /// Parses and normalizes a raw server URL string, supporting bare host/IP inputs without an explicit
+    /// `http://` or `https://` scheme (e.g. `192.168.1.238:8767`, `my-mac.local:8767`, `100.64.1.2:8767`,
+    /// `looper.example.com`).
+    ///
+    /// Scheme-less private LAN / `.local` / CGNAT / loopback hosts default to `http://` unless
+    /// `preferHTTPS` is `true` (e.g. when a TLS certificate fingerprint is supplied); scheme-less
+    /// public hosts always default to `https://`.
+    public static func validateAndNormalizeURL(
+        _ rawString: String,
+        preferHTTPS: Bool = false,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
+    ) throws -> URL {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw ServerURLValidationError.invalidURL(rawString)
+        }
+
+        if trimmed.contains("://") {
+            guard let parsed = URL(string: trimmed) else {
+                throw ServerURLValidationError.invalidURL(rawString)
+            }
+            return try validateAndNormalizeURL(parsed, preferHTTPS: preferHTTPS, allowLoopback: allowLoopback)
+        }
+
+        // Reject incomplete scheme-only inputs like "http:" or "https:" while allowing bare IPv6 literals like "fe80::".
+        let isBareIPv6 = parseIPv6Bytes(trimmed) != nil
+        if !isBareIPv6 && trimmed.hasSuffix(":") {
+            throw ServerURLValidationError.invalidURL(rawString)
+        }
+
+        let authorityCandidate = isBareIPv6 ? "[\(trimmed)]" : trimmed
+        guard var probeComponents = URLComponents(string: "http://\(authorityCandidate)"),
+              let probeHost = probeComponents.host?.lowercased(),
+              !probeHost.isEmpty else {
+            throw ServerURLValidationError.invalidURL(rawString)
+        }
+
+        let chosenScheme: String
+        if preferHTTPS {
+            chosenScheme = "https"
+        } else if isDirectLANHost(probeHost) {
+            chosenScheme = "http"
+        } else {
+            chosenScheme = "https"
+        }
+
+        probeComponents.scheme = chosenScheme
+        guard let builtURL = probeComponents.url else {
+            throw ServerURLValidationError.invalidURL(rawString)
+        }
+        return try validateAndNormalizeURL(builtURL, preferHTTPS: preferHTTPS, allowLoopback: allowLoopback)
+    }
+
     /// Validates that public servers use `https://`, while allowing `http://` for loopback
     /// (`127.0.0.1`, `localhost`, `[::1]`) and private LAN addresses (RFC1918, RFC6598 CGNAT
     /// `100.64.0.0/10`, IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10`, and `.local` Bonjour names).
     /// Plaintext `http://` to public hosts is always rejected.
-    public static func validateAndNormalizeURL(_ url: URL) throws -> URL {
+    ///
+    /// Also handles scheme-less `URL` instances (e.g. `URL(string: "my-mac.local:8767")` where RFC 3986
+    /// parses `"my-mac.local"` as `scheme` with `host == nil`) and rejects loopback hosts when
+    /// `allowLoopback == false` (default on physical iOS devices).
+    public static func validateAndNormalizeURL(
+        _ url: URL,
+        preferHTTPS: Bool = false,
+        allowLoopback: Bool = ServerProfile.defaultAllowLoopback
+    ) throws -> URL {
+        if !url.absoluteString.contains("://") {
+            return try validateAndNormalizeURL(
+                url.absoluteString,
+                preferHTTPS: preferHTTPS,
+                allowLoopback: allowLoopback
+            )
+        }
+
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw ServerURLValidationError.invalidURL(url.absoluteString)
         }
@@ -470,6 +559,10 @@ public struct ServerProfile: Identifiable, Codable, Sendable, Equatable, Hashabl
         }
         if components.user != nil || components.password != nil {
             throw ServerURLValidationError.credentialsNotAllowed
+        }
+
+        if !allowLoopback && isLocalDevelopmentHost(host) {
+            throw ServerURLValidationError.loopbackNotAllowedOnDevice(host)
         }
 
         switch scheme {
