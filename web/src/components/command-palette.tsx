@@ -4,6 +4,7 @@ import {
   Bot,
   CalendarClock,
   ClipboardList,
+  FolderInput,
   KeyRound,
   Languages,
   LayoutDashboard,
@@ -39,6 +40,7 @@ import {
   listPlaybooks,
   type DigitalEmployeePlaybook,
 } from "@/lib/api-digital-employees";
+import { dispatchOpenImportSession } from "@/lib/api-session-import";
 import { applyLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
@@ -316,6 +318,22 @@ export function CommandPalette({
 
     const nextLocale: Locale = locale === "zh" ? "en" : "zh";
     out.push(
+      {
+        id: "action:import-cli-session",
+        groupId: "actions",
+        group: groupActions,
+        title: tx("导入本机 CLI 会话", "Import Local CLI Session"),
+        subtitle: tx(
+          "从 Claude Code、Codex、Agy、Pi 或 Grok 历史会话导入到工作台",
+          "Import a local Claude Code, Codex, Agy, Pi, or Grok session into Work",
+        ),
+        keywords: "import session cli claude codex agy pi grok transcript paseo 导入 会话 历史 续聊",
+        icon: FolderInput,
+        run: () => {
+          onNavigatePage("work");
+          window.setTimeout(() => dispatchOpenImportSession(), 40);
+        },
+      },
       {
         id: "action:toggle-locale",
         groupId: "actions",

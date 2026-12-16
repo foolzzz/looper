@@ -307,6 +307,7 @@ export function WorkList({
         <WorkAgentSessions
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
+          preferredProjectId={selectedProjectId || preferredProjectId}
           refreshToken={sessionRefreshToken}
           finderAvailable={finder !== false}
           newSessionButtonRef={newSessionBtnRef}
