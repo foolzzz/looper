@@ -39,6 +39,19 @@ export interface PopOutWindowResult {
   error?: string;
 }
 
+export interface OpenPopoutPayload {
+  key: string;
+  routeHash: string;
+  title?: string;
+}
+
+export interface OpenPopoutResult {
+  ok: boolean;
+  reused?: boolean;
+  windowId?: number;
+  error?: string;
+}
+
 contextBridge.exposeInMainWorld("looperDesktop", {
   isDesktop: true as const,
   getContext: (): Promise<DesktopBridgeContext> =>
@@ -56,6 +69,8 @@ contextBridge.exposeInMainWorld("looperDesktop", {
     ipcRenderer.invoke("looper-desktop:set-locale", locale),
   popOutWindow: (options?: PopOutWindowOptions): Promise<PopOutWindowResult> =>
     ipcRenderer.invoke("looper-desktop:pop-out-window", options ?? {}),
+  openPopout: (payload: OpenPopoutPayload): Promise<OpenPopoutResult> =>
+    ipcRenderer.invoke("looper-desktop:open-popout", payload),
   desktopService: {
     status: (): Promise<DesktopServiceStatus> =>
       ipcRenderer.invoke("looper-desktop:desktop-service-status"),

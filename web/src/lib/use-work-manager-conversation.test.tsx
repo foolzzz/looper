@@ -364,7 +364,7 @@ describe("Work default Manager", () => {
       expect(host.querySelector(`[data-message-id="${idSt}:reply"]`)?.textContent).toContain("已停止");
     });
 
-    it("hides hint and button when can_steer is false, keeps draft, and shows 中途并入未启用", async () => {
+    it("falls back to priority-front queue at index 0 with localized notice when can_steer is false", async () => {
       api.fetchChatTurn.mockImplementation(async () => {
         const first = api.sendChat.mock.calls[0];
         return first ? turn(first[2], true, false) : null;
@@ -375,15 +375,17 @@ describe("Work default Manager", () => {
       expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列，Esc 停止");
       expect(steerBtn()).toBeUndefined();
 
-      type("保留草稿");
+      stage();
+      type("优先插队消息");
       act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
       await flush();
       expect(api.sendChat).toHaveBeenCalledOnce();
-      expect(input().value).toBe("保留草稿");
-      expect(host.textContent).toContain("中途并入未启用");
+      expect(input().value).toBe("");
+      expect(adapter.staged).toEqual(["优先插队消息", "queued"]);
+      expect(host.textContent).toContain("当前运行时不支持中途插入，已置顶排队将在本轮结束后优先发送");
     });
 
-    it("restores draft and staged and shows 中途并入未启用 on 409 mid_turn_input_off", async () => {
+    it("prioritizes draft to index 0 and shows fallback notice on 409 mid_turn_input_off", async () => {
       api.fetchChatTurn.mockImplementation(async () => {
         const first = api.sendChat.mock.calls[0];
         return first ? turn(first[2], true, true) : null;
@@ -398,10 +400,34 @@ describe("Work default Manager", () => {
       act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
       await flush();
 
-      expect(adapter.staged).toEqual(["queued"]);
-      expect(input().value).toBe("未发草稿");
-      expect(host.textContent).toContain("中途并入未启用");
+      expect(adapter.staged).toEqual(["未发草稿", "queued"]);
+      expect(input().value).toBe("");
+      expect(host.textContent).toContain("当前运行时不支持中途插入，已置顶排队将在本轮结束后优先发送");
       expect(steerBtn()).toBeUndefined();
+    });
+
+    it("enables live delivery=steer for custom specialist Manager sessions", async () => {
+      api.fetchChatTurn.mockImplementation(async () => {
+        const first = api.sendChat.mock.calls[0];
+        return first ? turn(first[2], true, true) : null;
+      });
+      function FleetHarness() {
+        adapter = useWorkManagerConversation({ managerId: "manager-ops", sessionId: "session-custom-7" });
+        return <WorkConversation {...adapter} />;
+      }
+      await act(async () => { root.render(<FleetHarness />); });
+      await flush();
+      await send("ops turn A");
+      expect(adapter.canSteer).toBe(true);
+
+      type("ops steer");
+      act(() => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+
+      expect(api.sendChat).toHaveBeenCalledTimes(2);
+      expect(api.sendChat.mock.calls[1][1]).toBe("session-custom-7");
+      expect(api.sendChat.mock.calls[1][3]).toEqual({ kind: "manager", id: "manager-ops" });
+      expect(api.sendChat.mock.calls[1][4]).toMatchObject({ delivery: "steer" });
     });
 
     it("applies can_stop and can_steer immediately from turn.started SSE without waiting for poll", async () => {

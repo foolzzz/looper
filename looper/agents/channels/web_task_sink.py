@@ -41,6 +41,15 @@ class WebTaskSink:
     async def delta(self, text: str) -> None:
         await self._publish(MessageType.STATUS_UPDATE, {"text": text, "delta": True})
 
+    async def turn_started(self, *, can_stop: bool, can_steer: bool) -> None:
+        await self._publish(MessageType.STATUS_UPDATE, {"turn_started": {"can_stop": can_stop, "can_steer": can_steer}})
+
+    async def phase(self, label: str, *, steer: str | None = None) -> None:
+        payload: dict[str, Any] = {"text": label}
+        if steer:
+            payload["steer"] = steer
+        await self._publish(MessageType.STATUS_UPDATE, payload)
+
     async def tool(self, record: Any) -> None:
         from ...db.chat import save_message
 
@@ -59,15 +68,18 @@ class WebTaskSink:
                            role="event", content=json.dumps(body, ensure_ascii=False))
         await self._publish(MessageType.STATUS_UPDATE, {"task_event": body})
 
-    async def final(self, text: str, outcome: str) -> None:
+    async def final(self, text: str, outcome: str, *, ephemeral: bool = False) -> None:
+        from ..status_card import EPHEMERAL_CHAT
         from ..task_commands import ENTRY_COMMAND_REPLY
 
         payload = {"text": text, "outcome": outcome}
         if outcome == "command":
             payload["entry_kind"] = ENTRY_COMMAND_REPLY
-        await self._publish(MessageType.AGENT_REPLY, payload)
+        metadata = {EPHEMERAL_CHAT: True} if ephemeral else None
+        await self._publish(MessageType.AGENT_REPLY, payload, metadata=metadata)
 
-    async def _publish(self, message_type: MessageType, payload: dict[str, Any]) -> None:
+    async def _publish(self, message_type: MessageType, payload: dict[str, Any], *,
+                       metadata: dict[str, Any] | None = None) -> None:
         await self._bus.publish(MessageEnvelope.create(
             source=task_manager_address(self._task_id), target=self._web, message_type=message_type,
-            payload=payload, correlation_id=self._correlation_id))
+            payload=payload, correlation_id=self._correlation_id, metadata=metadata))

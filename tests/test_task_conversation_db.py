@@ -534,9 +534,9 @@ def _stripped_document():
     request_schema = send["requestBody"]["content"]["application/json"]["schema"]
     request_schema["properties"].pop("delivery")
     send["description"] = send["description"].replace(
-        "delivery=steer asks to join the default Manager's running reply now (queue, the default, waits for its own "
+        "delivery=steer asks to join the target agent's running reply now (queue, the default, waits for its own "
         "turn); it conflicts with mid_turn_input_off when mid-turn input is off and is invalid with attachments or "
-        "for any other target. ", "")
+        "unsupported targets. ", "")
     schemas["OperatorChatAgentPhase"]["properties"].pop("steer")
     schemas["ChatTurn"]["properties"].pop("can_steer")
     schemas["ChatTurn"]["required"].remove("can_steer")

@@ -1,5 +1,6 @@
 import { sendChat, streamChatReply, type ChatTarget } from "@/lib/api";
-import { pullBack, STAGED_SEPARATOR, type SteerState } from "@/lib/composer";
+import { pullBack, STAGED_MAX, STAGED_SEPARATOR, type SteerState } from "@/lib/composer";
+import type { Locale } from "@/lib/i18n";
 import { V1Error } from "@/lib/v1";
 
 export interface SteerRollback {
@@ -23,6 +24,47 @@ export interface SteerStreamInput {
 
 export function isMidTurnInputOff(error: unknown): boolean {
   return error instanceof V1Error && error.code === "mid_turn_input_off";
+}
+
+export function isSteerRefused(error: unknown): boolean {
+  if (isMidTurnInputOff(error)) return true;
+  if (!(error instanceof V1Error)) return false;
+  return error.status === 400 && error.field === "delivery";
+}
+
+export function steerFallbackNotice(locale: Locale = "zh"): string {
+  return locale === "en"
+    ? "Runtime does not support live mid-turn steer; prioritized next in queue"
+    : "当前运行时不支持中途插入，已置顶排队将在本轮结束后优先发送";
+}
+
+/** Inserts a trimmed message at index 0 (priority front) of the staged queue within STAGED_MAX. */
+export function prioritizeFront(staged: string[], text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return staged;
+  return [trimmed, ...staged].slice(0, STAGED_MAX);
+}
+
+/**
+ * Fallback when live mid-turn steer is refused while a turn is still replying:
+ * places the attempted steer message at index 0 (priority front) of the staged queue so it sends next.
+ */
+export function prioritizeSteerFallback(
+  rollback: SteerRollback,
+  currentStaged: string[],
+  currentDraft: string,
+  stillReplying: boolean,
+): { staged: string[]; draft: string } {
+  if (!stillReplying) {
+    return restoreSteerInput(rollback, currentStaged, currentDraft, false);
+  }
+  const trimmedDraft = rollback.draft.trim();
+  const staged = [
+    ...(trimmedDraft ? [trimmedDraft] : []),
+    ...rollback.staged,
+    ...currentStaged,
+  ].slice(0, STAGED_MAX);
+  return { staged, draft: currentDraft };
 }
 
 /** Restores the staged items and draft of a rejected steer ahead of any newer input. */

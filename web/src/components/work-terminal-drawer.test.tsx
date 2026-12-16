@@ -2,7 +2,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { stripAnsi, WorkTerminalDrawer, type DesktopTerminalBridge } from "@/components/work-terminal-drawer";
+import {
+  buildCliResumeCommand,
+  extractTerminalErrorSnippet,
+  stripAnsi,
+  WorkTerminalDrawer,
+  type DesktopTerminalBridge,
+} from "@/components/work-terminal-drawer";
+import * as api from "@/lib/api";
+import { LOCALE_STORAGE_KEY } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,6 +31,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   delete (window as unknown as { looperDesktop?: unknown }).looperDesktop;
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -174,5 +183,285 @@ describe("WorkTerminalDrawer", () => {
     await settle();
     expect(bridge.close).toHaveBeenCalledWith("term-2");
     expect(host.querySelectorAll('[role="tab"]')).toHaveLength(2);
+  });
+
+  it("derives grok and existing native CLI resume commands safely", () => {
+    expect(buildCliResumeCommand("grok", "sess_grok-99")).toBe("grok --continue sess_grok-99");
+    expect(buildCliResumeCommand("GROK", "  sess.1:2  ")).toBe("grok --continue sess.1:2");
+    expect(buildCliResumeCommand("grok", null)).toBe("grok");
+    expect(buildCliResumeCommand("grok", "bad; rm -rf /")).toBe("grok");
+    expect(buildCliResumeCommand("claude-code", "sess-1")).toBe("claude --resume sess-1");
+    expect(buildCliResumeCommand("codex", "thread-1")).toBe("codex resume thread-1");
+    expect(buildCliResumeCommand("agy", "ignored")).toBe("agy");
+    expect(buildCliResumeCommand("unknown", "sid")).toBeNull();
+  });
+
+  it("extracts terminal error snippets cleanly across tracebacks, test failures, fallbacks, and length caps", () => {
+    expect(extractTerminalErrorSnippet("")).toBeNull();
+    expect(extractTerminalErrorSnippet("\x1b[32m   \x1b[0m\n\n")).toBeNull();
+    expect(extractTerminalErrorSnippet("Error: boom", 0)).toBeNull();
+
+    // Strips ANSI and extracts Python traceback from block start through final exception.
+    const pyOutput = [
+      "collecting tests...",
+      "test_ok PASSED",
+      "\x1b[31mTraceback (most recent call last):\x1b[0m",
+      '  File "app.py", line 14, in <module>',
+      "    run()",
+      '  File "app.py", line 8, in run',
+      '    raise TypeError("bad arg")',
+      "\x1b[1;31mTypeError: bad arg\x1b[0m",
+    ].join("\n");
+    const pySnippet = extractTerminalErrorSnippet(pyOutput);
+    expect(pySnippet).toBe(
+      [
+        "Traceback (most recent call last):",
+        '  File "app.py", line 14, in <module>',
+        "    run()",
+        '  File "app.py", line 8, in run',
+        '    raise TypeError("bad arg")',
+        "TypeError: bad arg",
+      ].join("\n"),
+    );
+
+    // Extracts Vitest / Jest FAIL block without earlier passing lines.
+    const vitestOutput = [
+      "✓ src/ok.test.ts (3)",
+      "✓ src/other.test.ts (2)",
+      "\x1b[31mFAIL  src/broken.test.tsx > Suite > fails\x1b[0m",
+      "AssertionError: expected 1 to be 2",
+      "  at src/broken.test.tsx:18:5",
+      "Test Files  1 failed (3)",
+    ].join("\n");
+    const vitestSnippet = extractTerminalErrorSnippet(vitestOutput);
+    expect(vitestSnippet).toContain("FAIL  src/broken.test.tsx > Suite > fails");
+    expect(vitestSnippet).toContain("AssertionError: expected 1 to be 2");
+    expect(vitestSnippet).not.toContain("src/ok.test.ts");
+
+    // Falls back to trailing 40 non-empty lines when no error marker is present.
+    const plainLines = Array.from({ length: 55 }, (_, i) => `log-line-${i + 1}`);
+    const fallbackSnippet = extractTerminalErrorSnippet(plainLines.join("\n\n"))!;
+    const fallbackResultLines = fallbackSnippet.split("\n");
+    expect(fallbackResultLines).toHaveLength(40);
+    expect(fallbackResultLines[0]).toBe("log-line-16");
+    expect(fallbackResultLines[39]).toBe("log-line-55");
+
+    // Respects maxChars cap while retaining error start and final failure message.
+    const longError = [
+      "Traceback (most recent call last):",
+      ...Array.from({ length: 40 }, (_, i) => `  File "mod_${i}.py", line ${i + 1}, in fn_${i}`),
+      "TypeError: final-boom",
+    ].join("\n");
+    const capped = extractTerminalErrorSnippet(longError, 140)!;
+    expect(capped.length).toBeLessThanOrEqual(140);
+    expect(capped).toContain("Traceback (most recent call last):");
+    expect(capped).toContain("TypeError: final-boom");
+  });
+
+  it("sends terminal error snippets via onSendToAgent callback and prioritizes active selection", async () => {
+    const dataListeners = new Set<(ev: { sessionId: string; data: string }) => void>();
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn().mockResolvedValue({ ok: true, sessionId: "term-cb", cwd: "/tmp/repo" }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn((cb) => { dataListeners.add(cb); return () => { dataListeners.delete(cb); }; }),
+      onExit: vi.fn(() => () => {}),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+    const onSendToAgent = vi.fn().mockResolvedValue(undefined);
+
+    await act(async () => {
+      root.render(
+        <WorkTerminalDrawer cwd="/tmp/repo" open onClose={vi.fn()} onSendToAgent={onSendToAgent} />,
+      );
+    });
+    await settle();
+
+    const sendBtn = () => host.querySelector<HTMLButtonElement>('button[aria-label="报错发给智能体"]')!;
+    expect(sendBtn().disabled).toBe(true);
+
+    act(() => {
+      for (const cb of dataListeners) {
+        cb({
+          sessionId: "term-cb",
+          data: "boot ok\n\x1b[31mError: module not found\x1b[0m\nexit code 1\n",
+        });
+      }
+    });
+    expect(sendBtn().disabled).toBe(false);
+
+    await act(async () => { sendBtn().click(); });
+    await settle();
+
+    expect(onSendToAgent).toHaveBeenCalledTimes(1);
+    const sentPrompt = onSendToAgent.mock.calls[0][0] as string;
+    expect(sentPrompt).toContain("```text");
+    expect(sentPrompt).toContain("Error: module not found");
+    expect(sentPrompt).toContain("/tmp/repo");
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("已发送报错给智能体");
+
+    // Selection takes priority over full output buffer when present.
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "\x1b[31mselected-error-line\x1b[0m",
+      anchorNode: null,
+    } as unknown as Selection);
+    await act(async () => { sendBtn().click(); });
+    await settle();
+
+    expect(onSendToAgent).toHaveBeenCalledTimes(2);
+    expect(onSendToAgent.mock.calls[1][0]).toContain("selected-error-line");
+    expect(onSendToAgent.mock.calls[1][0]).not.toContain("module not found");
+  });
+
+  it("delivers error snippets to taskId via steer first and falls back to queued sendChat", async () => {
+    const dataListeners = new Set<(ev: { sessionId: string; data: string }) => void>();
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn().mockResolvedValue({ ok: true, sessionId: "term-task", cwd: "/tmp/repo" }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn((cb) => { dataListeners.add(cb); return () => { dataListeners.delete(cb); }; }),
+      onExit: vi.fn(() => () => {}),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+
+    const sendChatSpy = vi.spyOn(api, "sendChat")
+      .mockRejectedValueOnce(new Error("Mid-turn input is off"))
+      .mockResolvedValueOnce({ correlation_id: "corr-fallback" });
+
+    await act(async () => {
+      root.render(<WorkTerminalDrawer cwd="/tmp/repo" open onClose={vi.fn()} taskId="task-42" />);
+    });
+    await settle();
+
+    act(() => {
+      for (const cb of dataListeners) {
+        cb({ sessionId: "term-task", data: "npm ERR! code ENOENT\nnpm ERR! missing script\n" });
+      }
+    });
+
+    const sendBtn = host.querySelector<HTMLButtonElement>('button[aria-label="报错发给智能体"]')!;
+    await act(async () => { sendBtn.click(); });
+    await settle();
+
+    expect(sendChatSpy).toHaveBeenCalledTimes(2);
+    expect(sendChatSpy.mock.calls[0][0]).toContain("npm ERR! code ENOENT");
+    expect(sendChatSpy.mock.calls[0][1]).toBe("task-chat:task-42");
+    expect(sendChatSpy.mock.calls[0][3]).toEqual({ kind: "task", task_id: "task-42" });
+    expect(sendChatSpy.mock.calls[0][4]).toEqual({ delivery: "steer" });
+
+    expect(sendChatSpy.mock.calls[1][0]).toContain("npm ERR! code ENOENT");
+    expect(sendChatSpy.mock.calls[1][1]).toBe("task-chat:task-42");
+    expect(sendChatSpy.mock.calls[1][3]).toEqual({ kind: "task", task_id: "task-42" });
+    expect(sendChatSpy.mock.calls[1][4]).toBeUndefined();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("已发送报错给智能体");
+  });
+
+  it("falls back to copying formatted diagnostic prompt to clipboard when no callback or taskId is provided", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    const dataListeners = new Set<(ev: { sessionId: string; data: string }) => void>();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn().mockResolvedValue({ ok: true, sessionId: "term-clip", cwd: "/tmp/repo" }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn((cb) => { dataListeners.add(cb); return () => { dataListeners.delete(cb); }; }),
+      onExit: vi.fn(() => () => {}),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = { terminal: bridge };
+
+    await act(async () => {
+      root.render(<WorkTerminalDrawer cwd="/tmp/repo" open onClose={vi.fn()} />);
+    });
+    await settle();
+
+    act(() => {
+      for (const cb of dataListeners) {
+        cb({ sessionId: "term-clip", data: "panic: runtime error: index out of range\n" });
+      }
+    });
+
+    const sendBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Send Error to Agent"]')!;
+    expect(sendBtn.disabled).toBe(false);
+    await act(async () => { sendBtn.click(); });
+    await settle();
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copiedPrompt = writeText.mock.calls[0][0] as string;
+    expect(copiedPrompt).toContain("Please diagnose and fix the following terminal error");
+    expect(copiedPrompt).toContain("```text");
+    expect(copiedPrompt).toContain("panic: runtime error: index out of range");
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("Error prompt copied to clipboard");
+  });
+
+  it("renders worktree app launcher via listApps/openPath with error feedback and supports Copy Path", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    const listApps = vi.fn().mockResolvedValue([
+      { id: "cursor", label: "Cursor" },
+      { id: "vscode", label: "VS Code" },
+      { id: "finder", label: "Finder" },
+    ]);
+    const openPath = vi.fn()
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, error: "VS Code binary not found" });
+
+    const bridge: DesktopTerminalBridge = {
+      open: vi.fn().mockResolvedValue({ ok: true, sessionId: "term-app", cwd: "/tmp/worktree-a" }),
+      write: vi.fn().mockResolvedValue(true),
+      close: vi.fn().mockResolvedValue(true),
+      onData: vi.fn(() => () => {}),
+      onExit: vi.fn(() => () => {}),
+    };
+    (window as unknown as { looperDesktop?: unknown }).looperDesktop = {
+      terminal: bridge,
+      getContext: vi.fn().mockResolvedValue({
+        isDesktop: true,
+        isLocalServer: true,
+        serverId: "local",
+        serverName: "Local",
+      }),
+      listApps,
+      openPath,
+    };
+
+    await act(async () => {
+      root.render(<WorkTerminalDrawer cwd="/tmp/worktree-a" open onClose={vi.fn()} />);
+    });
+    await settle();
+
+    expect(listApps).toHaveBeenCalledTimes(1);
+
+    // Copy Path copies cwd directly to clipboard.
+    const copyPathBtn = host.querySelector<HTMLButtonElement>('button[aria-label="复制目录"]')!;
+    await act(async () => { copyPathBtn.click(); });
+    await settle();
+    expect(writeText).toHaveBeenCalledWith("/tmp/worktree-a");
+
+    // Default launcher opens first app (Cursor).
+    const openCursorBtn = host.querySelector<HTMLButtonElement>('button[aria-label="在 Cursor 中打开"]')!;
+    await act(async () => { openCursorBtn.click(); });
+    await settle();
+    expect(openPath).toHaveBeenCalledWith("/tmp/worktree-a", "cursor");
+
+    // Switch app selector to VS Code and verify inline error feedback on openPath failure.
+    const appSelect = host.querySelector<HTMLSelectElement>('select[aria-label="选择打开目录的应用"]')!;
+    await act(async () => {
+      appSelect.value = "vscode";
+      appSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const openVscodeBtn = host.querySelector<HTMLButtonElement>('button[aria-label="在 VS Code 中打开"]')!;
+    await act(async () => { openVscodeBtn.click(); });
+    await settle();
+
+    expect(openPath).toHaveBeenCalledWith("/tmp/worktree-a", "vscode");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("VS Code binary not found");
   });
 });

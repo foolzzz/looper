@@ -9,6 +9,7 @@ import {
   Smartphone,
   Tablet,
 } from "lucide-react";
+import { PopoutButton } from "@/components/popout-button";
 import { Button } from "@/components/ui/button";
 import { fetchTaskPortsList, type TaskLocalPort } from "@/lib/api";
 import { errorText } from "@/lib/use-action";
@@ -439,6 +440,10 @@ export function WorkLivePreview({
               <span className="hidden sm:inline">外部打开</span>
             </a>
           )}
+          <PopoutButton
+            popoutKey={`preview:${taskId}`}
+            routeHash={`work/task/${encodeURIComponent(taskId)}`}
+          />
         </form>
         {urlError && <p role="alert" className="text-[11px] text-destructive">{urlError}</p>}
 
