@@ -12,7 +12,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..db import agent_setting_layers as db_layers, chat, profile_registry as db_registry, role_configs as db_role_configs, tasks
-from .agent_settings import AgentSettings, AgentType, Layer, index_layers, load_agent_settings, resolve
+from .agent_settings import (
+    AgentSettings, AgentType, Layer, filter_supported_kwargs, index_layers, load_agent_settings, resolve,
+)
 from . import task_manager_runtime
 from .ops import ErrorCode, OpError
 from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection, selection_lock
@@ -69,8 +71,10 @@ async def load_task_manager_settings(
         project_id=task.get("project_id"),
         task_id=task["id"],
         manager_session=False,
-        new_session=new_session,
-        sticky_account_id=sticky_account_id,
+        **filter_supported_kwargs(
+            load_agent_settings,
+            {"new_session": new_session, "sticky_account_id": sticky_account_id},
+        ),
     )
 
 

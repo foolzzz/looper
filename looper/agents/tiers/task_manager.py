@@ -21,7 +21,7 @@ from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
-from ..agent_settings import Access, AgentType, Launch
+from ..agent_settings import Access, AgentType, Launch, filter_supported_kwargs
 from .. import research
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
@@ -576,10 +576,16 @@ class TaskManagerAgent:
             raise Refused(RefuseReason.WORKSPACE, "The task no longer exists.")
         if not self.session_id:
             self._sticky_pool_account_id = None
-        settings = await task_manager_settings.load_task_manager_settings(
+        loader = task_manager_settings.load_task_manager_settings
+        settings = await loader(
             task,
-            new_session=not bool(self.session_id),
-            sticky_account_id=self._sticky_pool_account_id if self.session_id else None,
+            **filter_supported_kwargs(
+                loader,
+                {
+                    "new_session": not bool(self.session_id),
+                    "sticky_account_id": self._sticky_pool_account_id if self.session_id else None,
+                },
+            ),
         )
         if settings.pool_account is not None:
             self._sticky_pool_account_id = settings.pool_account.account_id

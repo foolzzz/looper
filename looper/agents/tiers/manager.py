@@ -54,7 +54,9 @@ from ..bus import MessageBus, Settlement
 from ..channels import lark_quote
 from ..channels.chat_history import CHAT_RECORD, chat_record
 from ..supervisor import cancel_and_wait
-from ..agent_settings import Access, AgentSettings, AgentType, Harness, Launch, Layer, load_agent_settings
+from ..agent_settings import (
+    Access, AgentSettings, AgentType, Harness, Launch, Layer, filter_supported_kwargs, load_agent_settings,
+)
 from ..session_profile import (
     Effect, ProfileCommandKind, ProfileRefError, SessionProfileResult, choices as profile_choices, display_name,
     effect as profile_effect, format_list, parse_profile_command, resolve_ref,
@@ -3283,8 +3285,10 @@ class ManagerAgent:
             AgentType.MANAGER,
             manager_id=self.agent_id,
             wait=wait,
-            new_session=not has_existing_session,
-            sticky_account_id=sticky_account_id,
+            **filter_supported_kwargs(
+                load_agent_settings,
+                {"new_session": not has_existing_session, "sticky_account_id": sticky_account_id},
+            ),
             **own,
         )
         if agent_settings.error is not None:
@@ -3318,8 +3322,10 @@ class ManagerAgent:
                     preferred_account_id=pinned,
                     profile_id=agent_settings.profile.id,
                     touch=False,
-                    new_session=not has_existing_session,
-                    sticky_account_id=sticky_account_id,
+                    **filter_supported_kwargs(
+                        account_pool.select_account_for_launch,
+                        {"new_session": not has_existing_session, "sticky_account_id": sticky_account_id},
+                    ),
                 )
                 if reselected is not None:
                     agent_settings = replace(agent_settings, pool_account=reselected)

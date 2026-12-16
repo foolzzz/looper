@@ -58,6 +58,7 @@ a Worker or Reviewer run, or a first read, uses the built-in defaults.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -89,6 +90,24 @@ if TYPE_CHECKING:
     from .runtimes.pricing import PriceSnapshot
 
 logger = logging.getLogger(__name__)
+
+
+def filter_supported_kwargs(fn: Any, optional_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return non-default ``optional_kwargs`` accepted by ``fn`` (supports legacy monkeypatched test stubs and strict mocks)."""
+    active = {
+        k: v
+        for k, v in optional_kwargs.items()
+        if not (k == "new_session" and v is True) and not (k == "sticky_account_id" and v is None)
+    }
+    if not active:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return active
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return active
+    return {k: v for k, v in active.items() if k in params}
 
 
 # The built-in harness has three parts. Its boundaries are kept apart (``HARNESS_BOUNDARIES``): every run of a role a

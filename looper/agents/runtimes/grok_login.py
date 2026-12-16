@@ -152,8 +152,7 @@ async def inspect_at_start(runtime_root: Path) -> str | None:
         all_pooled, active_count = False, 0
     if all_pooled and active_count > 0:
         grok_dir = Path(runtime_root).absolute() / ".local" / "grok"
-        if grok_dir.is_dir():
-            await asyncio.to_thread(_mark_legacy_pooled_homes, grok_dir)
+        await asyncio.to_thread(_mark_legacy_pooled_homes, grok_dir)
         try:
             await clear_problem()
         except Exception:

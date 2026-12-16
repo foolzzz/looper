@@ -130,7 +130,9 @@ from ..bus import MessageBus
 from ..supervisor import cancel_and_wait
 from ..kept_run import AdoptOutcome, AdoptResult, RunHold
 from .. import fallback_policy
-from ..agent_settings import AgentSettings, AgentType, Harness, Launch, fallback_settings, load_agent_settings
+from ..agent_settings import (
+    AgentSettings, AgentType, Harness, Launch, fallback_settings, filter_supported_kwargs, load_agent_settings,
+)
 from .. import research
 from ..library import EMPTY_LIBRARY
 from ..model_use_override import OverrideUnavailable, load_override_settings
@@ -8781,8 +8783,10 @@ class PlannerAgent:
             AgentType.PLANNER,
             plan.project_id or None,
             self._task_id,
-            new_session=not has_existing_session,
-            sticky_account_id=sticky_account_id,
+            **filter_supported_kwargs(
+                load_agent_settings,
+                {"new_session": not has_existing_session, "sticky_account_id": sticky_account_id},
+            ),
         )
         if agent_settings.error is not None:
             await self._activity("error", f"Warning: {agent_settings.error}"[:500], category=db_activity.ActivityCategory.PROGRESS)
