@@ -281,7 +281,7 @@ def test_default_only_baseline_hides_section_and_keeps_global_catalog_entry(inst
     listed.value.finished()
     expect(page.get_by_role("button", name="Edit Manager Manager", exact=True)).to_be_visible()
     expect(_section(page, "Manager")).to_have_count(0)
-    page.get_by_role("button", name="Skills & MCP", exact=True).click()
+    page.get_by_role("link", name="Skills & MCP", exact=True).click()
     expect(page).to_have_url(f"{base}/#settings/catalog")
     expect(page.get_by_text("example-greeting", exact=True)).to_be_visible()
 

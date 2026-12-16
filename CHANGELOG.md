@@ -18,6 +18,57 @@ How the agent system works today is described in
 
 ## [Unreleased]
 
+## [2.15.88] - 2026-12-16
+
+### Added
+
+- **Bidirectional local CLI session relay**: added operator-only `/api/v1/session_import/get_session_link`, `/api/v1/session_import/sync_session`, and `/api/v1/session_import/prepare_cli_handoff` operations along with a Manager conversation relay bar and inline sync button in the session import dialog to inspect upstream CLI updates, incrementally append new turns, and generate confined Markdown handoff briefs with ready-to-copy CLI continuation commands.
+- **Project-scope workspace file explorer and enhanced `⌘S` code editor**: added operator-only `/api/v1/projects/files_list`, `/api/v1/projects/file_read`, and `/api/v1/projects/file_write` endpoints sharing confined optimistic-lock file I/O with task workspaces, mounted a collapsible Workspace Files section on the project overview page, and upgraded the inline editor with a synchronized line-number gutter, `Tab`/`Shift+Tab` indentation, unsaved tab dirty dots and discard guards, inline diff preview before saving, and one-click post-save chat path referencing.
+
+- **Work Computer Use Live Inspector tab (`画面实况` / `Computer Use`)**: added a lazily mounted Computer Use inspector panel inside `#work` showing Mode A/B session state, Mode C macOS desktop service trust indicators (`Accessibility` / `Screen Recording`) with a 1-click emergency stop button, inline browser/desktop approval cards with digest and binding-hash verification, an audited action timeline with screenshot preview modal, and a graceful `#settings/browser` enablement guide when disabled.
+- **Mode M iOS Simulator loopback verification harness (`scripts/ios/sim_mode_m.py`)**: added Simulator-only (`#if targetEnvironment(simulator)`) loopback auto-pair and initial-tab launch arguments (`SimulatorLaunchConfig`) in `LooperKit` / `LooperApp`, alongside a stdlib Python CLI that builds unsigned `LooperApp`, captures per-tab Simulator screenshots, checks process state, and writes `manifest.json`.
+- **Native speech dictation in iOS ManagerChat (`SpeechDictationController`)**: added tap-to-dictate / stop-to-insert speech-to-text powered by `SFSpeechRecognizer` and `AVAudioEngine` with graceful Simulator and permission-denial handling.
+
+- **Warm standby ACP session pool & instant turn-stage feedback**: added a
+  bounded, spec-fingerprinted `WarmAcpPool` (`looper/agents/runtimes/warm_pool.py`)
+  that keeps at most one pre-initialized ACP v1 standby process
+  (`initialize` + `session/new` + optional `session/set_model`) per spec
+  fingerprint (global LRU cap `max_total=2`, `idle_ttl_seconds=600.0`,
+  deduplicated background priming with exponential failure backoff, and clean
+  `proc_tree.end` eviction on expiry/death/invalidation/shutdown). Wired fresh
+  session adoption into `AcpResidentSession` and `AgyChannel`, and emitted an
+  immediate `system/turn_stage` (`prompt_dispatched`) event when
+  `session/prompt` is dispatched so streaming listeners get instant turn-ack
+  feedback before the first model token arrives.
+
+- **Interactive Artifacts Canvas (`#work`)**: Added a dedicated `Artifacts` (`画布产物`) split-pane tab and inline `"Open in Canvas (vN)"` pills on structured assistant code blocks (`html`, `svg`, `mermaid`, `table`/`csv`/large Markdown tables, and `.canvas` JSON Canvas). Includes strict CSP-hardened `<iframe sandbox="allow-scripts" srcDoc>` isolation, interactive Mermaid/table/JSON Canvas renderers with zoom/pan and filtering/sorting, cross-message version chains (`v1..vN`) with unified line diffs, Point-and-Revise scoped annotations back to the chat composer, local file downloads, and workspace `docs/` saving via `tasks.file_write`.
+
+- **Multi-Repo Workspace Groups (W14-B)**: Projects can now link up to 8 local companion Git repositories (persisted in `system_settings["projects.workspace_groups"]`) with strict symlink/repo-root/alias validation, atomic aligned task worktree provisioning with automatic rollback on partial failure, concurrent cross-repo status & diff aggregation, and dirty-protected cleanup via `/api/v1/workspace_groups/*`. Added a Project Settings Companion Repositories configuration card and a lazy-loaded cross-repo switcher bar inside the Workbench Git & PR panel.
+
+- **RFC 0001-compliant smart tiered model routing, deterministic no-progress Advisor escalation, and 1-click failure-to-eval regression flywheel**:
+  - Added deterministic zero-LLM turn complexity classification (`fast` / `standard` / `deep`) and operator-configured Agent Profile resolution backed by `system_settings["routing.smart_tiers"]`, defaulting to `enabled = false` and validating all configured profile IDs against `agent_profiles` (`/api/v1/smart_routing/{get,update,preview}`).
+  - Added deterministic no-progress spin-loop detection for repeated normalized error signatures and repeated empty/identical diffs, generating a redacted read-only Advisor consultation brief when tripped (`/api/v1/no_progress/evaluate`).
+  - Added local failure-to-eval regression case capture with secret/path redaction and `0600` atomic storage under `<runtime_root>/.local/eval_flywheel/`, plus zero-LLM deterministic contract smoke evaluation (`/api/v1/eval_flywheel/{capture,list,run_smoke}`).
+
+- **Desktop Quick Ask on-demand foreground context snap**: added an opt-in `+ Context` / `+ 附带上下文` chip bar to Quick Ask that captures the previous foreground app (macOS, non-blocking with an 800ms timeout and graceful permission fallback), clipboard text (with automatic secret redaction and 4,000-character truncation), and clipboard image dimensions on demand, attaching only explicitly toggled chips as a structured `[Context Snapshot]` block when sending.
+
+- **Oncall 30s Three-Diagnostics War-Room, Pre-Meeting 5-Min Context Brief & Portable Digital Employee Blueprint**:
+  - Added `digital_employees.generate_warroom` (`looper/agents/warroom_and_brief.py`) to concurrently aggregate active System Incidents, EntityWatches, failed/blocked tasks, and inbound events under a strict `<= 30s` `asyncio.timeout` budget with graceful partial degradation into a 4-section stop-loss card (Authenticity, Blast Radius, Root Cause Hypotheses, Stop-Loss Actions) plus copyable Markdown.
+  - Added `digital_employees.generate_meeting_brief` to correlate recent tasks, watches, incidents, and open ledger items into a `<= 200`-character TL;DR headline, structured progress/risks/decisions/questions lists, and copyable Markdown.
+  - Added `digital_employees.blueprint_export`, `digital_employees.blueprint_import`, and `digital_employees.blueprint_rollback` (`looper/agents/employee_blueprint.py`) for portable `looper-employee-blueprint/v1` (`.looper-employee.json`) bundles with strict redaction of secrets, local paths, personal emails, and private URLs, canonical SHA-256 verification, safe `dry_run=true` default diff preview, and persisted pre-import rollback snapshots.
+  - Added lazy-triggered Oncall War-Room, Pre-Meeting Brief, and Portable Blueprint tabs (with mandatory Dry-Run before Apply and dismissible banners) to Digital Employee Studio (`web/src/components/digital-employee-studio.tsx`).
+
+### Changed
+
+- **Bilingual Computer Use settings & approval banner**: wired `useWorkLocale()` across `browser-settings.tsx` and `desktop-approval-banner.tsx` for `中文 / EN` switching, and added a 1-Click Localhost Visual Smoke Preset (`localhost`, `127.0.0.1`, `confirm_each`) plus a macOS Mode C Readiness Checklist in Settings → Browser.
+
+- **Sidebar Settings consolidation & Settings quick search**: collapsed the expanded L1 sidebar Settings list from 22 flat pages into the 5 logical groups (`Models & Providers`, `Roles & Workflows`, `Chat & Channels`, `Knowledge & Guardrails`, `System & Access`), while preserving the collapsed 48px icon rail; added an instant quick-filter search bar in the Settings header matching all 22 pages by id, bilingual title, and description.
+- **Digital Employee Hub Learning Diff Banner & Watch Guardrails**: surfaced pending learning proposals in a prominent collapsible Diff banner above Digital Employee Studio with syntax-tinted unified diff rendering and 1-click Approve/Reject actions; added Quick-Start Watch presets (`GitHub PR Watch`, `Command CLI Watch`), an on-demand `Poll Now` action wired to `/api/v1/digital_employees/watches_poll`, and fingerprint-guarded gate approval that verifies watch fingerprints before transitioning and blocks stale approvals on HTTP `409 fingerprint_drifted`.
+
+### Fixed
+
+- **Unused-profile advisory incident de-noising**: ignored non-actionable advisory `warn` status checks (explicit `advisory: true` or unused saved profile warnings) in `incident_recorder.build_incident_payload`, allowing previously opened advisory incidents to auto-resolve on reconciliation while keeping genuine active `warn` and `fail` checks recorded normally.
+
 ## [2.15.87] - 2026-12-16
 
 ### Added
