@@ -324,7 +324,9 @@ struct LooperStoreTests {
 
         store.startEventStream()
         // Allow the background task to consume the scripted resync_required event.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitUntil {
+            stub.bootstrapCallCount >= 1 && store.lastEventId == "e3:500"
+        }
 
         #expect(stub.bootstrapCallCount >= 1)
         #expect(store.lastEventId == "e3:500")
@@ -562,7 +564,11 @@ struct LooperStoreTests {
         )
 
         store.startEventStream()
-        try await Task.sleep(nanoseconds: 140_000_000)
+        try await waitUntil {
+            stub.streamStartCursors.count >= 2
+                && store.lastEventId == "e4:203"
+                && stub.bootstrapCallCount >= 2
+        }
         store.stopEventStream()
 
         #expect(stub.streamStartCursors.count >= 2)
@@ -746,7 +752,7 @@ struct LooperStoreTests {
 
         let ep3 = try ServerEndpoint(url: URL(string: "https://100.64.1.2:8767")!, kind: .directLAN)
         try store.addEndpoint(ep3, to: server.id)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await waitUntil { stub.bootstrapCallCount >= 1 }
         let countAfterAdd = stub.bootstrapCallCount
         #expect(countAfterAdd >= 1)
 
@@ -756,17 +762,17 @@ struct LooperStoreTests {
             pinnedCertSHA256: String(repeating: "a", count: 64)
         )
         try store.updateEndpoint(updatedEP3, in: server.id)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await waitUntil { stub.bootstrapCallCount > countAfterAdd }
         let countAfterUpdate = stub.bootstrapCallCount
         #expect(countAfterUpdate > countAfterAdd)
 
         store.moveEndpoints(fromOffsets: IndexSet(integer: 2), toOffset: 0, in: server.id)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await waitUntil { stub.bootstrapCallCount > countAfterUpdate }
         let countAfterMove = stub.bootstrapCallCount
         #expect(countAfterMove > countAfterUpdate)
 
         store.removeEndpoint(url: ep3.url, from: server.id)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        try await waitUntil { stub.bootstrapCallCount > countAfterMove }
         #expect(stub.bootstrapCallCount > countAfterMove)
         store.stopEventStream()
     }
@@ -865,5 +871,19 @@ struct LooperStoreTests {
         store.chatSessionId = "main"
         #expect(store.activeSessionTitle == "Desktop Main")
         store.stopEventStream()
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        pollNanoseconds: UInt64 = 10_000_000,
+        _ predicate: @MainActor () -> Bool
+    ) async throws {
+        let start = ContinuousClock.now
+        let timeout = Duration.nanoseconds(Int64(timeoutNanoseconds))
+        while !predicate() {
+            if ContinuousClock.now - start >= timeout { break }
+            try await Task.sleep(nanoseconds: pollNanoseconds)
+        }
     }
 }
