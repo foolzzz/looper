@@ -10,12 +10,16 @@ export interface ShellGatePreview {
   openedAt: string | null;
   agendaItemId: string | null;
   quickApproveOption: string | null;
+  quickRejectOption?: string | null;
 }
 
 export interface QuickAskTarget {
-  kind: "manager" | "planner";
+  kind: "manager" | "planner" | "session" | "new-session";
   id: string;
   taskId?: string;
+  sessionId?: string;
+  managerId?: string;
+  channel?: string;
   name: string;
   status?: string;
   requirement?: string;
@@ -23,9 +27,10 @@ export interface QuickAskTarget {
 }
 
 export interface QuickAskTargetRef {
-  kind: "manager" | "planner" | "task";
+  kind: "manager" | "planner" | "task" | "session" | "new-session";
   id?: string;
   taskId?: string;
+  sessionId?: string;
 }
 
 export interface QuickAskMessagePreview {
@@ -126,7 +131,7 @@ contextBridge.exposeInMainWorld("looperShell", {
   submitQuickAsk: (
     input: QuickAskSendInput | string,
     openMainAfter?: boolean,
-  ): Promise<{ ok: boolean; error?: string }> => {
+  ): Promise<{ ok: boolean; sessionId?: string | null; messageId?: string | null; error?: string }> => {
     const normalized: QuickAskSendInput =
       typeof input === "string"
         ? { text: input, openMainAfter: Boolean(openMainAfter) }
@@ -169,5 +174,20 @@ contextBridge.exposeInMainWorld("looperShell", {
     const listener = () => callback();
     ipcRenderer.on("looper-shell:quick-ask-shown", listener);
     return () => ipcRenderer.removeListener("looper-shell:quick-ask-shown", listener);
+  },
+  onQuickAskHidden: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on("looper-shell:quick-ask-hidden", listener);
+    return () => ipcRenderer.removeListener("looper-shell:quick-ask-hidden", listener);
+  },
+  onQuickAskShortcut: (
+    callback: (payload: { action: "approve-gate" | "reject-gate" }) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { action: "approve-gate" | "reject-gate" },
+    ) => callback(payload);
+    ipcRenderer.on("looper-shell:quick-ask-shortcut", listener);
+    return () => ipcRenderer.removeListener("looper-shell:quick-ask-shortcut", listener);
   },
 });

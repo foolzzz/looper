@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  type TrayRunningTaskItem,
   type TrayServerOption,
   buildTrayPresentation,
   computeNeedsYouCount,
   extractTrayGateItem,
   findSimpleApproveOption,
+  findSimpleRejectOption,
 } from "./tray-controller";
 
 const localServer: TrayServerOption = {
@@ -63,6 +65,16 @@ describe("tray-controller", () => {
 
     // Gate with no open agenda items allows simple confirm
     expect(findSimpleApproveOption([])).toEqual({ agendaItemId: null, option: "Approved" });
+
+    // Reject option detection
+    expect(
+      findSimpleRejectOption([
+        { id: "q1", options: ["Approve", "Reject and revise"], status: "open" },
+      ]),
+    ).toEqual({ agendaItemId: "q1", option: "Reject and revise" });
+    expect(
+      findSimpleRejectOption([{ id: "q1", options: ["Warm", "Cool"], status: "open" }]),
+    ).toEqual({ agendaItemId: "q1", option: null });
   });
 
   it("shows amber attention badge and actionable gate items when needsYou > 0", () => {
@@ -107,13 +119,32 @@ describe("tray-controller", () => {
     expect(gateAMenu!.submenu!.some((sub) => sub.action?.type === "approve-gate")).toBe(true);
     expect(
       gateAMenu!.submenu!.some(
+        (sub) =>
+          sub.action?.type === "reject-gate" &&
+          sub.action.text === "Reject" &&
+          sub.action.agendaItemId === "q1" &&
+          sub.action.option === "Reject",
+      ),
+    ).toBe(true);
+    expect(
+      gateAMenu!.submenu!.some(
         (sub) => sub.action?.type === "open-gate" && sub.action.hash === "#tasks/task%2Fa",
       ),
     ).toBe(true);
 
-    // Gate B has ambiguous choices (Warm/Cool), so no direct approve-gate action
+    // Gate B has ambiguous choices (Warm/Cool), so no direct approve-gate action,
+    // but still provides a fallback Reject action and Open Gate.
     const gateBMenu = presentation.items.find((item) => item.label?.includes("UI Polish"));
     expect(gateBMenu?.submenu?.some((sub) => sub.action?.type === "approve-gate")).toBe(false);
+    expect(
+      gateBMenu?.submenu?.some(
+        (sub) =>
+          sub.action?.type === "reject-gate" &&
+          sub.action.text === "Rejected from Desktop Tray" &&
+          sub.action.agendaItemId === null &&
+          sub.action.option === null,
+      ),
+    ).toBe(true);
     expect(gateBMenu?.submenu?.some((sub) => sub.action?.type === "open-gate")).toBe(true);
 
     // Contains Quick Ask, Running Tasks, Switch Server, and Quit
@@ -192,5 +223,87 @@ describe("tray-controller", () => {
         action: { type: "set-locale", locale: "en" },
       },
     ]);
+  });
+
+  it("renders Running Tasks submenu (capped at 8) with open-workbench and stop-task actions plus zh gate rejection", () => {
+    const runningTasks: TrayRunningTaskItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      taskId: `task/${idx + 1}`,
+      name: `Worker Job ${idx + 1}`,
+      projectName: idx === 0 ? "Core" : null,
+      status: "executing",
+    }));
+    const gateZh = extractTrayGateItem({
+      task: { task_id: "t-zh", name: "发布评审" },
+      gate: {
+        step: "s1",
+        topic: "确认发布",
+        agenda: [{ id: "a1", question: "是否发布？", options: [], status: "open" }],
+      },
+    })!;
+
+    const en = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 10,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+      runningTasks,
+      locale: "en",
+    });
+
+    const runningMenu = en.items.find((item) => item.label === "Running Tasks (10)");
+    expect(runningMenu?.submenu).toBeDefined();
+    // 8 tasks + separator + "View All Running Tasks…" = 10 entries
+    expect(runningMenu!.submenu!.length).toBe(10);
+    const firstTaskNode = runningMenu!.submenu![0];
+    expect(firstTaskNode.label).toContain("[Core] Worker Job 1");
+    expect(firstTaskNode.submenu).toEqual([
+      {
+        label: "Open in Workbench",
+        action: { type: "open-workbench", hash: "#work/task/task%2F1" },
+      },
+      {
+        label: "Stop Task",
+        action: { type: "stop-task", taskId: "task/1" },
+      },
+    ]);
+
+    const zh = buildTrayPresentation({
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 1,
+      readyTasksCount: 0,
+      attentionTasksCount: 1,
+      attentionTotal: 1,
+      waitingUserGates: [gateZh],
+      waitingUserGatesTotal: 1,
+      runningTasks: [runningTasks[0]],
+      locale: "zh",
+    });
+
+    const zhRunningMenu = zh.items.find((item) => item.label === "运行中任务 (1)");
+    expect(zhRunningMenu?.submenu?.[0].submenu).toEqual([
+      {
+        label: "在工作台打开",
+        action: { type: "open-workbench", hash: "#work/task/task%2F1" },
+      },
+      {
+        label: "停止任务",
+        action: { type: "stop-task", taskId: "task/1" },
+      },
+    ]);
+    const zhGateMenu = zh.items.find((item) => item.label?.includes("发布评审"));
+    expect(
+      zhGateMenu?.submenu?.some(
+        (sub) => sub.action?.type === "reject-gate" && sub.action.text === "已从桌面菜单栏驳回",
+      ),
+    ).toBe(true);
   });
 });
