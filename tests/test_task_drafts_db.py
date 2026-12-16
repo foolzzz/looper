@@ -472,7 +472,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Built-in System Incidents Ledger: list, summary, acknowledge & resolve; no Manager tool.
         "incidents.list", "incidents.summary", "incidents.acknowledge", "incidents.resolve",
         # Local CLI Session Importer: discover and import local Claude Code / Codex / Agy / Pi / Grok sessions; no Manager tool.
-        "session_import.list", "session_import.import_session"}
+        "session_import.list", "session_import.import_session",
+        # Multi-Repo Workspace Groups (W14-B): operator-only companion repo config, atomic worktrees, status & cleanup; no Manager tool.
+        "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
+        "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

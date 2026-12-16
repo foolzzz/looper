@@ -313,6 +313,9 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "project_sandbox.update": MACHINE,  # stores a project's confinement exemption; launches nothing
     "workspace_env.provision_test": MACHINE,  # launches local/SSH/recipe environment provision command
     "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
+    "workspace_groups.set": MACHINE,  # validates local git repositories and stores companion workspace group config
+    "workspace_groups.provision_task_worktrees": MACHINE,  # atomically creates aligned local git worktrees across repos
+    "workspace_groups.cleanup_task_worktrees": MACHINE,  # removes local task git worktrees across companion repos
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
     "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
 }
