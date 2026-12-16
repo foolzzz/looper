@@ -97,7 +97,10 @@ def filter_supported_kwargs(fn: Any, optional_kwargs: Mapping[str, Any]) -> dict
     active = {
         k: v
         for k, v in optional_kwargs.items()
-        if not (k == "new_session" and v is True) and not (k == "sticky_account_id" and v is None)
+        if not (k == "new_session" and v is True)
+        and not (k == "sticky_account_id" and v is None)
+        and not (k == "session_key" and v is None)
+        and not (k == "background" and v is False)
     }
     if not active:
         return {}
@@ -932,16 +935,17 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    if session_key is not None or not new_session or sticky_account_id is not None or schedule_id is not None:
-        return await _check_profile_settings(
-            settings,
-            AgentType(role),
-            wait=wait,
-            session_key=session_key,
-            new_session=new_session,
-            sticky_account_id=sticky_account_id,
-            background=schedule_id is not None,
-        )
+    extra = filter_supported_kwargs(
+        _check_profile_settings,
+        {
+            "session_key": session_key,
+            "new_session": new_session,
+            "sticky_account_id": sticky_account_id,
+            "background": schedule_id is not None,
+        },
+    )
+    if extra:
+        return await _check_profile_settings(settings, AgentType(role), wait=wait, **extra)
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 

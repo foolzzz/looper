@@ -1975,6 +1975,7 @@ async def _run_oauth_login_job(
 ) -> None:
     tmp: Path | None = None
     proc: asyncio.subprocess.Process | None = None
+    terminal_state = "failed"
     try:
         tmp, cmd, env, host_install = await asyncio.to_thread(
             _prepare_isolated_oauth_dir, job.runtime_type, executable, mode=job.mode
@@ -1991,12 +1992,12 @@ async def _run_oauth_login_job(
                 cwd=str(tmp),
             )
         except FileNotFoundError:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"CLI executable for {job.runtime_type!r} was not found"
             job.message = "未找到对应的 CLI 可执行文件"
             return
         except OSError as exc:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"failed to start {job.runtime_type} login process: {exc.strerror or type(exc).__name__}"
             job.message = "启动登录进程失败"
             return
@@ -2048,13 +2049,13 @@ async def _run_oauth_login_job(
                 except TimeoutError:
                     proc.kill()
                     await proc.wait()
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"{job.runtime_type} login timed out after {int(timeout_seconds)}s"
             job.message = "OAuth 登录超时，请重试"
             return
 
         if returncode != 0:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"`{job.runtime_type}` login exited with status {returncode}"
             job.message = "隔离登录未成功完成"
             return
@@ -2074,22 +2075,22 @@ async def _run_oauth_login_job(
                 _write_agy_install_file, job.runtime_root, row["storage_relpath"], install_bytes
             )
         job.account_id = row["account_id"]
-        job.state = "completed"
+        terminal_state = "completed"
         job.error = None
         job.message = f"已成功导入账号「{row['label']}」"
         _schedule_post_import_poll(row["account_id"], job.runtime_root)
     except asyncio.CancelledError:
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = "oauth login job cancelled"
         job.message = "登录任务已取消"
         raise
     except AccountPoolError as exc:
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = str(exc)
         job.message = "导入凭证失败"
     except Exception as exc:
         logger.debug("background oauth login failed for %s", job.provider_id, exc_info=True)
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = f"isolated oauth login failed ({type(exc).__name__})"
         job.message = "隔离登录过程中发生错误"
     finally:
@@ -2107,6 +2108,7 @@ async def _run_oauth_login_job(
         if tmp is not None:
             await asyncio.to_thread(_cleanup_isolated_dir, tmp)
             job.temp_dir = None
+        job.state = terminal_state
 
 
 async def start_oauth_login(
