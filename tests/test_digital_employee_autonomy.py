@@ -459,6 +459,7 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.triggers_unbind",
         "digital_employees.watches_upsert",
         "digital_employees.watches_transition",
+        "digital_employees.watches_poll",
         "digital_employees.trust_set",
         "digital_employees.trust_record_outcome",
         "digital_employees.apply_role_template",

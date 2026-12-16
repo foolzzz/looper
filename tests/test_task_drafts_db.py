@@ -437,6 +437,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.triggers_list", "digital_employees.triggers_bind",
         "digital_employees.triggers_unbind", "digital_employees.watches_list",
         "digital_employees.watches_upsert", "digital_employees.watches_transition",
+        "digital_employees.watches_poll",
         "digital_employees.watches_verify_fingerprint", "digital_employees.trust_list",
         "digital_employees.trust_set", "digital_employees.trust_record_outcome",
         "digital_employees.role_templates_list", "digital_employees.apply_role_template",
