@@ -310,6 +310,47 @@ describe("WorkSplitPane", () => {
     await act(async () => { preset1.click(); });
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("mounts Computer Use tab lazily without fetching /api/v1/browser/* on initial Work shell mount", async () => {
+    act(() => { applyLocale("zh"); });
+    const fetchMock = vi.fn(async () =>
+      Response.json({ status: "error", error: { code: "not_found", message: "disabled" } }, { status: 404 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    let tab: WorkSplitInspectorTab = "files";
+    const onTabChange = vi.fn((next: WorkSplitInspectorTab) => { tab = next; });
+    const renderPane = () => (
+      <WorkSplitPane
+        taskId="task-cu"
+        left={<div>对话主视图</div>}
+        activeTab={tab}
+        onTabChange={onTabChange}
+        onClose={vi.fn()}
+        renderRight={(active) => <div>检查器:{active}</div>}
+      />
+    );
+
+    await act(async () => { root.render(renderPane()); });
+    await settle();
+    // Critical guard: zero /api/v1/browser/* calls before selecting Computer Use tab.
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const cuTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent?.includes("画面实况"))!;
+    expect(cuTab).toBeTruthy();
+    await act(async () => { cuTab.click(); });
+    expect(onTabChange).toHaveBeenCalledWith("computer");
+    expect(readWorkSplitState("task-cu").tab).toBe("computer");
+
+    await act(async () => { root.render(renderPane()); });
+    await settle();
+    expect(fetchMock).toHaveBeenCalled();
+    expect(host.querySelector("[data-work-computer-use-panel]")).toBeTruthy();
+    expect(host.textContent).toContain("前往开启受控浏览器与桌面操控");
+
+    act(() => { applyLocale("en"); });
+    expect(host.textContent).toContain("Computer Use");
+  });
 });
 
 describe("WorkFileExplorer", () => {

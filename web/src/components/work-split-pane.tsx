@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, PanelLeft, X } from "lucide-react";
+import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, Monitor, PanelLeft, X } from "lucide-react";
+import { WorkComputerUsePanel } from "@/components/work-computer-use-panel";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room";
+export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room" | "computer";
 export type WorkSplitColumns = 2 | 3;
 
 export interface PersistedWorkSplitState {
@@ -28,7 +29,7 @@ const MIN_SECONDARY_RATIO = 20;
 const MAX_SECONDARY_RATIO = 42;
 const DEFAULT_SECONDARY_RATIO = 30;
 const MIN_MIDDLE_RATIO = 22;
-const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room"]);
+const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room", "computer"]);
 
 export function defaultSecondaryInspectorTab(primary: WorkSplitInspectorTab): WorkSplitInspectorTab {
   return primary === "diff" ? "files" : "diff";
@@ -226,6 +227,7 @@ const TABS: { id: WorkSplitInspectorTab; zh: string; en: string; icon: typeof Fi
   { id: "preview", zh: "实时预览", en: "Preview", icon: Globe },
   { id: "git_pr", zh: "Git & PR", en: "Git & PR", icon: GitPullRequest },
   { id: "room", zh: "协作室", en: "Room", icon: MessagesSquare },
+  { id: "computer", zh: "画面实况", en: "Computer Use", icon: Monitor },
 ];
 
 /**
@@ -339,6 +341,13 @@ export function WorkSplitPane({
     }
     onClose();
   }, [persistenceKey, onClose]);
+
+  const renderInspectorTab = useCallback((tab: WorkSplitInspectorTab) => {
+    if (tab === "computer") {
+      return <WorkComputerUsePanel taskId={taskId} />;
+    }
+    return renderRight(tab);
+  }, [renderRight, taskId]);
 
   const effectiveLeftRatio = columns === 3
     ? Math.min(ratio, Math.max(MIN_RATIO, 100 - secondaryRatio - MIN_MIDDLE_RATIO))
@@ -515,7 +524,7 @@ export function WorkSplitPane({
         </div>
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {renderRight(activeTab)}
+          {renderInspectorTab(activeTab)}
         </div>
       </section>
 
@@ -620,7 +629,7 @@ export function WorkSplitPane({
               </button>
             </div>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-              {renderRight(secondaryTab)}
+              {renderInspectorTab(secondaryTab)}
             </div>
           </section>
         </>

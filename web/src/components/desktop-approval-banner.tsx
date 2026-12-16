@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Monitor, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useWorkLocale } from "@/lib/i18n";
 import { startPolling } from "@/lib/polling";
 import { callV1, V1Error } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
@@ -34,9 +35,9 @@ export interface DesktopPendingListResponse {
   confirmations: PendingDesktopConfirmation[];
 }
 
-function scopeLabel(scope: string): string {
-  if (scope === "control") return "控制 (当前轮次)";
-  if (scope === "read") return "只读 (当前会话)";
+function scopeLabel(scope: string, tx: (zh: string, en: string) => string): string {
+  if (scope === "control") return tx("控制 (当前轮次)", "Control (turn)");
+  if (scope === "read") return tx("只读 (当前会话)", "Read-only (session)");
   return scope;
 }
 
@@ -46,6 +47,7 @@ function scopeLabel(scope: string): string {
  * Renders nothing when Mode C is disabled or there are zero pending items.
  */
 export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalMs?: number }) {
+  const { tx } = useWorkLocale();
   const [grants, setGrants] = useState<PendingDesktopGrant[]>([]);
   const [confirmations, setConfirmations] = useState<PendingDesktopConfirmation[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -124,12 +126,14 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
   return (
     <section
       role="region"
-      aria-label="桌面控制待审批"
+      aria-label={tx("桌面控制待审批", "Pending Desktop Approvals")}
       className="shrink-0 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-foreground"
     >
       <div className="flex flex-wrap items-center gap-2 pb-1.5">
         <Monitor className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-        <span className="font-medium">桌面控制待审批 ({totalPending})</span>
+        <span className="font-medium">
+          {tx(`桌面控制待审批 (${totalPending})`, `Pending Desktop Approvals (${totalPending})`)}
+        </span>
         {error && (
           <span role="alert" className="text-xs text-destructive">
             {error}
@@ -143,9 +147,9 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-background/85 px-3 py-1.5"
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Badge variant="outline">应用授权</Badge>
+              <Badge variant="outline">{tx("应用授权", "App Grant")}</Badge>
               <span className="truncate font-mono text-xs">{item.bundle_id}</span>
-              <Badge variant="outline">{scopeLabel(item.scope)}</Badge>
+              <Badge variant="outline">{scopeLabel(item.scope, tx)}</Badge>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <Button
@@ -155,7 +159,7 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
                 disabled={busyId !== null}
                 onClick={() => void decideGrant(item, "approve")}
               >
-                批准
+                {tx("批准", "Approve")}
               </Button>
               <Button
                 type="button"
@@ -165,7 +169,7 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
                 disabled={busyId !== null}
                 onClick={() => void decideGrant(item, "reject")}
               >
-                拒绝
+                {tx("拒绝", "Reject")}
               </Button>
             </div>
           </div>
@@ -177,13 +181,13 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-              <Badge variant="outline">操作确认</Badge>
+              <Badge variant="outline">{tx("操作确认", "Action Confirm")}</Badge>
               <span className="truncate font-mono text-xs">{item.bundle_id}</span>
               <Badge variant="outline">{item.effect}</Badge>
               {item.role && <span className="font-mono text-xs text-muted-foreground">{item.role}</span>}
               {item.ref && <span className="font-mono text-xs text-muted-foreground">[{item.ref}]</span>}
-              {item.is_secure && <Badge variant="destructive">敏感输入</Badge>}
-              {item.requires_foreground && <Badge variant="outline">需切前台</Badge>}
+              {item.is_secure && <Badge variant="destructive">{tx("敏感输入", "Sensitive input")}</Badge>}
+              {item.requires_foreground && <Badge variant="outline">{tx("需切前台", "Foreground required")}</Badge>}
               {item.model_stated_purpose && (
                 <span className="truncate text-xs text-muted-foreground">{item.model_stated_purpose}</span>
               )}
@@ -196,7 +200,7 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
                 disabled={busyId !== null}
                 onClick={() => void decideConfirmation(item, "approve")}
               >
-                批准
+                {tx("批准", "Approve")}
               </Button>
               <Button
                 type="button"
@@ -206,7 +210,7 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
                 disabled={busyId !== null}
                 onClick={() => void decideConfirmation(item, "reject")}
               >
-                拒绝
+                {tx("拒绝", "Reject")}
               </Button>
             </div>
           </div>
