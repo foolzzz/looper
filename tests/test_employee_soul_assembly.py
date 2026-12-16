@@ -298,3 +298,35 @@ def test_v1_domain_soul_assembly_not_found_and_validation(monkeypatch):
     with pytest.raises(PublicOpError) as exc_bad:
         asyncio.run(de_domain.run(SimpleNamespace(), op, {"manager_id": "manager", "audience": "bogus"}, None, {}))
     assert exc_bad.value.code is ErrorCode.INVALID
+
+
+def test_resolve_profile_summary_extracts_id_and_runtime_name_from_runtime_spec(monkeypatch):
+    async def _list_layers(_):
+        return []
+
+    monkeypatch.setattr(employee_soul_assembly.agent_setting_layers, "list_layers", _list_layers)
+    monkeypatch.setattr(employee_soul_assembly.agent_settings, "index_layers", lambda raw, scope: {})
+    monkeypatch.setattr(
+        employee_soul_assembly,
+        "resolve_agent_settings",
+        lambda role, layers, scope: SimpleNamespace(
+            profile=SimpleNamespace(
+                id="prof-live",
+                name="Live Profile",
+                runtime=SimpleNamespace(id="rt-1", name="agy", type="agy"),
+                model="model-x",
+                custom_prompt="",
+            ),
+            harness=SimpleNamespace(text=""),
+            system_prompt_mode="append",
+        ),
+    )
+
+    summary = asyncio.run(employee_soul_assembly._resolve_profile_summary(None))
+    assert summary["profile_id"] == "prof-live"
+    assert summary["profile_name"] == "Live Profile"
+    assert summary["runtime"] == "agy"
+    assert summary["model"] == "model-x"
+    assert "RuntimeSpec" not in summary["runtime"]
+    assert "namespace(" not in summary["runtime"]
+
