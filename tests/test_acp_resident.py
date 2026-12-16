@@ -1193,4 +1193,226 @@ def test_platform_tools_only_empty_reply_after_denial_auto_continues_once(tmp_pa
     assert events.kinds().count("system:init") == 1
 
 
+# --- Late rawInput in tool_call_update ---
+
+
+@pytest.mark.parametrize("initial_raw_input", [None, {}, "   "])
+def test_turn_emits_tool_use_once_when_raw_input_arrives_in_tool_call_update(initial_raw_input: Any) -> None:
+    turn = AcpResidentTurn(runtime_name="agy", model="test-model", session_id="s1")
+    initial_update: dict[str, Any] = {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tc-late",
+        "name": "call_mcp_tool",
+        "title": "Calling MCP tool",
+        "kind": "execute",
+    }
+    if initial_raw_input is not None:
+        initial_update["rawInput"] = initial_raw_input
+
+    # Empty/missing rawInput on tool_call is buffered instead of emitting an empty tool_use.
+    assert turn.feed({"method": "session/update", "params": {"sessionId": "s1", "update": initial_update}}) == []
+    assert turn.responses == 0
+
+    # Intermediate status update without rawInput still does not emit.
+    assert (
+        turn.feed(
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-late",
+                        "status": "in_progress",
+                    },
+                },
+            }
+        )
+        == []
+    )
+    assert turn.responses == 0
+
+    # Once rawInput arrives in tool_call_update, emit tool_use once with merged tool name + populated input.
+    populated_input = {
+        "ServerName": "looper",
+        "ToolName": "looper_task_create",
+        "Arguments": {"title": "Ship fix"},
+    }
+    emitted = turn.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-late",
+                    "rawInput": populated_input,
+                },
+            },
+        }
+    )
+    assert len(emitted) == 1
+    assert emitted[0]["type"] == "assistant"
+    blocks = emitted[0]["message"]["content"]
+    assert blocks == [
+        {
+            "type": "tool_use",
+            "id": "tc-late",
+            "name": "call_mcp_tool",
+            "input": populated_input,
+        }
+    ]
+    assert turn.responses == 1
+
+    # Later completion update (even if it repeats rawInput) must NOT double-emit tool_use.
+    done = turn.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-late",
+                    "status": "completed",
+                    "rawInput": populated_input,
+                    "content": [{"type": "content", "content": {"type": "text", "text": "created"}}],
+                },
+            },
+        }
+    )
+    assert [e["type"] for e in done] == ["user"]
+    assert done[0]["message"]["content"][0]["type"] == "tool_result"
+    assert done[0]["message"]["content"][0]["tool_use_id"] == "tc-late"
+    assert turn.responses == 1
+
+
+def test_turn_does_not_double_emit_when_raw_input_already_present_on_tool_call() -> None:
+    turn = AcpResidentTurn(runtime_name="agy", model="test-model", session_id="s1")
+    payload = {"ServerName": "looper", "ToolName": "looper_tasks", "Arguments": {"status": "running"}}
+    first = turn.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-eager",
+                    "name": "call_mcp_tool",
+                    "kind": "execute",
+                    "rawInput": payload,
+                },
+            },
+        }
+    )
+    assert [e["type"] for e in first] == ["assistant"]
+    assert first[0]["message"]["content"][0]["input"] == payload
+    assert turn.responses == 1
+
+    # Subsequent update carrying rawInput must NOT emit a second tool_use.
+    second = turn.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-eager",
+                    "status": "in_progress",
+                    "rawInput": payload,
+                },
+            },
+        }
+    )
+    assert second == []
+    assert turn.responses == 1
+
+    third = turn.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-eager",
+                    "status": "completed",
+                    "rawInput": payload,
+                    "rawOutput": {"ok": True},
+                },
+            },
+        }
+    )
+    assert [e["type"] for e in third] == ["user"]
+    assert turn.responses == 1
+
+
+def test_turn_flushes_zero_arg_tool_on_completion_and_finish() -> None:
+    # Case 1: zero-arg tool completes without ever receiving non-empty rawInput -> emitted before tool_result.
+    turn1 = AcpResidentTurn(runtime_name="agy", model="test-model", session_id="s1")
+    assert (
+        turn1.feed(
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-empty",
+                        "title": "mcp__looper__looper_overview",
+                        "kind": "other",
+                        "rawInput": {},
+                    },
+                },
+            }
+        )
+        == []
+    )
+    completed = turn1.feed(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-empty",
+                    "status": "completed",
+                    "rawOutput": {"status": "ok"},
+                },
+            },
+        }
+    )
+    assert [e["type"] for e in completed] == ["assistant", "user"]
+    assert completed[0]["message"]["content"][0] == {
+        "type": "tool_use",
+        "id": "tc-empty",
+        "name": "mcp__looper__looper_overview",
+        "input": {},
+    }
+    assert turn1.responses == 1
+
+    # Case 2: pending empty-input tool without completion update still flushes in finish().
+    turn2 = AcpResidentTurn(runtime_name="agy", model="test-model", session_id="s1")
+    assert (
+        turn2.feed(
+            {
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-dangling",
+                        "title": "view_file",
+                        "kind": "read",
+                    },
+                },
+            }
+        )
+        == []
+    )
+    finished = turn2.finish({"result": {"stopReason": "end_turn"}}, duration_ms=10)
+    assert [e["type"] for e in finished] == ["assistant", "result"]
+    assert finished[0]["message"]["content"][0]["id"] == "tc-dangling"
+    assert turn2.responses == 1
+
+
+
 

@@ -1791,7 +1791,7 @@ async def _run_agent_system_watched(
                                       memory_retro_service.drain_waiting()})
             reminder_service = ReminderService(registry, drain=drain)
             ledger_reconciler = LedgerReconciler()
-            entity_watch_poller = EntityWatchPoller()
+            entity_watch_poller = EntityWatchPoller.from_env()
             supervisor.register(task_router)
 
             worker_config = WorkerConfig(claude_bin=claude_bin)
