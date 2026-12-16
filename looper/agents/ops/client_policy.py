@@ -166,6 +166,9 @@ _LATER_PLAIN = {
     "schedules.run": "a schedule run", "schedules.reset_planner_session": "a schedule's Planner session",
     "schedule_admin.delete": "a schedule", "schedule_admin.run": "a schedule run",
     "schedule_admin.confirm_target": "a schedule's push target",
+    # built-in system incidents ledger
+    "incidents.acknowledge": "a system incident's acknowledgement state",
+    "incidents.resolve": "a system incident's resolution state",
 }
 
 POLICY: Mapping[str, Rule] = MappingProxyType({
