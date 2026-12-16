@@ -704,10 +704,13 @@ def test_check_profile_settings_refuses_new_session_when_pool_or_unpooled_exceed
         assert "97%" in checked.profile_error
         assert "refusing to dispatch a new session" in checked.profile_error
 
-        # Unpooled OAuth provider at 98%: new session is also refused.
+        # Unpooled OAuth provider at 98% (with limit signals enabled): new session is also refused.
         monkeypatch.setattr(account_pool.db_pool, "count_accounts", AsyncMock(return_value=0))
         monkeypatch.setattr(agent_settings, "_login_problem", AsyncMock(return_value=None))
+        from looper.agents import limit_signals
         from looper.db import provider_limits as db_limits
+
+        monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
 
         monkeypatch.setattr(
             db_limits,
@@ -735,6 +738,66 @@ def test_check_profile_settings_refuses_new_session_when_pool_or_unpooled_exceed
             base_settings, agent_settings.AgentType.MANAGER, wait=True, new_session=False
         )
         assert checked_existing.profile_error is None
+
+    asyncio.run(scenario())
+
+
+def test_unpooled_new_session_problem_respects_limit_signals_and_cost_guard(monkeypatch):
+    """Unpooled 97% guard never reads provider_limits when limit_signals is disabled, and yields
+    hard-rejected windows and scheduled background runs to cost_guard when enforcing."""
+    from looper.agents import cost_guard, cost_guard_settings, limit_signals
+    from looper.db import provider_limits as db_limits
+
+    now = datetime(2026, 12, 16, 3, 0, tzinfo=timezone.utc)
+    windows_mock = AsyncMock(
+        return_value=[
+            {
+                "window_name": "five_hour",
+                "status": "rejected",
+                "utilization": 1.0,
+                "resets_at": now + timedelta(hours=1),
+                "observed_at": now - timedelta(minutes=1),
+            }
+        ]
+    )
+    monkeypatch.setattr(db_limits, "windows", windows_mock)
+
+    async def scenario():
+        # 1. Limit signals off -> never queries provider_limits.windows.
+        monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=False))
+        res_off = await account_pool.unpooled_new_session_problem(
+            "prov-claude-subscription", "claude", "claude-sonnet", now=now
+        )
+        assert res_off is None
+        windows_mock.assert_not_awaited()
+
+        # 2. Limit signals on + cost_guard enforcing: hard-rejected (100%/rejected) yields to cost_guard.
+        monkeypatch.setattr(limit_signals, "enabled", AsyncMock(return_value=True))
+        fake_guard = SimpleNamespace(config=SimpleNamespace(mode=cost_guard_settings.Mode.ENFORCE))
+        monkeypatch.setattr(cost_guard, "current", lambda: fake_guard)
+        res_hard = await account_pool.unpooled_new_session_problem(
+            "prov-claude-subscription", "claude", "claude-sonnet", now=now
+        )
+        assert res_hard is None
+
+        # 3. Warning 98% on foreground new session IS refused, while scheduled background yields to cost_guard.
+        windows_mock.return_value = [
+            {
+                "window_name": "five_hour",
+                "status": "warning",
+                "utilization": 0.98,
+                "resets_at": now + timedelta(hours=1),
+                "observed_at": now - timedelta(minutes=1),
+            }
+        ]
+        res_fg = await account_pool.unpooled_new_session_problem(
+            "prov-claude-subscription", "claude", "claude-sonnet", background=False, now=now
+        )
+        assert res_fg is not None and "97%" in res_fg
+        res_bg = await account_pool.unpooled_new_session_problem(
+            "prov-claude-subscription", "claude", "claude-sonnet", background=True, now=now
+        )
+        assert res_bg is None
 
     asyncio.run(scenario())
 

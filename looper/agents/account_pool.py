@@ -2430,13 +2430,37 @@ async def unpooled_new_session_problem(
     runtime_type: str,
     model: str | None = None,
     *,
+    background: bool = False,
     now: datetime | None = None,
 ) -> str | None:
     """Refuse dispatching a new session on an unpooled OAuth provider when active usage exceeds 97%.
 
-    Preserves ``admission`` freeze/probe handling for hard-rejected (``>= 100%`` / ``rejected``)
-    windows whenever admission control is enabled.
+    Respects ``engine.limit_signals.enabled`` (window rows are not read when limit signals are off),
+    and preserves ``admission`` / ``cost_guard`` (``Mode.ENFORCE``) handling for hard-rejected
+    (``>= 100%`` / ``rejected``) windows and scheduled background work.
     """
+    try:
+        from ..db.connection import PoolNotInitializedError
+        from . import limit_signals
+
+        if not await limit_signals.enabled():
+            return None
+    except PoolNotInitializedError:
+        # Pure unit tests without an initialised DB pool mock db_limits.windows directly.
+        pass
+    except Exception:
+        return None
+
+    try:
+        from . import cost_guard as cg, cost_guard_settings
+
+        cost_guard_enforcing = cg.current().config.mode is cost_guard_settings.Mode.ENFORCE
+    except Exception:
+        cost_guard_enforcing = False
+
+    if cost_guard_enforcing and background:
+        return None
+
     current_time = now or datetime.now(timezone.utc)
     quota_group = quota_group_for_model(runtime_type, model)
     try:
@@ -2475,7 +2499,7 @@ async def unpooled_new_session_problem(
     if not offending:
         return None
     top_util, top_name, top_reset, is_hard = max(offending, key=lambda item: item[0])
-    if admission_on and is_hard:
+    if (admission_on or cost_guard_enforcing) and is_hard:
         return None
     reset_note = f", resets at {top_reset.isoformat()}" if isinstance(top_reset, datetime) else ""
     return (

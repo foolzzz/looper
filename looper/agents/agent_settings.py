@@ -932,7 +932,7 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    if session_key is not None or not new_session or sticky_account_id is not None:
+    if session_key is not None or not new_session or sticky_account_id is not None or schedule_id is not None:
         return await _check_profile_settings(
             settings,
             AgentType(role),
@@ -940,6 +940,7 @@ async def load_agent_settings(
             session_key=session_key,
             new_session=new_session,
             sticky_account_id=sticky_account_id,
+            background=schedule_id is not None,
         )
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
@@ -1019,6 +1020,7 @@ async def _check_profile_settings(
     session_key: str | None = None,
     new_session: bool = True,
     sticky_account_id: str | None = None,
+    background: bool = False,
 ) -> AgentSettings:
     problem = profile_problem(settings.profile, role)
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
@@ -1058,6 +1060,7 @@ async def _check_profile_settings(
                     provider.id,
                     runtime_type,
                     settings.profile.model,
+                    background=background,
                 )
                 if high_util is not None:
                     problem = f"Agent Profile {settings.profile.name!r} cannot run: {high_util}"
