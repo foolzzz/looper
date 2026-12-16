@@ -2,7 +2,16 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildSplitRows, formatReviewFeedback, parseUnifiedPatch, WorkDiffViewer } from "@/components/work-diff-viewer";
+import {
+  buildSplitRows,
+  diffFileSignature,
+  diffViewedStorageKey,
+  formatReviewFeedback,
+  parseUnifiedPatch,
+  WorkDiffViewer,
+  type TaskDiffFile,
+} from "@/components/work-diff-viewer";
+import { applyLocale, LOCALE_STORAGE_KEY } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -14,6 +23,8 @@ async function settle() {
 }
 
 beforeEach(() => {
+  window.sessionStorage.clear();
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -22,6 +33,8 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  window.sessionStorage.clear();
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   vi.unstubAllGlobals();
 });
 
@@ -35,6 +48,29 @@ const SAMPLE_PATCH = `diff --git a/src/app.ts b/src/app.ts
 +const c = 4;
  export { a, b };
 `;
+
+const SECOND_PATCH = `diff --git a/src/utils.ts b/src/utils.ts
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -1,2 +1,3 @@
+ export function ok() {
++  return true;
+ }
+`;
+
+function makeFile(overrides: Partial<TaskDiffFile> = {}): TaskDiffFile {
+  return {
+    path: "src/app.ts",
+    status: "modified",
+    old_path: null,
+    binary: false,
+    truncated: false,
+    additions: 2,
+    deletions: 1,
+    patch: SAMPLE_PATCH,
+    ...overrides,
+  };
+}
 
 describe("WorkDiffViewer", () => {
   it("parses unified patches into numbered lines and split rows", () => {
@@ -77,18 +113,7 @@ describe("WorkDiffViewer", () => {
             scope: "task_branch",
             truncated: false,
             reason: null,
-            files: [
-              {
-                path: "src/app.ts",
-                status: "modified",
-                old_path: null,
-                binary: false,
-                truncated: false,
-                additions: 2,
-                deletions: 1,
-                patch: SAMPLE_PATCH,
-              },
-            ],
+            files: [makeFile()],
           },
         });
       }
@@ -135,5 +160,231 @@ describe("WorkDiffViewer", () => {
     expect(String(sendCall?.body.text)).toContain("src/app.ts");
     expect(String(sendCall?.body.text)).toContain("请加上边界校验");
     expect(onSent).toHaveBeenCalledOnce();
+  });
+
+  it("tracks per-file viewed progress in sessionStorage, auto-advances on check, and navigates to next unviewed", async () => {
+    const fileA = makeFile({ path: "src/app.ts" });
+    const fileB = makeFile({ path: "src/utils.ts", additions: 1, deletions: 0, patch: SECOND_PATCH });
+
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      status: "ok",
+      result: {
+        task_id: "t-progress",
+        kind: "ok",
+        scope: "task_branch",
+        truncated: false,
+        reason: null,
+        files: [fileA, fileB],
+      },
+    })));
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-progress" />);
+    });
+    await settle();
+
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 0 / 2");
+
+    // Click "下一未阅" to jump from src/app.ts to src/utils.ts.
+    const nextBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("下一未阅"))!;
+    await act(async () => { nextBtn.click(); });
+    expect(host.textContent).toContain("export function ok()");
+
+    // Mark src/utils.ts as viewed -> persists signature and automatically jumps to src/app.ts (next unviewed).
+    const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(checkbox.checked).toBe(false);
+    await act(async () => { checkbox.click(); });
+
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 1 / 2");
+    expect(host.textContent).toContain("const c = 4;");
+    const persisted = JSON.parse(window.sessionStorage.getItem(diffViewedStorageKey("t-progress")) || "{}") as Record<string, string>;
+    expect(persisted["src/utils.ts"]).toBe(diffFileSignature(fileB));
+
+    // Mark src/app.ts as viewed -> progress becomes 2 / 2 and "下一未阅" disappears.
+    const secondCheckbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => { secondCheckbox.click(); });
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 2 / 2");
+    expect([...host.querySelectorAll("button")].find((b) => b.textContent?.includes("下一未阅"))).toBeUndefined();
+  });
+
+  it("invalidates viewed state automatically when a file patch changes on refresh", async () => {
+    let callCount = 0;
+    const v1 = makeFile({ additions: 2, deletions: 1, patch: SAMPLE_PATCH });
+    const v2 = makeFile({ additions: 3, deletions: 1, patch: `${SAMPLE_PATCH}+const d = 5;\n` });
+
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      callCount += 1;
+      return Response.json({
+        status: "ok",
+        result: {
+          task_id: "t-sig",
+          kind: "ok",
+          scope: "task_branch",
+          truncated: false,
+          reason: null,
+          files: [callCount === 1 ? v1 : v2],
+        },
+      });
+    }));
+
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-sig" />);
+    });
+    await settle();
+
+    // Mark v1 viewed.
+    const checkbox = host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => { checkbox.click(); });
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 1 / 1");
+
+    // Click refresh -> v2 arrives with a different signature, so viewed state resets to 0 / 1.
+    const refreshBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("刷新"))!;
+    await act(async () => { refreshBtn.click(); });
+    await settle();
+
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("已审阅 0 / 1");
+    expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(false);
+  });
+
+  it("sends review comments via mid-turn steer when available without falling back to sendChat", async () => {
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      calls.push({ url: String(url), body });
+      if (String(url).includes("/tasks/diff")) {
+        return Response.json({
+          status: "ok",
+          result: { task_id: "t-steer", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [makeFile()] },
+        });
+      }
+      if (String(url).includes("/operator_chat/send")) {
+        return Response.json({ status: "ok", result: { correlation_id: "c-steer" } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onSent = vi.fn();
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-steer" onSentToAgent={onSent} />);
+    });
+    await settle();
+
+    const addBtn = host.querySelector<HTMLButtonElement>('button[aria-label="在 src/app.ts 第 2 行添加评审意见"]')!;
+    await act(async () => { addBtn.click(); });
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "立即修复空指针");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "保存意见")!;
+    await act(async () => { saveBtn.click(); });
+
+    const steerBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("发送并纠偏"))!;
+    await act(async () => { steerBtn.click(); });
+    await settle();
+
+    const sendCalls = calls.filter((c) => c.url.includes("/operator_chat/send"));
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0].body.session_id).toBe("planner-t-steer");
+    expect(sendCalls[0].body.delivery).toBe("steer");
+    expect(String(sendCalls[0].body.text)).toContain("立即修复空指针");
+    expect(onSent).toHaveBeenCalledOnce();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("中段纠偏");
+  });
+
+  it("gracefully falls back to sendChat when steer is unavailable and supports English locale", async () => {
+    applyLocale("en");
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      calls.push({ url: String(url), body });
+      if (String(url).includes("/tasks/diff")) {
+        return Response.json({
+          status: "ok",
+          result: { task_id: "t-fb", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [makeFile()] },
+        });
+      }
+      if (String(url).includes("/operator_chat/send") && body.delivery === "steer") {
+        return new Response(
+          JSON.stringify({ status: "error", error: { code: "not_running", message: "Task is idle" } }),
+          { status: 409 },
+        );
+      }
+      if (String(url).includes("/operator_chat/send")) {
+        return Response.json({ status: "ok", result: { correlation_id: "c-fb" } });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onSent = vi.fn();
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-fb" dispatchMode="task" onSentToAgent={onSent} />);
+    });
+    await settle();
+
+    expect(host.querySelector('[data-testid="diff-viewed-progress"]')?.textContent).toContain("Viewed 0 / 1");
+    expect(host.textContent).toContain("Next unviewed");
+
+    const addBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Add review comment on src/app.ts line 2"]')!;
+    await act(async () => { addBtn.click(); });
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Enter line review comment"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Add null check");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "Save comment")!;
+    await act(async () => { saveBtn.click(); });
+
+    const steerBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Send & Steer"))!;
+    await act(async () => { steerBtn.click(); });
+    await settle();
+
+    const sendCalls = calls.filter((c) => c.url.includes("/operator_chat/send"));
+    expect(sendCalls).toHaveLength(2);
+    expect(sendCalls[0].body.delivery).toBe("steer");
+    expect(sendCalls[1].body.delivery).toBeUndefined();
+    expect(sendCalls[1].body.session_id).toBe("task-chat:t-fb");
+    expect(String(sendCalls[1].body.text)).toContain("Add null check");
+    expect(onSent).toHaveBeenCalledOnce();
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("regular chat");
+  });
+
+  it("preserves staged review comments and shows an error alert if both steer and fallback chat fail", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("/tasks/diff")) {
+        return Response.json({
+          status: "ok",
+          result: { task_id: "t-err", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [makeFile()] },
+        });
+      }
+      return new Response(
+        JSON.stringify({ status: "error", error: { code: "unavailable", message: "Service unavailable" } }),
+        { status: 503 },
+      );
+    }));
+
+    const onSent = vi.fn();
+    await act(async () => {
+      root.render(<WorkDiffViewer taskId="t-err" onSentToAgent={onSent} />);
+    });
+    await settle();
+
+    const addBtn = host.querySelector<HTMLButtonElement>('button[aria-label="在 src/app.ts 第 2 行添加评审意见"]')!;
+    await act(async () => { addBtn.click(); });
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="输入行级评审意见"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "不要丢弃这条评论");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "保存意见")!;
+    await act(async () => { saveBtn.click(); });
+
+    const steerBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("发送并纠偏"))!;
+    await act(async () => { steerBtn.click(); });
+    await settle();
+
+    expect(onSent).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("已暂存 1 条行级评审意见");
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Service unavailable");
   });
 });
