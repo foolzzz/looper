@@ -1,5 +1,0 @@
-### Added
-
-- **Desktop Super Quick Ask (`Option+Space`)**: target active Digital Employee sessions or create a fresh session inline (`+ New Session`), cycle targets with `Tab`/`Shift+Tab` (when empty) or `Ctrl+Tab`/`Ctrl+Shift+Tab` (anytime), switch across multiple pending gates (`1/N`) with `Approve` (`⌘Y`) and `Reject` (`⌘⇧N`), watch replies live inside the floating HUD (`⌥↵` / Watch mode, up to 30s), and localize all Quick Ask controls in Chinese and English.
-- **Actionable macOS Menu Bar Tray**: inspect up to 8 active running tasks in a `Running Tasks` submenu with direct `#work` navigation and nested `Stop Task` actions, and reject pending gates directly from the tray menu alongside `Approve` and `Open Gate`.
-- **Presence-Aware Idle & Burst-Coalescing DND**: combine Looper window focus with system idle time (`powerMonitor.getSystemIdleTime()`) to eliminate non-urgent `chat`/`task`/`attention` banner noise while actively working in Looper (`< 60s` idle) while delivering urgent `gate` and `task` alerts promptly when away (`>= 180s` idle) or unfocused, and coalesce burst events per kind over a 15-second window via `NotificationCoalescer`.
