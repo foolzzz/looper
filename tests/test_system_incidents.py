@@ -45,6 +45,18 @@ class _FakeIncidentsPool:
                 None,
             )
             if existing is not None:
+                if "IS DISTINCT FROM" in sql:
+                    old_tuple = (
+                        existing["source"],
+                        existing["component"],
+                        existing["severity"],
+                        existing["summary"],
+                        existing["detail_json"],
+                        existing["remediation"],
+                    )
+                    new_tuple = (source, component, severity, summary, detail_json, remediation)
+                    if old_tuple == new_tuple:
+                        return None
                 existing["source"] = source
                 existing["component"] = component
                 existing["severity"] = severity
@@ -101,6 +113,13 @@ class _FakeIncidentsPool:
         if sql.startswith("SELECT state FROM system_incidents WHERE incident_id = $1"):
             row = self.rows.get(args[0])
             return {"state": row["state"]} if row is not None else None
+
+        if "FROM system_incidents WHERE dedup_key = $1 AND state <> 'resolved'" in sql:
+            existing = next(
+                (r for r in self.rows.values() if r["dedup_key"] == args[0] and r["state"] != "resolved"),
+                None,
+            )
+            return dict(existing) if existing is not None else None
 
         if "WHERE state <> 'resolved'" in sql and "LIMIT 1" in sql:
             active = [r for r in self.rows.values() if r["state"] != "resolved"]
@@ -437,6 +456,88 @@ def test_reconciler_normalizes_redacts_protects_pending_and_auto_resolves() -> N
         assert refreshed["status_checks:process_confinement:fail"]["state"] == "resolved"
         assert refreshed["status_checks:channel-lark:channel_down"]["state"] == "open"
         assert refreshed["status_checks:gateway:warn"]["occurrences"] == 2
+
+    asyncio.run(scenario())
+
+
+def test_reconciler_and_repo_skip_bump_when_unchanged() -> None:
+    pool = _FakeIncidentsPool()
+    t0 = datetime(2026, 12, 16, 4, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(minutes=2)
+    t2 = t0 + timedelta(minutes=4)
+
+    async def scenario() -> None:
+        first = await db_incidents.record_or_bump_incident(
+            dedup_key="status_checks:gateway:warn",
+            source="status_checks",
+            component="gateway",
+            severity="warn",
+            summary="Local gateway: auth_failures=1",
+            detail_json='{"detail":"auth_failures=1"}',
+            remediation="Check client credentials",
+            now=t0,
+            bump_unchanged=False,
+            pool=pool,
+        )
+        assert first["occurrences"] == 1
+        assert first["last_seen_at"] == t0
+
+        # Identical payload with bump_unchanged=False performs zero mutation.
+        same = await db_incidents.record_or_bump_incident(
+            dedup_key="status_checks:gateway:warn",
+            source="status_checks",
+            component="gateway",
+            severity="warn",
+            summary="Local gateway: auth_failures=1",
+            detail_json='{"detail":"auth_failures=1"}',
+            remediation="Check client credentials",
+            now=t1,
+            bump_unchanged=False,
+            pool=pool,
+        )
+        assert same["incident_id"] == first["incident_id"]
+        assert same["occurrences"] == 1
+        assert same["last_seen_at"] == t0
+
+        # Changed summary bumps occurrences and advances last_seen_at.
+        changed = await db_incidents.record_or_bump_incident(
+            dedup_key="status_checks:gateway:warn",
+            source="status_checks",
+            component="gateway",
+            severity="warn",
+            summary="Local gateway: auth_failures=2",
+            detail_json='{"detail":"auth_failures=2"}',
+            remediation="Check client credentials",
+            now=t2,
+            bump_unchanged=False,
+            pool=pool,
+        )
+        assert changed["incident_id"] == first["incident_id"]
+        assert changed["occurrences"] == 2
+        assert changed["last_seen_at"] == t2
+
+        # End-to-end reconciler: two identical failing snapshots keep occurrences and last_seen_at stable.
+        pool2 = _FakeIncidentsPool()
+        check = {
+            "id": "channel_down:channel-lark",
+            "label": "Channel channel-lark",
+            "status": "fail",
+            "detail": "Disconnected",
+            "fix": "Check network",
+        }
+        await incident_recorder.reconcile_status_checks([check], pool=pool2)
+        after_first = (await db_incidents.list_incidents(pool=pool2))[0]
+        assert after_first["occurrences"] == 1
+
+        await incident_recorder.reconcile_status_checks([check], pool=pool2)
+        after_second = (await db_incidents.list_incidents(pool=pool2))[0]
+        assert after_second["occurrences"] == 1
+        assert after_second["last_seen_at"] == after_first["last_seen_at"]
+
+        # Changing check detail bumps occurrences to 2.
+        await incident_recorder.reconcile_status_checks([{**check, "detail": "Still disconnected (5m)"}], pool=pool2)
+        after_third = (await db_incidents.list_incidents(pool=pool2))[0]
+        assert after_third["occurrences"] == 2
 
     asyncio.run(scenario())
 

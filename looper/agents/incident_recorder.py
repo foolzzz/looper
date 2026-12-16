@@ -193,6 +193,7 @@ async def reconcile_status_checks(
                     summary=item["summary"],
                     detail_json=item["detail_json"],
                     remediation=item["remediation"],
+                    bump_unchanged=False,
                     pool=pool,
                 )
                 recorded += 1

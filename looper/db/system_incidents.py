@@ -67,9 +67,15 @@ async def record_or_bump_incident(
     remediation: str = "",
     incident_id: str | None = None,
     now: datetime | None = None,
+    bump_unchanged: bool = True,
     pool=None,
 ) -> dict[str, Any]:
-    """Idempotently open a new incident or bump the active one for ``dedup_key``."""
+    """Idempotently open a new incident or bump the active one for ``dedup_key``.
+
+    When ``bump_unchanged`` is False, a conflict whose ``(source, component,
+    severity, summary, detail_json, remediation)`` matches the active row leaves
+    the database untouched and returns the existing active row.
+    """
     dedup = dedup_key.strip()
     src = source.strip()
     comp = component.strip()
@@ -90,6 +96,28 @@ async def record_or_bump_incident(
     row_id = (incident_id or "").strip() or _new_incident_id()
     encoded_detail = _normalize_detail_json(detail_json)
     remediation_text = (remediation or "").strip()
+    bounded_dedup = dedup[:300]
+
+    distinct_where = (
+        ""
+        if bump_unchanged
+        else """
+        WHERE (
+            system_incidents.source,
+            system_incidents.component,
+            system_incidents.severity,
+            system_incidents.summary,
+            system_incidents.detail_json,
+            system_incidents.remediation
+        ) IS DISTINCT FROM (
+            EXCLUDED.source,
+            EXCLUDED.component,
+            EXCLUDED.severity,
+            EXCLUDED.summary,
+            EXCLUDED.detail_json,
+            EXCLUDED.remediation
+        )"""
+    )
 
     pool = pool or get_pool()
     row = await pool.fetchrow(
@@ -109,11 +137,11 @@ async def record_or_bump_incident(
             detail_json = EXCLUDED.detail_json,
             remediation = EXCLUDED.remediation,
             occurrences = system_incidents.occurrences + 1,
-            last_seen_at = EXCLUDED.last_seen_at
+            last_seen_at = EXCLUDED.last_seen_at{distinct_where}
         RETURNING {_INCIDENT_COLUMNS}
         """,
         row_id,
-        dedup[:300],
+        bounded_dedup,
         src[:120],
         comp[:200],
         sev,
@@ -122,6 +150,16 @@ async def record_or_bump_incident(
         remediation_text[:2000],
         ts,
     )
+    if row is None:
+        row = await pool.fetchrow(
+            f"""
+            SELECT {_INCIDENT_COLUMNS}
+            FROM system_incidents
+            WHERE dedup_key = $1 AND state <> 'resolved'
+            LIMIT 1
+            """,
+            bounded_dedup,
+        )
     return _incident_dict(row)
 
 
