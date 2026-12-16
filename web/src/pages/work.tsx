@@ -54,12 +54,10 @@ import { LedgerPage } from "@/pages/ledger";
 import { SchedulesPage } from "@/pages/schedules";
 import { GatesPage } from "@/pages/gates";
 import { AgentHistoryPage } from "@/pages/agent-history";
-import { SettingsPage } from "@/pages/settings";
 import { MessageStreamPage } from "@/pages/message-stream";
 import { MemoryPage } from "@/pages/memory";
 import { IntentsPage } from "@/pages/intents";
 import { IncidentsPage } from "@/pages/incidents";
-import { DigitalEmployeeHubPage } from "@/pages/digital-employee-hub";
 import {
   archiveManagerSession, archiveTask, awaitingTaskWorkspace, fitWorkColumns, isArchivableTaskStatus, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
   taskConversationsGet, taskTitle, WORK_LEFT_COLUMN, WORK_RIGHT_COLUMN, workColumnDragMax, workManagerSub,
@@ -86,13 +84,11 @@ const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, { zh: string; en: strin
   schedules: { zh: "定时任务", en: "Schedules" },
   gates: { zh: "审批关卡", en: "User Gates" },
   history: { zh: "执行历史", en: "History" },
-  settings: { zh: "系统设置", en: "Settings" },
   dashboard: { zh: "概览", en: "Overview" },
   messages: { zh: "消息流", en: "Messages" },
   memory: { zh: "记忆", en: "Memory" },
   intents: { zh: "意图", en: "Intents" },
   incidents: { zh: "故障", en: "Incidents" },
-  employee: { zh: "数字员工", en: "Digital Employee" },
 };
 
 function profileSnapshotFrom(view: TaskManagerProfileView): TaskManagerSnapshot {
@@ -1404,9 +1400,6 @@ function WorkPageContent({
                   {selection.page === "history" && (
                     <AgentHistoryPage sub={selection.sub} query={selection.query} />
                   )}
-                  {selection.page === "settings" && (
-                    <SettingsPage sub={selection.sub} />
-                  )}
                   {selection.page === "dashboard" && (
                     <div className="p-6"><DashboardPage /></div>
                   )}
@@ -1421,9 +1414,6 @@ function WorkPageContent({
                   )}
                   {selection.page === "incidents" && (
                     <IncidentsPage />
-                  )}
-                  {selection.page === "employee" && (
-                    <DigitalEmployeeHubPage />
                   )}
                 </div>
               </>

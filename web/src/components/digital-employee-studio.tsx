@@ -148,16 +148,19 @@ export function DigitalEmployeeStudio({
   managerId,
   managerName,
   defaultOpen = false,
+  collapsible = true,
   onDataMutated,
 }: {
   managerId: string;
   managerName: string;
   defaultOpen?: boolean;
+  collapsible?: boolean;
   onDataMutated?: () => void;
 }) {
   const id = useId();
   const { tx } = useWorkLocale();
-  const [open, setOpen] = useState(defaultOpen);
+  const [openState, setOpen] = useState(defaultOpen || !collapsible);
+  const open = collapsible ? openState : true;
   const [tab, setTab] = useState<StudioTab>("playbooks");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -800,30 +803,32 @@ export function DigitalEmployeeStudio({
   ];
 
   return (
-    <div className="mt-3 border-t border-border pt-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          data-studio-toggle=""
-          aria-expanded={open}
-          aria-controls={`${id}-studio`}
-          onClick={() => setOpen((v) => !v)}
-        >
-          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          <Sparkles className="h-3.5 w-3.5" />
-          {tx("数字员工工作台", "Digital Employee Studio")}
-        </Button>
-        {open && (
-          <span className="text-xs text-muted-foreground">
-            {managerName} ({managerId})
-          </span>
-        )}
-      </div>
+    <div className={collapsible ? "mt-3 border-t border-border pt-3" : ""}>
+      {collapsible && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-studio-toggle=""
+            aria-expanded={open}
+            aria-controls={`${id}-studio`}
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            <Sparkles className="h-3.5 w-3.5" />
+            {tx("数字员工工作台", "Digital Employee Studio")}
+          </Button>
+          {open && (
+            <span className="text-xs text-muted-foreground">
+              {managerName} ({managerId})
+            </span>
+          )}
+        </div>
+      )}
 
       {open && (
-        <Card id={`${id}-studio`} className="mt-2">
+        <Card id={`${id}-studio`} className={collapsible ? "mt-2" : ""}>
           <CardContent className="space-y-3 p-3">
             <div
               className="flex flex-wrap gap-1 border-b border-border pb-2"

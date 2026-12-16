@@ -51,6 +51,11 @@ vi.mock("@/pages/agent-history", async (original) => ({
 }));
 vi.mock("@/pages/tasks", () => ({ TasksPage: ({ query }: { query: string }) => <div>Tasks {query}</div> }));
 vi.mock("@/pages/settings", () => ({ SettingsPage: ({ sub }: { sub: string }) => <div>Settings {sub}</div> }));
+vi.mock("@/pages/digital-employee-hub", () => ({
+  DigitalEmployeeHubPage: ({ sub, query }: { sub?: string; query?: string }) => (
+    <div data-employee-shell="">Employee {sub ?? ""}{query ? `?${query}` : ""}</div>
+  ),
+}));
 vi.mock("@/pages/message-stream", () => ({ MessageStreamPage: ({ query }: { query?: string }) => <div>Messages {query ?? ""}</div> }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -286,14 +291,53 @@ it("navigates ledger links and redirects #todo on hashchange", async () => {
       expect(window.location.hash).toBe("#work/view/dashboard");
       expect(container.querySelector("[data-work-shell]")).toBe(workShell);
 
-      // Open CommandPalette again and pick a Settings item -> stays inside #work/view/settings/...
+      // Open CommandPalette again and pick a Settings item -> navigates cleanly to top-level #settings/...
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }));
       });
       const settingsOption = [...container.querySelector('[role="dialog"]')!.querySelectorAll("button")].find((b) => b.textContent?.includes("设置 · LLM Providers"))!;
       await act(async () => { settingsOption.click(); });
-      expect(window.location.hash).toBe("#work/view/settings/providers");
-      expect(container.querySelector("[data-work-shell]")).toBe(workShell);
+      expect(window.location.hash).toBe("#settings/providers");
+      expect(container.querySelector("[data-work-shell]")).toBeNull();
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
+      expect(container.textContent).toContain("Settings providers");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("renders #employee as a standalone L1 page without WorkTopTabs and redirects legacy #work/view/employee and #work/view/settings hashes", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      window.history.replaceState(null, "", "#work/view/employee/governance");
+      await act(async () => root.render(<App />));
+      expect(window.location.hash).toBe("#employee/governance");
+      expect(container.querySelector("[data-employee-shell]")?.textContent).toContain("Employee governance");
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
+      expect(container.querySelector("[data-work-shell]")).toBeNull();
+
+      // Legacy #work/view/settings/providers redirects to top-level #settings/providers without WorkTopTabs
+      await act(async () => {
+        window.location.hash = "#work/view/settings/providers";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(window.location.hash).toBe("#settings/providers");
+      expect(container.textContent).toContain("Settings providers");
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
+
+      // Cmd+, from Work jumps straight to top-level #settings/roles without embedding in Work
+      await act(async () => {
+        window.location.hash = "#work/manager";
+        window.dispatchEvent(new Event("hashchange"));
+      });
+      expect(container.querySelector("[data-work-shell]")).not.toBeNull();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+      });
+      expect(window.location.hash).toBe("#settings/roles");
+      expect(container.querySelector("[data-work-shell]")).toBeNull();
+      expect(container.querySelector('[role="tablist"][aria-label="工作台视图"]')).toBeNull();
     } finally {
       act(() => root.unmount());
     }

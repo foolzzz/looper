@@ -364,7 +364,10 @@ public final class EndpointHysteresisTracker: @unchecked Sendable {
 ///
 /// - On Wi-Fi / wired / VPN networks: probes `.directLAN` endpoints first (in parallel when multiple
 ///   exist) with a realistic LAN timeout (`3.5 s` by default to accommodate TLS handshakes and iOS
-///   Local Network prompts), failing over to `.directPublic` and `.relay` when unreachable.
+///   Local Network prompts) when remote fallback endpoints exist, failing over to `.directPublic`
+///   and `.relay` when unreachable. When `.directLAN` endpoints are the only configured endpoints
+///   (for example LAN-only or Tailscale CGNAT setups with no remote fallback), uses the full remote
+///   probe timeout budget (`10 s` by default) so probes are not aborted prematurely.
 /// - On Cellular (5G/LTE): skips `.directLAN` when `.directPublic` or `.relay` endpoints exist,
 ///   connecting directly to remote endpoints without wasting probe time.
 /// - Enforces direct/relay hysteresis via `EndpointHysteresisTracker`: once active on `.relay`,
@@ -491,9 +494,13 @@ public struct ConnectionManager: Sendable {
             }
         }
 
-        // 1. Direct LAN probe (3.5s default ceiling, parallel when multiple LAN endpoints exist).
+        // 1. Direct LAN probe (3.5s default failover ceiling when remote fallbacks exist; full remote
+        //    timeout budget when LAN/CGNAT endpoints are the only configured candidates).
         if !lanCandidates.isEmpty {
-            let lanResult = await probeLANCandidates(lanCandidates, probe: probe)
+            let lanTimeout = remoteCandidates.isEmpty
+                ? max(lanProbeTimeoutSeconds, remoteProbeTimeoutSeconds)
+                : lanProbeTimeoutSeconds
+            let lanResult = await probeLANCandidates(lanCandidates, timeout: lanTimeout, probe: probe)
             switch lanResult {
             case .success(let endpoint, let snapshot):
                 hysteresisTracker.recordActiveEndpoint(endpoint)
@@ -605,9 +612,9 @@ public struct ConnectionManager: Sendable {
 
     private func probeLANCandidates<Snapshot: Sendable>(
         _ candidates: [ServerEndpoint],
+        timeout: TimeInterval,
         probe: @escaping @Sendable (ServerEndpoint, TimeInterval) async throws -> Snapshot
     ) async -> LANProbeOutcome<Snapshot> {
-        let timeout = lanProbeTimeoutSeconds
         if candidates.count == 1, let single = candidates.first {
             return await runSingleLANProbe(single, timeout: timeout, probe: probe)
         }
