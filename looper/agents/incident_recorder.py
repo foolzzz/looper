@@ -28,6 +28,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_SOURCE = "status_checks"
 DEFAULT_RECONCILE_TIMEOUT_SECONDS = 2.0
 _CRITICAL_COMPONENTS = frozenset({"database", "process_confinement"})
+_UNUSED_PROFILE_ADVISORY_FRAGMENT = "no active role, manager, or task uses this profile"
+
+
+def is_non_actionable_advisory_check(check: Mapping[str, Any]) -> bool:
+    """Return ``True`` for advisory ``warn`` checks that should not open incidents.
+
+    Unused saved profiles emit a ``warn`` status check explaining that no active
+    role, manager, or task uses the profile, or checks may explicitly set
+    ``advisory: True``. Failures (``status == "fail"``) are never suppressed.
+    """
+    status = str(check.get("status") or "").strip().lower()
+    if status != "warn":
+        return False
+    if check.get("advisory") is True:
+        return True
+    detail = str(check.get("detail") or "").lower()
+    segments = [part.strip() for part in detail.split(";") if part.strip()]
+    return bool(segments) and all(_UNUSED_PROFILE_ADVISORY_FRAGMENT in part for part in segments)
 
 
 def _clean_token(value: str, fallback: str) -> str:
@@ -73,8 +91,11 @@ def build_incident_payload(
 ) -> dict[str, Any] | None:
     """Convert a single status check dict into a normalized incident record payload.
 
-    Returns ``None`` when the check is not failing/warning (``ok``, ``skip``, ``pending``).
+    Returns ``None`` when the check is not failing/warning (``ok``, ``skip``, ``pending``)
+    or when it is a non-actionable advisory warning.
     """
+    if is_non_actionable_advisory_check(check):
+        return None
     status = str(check.get("status") or "").strip().lower()
     component, code_or_kind, dedup_key = parse_check_identity(check, source=source)
     severity = map_check_severity(component, status)

@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   FileCode2,
+  FileDiff,
   FileImage,
   FileText,
   Folder,
@@ -33,6 +34,13 @@ import {
   type TaskFileReadResponse,
   type TaskFileTreeResponse,
 } from "@/lib/api";
+import {
+  fetchProjectFileRead,
+  fetchProjectFilesList,
+  writeProjectFile,
+  type ProjectFileReadResponse,
+  type ProjectFileTreeResponse,
+} from "@/lib/api-session-relay";
 import {
   deleteTaskAttachment,
   downloadTaskAttachment,
@@ -255,20 +263,106 @@ function fileIcon(path: string) {
   return FileCode2;
 }
 
+export interface EditorDiffLine {
+  kind: "context" | "add" | "remove";
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export function computeLineDiff(originalText: string, draftText: string): EditorDiffLine[] {
+  const a = originalText.split(/\r?\n/);
+  const b = draftText.split(/\r?\n/);
+  const n = a.length;
+  const m = b.length;
+
+  // Bounded LCS for normal interactive edits; linear prefix/suffix diff fallback for huge files.
+  if (n * m > 250_000) {
+    let prefix = 0;
+    while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix += 1;
+    let suffix = 0;
+    while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix += 1;
+    const out: EditorDiffLine[] = [];
+    for (let i = 0; i < prefix; i += 1) {
+      out.push({ kind: "context", oldLine: i + 1, newLine: i + 1, text: a[i] });
+    }
+    for (let i = prefix; i < n - suffix; i += 1) {
+      out.push({ kind: "remove", oldLine: i + 1, newLine: null, text: a[i] });
+    }
+    for (let j = prefix; j < m - suffix; j += 1) {
+      out.push({ kind: "add", oldLine: null, newLine: j + 1, text: b[j] });
+    }
+    for (let k = 0; k < suffix; k += 1) {
+      out.push({
+        kind: "context",
+        oldLine: n - suffix + k + 1,
+        newLine: m - suffix + k + 1,
+        text: a[n - suffix + k],
+      });
+    }
+    return out;
+  }
+
+  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  const out: EditorDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ kind: "context", oldLine: i + 1, newLine: j + 1, text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: "remove", oldLine: i + 1, newLine: null, text: a[i] });
+      i += 1;
+    } else {
+      out.push({ kind: "add", oldLine: null, newLine: j + 1, text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < n) {
+    out.push({ kind: "remove", oldLine: i + 1, newLine: null, text: a[i] });
+    i += 1;
+  }
+  while (j < m) {
+    out.push({ kind: "add", oldLine: null, newLine: j + 1, text: b[j] });
+    j += 1;
+  }
+  return out;
+}
+
+type ExplorerFileTreeResponse = TaskFileTreeResponse | ProjectFileTreeResponse;
+type ExplorerFileReadResponse = TaskFileReadResponse | ProjectFileReadResponse;
+
 export function WorkFileExplorer({
   taskId,
+  projectId,
   contextKey,
   onReferencePath,
 }: {
-  taskId: string;
+  taskId?: string;
+  projectId?: string;
   contextKey?: string;
   onReferencePath?: (refText: string) => void;
 }) {
   const { tx } = useWorkLocale();
-  const resolvedContextKey = normalizeFileTabsContextKey(contextKey ?? `task:${taskId}`);
+  const isProjectMode = !taskId && Boolean(projectId);
+  const resolvedContextKey = normalizeFileTabsContextKey(
+    contextKey ?? (isProjectMode ? `project:${projectId ?? ""}` : `task:${taskId ?? ""}`),
+  );
   const initialTabs = useMemo(() => readOpenFileTabsState(resolvedContextKey), [resolvedContextKey]);
 
-  const [treeData, setTreeData] = useState<TaskFileTreeResponse | null>(null);
+  const [treeData, setTreeData] = useState<ExplorerFileTreeResponse | null>(null);
   const [treeLoading, setTreeLoading] = useState(true);
   const [treeError, setTreeError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -277,19 +371,20 @@ export function WorkFileExplorer({
   const [openTabs, setOpenTabs] = useState<string[]>(() => initialTabs.openTabs);
   const [selectedPath, setSelectedPath] = useState<string>(() => initialTabs.activePath ?? "");
   const [restoredPendingValidation, setRestoredPendingValidation] = useState<boolean>(() => initialTabs.openTabs.length > 0);
-  const [fileData, setFileData] = useState<TaskFileReadResponse | null>(null);
+  const [fileData, setFileData] = useState<ExplorerFileReadResponse | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState("");
   const [rawMarkdown, setRawMarkdown] = useState(false);
   const [fileRevision, setFileRevision] = useState(0);
   const [editing, setEditing] = useState(false);
+  const [previewDiff, setPreviewDiff] = useState(false);
   const [draftContent, setDraftContent] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
   const [conflictInfo, setConflictInfo] = useState<{ message: string; currentSha256?: string } | null>(null);
   const [attachments, setAttachments] = useState<TaskAttachmentRecord[]>([]);
-  const [attachmentsSupported, setAttachmentsSupported] = useState(true);
+  const [attachmentsSupported, setAttachmentsSupported] = useState(() => !isProjectMode);
   const [attachmentsUnavailableReason, setAttachmentsUnavailableReason] = useState<string | null>(null);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState("");
@@ -301,6 +396,20 @@ export function WorkFileExplorer({
   const [attachmentsDragging, setAttachmentsDragging] = useState(false);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+
+  const isDirty = Boolean(editing && fileData?.kind === "ok" && draftContent !== fileData.content);
+  const confirmDiscardIfDirty = useCallback(() => {
+    if (!isDirty) return true;
+    if (typeof window === "undefined" || typeof window.confirm !== "function") return true;
+    return window.confirm(
+      tx(
+        "当前文件有未保存的改动，确定要放弃改动并切换或关闭标签吗？",
+        "You have unsaved changes in this file. Discard them and continue?",
+      ),
+    );
+  }, [isDirty, tx]);
 
   const prevContextRef = useRef(resolvedContextKey);
   useEffect(() => {
@@ -316,17 +425,18 @@ export function WorkFileExplorer({
     setFilter("");
     setExpanded({});
     setEditing(false);
+    setPreviewDiff(false);
     setDraftContent("");
     setSaveError("");
     setSaveNotice("");
     setConflictInfo(null);
     setAttachments([]);
-    setAttachmentsSupported(true);
+    setAttachmentsSupported(!isProjectMode);
     setAttachmentsUnavailableReason(null);
     setAttachmentsError("");
     setAttachmentsNotice("");
     setThumbnails({});
-  }, [resolvedContextKey]);
+  }, [isProjectMode, resolvedContextKey]);
 
   const persistTabs = useCallback((nextTabs: string[], nextActive: string | null) => {
     setOpenTabs(nextTabs);
@@ -336,6 +446,7 @@ export function WorkFileExplorer({
   }, [resolvedContextKey]);
 
   const openFileTab = useCallback((filePath: string) => {
+    if (filePath !== selectedPath && !confirmDiscardIfDirty()) return;
     setOpenTabs((prev) => {
       const nextTabs = prev.includes(filePath)
         ? prev
@@ -345,9 +456,10 @@ export function WorkFileExplorer({
     });
     setSelectedPath(filePath);
     setRestoredPendingValidation(false);
-  }, [resolvedContextKey]);
+  }, [confirmDiscardIfDirty, resolvedContextKey, selectedPath]);
 
   const closeFileTab = useCallback((filePath: string) => {
+    if (filePath === selectedPath && !confirmDiscardIfDirty()) return;
     setOpenTabs((prev) => {
       const index = prev.indexOf(filePath);
       if (index < 0) return prev;
@@ -363,21 +475,30 @@ export function WorkFileExplorer({
       writeOpenFileTabsState(resolvedContextKey, { openTabs: nextTabs, activePath: nextActive });
       return nextTabs;
     });
-  }, [resolvedContextKey, selectedPath]);
+  }, [confirmDiscardIfDirty, resolvedContextKey, selectedPath]);
 
   useEffect(() => {
     setEditing(false);
+    setPreviewDiff(false);
     setSaveError("");
     setSaveNotice("");
     setConflictInfo(null);
   }, [selectedPath]);
 
   useEffect(() => {
+    if (!taskId && !projectId) {
+      setTreeData(null);
+      setTreeLoading(false);
+      return;
+    }
     const ctrl = new AbortController();
     let live = true;
     setTreeLoading(true);
     setTreeError("");
-    fetchTaskFilesList(taskId, 500, ctrl.signal)
+    const loadTree: Promise<ExplorerFileTreeResponse> = taskId
+      ? fetchTaskFilesList(taskId, 500, ctrl.signal)
+      : fetchProjectFilesList(projectId!, 500, ctrl.signal);
+    loadTree
       .then((res) => {
         if (!live || ctrl.signal.aborted) return;
         setTreeData(res);
@@ -385,24 +506,34 @@ export function WorkFileExplorer({
       })
       .catch((err: unknown) => {
         if (!live || ctrl.signal.aborted) return;
+        const opName = taskId ? "tasks.files_list" : "projects.files_list";
         setTreeError(
           isMissingOperation(err)
             ? tx(
-                "当前服务器版本暂不支持工作区文件浏览（tasks.files_list）。",
-                "This server version does not support workspace file browsing (tasks.files_list).",
+                `当前服务器版本暂不支持工作区文件浏览（${opName}）。`,
+                `This server version does not support workspace file browsing (${opName}).`,
               )
             : errorText(err),
         );
         setTreeLoading(false);
       });
     return () => { live = false; ctrl.abort(); };
-  }, [taskId, revision, tx]);
-
-  useEffect(() => subscribeTaskAttachmentsChanged(taskId, () => {
-    setAttachmentsRevision((n) => n + 1);
-  }), [taskId]);
+  }, [taskId, projectId, revision, tx]);
 
   useEffect(() => {
+    if (!taskId) return;
+    return subscribeTaskAttachmentsChanged(taskId, () => {
+      setAttachmentsRevision((n) => n + 1);
+    });
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!taskId) {
+      setAttachmentsSupported(false);
+      setAttachments([]);
+      setAttachmentsLoading(false);
+      return;
+    }
     const ctrl = new AbortController();
     let live = true;
     setAttachmentsLoading(true);
@@ -440,6 +571,7 @@ export function WorkFileExplorer({
   }, [taskId, revision, attachmentsRevision]);
 
   useEffect(() => {
+    if (!taskId) return;
     const imageRecords = attachments.filter((att) => isImageAttachment(att));
     if (imageRecords.length === 0) return;
     const ctrl = new AbortController();
@@ -475,6 +607,7 @@ export function WorkFileExplorer({
   }, [attachments, taskId, thumbnails]);
 
   const handleUploadAttachments = useCallback(async (fileList: FileList | File[]) => {
+    if (!taskId) return;
     const files = [...fileList];
     if (files.length === 0 || attachmentsUploading) return;
     setAttachmentsUploading(true);
@@ -538,7 +671,7 @@ export function WorkFileExplorer({
   }, [attachmentsUploading, taskId, tx]);
 
   const handleDeleteAttachment = useCallback(async (att: TaskAttachmentRecord) => {
-    if (deletingAttachmentId) return;
+    if (!taskId || deletingAttachmentId) return;
     setDeletingAttachmentId(att.attachment_id);
     setAttachmentsError("");
     setAttachmentsNotice("");
@@ -562,7 +695,7 @@ export function WorkFileExplorer({
   }, [closeFileTab, deletingAttachmentId, taskId]);
 
   const handleDownloadAttachment = useCallback(async (att: TaskAttachmentRecord) => {
-    if (downloadingAttachmentId) return;
+    if (!taskId || downloadingAttachmentId) return;
     setDownloadingAttachmentId(att.attachment_id);
     setAttachmentsError("");
     setAttachmentsNotice("");
@@ -630,7 +763,7 @@ export function WorkFileExplorer({
   }, [openTabs, persistTabs, restoredPendingValidation, selectedPath, treeData]);
 
   useEffect(() => {
-    if (!selectedPath || restoredPendingValidation) {
+    if (!selectedPath || restoredPendingValidation || (!taskId && !projectId)) {
       if (!selectedPath) {
         setFileData(null);
         setFileError("");
@@ -643,11 +776,15 @@ export function WorkFileExplorer({
     setFileLoading(true);
     setFileError("");
     setRawMarkdown(false);
-    fetchTaskFileRead(taskId, selectedPath, undefined, ctrl.signal)
+    const loadFile: Promise<ExplorerFileReadResponse> = taskId
+      ? fetchTaskFileRead(taskId, selectedPath, undefined, ctrl.signal)
+      : fetchProjectFileRead(projectId!, selectedPath, undefined, ctrl.signal);
+    loadFile
       .then((res) => {
         if (!live || ctrl.signal.aborted) return;
         setFileData(res);
         setDraftContent(res.kind === "ok" && res.encoding === "utf-8" ? res.content : "");
+        setPreviewDiff(false);
         setConflictInfo(null);
         setSaveError("");
         setSaveNotice("");
@@ -655,18 +792,19 @@ export function WorkFileExplorer({
       })
       .catch((err: unknown) => {
         if (!live || ctrl.signal.aborted) return;
+        const opName = taskId ? "tasks.file_read" : "projects.file_read";
         setFileError(
           isMissingOperation(err)
             ? tx(
-                "当前服务器版本暂不支持文件预览（tasks.file_read）。",
-                "This server version does not support file preview (tasks.file_read).",
+                `当前服务器版本暂不支持文件预览（${opName}）。`,
+                `This server version does not support file preview (${opName}).`,
               )
             : errorText(err),
         );
         setFileLoading(false);
       });
     return () => { live = false; ctrl.abort(); };
-  }, [taskId, selectedPath, revision, fileRevision, restoredPendingValidation, tx]);
+  }, [taskId, projectId, selectedPath, revision, fileRevision, restoredPendingValidation, tx]);
 
   const tree = useMemo(
     () => buildFileTree(treeData?.kind === "ok" ? treeData.entries : []),
@@ -759,35 +897,50 @@ export function WorkFileExplorer({
       && !fileData.truncated
       && fileData.sha256,
   );
-  const isDirty = Boolean(editing && fileData?.kind === "ok" && draftContent !== fileData.content);
   const codeLines = useMemo(() => {
     if (fileData?.kind !== "ok" || fileData.encoding !== "utf-8") return [];
     return fileData.content.split(/\r?\n/);
   }, [fileData]);
+  const draftLineCount = useMemo(() => Math.max(1, draftContent.split(/\r?\n/).length), [draftContent]);
+  const diffLines = useMemo(() => {
+    if (!previewDiff || !editing || fileData?.kind !== "ok") return [];
+    return computeLineDiff(fileData.content, draftContent);
+  }, [previewDiff, editing, fileData, draftContent]);
+  const diffStats = useMemo(() => {
+    let added = 0;
+    let removed = 0;
+    for (const line of diffLines) {
+      if (line.kind === "add") added += 1;
+      else if (line.kind === "remove") removed += 1;
+    }
+    return { added, removed };
+  }, [diffLines]);
 
   const handleToggleEdit = useCallback(() => {
     if (!canEdit || !fileData) return;
-    setEditing((prev) => {
-      const next = !prev;
-      setDraftContent(fileData.content);
-      setSaveError("");
-      setSaveNotice("");
-      setConflictInfo(null);
-      return next;
-    });
-  }, [canEdit, fileData]);
+    if (editing && !confirmDiscardIfDirty()) return;
+    setEditing(!editing);
+    setDraftContent(fileData.content);
+    setPreviewDiff(false);
+    setSaveError("");
+    setSaveNotice("");
+    setConflictInfo(null);
+  }, [canEdit, confirmDiscardIfDirty, editing, fileData]);
 
   const handleSave = useCallback(async () => {
-    if (!canEdit || !fileData?.sha256 || saving || !isDirty) return;
+    if (!canEdit || !fileData?.sha256 || saving || !isDirty || Boolean(conflictInfo) || (!taskId && !projectId)) return;
     setSaving(true);
     setSaveError("");
     setSaveNotice("");
     setConflictInfo(null);
     try {
-      const res = await writeTaskFile(taskId, fileData.path, draftContent, fileData.sha256);
+      const res = taskId
+        ? await writeTaskFile(taskId, fileData.path, draftContent, fileData.sha256)
+        : await writeProjectFile(projectId!, fileData.path, draftContent, fileData.sha256);
       setFileData((prev) => (prev && prev.path === fileData.path
         ? { ...prev, content: draftContent, sha256: res.sha256, size: res.bytes_written }
         : prev));
+      setPreviewDiff(false);
       setSaveNotice(tx("已保存", "Saved"));
     } catch (err: unknown) {
       if (err instanceof V1Error && (err.status === 409 || err.code === "conflict")) {
@@ -796,21 +949,23 @@ export function WorkFileExplorer({
           currentSha256: err.details?.state,
         });
       } else {
+        const opName = taskId ? "tasks.file_write" : "projects.file_write";
         setSaveError(
           isMissingOperation(err)
-            ? tx("当前服务器版本暂不支持文件保存（tasks.file_write）。", "This server version does not support file saving (tasks.file_write).")
+            ? tx(`当前服务器版本暂不支持文件保存（${opName}）。`, `This server version does not support file saving (${opName}).`)
             : errorText(err),
         );
       }
     } finally {
       setSaving(false);
     }
-  }, [canEdit, fileData, saving, isDirty, taskId, draftContent, tx]);
+  }, [canEdit, conflictInfo, fileData, saving, isDirty, taskId, projectId, draftContent, tx]);
 
   const handleReloadLatest = useCallback(() => {
     setConflictInfo(null);
     setSaveError("");
     setSaveNotice("");
+    setPreviewDiff(false);
     setFileRevision((n) => n + 1);
   }, []);
 
@@ -818,8 +973,68 @@ export function WorkFileExplorer({
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       void handleSave();
+      return;
     }
-  }, [handleSave]);
+    if (event.key === "Tab") {
+      event.preventDefault();
+      const target = event.currentTarget;
+      const value = target.value;
+      const start = target.selectionStart ?? 0;
+      const end = target.selectionEnd ?? start;
+
+      let nextValue = value;
+      let nextStart = start;
+      let nextEnd = end;
+
+      if (!event.shiftKey) {
+        if (start === end || !value.slice(start, end).includes("\n")) {
+          nextValue = `${value.slice(0, start)}  ${value.slice(end)}`;
+          nextStart = start + 2;
+          nextEnd = nextStart;
+        } else {
+          const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+          const lineEndIdx = value.indexOf("\n", end);
+          const blockEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+          const block = value.slice(lineStart, blockEnd);
+          const indented = block.split("\n").map((line) => `  ${line}`).join("\n");
+          const lineCount = block.split("\n").length;
+          nextValue = `${value.slice(0, lineStart)}${indented}${value.slice(blockEnd)}`;
+          nextStart = start + 2;
+          nextEnd = end + lineCount * 2;
+        }
+      } else {
+        const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+        const lineEndIdx = value.indexOf("\n", end);
+        const blockEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
+        const block = value.slice(lineStart, blockEnd);
+        let firstRemoved = 0;
+        let totalRemoved = 0;
+        const outdented = block
+          .split("\n")
+          .map((line, idx) => {
+            let removed = 0;
+            if (line.startsWith("  ")) removed = 2;
+            else if (line.startsWith(" ") || line.startsWith("\t")) removed = 1;
+            if (idx === 0) firstRemoved = removed;
+            totalRemoved += removed;
+            return line.slice(removed);
+          })
+          .join("\n");
+        nextValue = `${value.slice(0, lineStart)}${outdented}${value.slice(blockEnd)}`;
+        nextStart = Math.max(lineStart, start - firstRemoved);
+        nextEnd = Math.max(nextStart, end - totalRemoved);
+      }
+
+      setDraftContent(nextValue);
+      if (saveNotice) setSaveNotice("");
+      queueMicrotask(() => {
+        if (editorRef.current) {
+          editorRef.current.selectionStart = nextStart;
+          editorRef.current.selectionEnd = nextEnd;
+        }
+      });
+    }
+  }, [handleSave, saveNotice]);
 
   const showAttachmentsSection = attachmentsSupported && (
     attachments.length > 0
@@ -910,7 +1125,10 @@ export function WorkFileExplorer({
             variant="ghost"
             size="sm"
             disabled={treeLoading}
-            onClick={() => setRevision((n) => n + 1)}
+            onClick={() => {
+              if (!confirmDiscardIfDirty()) return;
+              setRevision((n) => n + 1);
+            }}
             className="h-7 px-2 text-xs"
           >
             <RefreshCw className={cn("mr-1 h-3 w-3", treeLoading && "animate-spin")} aria-hidden="true" />
@@ -1120,7 +1338,14 @@ export function WorkFileExplorer({
                         <TabIcon className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
                         <span className="truncate font-mono text-[11px]">{tabName}</span>
                         {active && isDirty && (
-                          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                          <span
+                            data-tab-dirty-dot=""
+                            title={tx("有未保存的改动", "Unsaved changes")}
+                            aria-label={tx("未保存", "Unsaved")}
+                            className="shrink-0 text-[10px] leading-none text-warning"
+                          >
+                            ●
+                          </span>
                         )}
                       </button>
                       <button
@@ -1180,6 +1405,17 @@ export function WorkFileExplorer({
                         {saveNotice}
                       </span>
                     )}
+                    {saveNotice && !isDirty && onReferencePath && (
+                      <button
+                        type="button"
+                        data-saved-reference-btn=""
+                        onClick={() => onReferencePath(`@${selectedPath}`)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-success/30 bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success transition-colors hover:bg-success/20"
+                      >
+                        <AtSign className="h-2.5 w-2.5" aria-hidden="true" />
+                        <span>{tx(`引用到对话 (@${selectedPath})`, `Reference (@${selectedPath})`)}</span>
+                      </button>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5">
                     {canEdit && (
@@ -1193,6 +1429,21 @@ export function WorkFileExplorer({
                       >
                         <Pencil className="h-3 w-3" aria-hidden="true" />
                         <span>{editing ? tx("退出编辑", "Exit edit") : tx("编辑", "Edit")}</span>
+                      </Button>
+                    )}
+                    {canEdit && editing && (
+                      <Button
+                        type="button"
+                        variant={previewDiff ? "outline" : "ghost"}
+                        size="sm"
+                        data-preview-diff-toggle=""
+                        aria-pressed={previewDiff}
+                        disabled={!isDirty && !previewDiff}
+                        onClick={() => setPreviewDiff((prev) => !prev)}
+                        className="h-7 gap-1 px-2 text-xs"
+                      >
+                        <FileDiff className="h-3 w-3" aria-hidden="true" />
+                        <span>{tx("对比改动", "Preview Diff")}</span>
                       </Button>
                     )}
                     {canEdit && editing && (
@@ -1273,9 +1524,21 @@ export function WorkFileExplorer({
                 )}
 
                 {saveError && (
-                  <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
-                    {saveError}
-                  </p>
+                  <div
+                    role="alert"
+                    data-file-save-error=""
+                    className="flex items-start justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+                  >
+                    <span className="min-w-0 flex-1">{saveError}</span>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭保存错误", "Dismiss save error")}
+                      onClick={() => setSaveError("")}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 hover:bg-destructive/15 hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
                 )}
 
                 <div className="min-h-0 flex-1 overflow-auto p-3">
@@ -1310,18 +1573,79 @@ export function WorkFileExplorer({
                         className="max-h-[70vh] max-w-full rounded-md border border-border bg-muted/20 object-contain"
                       />
                     </div>
+                  ) : editing && canEdit && previewDiff ? (
+                    <div
+                      data-editor-diff-preview=""
+                      className="overflow-hidden rounded-md border border-border/80 bg-background font-mono text-xs leading-5"
+                    >
+                      <div className="flex items-center justify-between border-b border-border/70 bg-muted/30 px-3 py-1 text-[11px] text-muted-foreground">
+                        <span>{tx("保存前改动预览", "Changes before saving")}</span>
+                        <span className="tabular-nums">
+                          <span className="text-success">+{diffStats.added}</span>
+                          {" / "}
+                          <span className="text-destructive">-{diffStats.removed}</span>
+                        </span>
+                      </div>
+                      <div className="max-h-[60vh] overflow-auto">
+                        {diffLines.map((line, index) => (
+                          <div
+                            key={index}
+                            data-diff-kind={line.kind}
+                            className={cn(
+                              "flex items-start px-2",
+                              line.kind === "add" && "bg-success/15 text-success",
+                              line.kind === "remove" && "bg-destructive/15 text-destructive",
+                            )}
+                          >
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10px] text-muted-foreground/65">
+                              {line.oldLine ?? ""}
+                            </span>
+                            <span className="w-8 shrink-0 select-none pr-2 text-right text-[10px] text-muted-foreground/65">
+                              {line.newLine ?? ""}
+                            </span>
+                            <span className="w-4 shrink-0 select-none text-center font-semibold">
+                              {line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}
+                            </span>
+                            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all">{line.text}</pre>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                   ) : editing && canEdit ? (
-                    <textarea
-                      aria-label={tx("编辑文件内容", "Edit file content")}
-                      value={draftContent}
-                      onChange={(e) => {
-                        setDraftContent(e.target.value);
-                        if (saveNotice) setSaveNotice("");
-                      }}
-                      onKeyDown={handleEditorKeyDown}
-                      spellCheck={false}
-                      className="h-full min-h-[16rem] w-full resize-none rounded-md border border-input bg-background p-3 font-mono text-xs leading-5 text-foreground outline-none focus:ring-1 focus:ring-ring"
-                    />
+                    <div
+                      data-code-editor-shell=""
+                      className="flex h-full min-h-[16rem] w-full overflow-hidden rounded-md border border-input bg-background focus-within:ring-1 focus-within:ring-ring"
+                    >
+                      <div
+                        ref={gutterRef}
+                        data-editor-gutter=""
+                        aria-hidden="true"
+                        className="w-11 shrink-0 select-none overflow-hidden border-r border-border/70 bg-muted/25 py-3 pr-2 text-right font-mono text-[11px] leading-5 text-muted-foreground/70"
+                      >
+                        {Array.from({ length: draftLineCount }, (_, idx) => (
+                          <div key={idx}>{idx + 1}</div>
+                        ))}
+                      </div>
+                      <textarea
+                        ref={editorRef}
+                        aria-label={tx("编辑文件内容", "Edit file content")}
+                        value={draftContent}
+                        wrap="off"
+                        onChange={(e) => {
+                          setDraftContent(e.target.value);
+                          if (saveNotice) setSaveNotice("");
+                          if (saveError) setSaveError("");
+                        }}
+                        onScroll={(e) => {
+                          if (gutterRef.current) {
+                            gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                          }
+                        }}
+                        onKeyDown={handleEditorKeyDown}
+                        spellCheck={false}
+                        className="h-full min-h-[16rem] min-w-0 flex-1 resize-none overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-5 text-foreground outline-none"
+                      />
+                    </div>
                   ) : isMarkdown && !rawMarkdown && fileData ? (
                     <Markdown>{fileData.content}</Markdown>
                   ) : fileData?.kind === "ok" ? (

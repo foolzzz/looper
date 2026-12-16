@@ -3,6 +3,7 @@ import { AtSign, Download, Eye, FileImage, FileText, Loader2, Paperclip, Trash2,
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import type { ComposerMentionItem } from "@/components/composer-autocomplete";
 import { ComposerProfilePill } from "@/components/composer-profile-pill";
+import { CliSessionRelayBar } from "@/components/import-session-dialog";
 import { SelectionQuoteButton } from "@/components/selection-quote-button";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
@@ -607,6 +608,14 @@ export function WorkConversation(props: WorkConversationProps) {
   const shownPhase = phase || folded.phase;
   const shown = folded.messages;
   const loaded = history === "ready" || history === "empty";
+  const managerSessionId = identity.kind === "manager" ? (identity.sessionId?.trim() ?? "") : "";
+  const streamingAssistant = [...shown].reverse().find((m) => m.role === "assistant" && m.streaming);
+  const awaitingFirstChunk = Boolean(
+    replying && (!streamingAssistant || streamingAssistant.content.trim().length === 0),
+  );
+  const optimisticStageLabel = awaitingFirstChunk && !shownPhase
+    ? (streamingAssistant ? tx("思考中…", "Thinking…") : tx("连接中…", "Connecting…"))
+    : "";
 
   return (
     <section
@@ -616,6 +625,16 @@ export function WorkConversation(props: WorkConversationProps) {
       data-turn-state={props.turnState}
       className="flex h-full min-h-0 flex-1 flex-col"
     >
+      {managerSessionId && (
+        <div
+          data-manager-conversation-header=""
+          className="flex shrink-0 items-center justify-end border-b border-border/60 bg-background/80 px-5 py-1.5"
+        >
+          <div className="mx-auto flex w-full max-w-3xl items-center justify-end">
+            <CliSessionRelayBar sessionId={managerSessionId} onSynced={onRetry} />
+          </div>
+        </div>
+      )}
       <div className="relative flex min-h-0 flex-1 flex-col">
       <div ref={position.viewport} aria-label="对话历史" className="min-h-0 flex-1 overflow-y-auto px-5 py-6 [overflow-anchor:none]">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
@@ -663,6 +682,14 @@ export function WorkConversation(props: WorkConversationProps) {
         <div className="mx-auto w-full max-w-3xl space-y-2">
         {refusal && <p role="status" className="px-1 text-xs text-muted-foreground">{refusal}</p>}
         {shownPhase && <p role="status" data-phase={shownPhase} className="px-1 text-xs text-muted-foreground">{shownPhase}</p>}
+        {optimisticStageLabel && (
+          <div role="status" data-optimistic-stage="" className="px-1">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/40 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              <Loader2 className="h-3 w-3 animate-spin text-primary" aria-hidden="true" />
+              <span>{optimisticStageLabel}</span>
+            </span>
+          </div>
+        )}
         {showTaskAttachmentsStrip && (
           <div
             data-work-task-attachments=""
