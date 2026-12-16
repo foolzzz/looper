@@ -9,7 +9,14 @@ Tidy-up/Undo.
 from __future__ import annotations
 
 from ...db import digital_employee_autonomy as db_autonomy
-from .. import entity_watch, manager_consolidation, playbooks, trust_graduation
+from .. import (
+    employee_blueprint,
+    entity_watch,
+    manager_consolidation,
+    playbooks,
+    trust_graduation,
+    warroom_and_brief,
+)
 from ..action_levels import ActionLevel
 from ..api_v1 import Operation, _BOOL, _INT, _NULL_STR, _OBJ, _STR, _array, _object
 from ..ops import ErrorCode, PublicOpError
@@ -257,6 +264,212 @@ CONSOLIDATION_RESULT_VIEW = _object(
     closed=True,
 )
 
+DEGRADED_SOURCE_VIEW = _object(
+    {
+        "source": _STR,
+        "reason": _STR,
+    },
+    closed=True,
+)
+
+WARROOM_REPEAT_PATTERN_VIEW = _object(
+    {
+        "incident_id": _STR,
+        "component": _STR,
+        "dedup_key": _STR,
+        "occurrences": _INT,
+        "severity": _STR,
+        "summary": _STR,
+    },
+    closed=True,
+)
+
+WARROOM_AUTHENTICITY_VIEW = _object(
+    {
+        "verdict": {"type": "string", "enum": ["confirmed_incident", "elevated_signal", "no_active_alerts"]},
+        "active_incident_count": _INT,
+        "recent_incident_count": _INT,
+        "open_incident_count": _INT,
+        "acknowledged_incident_count": _INT,
+        "critical_or_error_count": _INT,
+        "severity_breakdown": _OBJ,
+        "source_breakdown": _OBJ,
+        "repeat_patterns": _array(WARROOM_REPEAT_PATTERN_VIEW),
+        "summary": _STR,
+    },
+    closed=True,
+)
+
+WARROOM_AFFECTED_PROJECT_VIEW = _object(
+    {
+        "project_id": _STR,
+        "project_name": _STR,
+        "failed_count": _INT,
+        "blocked_count": _INT,
+    },
+    closed=True,
+)
+
+WARROOM_AFFECTED_WATCH_VIEW = _object(
+    {
+        "watch_id": _STR,
+        "entity_kind": _STR,
+        "entity_ref": _STR,
+        "state": _STR,
+        "attempt_count": _INT,
+        "max_attempts": _INT,
+        "human_takeover": _BOOL,
+    },
+    closed=True,
+)
+
+WARROOM_AFFECTED_TASK_VIEW = _object(
+    {
+        "task_id": _STR,
+        "title": _STR,
+        "status": _STR,
+        "project_id": _STR,
+        "project_name": _STR,
+        "fail_kind": _STR,
+        "error": _STR,
+    },
+    closed=True,
+)
+
+WARROOM_BLAST_RADIUS_VIEW = _object(
+    {
+        "severity_tier": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+        "affected_projects": _array(WARROOM_AFFECTED_PROJECT_VIEW),
+        "affected_components": _array(_STR),
+        "affected_watches": _array(WARROOM_AFFECTED_WATCH_VIEW),
+        "affected_tasks": _array(WARROOM_AFFECTED_TASK_VIEW),
+        "summary": _STR,
+    },
+    closed=True,
+)
+
+WARROOM_HYPOTHESIS_VIEW = _object(
+    {
+        "rank": _INT,
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "category": _STR,
+        "title": _STR,
+        "evidence": _array(_STR),
+        "refs": _array(_STR),
+    },
+    closed=True,
+)
+
+WARROOM_STOP_LOSS_VIEW = _object(
+    {
+        "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+        "action_type": _STR,
+        "title": _STR,
+        "detail": _STR,
+        "target_ref": _STR,
+        "requires_confirmation": _BOOL,
+    },
+    closed=True,
+)
+
+WARROOM_RESULT_VIEW = _object(
+    {
+        "generated_at": _STR,
+        "elapsed_ms": _INT,
+        "budget_seconds": {"type": "number"},
+        "partial": _BOOL,
+        "degraded_sources": _array(DEGRADED_SOURCE_VIEW),
+        "manager_id": _NULL_STR,
+        "project_id": _NULL_STR,
+        "symptom": _STR,
+        "lookback_hours": _INT,
+        "authenticity": WARROOM_AUTHENTICITY_VIEW,
+        "blast_radius": WARROOM_BLAST_RADIUS_VIEW,
+        "root_cause_hypotheses": _array(WARROOM_HYPOTHESIS_VIEW),
+        "stop_loss_actions": _array(WARROOM_STOP_LOSS_VIEW),
+        "markdown": _STR,
+    },
+    closed=True,
+)
+
+MEETING_BRIEF_RESULT_VIEW = _object(
+    {
+        "generated_at": _STR,
+        "title": _STR,
+        "topic": _STR,
+        "manager_id": _NULL_STR,
+        "project_id": _NULL_STR,
+        "participants": _array(_STR),
+        "lookback_hours": _INT,
+        "headline": _STR,
+        "recent_progress": _array(_STR),
+        "open_risks": _array(_STR),
+        "decisions_needed": _array(_STR),
+        "suggested_questions": _array(_STR),
+        "correlated_counts": _object(
+            {"tasks": _INT, "watches": _INT, "incidents": _INT, "ledger_items": _INT},
+            closed=True,
+        ),
+        "partial": _BOOL,
+        "degraded_sources": _array(DEGRADED_SOURCE_VIEW),
+        "markdown": _STR,
+    },
+    closed=True,
+)
+
+BLUEPRINT_REDACTION_SUMMARY_VIEW = _object(
+    {
+        "redacted_count": _INT,
+        "categories": _array(_STR),
+    },
+    closed=True,
+)
+
+BLUEPRINT_EXPORT_VIEW = _object(
+    {
+        "blueprint": _OBJ,
+        "filename": _STR,
+        "sha256": _STR,
+        "redaction_summary": BLUEPRINT_REDACTION_SUMMARY_VIEW,
+    },
+    closed=True,
+)
+
+BLUEPRINT_DIFF_VIEW = _object(
+    {
+        "added": _array(_OBJ),
+        "updated": _array(_OBJ),
+        "unchanged": _array(_OBJ),
+    },
+    closed=True,
+)
+
+BLUEPRINT_IMPORT_VIEW = _object(
+    {
+        "dry_run": _BOOL,
+        "applied": _BOOL,
+        "target_employee_id": _STR,
+        "schema_version": _STR,
+        "sha256": _STR,
+        "diff": BLUEPRINT_DIFF_VIEW,
+        "warnings": _array(_STR),
+        "rollback_snapshot_id": _NULL_STR,
+    },
+    closed=True,
+)
+
+BLUEPRINT_ROLLBACK_VIEW = _object(
+    {
+        "snapshot_id": _STR,
+        "employee_id": _STR,
+        "restored_playbooks": _array(_STR),
+        "removed_playbooks": _array(_STR),
+        "restored_trust_policies": _array(_STR),
+        "restored_employee_fields": _array(_STR),
+    },
+    closed=True,
+)
+
 SCHEMAS = {
     "DigitalEmployeePlaybook": PLAYBOOK_VIEW,
     "DigitalEmployeeMatchedPlaybook": MATCHED_PLAYBOOK_VIEW,
@@ -266,6 +479,11 @@ SCHEMAS = {
     "DigitalEmployeeTrustPolicy": TRUST_POLICY_VIEW,
     "DigitalEmployeeRoleTemplate": ROLE_TEMPLATE_VIEW,
     "DigitalEmployeeConsolidationResult": CONSOLIDATION_RESULT_VIEW,
+    "DigitalEmployeeWarRoomResult": WARROOM_RESULT_VIEW,
+    "DigitalEmployeeMeetingBriefResult": MEETING_BRIEF_RESULT_VIEW,
+    "DigitalEmployeeBlueprintExportResult": BLUEPRINT_EXPORT_VIEW,
+    "DigitalEmployeeBlueprintImportResult": BLUEPRINT_IMPORT_VIEW,
+    "DigitalEmployeeBlueprintRollbackResult": BLUEPRINT_ROLLBACK_VIEW,
 }
 RESULTS: dict[str, dict] = {}
 
@@ -616,6 +834,100 @@ OPERATIONS = (
         ),
         CONSOLIDATION_RESULT_VIEW,
     ),
+    _op(
+        "generate_warroom",
+        "Generate an Oncall 30s Three-Diagnostics stop-loss War-Room card.",
+        (
+            "Concurrently aggregates active incidents, EntityWatches, failed/blocked tasks, and inbound events "
+            "under a hard <=30s timeout with graceful partial degradation. Zero model calls. Operator only."
+        ),
+        _object(
+            {
+                "manager_id": _STR,
+                "project_id": _STR,
+                "symptom": _STR,
+                "lookback_hours": {"type": "integer", "minimum": 1, "maximum": 336},
+                "timeout_seconds": {"type": "number", "minimum": 0.05, "maximum": 30},
+            },
+            [],
+            closed=True,
+        ),
+        WARROOM_RESULT_VIEW,
+        risk="read",
+    ),
+    _op(
+        "generate_meeting_brief",
+        "Generate a Pre-Meeting 5-Min Context Brief with a <=200-char headline.",
+        (
+            "Correlates recent tasks, active watches, incidents, and open ledger items into a concise brief "
+            "with progress, open risks, decisions needed, and suggested questions. Operator only."
+        ),
+        _object(
+            {
+                "title": _STR,
+                "topic": _STR,
+                "manager_id": _STR,
+                "project_id": _STR,
+                "participants": _array(_STR),
+                "lookback_hours": {"type": "integer", "minimum": 1, "maximum": 336},
+            },
+            [],
+            closed=True,
+        ),
+        MEETING_BRIEF_RESULT_VIEW,
+        risk="read",
+    ),
+    _op(
+        "blueprint_export",
+        "Export a sanitized, SHA-256-verified Digital Employee blueprint bundle.",
+        (
+            "Produces schema looper-employee-blueprint/v1 (.looper-employee.json) with secrets, local paths, "
+            "personal emails, and private URLs strictly redacted. Operator only."
+        ),
+        _object(
+            {
+                "employee_id": _STR,
+                "manager_id": _STR,
+            },
+            [],
+            closed=True,
+        ),
+        BLUEPRINT_EXPORT_VIEW,
+        risk="read",
+    ),
+    _op(
+        "blueprint_import",
+        "Preview (dry_run=true default) or apply a Digital Employee blueprint bundle.",
+        (
+            "Verifies schema looper-employee-blueprint/v1, SHA-256 digest, and secret/path hygiene. "
+            "Creates a persisted pre-import rollback snapshot before applying when dry_run=false. Operator only."
+        ),
+        _object(
+            {
+                "blueprint_json": {"oneOf": [_STR, _OBJ]},
+                "target_employee_id": _STR,
+                "manager_id": _STR,
+                "dry_run": _BOOL,
+                "apply_watch_templates": _BOOL,
+            },
+            ["blueprint_json"],
+            closed=True,
+        ),
+        BLUEPRINT_IMPORT_VIEW,
+    ),
+    _op(
+        "blueprint_rollback",
+        "Roll back a Digital Employee to a persisted pre-import blueprint snapshot.",
+        "Restores employee profile fields, Playbooks, and Trust Policies from snapshot_id. Operator only.",
+        _object(
+            {
+                "snapshot_id": _NON_EMPTY,
+            },
+            ["snapshot_id"],
+            closed=True,
+        ),
+        BLUEPRINT_ROLLBACK_VIEW,
+    ),
 )
 
 
@@ -933,6 +1245,55 @@ async def run(server, operation, arguments, principal, headers):
                     rename_default_to=rename_default_to,
                     dry_run=dry_run,
                     fleet=getattr(server, "_managers", None),
+                )
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+
+        if action == "generate_warroom":
+            return await warroom_and_brief.generate_warroom(
+                manager_id=arguments.get("manager_id"),
+                project_id=arguments.get("project_id"),
+                symptom=str(arguments.get("symptom") or ""),
+                lookback_hours=int(arguments.get("lookback_hours", warroom_and_brief.DEFAULT_WARROOM_LOOKBACK_HOURS)),
+                timeout_seconds=float(
+                    arguments.get("timeout_seconds", warroom_and_brief.DEFAULT_WARROOM_BUDGET_SECONDS)
+                ),
+            )
+
+        if action == "generate_meeting_brief":
+            return await warroom_and_brief.generate_meeting_brief(
+                title=str(arguments.get("title") or ""),
+                topic=str(arguments.get("topic") or ""),
+                manager_id=arguments.get("manager_id"),
+                project_id=arguments.get("project_id"),
+                participants=arguments.get("participants") or (),
+                lookback_hours=int(arguments.get("lookback_hours", warroom_and_brief.DEFAULT_BRIEF_LOOKBACK_HOURS)),
+            )
+
+        if action == "blueprint_export":
+            emp_id = str(arguments.get("employee_id") or arguments.get("manager_id") or "manager").strip()
+            try:
+                return await employee_blueprint.blueprint_export(employee_id=emp_id)
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+
+        if action == "blueprint_import":
+            target_id = arguments.get("target_employee_id") or arguments.get("manager_id")
+            dry_run = bool(arguments.get("dry_run", True))
+            try:
+                return await employee_blueprint.blueprint_import(
+                    blueprint_json=arguments["blueprint_json"],
+                    target_employee_id=str(target_id).strip() if target_id else None,
+                    dry_run=dry_run,
+                    apply_watch_templates=bool(arguments.get("apply_watch_templates", False)),
+                )
+            except LookupError as exc:
+                raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None
+
+        if action == "blueprint_rollback":
+            try:
+                return await employee_blueprint.blueprint_rollback(
+                    snapshot_id=str(arguments["snapshot_id"]).strip(),
                 )
             except LookupError as exc:
                 raise PublicOpError(ErrorCode.NOT_FOUND, str(exc)) from None

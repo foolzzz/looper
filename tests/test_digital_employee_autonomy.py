@@ -451,6 +451,9 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.watches_verify_fingerprint",
         "digital_employees.trust_list",
         "digital_employees.role_templates_list",
+        "digital_employees.generate_warroom",
+        "digital_employees.generate_meeting_brief",
+        "digital_employees.blueprint_export",
     }
     expected_write = {
         "digital_employees.playbooks_upsert",
@@ -466,6 +469,8 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.scratchpad_tidy",
         "digital_employees.scratchpad_undo",
         "digital_employees.consolidate_managers",
+        "digital_employees.blueprint_import",
+        "digital_employees.blueprint_rollback",
     }
     assert set(ops) == expected_read | expected_write
     for op_id, op in ops.items():
