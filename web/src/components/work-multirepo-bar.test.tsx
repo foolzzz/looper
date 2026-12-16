@@ -293,7 +293,7 @@ describe("WorkMultiRepoBar", () => {
     await act(async () => { dismissBtn.click(); });
     expect(host.textContent).not.toContain("已为 2 个仓库创建对齐 Worktree");
 
-    // Trigger cleanup -> dirty refusal -> force cleanup.
+    // Trigger cleanup -> dirty refusal -> clicking "强制清理…" MUST route to explicit destructive confirmation (not fire force=true directly).
     const cleanToggle = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "清理")!;
     await act(async () => { cleanToggle.click(); });
     const confirmClean = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("确认清理"))!;
@@ -301,8 +301,19 @@ describe("WorkMultiRepoBar", () => {
     await settle();
 
     expect(host.textContent).toContain("以下仓库存在未提交改动");
-    const forceBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("强制清理"))!;
-    await act(async () => { forceBtn.click(); });
+    const forceShortcut = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("强制清理…"))!;
+    await act(async () => { forceShortcut.click(); });
+    await settle();
+
+    // Must NOT have called force: true yet!
+    expect(calls.some((c) => c.url.includes("/workspace_groups/cleanup_task_worktrees") && c.body.force === true)).toBe(false);
+    expect(host.textContent).toContain("永久丢弃");
+    const confirmForceBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("确认强制清理（将永久丢弃未提交改动）"),
+    )!;
+    expect(confirmForceBtn).toBeDefined();
+
+    await act(async () => { confirmForceBtn.click(); });
     await settle();
 
     const forceCall = calls.find((c) => c.url.includes("/workspace_groups/cleanup_task_worktrees") && c.body.force === true);
@@ -313,6 +324,135 @@ describe("WorkMultiRepoBar", () => {
     await settle();
     expect(host.textContent).toContain("Multi-Repo");
     expect(host.textContent).toContain("Provision Aligned Worktrees");
+  });
+
+  it("resets stale state across taskId switches, localizes detached HEAD & truncates long branches, and surfaces rollback_errors", async () => {
+    stubWorkGitPanelBase((url, body) => {
+      if (url.includes("/workspace_groups/get")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "p-1",
+            primary_work_dir: "/repos/primary",
+            companion_repos: [
+              { alias: "api", path: "/repos/api", default_branch: "main", role: "backend" },
+            ],
+            worktree_base: "/repos/worktrees",
+          },
+        });
+      }
+      if (url.includes("/workspace_groups/aggregate_status")) {
+        const isSecondTask = body.task_id === "t-second";
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "p-1",
+            task_slug: String(body.task_id ?? "t-first"),
+            worktree_base: "/repos/worktrees",
+            branch_aligned: false,
+            dirty_repos: 0,
+            total_repos: 2,
+            provisioned_count: 0,
+            repos: [
+              {
+                alias: "primary",
+                role: "primary",
+                is_primary: true,
+                repo_path: "/repos/primary",
+                active_path: "/repos/primary",
+                worktree_path: null,
+                worktree_active: false,
+                ok: true,
+                error: null,
+                branch: isSecondTask ? "codex/second-task" : "codex/very-long-feature-branch-name-that-should-truncate-cleanly",
+                default_branch: "main",
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                dirty_count: 0,
+                clean: true,
+                ahead: 0,
+                behind: 0,
+                diff_summary: "",
+                files: [],
+              },
+              {
+                alias: "api",
+                role: "backend",
+                is_primary: false,
+                repo_path: "/repos/api",
+                active_path: "/repos/api",
+                worktree_path: null,
+                worktree_active: false,
+                ok: true,
+                error: null,
+                branch: null,
+                default_branch: "main",
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                dirty_count: 0,
+                clean: true,
+                ahead: 0,
+                behind: 0,
+                diff_summary: "",
+                files: [],
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/workspace_groups/provision_task_worktrees")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            ok: false,
+            project_id: "p-1",
+            task_slug: "t-first",
+            branch: "codex/t-first",
+            worktree_base: "/repos/worktrees",
+            worktrees: [],
+            failed_alias: "api",
+            error: "base branch missing",
+            rolled_back: ["primary"],
+            rollback_errors: ["primary: branch lock held"],
+          },
+        });
+      }
+      return null;
+    });
+
+    await act(async () => {
+      root.render(<WorkGitPrPanel taskId="t-first" projectId="p-1" />);
+    });
+    await settle();
+
+    // Detached HEAD is localized in ZH and long branch has truncate + title.
+    expect(host.textContent).toContain("游离 HEAD");
+    const longBranchEl = host.querySelector('[title="codex/very-long-feature-branch-name-that-should-truncate-cleanly"]');
+    expect(longBranchEl).not.toBeNull();
+    expect(longBranchEl?.className).toContain("truncate");
+
+    // Trigger provision failure with rollback_errors surfaced explicitly.
+    const provToggle = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("建齐 Worktree"))!;
+    await act(async () => { provToggle.click(); });
+    const confirmProv = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("确认创建"))!;
+    await act(async () => { confirmProv.click(); });
+    await settle();
+
+    expect(host.textContent).toContain("base branch missing");
+    expect(host.textContent).toContain("已原子回滚：primary");
+    expect(host.textContent).toContain("回滚异常：primary: branch lock held");
+
+    // Switch taskId -> stale error banner & confirm panel must be cleared.
+    await act(async () => {
+      root.render(<WorkGitPrPanel taskId="t-second" projectId="p-1" />);
+    });
+    await settle();
+
+    expect(host.textContent).not.toContain("base branch missing");
+    expect(host.textContent).not.toContain("回滚异常");
+    expect(host.textContent).toContain("codex/second-task");
   });
 });
 
@@ -387,5 +527,56 @@ describe("ProjectWorkspaceGroupCard", () => {
     await settle();
     expect(host.textContent).toContain("Companion Repositories / Workspace Group");
     expect(host.textContent).toContain("Add Companion Repo");
+  });
+
+  it("keeps unloaded retry placeholder when loadError is dismissed instead of showing a fake empty form", async () => {
+    let shouldFail = true;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace_groups/get")) {
+        if (shouldFail) {
+          return new Response(
+            JSON.stringify({ status: "error", error: { code: "unavailable", message: "backend offline" } }),
+            { status: 503 },
+          );
+        }
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "proj-demo",
+            primary_work_dir: "/repos/main-app",
+            companion_repos: [],
+            worktree_base: null,
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => {
+      root.render(<ProjectWorkspaceGroupCard projectId="proj-demo" primaryWorkDir="/repos/main-app" />);
+    });
+    await settle();
+
+    expect(host.textContent).toContain("backend offline");
+    expect(host.querySelector("[data-workspace-group-unloaded]")).not.toBeNull();
+    expect(host.textContent).not.toContain("保存多仓配置");
+
+    // Dismiss error banner -> must STILL show unloaded placeholder with Retry, NOT the editable form.
+    const dismissBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭错误"]')!;
+    await act(async () => { dismissBtn.click(); });
+    expect(host.textContent).not.toContain("backend offline");
+    expect(host.querySelector("[data-workspace-group-unloaded]")).not.toBeNull();
+    expect(host.textContent).toContain("暂未加载多仓配置，请重试。");
+    expect(host.textContent).not.toContain("保存多仓配置");
+
+    // Retry succeeds -> form now renders.
+    shouldFail = false;
+    const retryBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "重试")!;
+    await act(async () => { retryBtn.click(); });
+    await settle();
+
+    expect(host.querySelector("[data-workspace-group-unloaded]")).toBeNull();
+    expect(host.textContent).toContain("保存多仓配置");
   });
 });

@@ -81,6 +81,16 @@ export function WorkMultiRepoBar({
   const queryParams = projectId ? { task_id: taskId, project_id: projectId } : { task_id: taskId };
 
   useEffect(() => {
+    setGroup(null);
+    setStatus(null);
+    setLoadError("");
+    setBanner(null);
+    setConfirmMode("none");
+    setBranchInput("");
+    setForceCleanup(false);
+  }, [taskId, projectId]);
+
+  useEffect(() => {
     const ctrl = new AbortController();
     let live = true;
     setLoading(true);
@@ -149,9 +159,12 @@ export function WorkMultiRepoBar({
         const rolled = res.rolled_back.length > 0
           ? tx(`（已原子回滚：${res.rolled_back.join(", ")}）`, ` (atomically rolled back: ${res.rolled_back.join(", ")})`)
           : "";
+        const rollbackErrs = res.rollback_errors.length > 0
+          ? tx(`（回滚异常：${res.rollback_errors.join("; ")}）`, ` (rollback errors: ${res.rollback_errors.join("; ")})`)
+          : "";
         setBanner({
           kind: "error",
-          text: `${tx("创建对齐 Worktree 失败：", "Failed to provision aligned worktrees: ")}${res.error ?? "unknown"}${rolled}`,
+          text: `${tx("创建对齐 Worktree 失败：", "Failed to provision aligned worktrees: ")}${res.error ?? tx("未知错误", "unknown")}${rolled}${rollbackErrs}`,
         });
       } else {
         setBanner({
@@ -203,7 +216,7 @@ export function WorkMultiRepoBar({
           const errs = res.results.filter((r) => r.error).map((r) => `${r.alias}: ${r.error}`).join("; ");
           setBanner({
             kind: "error",
-            text: `${tx("清理 Worktree 失败：", "Cleanup failed: ")}${errs || "unknown"}`,
+            text: `${tx("清理 Worktree 失败：", "Cleanup failed: ")}${errs || tx("未知错误", "unknown")}`,
           });
         }
       } else {
@@ -310,6 +323,7 @@ export function WorkMultiRepoBar({
             variant="ghost"
             disabled={loading}
             aria-label={tx("刷新多仓状态", "Refresh multi-repo status")}
+            title={tx("刷新多仓状态", "Refresh multi-repo status")}
             onClick={() => setLocalRefresh((n) => n + 1)}
             className="h-7 px-2 text-xs"
           >
@@ -367,10 +381,14 @@ export function WorkMultiRepoBar({
                 size="sm"
                 variant="outline"
                 disabled={busyAction !== null}
-                onClick={() => void handleCleanup(true)}
+                onClick={() => {
+                  setConfirmMode("cleanup");
+                  setForceCleanup(true);
+                  setBanner(null);
+                }}
                 className="h-6 px-2 text-[11px]"
               >
-                {tx("强制清理", "Force Clean Up")}
+                {tx("强制清理…", "Force Clean Up…")}
               </Button>
             )}
             <button
@@ -427,12 +445,24 @@ export function WorkMultiRepoBar({
       )}
 
       {confirmMode === "cleanup" && (
-        <div className="space-y-2 rounded-md border border-border bg-muted/40 p-2.5">
-          <p className="text-xs text-foreground">
-            {tx(
-              "确认清理本任务在组内各仓库创建的 Worktree？默认拒绝清理存在未提交改动的 Worktree。",
-              "Remove provisioned task worktrees across this group? Dirty worktrees are protected unless forced.",
-            )}
+        <div
+          className={cn(
+            "space-y-2 rounded-md border p-2.5",
+            forceCleanup
+              ? "border-destructive/30 bg-destructive/15"
+              : "border-border bg-muted/40",
+          )}
+        >
+          <p className={cn("text-xs", forceCleanup ? "font-medium text-destructive" : "text-foreground")}>
+            {forceCleanup
+              ? tx(
+                  "警告：强制清理将永久丢弃任务 Worktree 中所有未提交与未跟踪改动且不可恢复。请再次确认。",
+                  "Warning: Force clean up will permanently discard all uncommitted and untracked changes in these task worktrees and cannot be undone.",
+                )
+              : tx(
+                  "确认清理本任务在组内各仓库创建的 Worktree？默认拒绝清理存在未提交改动的 Worktree。",
+                  "Remove provisioned task worktrees across this group? Dirty worktrees are protected unless forced.",
+                )}
           </p>
           <div className="flex flex-wrap items-center gap-3">
             <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -454,7 +484,9 @@ export function WorkMultiRepoBar({
               className="h-7 gap-1 px-2.5 text-xs"
             >
               {busyAction === "cleanup" && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
-              {tx("确认清理", "Confirm Clean Up")}
+              {forceCleanup
+                ? tx("确认强制清理（将永久丢弃未提交改动）", "Confirm Force Clean Up (Discard Changes)")
+                : tx("确认清理", "Confirm Clean Up")}
             </Button>
             <Button
               type="button"
@@ -481,6 +513,7 @@ export function WorkMultiRepoBar({
         >
           {status.repos.map((repo) => {
             const active = selectedAlias === repo.alias;
+            const branchLabel = repo.branch ?? tx("游离 HEAD", "detached");
             return (
               <button
                 key={repo.alias}
@@ -489,29 +522,31 @@ export function WorkMultiRepoBar({
                 data-repo-pill={repo.alias}
                 onClick={() => onSelectRepo(repo.is_primary ? null : repo)}
                 className={cn(
-                  "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   active
                     ? "border-primary bg-primary/15 text-primary"
                     : "border-border bg-background text-foreground hover:bg-muted",
                 )}
               >
-                <span className="font-mono font-medium">
+                <span className="shrink-0 font-mono font-medium">
                   {repo.is_primary ? tx("主仓", "primary") : repo.alias}
                 </span>
-                <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground">
-                  <GitBranch className="h-3 w-3" aria-hidden="true" />
-                  {repo.branch ?? "detached"}
+                <span className="inline-flex min-w-0 items-center gap-0.5 font-mono text-[11px] text-muted-foreground">
+                  <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="max-w-[14rem] truncate" title={branchLabel}>
+                    {branchLabel}
+                  </span>
                 </span>
                 {!repo.ok ? (
-                  <span className="rounded bg-destructive/15 px-1 py-0.2 text-[10px] font-medium text-destructive">
+                  <span className="shrink-0 rounded bg-destructive/15 px-1 py-0.5 text-[10px] font-medium text-destructive">
                     {tx("异常", "err")}
                   </span>
                 ) : repo.dirty_count > 0 ? (
-                  <span className="rounded bg-warning/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-warning">
+                  <span className="shrink-0 rounded bg-warning/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warning">
                     {repo.dirty_count}
                   </span>
                 ) : (
-                  <span className="rounded bg-success/15 px-1 py-0.2 text-[10px] font-medium text-success">
+                  <span className="shrink-0 rounded bg-success/15 px-1 py-0.5 text-[10px] font-medium text-success">
                     {tx("干净", "clean")}
                   </span>
                 )}
@@ -560,8 +595,8 @@ export function CompanionRepoInspector({
         <>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 rounded-md border border-border bg-muted/30 p-3">
             <dt className="text-muted-foreground">{tx("当前分支", "Branch")}</dt>
-            <dd className="font-mono text-foreground">
-              {repo.branch ?? "detached HEAD"}
+            <dd className="min-w-0 break-all font-mono text-foreground">
+              {repo.branch ?? tx("游离 HEAD", "detached HEAD")}
               <span className="ml-2 text-muted-foreground">
                 ({tx("基准", "Base")} {repo.default_branch} · ↑{repo.ahead} ↓{repo.behind})
               </span>
@@ -583,7 +618,7 @@ export function CompanionRepoInspector({
             {repo.diff_summary && (
               <>
                 <dt className="text-muted-foreground">{tx("Diff 摘要", "Diff summary")}</dt>
-                <dd className="font-mono text-foreground">{repo.diff_summary}</dd>
+                <dd className="min-w-0 break-words font-mono text-foreground">{repo.diff_summary}</dd>
               </>
             )}
           </dl>

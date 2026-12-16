@@ -616,6 +616,7 @@ export function WorkGitPrPanel({
       </div>
 
       <WorkMultiRepoBar
+        key={taskId}
         taskId={taskId}
         projectId={projectId}
         selectedAlias={selectedCompanion?.alias ?? "primary"}

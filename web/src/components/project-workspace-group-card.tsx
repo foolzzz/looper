@@ -219,24 +219,39 @@ export function ProjectWorkspaceGroupCard({
           <Loader2 className="h-4 w-4 animate-spin" aria-label={tx("加载中", "Loading")} />
           <span>{tx("加载伴随仓库配置…", "Loading companion repositories…")}</span>
         </div>
-      ) : loadError ? (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/15 px-3 py-2 text-xs text-destructive"
-        >
-          <span className="min-w-0 flex-1 break-words">{loadError}</span>
-          <div className="flex shrink-0 items-center gap-1">
+      ) : saved === null ? (
+        <div className="space-y-2.5">
+          {loadError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/15 px-3 py-2 text-xs text-destructive"
+            >
+              <span className="min-w-0 flex-1 break-words">{loadError}</span>
+              <div className="flex shrink-0 items-center gap-1">
+                <Button type="button" size="sm" variant="outline" onClick={() => void loadGroup()} className="h-7 text-xs">
+                  {tx("重试", "Retry")}
+                </Button>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误", "Dismiss error")}
+                  onClick={() => setLoadError("")}
+                  className="rounded p-1 hover:bg-destructive/15"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+          <div
+            data-workspace-group-unloaded=""
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border bg-muted/20 px-3 py-2.5 text-xs text-muted-foreground"
+          >
+            <span>
+              {tx("暂未加载多仓配置，请重试。", "Workspace group configuration not loaded. Retry to continue.")}
+            </span>
             <Button type="button" size="sm" variant="outline" onClick={() => void loadGroup()} className="h-7 text-xs">
               {tx("重试", "Retry")}
             </Button>
-            <button
-              type="button"
-              aria-label={tx("关闭错误", "Dismiss error")}
-              onClick={() => setLoadError("")}
-              className="rounded p-1 hover:bg-destructive/15"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
           </div>
         </div>
       ) : (
@@ -268,7 +283,7 @@ export function ProjectWorkspaceGroupCard({
               {rows.map((row, idx) => (
                 <div
                   key={row.id}
-                  className="grid gap-2 rounded-md border border-border bg-muted/20 p-3 sm:grid-cols-[130px_minmax(0,1fr)_120px_110px_auto]"
+                  className="grid gap-2 rounded-md border border-border bg-muted/20 p-3 lg:grid-cols-[130px_minmax(0,1fr)_120px_110px_auto]"
                 >
                   <div className="space-y-1">
                     <label htmlFor={`${id}-alias-${idx}`} className="text-[11px] text-muted-foreground">
@@ -329,6 +344,7 @@ export function ProjectWorkspaceGroupCard({
                       variant="ghost"
                       disabled={saving}
                       aria-label={tx(`删除伴随仓库 ${row.alias || idx + 1}`, `Remove companion repo ${row.alias || idx + 1}`)}
+                      title={tx(`删除伴随仓库 ${row.alias || idx + 1}`, `Remove companion repo ${row.alias || idx + 1}`)}
                       onClick={() => removeRow(row.id)}
                       className="h-8 px-2 text-muted-foreground hover:text-destructive"
                     >
