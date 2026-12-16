@@ -31,6 +31,7 @@ DIRECT_STATUS = _object(
         "public_url": _STR,
         "bonjour_enabled": _BOOL,
         "bonjour_active": _BOOL,
+        "loopback_only": _BOOL,
         "advertised_urls": _array(_STR),
     },
     closed=True,

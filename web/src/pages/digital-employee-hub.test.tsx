@@ -322,4 +322,25 @@ describe("DigitalEmployeeHubPage", () => {
     expect(host.textContent).toContain("Max turns / day");
     expect(host.textContent).toContain("Save cap");
   });
+
+  it("syncs L2 top tabs and selected employee with URL sub/query via onNavigate", async () => {
+    const onNavigate = vi.fn();
+    await act(async () => {
+      root.render(<DigitalEmployeeHubPage sub="governance" query="" onNavigate={onNavigate} />);
+    });
+    await settle();
+
+    expect(host.querySelector('button[data-hub-tab="governance"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector("[data-event-triage-card]")).not.toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[data-hub-tab="intents"]')!.click();
+    });
+    expect(onNavigate).toHaveBeenCalledWith("intents", "");
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[data-hub-tab="studio"]')!.click();
+    });
+    expect(onNavigate).toHaveBeenCalledWith("", "");
+  });
 });

@@ -300,4 +300,121 @@ struct PairingURITests {
         #expect(received.count == 1)
         #expect(received[0].first?.name == "Studio Mac")
     }
+
+    @Test("Smart URL normalization supports scheme-less LAN, .local, CGNAT, and public hosts and blocks loopback on physical devices")
+    func smartURLNormalizationAndPhysicalDeviceLoopbackGuard() throws {
+        // Scheme-less private LAN, .local, CGNAT, and public domains.
+        #expect(try ServerProfile.validateAndNormalizeURL("192.168.1.238:8767").absoluteString == "http://192.168.1.238:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("192.168.1.238:8767", preferHTTPS: true).absoluteString == "https://192.168.1.238:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("my-mac.local:8767").absoluteString == "http://my-mac.local:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("my-mac.local:8767", preferHTTPS: true).absoluteString == "https://my-mac.local:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("100.64.1.2:8767").absoluteString == "http://100.64.1.2:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("looper.example.com").absoluteString == "https://looper.example.com")
+        #expect(try ServerProfile.validateAndNormalizeURL("looper.example.com:8443/sub///").absoluteString == "https://looper.example.com:8443/sub")
+
+        // RFC 3986 URL(string: "my-mac.local:8767") parses scheme="my-mac.local", host=nil; URL overload must still normalize cleanly.
+        let rfcParsed = try #require(URL(string: "my-mac.local:8767"))
+        #expect(rfcParsed.host == nil)
+        #expect(try ServerProfile.validateAndNormalizeURL(rfcParsed).absoluteString == "http://my-mac.local:8767")
+
+        // Invalid bare strings are still rejected.
+        #expect(throws: ServerURLValidationError.invalidURL("")) {
+            _ = try ServerProfile.validateAndNormalizeURL("")
+        }
+        #expect(throws: ServerURLValidationError.invalidURL("http:")) {
+            _ = try ServerProfile.validateAndNormalizeURL("http:")
+        }
+
+        // Physical iOS device policy (allowLoopback: false) rejects 127.0.0.1, localhost, and ::1 with actionable error.
+        for loopbackInput in [
+            "http://127.0.0.1:8767",
+            "https://127.0.0.1:8767",
+            "127.0.0.1:8767",
+            "http://localhost:8767",
+            "localhost:8767",
+            "http://[::1]:8767",
+            "[::1]:8767",
+        ] {
+            do {
+                _ = try ServerProfile.validateAndNormalizeURL(loopbackInput, allowLoopback: false)
+                Issue.record("Expected loopbackNotAllowedOnDevice for \(loopbackInput)")
+            } catch let error as ServerURLValidationError {
+                if case .loopbackNotAllowedOnDevice = error {
+                    #expect(error.localizedDescription.contains("127.0.0.1"))
+                    #expect(error.localizedDescription.contains("LAN IP"))
+                } else {
+                    Issue.record("Expected loopbackNotAllowedOnDevice, got \(error)")
+                }
+            }
+        }
+
+        // Non-loopback LAN and public HTTPS remain allowed when allowLoopback == false.
+        #expect(try ServerProfile.validateAndNormalizeURL("192.168.1.238:8767", allowLoopback: false).absoluteString == "http://192.168.1.238:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("100.64.1.2:8767", allowLoopback: false).absoluteString == "http://100.64.1.2:8767")
+        #expect(try ServerProfile.validateAndNormalizeURL("looper.example.com", allowLoopback: false).absoluteString == "https://looper.example.com")
+    }
+
+    @Test("Parses explicit ek= endpoint kinds and preserves self-signed TLS cert pins on direct_public domains")
+    func parsesExplicitEndpointKindsAndPreservesDirectPublicPin() throws {
+        let fp = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+        let uriString =
+            "looper://pair?url=https%3A%2F%2Fmy-mac.tailnet.ts.net%3A8767"
+            + "&alt=https%3A%2F%2F192.168.1.50%3A8767"
+            + "&alt=https%3A%2F%2Fmy-mac.relay.example.com"
+            + "&ek=direct_public,direct_lan,relay"
+            + "&fp=\(fp)"
+            + "&code=PAIR-EK01"
+
+        let parsed = try PairingURI.parse(uriString)
+        #expect(parsed.endpoints.count == 3)
+
+        // Direct public domain / MagicDNS host keeps self-signed TLS cert pin.
+        #expect(parsed.endpoints[0].url.absoluteString == "https://my-mac.tailnet.ts.net:8767")
+        #expect(parsed.endpoints[0].kind == .directPublic)
+        #expect(parsed.endpoints[0].pinnedCertSHA256 == fp)
+
+        // Direct LAN IP keeps self-signed TLS cert pin.
+        #expect(parsed.endpoints[1].url.absoluteString == "https://192.168.1.50:8767")
+        #expect(parsed.endpoints[1].kind == .directLAN)
+        #expect(parsed.endpoints[1].pinnedCertSHA256 == fp)
+
+        // Explicit relay endpoint omits self-signed cert pin (uses OS CA).
+        #expect(parsed.endpoints[2].url.absoluteString == "https://my-mac.relay.example.com")
+        #expect(parsed.endpoints[2].kind == .relay)
+        #expect(parsed.endpoints[2].pinnedCertSHA256 == nil)
+    }
+
+    @Test("Bonjour DiscoveredLooperService avoids .local.local, uses SRV/TXT host & port, and preserves 64-hex fp")
+    func bonjourSuggestedURLAndFullCertPin() {
+        let fullFP = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+        let expectedFP = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+
+        // Name ending with .local must never produce .local.local.
+        let dotLocalNamed = DiscoveredLooperService(
+            name: "my-mac.local.",
+            domain: "local.",
+            txtRecord: ["port": "8767", "scheme": "http"]
+        )
+        #expect(dotLocalNamed.suggestedURL?.absoluteString == "http://my-mac.local:8767")
+
+        // SRV-resolved host and port take precedence over name fallback and preserve full 64-hex fp.
+        let srvResolved = DiscoveredLooperService(
+            name: "Studio Looper",
+            domain: "local.",
+            host: "studio-mac.local.",
+            port: 8767,
+            txtRecord: ["fp": "sha256:\(fullFP)"]
+        )
+        #expect(srvResolved.suggestedURL?.absoluteString == "https://studio-mac.local:8767")
+        #expect(srvResolved.certFingerprintHint == expectedFP)
+        #expect(srvResolved.certFingerprintHint?.count == 64)
+
+        // TXT host & port fallback when SRV host/port are nil.
+        let txtOnly = DiscoveredLooperService(
+            name: "Office",
+            domain: "local.",
+            txtRecord: ["host": "192.168.1.88", "port": "8767", "scheme": "http"]
+        )
+        #expect(txtOnly.suggestedURL?.absoluteString == "http://192.168.1.88:8767")
+    }
 }

@@ -25,13 +25,14 @@ import { IntentsPage } from "@/pages/intents";
 import { MemoryPage } from "@/pages/memory";
 import { LedgerPage } from "@/pages/ledger";
 import { SettingsPage } from "@/pages/settings";
+import { DigitalEmployeeHubPage } from "@/pages/digital-employee-hub";
 import { AgentHistoryPage, historyHref, isHistoryRole } from "@/pages/agent-history";
 import { ProjectPage } from "@/pages/project";
 import { WorkPage } from "@/pages/work";
 import { workProjectSub, workSelection, workSubFromHash, workViewSub } from "@/lib/work";
 import { DEFAULT_SETTINGS_PAGE, isSettingsPage, type SettingsPageId } from "@/lib/settings-pages";
 
-const PAGES = new Set<Page>(["dashboard", "work", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
+const PAGES = new Set<Page>(["dashboard", "work", "employee", "tasks", "ledger", "gates", "projects", "schedules", "messages", "intents", "memory", "settings", "history"]);
 
 interface Route {
   page: Page;
@@ -41,8 +42,14 @@ interface Route {
   query: string;
 }
 
-/** Old settings aliases, and the removed Runs, Chat and Needs you pages, land on a page that still exists. */
+/** Old settings aliases, legacy work-embedded L1 routes, and the removed Runs, Chat and Needs you pages land on a page that still exists. */
 function retiredHash(shown: string): string {
+  if (shown === "work/view/employee" || shown.startsWith("work/view/employee/") || shown.startsWith("work/view/employee?")) {
+    return shown.slice("work/view/".length);
+  }
+  if (shown === "work/view/settings" || shown.startsWith("work/view/settings/") || shown.startsWith("work/view/settings?")) {
+    shown = shown.slice("work/view/".length);
+  }
   const settingsPage = /^settings(?:\/([^/?]*))?(?:[/?]|$)/.exec(shown);
   if (settingsPage && !isSettingsPage(settingsPage[1] ?? "")) return `settings/${DEFAULT_SETTINGS_PAGE}`;
   if (shown === "runs" || shown.startsWith("runs/") || shown.startsWith("runs?")) {
@@ -270,11 +277,7 @@ function App() {
         e.preventDefault();
         setPaletteOpen(false);
         setNavOpen(false);
-        if (route.page === "work") {
-          navigateSub("work", workViewSub("settings", DEFAULT_SETTINGS_PAGE));
-        } else {
-          navigateSub("settings", DEFAULT_SETTINGS_PAGE);
-        }
+        navigateSub("settings", DEFAULT_SETTINGS_PAGE);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -398,6 +401,17 @@ function App() {
               />
             </div>
           )}
+          {route.page === "employee" && (
+            <div className="relative h-full overflow-hidden">
+              <DigitalEmployeeHubPage
+                sub={route.sub}
+                query={route.query}
+                onNavigate={(nextSub, nextQuery, replace) =>
+                  navigateSub("employee", nextSub, nextQuery ?? "", replace ?? false)
+                }
+              />
+            </div>
+          )}
           {route.page === "tasks" && (
             <div className="relative h-full overflow-y-auto overscroll-contain">
               <TasksPage
@@ -485,10 +499,6 @@ function App() {
         onNavigateWork={(sub) => { setNavOpen(false); navigateSub("work", sub); }}
         onOpenSettings={(id) => {
           setNavOpen(false);
-          if (route.page === "work") {
-            navigateSub("work", workViewSub("settings", id));
-            return;
-          }
           navigateSub("settings", id);
         }}
       />

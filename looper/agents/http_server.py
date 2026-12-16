@@ -484,6 +484,13 @@ class AgentHTTPServer:
         if self._port == 0:
             self._port = self._server.sockets[0].getsockname()[1]
         self._remote_access.update_listener(self._host, self._port)
+        if self._degraded is None:
+            try:
+                saved_public_url = await mobile_push.load_public_url()
+                if saved_public_url:
+                    self._remote_access.register_allowed_public_url(saved_public_url)
+            except Exception:
+                pass
         await self._remote_access.start()
         pool_quota_poller = getattr(self, "_pool_quota_poller", None)
         if pool_quota_poller is not None:
@@ -493,7 +500,9 @@ class AgentHTTPServer:
             from .server_address import Publication
 
             try:
-                self._address_publication = Publication(self._runtime_root, self._host, self._port)
+                self._address_publication = Publication(
+                    self._runtime_root, self._host, self._port, tls=self._ssl_context is not None
+                )
             except (OSError, ValueError) as exc:
                 # Address discovery is optional; it must never prevent HTTP startup.
                 logger.warning("Claude Code retrieval integration is unavailable: could not publish "
@@ -769,12 +778,11 @@ class AgentHTTPServer:
                     token = (await asyncio.to_thread(operator_auth.read_token, self._runtime_root)
                              if self._runtime_root and credential and credential.startswith("lmr_") else None)
                     if mobile_auth.is_device_bearer(headers):
-                        if not self._check_mobile_transport(headers, peer_host=peer_host, is_tls=is_tls, path=path):
-                            status, answer = api_v1.error(
-                                ErrorCode.FORBIDDEN,
-                                "https_required: remote mobile device tokens require HTTPS",
-                                details={"reason": "https_required"},
-                            )
+                        transport_reason = self._mobile_transport_rejection(
+                            headers, peer_host=peer_host, is_tls=is_tls, path=path
+                        )
+                        if transport_reason is not None:
+                            status, answer = self._mobile_v1_transport_error(transport_reason)
                             writer.write(_json_response(status, answer, headers=V1_HEADERS))
                             await writer.drain()
                             writer.close()
@@ -1749,14 +1757,19 @@ class AgentHTTPServer:
     def _mobile_server_name(self) -> str:
         return self._public_host or socket.gethostname() or "looper"
 
-    def _check_mobile_transport(
+    _PRIVATE_LAN_HTTP_DISABLED_MESSAGE = (
+        "Plaintext private LAN HTTP is disabled on this server. "
+        "Enable 'Allow Private LAN HTTP' in Settings -> Mobile Devices, or start Looper with --tls-self-signed."
+    )
+
+    def _mobile_transport_rejection(
         self,
         headers: Mapping[str, str],
         *,
         peer_host: str | None,
         is_tls: bool,
         path: str,
-    ) -> bool:
+    ) -> str | None:
         allow_lan = self._remote_access.allow_private_lan_http if self._remote_access is not None else False
         reason = mobile_auth.mobile_transport_rejection_reason(
             headers,
@@ -1766,8 +1779,39 @@ class AgentHTTPServer:
         )
         if reason is not None:
             mobile_auth.log_auth_rejected(reason=reason, path=path, peer_host=peer_host)
-            return False
-        return True
+        return reason
+
+    def _check_mobile_transport(
+        self,
+        headers: Mapping[str, str],
+        *,
+        peer_host: str | None,
+        is_tls: bool,
+        path: str,
+    ) -> bool:
+        return self._mobile_transport_rejection(headers, peer_host=peer_host, is_tls=is_tls, path=path) is None
+
+    def _mobile_transport_error_payload(self, reason: str) -> dict[str, Any]:
+        if reason == "private_lan_http_disabled":
+            return {
+                "error": "private_lan_http_disabled",
+                "code": "private_lan_http_disabled",
+                "message": self._PRIVATE_LAN_HTTP_DISABLED_MESSAGE,
+            }
+        return {"error": "https_required"}
+
+    def _mobile_v1_transport_error(self, reason: str) -> tuple[str, dict[str, Any]]:
+        if reason == "private_lan_http_disabled":
+            return api_v1.error(
+                ErrorCode.FORBIDDEN,
+                self._PRIVATE_LAN_HTTP_DISABLED_MESSAGE,
+                details={"reason": "private_lan_http_disabled"},
+            )
+        return api_v1.error(
+            ErrorCode.FORBIDDEN,
+            "https_required: remote mobile device tokens require HTTPS",
+            details={"reason": "https_required"},
+        )
 
     async def _authenticate_mobile_request(
         self,
@@ -1784,8 +1828,11 @@ class AgentHTTPServer:
         Returns ``(device_or_none, is_operator, error_tuple_or_none)``.
         """
         if mobile_auth.is_device_bearer(headers):
-            if not self._check_mobile_transport(headers, peer_host=peer_host, is_tls=is_tls, path=path):
-                return None, False, (HTTP_403, {"error": "https_required"})
+            transport_reason = self._mobile_transport_rejection(
+                headers, peer_host=peer_host, is_tls=is_tls, path=path
+            )
+            if transport_reason is not None:
+                return None, False, (HTTP_403, self._mobile_transport_error_payload(transport_reason))
             token = operator_auth.bearer(headers) or ""
             device, reason = await db_mobile_devices.lookup_device_token(
                 token, ip_hint=mobile_auth.client_ip_hint(headers, peer_host=peer_host)
@@ -1859,6 +1906,30 @@ class AgentHTTPServer:
                 await writer.drain()
                 return
             await self._mobile_pair_exchange(headers, body, peer_host, writer, is_tls=is_tls)
+            return
+
+        if path == "/api/mobile/ping":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            _device, _is_op, err = await self._authenticate_mobile_request(
+                path, headers, peer_host=peer_host, local=local, is_tls=is_tls, allow_operator=True
+            )
+            if err is not None:
+                status, payload = err
+                resp_headers = ({**V1_HEADERS, "WWW-Authenticate": 'Bearer realm="looper"'}
+                                if status == HTTP_401 else V1_HEADERS)
+                writer.write(_json_response(status, payload, headers=resp_headers))
+                await writer.drain()
+                return
+            import looper
+            writer.write(_json_response(
+                HTTP_200,
+                {"ok": True, "version": looper.__version__, "server_name": self._mobile_server_name()},
+                headers=V1_HEADERS,
+            ))
+            await writer.drain()
             return
 
         if path == "/api/mobile/bootstrap":
@@ -2192,10 +2263,15 @@ class AgentHTTPServer:
         *,
         is_tls: bool = False,
     ) -> None:
-        if not self._check_mobile_transport(
+        transport_reason = self._mobile_transport_rejection(
             headers, peer_host=peer_host, is_tls=is_tls, path="/api/mobile/pair/exchange"
-        ):
-            writer.write(_json_response(HTTP_403, {"error": "https_required"}, headers=V1_HEADERS))
+        )
+        if transport_reason is not None:
+            writer.write(_json_response(
+                HTTP_403,
+                self._mobile_transport_error_payload(transport_reason),
+                headers=V1_HEADERS,
+            ))
             await writer.drain()
             return
 

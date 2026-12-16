@@ -642,3 +642,21 @@ def test_loop_watch_invalid_thresholds_refuse_at_load_naming_the_key(tmp_path, d
     with pytest.raises(OpsConfigError) as error:
         _load(tmp_path, dotenv)
     assert key in str(error.value)
+
+
+def test_tls_self_signed_defaults_false_round_trips_and_rejects_non_bool(tmp_path, dotenv):
+    default_cfg = _load(tmp_path, dotenv)
+    assert default_cfg.tls_self_signed is False
+    assert "tls_self_signed" not in tomllib.loads(ops.render(default_cfg))["server"]
+
+    _file(tmp_path, f'[database]\nurl = "{DATABASE_URL}"\n[server]\ntls_self_signed = true\n')
+    enabled = _load(tmp_path, dotenv)
+    assert enabled.tls_self_signed is True
+    assert enabled.sources["tls_self_signed"].origin is Origin.FILE
+    assert tomllib.loads(ops.render(enabled))["server"]["tls_self_signed"] is True
+    ops.write_private(enabled.path, ops.render(enabled))
+    assert _load(tmp_path, dotenv) == enabled
+
+    _file(tmp_path, '[server]\ntls_self_signed = "yes"\n')
+    with pytest.raises(OpsConfigError, match=r"server\.tls_self_signed"):
+        _load(tmp_path, dotenv)

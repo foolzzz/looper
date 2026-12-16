@@ -19,6 +19,7 @@ import {
   Search,
   ShieldAlert,
   Sliders,
+  Sparkles,
   Sun,
 } from "lucide-react";
 import type { Page } from "@/components/sidebar";
@@ -505,7 +506,7 @@ export function CommandPalette({
         badgeTone: pb.stakes_level === "critical" ? "danger" : pb.stakes_level === "high" ? "warning" : "default",
         keywords: `${pb.title} ${pb.slug} ${triggerList.join(" ")} ${requiredTools.join(" ")} ${pb.stakes_level} playbook sop 数字员工 手册`,
         icon: BookOpen,
-        run: () => onOpenSettings("managers"),
+        run: () => onNavigatePage("employee"),
       });
     }
 
@@ -528,6 +529,12 @@ export function CommandPalette({
         label: explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台",
         icon: Layers,
         kw: "work 工作台 agent session",
+      },
+      {
+        page: "employee",
+        label: tx("数字员工", "Digital Employee"),
+        icon: Sparkles,
+        kw: "digital employee 数字员工 playbook watch triage studio 盯防 职责手册 分诊",
       },
       {
         page: "dashboard",

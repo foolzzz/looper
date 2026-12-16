@@ -2301,7 +2301,8 @@ def serve_agent(
     anything else; settings that cannot be used stop it here."""
     try:
         ops = ops_config.load(ops_config.Flags(runtime_root=runtime_root, config=config, host=host, port=port,
-                                               log_level="debug" if verbose else None))
+                                               log_level="debug" if verbose else None,
+                                               tls_self_signed=True if tls_self_signed else None))
     except ops_config.OpsConfigError as exc:
         _configure_logging("info")
         logger.error("looper serve cannot start: %s", exc)
@@ -2315,7 +2316,7 @@ def serve_agent(
             runtime_root=ops.runtime_root,
             tls_cert=tls_cert,
             tls_key=tls_key,
-            tls_self_signed=tls_self_signed,
+            tls_self_signed=ops.tls_self_signed,
         )
     except direct_tls.DirectTLSError as exc:
         logger.error("looper serve cannot start: %s", exc)

@@ -151,6 +151,7 @@ struct DirectFirstTransportTests {
         let failoverMock = MockURLSession(handlers: [
             { request in
                 #expect(request.url?.host == "relay-a.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     statusCode: 503,
@@ -159,6 +160,15 @@ struct DirectFirstTransportTests {
             },
             { request in
                 #expect(request.url?.host == "relay-b.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"ok":true}"#
+                )
+            },
+            { request in
+                #expect(request.url?.host == "relay-b.example.com")
+                #expect(request.url?.path == "/api/mobile/bootstrap")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     json: #"{"status":"ok","result":{"server_version":"2.16.0","event_seq":"e1:5"}}"#
@@ -290,6 +300,51 @@ struct DirectFirstTransportTests {
                 }
                 throw LooperAPIError.tunnelOffline(slug: "mac")
             }
+        }
+    }
+
+    @Test("LAN-only profiles use the full remote timeout budget instead of aborting at the fast failover ceiling")
+    func lanOnlyProfileUsesRemoteTimeoutBudget() async throws {
+        let lanEP = try ServerEndpoint(url: URL(string: "http://192.168.1.50:8767")!, kind: .directLAN)
+        let tailscaleEP = try ServerEndpoint(url: URL(string: "http://100.64.0.5:8767")!, kind: .directLAN)
+        let profile = try ServerProfile(
+            name: "LAN Only Mac",
+            endpoints: [lanEP, tailscaleEP],
+            deviceId: "dev-cm-lan-only"
+        )
+
+        let manager = ConnectionManager(lanProbeTimeoutSeconds: 0.08, remoteProbeTimeoutSeconds: 0.6)
+        let observedTimeouts = LockedArray<TimeInterval>()
+
+        // 1) Slow LAN bootstrap (200ms > 80ms fast failover ceiling, < 600ms remote budget) must succeed.
+        let resolved = try await manager.resolveReachableEndpoint(for: profile, network: .wifi) { endpoint, timeout in
+            observedTimeouts.append(timeout)
+            if endpoint == tailscaleEP {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                return "via-tailscale"
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            return "via-lan"
+        }
+        #expect(resolved.endpoint == lanEP)
+        #expect(resolved.snapshot == "via-lan")
+        #expect(!observedTimeouts.values.isEmpty)
+        #expect(observedTimeouts.values.allSatisfy { $0 == 0.6 })
+
+        // 2) Negative case: LAN-only probe hanging past remoteProbeTimeoutSeconds must still time out.
+        let strictManager = ConnectionManager(lanProbeTimeoutSeconds: 0.05, remoteProbeTimeoutSeconds: 0.15)
+        do {
+            _ = try await strictManager.resolveReachableEndpoint(for: profile, network: .wifi) { _, _ in
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                return "too-late"
+            }
+            Issue.record("Expected LAN-only probe to time out after remoteProbeTimeoutSeconds")
+        } catch let error as LooperAPIError {
+            guard case .networkError(let message) = error else {
+                Issue.record("Expected networkError timeout, got \(error)")
+                return
+            }
+            #expect(message.contains("150ms"))
         }
     }
 

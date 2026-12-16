@@ -70,7 +70,22 @@ function formatTimestamp(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
-function endpointKindLabel(kind: RemoteAccessEndpointKind): string {
+function isLoopbackHost(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "localhost" || clean === "::1" || clean === "127.0.0.1" || /^127\.\d+\.\d+\.\d+$/.test(clean);
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function endpointKindLabel(kind: RemoteAccessEndpointKind, url?: string): string {
+  if (url && isLoopbackUrl(url)) return "Local Simulator Only · 仅本机回环";
   if (kind === "direct_lan") return "LAN Direct";
   if (kind === "direct_public") return "Direct HTTPS";
   return "Relay";
@@ -157,6 +172,7 @@ function PairingQrCard({
   }, [pairing.pairing_uri]);
 
   const expired = secondsLeft <= 0;
+  const loopbackOnly = Boolean(pairing.loopback_only) || isLoopbackUrl(pairing.server_url);
 
   return (
     <div
@@ -180,6 +196,26 @@ function PairingQrCard({
           <Button type="button" size="sm" variant="ghost" onClick={onClear}>Dismiss</Button>
         </div>
       </div>
+
+      {loopbackOnly && (
+        <div
+          role="alert"
+          data-testid="pairing-loopback-warning"
+          className="flex items-start gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+        >
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="space-y-1">
+            <p className="font-medium">
+              Local Simulator Only (127.0.0.1) — a physical iPhone cannot reach this loopback address.
+            </p>
+            <p>
+              Enter a reachable Tunnel / HTTPS URL in <strong className="font-medium">Server URL override</strong>{" "}
+              (for example Cloudflare Tunnel or Tailscale Serve), or restart Looper bound to LAN with{" "}
+              <code className="font-mono">--host 0.0.0.0 --tls-self-signed</code>.
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="grid gap-4 md:grid-cols-[200px_1fr]">
         <div className="flex items-center justify-center rounded-md border border-border bg-white p-2">
@@ -241,19 +277,22 @@ function PairingQrCard({
             <div className="space-y-1.5" data-testid="pairing-endpoints-list">
               <span className={LABEL}>Embedded endpoints ({pairing.endpoints.length})</span>
               <ul className="space-y-1">
-                {pairing.endpoints.map((ep, idx) => (
-                  <li
-                    key={`${ep.kind}-${ep.url}`}
-                    className="flex flex-wrap items-center gap-2 rounded border border-border bg-muted/30 px-2.5 py-1.5 text-xs"
-                  >
-                    <Badge variant={idx === 0 ? "default" : "outline"}>
-                      {idx === 0 ? "Primary" : `Fallback ${idx}`}
-                    </Badge>
-                    <Badge variant="outline">{endpointKindLabel(ep.kind)}</Badge>
-                    {ep.tls_pinned && <Badge variant="success">TLS Pinned</Badge>}
-                    <code className="min-w-0 break-all font-mono text-[11px]">{ep.url}</code>
-                  </li>
-                ))}
+                {pairing.endpoints.map((ep, idx) => {
+                  const epLoopback = isLoopbackUrl(ep.url);
+                  return (
+                    <li
+                      key={`${ep.kind}-${ep.url}`}
+                      className="flex flex-wrap items-center gap-2 rounded border border-border bg-muted/30 px-2.5 py-1.5 text-xs"
+                    >
+                      <Badge variant={idx === 0 ? "default" : "outline"}>
+                        {idx === 0 ? "Primary" : `Fallback ${idx}`}
+                      </Badge>
+                      <Badge variant={epLoopback ? "warning" : "outline"}>{endpointKindLabel(ep.kind, ep.url)}</Badge>
+                      {ep.tls_pinned && <Badge variant="success">TLS Pinned</Badge>}
+                      <code className="min-w-0 break-all font-mono text-[11px]">{ep.url}</code>
+                    </li>
+                  );
+                })}
               </ul>
               {pairing.cert_sha256 && (
                 <p className="text-[11px] text-muted-foreground">
@@ -680,6 +719,9 @@ function RemoteAccessCard({
   };
 
   const relayBadge = relayStateBadge(status.relay.state);
+  const directLoopbackOnly = status.direct.loopback_only ?? isLoopbackHost(status.direct.listen_host);
+  const bonjourPausedForLoopback =
+    status.direct.bonjour_enabled && !status.direct.bonjour_active && directLoopbackOnly;
 
   return (
     <Card data-testid="remote-access-card">
@@ -774,7 +816,7 @@ function RemoteAccessCard({
               <div className="min-w-0">
                 <p className="text-xs font-medium">Bonjour LAN discovery (_looper._tcp)</p>
                 <p className="text-[11px] text-muted-foreground">
-                  Broadcast scheme, version, and short TLS fingerprint prefix on the local Wi-Fi (non-loopback bind required).
+                  Broadcast scheme, version, port, host, and TLS fingerprint on the local Wi-Fi (non-loopback bind required).
                 </p>
               </div>
               <Switch
@@ -783,6 +825,18 @@ function RemoteAccessCard({
                 label="Bonjour LAN discovery"
               />
             </div>
+
+            {bonjourPausedForLoopback && (
+              <p
+                role="alert"
+                data-testid="bonjour-loopback-warning"
+                className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-200"
+              >
+                Bonjour LAN discovery is paused while Looper listens only on{" "}
+                <code className="font-mono">{status.direct.listen_host}</code>. Bind to LAN (for example{" "}
+                <code className="font-mono">--host 0.0.0.0 --tls-self-signed</code>) to advertise on Wi-Fi.
+              </p>
+            )}
 
             <div className="space-y-1">
               <label htmlFor={`${id}-direct-public-url`} className={LABEL}>
@@ -1047,19 +1101,40 @@ function IosUdidHelperCard({
   const id = useId();
   const [urlOverride, setUrlOverride] = useState("");
   const [watch, setWatch] = useState<IosUdidWatchCreate | null>(null);
+  const [selectedBaseUrl, setSelectedBaseUrl] = useState<string | null>(null);
   const [captured, setCaptured] = useState<IosUdidCaptured | null>(null);
   const [usbResult, setUsbResult] = useState<IosUsbDetectResult | null>(null);
   const qrAction = useAction();
   const usbAction = useAction();
 
+  const activeBaseUrl = selectedBaseUrl || watch?.base_url || "";
+  const activeHelpUrl = useMemo(() => {
+    if (!watch) return "";
+    if (!selectedBaseUrl) return watch.help_url;
+    const cleanBase = selectedBaseUrl.replace(/\/+$/, "");
+    return `${cleanBase}/ios/udid?watch=${encodeURIComponent(watch.watch_id)}`;
+  }, [watch, selectedBaseUrl]);
+  const activeIsHttps = selectedBaseUrl ? selectedBaseUrl.startsWith("https://") : Boolean(watch?.is_https);
+  const activeLoopbackOnly = selectedBaseUrl ? isLoopbackUrl(selectedBaseUrl) : Boolean(watch?.loopback_only);
+  const nonLoopbackEndpoints = useMemo(() => {
+    if (!watch?.endpoints) return [];
+    const seen = new Set<string>();
+    return watch.endpoints.filter((ep) => {
+      const clean = ep.url.replace(/\/+$/, "");
+      if (!clean || seen.has(clean) || isLoopbackUrl(clean)) return false;
+      seen.add(clean);
+      return true;
+    });
+  }, [watch]);
+
   const qrMatrix = useMemo(() => {
-    if (!watch) return null;
+    if (!activeHelpUrl) return null;
     try {
-      return encodeQrMatrix(watch.help_url);
+      return encodeQrMatrix(activeHelpUrl);
     } catch {
       return null;
     }
-  }, [watch]);
+  }, [activeHelpUrl]);
 
   useEffect(() => {
     if (!watch || captured) return;
@@ -1086,6 +1161,7 @@ function IosUdidHelperCard({
   const startQrWatch = async () => {
     await qrAction.run(async () => {
       setCaptured(null);
+      setSelectedBaseUrl(null);
       const created = await createIosUdidWatch({
         public_url: urlOverride.trim() ? urlOverride.trim() : undefined,
       });
@@ -1181,17 +1257,50 @@ function IosUdidHelperCard({
                   <Badge variant={captured ? "success" : "outline"}>
                     {captured ? "已捕获设备 UDID" : "等待 iPhone Safari 扫码获取…"}
                   </Badge>
-                  {watch.is_https ? (
+                  {activeIsHttps ? (
                     <Badge variant="success">HTTPS</Badge>
                   ) : (
                     <Badge variant="warning">HTTP</Badge>
                   )}
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setWatch(null)}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setWatch(null);
+                      setSelectedBaseUrl(null);
+                    }}
+                  >
                     关闭
                   </Button>
                 </div>
 
-                {watch.loopback_only && (
+                {nonLoopbackEndpoints.length > 1 && (
+                  <div className="space-y-1" data-testid="ios-udid-endpoint-pills">
+                    <span className={LABEL}>切换扫码地址（点击切换二维码）</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {nonLoopbackEndpoints.map((ep) => {
+                        const clean = ep.url.replace(/\/+$/, "");
+                        const isSelected = activeBaseUrl.replace(/\/+$/, "") === clean;
+                        return (
+                          <Button
+                            key={clean}
+                            type="button"
+                            size="sm"
+                            variant={isSelected ? "default" : "outline"}
+                            aria-pressed={isSelected}
+                            onClick={() => setSelectedBaseUrl(clean)}
+                            className="h-7 px-2 font-mono text-[11px]"
+                          >
+                            {clean}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeLoopbackOnly && (
                   <p role="alert" className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
                     当前服务仅监听本机回环地址（127.0.0.1），手机无法直接扫码访问。请在上方开启 LAN / Relay 远程访问，或在上方输入框填入可访问的 HTTPS 隧道地址；也可直接用数据线点击「检测本机 USB 设备」。
                   </p>
@@ -1199,9 +1308,9 @@ function IosUdidHelperCard({
 
                 <div className="flex flex-wrap items-center gap-2">
                   <code className="min-w-0 flex-1 break-all rounded border border-border bg-background px-2 py-1 font-mono text-[11px]">
-                    {watch.help_url}
+                    {activeHelpUrl}
                   </code>
-                  <CopyButton value={watch.help_url} what="UDID help URL" />
+                  <CopyButton value={activeHelpUrl} what="UDID help URL" />
                 </div>
 
                 <p className="text-[11px] text-muted-foreground">

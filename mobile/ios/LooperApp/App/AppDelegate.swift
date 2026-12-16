@@ -137,7 +137,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             let collapseId = route?.collapseId
             Task { [weak self] in
                 let outcome = await router.execute(decision)
-                if case .executed = outcome {
+                switch outcome {
+                case .executed:
                     await Self.clearNotificationsAndSyncBadge(
                         entityId: decision.entityId,
                         collapseId: collapseId,
@@ -151,6 +152,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     await MainActor.run {
                         self?.onPushRoute?(dismissRoute)
                     }
+                case .failed(let message):
+                    await Self.scheduleDecisionFailureNotification(
+                        decision: decision,
+                        message: message
+                    )
+                case .skippedNoMatchingServer, .skippedReadOnlyDevice:
+                    break
                 }
                 await MainActor.run {
                     completion.value()
@@ -198,6 +206,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         center.removeDeliveredNotifications(withIdentifiers: resolvedIds)
         center.removePendingNotificationRequests(withIdentifiers: resolvedIds)
         try? await center.setBadgeCount(remainingCount)
+    }
+
+    private nonisolated static func scheduleDecisionFailureNotification(
+        decision: InteractiveNotificationDecision,
+        message: String
+    ) async {
+        let content = UNMutableNotificationContent()
+        content.title = "Looper Approval Failed"
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        content.body = trimmed.isEmpty
+            ? "Your lock-screen approval could not be delivered. Open Looper to retry."
+            : trimmed
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "looper.decision_failed.\(decision.entityId).\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        try? await UNUserNotificationCenter.current().add(request)
     }
 
     private nonisolated static func resolveDeliveredNotificationCleanup(

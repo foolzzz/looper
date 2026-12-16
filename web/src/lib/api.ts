@@ -6218,6 +6218,7 @@ export interface RemoteAccessDirectStatus {
   public_url: string;
   bonjour_enabled: boolean;
   bonjour_active: boolean;
+  loopback_only?: boolean;
   advertised_urls: string[];
 }
 
@@ -6251,6 +6252,7 @@ export interface MobilePairingPayload {
   ttl_seconds: number;
   endpoints?: RemoteAccessEndpoint[];
   cert_sha256?: string | null;
+  loopback_only?: boolean;
 }
 
 export interface MobilePushStatus {

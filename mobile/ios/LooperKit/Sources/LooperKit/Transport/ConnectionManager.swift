@@ -260,6 +260,29 @@ public final class EndpointHysteresisTracker: @unchecked Sendable {
         }
     }
 
+    /// True when foreground `resolveReachableEndpoint` calls should route directly to `.relay`
+    /// without stalling on unreachable LAN probes. Once active on `.relay`, normal resolves stay
+    /// on relay even after the 60s dwell expires; promotion back to `.direct` happens only via
+    /// background promotion probes (`evaluateDirectPromotionProbe` / `probeDirectForPromotion`)
+    /// or when the relay endpoint itself fails.
+    public func shouldPreferRelayForResolve(at date: Date? = nil) -> Bool {
+        let inDwell = !shouldAllowDirectAttempt(at: date)
+        return lock.withLock {
+            _activeMode == .relay || inDwell
+        }
+    }
+
+    /// Resets the tracker back to `.direct` mode (for example after a Cellular → Wi-Fi transition
+    /// or explicit endpoint list mutation).
+    public func resetToDirect() {
+        lock.withLock {
+            _activeMode = .direct
+            _dwellUntil = nil
+            _consecutiveDirectSuccesses = 0
+            _lastCountedProbeAt = nil
+        }
+    }
+
     /// Transitions to relay mode and starts the post-fallback dwell cooldown (`60s` by default).
     public func recordFallbackToRelay(at date: Date? = nil) {
         let now = date ?? clock()
@@ -340,14 +363,20 @@ public final class EndpointHysteresisTracker: @unchecked Sendable {
 /// Direct-first multi-endpoint selector and prober.
 ///
 /// - On Wi-Fi / wired / VPN networks: probes `.directLAN` endpoints first (in parallel when multiple
-///   exist) with a short timeout (`800 ms` by default), immediately failing over to `.directPublic`
-///   and `.relay` when unreachable.
+///   exist) with a realistic LAN timeout (`3.5 s` by default to accommodate TLS handshakes and iOS
+///   Local Network prompts) when remote fallback endpoints exist, failing over to `.directPublic`
+///   and `.relay` when unreachable. When `.directLAN` endpoints are the only configured endpoints
+///   (for example LAN-only or Tailscale CGNAT setups with no remote fallback), uses the full remote
+///   probe timeout budget (`10 s` by default) so probes are not aborted prematurely.
 /// - On Cellular (5G/LTE): skips `.directLAN` when `.directPublic` or `.relay` endpoints exist,
 ///   connecting directly to remote endpoints without wasting probe time.
-/// - Enforces direct/relay hysteresis via `EndpointHysteresisTracker` to eliminate edge Wi-Fi flapping.
+/// - Enforces direct/relay hysteresis via `EndpointHysteresisTracker`: once active on `.relay`,
+///   normal resolves route straight to `.relay` without stalling on unreachable LAN probes, and
+///   promote back to `.direct` only after 3 consecutive fast (`<400ms`) background probes or if
+///   `.relay` itself fails.
 /// - Never swallows authentication or policy errors (`401` / `403`).
 public struct ConnectionManager: Sendable {
-    public static let defaultLANProbeTimeoutSeconds: TimeInterval = 0.8
+    public static let defaultLANProbeTimeoutSeconds: TimeInterval = 3.5
     public static let defaultRemoteProbeTimeoutSeconds: TimeInterval = 10.0
 
     public let lanProbeTimeoutSeconds: TimeInterval
@@ -424,14 +453,19 @@ public struct ConnectionManager: Sendable {
         }
 
         let lanCandidates = ordered.filter { $0.kind == .directLAN }
-        let remoteCandidates = ordered.filter { $0.kind != .directLAN }
+        let directPublicCandidates = ordered.filter { $0.kind == .directPublic }
         let relayCandidates = ordered.filter { $0.kind == .relay }
+        let remoteCandidates = directPublicCandidates + relayCandidates
 
         var lastError: (any Error)?
         var tunnelOfflineError: LooperAPIError?
+        var alreadyProbedRelay = false
 
-        // While dwelling on relay after a direct fallback, prefer relay first to prevent edge Wi-Fi flapping.
-        if !hysteresisTracker.shouldAllowDirectAttempt(), !relayCandidates.isEmpty {
+        // While active on relay (both during and after the 60s dwell cooldown), route directly to
+        // relay without stalling on unreachable LAN probes. Promotion back to direct happens only via
+        // background promotion probes (`evaluateDirectPromotionProbe`) or if relay itself fails.
+        if hysteresisTracker.shouldPreferRelayForResolve(), !relayCandidates.isEmpty {
+            alreadyProbedRelay = true
             for candidate in relayCandidates {
                 do {
                     let snapshot = try await runWithTimeout(seconds: remoteProbeTimeoutSeconds) {
@@ -460,9 +494,13 @@ public struct ConnectionManager: Sendable {
             }
         }
 
-        // 1. Direct LAN fast probe (800ms ceiling, parallel when multiple LAN endpoints exist).
+        // 1. Direct LAN probe (3.5s default failover ceiling when remote fallbacks exist; full remote
+        //    timeout budget when LAN/CGNAT endpoints are the only configured candidates).
         if !lanCandidates.isEmpty {
-            let lanResult = await probeLANCandidates(lanCandidates, probe: probe)
+            let lanTimeout = remoteCandidates.isEmpty
+                ? max(lanProbeTimeoutSeconds, remoteProbeTimeoutSeconds)
+                : lanProbeTimeoutSeconds
+            let lanResult = await probeLANCandidates(lanCandidates, timeout: lanTimeout, probe: probe)
             switch lanResult {
             case .success(let endpoint, let snapshot):
                 hysteresisTracker.recordActiveEndpoint(endpoint)
@@ -479,8 +517,9 @@ public struct ConnectionManager: Sendable {
             }
         }
 
-        // 2. Fallback to Direct HTTPS and Relay endpoints in priority order.
-        for candidate in remoteCandidates {
+        // 2. Fallback to Direct HTTPS and (if not already tried above) Relay endpoints in priority order.
+        let fallbackRemoteCandidates = alreadyProbedRelay ? directPublicCandidates : remoteCandidates
+        for candidate in fallbackRemoteCandidates {
             do {
                 let snapshot = try await runWithTimeout(seconds: remoteProbeTimeoutSeconds) {
                     try await probe(candidate, remoteProbeTimeoutSeconds)
@@ -511,6 +550,16 @@ public struct ConnectionManager: Sendable {
             throw tunnelOfflineError
         }
         throw lastError ?? LooperAPIError.networkError("No reachable endpoint for \(profile.name).")
+    }
+
+    /// Evaluates a background direct probe while active on relay using `hysteresisTracker`.
+    /// Alias for `probeDirectForPromotion(for:network:probe:)`.
+    public func evaluateDirectPromotionProbe<Snapshot: Sendable>(
+        for profile: ServerProfile,
+        network: NetworkInterfaceClass,
+        probe: @escaping @Sendable (ServerEndpoint, TimeInterval) async throws -> Snapshot
+    ) async -> (decision: DirectPromotionDecision, endpoint: ServerEndpoint?, snapshot: Snapshot?) {
+        await probeDirectForPromotion(for: profile, network: network, probe: probe)
     }
 
     /// Evaluates a background direct probe while active on relay using `hysteresisTracker`.
@@ -563,9 +612,9 @@ public struct ConnectionManager: Sendable {
 
     private func probeLANCandidates<Snapshot: Sendable>(
         _ candidates: [ServerEndpoint],
+        timeout: TimeInterval,
         probe: @escaping @Sendable (ServerEndpoint, TimeInterval) async throws -> Snapshot
     ) async -> LANProbeOutcome<Snapshot> {
-        let timeout = lanProbeTimeoutSeconds
         if candidates.count == 1, let single = candidates.first {
             return await runSingleLANProbe(single, timeout: timeout, probe: probe)
         }

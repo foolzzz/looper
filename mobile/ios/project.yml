@@ -79,6 +79,7 @@ targets:
             CFBundleURLSchemes:
               - looper
         NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
     entitlements:
       path: LooperApp/LooperApp.entitlements

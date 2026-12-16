@@ -172,6 +172,7 @@ public final class LooperStore {
     public private(set) var currentNetworkInterface: NetworkInterfaceClass
     public private(set) var lastPromotionDecision: DirectPromotionDecision?
     public private(set) var directPromotionProbeCount: Int = 0
+    public private(set) var isEventStreamActive: Bool = false
 
     private let tokenStore: any TokenStore
     private let profileStore: any ServerProfileStore
@@ -180,6 +181,7 @@ public final class LooperStore {
     private let clientFactory: ClientFactory
     private let activityDebounceNanoseconds: UInt64
     private let directPromotionProbeIntervalNanoseconds: UInt64
+    private var eventStreamGeneration: UInt64 = 0
     private var eventStreamTask: Task<Void, Never>?
     private var networkMonitorTask: Task<Void, Never>?
     private var directPromotionTask: Task<Void, Never>?
@@ -282,6 +284,9 @@ public final class LooperStore {
         if let found = managerSessions.first(where: { $0.sessionId == chatSessionId || $0.key == chatSessionId }) {
             return found.name
         }
+        if chatSessionId == "main" {
+            return "Desktop Main"
+        }
         return chatSessionId == "mobile-main" ? "Main Session" : chatSessionId
     }
 
@@ -341,6 +346,51 @@ public final class LooperStore {
         let parsed = try PairingURI.parse(url: url)
         pendingIncomingPairingURI = parsed
         return parsed
+    }
+
+    /// Handles non-pairing `looper://` navigation deep links such as `looper://task/<taskId>`
+    /// (from Live Activities) and `looper://gates` / `looper://inbox`.
+    /// Returns `true` when the URL was handled as a navigation deep link.
+    @discardableResult
+    public func handleDeepLinkURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "looper",
+              let host = components.host?.lowercased() else {
+            return false
+        }
+
+        let pathSegments = components.path
+            .split(separator: "/")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        switch host {
+        case "task", "tasks":
+            let queryTaskId = components.queryItems?
+                .first(where: { $0.name == "id" || $0.name == "task_id" })?
+                .value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTaskId = pathSegments.first ?? (queryTaskId?.isEmpty == false ? queryTaskId : nil)
+            highlightedGateId = nil
+            highlightedClientRequestId = nil
+            highlightedDesktopApprovalId = nil
+            highlightedTaskId = resolvedTaskId
+            selectedTab = .workbench
+            return true
+        case "gates", "gate", "inbox":
+            let queryGateId = components.queryItems?
+                .first(where: { $0.name == "id" || $0.name == "gate_id" })?
+                .value?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            highlightedTaskId = nil
+            highlightedClientRequestId = nil
+            highlightedDesktopApprovalId = nil
+            highlightedGateId = pathSegments.first ?? (queryGateId?.isEmpty == false ? queryGateId : nil)
+            selectedTab = .inbox
+            return true
+        default:
+            return false
+        }
     }
 
     /// Handles an incoming `looper://share?text=...&url=...` deep link from `LooperShareExtension`,
@@ -435,7 +485,7 @@ public final class LooperStore {
 
         await refreshBootstrap()
         await flushPendingPushTokenIfNeeded()
-        if activeServerId == profile.id && connectionState == .connected {
+        if activeServerId == profile.id && connectionState == .connected && !isEventStreamActive {
             startEventStream()
         }
         return profile
@@ -549,27 +599,40 @@ public final class LooperStore {
         guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
         try servers[index].addEndpoint(endpoint)
         persistProfiles()
+        reconnectIfActiveServer(serverId)
     }
 
     public func removeEndpoint(url: URL, from serverId: UUID) {
         guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
+        let normalized = (try? ServerProfile.validateAndNormalizeURL(url)) ?? url
         servers[index].removeEndpoint(url: url)
-        if resolvedEndpointByServerId[serverId] == url {
+        if resolvedEndpointByServerId[serverId] == url || resolvedEndpointByServerId[serverId] == normalized {
             resolvedEndpointByServerId[serverId] = servers[index].baseURL
         }
         persistProfiles()
+        reconnectIfActiveServer(serverId)
     }
 
     public func updateEndpoint(_ endpoint: ServerEndpoint, in serverId: UUID) throws {
         guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
         try servers[index].updateEndpoint(endpoint)
         persistProfiles()
+        reconnectIfActiveServer(serverId)
     }
 
     public func moveEndpoints(fromOffsets source: IndexSet, toOffset destination: Int, in serverId: UUID) {
         guard let index = servers.firstIndex(where: { $0.id == serverId }) else { return }
         servers[index].moveEndpoints(fromOffsets: source, toOffset: destination)
         persistProfiles()
+        reconnectIfActiveServer(serverId)
+    }
+
+    private func reconnectIfActiveServer(_ serverId: UUID) {
+        guard activeServerId == serverId else { return }
+        connectionManager.hysteresisTracker.resetToDirect()
+        Task { [weak self] in
+            await self?.refreshBootstrap()
+        }
     }
 
     public func selectServer(_ serverId: UUID, refresh: Bool = true) async {
@@ -583,7 +646,7 @@ public final class LooperStore {
         if refresh {
             await refreshBootstrap()
             await flushPendingPushTokenIfNeeded()
-            if activeServerId == serverId && connectionState == .connected {
+            if activeServerId == serverId && connectionState == .connected && !isEventStreamActive {
                 startEventStream()
             }
         } else if didChange && activeServerId == serverId {
@@ -605,7 +668,7 @@ public final class LooperStore {
 
         if let nextServerId = activeServerId {
             await refreshBootstrap()
-            if activeServerId == nextServerId && connectionState == .connected {
+            if activeServerId == nextServerId && connectionState == .connected && !isEventStreamActive {
                 startEventStream()
             }
         } else {
@@ -650,6 +713,7 @@ public final class LooperStore {
             }
         }
 
+        let previousResolvedURL = resolvedEndpointByServerId[server.id]
         let client = clientFactory(server, tokenStore)
         do {
             let latest: BootstrapSnapshot
@@ -692,6 +756,9 @@ public final class LooperStore {
             connectionState = .connected
             lastErrorMessage = nil
             updateDirectPromotionTimer()
+            if !isEventStreamActive || (previousResolvedURL != nil && previousResolvedURL != resolvedURL) {
+                startEventStream()
+            }
         } catch let error as LooperAPIError {
             guard activeServerId == server.id else { return }
             handleAPIError(error)
@@ -758,6 +825,9 @@ public final class LooperStore {
                 }
                 guard newInterface != .offline, self.activeServer != nil else {
                     continue
+                }
+                if !previous.supportsDirectLAN && newInterface.supportsDirectLAN {
+                    self.connectionManager.hysteresisTracker.resetToDirect()
                 }
                 await self.reprobeAfterNetworkChange()
             }
@@ -844,7 +914,7 @@ public final class LooperStore {
                 }
             }
             stopDirectPromotionTimer()
-            if eventStreamTask != nil {
+            if isEventStreamActive {
                 startEventStream()
             }
         }
@@ -859,17 +929,20 @@ public final class LooperStore {
         guard activeServerId == server.id, connectionState == .connected else { return }
         let currentEndpoint = resolvedEndpointByServerId[server.id] ?? server.baseURL
         // Seamlessly restart SSE on the newly selected endpoint while keeping `lastEventId`.
-        if currentEndpoint != previousEndpoint || !wasConnected || eventStreamTask == nil {
+        if currentEndpoint != previousEndpoint || !wasConnected || !isEventStreamActive {
             startEventStream()
         }
     }
 
     /// Invoked whenever `scenePhase` becomes `.active` so iOS foreground resumes
-    /// immediately recover missed events after iOS background socket suspension.
+    /// immediately recover missed events and latest Manager chat history after iOS background suspension.
     public func handleForegroundResume() async {
         guard activeServer != nil else { return }
         await refreshBootstrap()
         await flushPendingPushTokenIfNeeded()
+        if connectionState == .connected && !isSendingMessage {
+            await loadChatHistoryIfNeeded(force: true)
+        }
     }
 
     /// Starts watching server-level SSE events, debouncing `activity` refreshes and automatically
@@ -878,9 +951,18 @@ public final class LooperStore {
         stopEventStream()
         guard let initialServer = activeServer else { return }
         let serverId = initialServer.id
+        eventStreamGeneration &+= 1
+        let gen = eventStreamGeneration
+        isEventStreamActive = true
 
         eventStreamTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.eventStreamGeneration == gen {
+                    self.isEventStreamActive = false
+                    self.eventStreamTask = nil
+                }
+            }
             var consecutiveStaleResyncs = 0
 
             while !Task.isCancelled && self.activeServerId == serverId {
@@ -968,6 +1050,8 @@ public final class LooperStore {
     }
 
     public func stopEventStream() {
+        eventStreamGeneration &+= 1
+        isEventStreamActive = false
         eventStreamTask?.cancel()
         eventStreamTask = nil
         activityRefreshTask?.cancel()
@@ -1088,11 +1172,11 @@ public final class LooperStore {
             )
             guard activeServerId == server.id, chatSessionId == sessionId else { return }
             loadedHistorySessionKey = historyKey
-            if messages.isEmpty {
+            if force || messages.isEmpty {
                 let fractionalFormatter = ISO8601DateFormatter()
                 fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                 let standardFormatter = ISO8601DateFormatter()
-                messages = response.messages.map { item in
+                let fetched = response.messages.map { item in
                     let role = ChatRole(rawValue: item.role) ?? .assistant
                     let date = fractionalFormatter.date(from: item.createdAt)
                         ?? standardFormatter.date(from: item.createdAt)
@@ -1103,6 +1187,15 @@ public final class LooperStore {
                         content: item.content,
                         createdAt: date
                     )
+                }
+                if isSendingMessage {
+                    let fetchedIds = Set(fetched.map(\.id))
+                    let activeTail = messages.filter {
+                        !fetchedIds.contains($0.id) && ($0.isStreaming || $0.id == activeTurnMessageId)
+                    }
+                    messages = fetched + activeTail
+                } else {
+                    messages = fetched
                 }
             }
         } catch let error as LooperAPIError {
@@ -1243,6 +1336,13 @@ public final class LooperStore {
                 case .heartbeat:
                     break
                 }
+            }
+            if let idx = messages.firstIndex(where: { $0.id == assistantId }),
+               messages[idx].content.isEmpty,
+               let phase = messages[idx].phaseLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !phase.isEmpty,
+               phase != "Thinking..." {
+                messages[idx].content = phase
             }
         } catch is CancellationError {
             return
@@ -2031,6 +2131,9 @@ public final class LooperStore {
         case .httpsRequired(let message):
             lastErrorMessage = error.localizedDescription
             connectionState = .error(message.isEmpty ? error.localizedDescription : message)
+        case .privateLanHttpDisabled:
+            lastErrorMessage = error.localizedDescription
+            connectionState = .error(error.localizedDescription)
         default:
             lastErrorMessage = error.localizedDescription
             if connectionState != .connected {

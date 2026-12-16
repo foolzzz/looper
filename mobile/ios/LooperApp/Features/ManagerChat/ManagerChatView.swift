@@ -214,6 +214,9 @@ struct ManagerChatView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
             }
+            .refreshable {
+                await store.loadChatHistoryIfNeeded(force: true)
+            }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: store.messages.count) { _, _ in
                 if let last = store.messages.last {
@@ -754,6 +757,14 @@ private struct ManagerSessionSwitcherSheet: View {
         store.activeServer?.scope.allowsWrites == false
     }
 
+    private var selectableSessions: [ManagerSessionInfo] {
+        store.managerSessions.filter(\.isSelectableOperatorSession)
+    }
+
+    private var hasExplicitMainSession: Bool {
+        selectableSessions.contains { ($0.sessionId ?? $0.key) == "main" }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -832,7 +843,36 @@ private struct ManagerSessionSwitcherSheet: View {
                         }
                     }
 
-                    ForEach(store.managerSessions) { session in
+                    if !hasExplicitMainSession {
+                        Button {
+                            LooperHaptics.impactLight()
+                            Task {
+                                await store.selectSession("main")
+                                dismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("Desktop Main")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        StatusPill("main", color: LooperTheme.info)
+                                    }
+                                    Text("Primary desktop operator thread")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if store.chatSessionId == "main" {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(LooperTheme.accent)
+                                }
+                            }
+                        }
+                    }
+
+                    ForEach(selectableSessions) { session in
                         let targetId = session.sessionId ?? session.key
                         Button {
                             LooperHaptics.impactLight()

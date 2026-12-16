@@ -220,7 +220,7 @@ def mobile_transport_rejection_reason(
     if is_private_lan_ip(peer_host):
         if allow_private_lan_http and not proxied:
             return None
-        return "private_lan_http_disabled" if not allow_private_lan_http else "https_required"
+        return "private_lan_http_disabled" if (not proxied and not allow_private_lan_http) else "https_required"
     return "public_plaintext_denied"
 
 
