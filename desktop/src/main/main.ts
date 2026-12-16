@@ -102,6 +102,12 @@ import {
   resolveDefaultDesktopLocale,
   saveAppearanceConfig,
 } from "../core/appearance-store";
+import { ShortcutStore } from "../core/shortcut-store";
+import {
+  GlobalShortcutManager,
+  type ShortcutSetInput,
+  type ShortcutStateSnapshot,
+} from "../core/shortcut-manager";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -111,6 +117,8 @@ const QUICK_ASK_WIDTH = 680;
 const QUICK_ASK_INITIAL_HEIGHT = 260;
 const QUICK_ASK_MIN_HEIGHT = 180;
 const QUICK_ASK_MAX_HEIGHT = 480;
+const SHORTCUTS_POPOVER_WIDTH = 360;
+const SHORTCUTS_POPOVER_HEIGHT = 432;
 const IS_SMOKE_TEST = process.argv.includes("--smoke-test");
 const SCREENSHOT_DIR_INDEX = process.argv.indexOf("--capture-screenshots");
 const SCREENSHOT_DIR =
@@ -135,6 +143,12 @@ function getAppearanceFilePath(): string {
   return path.join(app.getPath("userData"), "appearance.json");
 }
 
+function getShortcutsFilePath(): string {
+  return IS_HEADLESS_MODE
+    ? path.join(os.tmpdir(), `looper-desktop-shortcuts-${process.pid}.json`)
+    : path.join(app.getPath("userData"), "shortcuts.json");
+}
+
 const SHELL_DIR = path.resolve(__dirname, "..", "shell");
 const PRELOAD_SHELL = path.resolve(__dirname, "..", "preload", "preload-shell.js");
 const PRELOAD_WORKSPACE = path.resolve(__dirname, "..", "preload", "preload-workspace.js");
@@ -144,8 +158,11 @@ let chromeView: WebContentsView | null = null;
 let workspaceView: WebContentsView | null = null;
 let quickAskWindow: BrowserWindow | null = null;
 let pairWindow: BrowserWindow | null = null;
+let shortcutsWindow: BrowserWindow | null = null;
+let lastShortcutsWindowClosedAt = 0;
 let tray: Tray | null = null;
 let serverStore: ServerStore | null = null;
+let shortcutManager: GlobalShortcutManager | null = null;
 let isQuitting = false;
 let isCheckingUpdates = false;
 let pollTimer: NodeJS.Timeout | null = null;
@@ -802,6 +819,9 @@ function applyNativeTheme(pref: ThemePreference, persistPath?: string): void {
   if (pairWindow && !pairWindow.isDestroyed()) {
     pairWindow.setBackgroundColor(bg);
   }
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
+    shortcutsWindow.setBackgroundColor(bg);
+  }
   for (const win of popOutWindows) {
     if (!win.isDestroyed()) {
       win.setBackgroundColor(bg);
@@ -909,7 +929,56 @@ function buildShellState() {
     needsYouCount: getCurrentNeedsYouCount(),
     waitingUserGates: latestWaitingUserGates,
     waitingUserGatesTotal: latestWaitingUserGatesTotal,
+    shortcuts: shortcutManager?.getState(),
   };
+}
+
+function broadcastShortcutState(state: ShortcutStateSnapshot): void {
+  if (chromeView && !chromeView.webContents.isDestroyed()) {
+    chromeView.webContents.send("shortcuts:changed", state);
+  }
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed() && !shortcutsWindow.webContents.isDestroyed()) {
+    shortcutsWindow.webContents.send("shortcuts:changed", state);
+  }
+  if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
+    quickAskWindow.webContents.send("shortcuts:changed", state);
+  }
+  if (pairWindow && !pairWindow.isDestroyed() && !pairWindow.webContents.isDestroyed()) {
+    pairWindow.webContents.send("shortcuts:changed", state);
+  }
+  setupApplicationMenu();
+  broadcastShellState();
+}
+
+function isTrustedShellSender(sender: Electron.WebContents): boolean {
+  if (chromeView && !chromeView.webContents.isDestroyed() && chromeView.webContents === sender) {
+    return true;
+  }
+  if (
+    shortcutsWindow &&
+    !shortcutsWindow.isDestroyed() &&
+    !shortcutsWindow.webContents.isDestroyed() &&
+    shortcutsWindow.webContents === sender
+  ) {
+    return true;
+  }
+  if (
+    quickAskWindow &&
+    !quickAskWindow.isDestroyed() &&
+    !quickAskWindow.webContents.isDestroyed() &&
+    quickAskWindow.webContents === sender
+  ) {
+    return true;
+  }
+  if (
+    pairWindow &&
+    !pairWindow.isDestroyed() &&
+    !pairWindow.webContents.isDestroyed() &&
+    pairWindow.webContents === sender
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function broadcastShellState(): void {
@@ -923,6 +992,9 @@ function broadcastShellState(): void {
   }
   if (pairWindow && !pairWindow.isDestroyed()) {
     pairWindow.webContents.send("looper-shell:state", payload);
+  }
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
+    shortcutsWindow.webContents.send("looper-shell:state", payload);
   }
   updateTrayMenu();
 }
@@ -1776,6 +1848,75 @@ function openPairDialog(): void {
   void pairWindow.loadFile(path.join(SHELL_DIR, "pair.html"));
 }
 
+function closeShortcutsPopover(): void {
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
+    lastShortcutsWindowClosedAt = Date.now();
+    shortcutsWindow.close();
+  }
+}
+
+function openShortcutsPopover(anchor?: { x: number; y: number }): void {
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed()) {
+    closeShortcutsPopover();
+    return;
+  }
+  if (anchor && Date.now() - lastShortcutsWindowClosedAt < 220) {
+    return;
+  }
+
+  let targetX: number | undefined;
+  let targetY: number | undefined;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const winBounds = mainWindow.getBounds();
+    const display = screen.getDisplayMatching(winBounds);
+    const workArea = display.workArea;
+    const rawX =
+      anchor && Number.isFinite(anchor.x)
+        ? winBounds.x + Math.round(anchor.x) - SHORTCUTS_POPOVER_WIDTH
+        : winBounds.x + Math.max(12, winBounds.width - SHORTCUTS_POPOVER_WIDTH - 24);
+    const rawY =
+      anchor && Number.isFinite(anchor.y)
+        ? winBounds.y + Math.round(anchor.y)
+        : winBounds.y + CHROME_HEIGHT + 8;
+
+    const minX = workArea.x + 8;
+    const maxX = Math.max(minX, workArea.x + workArea.width - SHORTCUTS_POPOVER_WIDTH - 8);
+    const minY = workArea.y + 8;
+    const maxY = Math.max(minY, workArea.y + workArea.height - SHORTCUTS_POPOVER_HEIGHT - 8);
+    targetX = Math.min(Math.max(rawX, minX), maxX);
+    targetY = Math.min(Math.max(rawY, minY), maxY);
+  }
+
+  shortcutsWindow = new BrowserWindow({
+    x: targetX,
+    y: targetY,
+    width: SHORTCUTS_POPOVER_WIDTH,
+    height: SHORTCUTS_POPOVER_HEIGHT,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    backgroundColor: getShellBgColor(),
+    title: tx("全局快捷键", "Global Shortcuts"),
+    webPreferences: {
+      preload: PRELOAD_SHELL,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  shortcutsWindow.on("blur", () => {
+    closeShortcutsPopover();
+  });
+  shortcutsWindow.on("closed", () => {
+    shortcutsWindow = null;
+  });
+  void shortcutsWindow.loadFile(path.join(SHELL_DIR, "shortcuts.html"));
+}
+
 async function handlePairingUri(uri: string): Promise<{ ok: boolean; error?: string }> {
   try {
     const parsed = parsePairingUri(uri);
@@ -2036,6 +2177,12 @@ function updateTrayMenu(): void {
     poolProviders: latestSummary.poolProviders,
     desktopServiceRunning: latestDesktopServiceRunning,
     locale: currentLocale,
+    quickAskAccelerator: shortcutManager
+      ? shortcutManager.getState().enabled
+        ? shortcutManager.getState().quickAskAccelerator
+        : null
+      : undefined,
+    workbenchAccelerator: shortcutManager ? shortcutManager.getState().workbenchAccelerator : undefined,
   });
 
   if (currentTrayIconVariant !== presentation.iconVariant) {
@@ -2102,6 +2249,11 @@ function getActiveViewWebContents(): Electron.WebContents | null {
 function setupApplicationMenu(): void {
   const isMac = process.platform === "darwin";
   const isZh = currentLocale === "zh";
+  const shortcutState = shortcutManager?.getState();
+  const quickAskMenuAccelerator =
+    shortcutState?.enabled && shortcutState.quickAskAccelerator
+      ? shortcutState.quickAskAccelerator
+      : undefined;
   const template: Electron.MenuItemConstructorOptions[] = [
     ...(isMac
       ? [
@@ -2112,7 +2264,15 @@ function setupApplicationMenu(): void {
               { type: "separator" as const },
               { label: tx("检查更新…", "Check for Updates…"), click: () => void handleCheckForUpdates() },
               { type: "separator" as const },
-              { label: tx("快速提问…", "Quick Ask…"), accelerator: "Alt+Space", click: () => openQuickAskWindow() },
+              {
+                label: tx("快速提问…", "Quick Ask…"),
+                ...(quickAskMenuAccelerator ? { accelerator: quickAskMenuAccelerator } : {}),
+                click: () => openQuickAskWindow(),
+              },
+              {
+                label: tx("全局快捷键设置…", "Global Shortcuts…"),
+                click: () => openShortcutsPopover(),
+              },
               { type: "separator" as const },
               { role: "services" as const, ...(isZh ? { label: "服务" } : {}) },
               { type: "separator" as const },
@@ -2220,8 +2380,12 @@ function setupApplicationMenu(): void {
         },
         {
           label: tx("快速提问", "Quick Ask"),
-          accelerator: "Alt+Space",
+          ...(quickAskMenuAccelerator ? { accelerator: quickAskMenuAccelerator } : {}),
           click: () => openQuickAskWindow(),
+        },
+        {
+          label: tx("全局快捷键设置…", "Global Shortcuts…"),
+          click: () => openShortcutsPopover(),
         },
         { type: "separator" },
         { role: "minimize", ...(isZh ? { label: "最小化" } : {}) },
@@ -2369,6 +2533,7 @@ function registerIpcHandlers(): void {
       { label: tx("立即刷新状态", "Refresh Status Now"), click: () => void pollSummaryNow() },
       { label: tx("重新认证本地会话", "Re-authenticate Local Session"), click: () => void attachActiveServer() },
       { type: "separator" },
+      { label: tx("全局快捷键设置…", "Global Shortcuts…"), click: () => openShortcutsPopover() },
       {
         label: "语言 / Language",
         submenu: buildLanguageSubmenu(),
@@ -2384,6 +2549,37 @@ function registerIpcHandlers(): void {
   ipcMain.handle("looper-shell:open-quick-ask", () => openQuickAskWindow());
   ipcMain.handle("looper-shell:close-quick-ask", () => {
     if (quickAskWindow && !quickAskWindow.isDestroyed()) quickAskWindow.hide();
+  });
+  ipcMain.handle("shortcuts:get", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for shortcuts:get");
+    }
+    return shortcutManager!.getState();
+  });
+  ipcMain.handle("shortcuts:set", (event, input: ShortcutSetInput) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for shortcuts:set");
+    }
+    const payload = input && typeof input === "object" ? input : {};
+    return shortcutManager!.setQuickAskShortcut(payload);
+  });
+  ipcMain.handle("shortcuts:reset", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for shortcuts:reset");
+    }
+    return shortcutManager!.resetQuickAskShortcut();
+  });
+  ipcMain.handle("shortcuts:open-popover", (event, anchor?: { x: number; y: number }) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for shortcuts:open-popover");
+    }
+    openShortcutsPopover(anchor);
+  });
+  ipcMain.handle("shortcuts:close-popover", (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for shortcuts:close-popover");
+    }
+    closeShortcutsPopover();
   });
   ipcMain.handle("looper-shell:open-main-route", (_event, hash?: string) => {
     navigateMainWindowToHash(hash);
@@ -2823,6 +3019,7 @@ app.on("before-quit", () => {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  shortcutManager?.dispose();
   globalShortcut.unregisterAll();
 });
 
@@ -2942,6 +3139,16 @@ app.whenReady().then(async () => {
     ? path.join(os.tmpdir(), `looper-desktop-smoke-${process.pid}.json`)
     : path.join(app.getPath("userData"), "servers.json");
   serverStore = new ServerStore(storePath, localUrl);
+  shortcutManager = new GlobalShortcutManager({
+    store: new ShortcutStore(getShortcutsFilePath()),
+    adapter: globalShortcut,
+    onQuickAsk: openQuickAskWindow,
+    onToggleWorkbench: toggleMainWindow,
+    skipOsRegistration: IS_HEADLESS_MODE,
+    onChange: (state) => {
+      broadcastShortcutState(state);
+    },
+  });
 
   setupApplicationMenu();
   registerIpcHandlers();
@@ -2961,8 +3168,8 @@ app.whenReady().then(async () => {
   tray = new Tray(createTrayIcon("normal"));
   updateTrayMenu();
 
-  globalShortcut.register("CommandOrControl+Shift+L", toggleMainWindow);
-  globalShortcut.register("Alt+Space", openQuickAskWindow);
+  const initialShortcutState = shortcutManager.initialize();
+  broadcastShortcutState(initialShortcutState);
 
   const initialUri = pendingDeepLinkUri || extractPairingUriFromArgv(process.argv);
   if (initialUri) {
