@@ -76,12 +76,12 @@ function formatResetCountdown(resetsAt: string | null, nowMs: number): string | 
 }
 
 const KNOWN_WINDOW_LABELS: Record<string, string> = {
-  agy_gemini_models_5h: "Gemini Models · 5h",
-  agy_gemini_models_weekly: "Gemini Models · Weekly",
-  agy_claude_and_gpt_models_5h: "Claude & GPT Models · 5h",
-  agy_claude_and_gpt_models_weekly: "Claude & GPT Models · Weekly",
-  claude_5h: "Claude · 5h",
-  claude_weekly: "Claude · Weekly",
+  agy_gemini_models_5h: "Gemini Models 5h",
+  agy_gemini_models_weekly: "Gemini Models Weekly",
+  agy_claude_and_gpt_models_5h: "Claude and GPT Models 5h",
+  agy_claude_and_gpt_models_weekly: "Claude and GPT Models Weekly",
+  claude_5h: "Claude 5h",
+  claude_weekly: "Claude Weekly",
 };
 
 const ACRONYM_TOKENS: Record<string, string> = {
@@ -105,13 +105,13 @@ export function formatWindowName(window: ProviderPoolWindow): string {
   const formatToken = (tok: string) => {
     const lower = tok.toLowerCase();
     if (ACRONYM_TOKENS[lower]) return ACRONYM_TOKENS[lower];
-    if (lower === "and") return "&";
+    if (lower === "and") return "and";
     return lower.charAt(0).toUpperCase() + lower.slice(1);
   };
   const body = bodyParts.map(formatToken).join(" ");
   if (hasWindowSuffix) {
     const suffix = tail === "5h" ? "5h" : "Weekly";
-    return body ? `${body} · ${suffix}` : suffix;
+    return body ? `${body} ${suffix}` : suffix;
   }
   return body || window.window_name;
 }

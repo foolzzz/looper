@@ -404,10 +404,10 @@ describe("ProviderLoginPool", () => {
 
     const bars = Array.from(container.querySelectorAll<HTMLElement>('[role="progressbar"]'));
     expect(bars.map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Gemini Models · 5h",
-      "Gemini Models · Weekly",
-      "Claude & GPT Models · 5h",
-      "Claude & GPT Models · Weekly",
+      "Gemini Models 5h",
+      "Gemini Models Weekly",
+      "Claude and GPT Models 5h",
+      "Claude and GPT Models Weekly",
     ]);
     expect(container.textContent).not.toContain("And Gpt Models");
     expect(container.textContent).toContain("剩余 88% (12% used)");
