@@ -6359,6 +6359,71 @@ export async function testMobilePush(params: {
   return result;
 }
 
+export interface IosUdidCaptured {
+  udid: string;
+  product: string;
+  version: string;
+  device_name: string;
+  source: string;
+  captured_at: string;
+  synced_to_desktop: boolean;
+}
+
+export interface IosUdidWatchCreate {
+  watch_id: string;
+  expires_at: string;
+  ttl_seconds: number;
+  help_url: string;
+  base_url: string;
+  loopback_only: boolean;
+  is_https: boolean;
+  endpoints: RemoteAccessEndpoint[];
+}
+
+export interface IosUdidWatchPoll {
+  watch_id: string;
+  active: boolean;
+  expires_at: string | null;
+  captured: IosUdidCaptured | null;
+}
+
+export interface IosUsbDevice {
+  udid: string;
+  name: string;
+  os_version: string;
+  model: string;
+  source: string;
+}
+
+export interface IosUsbDetectResult {
+  supported: boolean;
+  devices: IosUsbDevice[];
+}
+
+export async function createIosUdidWatch(params?: {
+  public_url?: string;
+  ttl_seconds?: number;
+}): Promise<IosUdidWatchCreate> {
+  const payload: Record<string, unknown> = {};
+  if (params?.public_url && params.public_url.trim()) payload.public_url = params.public_url.trim();
+  if (params?.ttl_seconds !== undefined) payload.ttl_seconds = params.ttl_seconds;
+  const result = await callV1<IosUdidWatchCreate>("/api/v1/mobile_devices/udid_watch_create", payload);
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function pollIosUdidWatch(watchId: string): Promise<IosUdidWatchPoll> {
+  const result = await callV1<IosUdidWatchPoll>("/api/v1/mobile_devices/udid_watch_poll", { watch_id: watchId });
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function detectUsbIosDevices(): Promise<IosUsbDetectResult> {
+  const result = await callV1<IosUsbDetectResult>("/api/v1/mobile_devices/ios_usb_detect", {});
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
 export async function fetchRemoteAccessStatus(): Promise<RemoteAccessStatus> {
   const result = await callV1<RemoteAccessStatus>("/api/v1/remote_access/status", {});
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
