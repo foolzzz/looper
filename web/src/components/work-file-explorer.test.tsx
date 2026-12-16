@@ -557,4 +557,143 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
     expect(deletedIds).toEqual(["att_img001"]);
     expect(host.querySelector('[data-task-attachment="att_img001"]')).toBeNull();
   });
+
+  it("supports projectId mode, synchronized line gutter, Tab/Shift+Tab indent, dirty tab confirmation, inline diff preview, and post-save reference", async () => {
+    const projectWrites: Record<string, unknown>[] = [];
+    const calledUrls: string[] = [];
+    const confirmMock = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirmMock);
+
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      calledUrls.push(String(url));
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (String(url).includes("/projects/files_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "proj-1",
+            kind: "ok",
+            truncated: false,
+            reason: null,
+            entries: [
+              { path: "main.ts", kind: "file", size: 28 },
+              { path: "other.ts", kind: "file", size: 16 },
+            ],
+          },
+        });
+      }
+      if (String(url).includes("/projects/file_read")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "proj-1",
+            kind: "ok",
+            path: String(body.path),
+            encoding: "utf-8",
+            mime_type: "text/plain",
+            content: body.path === "main.ts" ? "line1\nline2\n" : "other\n",
+            size: 12,
+            truncated: false,
+            binary: false,
+            sha256: "d".repeat(64),
+            reason: null,
+          },
+        });
+      }
+      if (String(url).includes("/projects/file_write")) {
+        projectWrites.push(body);
+        return Response.json({
+          status: "ok",
+          result: {
+            path: body.path,
+            sha256: "e".repeat(64),
+            bytes_written: String(body.content ?? "").length,
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    const onRef = vi.fn();
+    act(() => { applyLocale("zh"); });
+    await act(async () => {
+      root.render(<WorkFileExplorer projectId="proj-1" onReferencePath={onRef} />);
+    });
+    await settle();
+
+    // Project mode uses /projects/files_list and never touches task attachments.
+    expect(calledUrls.some((u) => u.includes("/projects/files_list"))).toBe(true);
+    expect(calledUrls.some((u) => u.includes("/tasks/attachments_list"))).toBe(false);
+
+    // Open main.ts and enter edit mode.
+    const mainBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "main.ts")!;
+    await act(async () => { mainBtn.click(); });
+    await settle();
+
+    const editBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "编辑")!;
+    await act(async () => { editBtn.click(); });
+
+    // Gutter shows line numbers 1, 2, 3.
+    const gutter = host.querySelector("[data-editor-gutter]")!;
+    expect(gutter).toBeTruthy();
+    expect(gutter.textContent).toContain("1");
+    expect(gutter.textContent).toContain("2");
+
+    // Tab inserts 2 spaces; Shift+Tab outdents 2 spaces.
+    const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑文件内容"]')!;
+    textarea.selectionStart = 0;
+    textarea.selectionEnd = 0;
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe("  line1\nline2\n");
+    expect(host.querySelector("[data-tab-dirty-dot]")?.textContent).toContain("●");
+
+    // Attempting to switch to other.ts while dirty prompts confirmation and cancels when declined.
+    const otherBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "other.ts")!;
+    await act(async () => { otherBtn.click(); });
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLElement>('[data-file-tab="main.ts"]')?.dataset.active).toBe("true");
+
+    // Toggle inline Preview Diff -> shows removed/added lines.
+    const diffBtn = host.querySelector<HTMLButtonElement>("[data-preview-diff-toggle]")!;
+    await act(async () => { diffBtn.click(); });
+    const diffBox = host.querySelector("[data-editor-diff-preview]")!;
+    expect(diffBox).toBeTruthy();
+    expect(diffBox.querySelector('[data-diff-kind="remove"]')?.textContent).toContain("line1");
+    expect(diffBox.querySelector('[data-diff-kind="add"]')?.textContent).toContain("  line1");
+
+    // Switch back to editor and test Shift+Tab outdent, then modify and save.
+    await act(async () => { diffBtn.click(); });
+    const ta2 = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑文件内容"]')!;
+    ta2.selectionStart = 2;
+    ta2.selectionEnd = 2;
+    await act(async () => {
+      ta2.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(ta2.value).toBe("line1\nline2\n");
+
+    // Edit again and save -> posts to /projects/file_write and shows 1-click post-save reference button.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta2, "line1 updated\nline2\n");
+      ta2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      ta2.dispatchEvent(new KeyboardEvent("keydown", { key: "s", metaKey: true, bubbles: true, cancelable: true }));
+    });
+    await settle();
+
+    expect(projectWrites).toEqual([
+      {
+        project_id: "proj-1",
+        path: "main.ts",
+        content: "line1 updated\nline2\n",
+        expected_sha256: "d".repeat(64),
+      },
+    ]);
+    const savedRefBtn = host.querySelector<HTMLButtonElement>("[data-saved-reference-btn]")!;
+    expect(savedRefBtn).toBeTruthy();
+    await act(async () => { savedRefBtn.click(); });
+    expect(onRef).toHaveBeenCalledWith("@main.ts");
+  });
 });
