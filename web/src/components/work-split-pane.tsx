@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, Monitor, PanelLeft, X } from "lucide-react";
+import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, Layers, MessagesSquare, Monitor, PanelLeft, X } from "lucide-react";
 import { WorkComputerUsePanel } from "@/components/work-computer-use-panel";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room" | "computer";
+export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room" | "artifacts" | "computer";
 export type WorkSplitColumns = 2 | 3;
 
 export interface PersistedWorkSplitState {
@@ -29,7 +29,7 @@ const MIN_SECONDARY_RATIO = 20;
 const MAX_SECONDARY_RATIO = 42;
 const DEFAULT_SECONDARY_RATIO = 30;
 const MIN_MIDDLE_RATIO = 22;
-const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room", "computer"]);
+const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room", "artifacts", "computer"]);
 
 export function defaultSecondaryInspectorTab(primary: WorkSplitInspectorTab): WorkSplitInspectorTab {
   return primary === "diff" ? "files" : "diff";
@@ -224,6 +224,7 @@ export function popOutCurrentWindow(): void {
 const TABS: { id: WorkSplitInspectorTab; zh: string; en: string; icon: typeof FileCode2 }[] = [
   { id: "diff", zh: "代码改动", en: "Diff", icon: FileCode2 },
   { id: "files", zh: "文件与产物", en: "Files", icon: FolderTree },
+  { id: "artifacts", zh: "画布产物", en: "Artifacts", icon: Layers },
   { id: "preview", zh: "实时预览", en: "Preview", icon: Globe },
   { id: "git_pr", zh: "Git & PR", en: "Git & PR", icon: GitPullRequest },
   { id: "room", zh: "协作室", en: "Room", icon: MessagesSquare },
@@ -244,6 +245,7 @@ export function WorkSplitPane({
   onClose,
   renderRight,
   initialRatio = DEFAULT_RATIO,
+  tabBadges,
 }: {
   taskId?: string;
   contextKey?: string;
@@ -253,6 +255,7 @@ export function WorkSplitPane({
   onClose: () => void;
   renderRight: (tab: WorkSplitInspectorTab) => ReactNode;
   initialRatio?: number;
+  tabBadges?: Partial<Record<WorkSplitInspectorTab, number>>;
 }) {
   const { tx } = useWorkLocale();
   const persistenceKey = contextKey
@@ -430,11 +433,13 @@ export function WorkSplitPane({
               {TABS.map((tab) => {
                 const Icon = tab.icon;
                 const selected = activeTab === tab.id;
+                const badgeCount = tabBadges?.[tab.id] ?? 0;
                 return (
                   <button
                     key={tab.id}
                     type="button"
                     role="tab"
+                    data-split-tab={tab.id}
                     aria-selected={selected}
                     onClick={() => handleTabChange(tab.id)}
                     className={cn(
@@ -446,6 +451,14 @@ export function WorkSplitPane({
                   >
                     <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
                     <span>{tx(tab.zh, tab.en)}</span>
+                    {badgeCount > 0 && (
+                      <span
+                        data-split-tab-badge={tab.id}
+                        className="ml-0.5 rounded-full bg-primary/15 px-1.5 py-0 text-[10px] font-semibold tabular-nums text-primary"
+                      >
+                        {badgeCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -597,6 +610,7 @@ export function WorkSplitPane({
                 {TABS.map((tab) => {
                   const Icon = tab.icon;
                   const selected = secondaryTab === tab.id;
+                  const badgeCount = tabBadges?.[tab.id] ?? 0;
                   return (
                     <button
                       key={tab.id}
@@ -614,6 +628,11 @@ export function WorkSplitPane({
                     >
                       <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
                       <span>{tx(tab.zh, tab.en)}</span>
+                      {badgeCount > 0 && (
+                        <span className="ml-0.5 rounded-full bg-primary/15 px-1 py-0 text-[10px] font-semibold tabular-nums text-primary">
+                          {badgeCount}
+                        </span>
+                      )}
                     </button>
                   );
                 })}

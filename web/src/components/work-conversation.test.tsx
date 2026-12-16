@@ -1022,6 +1022,108 @@ describe("work conversation", () => {
     expect(deletes).toEqual(["att_conv1"]);
     expect(container.querySelector('[data-work-task-attachment="att_conv1"]')).toBeNull();
   });
+
+  it("mounts CliSessionRelayBar only for active Manager sessions and renders optimistic stage pill before first streaming chunk", async () => {
+    const linkCalls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (url.endsWith("/api/v1/session_import/get_session_link")) {
+        linkCalls.push(String(body.session_id ?? ""));
+        return json({
+          linked: true,
+          session_id: body.session_id,
+          provider: "agy",
+          provider_label: "Agy",
+          external_id: "66666666-7777-8888-9999-000000000000",
+          cwd: "/work/demo",
+          cwd_exists: true,
+          imported_count: 2,
+          upstream_total_count: 2,
+          has_upstream_updates: false,
+          resume_command: "agy --conversation=66666666-7777-8888-9999-000000000000",
+        });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+
+    // Active Manager session mounts the relay bar + shows "连接中…" while replying with no assistant chunk yet.
+    await show(
+      <WorkConversation
+        identity={{ kind: "manager", managerId: "manager", sessionId: "op-mgr-relay-1" }}
+        canSend
+        replying
+        messages={[{ id: "u1", role: "user", content: "hi" }]}
+        history="ready"
+        draft=""
+        onDraft={vi.fn()}
+        staged={[]}
+        onStaged={vi.fn()}
+        onSend={vi.fn()}
+      />,
+    );
+    await flush();
+    expect(linkCalls).toEqual(["op-mgr-relay-1"]);
+    expect(container.querySelector("[data-cli-session-relay-bar]")).not.toBeNull();
+    expect(container.querySelector('[data-cli-origin-badge="agy"]')?.textContent).toContain("Agy");
+    expect(container.querySelector("[data-optimistic-stage]")?.textContent).toContain("连接中…");
+
+    // Once streaming assistant placeholder exists with empty content, stage pill transitions to "思考中…".
+    await show(
+      <WorkConversation
+        identity={{ kind: "manager", managerId: "manager", sessionId: "op-mgr-relay-1" }}
+        canSend
+        replying
+        messages={[
+          { id: "u1", role: "user", content: "hi" },
+          { id: "a1", role: "assistant", content: "", streaming: true },
+        ]}
+        history="ready"
+        draft=""
+        onDraft={vi.fn()}
+        staged={[]}
+        onStaged={vi.fn()}
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("[data-optimistic-stage]")?.textContent).toContain("思考中…");
+
+    // Once first streaming chunk arrives, the optimistic stage pill disappears.
+    await show(
+      <WorkConversation
+        identity={{ kind: "manager", managerId: "manager", sessionId: "op-mgr-relay-1" }}
+        canSend
+        replying
+        messages={[
+          { id: "u1", role: "user", content: "hi" },
+          { id: "a1", role: "assistant", content: "Hello!", streaming: true },
+        ]}
+        history="ready"
+        draft=""
+        onDraft={vi.fn()}
+        staged={[]}
+        onStaged={vi.fn()}
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("[data-optimistic-stage]")).toBeNull();
+
+    // Non-manager task conversation does NOT mount CliSessionRelayBar.
+    await show(
+      <WorkConversation
+        identity={{ kind: "task", taskId: "t-no-relay" }}
+        canSend
+        messages={[]}
+        history="empty"
+        draft=""
+        onDraft={vi.fn()}
+        staged={[]}
+        onStaged={vi.fn()}
+        onSend={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("[data-cli-session-relay-bar]")).toBeNull();
+  });
 });
 
 function json(result: unknown): Response {

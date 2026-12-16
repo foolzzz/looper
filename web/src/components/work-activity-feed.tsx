@@ -1,9 +1,10 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { GitFork } from "lucide-react";
-import { Markdown } from "@/components/markdown";
+import { Markdown, type MarkdownArtifactRef } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { fetchTaskActivityWindow, isActiveTask, streamTaskActivity, type ActivityEvent, type TaskDetail, type UserGate } from "@/lib/api";
+import type { ArtifactVersion } from "@/lib/artifacts";
 import { formatWhen, noteWorkActivity } from "@/lib/work";
 import { gateAnchor, isGateShown } from "@/lib/gates";
 import { cn } from "@/lib/utils";
@@ -249,9 +250,13 @@ const WORK_STEER_LABELS: Record<SteerState, string> = {
 export function WorkMessageRow({
   message,
   onFork,
+  onOpenArtifact,
+  messageArtifacts,
 }: {
   message: WorkPaneMessage;
   onFork?: (message: WorkPaneMessage) => void;
+  onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+  messageArtifacts?: ArtifactVersion[];
 }) {
   const known = message.role === "user" || message.role === "assistant";
   const showFork = Boolean(onFork && known && !message.streaming);
@@ -266,8 +271,11 @@ export function WorkMessageRow({
             ? "w-full py-1 text-foreground"
             : "text-xs text-muted-foreground",
       )}>
-        {message.role === "assistant" ? <Markdown>{message.content}</Markdown>
-          : <p className="whitespace-pre-wrap">{message.content}</p>}
+        {message.role === "assistant" ? (
+          <Markdown onOpenArtifact={onOpenArtifact} messageArtifacts={messageArtifacts}>
+            {message.content}
+          </Markdown>
+        ) : <p className="whitespace-pre-wrap">{message.content}</p>}
         {message.steerState && (
           <p role="status" className={cn("mt-1.5 text-xs",
             message.steerState === "disconnected" ? "text-destructive" : "text-muted-foreground")}>
@@ -299,13 +307,15 @@ export function WorkSinceAway() {
   return <p role="separator" className="my-3 border-t border-border pt-2 text-center text-xs text-muted-foreground">你离开之后</p>;
 }
 
-export function WorkActivityFeed({ identity, messages, task, onGateChanged, records = [], dividerBefore }: {
+export function WorkActivityFeed({ identity, messages, task, onGateChanged, records = [], dividerBefore, onOpenArtifact, artifactsByMessage }: {
   identity: WorkIdentity;
   messages: WorkPaneMessage[];
   task?: TaskDetail;
   onGateChanged?: (gate: UserGate) => void;
   records?: WorkFeedRecord[];
   dividerBefore?: string | null;
+  onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+  artifactsByMessage?: Map<string, ArtifactVersion[]>;
 }) {
   const store = useWorkConversationStore();
   const cacheKey = workConversationKey(identity);
@@ -476,8 +486,13 @@ export function WorkActivityFeed({ identity, messages, task, onGateChanged, reco
         const destructiveTaskEvent = row.source === "task-event" && DESTRUCTIVE_TASK_EVENT_KINDS.has(row.kind);
         return <div key={row.key} data-feed-key={row.key} data-row-time={Number.isFinite(row.time) ? row.time : undefined} data-activity-seq={row.source === "activity" ? row.id : undefined} className="relative min-w-0 shrink-0">
           {dividerBefore === row.key && <WorkSinceAway />}
-          {row.source === "message" ? <WorkMessageRow message={row.message} />
-            : row.source === "task-event" ? criticalTaskEvent ? (
+          {row.source === "message" ? (
+            <WorkMessageRow
+              message={row.message}
+              onOpenArtifact={onOpenArtifact}
+              messageArtifacts={artifactsByMessage?.get(row.message.id)}
+            />
+          ) : row.source === "task-event" ? criticalTaskEvent ? (
               <div
                 role={destructiveTaskEvent ? "alert" : "status"}
                 data-critical-event={row.kind}

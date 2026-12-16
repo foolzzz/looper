@@ -315,6 +315,10 @@ DECIDED_OPERATIONS: dict[str, ActionLevel] = {
     "workspace_env.reap_instance": MACHINE,  # executes destroy command to reap a tracked environment instance
     "provider_pool.oauth_start": MACHINE,  # spawns an isolated local CLI OAuth login process
     "brainstorm.export_erd": MACHINE,  # atomically writes confined ERD markdown into local project docs/
+    "session_import.prepare_cli_handoff": MACHINE,  # writes a confined handoff Markdown file under the local runtime root
+    "projects.files_list": MACHINE,  # reads a bounded relative file tree from a local project workspace
+    "projects.file_read": MACHINE,  # reads a confined file preview from a local project workspace
+    "projects.file_write": MACHINE,  # atomically writes UTF-8 text to a confined file in a local project workspace
 }
 
 
