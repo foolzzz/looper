@@ -8,7 +8,11 @@ host Keychain or interrupting running sessions:
   access token).
 - ``claude-code``: calls ``GET https://api.anthropic.com/api/oauth/usage`` with
   the pooled account's ``claudeAiOauth.accessToken``.
-- ``codex``: probes login health via ``codex_login.probe_login(target=...)``.
+- ``codex``: calls ``GET https://chatgpt.com/backend-api/wham/usage`` with the
+  pooled account's OAuth ``access_token`` (and falls back to
+  ``codex_login.probe_login`` for API-key or offline health checks).
+- ``grok``: calls ``GET https://cli-chat-proxy.grok.com/v1/billing?format=credits``
+  with the pooled account's xAI OAuth token.
 
 Never uses ``asyncio.wait_for`` (uses ``asyncio.timeout`` where needed).
 """
@@ -25,7 +29,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +45,11 @@ POLL_INTERVAL_SECONDS = 15 * 60.0
 POLL_STAGGER_SECONDS = 1.5
 MIN_POLL_INTERVAL_SECONDS = 60.0
 CLAUDE_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 _CLAUDE_USAGE_TIMEOUT_SECONDS = 10.0
+_CODEX_USAGE_TIMEOUT_SECONDS = 10.0
+_GROK_USAGE_TIMEOUT_SECONDS = 10.0
 _AGY_USAGE_TIMEOUT_SECONDS = 15.0
 
 _last_polled: dict[str, float] = {}
@@ -177,6 +185,182 @@ def _parse_claude_windows(payload: dict[str, Any], *, now: datetime) -> list[tup
     return found
 
 
+def _fetch_codex_wham_usage(access_token: str, account_id: str | None = None) -> tuple[int, dict[str, Any] | None]:
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": "Looper",
+        "OpenAI-Beta": "codex-1",
+        "originator": "codex_cli_rs",
+        "Accept": "application/json",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+    req = urllib.request.Request(CODEX_USAGE_URL, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=_CODEX_USAGE_TIMEOUT_SECONDS) as resp:
+            body = resp.read(64 * 1024).decode("utf-8", errors="replace")
+            data = json.loads(body)
+            return resp.status, data if isinstance(data, dict) else None
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def _parse_codex_windows(payload: dict[str, Any], *, now: datetime) -> list[tuple[str, dict[str, Any]]]:
+    rate_limit = payload.get("rate_limit")
+    container = rate_limit if isinstance(rate_limit, dict) else payload
+    limit_reached = container.get("limit_reached") is True
+    found: list[tuple[str, dict[str, Any]]] = []
+    seen_names: set[str] = set()
+
+    for key, default_minutes in (("primary_window", 300), ("secondary_window", 7 * 24 * 60)):
+        raw = container.get(key)
+        if not isinstance(raw, dict):
+            continue
+        util: float | None = None
+        used_pct = raw.get("used_percent")
+        if used_pct is not None and not isinstance(used_pct, bool) and isinstance(used_pct, (int, float)):
+            # `used_percent` is always on a 0..100 scale (1 == 1%, never 100%).
+            util = float(used_pct) / 100.0
+        else:
+            util_raw = raw.get("utilization")
+            if util_raw is not None and not isinstance(util_raw, bool) and isinstance(util_raw, (int, float)):
+                util = float(util_raw)
+                if util > 1.0:
+                    util /= 100.0
+        if util is None:
+            continue
+        util = max(0.0, min(1.0, util))
+
+        secs = raw.get("limit_window_seconds")
+        if secs is not None and not isinstance(secs, bool) and isinstance(secs, (int, float)) and secs > 0:
+            minutes = max(1, int(round(float(secs) / 60.0)))
+        else:
+            minutes = default_minutes
+
+        if minutes <= 600:
+            window_name = "codex_5h"
+        elif minutes <= 20160:
+            window_name = "codex_weekly"
+        else:
+            window_name = "codex_monthly"
+        if window_name in seen_names:
+            continue
+        seen_names.add(window_name)
+
+        reset: datetime | None = None
+        parsed_reset = account_pool._parse_epoch_expiry(raw.get("reset_at"))
+        if parsed_reset is not None and parsed_reset > now:
+            reset = parsed_reset
+        else:
+            after_sec = raw.get("reset_after_seconds")
+            if (
+                after_sec is not None
+                and not isinstance(after_sec, bool)
+                and isinstance(after_sec, (int, float))
+                and after_sec > 0
+            ):
+                reset = now + timedelta(seconds=float(after_sec))
+
+        fields: dict[str, Any] = {
+            "quota_group": "all",
+            "status": "rejected" if util >= 1.0 or (limit_reached and util >= 1.0) else "warning" if util >= 0.9 else "allowed",
+            "utilization": util,
+            "window_minutes": minutes,
+            "source": "codex_wham_usage",
+            "observed_at": now,
+        }
+        if reset is not None:
+            fields["resets_at"] = reset
+        found.append((window_name, fields))
+    return found
+
+
+def _fetch_grok_billing(access_token: str, user_id: str | None = None) -> tuple[int, dict[str, Any] | None]:
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "X-XAI-Token-Auth": "xai-grok-cli",
+        "Accept": "application/json",
+        "User-Agent": "Looper",
+    }
+    if user_id:
+        headers["x-userid"] = user_id
+    req = urllib.request.Request(GROK_BILLING_URL, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=_GROK_USAGE_TIMEOUT_SECONDS) as resp:
+            body = resp.read(64 * 1024).decode("utf-8", errors="replace")
+            data = json.loads(body)
+            return resp.status, data if isinstance(data, dict) else None
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def _parse_grok_windows(payload: dict[str, Any], *, now: datetime) -> list[tuple[str, dict[str, Any]]]:
+    config = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+    current_period = config.get("currentPeriod") if isinstance(config.get("currentPeriod"), dict) else {}
+
+    credit_pct = config.get("creditUsagePercent")
+    if credit_pct is not None and not isinstance(credit_pct, bool) and isinstance(credit_pct, (int, float)):
+        # `creditUsagePercent` is always on a 0..100 scale (1.0 == 1%, never 100%).
+        util = max(0.0, min(1.0, float(credit_pct) / 100.0))
+        period_type = str(current_period.get("type") or "").upper()
+        if "MONTHLY" in period_type:
+            window_name, minutes = "grok_monthly", 30 * 24 * 60
+        elif "5H" in period_type or "HOUR" in period_type:
+            window_name, minutes = "grok_5h", 300
+        else:
+            window_name, minutes = "grok_weekly", 7 * 24 * 60
+        reset = (
+            account_pool._parse_epoch_expiry(current_period.get("end"))
+            or account_pool._parse_epoch_expiry(config.get("billingPeriodEnd"))
+            or account_pool._parse_epoch_expiry(payload.get("billingPeriodEnd"))
+        )
+        fields: dict[str, Any] = {
+            "quota_group": "all",
+            "status": "rejected" if util >= 1.0 else "warning" if util >= 0.9 else "allowed",
+            "utilization": util,
+            "window_minutes": minutes,
+            "source": "grok_billing",
+            "observed_at": now,
+        }
+        if reset is not None and reset > now:
+            fields["resets_at"] = reset
+        return [(window_name, fields)]
+
+    monthly_limit = config.get("monthlyLimit") if config.get("monthlyLimit") is not None else payload.get("monthlyLimit")
+    used = config.get("used") if config.get("used") is not None else payload.get("used")
+    if (
+        monthly_limit is not None
+        and used is not None
+        and not isinstance(monthly_limit, bool)
+        and not isinstance(used, bool)
+        and isinstance(monthly_limit, (int, float))
+        and isinstance(used, (int, float))
+        and float(monthly_limit) > 0
+    ):
+        util = max(0.0, min(1.0, float(used) / float(monthly_limit)))
+        reset = (
+            account_pool._parse_epoch_expiry(config.get("billingPeriodEnd"))
+            or account_pool._parse_epoch_expiry(payload.get("billingPeriodEnd"))
+        )
+        fields = {
+            "quota_group": "all",
+            "status": "rejected" if util >= 1.0 else "warning" if util >= 0.9 else "allowed",
+            "utilization": util,
+            "window_minutes": 30 * 24 * 60,
+            "source": "grok_billing",
+            "observed_at": now,
+        }
+        if reset is not None and reset > now:
+            fields["resets_at"] = reset
+        return [("grok_monthly", fields)]
+
+    return []
+
+
 async def _resolve_runtime_executable(runtime_type: str) -> str:
     try:
         runtimes = await db_registry.list_runtimes()
@@ -310,16 +494,104 @@ async def poll_account_usage(
         return {"account_id": account_id, "ok": True, "windows": [name for name, _ in windows]}
 
     if runtime_type == "codex":
-        exe = executable or await _resolve_runtime_executable("codex")
         target = account_dir / account_pool.CODEX_CREDENTIALS_FILE
+        raw_bytes = account_pool._read_bounded_regular(target)
+        if not raw_bytes:
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="credentials missing")
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+            return {"account_id": account_id, "ok": False, "error": "credentials missing", "windows": []}
+        access_token: str | None = None
+        acct_claim: str | None = None
+        try:
+            cred = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(cred, dict):
+                tokens = cred.get("tokens")
+                token_map = tokens if isinstance(tokens, dict) else cred
+                raw_tok = token_map.get("access_token")
+                if isinstance(raw_tok, str) and raw_tok.strip():
+                    access_token = raw_tok.strip()
+                raw_acct = token_map.get("account_id")
+                if isinstance(raw_acct, str) and raw_acct.strip():
+                    acct_claim = raw_acct.strip()
+        except (ValueError, UnicodeDecodeError):
+            access_token = None
+
+        usage_err = ""
+        if access_token:
+            status_code, payload = await asyncio.to_thread(_fetch_codex_wham_usage, access_token, acct_claim)
+            if status_code == 401:
+                await db_pool.mark_account_status(account_id, "signed_out", last_error="OAuth token expired (401)")
+                await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+                return {"account_id": account_id, "ok": False, "error": "OAuth token expired (401)", "windows": []}
+            if status_code == 200 and payload is not None:
+                windows = _parse_codex_windows(payload, now=current_time)
+                for win_name, fields in windows:
+                    await db_pool.upsert_window(account_id, provider_id, win_name, {**fields, "record_id": record_id})
+                if row["status"] == "signed_out":
+                    await db_pool.mark_account_status(account_id, "active", last_error="")
+                await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+                await _mirror_primary_windows(provider_id, account_id, windows, record_id=record_id)
+                return {
+                    "account_id": account_id,
+                    "ok": True,
+                    "windows": [name for name, _ in windows],
+                    "login_state": "chatgpt",
+                }
+            usage_err = f"codex usage request failed (status {status_code})"
+
+        exe = executable or await _resolve_runtime_executable("codex")
         status = await asyncio.to_thread(codex_login.probe_login, exe, target)
         if status.state is codex_login.LoginState.NOT_LOGGED_IN:
             await db_pool.mark_account_status(account_id, "signed_out", last_error=status.detail)
         elif status.state is codex_login.LoginState.CHATGPT:
             if row["status"] == "signed_out":
                 await db_pool.mark_account_status(account_id, "active", last_error="")
+        await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error=usage_err)
+        return {"account_id": account_id, "ok": not usage_err, "error": usage_err or None, "windows": [], "login_state": status.state.value}
+
+    if runtime_type == "grok":
+        target = account_dir / account_pool.GROK_CREDENTIALS_FILE
+        raw_bytes = account_pool._read_bounded_regular(target)
+        if not raw_bytes:
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="credentials missing")
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+            return {"account_id": account_id, "ok": False, "error": "credentials missing", "windows": []}
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+            parsed = account_pool.parse_codex_family_credential("grok", raw_text)
+            payload_obj = json.loads(raw_text)
+            selected_entry = (
+                account_pool._select_grok_auth_entry(payload_obj) if isinstance(payload_obj, dict) else None
+            )
+            is_cursor_session = selected_entry is not None and selected_entry[0] == "cursor::session"
+        except (account_pool.AccountPoolError, ValueError, UnicodeDecodeError):
+            await db_pool.mark_account_status(account_id, "signed_out", last_error="invalid grok credentials")
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+            return {"account_id": account_id, "ok": False, "error": "invalid grok credentials", "windows": []}
+
+        status_code, payload = await asyncio.to_thread(
+            _fetch_grok_billing, parsed.access_token, parsed.sub or None
+        )
+        if status_code in (401, 403):
+            if is_cursor_session:
+                await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
+                return {"account_id": account_id, "ok": True, "windows": []}
+            err = f"Grok OAuth token expired ({status_code})"
+            await db_pool.mark_account_status(account_id, "signed_out", last_error=err)
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time)
+            return {"account_id": account_id, "ok": False, "error": err, "windows": []}
+        if status_code != 200 or payload is None:
+            err = f"grok billing request failed (status {status_code})"
+            await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error=err)
+            return {"account_id": account_id, "ok": False, "error": err, "windows": []}
+        windows = _parse_grok_windows(payload, now=current_time)
+        for win_name, fields in windows:
+            await db_pool.upsert_window(account_id, provider_id, win_name, {**fields, "record_id": record_id})
+        if row["status"] == "signed_out":
+            await db_pool.mark_account_status(account_id, "active", last_error="")
         await db_pool.touch_quota_polled(account_id, polled_at=current_time, last_error="")
-        return {"account_id": account_id, "ok": True, "windows": [], "login_state": status.state.value}
+        await _mirror_primary_windows(provider_id, account_id, windows, record_id=record_id)
+        return {"account_id": account_id, "ok": True, "windows": [name for name, _ in windows]}
 
     await db_pool.touch_quota_polled(account_id, polled_at=current_time)
     return {"account_id": account_id, "ok": True, "windows": []}

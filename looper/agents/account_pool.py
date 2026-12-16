@@ -27,6 +27,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
@@ -98,6 +101,8 @@ _bindings_hydrated = False
 _bindings_dirty_sessions: set[str] = set()
 _bindings_dirty_profiles: set[str] = set()
 _AUTH_URL_RE = re.compile(r"https://[^\s\"'<>)\]]+")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4,6}-[A-Z0-9]{4,6})\b")
 _OAUTH_JOB_TTL_SECONDS = 1800.0
 
 
@@ -115,6 +120,8 @@ class OAuthLoginJob:
     needs_code: bool = False
     state: str = "pending"  # "pending" | "awaiting_auth" | "completed" | "failed"
     auth_url: str | None = None
+    device_code: str | None = None
+    redirect_uri: str | None = None
     account_id: str | None = None
     message: str = "正在启动隔离登录流程…"
     error: str | None = None
@@ -715,6 +722,28 @@ def _parse_claude_credential(raw_text: str) -> tuple[str, str, str]:
     return parsed.raw_json, parsed.email_hint, parsed.subject_hash
 
 
+def _select_grok_auth_entry(payload: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]] | None:
+    """Select the preferred credential entry from Grok's issuer-keyed ``auth.json`` payload."""
+    entries: list[tuple[str, Mapping[str, Any]]] = []
+    for key, val in payload.items():
+        if isinstance(key, str) and isinstance(val, Mapping):
+            token = val.get("key")
+            if isinstance(token, str) and token.strip():
+                entries.append((key, val))
+    if entries:
+        for key, val in entries:
+            if key.startswith("https://auth.x.ai"):
+                return key, val
+        for key, val in entries:
+            if key != "cursor::session":
+                return key, val
+        return entries[0]
+    direct_key = payload.get("key")
+    if isinstance(direct_key, str) and direct_key.strip():
+        return "", payload
+    return None
+
+
 def parse_codex_family_credential(runtime_type: str, raw_text: str) -> ParsedCodexFamilyCredential:
     """Validate and extract non-secret metadata from a Codex/Grok ``auth.json`` payload."""
     if len(raw_text.encode("utf-8")) > MAX_CREDENTIAL_BYTES:
@@ -725,6 +754,64 @@ def parse_codex_family_credential(runtime_type: str, raw_text: str) -> ParsedCod
         raise AccountPoolError(f"{runtime_type} credential is not valid JSON") from exc
     if not isinstance(payload, Mapping):
         raise AccountPoolError(f"{runtime_type} credential must be a JSON object")
+
+    if runtime_type == "grok":
+        selected = _select_grok_auth_entry(payload)
+        if selected is not None:
+            _, entry = selected
+            access_token = str(entry["key"]).strip()
+            id_claims = _decode_jwt_claims(entry.get("id_token"))
+            access_claims = _decode_jwt_claims(access_token)
+            email = ""
+            for cand in (entry.get("email"), id_claims.get("email"), access_claims.get("email")):
+                if isinstance(cand, str) and cand.strip():
+                    email = cand.strip()
+                    break
+            sub = ""
+            for cand in (
+                entry.get("user_id"),
+                entry.get("principal_id"),
+                entry.get("sub"),
+                id_claims.get("sub"),
+                access_claims.get("sub"),
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    sub = cand.strip()
+                    break
+            account_claim = ""
+            for cand in (
+                entry.get("principal_id"),
+                entry.get("user_id"),
+                entry.get("account_id"),
+                entry.get("team_id"),
+            ):
+                if isinstance(cand, str) and cand.strip():
+                    account_claim = cand.strip()
+                    break
+            refresh_raw = entry.get("refresh_token")
+            refresh_token = refresh_raw.strip() if isinstance(refresh_raw, str) and refresh_raw.strip() else None
+            expiry = (
+                _parse_epoch_expiry(entry.get("expires_at"))
+                or _parse_epoch_expiry(entry.get("expiry"))
+                or _parse_epoch_expiry(access_claims.get("exp"))
+                or _parse_epoch_expiry(id_claims.get("exp"))
+            )
+            last_refresh = _parse_iso_expiry(entry.get("last_refresh") or payload.get("last_refresh"))
+            key_material = sub or account_claim or email or refresh_token or access_token
+            subject_hash = _sha256_hex(f"{runtime_type}:{key_material}")
+            return ParsedCodexFamilyCredential(
+                runtime_type=runtime_type,
+                raw_json=raw_text,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                account_claim=account_claim,
+                sub=sub,
+                email_hint=email[:320],
+                expiry=expiry,
+                last_refresh=last_refresh,
+                subject_hash=subject_hash,
+            )
+
     tokens = payload.get("tokens")
     token_map = tokens if isinstance(tokens, Mapping) else payload
     access = token_map.get("access_token") or payload.get("OPENAI_API_KEY")
@@ -1421,6 +1508,88 @@ async def remove_account(account_id: str, *, runtime_root: Path | None = None) -
     return deleted
 
 
+def _is_cmux_shim(path: str) -> bool:
+    return "/cmux.app/" in path.replace("\\", "/").lower()
+
+
+def _find_on_path_excluding_cmux(binary: str) -> str | None:
+    path_env = os.environ.get("PATH", "")
+    for directory in path_env.split(os.pathsep):
+        if not directory:
+            continue
+        candidate = Path(directory) / binary
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK) and not _is_cmux_shim(str(candidate)):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def _fallback_runtime_executable(runtime_type: str) -> str:
+    if runtime_type == "agy":
+        from .runtimes import agy
+
+        return agy.DEFAULT_EXECUTABLE
+    if runtime_type == "claude-code":
+        return _find_on_path_excluding_cmux("claude") or "claude"
+    found = _find_on_path_excluding_cmux(runtime_type)
+    if found:
+        return found
+    home = Path.home()
+    candidates: tuple[Path, ...] = ()
+    if runtime_type == "grok":
+        candidates = (
+            home / ".grok" / "bin" / "grok",
+            home / ".local" / "bin" / "grok",
+            Path("/opt/homebrew/bin/grok"),
+            Path("/usr/local/bin/grok"),
+        )
+    elif runtime_type == "codex":
+        candidates = (
+            home / ".local" / "bin" / "codex",
+            Path("/opt/homebrew/bin/codex"),
+            Path("/usr/local/bin/codex"),
+        )
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK) and not _is_cmux_shim(str(cand)):
+                return str(cand)
+        except OSError:
+            continue
+    return runtime_type
+
+
+async def _resolve_oauth_executable(runtime_type: str, explicit: str | None = None) -> str:
+    cleaned = (explicit or "").strip()
+    if cleaned:
+        return cleaned
+    try:
+        runtimes = await db_registry.list_runtimes()
+        for rt in runtimes:
+            if rt.get("type") == runtime_type and isinstance(rt.get("executable"), str) and rt["executable"].strip():
+                exe = rt["executable"].strip()
+                if os.path.isabs(exe):
+                    if not _is_cmux_shim(exe) and await asyncio.to_thread(os.access, exe, os.X_OK):
+                        return exe
+                else:
+                    found = await asyncio.to_thread(_find_on_path_excluding_cmux, exe)
+                    if found:
+                        return found
+    except Exception:
+        pass
+    return await asyncio.to_thread(_fallback_runtime_executable, runtime_type)
+
+
+def _schedule_post_import_poll(account_id: str, runtime_root: Path) -> None:
+    try:
+        from . import pool_quota
+
+        pool_quota.schedule_poll_account(account_id, runtime_root=runtime_root, force=True)
+    except Exception:
+        logger.debug("could not schedule post-import quota poll for %s", account_id, exc_info=True)
+
+
 def run_isolated_cli_login(
     runtime_type: str,
     *,
@@ -1467,7 +1636,7 @@ def run_isolated_cli_login(
             raise AccountPoolError("agy login finished without creating a token file")
 
         if runtime_type == "claude-code":
-            exe = executable or "claude"
+            exe = executable or _fallback_runtime_executable("claude-code")
             env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp)}
             proc = subprocess.run([exe, "auth", "login"], env=env, cwd=str(tmp), check=False)
             if proc.returncode != 0:
@@ -1477,27 +1646,183 @@ def run_isolated_cli_login(
                 raise AccountPoolError("claude auth login did not create .credentials.json in isolated dir")
             return raw.decode("utf-8"), None
 
-        exe = executable or runtime_type
-        env_key = "CODEX_HOME" if runtime_type == "codex" else "GROK_HOME"
-        env = {**os.environ, env_key: str(tmp)}
-        cmd = [exe, "-c", 'cli_auth_credentials_store="file"', "login"]
+        if runtime_type == "grok":
+            exe = executable or _fallback_runtime_executable("grok")
+            env = {k: v for k, v in os.environ.items() if k not in ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH")}
+            env["GROK_HOME"] = str(tmp)
+            cmd = [
+                exe,
+                "login",
+                "--device-auth" if no_browser else "--oauth",
+                "--leader-socket",
+                str(tmp / "leader.sock"),
+            ]
+            proc = subprocess.run(cmd, env=env, cwd=str(tmp), check=False)
+            if proc.returncode != 0:
+                raise AccountPoolError(f"`grok login` exited with status {proc.returncode}")
+            raw = _read_bounded_regular(tmp / GROK_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
+            if not raw:
+                raise AccountPoolError("grok login did not create auth.json in isolated home")
+            return raw.decode("utf-8"), None
+
+        exe = executable or _fallback_runtime_executable("codex")
+        env = {k: v for k, v in os.environ.items() if k not in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")}
+        env["CODEX_HOME"] = str(tmp)
+        cmd = [
+            exe,
+            "-c",
+            'cli_auth_credentials_store="file"',
+            "login",
+            *(["--device-auth"] if no_browser else []),
+        ]
         proc = subprocess.run(cmd, env=env, cwd=str(tmp), check=False)
         if proc.returncode != 0:
-            raise AccountPoolError(f"`{runtime_type} login` exited with status {proc.returncode}")
-        raw = _read_bounded_regular(tmp / "auth.json", MAX_CREDENTIAL_BYTES)
+            raise AccountPoolError(f"`codex login` exited with status {proc.returncode}")
+        raw = _read_bounded_regular(tmp / CODEX_CREDENTIALS_FILE, MAX_CREDENTIAL_BYTES)
         if not raw:
-            raise AccountPoolError(f"{runtime_type} login did not create auth.json in isolated home")
+            raise AccountPoolError("codex login did not create auth.json in isolated home")
         return raw.decode("utf-8"), None
 
 
 # --- Background isolated OAuth login jobs (UI 1-click enrollment) ---
 
 
+def _strip_ansi(line: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", line)
+
+
 def _extract_auth_url(line: str) -> str | None:
-    match = _AUTH_URL_RE.search(line)
+    cleaned = _strip_ansi(line)
+    match = _AUTH_URL_RE.search(cleaned)
     if not match:
         return None
     return match.group(0).rstrip(".,;:!?)]}")
+
+
+def _extract_loopback_redirect_uri(auth_url: str | None) -> str | None:
+    if not auth_url:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(auth_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+    except ValueError:
+        return None
+    raw_redirects = qs.get("redirect_uri") or []
+    for raw in raw_redirects:
+        cand = raw.strip()
+        if not cand:
+            continue
+        try:
+            rp = urllib.parse.urlparse(cand)
+        except ValueError:
+            continue
+        host = (rp.hostname or "").lower()
+        if rp.scheme == "http" and host in ("127.0.0.1", "localhost") and rp.port is not None and 1024 <= rp.port <= 65535:
+            return cand
+    return None
+
+
+def _extract_device_code(line: str, auth_url: str | None = None) -> str | None:
+    if auth_url:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+            for val in qs.get("user_code") or ():
+                cleaned_val = val.strip().upper()
+                if _DEVICE_CODE_RE.fullmatch(cleaned_val):
+                    return cleaned_val
+        except ValueError:
+            pass
+    cleaned = _strip_ansi(line).strip()
+    if not cleaned or "http://" in cleaned or "https://" in cleaned:
+        return None
+    if _DEVICE_CODE_RE.fullmatch(cleaned):
+        return cleaned
+    lowered = cleaned.lower()
+    if any(token in lowered for token in ("code", "enter", "device", "one-time")):
+        match = _DEVICE_CODE_RE.search(cleaned)
+        if match:
+            return match.group(1)
+    return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _build_loopback_replay_url(raw_input: str, expected_redirect_uri: str | None) -> str | None:
+    """Validate and normalize a pasted loopback OAuth callback URL (or query string) for local replay.
+
+    Returns ``None`` if ``raw_input`` is not a loopback callback URL/query (so callers may fall back to stdin).
+    Raises ``AccountPoolError`` if ``raw_input`` looks like a URL/callback but fails SSRF or port/path checks.
+    """
+    cleaned = raw_input.strip()
+    is_url = cleaned.startswith(("http://", "https://"))
+    is_query_only = (
+        not is_url
+        and expected_redirect_uri is not None
+        and (cleaned.startswith("?") or ("code=" in cleaned and "=" in cleaned and " " not in cleaned))
+    )
+    if not is_url and not is_query_only:
+        return None
+
+    if not expected_redirect_uri:
+        raise AccountPoolError("oauth login job does not have an active loopback callback listener")
+    try:
+        expected = urllib.parse.urlparse(expected_redirect_uri)
+    except ValueError:
+        raise AccountPoolError("oauth login job has an invalid loopback redirect_uri") from None
+    expected_host = (expected.hostname or "").lower()
+    if (
+        expected.scheme != "http"
+        or expected_host not in ("127.0.0.1", "localhost")
+        or expected.port is None
+        or not (1024 <= expected.port <= 65535)
+    ):
+        raise AccountPoolError("oauth login job redirect_uri is not a valid loopback endpoint")
+    expected_path = expected.path or "/"
+
+    if is_query_only:
+        query = cleaned.lstrip("?")
+        if not query:
+            raise AccountPoolError("callback query string must not be empty")
+        return urllib.parse.urlunparse(("http", f"127.0.0.1:{expected.port}", expected_path, "", query, ""))
+
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        raise AccountPoolError("callback URL is malformed") from None
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http":
+        raise AccountPoolError("callback URL must use http:// on 127.0.0.1 or localhost")
+    if parsed.username is not None or parsed.password is not None:
+        raise AccountPoolError("callback URL must not contain credentials")
+    if host not in ("127.0.0.1", "localhost"):
+        raise AccountPoolError("callback URL host must be 127.0.0.1 or localhost")
+    if parsed.port is None or not (1024 <= parsed.port <= 65535):
+        raise AccountPoolError("callback URL port must be in the unprivileged range 1024-65535")
+    parsed_path = parsed.path or "/"
+    if parsed.port != expected.port or parsed_path != expected_path:
+        raise AccountPoolError(
+            f"callback URL does not match active listener port/path (expected :{expected.port}{expected_path})"
+        )
+    return urllib.parse.urlunparse(("http", f"127.0.0.1:{parsed.port}", parsed_path, "", parsed.query, ""))
+
+
+def _replay_loopback_callback(replay_url: str) -> int:
+    """Deliver a validated loopback OAuth callback directly to 127.0.0.1 bypassing HTTP proxies and redirects."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    req = urllib.request.Request(replay_url, method="GET")
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            resp.read(4096)
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        if 200 <= exc.code < 400:
+            return int(exc.code)
+        raise AccountPoolError(f"local OAuth callback server returned HTTP {exc.code}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise AccountPoolError(f"could not reach local OAuth callback server ({type(exc).__name__})") from None
 
 
 def _prepare_isolated_oauth_dir(
@@ -1531,14 +1856,36 @@ def _prepare_isolated_oauth_dir(
         return tmp, cmd, env, host_install
 
     if runtime_type == "claude-code":
-        exe = executable or "claude"
-        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp), "BROWSER": "true"}
+        exe = executable or _fallback_runtime_executable("claude-code")
+        env = {**os.environ, "CLAUDE_CONFIG_DIR": str(tmp), "BROWSER": "/usr/bin/true"}
         return tmp, [exe, "auth", "login"], env, None
 
-    exe = executable or runtime_type
-    env_key = "CODEX_HOME" if runtime_type == "codex" else "GROK_HOME"
-    env = {**os.environ, env_key: str(tmp), "BROWSER": "true"}
-    return tmp, [exe, "-c", 'cli_auth_credentials_store="file"', "login"], env, None
+    if runtime_type == "grok":
+        exe = executable or _fallback_runtime_executable("grok")
+        env = {k: v for k, v in os.environ.items() if k not in ("XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH")}
+        env["GROK_HOME"] = str(tmp)
+        env["BROWSER"] = "/usr/bin/true"
+        cmd = [
+            exe,
+            "login",
+            "--device-auth" if mode == "code" else "--oauth",
+            "--leader-socket",
+            str(tmp / "leader.sock"),
+        ]
+        return tmp, cmd, env, None
+
+    exe = executable or _fallback_runtime_executable("codex")
+    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")}
+    env["CODEX_HOME"] = str(tmp)
+    env["BROWSER"] = "/usr/bin/true"
+    cmd = [
+        exe,
+        "-c",
+        'cli_auth_credentials_store="file"',
+        "login",
+        *(["--device-auth"] if mode == "code" else []),
+    ]
+    return tmp, cmd, env, None
 
 
 def _read_isolated_oauth_result(
@@ -1635,17 +1982,35 @@ async def _run_oauth_login_job(
                     raw_line = await proc.stdout.readline()
                     if not raw_line:
                         break
-                    decoded = raw_line.decode("utf-8", errors="replace").strip()
+                    decoded = _strip_ansi(raw_line.decode("utf-8", errors="replace")).strip()
                     if not job.auth_url:
                         url = _extract_auth_url(decoded)
                         if url:
                             job.auth_url = url
                             job.state = "awaiting_auth"
-                            job.message = (
-                                "请打开下方授权链接完成登录，并将授权码粘贴到下方提交"
-                                if job.needs_code
-                                else "已在浏览器发起隔离登录（也可点击下方链接完成授权）"
-                            )
+                            redirect_uri = _extract_loopback_redirect_uri(url)
+                            if redirect_uri:
+                                job.redirect_uri = redirect_uri
+                                job.needs_code = True
+                            url_device_code = _extract_device_code("", url)
+                            if url_device_code and not job.device_code:
+                                job.device_code = url_device_code
+                            if job.mode == "code" and job.runtime_type in ("codex", "grok"):
+                                job.message = "请打开下方链接并输入设备码完成登录（免回调）"
+                            elif job.redirect_uri:
+                                job.message = (
+                                    "请打开下方授权链接完成登录；若浏览器跳转本机回调页未自动完成，请将回调链接粘贴到下方提交"
+                                )
+                            elif job.needs_code:
+                                job.message = "请打开下方授权链接完成登录，并将授权码粘贴到下方提交"
+                            else:
+                                job.message = "已在浏览器发起隔离登录（也可点击下方链接完成授权）"
+                    if job.mode == "code" and not job.device_code:
+                        dc = _extract_device_code(decoded, job.auth_url)
+                        if dc:
+                            job.device_code = dc
+                            if job.state == "pending":
+                                job.state = "awaiting_auth"
                 returncode = await proc.wait()
         except TimeoutError:
             if proc.returncode is None:
@@ -1685,6 +2050,7 @@ async def _run_oauth_login_job(
         job.state = "completed"
         job.error = None
         job.message = f"已成功导入账号「{row['label']}」"
+        _schedule_post_import_poll(row["account_id"], job.runtime_root)
     except asyncio.CancelledError:
         job.state = "failed"
         job.error = "oauth login job cancelled"
@@ -1733,16 +2099,16 @@ async def start_oauth_login(
     _prune_old_oauth_jobs()
     root = runtime_root if runtime_root is not None else instructions.runtime_root()
     _, runtime_type = await _resolve_oauth_provider(provider_id)
+    resolved_exe = await _resolve_oauth_executable(runtime_type, executable)
     needs_code = runtime_type == "agy" and normalized_mode == "code"
-    initial_message = (
-        "正在获取隔离授权链接…"
-        if needs_code
-        else (
-            "正在启动隔离浏览器登录（不影响当前登录）…"
-            if runtime_type == "agy"
-            else "正在启动隔离登录流程…"
-        )
-    )
+    if needs_code:
+        initial_message = "正在获取隔离授权链接…"
+    elif normalized_mode == "code" and runtime_type in ("codex", "grok"):
+        initial_message = "正在获取设备码登录链接（免回调）…"
+    elif runtime_type == "agy":
+        initial_message = "正在启动隔离浏览器登录（不影响当前登录）…"
+    else:
+        initial_message = "正在启动隔离登录流程…"
     job_id = f"oauth_{uuid.uuid4().hex[:12]}"
     job = OAuthLoginJob(
         job_id=job_id,
@@ -1758,7 +2124,7 @@ async def start_oauth_login(
     )
     _oauth_jobs[job_id] = job
     job.task = asyncio.create_task(
-        _run_oauth_login_job(job, executable=executable, timeout_seconds=timeout_seconds),
+        _run_oauth_login_job(job, executable=resolved_exe, timeout_seconds=timeout_seconds),
         name=f"pool-oauth-{job_id}",
     )
     # Give the spawned process a tiny scheduling slice to emit an immediate URL or fast error.
@@ -1769,6 +2135,7 @@ async def start_oauth_login(
         "runtime_type": job.runtime_type,
         "state": job.state,
         "auth_url": job.auth_url,
+        "device_code": job.device_code,
         "message": job.message,
         "needs_code": job.needs_code,
     }
@@ -1783,6 +2150,7 @@ def poll_oauth_login(job_id: str) -> dict[str, Any]:
         "job_id": job.job_id,
         "state": job.state,
         "auth_url": job.auth_url,
+        "device_code": job.device_code,
         "account_id": job.account_id,
         "message": job.message,
         "error": job.error,
@@ -1791,7 +2159,7 @@ def poll_oauth_login(job_id: str) -> dict[str, Any]:
 
 
 async def submit_oauth_code(job_id: str, code: str) -> dict[str, Any]:
-    """Write an authorization code to a waiting code-mode isolated OAuth login process."""
+    """Submit a loopback OAuth callback URL or authorization code to an active isolated login job."""
     job = _oauth_jobs.get(job_id)
     if job is None:
         raise AccountPoolError(f"oauth login job {job_id!r} not found")
@@ -1800,6 +2168,17 @@ async def submit_oauth_code(job_id: str, code: str) -> dict[str, Any]:
         raise AccountPoolError("authorization code must be a single non-empty line")
     if job.state in ("completed", "failed"):
         raise AccountPoolError(f"oauth login job {job_id!r} is already {job.state}")
+
+    replay_url = _build_loopback_replay_url(cleaned, job.redirect_uri)
+    if replay_url is not None:
+        await asyncio.to_thread(_replay_loopback_callback, replay_url)
+        job.message = "已提交回调链接，正在完成登录验证…"
+        for _ in range(30):
+            if job.state in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+        return poll_oauth_login(job_id)
+
     if not job.needs_code:
         raise AccountPoolError(f"oauth login job {job_id!r} does not accept an authorization code")
     proc = job.process

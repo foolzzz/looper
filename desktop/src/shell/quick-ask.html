@@ -24,6 +24,8 @@
         --warn-border: rgba(245, 158, 11, 0.34);
         --ok: #34d399;
         --err: #f06a6a;
+        --err-bg: rgba(240, 106, 106, 0.14);
+        --err-border: rgba(240, 106, 106, 0.38);
         --chip-bg: rgba(124, 133, 230, 0.15);
         --chip-border: rgba(124, 133, 230, 0.32);
       }
@@ -43,6 +45,8 @@
         --warn-border: rgba(217, 119, 6, 0.3);
         --ok: #16a34a;
         --err: #dc3545;
+        --err-bg: rgba(220, 53, 69, 0.1);
+        --err-border: rgba(220, 53, 69, 0.32);
         --chip-bg: rgba(79, 88, 200, 0.1);
         --chip-border: rgba(79, 88, 200, 0.28);
       }
@@ -115,7 +119,7 @@
       select.target-select {
         flex: 1;
         min-width: 0;
-        max-width: 340px;
+        max-width: 380px;
         height: 28px;
         border-radius: 8px;
         border: 1px solid var(--border);
@@ -135,7 +139,7 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 180px;
+        max-width: 165px;
       }
 
       /* Inline Pending Gate Banner */
@@ -155,11 +159,17 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        gap: 8px;
       }
       .gate-meta {
         min-width: 0;
         flex: 1;
+      }
+      .gate-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
       }
       .gate-title {
         font-size: 12px;
@@ -168,6 +178,24 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .gate-pager {
+        display: none;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .gate-pager.visible {
+        display: inline-flex;
+      }
+      .gate-pager-count {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--warn);
+        font-variant-numeric: tabular-nums;
+        min-width: 24px;
+        text-align: center;
       }
       .gate-question {
         font-size: 11px;
@@ -181,7 +209,7 @@
       .gate-actions {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
         flex-shrink: 0;
       }
       .gate-reply-row {
@@ -206,8 +234,14 @@
       .gate-reply-input:focus {
         border-color: var(--warn);
       }
+      .gate-reply-row.reject-mode .gate-reply-input {
+        border-color: var(--err-border);
+      }
+      .gate-reply-row.reject-mode .gate-reply-input:focus {
+        border-color: var(--err);
+      }
 
-      /* Compact Recent 3-Message Preview */
+      /* Compact Recent Message Preview */
       .recent-box {
         display: none;
         flex-direction: column;
@@ -222,12 +256,17 @@
       .recent-box.visible {
         display: flex;
       }
+      .recent-box.watching,
+      .recent-box.reply-ready {
+        max-height: 150px;
+        border-color: var(--chip-border);
+      }
       .recent-item {
         display: flex;
         align-items: baseline;
         gap: 7px;
         font-size: 11.5px;
-        line-height: 1.35;
+        line-height: 1.38;
         min-width: 0;
       }
       .recent-role {
@@ -250,6 +289,13 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+      .recent-box.watching .recent-item:last-child .recent-text,
+      .recent-box.reply-ready .recent-item:last-child .recent-text {
+        white-space: pre-wrap;
+        overflow: visible;
+        text-overflow: unset;
+        word-break: break-word;
       }
 
       /* Attached Chips */
@@ -353,11 +399,13 @@
       }
       .status.error { color: var(--err); }
       .status.ok { color: var(--ok); }
+      .status.watching { color: var(--accent); }
 
       .actions {
         display: flex;
         gap: 6px;
         flex-shrink: 0;
+        align-items: center;
       }
       button {
         height: 27px;
@@ -391,10 +439,28 @@
         border-color: var(--warn-border);
         color: var(--warn);
       }
+      button.danger {
+        background: var(--err-bg);
+        border-color: var(--err-border);
+        color: var(--err);
+      }
+      button.toggle-active {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
       button.sm {
         height: 23px;
-        padding: 0 8px;
+        padding: 0 7px;
         font-size: 11px;
+      }
+      button.icon-sm {
+        height: 20px;
+        min-width: 20px;
+        padding: 0 4px;
+        font-size: 10px;
+        line-height: 1;
+        border-radius: 5px;
       }
     </style>
   </head>
@@ -415,11 +481,19 @@
       <div id="gate-banner" class="gate-banner" role="region" aria-label="Pending Gate">
         <div class="gate-top">
           <div class="gate-meta">
-            <div id="gate-title" class="gate-title"></div>
+            <div class="gate-title-row">
+              <div id="gate-pager" class="gate-pager">
+                <button id="btn-gate-prev" class="icon-sm" type="button" aria-label="Previous gate">◀</button>
+                <span id="gate-pager-count" class="gate-pager-count">1/1</span>
+                <button id="btn-gate-next" class="icon-sm" type="button" aria-label="Next gate">▶</button>
+              </div>
+              <div id="gate-title" class="gate-title"></div>
+            </div>
             <div id="gate-question" class="gate-question"></div>
           </div>
           <div class="gate-actions">
             <button id="btn-gate-approve" class="warn sm" type="button" style="display:none">Approve</button>
+            <button id="btn-gate-reject" class="danger sm" type="button">Reject</button>
             <button id="btn-gate-reply-toggle" class="sm" type="button">Quick Reply</button>
             <button id="btn-gate-open" class="sm" type="button">Open</button>
           </div>
@@ -447,10 +521,11 @@
 
       <div class="footer">
         <div class="footer-left">
-          <span id="status" class="status"></span>
-          <span id="hints" class="hints">↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide</span>
+          <span id="status" class="status" role="status" aria-live="polite"></span>
+          <span id="hints" class="hints">↵ Send · ⌥↵ Watch · Tab Target · ⌘⇧↵ Task · Esc Hide</span>
         </div>
         <div class="actions">
+          <button id="btn-watch" type="button" aria-pressed="false" title="Keep open and watch reply (Option+Enter)">⌥↵ Watch</button>
           <button id="btn-task" type="button" title="Create direct task (Cmd+Shift+Enter)">New Task</button>
           <button id="btn-send" class="primary" type="button" title="Send message (Enter)">Send</button>
         </div>
@@ -465,9 +540,14 @@
       const targetSelect = document.getElementById("target-select");
       const serverBadge = document.getElementById("server-badge");
       const gateBanner = document.getElementById("gate-banner");
+      const gatePagerEl = document.getElementById("gate-pager");
+      const btnGatePrev = document.getElementById("btn-gate-prev");
+      const gatePagerCountEl = document.getElementById("gate-pager-count");
+      const btnGateNext = document.getElementById("btn-gate-next");
       const gateTitleEl = document.getElementById("gate-title");
       const gateQuestionEl = document.getElementById("gate-question");
       const btnGateApprove = document.getElementById("btn-gate-approve");
+      const btnGateReject = document.getElementById("btn-gate-reject");
       const btnGateReplyToggle = document.getElementById("btn-gate-reply-toggle");
       const btnGateOpen = document.getElementById("btn-gate-open");
       const gateReplyRow = document.getElementById("gate-reply-row");
@@ -478,21 +558,35 @@
       const inputEl = document.getElementById("prompt");
       const statusEl = document.getElementById("status");
       const hintsEl = document.getElementById("hints");
+      const btnWatch = document.getElementById("btn-watch");
       const btnSend = document.getElementById("btn-send");
       const btnTask = document.getElementById("btn-task");
 
       const MAX_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024;
       const MAX_ATTACHMENTS = 5;
+      const WATCH_POLL_INTERVAL_MS = 1500;
+      const WATCH_TIMEOUT_MS = 30_000;
 
       let currentLocale = "en";
       let activeServerRawName = "Local Looper";
       let latestMessages = [];
-      let targets = [{ kind: "manager", id: "manager", name: "Manager", canSend: true }];
+      let targets = [
+        { kind: "manager", id: "manager", name: "Manager", canSend: true },
+        { kind: "new-session", id: "new-session", managerId: "manager", name: "+ New Session", canSend: true },
+      ];
+      let orderedTargets = [...targets];
       let selectedTargetKey = "manager:manager";
       let currentSessionId = null;
       let pendingGates = [];
       let pendingGatesTotal = 0;
+      let activeGateIndex = 0;
+      let activeGateKey = "";
+      let gateReplyMode = "reply"; // "reply" | "reject"
       let attachments = []; // { id, filename, filePath, previewDataUrl, contentBase64, isImage }
+      let watchModeEnabled = false;
+      let watchIntervalId = 0;
+      let watchTimeoutId = 0;
+      let watchRunToken = 0;
       let busy = false;
       let resizeRaf = 0;
 
@@ -506,10 +600,58 @@
       }
 
       function localizeTargetName(t) {
-        if (currentLocale === "zh" && t.kind === "manager" && t.name === "Manager") {
-          return "管家";
+        if (!t) return tx("数字员工", "Digital Employee");
+        if (t.kind === "new-session") {
+          return tx("+ 新建数字员工会话", "+ New Session");
+        }
+        if (t.kind === "manager" && (t.name === "Manager" || t.name === "管家" || t.id === "manager")) {
+          return tx("数字员工", "Digital Employee");
         }
         return t.name;
+      }
+
+      function localizeChannelTag(channel) {
+        if (!channel || channel === "web") return "";
+        if (channel === "lark" || channel === "lark_bot") return tx(" · 飞书", " · Lark");
+        if (channel === "telegram") return tx(" · Telegram", " · Telegram");
+        if (channel === "api") return tx(" · API", " · API");
+        return ` · ${channel}`;
+      }
+
+      function supportsImageAttachments(kind) {
+        return kind === "manager" || kind === "session" || kind === "new-session";
+      }
+
+      function applyGateReplyRowLabels() {
+        const isReject = gateReplyMode === "reject";
+        gateReplyRow.classList.toggle("reject-mode", isReject);
+        if (isReject) {
+          gateReplyInput.placeholder = tx(
+            "输入驳回原因并按回车，或直接按回车 / ⌘⇧N 提交驳回…",
+            "Enter rejection reason + Enter, or press Enter / ⌘⇧N to reject…",
+          );
+          btnGateReplySend.textContent = tx("确认驳回", "Reject");
+          btnGateReplySend.className = "danger sm";
+        } else {
+          gateReplyInput.placeholder = tx(
+            "输入对此门禁的回复并按回车…",
+            "Type your reply to this gate and press Enter…",
+          );
+          btnGateReplySend.textContent = tx("回复", "Reply");
+          btnGateReplySend.className = "primary sm";
+        }
+      }
+
+      function applyWatchToggleUI() {
+        btnWatch.classList.toggle("toggle-active", watchModeEnabled);
+        btnWatch.setAttribute("aria-pressed", watchModeEnabled ? "true" : "false");
+        btnWatch.textContent = watchModeEnabled
+          ? tx("⌥↵ 守候中", "⌥↵ Watch On")
+          : tx("⌥↵ 守候", "⌥↵ Watch");
+        btnWatch.title = tx(
+          "发送后保持悬浮窗开启并实时轮询回复（Option+Enter 单次触发）",
+          "Keep floating window open and poll for assistant reply (Option+Enter)",
+        );
       }
 
       function applyLocaleStrings() {
@@ -521,23 +663,27 @@
         targetSelect.setAttribute("aria-label", tx("发送目标", "Message target"));
         serverBadge.textContent = localizeServerName(activeServerRawName);
         gateBanner.setAttribute("aria-label", tx("待确认门禁", "Pending Gate"));
-        btnGateReplyToggle.textContent = tx("快速回复", "Quick Reply");
+        btnGatePrev.setAttribute("aria-label", tx("上一个门禁", "Previous gate"));
+        btnGatePrev.title = tx("上一个门禁", "Previous gate");
+        btnGateNext.setAttribute("aria-label", tx("下一个门禁", "Next gate"));
+        btnGateNext.title = tx("下一个门禁", "Next gate");
+        btnGateReject.textContent = tx("驳回", "Reject");
+        btnGateReject.title = tx("驳回当前门禁 (⌘⇧N)", "Reject current gate (⌘⇧N)");
+        btnGateApprove.title = tx("批准当前门禁 (⌘Y)", "Approve current gate (⌘Y)");
+        btnGateReplyToggle.textContent = tx("回复", "Reply");
         btnGateOpen.textContent = tx("打开", "Open");
-        gateReplyInput.placeholder = tx(
-          "输入对此门禁的回复并按回车…",
-          "Type your reply to this gate and press Enter…",
-        );
-        btnGateReplySend.textContent = tx("回复", "Reply");
+        applyGateReplyRowLabels();
         recentBox.setAttribute("aria-label", tx("最近消息", "Recent messages"));
         chipsEl.setAttribute("aria-label", tx("已添加附件", "Attached files"));
         inputEl.placeholder = tx(
-          "向 Looper 提问、粘贴图片或拖入本地文件…（⌘⇧↵ 直接创建任务）",
-          "Ask Looper, paste an image, or drop local files… (⌘⇧↵ creates a direct task)",
+          "向 Looper 提问、粘贴图片或拖入文件…（Tab 切换目标 · ⌥↵ 守候回复 · ⌘⇧↵ 新建任务）",
+          "Ask Looper, paste an image, or drop files… (Tab target · ⌥↵ watch reply · ⌘⇧↵ task)",
         );
         hintsEl.textContent = tx(
-          "↵ 发送 · ⇧↵ 换行 · ⌘⇧↵ 新建任务 · Esc 隐藏",
-          "↵ Send · ⇧↵ Newline · ⌘⇧↵ Launch Task · Esc Hide",
+          "↵ 发送 · ⌥↵ 守候回复 · Tab/⌃Tab 切换目标 · ⌘⇧↵ 新建任务 · Esc 隐藏",
+          "↵ Send · ⌥↵ Watch Reply · Tab/⌃Tab Target · ⌘⇧↵ Task · Esc Hide",
         );
+        applyWatchToggleUI();
         btnTask.textContent = tx("新建任务", "New Task");
         btnTask.title = tx("直接创建任务 (Cmd+Shift+Enter)", "Create direct task (Cmd+Shift+Enter)");
         btnSend.textContent = tx("发送", "Send");
@@ -571,11 +717,16 @@
       }
 
       function targetKey(t) {
-        return t.kind === "planner" ? `planner:${t.taskId || t.id}` : `manager:${t.id}`;
+        if (!t) return "manager:manager";
+        if (t.kind === "new-session") return "new-session:manager";
+        if (t.kind === "session") return `session:${t.sessionId || t.id}`;
+        if (t.kind === "planner") return `planner:${t.taskId || t.id}`;
+        return `manager:${t.id}`;
       }
 
       function getSelectedTarget() {
         return (
+          orderedTargets.find((t) => targetKey(t) === selectedTargetKey) ||
           targets.find((t) => targetKey(t) === selectedTargetKey) || {
             kind: "manager",
             id: "manager",
@@ -586,6 +737,12 @@
       }
 
       function toTargetRef(t) {
+        if (t.kind === "new-session") {
+          return { kind: "new-session", id: t.managerId || "manager" };
+        }
+        if (t.kind === "session") {
+          return { kind: "session", id: t.managerId || t.id || "manager", sessionId: t.sessionId };
+        }
         if (t.kind === "planner") {
           return { kind: "planner", taskId: t.taskId };
         }
@@ -597,17 +754,42 @@
         targetSelect.textContent = "";
 
         const managers = targets.filter((t) => t.kind === "manager");
+        const newSessions = targets.filter((t) => t.kind === "new-session");
+        const sessions = targets.filter((t) => t.kind === "session");
         const planners = targets.filter((t) => t.kind === "planner");
 
-        if (managers.length > 0) {
+        orderedTargets = [];
+
+        if (managers.length > 0 || newSessions.length > 0) {
           const group = document.createElement("optgroup");
-          group.label = tx("管家", "Managers");
+          group.label = tx("数字员工", "Digital Employee");
           for (const m of managers) {
+            orderedTargets.push(m);
             const opt = document.createElement("option");
             opt.value = targetKey(m);
             const displayName = localizeTargetName(m);
             opt.textContent =
               m.id === "manager" ? tx(`${displayName}（默认）`, `${displayName} (Default)`) : displayName;
+            group.appendChild(opt);
+          }
+          for (const ns of newSessions) {
+            orderedTargets.push(ns);
+            const opt = document.createElement("option");
+            opt.value = targetKey(ns);
+            opt.textContent = localizeTargetName(ns);
+            group.appendChild(opt);
+          }
+          targetSelect.appendChild(group);
+        }
+
+        if (sessions.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = tx("活跃会话", "Active Sessions");
+          for (const s of sessions) {
+            orderedTargets.push(s);
+            const opt = document.createElement("option");
+            opt.value = targetKey(s);
+            opt.textContent = `${s.name}${localizeChannelTag(s.channel)}`;
             group.appendChild(opt);
           }
           targetSelect.appendChild(group);
@@ -617,6 +799,7 @@
           const group = document.createElement("optgroup");
           group.label = tx("进行中的任务", "Active Tasks");
           for (const p of planners) {
+            orderedTargets.push(p);
             const opt = document.createElement("option");
             opt.value = targetKey(p);
             const suffix = p.status ? ` · ${p.status}` : "";
@@ -626,45 +809,116 @@
           targetSelect.appendChild(group);
         }
 
-        if (targets.some((t) => targetKey(t) === prev)) {
+        if (orderedTargets.some((t) => targetKey(t) === prev)) {
           targetSelect.value = prev;
           selectedTargetKey = prev;
-        } else if (targets.length > 0) {
-          selectedTargetKey = targetKey(targets[0]);
+        } else if (orderedTargets.length > 0) {
+          selectedTargetKey = targetKey(orderedTargets[0]);
           targetSelect.value = selectedTargetKey;
         }
       }
 
+      function cycleTarget(delta) {
+        if (orderedTargets.length <= 1) return;
+        stopWatchReply(true);
+        const curIdx = Math.max(
+          0,
+          orderedTargets.findIndex((t) => targetKey(t) === selectedTargetKey),
+        );
+        const nextIdx = (curIdx + delta + orderedTargets.length) % orderedTargets.length;
+        const nextTarget = orderedTargets[nextIdx];
+        selectedTargetKey = targetKey(nextTarget);
+        targetSelect.value = selectedTargetKey;
+        const label = localizeTargetName(nextTarget);
+        setStatus(
+          tx(
+            `已切换目标：${label} (${nextIdx + 1}/${orderedTargets.length})`,
+            `Target: ${label} (${nextIdx + 1}/${orderedTargets.length})`,
+          ),
+        );
+        void loadRecentForCurrentTarget();
+        inputEl.focus();
+      }
+
+      function getCurrentGate() {
+        if (!Array.isArray(pendingGates) || pendingGates.length === 0) return null;
+        if (activeGateIndex < 0 || activeGateIndex >= pendingGates.length) {
+          activeGateIndex = 0;
+        }
+        return pendingGates[activeGateIndex] || null;
+      }
+
+      function syncPendingGates(nextGates, nextTotal) {
+        const list = Array.isArray(nextGates) ? nextGates : [];
+        pendingGates = list;
+        pendingGatesTotal = Math.max(Number(nextTotal) || 0, list.length);
+        if (list.length === 0) {
+          activeGateIndex = 0;
+          activeGateKey = "";
+          return;
+        }
+        const preservedIdx = activeGateKey
+          ? list.findIndex((g) => `${g.taskId}/${g.step}` === activeGateKey)
+          : -1;
+        if (preservedIdx >= 0) {
+          activeGateIndex = preservedIdx;
+        } else {
+          activeGateIndex = Math.min(activeGateIndex, list.length - 1);
+          activeGateKey = `${list[activeGateIndex].taskId}/${list[activeGateIndex].step}`;
+        }
+      }
+
+      function switchActiveGate(delta) {
+        if (pendingGates.length <= 1) return;
+        activeGateIndex = (activeGateIndex + delta + pendingGates.length) % pendingGates.length;
+        const g = pendingGates[activeGateIndex];
+        activeGateKey = g ? `${g.taskId}/${g.step}` : "";
+        gateReplyRow.classList.remove("visible");
+        gateReplyMode = "reply";
+        applyGateReplyRowLabels();
+        renderGateBanner();
+      }
+
       function renderGateBanner() {
-        const top = pendingGates[0];
-        if (!top) {
+        const current = getCurrentGate();
+        if (!current) {
           gateBanner.classList.remove("visible");
           gateReplyRow.classList.remove("visible");
+          gatePagerEl.classList.remove("visible");
           scheduleResize();
           return;
         }
 
-        const extra =
-          pendingGatesTotal > 1
-            ? tx(`（另有 ${pendingGatesTotal - 1} 个）`, ` (+${pendingGatesTotal - 1} more)`)
+        const totalShown = pendingGates.length;
+        if (totalShown > 1) {
+          gatePagerEl.classList.add("visible");
+          gatePagerCountEl.textContent = `${activeGateIndex + 1}/${totalShown}`;
+        } else {
+          gatePagerEl.classList.remove("visible");
+        }
+
+        const hiddenExtra =
+          pendingGatesTotal > totalShown
+            ? tx(`（共 ${pendingGatesTotal} 个）`, ` (${pendingGatesTotal} total)`)
             : "";
         gateTitleEl.textContent = tx(
-          `待确认门禁 · ${top.taskName}: ${top.topic}${extra}`,
-          `Pending Gate · ${top.taskName}: ${top.topic}${extra}`,
+          `待确认门禁 · ${current.taskName}: ${current.topic}${hiddenExtra}`,
+          `Pending Gate · ${current.taskName}: ${current.topic}${hiddenExtra}`,
         );
-        gateQuestionEl.textContent = top.question || tx("等待你的决定", "Waiting for your decision");
+        gateQuestionEl.textContent = current.question || tx("等待你的决定", "Waiting for your decision");
 
-        if (top.quickApproveOption) {
+        if (current.quickApproveOption) {
           btnGateApprove.style.display = "inline-block";
           const label =
-            top.quickApproveOption.length > 18
-              ? top.quickApproveOption.slice(0, 17) + "…"
-              : top.quickApproveOption;
+            current.quickApproveOption.length > 16
+              ? current.quickApproveOption.slice(0, 15) + "…"
+              : current.quickApproveOption;
           btnGateApprove.textContent = tx(`批准 (${label})`, `Approve (${label})`);
         } else {
           btnGateApprove.style.display = "none";
         }
 
+        applyGateReplyRowLabels();
         gateBanner.classList.add("visible");
         scheduleResize();
       }
@@ -696,7 +950,95 @@
           recentBox.appendChild(row);
         }
         recentBox.classList.add("visible");
+        recentBox.scrollTop = recentBox.scrollHeight;
         scheduleResize();
+      }
+
+      function stopWatchReply(keepExpanded) {
+        watchRunToken += 1;
+        if (watchIntervalId) {
+          clearInterval(watchIntervalId);
+          watchIntervalId = 0;
+        }
+        if (watchTimeoutId) {
+          clearTimeout(watchTimeoutId);
+          watchTimeoutId = 0;
+        }
+        recentBox.classList.remove("watching");
+        if (!keepExpanded) {
+          recentBox.classList.remove("reply-ready");
+        }
+      }
+
+      function isAssistantRole(role) {
+        return role !== "user" && role !== "operator";
+      }
+
+      function startWatchReply(targetRef, baselineMessageIds, baselineCount, targetLabel) {
+        stopWatchReply(false);
+        const token = ++watchRunToken;
+        recentBox.classList.add("watching");
+        setStatus(
+          tx(`已发送给 ${targetLabel}，等待回复中…`, `Sent to ${targetLabel}, watching for reply…`),
+          "watching",
+        );
+
+        const pollOnce = async () => {
+          if (token !== watchRunToken || document.hidden) {
+            stopWatchReply(false);
+            return;
+          }
+          try {
+            const res = await api.getQuickAskMessages(targetRef);
+            if (token !== watchRunToken) return;
+            if (res && res.ok) {
+              if (res.sessionId) {
+                currentSessionId = res.sessionId;
+              }
+              const msgs = Array.isArray(res.messages) ? res.messages : [];
+              renderRecentMessages(msgs);
+
+              const hasNewAssistantById = msgs.some(
+                (m) =>
+                  isAssistantRole(m.role) &&
+                  m.messageId &&
+                  !baselineMessageIds.has(m.messageId),
+              );
+              const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+              const hasNewAssistantFallback =
+                Boolean(lastMsg && isAssistantRole(lastMsg.role)) &&
+                (!lastMsg.messageId || !baselineMessageIds.has(lastMsg.messageId)) &&
+                msgs.length > baselineCount;
+
+              if (hasNewAssistantById || hasNewAssistantFallback) {
+                stopWatchReply(true);
+                recentBox.classList.add("reply-ready");
+                setStatus(tx("已收到回复", "Reply received"), "ok");
+                scheduleResize();
+              }
+            }
+          } catch {
+            // Keep polling until timeout or reply arrives
+          }
+        };
+
+        watchIntervalId = window.setInterval(() => {
+          void pollOnce();
+        }, WATCH_POLL_INTERVAL_MS);
+
+        window.setTimeout(() => {
+          if (token === watchRunToken) {
+            void pollOnce();
+          }
+        }, 600);
+
+        watchTimeoutId = window.setTimeout(() => {
+          if (token !== watchRunToken) return;
+          stopWatchReply(true);
+          setStatus(
+            tx("仍在后台处理中（可在工作台查看）", "Still processing in background (view in Workbench)"),
+          );
+        }, WATCH_TIMEOUT_MS);
       }
 
       function renderChips() {
@@ -798,7 +1140,7 @@
         for (const att of attachments) {
           if (att.filePath) {
             pathNotes.push(`[Attached file: ${att.filePath}]`);
-          } else if (targetKind !== "manager" && att.filename) {
+          } else if (!supportsImageAttachments(targetKind) && att.filename) {
             pathNotes.push(`[Attached: ${att.filename}]`);
           }
         }
@@ -813,11 +1155,16 @@
 
       async function loadRecentForCurrentTarget() {
         const target = getSelectedTarget();
-        currentSessionId = null;
+        currentSessionId = target.kind === "session" ? target.sessionId || null : null;
+        recentBox.classList.remove("reply-ready");
+        if (target.kind === "new-session") {
+          renderRecentMessages([]);
+          return;
+        }
         try {
           const res = await api.getQuickAskMessages(toTargetRef(target));
           if (res.ok) {
-            currentSessionId = res.sessionId || null;
+            currentSessionId = res.sessionId || currentSessionId;
             renderRecentMessages(res.messages || []);
           } else {
             renderRecentMessages([]);
@@ -838,8 +1185,7 @@
             renderTargets();
           }
           if (gatesRes && Array.isArray(gatesRes.gates)) {
-            pendingGates = gatesRes.gates;
-            pendingGatesTotal = gatesRes.total || gatesRes.gates.length;
+            syncPendingGates(gatesRes.gates, gatesRes.total);
             renderGateBanner();
           }
           await loadRecentForCurrentTarget();
@@ -859,8 +1205,7 @@
           serverBadge.textContent = localizeServerName(activeServerRawName);
         }
         if (Array.isArray(s.waitingUserGates)) {
-          pendingGates = s.waitingUserGates;
-          pendingGatesTotal = s.waitingUserGatesTotal || s.waitingUserGates.length;
+          syncPendingGates(s.waitingUserGates, s.waitingUserGatesTotal);
         }
         if (s.locale === "zh" || s.locale === "en") {
           currentLocale = s.locale;
@@ -870,40 +1215,99 @@
         }
       }
 
-      async function send(openAfter) {
+      async function send(options) {
         if (busy) return;
+        const openAfter = Boolean(options && options.openAfter);
+        const watchReply = Boolean(options && options.watchReply);
         const target = getSelectedTarget();
         const text = composeFinalText(inputEl.value, target.kind);
         if (!text) return;
 
-        const uploadAttachments =
-          target.kind === "manager"
-            ? attachments
-                .filter((a) => a.contentBase64)
-                .map((a) => ({ filename: a.filename, content_base64: a.contentBase64 }))
-            : [];
+        stopWatchReply(false);
+
+        const uploadAttachments = supportsImageAttachments(target.kind)
+          ? attachments
+              .filter((a) => a.contentBase64)
+              .map((a) => ({ filename: a.filename, content_base64: a.contentBase64 }))
+          : [];
+
+        const baselineIds = new Set(
+          latestMessages.map((m) => m.messageId).filter((id) => typeof id === "string" && id.length > 0),
+        );
+        const baselineCount = latestMessages.length;
 
         busy = true;
         btnSend.disabled = true;
         btnTask.disabled = true;
         const targetLabel = localizeTargetName(target);
-        setStatus(tx(`正在发送给 ${targetLabel}…`, `Sending to ${targetLabel}…`));
+        setStatus(
+          target.kind === "new-session"
+            ? tx("正在新建会话并发送…", "Creating session and sending…")
+            : tx(`正在发送给 ${targetLabel}…`, `Sending to ${targetLabel}…`),
+        );
 
         try {
+          const targetSessionId =
+            target.kind === "session"
+              ? target.sessionId || currentSessionId
+              : target.kind === "manager"
+                ? currentSessionId
+                : null;
           const res = await api.submitQuickAsk({
             text,
             target: toTargetRef(target),
-            sessionId: target.kind === "manager" ? currentSessionId : null,
+            sessionId: targetSessionId,
             attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
-            openMainAfter: Boolean(openAfter),
+            openMainAfter: openAfter,
           });
           if (res.ok) {
             inputEl.value = "";
             attachments = [];
             renderChips();
             autoGrowPrompt();
-            setStatus(tx(`已发送给 ${targetLabel}`, `Sent to ${targetLabel}`), "ok");
-            setTimeout(() => api.closeQuickAsk(), 220);
+            const resolvedSessionId = res.sessionId || targetSessionId || null;
+            if (res.messageId) {
+              baselineIds.add(res.messageId);
+            }
+
+            if (watchReply && !openAfter) {
+              // Optimistically append our sent message into the HUD preview
+              const optimisticMessages = [
+                ...latestMessages,
+                {
+                  messageId: res.messageId || `local-${Date.now()}`,
+                  role: "user",
+                  content: text,
+                  createdAt: new Date().toISOString(),
+                },
+              ];
+              renderRecentMessages(optimisticMessages);
+
+              let watchTargetRef = toTargetRef(target);
+              if (target.kind === "new-session" && resolvedSessionId) {
+                currentSessionId = resolvedSessionId;
+                watchTargetRef = {
+                  kind: "session",
+                  id: target.managerId || "manager",
+                  sessionId: resolvedSessionId,
+                };
+                selectedTargetKey = `session:${resolvedSessionId}`;
+                // Refresh targets quietly so the newly created session appears in the dropdown
+                api
+                  .getQuickAskTargets()
+                  .then((targetsRes) => {
+                    if (targetsRes && Array.isArray(targetsRes.targets) && targetsRes.targets.length > 0) {
+                      targets = targetsRes.targets;
+                      renderTargets();
+                    }
+                  })
+                  .catch(() => {});
+              }
+              startWatchReply(watchTargetRef, baselineIds, baselineCount, targetLabel);
+            } else {
+              setStatus(tx(`已发送给 ${targetLabel}`, `Sent to ${targetLabel}`), "ok");
+              setTimeout(() => api.closeQuickAsk(), 220);
+            }
           } else {
             setStatus(res.error || tx("发送失败", "Failed to send"), "error");
           }
@@ -921,6 +1325,7 @@
         const requirement = composeFinalText(inputEl.value, "task");
         if (!requirement) return;
 
+        stopWatchReply(false);
         busy = true;
         btnSend.disabled = true;
         btnTask.disabled = true;
@@ -947,18 +1352,22 @@
         }
       }
 
-      async function submitGateReply(text, agendaItemId, option) {
-        const top = pendingGates[0];
-        if (!top || busy) return;
+      async function submitGateReply(text, agendaItemId, option, isRejection) {
+        const current = getCurrentGate();
+        if (!current || busy) return;
         const trimmed = String(text || "").trim();
         if (!trimmed) return;
 
         busy = true;
-        setStatus(tx("正在回复门禁…", "Replying to gate…"));
+        setStatus(
+          isRejection
+            ? tx("正在驳回门禁…", "Rejecting gate…")
+            : tx("正在回复门禁…", "Replying to gate…"),
+        );
         try {
           const res = await api.replyQuickAskGate({
-            taskId: top.taskId,
-            step: top.step,
+            taskId: current.taskId,
+            step: current.step,
             text: trimmed,
             agendaItemId: agendaItemId ?? null,
             option: option ?? null,
@@ -966,8 +1375,14 @@
           if (res.ok) {
             gateReplyInput.value = "";
             gateReplyRow.classList.remove("visible");
-            setStatus(tx("已回复门禁", "Gate reply sent"), "ok");
+            gateReplyMode = "reply";
+            applyGateReplyRowLabels();
+            setStatus(
+              isRejection ? tx("已驳回门禁", "Gate rejected") : tx("已回复门禁", "Gate reply sent"),
+              "ok",
+            );
             await refreshContext();
+            inputEl.focus();
           } else {
             setStatus(res.error || tx("门禁回复失败", "Gate reply failed"), "error");
           }
@@ -976,54 +1391,142 @@
         }
       }
 
+      function submitCurrentGateReject() {
+        const current = getCurrentGate();
+        if (!current) return;
+        const customReason = gateReplyInput.value.trim();
+        if (customReason) {
+          void submitGateReply(customReason, null, null, true);
+          return;
+        }
+        const rejectOpt =
+          typeof current.quickRejectOption === "string" && current.quickRejectOption.trim()
+            ? current.quickRejectOption.trim()
+            : null;
+        if (rejectOpt) {
+          void submitGateReply(
+            rejectOpt,
+            current.agendaItemId,
+            current.agendaItemId ? rejectOpt : null,
+            true,
+          );
+          return;
+        }
+        void submitGateReply(
+          tx("已通过快速提问驳回", "Rejected from Quick Ask"),
+          null,
+          null,
+          true,
+        );
+      }
+
+      function openGateReplyInMode(mode) {
+        gateReplyMode = mode;
+        applyGateReplyRowLabels();
+        gateReplyRow.classList.add("visible");
+        gateReplyInput.focus();
+        scheduleResize();
+      }
+
+      function handleQuickApproveGateShortcut() {
+        const current = getCurrentGate();
+        if (!current || !gateBanner.classList.contains("visible")) return;
+        if (current.quickApproveOption) {
+          void submitGateReply(
+            current.quickApproveOption,
+            current.agendaItemId,
+            current.agendaItemId ? current.quickApproveOption : null,
+            false,
+          );
+        } else {
+          openGateReplyInMode("reply");
+          setStatus(
+            tx("此门禁需要明确回复，请输入后按回车", "This gate requires a reply — type and press Enter"),
+          );
+        }
+      }
+
+      function handleQuickRejectGateShortcut() {
+        const current = getCurrentGate();
+        if (!current || !gateBanner.classList.contains("visible")) return;
+        if (gateReplyRow.classList.contains("visible") && gateReplyMode === "reject") {
+          submitCurrentGateReject();
+        } else {
+          openGateReplyInMode("reject");
+          setStatus(
+            tx(
+              "输入驳回原因后回车，或再次按 ⌘⇧N / 回车直接驳回",
+              "Type rejection reason + Enter, or press ⌘⇧N / Enter to reject",
+            ),
+          );
+        }
+      }
+
       // Wire events
       targetSelect.addEventListener("change", () => {
+        stopWatchReply(false);
         selectedTargetKey = targetSelect.value;
         void loadRecentForCurrentTarget();
         inputEl.focus();
       });
 
-      btnSend.addEventListener("click", () => void send(false));
+      btnWatch.addEventListener("click", () => {
+        watchModeEnabled = !watchModeEnabled;
+        applyWatchToggleUI();
+        inputEl.focus();
+      });
+
+      btnSend.addEventListener("click", () => void send({ openAfter: false, watchReply: watchModeEnabled }));
       btnTask.addEventListener("click", () => void launchDirectTask());
 
+      btnGatePrev.addEventListener("click", () => switchActiveGate(-1));
+      btnGateNext.addEventListener("click", () => switchActiveGate(1));
+
       btnGateOpen.addEventListener("click", () => {
-        const top = pendingGates[0];
-        const hash = top ? `#tasks/${encodeURIComponent(top.taskId)}` : "#gates";
+        const current = getCurrentGate();
+        const hash = current ? `#tasks/${encodeURIComponent(current.taskId)}` : "#gates";
+        stopWatchReply(false);
         void api.openMainRoute(hash);
         void api.closeQuickAsk();
       });
 
-      btnGateApprove.addEventListener("click", () => {
-        const top = pendingGates[0];
-        if (!top || !top.quickApproveOption) return;
-        void submitGateReply(
-          top.quickApproveOption,
-          top.agendaItemId,
-          top.agendaItemId ? top.quickApproveOption : null,
-        );
-      });
+      btnGateApprove.addEventListener("click", () => handleQuickApproveGateShortcut());
+      btnGateReject.addEventListener("click", () => handleQuickRejectGateShortcut());
 
       btnGateReplyToggle.addEventListener("click", () => {
-        const willShow = !gateReplyRow.classList.contains("visible");
-        gateReplyRow.classList.toggle("visible", willShow);
-        if (willShow) {
-          gateReplyInput.focus();
+        const isCurrentlyNormalReply =
+          gateReplyRow.classList.contains("visible") && gateReplyMode === "reply";
+        if (isCurrentlyNormalReply) {
+          gateReplyRow.classList.remove("visible");
+          scheduleResize();
+          inputEl.focus();
+        } else {
+          openGateReplyInMode("reply");
         }
-        scheduleResize();
       });
 
       btnGateReplySend.addEventListener("click", () => {
-        void submitGateReply(gateReplyInput.value, null, null);
+        if (gateReplyMode === "reject") {
+          submitCurrentGateReject();
+        } else {
+          void submitGateReply(gateReplyInput.value, null, null, false);
+        }
       });
 
       gateReplyInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           e.preventDefault();
-          void submitGateReply(gateReplyInput.value, null, null);
+          if (gateReplyMode === "reject") {
+            submitCurrentGateReject();
+          } else {
+            void submitGateReply(gateReplyInput.value, null, null, false);
+          }
         } else if (e.key === "Escape") {
           e.preventDefault();
           e.stopPropagation();
           gateReplyRow.classList.remove("visible");
+          gateReplyMode = "reply";
+          applyGateReplyRowLabels();
           inputEl.focus();
           scheduleResize();
         }
@@ -1074,22 +1577,71 @@
       });
 
       window.addEventListener("keydown", (e) => {
+        // Ctrl+Tab / Ctrl+Shift+Tab cycles targets anytime
+        if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Tab") {
+          e.preventDefault();
+          cycleTarget(e.shiftKey ? -1 : 1);
+          return;
+        }
+        // Multi-gate shortcuts when gate banner is visible
+        if (gateBanner.classList.contains("visible")) {
+          if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "y") {
+            e.preventDefault();
+            handleQuickApproveGateShortcut();
+            return;
+          }
+          if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+            e.preventDefault();
+            handleQuickRejectGateShortcut();
+            return;
+          }
+        }
         if (e.key === "Escape") {
           e.preventDefault();
+          if (gateReplyRow.classList.contains("visible")) {
+            gateReplyRow.classList.remove("visible");
+            gateReplyMode = "reply";
+            applyGateReplyRowLabels();
+            inputEl.focus();
+            scheduleResize();
+            return;
+          }
+          stopWatchReply(false);
           void api.closeQuickAsk();
         }
       });
 
       inputEl.addEventListener("keydown", (e) => {
+        // Tab / Shift+Tab cycles target when prompt textarea is empty
+        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && inputEl.value.length === 0) {
+          e.preventDefault();
+          cycleTarget(e.shiftKey ? -1 : 1);
+          return;
+        }
         if (e.key === "Enter") {
           if (e.shiftKey && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             void launchDirectTask();
+          } else if (e.altKey && !e.shiftKey) {
+            e.preventDefault();
+            void send({ openAfter: false, watchReply: true });
           } else if (!e.shiftKey) {
             e.preventDefault();
-            void send(e.metaKey || e.ctrlKey);
+            void send({
+              openAfter: e.metaKey || e.ctrlKey,
+              watchReply: !(e.metaKey || e.ctrlKey) && watchModeEnabled,
+            });
           }
         }
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopWatchReply(false);
+        }
+      });
+      window.addEventListener("blur", () => {
+        stopWatchReply(false);
       });
 
       if (typeof ResizeObserver !== "undefined") {
@@ -1100,10 +1652,26 @@
       api.getState().then(applyState).catch(() => {});
       api.onStateChanged(applyState);
       api.onQuickAskShown(() => {
+        stopWatchReply(false);
         setStatus("");
         void refreshContext();
         setTimeout(() => inputEl.focus(), 30);
       });
+      if (typeof api.onQuickAskHidden === "function") {
+        api.onQuickAskHidden(() => {
+          stopWatchReply(false);
+        });
+      }
+      if (typeof api.onQuickAskShortcut === "function") {
+        api.onQuickAskShortcut((payload) => {
+          if (!payload) return;
+          if (payload.action === "reject-gate") {
+            handleQuickRejectGateShortcut();
+          } else if (payload.action === "approve-gate") {
+            handleQuickApproveGateShortcut();
+          }
+        });
+      }
 
       void refreshContext();
       scheduleResize();

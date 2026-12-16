@@ -737,3 +737,386 @@ def test_session_account_pinning_prefers_pinned_and_falls_back(monkeypatch):
         assert not_found_exc.value.code is ErrorCode.NOT_FOUND
 
     asyncio.run(scenario())
+
+
+def test_grok_issuer_keyed_auth_json_parsing_and_isolated_oauth_args(tmp_path: Path, monkeypatch):
+    # 1. Issuer-keyed Grok auth.json prefers https://auth.x.ai* over cursor::session
+    issuer_payload = json.dumps({
+        "cursor::session": {"key": "cursor-tok-ignored", "email": "cursor@example.com"},
+        "https://auth.x.ai::client-abc": {
+            "key": "xai-secret-token",
+            "email": "grok-dev@example.com",
+            "user_id": "uid-grok-1",
+            "principal_id": "pid-grok-1",
+            "team_id": "team-grok-1",
+            "refresh_token": "xai-refresh-1",
+            "expires_at": "2026-12-30T00:00:00Z",
+        },
+    })
+    parsed = account_pool.parse_codex_family_credential("grok", issuer_payload)
+    assert parsed.access_token == "xai-secret-token"
+    assert parsed.email_hint == "grok-dev@example.com"
+    assert parsed.sub == "uid-grok-1"
+    assert parsed.account_claim == "pid-grok-1"
+    assert parsed.refresh_token == "xai-refresh-1"
+    assert parsed.expiry is not None
+
+    # Flat fallback remains supported
+    flat_parsed = account_pool.parse_codex_family_credential("grok", json.dumps({"access_token": "flat-tok"}))
+    assert flat_parsed.access_token == "flat-tok"
+
+    # 2. Isolated OAuth dir uses `--oauth` / `--device-auth` with `--leader-socket` (never `-c`) and scrubs API keys
+    monkeypatch.setenv("XAI_API_KEY", "should-be-scrubbed")
+    monkeypatch.setenv("GROK_CODE_XAI_API_KEY", "should-be-scrubbed-2")
+    monkeypatch.setenv("GROK_AUTH", "should-be-scrubbed-3")
+
+    tmp_browser, cmd_browser, env_browser, _ = account_pool._prepare_isolated_oauth_dir(
+        "grok", "/usr/local/bin/fake-grok", mode="browser"
+    )
+    try:
+        assert cmd_browser[:3] == ["/usr/local/bin/fake-grok", "login", "--oauth"]
+        assert "--leader-socket" in cmd_browser
+        assert "-c" not in cmd_browser
+        assert env_browser["GROK_HOME"] == str(tmp_browser)
+        assert env_browser["BROWSER"] == "/usr/bin/true"
+        assert "XAI_API_KEY" not in env_browser
+        assert "GROK_CODE_XAI_API_KEY" not in env_browser
+        assert "GROK_AUTH" not in env_browser
+    finally:
+        account_pool._cleanup_isolated_dir(tmp_browser)
+
+    tmp_device, cmd_device, env_device, _ = account_pool._prepare_isolated_oauth_dir(
+        "grok", "/usr/local/bin/fake-grok", mode="code"
+    )
+    try:
+        assert cmd_device[:3] == ["/usr/local/bin/fake-grok", "login", "--device-auth"]
+        assert "--leader-socket" in cmd_device
+        assert "-c" not in cmd_device
+        assert env_device["GROK_HOME"] == str(tmp_device)
+    finally:
+        account_pool._cleanup_isolated_dir(tmp_device)
+
+    # 3. Device-auth Grok job captures ANSI-wrapped device code + auth URL and imports issuer-keyed auth.json
+    fake_grok = tmp_path / "fake-grok-device"
+    fake_grok.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys, time
+assert "--device-auth" in sys.argv
+assert "-c" not in sys.argv
+print("\\x1b[36mVisit: https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234\\x1b[0m", flush=True)
+print("\\x1b[1mEnter code: WXYZ-1234\\x1b[0m", flush=True)
+time.sleep(0.1)
+grok_home = pathlib.Path(os.environ["GROK_HOME"])
+payload = {{
+    "https://auth.x.ai::client-abc": {{
+        "key": "xai-device-token",
+        "email": "grok-device@example.com",
+        "user_id": "uid-device-9",
+        "refresh_token": "xai-rt-9",
+        "expires_at": "2026-12-30T00:00:00Z",
+    }}
+}}
+(grok_home / "auth.json").write_text(json.dumps(payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_grok.chmod(fake_grok.stat().st_mode | stat.S_IXUSR)
+
+    from looper.agents import pool_quota
+
+    monkeypatch.setattr(pool_quota, "schedule_poll_account", lambda *a, **k: None)
+    stored: dict[str, dict[str, Any]] = {}
+
+    async def fake_get_provider(pid: str):
+        return {"id": pid, "auth": "oauth", "oauth_runtime_type": "grok"}
+
+    async def fake_find_by_subject(pid: str, sh: str):
+        return None
+
+    async def fake_insert_account(**kwargs):
+        row = {**kwargs, "last_used_at": None, "last_quota_polled_at": None, "last_error": "", "created_at": None}
+        stored[row["account_id"]] = row
+        return row
+
+    async def fake_list_accounts(pid: str | None = None):
+        return list(stored.values())
+
+    monkeypatch.setattr(db_registry, "get_provider", fake_get_provider)
+    monkeypatch.setattr(db_pool, "find_by_subject", fake_find_by_subject)
+    monkeypatch.setattr(db_pool, "insert_account", fake_insert_account)
+    monkeypatch.setattr(db_pool, "list_accounts", fake_list_accounts)
+
+    async def scenario():
+        started = await account_pool.start_oauth_login(
+            "prov-grok-login",
+            mode="code",
+            runtime_root=tmp_path / "rt",
+            executable=str(fake_grok),
+            timeout_seconds=10.0,
+        )
+        latest = account_pool.poll_oauth_login(started["job_id"])
+        for _ in range(60):
+            if latest["state"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+            latest = account_pool.poll_oauth_login(started["job_id"])
+        assert latest["state"] == "completed", latest
+        assert latest["device_code"] == "WXYZ-1234"
+        assert latest["auth_url"] == "https://accounts.x.ai/oauth2/device?user_code=WXYZ-1234"
+        acct = stored[latest["account_id"]]
+        assert acct["email_hint"] == "grok-device@example.com"
+
+    asyncio.run(scenario())
+
+
+def test_codex_loopback_callback_replay_and_ssrf_guards(tmp_path: Path, monkeypatch):
+    fake_codex = tmp_path / "fake-codex-loopback"
+    callback_dump = tmp_path / "callback_dump.json"
+    fake_codex.write_text(
+        f"""#!{sys.executable}
+import base64, http.server, json, os, pathlib, sys, urllib.parse
+
+received = {{}}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        received["path"] = self.path
+        self.send_response(302)
+        self.send_header("Location", "https://example.invalid/never-follow")
+        self.end_headers()
+    def log_message(self, fmt, *args):
+        pass
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+redirect = urllib.parse.quote(f"http://localhost:{{port}}/auth/callback", safe="")
+print(f"Open: https://auth.openai.com/oauth/authorize?redirect_uri={{redirect}}&state=st-99", flush=True)
+server.handle_request()
+server.server_close()
+
+pathlib.Path({str(callback_dump)!r}).write_text(json.dumps(received), encoding="utf-8")
+hdr = base64.urlsafe_b64encode(json.dumps({{"alg": "RS256"}}).encode()).decode().rstrip("=")
+bdy = base64.urlsafe_b64encode(json.dumps({{"sub": "codex-sub-1", "email": "codex-user@example.com"}}).encode()).decode().rstrip("=")
+codex_home = pathlib.Path(os.environ["CODEX_HOME"])
+auth_payload = {{
+    "tokens": {{
+        "access_token": f"{{hdr}}.{{bdy}}.sig",
+        "id_token": f"{{hdr}}.{{bdy}}.sig",
+        "refresh_token": "rt-codex-1",
+        "account_id": "acct-openai-1",
+    }}
+}}
+(codex_home / "auth.json").write_text(json.dumps(auth_payload), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IXUSR)
+
+    from looper.agents import pool_quota
+
+    monkeypatch.setattr(pool_quota, "schedule_poll_account", lambda *a, **k: None)
+    stored: dict[str, dict[str, Any]] = {}
+
+    async def fake_get_provider(pid: str):
+        return {"id": pid, "auth": "oauth", "oauth_runtime_type": "codex"}
+
+    async def fake_find_by_subject(pid: str, sh: str):
+        return None
+
+    async def fake_insert_account(**kwargs):
+        row = {**kwargs, "last_used_at": None, "last_quota_polled_at": None, "last_error": "", "created_at": None}
+        stored[row["account_id"]] = row
+        return row
+
+    async def fake_list_accounts(pid: str | None = None):
+        return list(stored.values())
+
+    monkeypatch.setattr(db_registry, "get_provider", fake_get_provider)
+    monkeypatch.setattr(db_pool, "find_by_subject", fake_find_by_subject)
+    monkeypatch.setattr(db_pool, "insert_account", fake_insert_account)
+    monkeypatch.setattr(db_pool, "list_accounts", fake_list_accounts)
+
+    async def scenario():
+        started = await account_pool.start_oauth_login(
+            "prov-codex-login",
+            mode="browser",
+            runtime_root=tmp_path / "rt",
+            executable=str(fake_codex),
+            timeout_seconds=10.0,
+        )
+        job_id = started["job_id"]
+        polled = account_pool.poll_oauth_login(job_id)
+        for _ in range(60):
+            if polled["auth_url"]:
+                break
+            await asyncio.sleep(0.05)
+            polled = account_pool.poll_oauth_login(job_id)
+        assert polled["state"] == "awaiting_auth"
+        assert polled["needs_code"] is True
+
+        job = account_pool._oauth_jobs[job_id]
+        assert job.redirect_uri is not None
+        import urllib.parse
+
+        port = urllib.parse.urlparse(job.redirect_uri).port
+        assert port is not None
+
+        # SSRF & mismatched port/path guards must reject cleanly
+        for bad_url in (
+            f"http://169.254.169.254:{port}/auth/callback?code=x",
+            f"https://127.0.0.1:{port}/auth/callback?code=x",
+            "http://127.0.0.1:80/auth/callback?code=x",
+            f"http://127.0.0.1:{port + 1 if port < 65535 else port - 1}/auth/callback?code=x",
+            f"http://127.0.0.1:{port}/wrong/path?code=x",
+        ):
+            with pytest.raises(account_pool.AccountPoolError):
+                await account_pool.submit_oauth_code(job_id, bad_url)
+
+        # Valid loopback callback URL completes the isolated login and imports Codex account
+        submitted = await account_pool.submit_oauth_code(
+            job_id, f"http://127.0.0.1:{port}/auth/callback?code=ac.valid&state=st-99"
+        )
+        latest = submitted
+        for _ in range(60):
+            if latest["state"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.05)
+            latest = account_pool.poll_oauth_login(job_id)
+        assert latest["state"] == "completed", latest
+        assert latest["account_id"] is not None
+        assert stored[latest["account_id"]]["email_hint"] == "codex-user@example.com"
+        dumped = json.loads(callback_dump.read_text(encoding="utf-8"))
+        assert dumped["path"] == "/auth/callback?code=ac.valid&state=st-99"
+
+    asyncio.run(scenario())
+
+
+def test_pool_quota_codex_wham_and_grok_billing_polling(tmp_path: Path, monkeypatch):
+    from looper.agents import pool_quota
+
+    now = datetime(2026, 12, 16, 0, 0, tzinfo=timezone.utc)
+    codex_dir = tmp_path / ".local" / "accounts" / "codex" / "acct_111111111111"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / "auth.json").write_text(
+        json.dumps({"tokens": {"access_token": "tok-codex", "account_id": "oa-acct-1"}}),
+        encoding="utf-8",
+    )
+    grok_dir = tmp_path / ".local" / "accounts" / "grok" / "acct_222222222222"
+    grok_dir.mkdir(parents=True)
+    (grok_dir / "auth.json").write_text(
+        json.dumps({
+            "https://auth.x.ai::cli": {
+                "key": "tok-grok",
+                "user_id": "uid-grok-42",
+                "email": "grok@example.com",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    accounts = {
+        "acct_111111111111": {
+            "account_id": "acct_111111111111",
+            "provider_id": "prov-codex-login",
+            "runtime_type": "codex",
+            "storage_relpath": "codex/acct_111111111111",
+            "auth_slot": "default",
+            "status": "active",
+        },
+        "acct_222222222222": {
+            "account_id": "acct_222222222222",
+            "provider_id": "prov-grok-login",
+            "runtime_type": "grok",
+            "storage_relpath": "grok/acct_222222222222",
+            "auth_slot": "default",
+            "status": "active",
+        },
+    }
+    upserted_windows: list[tuple[str, str, dict[str, Any]]] = []
+    marked_statuses: list[tuple[str, str, str]] = []
+
+    async def fake_get_account(aid: str):
+        return accounts.get(aid)
+
+    async def fake_upsert_window(aid: str, pid: str, wname: str, fields: dict[str, Any]):
+        upserted_windows.append((aid, wname, fields))
+
+    async def fake_touch_polled(aid: str, **kwargs):
+        return None
+
+    async def fake_mark_status(aid: str, status: str, *, last_error: str = ""):
+        accounts[aid]["status"] = status
+        marked_statuses.append((aid, status, last_error))
+
+    async def fake_mirror(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(db_pool, "get_account", fake_get_account)
+    monkeypatch.setattr(db_pool, "upsert_window", fake_upsert_window)
+    monkeypatch.setattr(db_pool, "touch_quota_polled", fake_touch_polled)
+    monkeypatch.setattr(db_pool, "mark_account_status", fake_mark_status)
+    monkeypatch.setattr(pool_quota, "_mirror_primary_windows", fake_mirror)
+
+    seen_codex_args: list[tuple[str, str | None]] = []
+
+    def fake_fetch_codex(token: str, acct_id: str | None = None):
+        seen_codex_args.append((token, acct_id))
+        return 200, {
+            "plan_type": "pro",
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 1,
+                    "limit_window_seconds": 18000,
+                    "reset_at": int((now + timedelta(hours=3)).timestamp()),
+                },
+                "secondary_window": {
+                    "used_percent": 10,
+                    "limit_window_seconds": 604800,
+                    "reset_at": int((now + timedelta(days=5)).timestamp()),
+                },
+            },
+        }
+
+    seen_grok_args: list[tuple[str, str | None]] = []
+
+    def fake_fetch_grok(token: str, user_id: str | None = None):
+        seen_grok_args.append((token, user_id))
+        return 200, {
+            "config": {
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "end": (now + timedelta(days=4)).isoformat(),
+                },
+                "creditUsagePercent": 1.0,
+            }
+        }
+
+    monkeypatch.setattr(pool_quota, "_fetch_codex_wham_usage", fake_fetch_codex)
+    monkeypatch.setattr(pool_quota, "_fetch_grok_billing", fake_fetch_grok)
+
+    async def scenario():
+        res_codex = await pool_quota.poll_account_usage("acct_111111111111", runtime_root=tmp_path, now=now)
+        assert res_codex["ok"] is True
+        assert res_codex["windows"] == ["codex_5h", "codex_weekly"]
+        assert seen_codex_args == [("tok-codex", "oa-acct-1")]
+
+        res_grok = await pool_quota.poll_account_usage("acct_222222222222", runtime_root=tmp_path, now=now)
+        assert res_grok["ok"] is True
+        assert res_grok["windows"] == ["grok_weekly"]
+        assert seen_grok_args == [("tok-grok", "uid-grok-42")]
+
+        by_key = {(aid, wname): fields for aid, wname, fields in upserted_windows}
+        # `used_percent: 1` and `creditUsagePercent: 1.0` must be 0.01 (1% used / 99% left), never 1.0!
+        assert by_key[("acct_111111111111", "codex_5h")]["utilization"] == pytest.approx(0.01)
+        assert by_key[("acct_111111111111", "codex_weekly")]["utilization"] == pytest.approx(0.10)
+        assert by_key[("acct_111111111111", "codex_weekly")]["source"] == "codex_wham_usage"
+        assert by_key[("acct_222222222222", "grok_weekly")]["utilization"] == pytest.approx(0.01)
+        assert by_key[("acct_222222222222", "grok_weekly")]["source"] == "grok_billing"
+
+        # 401 marks signed_out cleanly
+        monkeypatch.setattr(pool_quota, "_fetch_codex_wham_usage", lambda *a, **k: (401, None))
+        res_expired = await pool_quota.poll_account_usage("acct_111111111111", runtime_root=tmp_path, now=now)
+        assert res_expired["ok"] is False
+        assert any(aid == "acct_111111111111" and st == "signed_out" for aid, st, _ in marked_statuses)
+
+    asyncio.run(scenario())

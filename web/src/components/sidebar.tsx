@@ -4,6 +4,7 @@ import {
   Layers,
   ChevronDown,
   Sliders,
+  Sparkles,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
@@ -21,6 +22,7 @@ import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
+import { workSelection, workSubFromHash } from "@/lib/work";
 
 /** "history" is one agent's session, or every run of one role; "projects" is one project;
  * "settings" is one of the Settings pages, from the group at the bottom. */
@@ -98,6 +100,14 @@ function persistCollapsed(next: boolean): void {
   }
 }
 
+function isEmployeeHubHash(): boolean {
+  if (typeof window === "undefined") return false;
+  const mapped = workSubFromHash(window.location.hash);
+  if (!mapped) return false;
+  const sel = workSelection(mapped);
+  return sel?.kind === "view" && sel.page === "employee";
+}
+
 function persistWidth(width: number): void {
   try {
     window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
@@ -158,6 +168,12 @@ export function Sidebar({
 
   const waitingGates = useWaitingGates();
   const [version, setVersion] = useState<string | null>(null);
+  const [, setHashTick] = useState(0);
+  useEffect(() => {
+    const onHash = () => setHashTick((n) => n + 1);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   useEffect(() => {
     let live = true;
     fetchOverview()
@@ -171,12 +187,14 @@ export function Sidebar({
   }, []);
 
   const workNavLabel = explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台";
+  const employeeNavLabel = tx("数字员工", "Digital Employee");
+  const employeeHubActive = activePage === "work" && isEmployeeHubHash();
   const cornerBadge = collapsed
     ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
     : undefined;
 
   const isNavItemActive = (page: Page) =>
-    page === "work" ? isWorkFamilyPage(activePage) : activePage === page;
+    page === "work" ? isWorkFamilyPage(activePage) && !employeeHubActive : activePage === page;
 
   const asideStyle: CSSProperties | undefined = !collapsed
     ? ({ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties)
@@ -294,6 +312,27 @@ export function Sidebar({
               </button>
             );
           })}
+          <button
+            type="button"
+            data-sidebar-employee-hub=""
+            onClick={() => {
+              window.location.hash = "#work/view/employee";
+              onClose();
+            }}
+            title={collapsed ? employeeNavLabel : undefined}
+            aria-label={collapsed ? employeeNavLabel : undefined}
+            aria-current={employeeHubActive ? "page" : undefined}
+            className={cn(
+              "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              collapsed && "relative lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
+              employeeHubActive
+                ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground")
+                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{employeeNavLabel}</span>
+          </button>
         </nav>
 
         <div className="flex-1" aria-hidden="true" />
