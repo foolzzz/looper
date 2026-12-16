@@ -2282,8 +2282,16 @@ function createMainWindow(): void {
     scheduleMainWindowStateSave();
   });
   mainWindow.on("move", scheduleMainWindowStateSave);
-  mainWindow.on("maximize", scheduleMainWindowStateSave);
-  mainWindow.on("unmaximize", scheduleMainWindowStateSave);
+  mainWindow.on("maximize", () => {
+    layoutViews();
+    scheduleMainWindowStateSave();
+  });
+  mainWindow.on("unmaximize", () => {
+    layoutViews();
+    scheduleMainWindowStateSave();
+  });
+  mainWindow.on("enter-full-screen", layoutViews);
+  mainWindow.on("leave-full-screen", layoutViews);
   mainWindow.on("close", (event) => {
     flushMainWindowState();
     if (!isQuitting && !IS_HEADLESS_MODE && process.platform === "darwin") {

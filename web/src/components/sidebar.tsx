@@ -214,7 +214,7 @@ export function Sidebar({
           // The whole column scrolls when it is taller than the screen (a phone on its side, Settings open).
           "fixed inset-y-0 left-0 z-40 flex h-dvh w-56 shrink-0 flex-col overflow-y-auto overscroll-contain border-r border-border bg-card shadow-xl",
           !dragging && "transition-[transform,visibility,width] duration-200 motion-reduce:transition-none",
-          "lg:visible lg:static lg:z-auto lg:translate-x-0 lg:border-r-0 lg:bg-[var(--surface-shell)] lg:shadow-none",
+          "lg:visible lg:relative lg:z-auto lg:translate-x-0 lg:border-r-0 lg:bg-[var(--surface-shell)] lg:shadow-none",
           open ? "visible translate-x-0" : "invisible -translate-x-full",
           collapsed ? "lg:w-12 lg:overflow-x-hidden" : "lg:w-[var(--sidebar-w,224px)]",
           hidden && "hidden lg:hidden",
