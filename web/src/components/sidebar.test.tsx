@@ -452,3 +452,93 @@ describe("Sidebar locale switcher", () => {
     expect(host.querySelectorAll("nav")[0].querySelector("button")?.getAttribute("aria-label")).toBe("工作台");
   });
 });
+
+describe("Sidebar Settings 5-group consolidation", () => {
+  it("renders the 5 consolidated Settings groups in expanded sidebar, highlights active group, and routes to first page", async () => {
+    const onOpenSettings = vi.fn();
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar
+            activePage="settings"
+            activeSettingsPage="webhooks"
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={onOpenSettings}
+            open
+            onClose={vi.fn()}
+          />
+        </WaitingGatesProvider>,
+      );
+    });
+
+    const groupButtons = [...host.querySelectorAll<HTMLButtonElement>("#sidebar-settings-pages button[data-sidebar-settings-group]")];
+    expect(groupButtons).toHaveLength(5);
+    expect(groupButtons.map((b) => b.getAttribute("data-sidebar-settings-group"))).toEqual([
+      "models",
+      "agents",
+      "channels",
+      "runtime",
+      "system",
+    ]);
+    expect(groupButtons.map((b) => b.textContent?.trim())).toEqual([
+      "模型与供应商",
+      "角色与编排",
+      "对话与渠道",
+      "知识与治理",
+      "系统与接入",
+    ]);
+
+    // "webhooks" belongs to "channels" group
+    const channelsBtn = groupButtons.find((b) => b.getAttribute("data-sidebar-settings-group") === "channels")!;
+    expect(channelsBtn.getAttribute("aria-current")).toBe("true");
+    expect(channelsBtn.className).toContain("text-primary");
+    for (const btn of groupButtons) {
+      if (btn !== channelsBtn) {
+        expect(btn.getAttribute("aria-current")).toBeNull();
+      }
+    }
+
+    // Clicking a group opens its primary page (group.pages[0])
+    const runtimeBtn = groupButtons.find((b) => b.getAttribute("data-sidebar-settings-group") === "runtime")!;
+    act(() => { runtimeBtn.click(); });
+    expect(onOpenSettings).toHaveBeenCalledWith("vault");
+
+    // Switching locale to EN translates the 5 group labels
+    const enBtn = host.querySelector<HTMLButtonElement>('button[data-locale-option="en"]')!;
+    await act(async () => { enBtn.click(); });
+    expect(groupButtons.map((b) => b.textContent?.trim())).toEqual([
+      "Models & Providers",
+      "Roles & Workflows",
+      "Chat & Channels",
+      "Knowledge & Guardrails",
+      "System & Access",
+    ]);
+  });
+
+  it("opens DEFAULT_SETTINGS_PAGE from collapsed 48px rail when not on a Settings page", async () => {
+    const onOpenSettings = vi.fn();
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar
+            activePage="work"
+            activeSettingsPage={null}
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={onOpenSettings}
+            open
+            onClose={vi.fn()}
+          />
+        </WaitingGatesProvider>,
+      );
+    });
+
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
+    const settingsBtn = host.querySelector<HTMLButtonElement>('nav[aria-label="设置"] > button')!;
+    act(() => { settingsBtn.click(); });
+    expect(onOpenSettings).toHaveBeenCalledWith("roles");
+  });
+});

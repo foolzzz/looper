@@ -1,4 +1,5 @@
-import { Languages } from "lucide-react";
+import { useState } from "react";
+import { Languages, Search, X } from "lucide-react";
 import { EngineSettingsSection } from "@/components/engine-settings";
 import { CostGuardSettingsSection } from "@/components/cost-guard-settings";
 import { WorkflowsSection } from "@/components/workflows";
@@ -36,6 +37,7 @@ import {
   AGENT_PROFILE,
   DEFAULT_SETTINGS_PAGE,
   SETTINGS_GROUPS,
+  SETTINGS_PAGES,
   isSettingsPage,
   settingsGroupForPage,
   settingsGroupLabel,
@@ -55,10 +57,21 @@ const LOCALE_OPTIONS: readonly { value: Locale; label: string }[] = [
 /** One Settings page (#settings/<page>[/<sub>]); the sidebar's Settings group lists them. */
 export function SettingsPage({ sub }: { sub: string }) {
   const { locale, setLocale, tx } = useLocale();
+  const [filterQuery, setFilterQuery] = useState("");
   const [first, ...rest] = sub.split("/");
   const page: SettingsPageId = isSettingsPage(first) ? first : DEFAULT_SETTINGS_PAGE;
   const inner = rest.join("/");
   const activeGroup = settingsGroupForPage(page);
+  const trimmedFilter = filterQuery.trim().toLowerCase();
+  const filteredPages = trimmedFilter
+    ? SETTINGS_PAGES.filter((item) =>
+        item.id.toLowerCase().includes(trimmedFilter)
+        || item.labelEn.toLowerCase().includes(trimmedFilter)
+        || item.labelZh.toLowerCase().includes(trimmedFilter)
+        || item.descriptionEn.toLowerCase().includes(trimmedFilter)
+        || item.descriptionZh.toLowerCase().includes(trimmedFilter),
+      )
+    : [];
 
   return (
     <div className="space-y-6 p-6">
@@ -111,6 +124,79 @@ export function SettingsPage({ sub }: { sub: string }) {
               })}
             </div>
           </div>
+        </div>
+
+        <div className="space-y-2" data-settings-quick-filter="">
+          <div className="relative max-w-md">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={filterQuery}
+              onChange={(event) => setFilterQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && filterQuery.length > 0) {
+                  event.preventDefault();
+                  setFilterQuery("");
+                }
+              }}
+              placeholder={tx("搜索设置项…", "Filter settings…")}
+              aria-label={tx("搜索设置项", "Filter settings")}
+              data-settings-filter-input=""
+              className="h-8 pointer-coarse:h-11 w-full rounded-md border border-input bg-background pl-8 pr-8 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+            {filterQuery.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFilterQuery("")}
+                aria-label={tx("清除搜索", "Clear filter")}
+                data-settings-filter-clear=""
+                className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          {trimmedFilter.length > 0 && (
+            <div
+              role="region"
+              aria-label={tx("设置搜索结果", "Matching settings")}
+              className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/80 bg-muted/25 p-2"
+            >
+              {filteredPages.length === 0 ? (
+                <p data-settings-filter-empty="" className="text-xs text-muted-foreground">
+                  {tx("未找到匹配的设置项。", "No matching settings found.")}
+                </p>
+              ) : (
+                filteredPages.map((item) => {
+                  const Icon = item.icon;
+                  const group = settingsGroupForPage(item.id);
+                  return (
+                    <a
+                      key={item.id}
+                      href={settingsHref(item.id)}
+                      data-settings-search-result={item.id}
+                      onClick={() => setFilterQuery("")}
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        item.id === page
+                          ? "border-primary/50 bg-primary/10 font-medium text-foreground"
+                          : "border-border bg-background text-foreground hover:border-primary/40 hover:bg-accent/60",
+                      )}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span>{settingsPageLabel(item, locale)}</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        · {settingsGroupLabel(group, locale)}
+                      </span>
+                    </a>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
 
         <nav

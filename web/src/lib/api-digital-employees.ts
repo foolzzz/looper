@@ -336,14 +336,67 @@ export async function transitionEntityWatch(input: {
   );
 }
 
+export interface EntityWatchFingerprintVerifyResult {
+  verified: boolean;
+  watch_id: string;
+  fingerprint: string;
+  state: WatchState;
+  action_permitted: boolean;
+}
+
+export interface EntityWatchPollItem {
+  watch_id: string;
+  entity_ref: string;
+  status: "changed" | "unchanged" | "resolved" | "human_takeover_paused" | "skipped" | "error";
+  changed: boolean;
+  state: string;
+  dispatched_events: number;
+  next_interval_seconds: number | null;
+  next_poll_at: string | null;
+  reason: string | null;
+}
+
+export interface EntityWatchPollSummary {
+  polled: number;
+  changed: number;
+  resolved: number;
+  paused: number;
+  skipped: number;
+  errors: number;
+  results: EntityWatchPollItem[];
+}
+
 export async function verifyWatchFingerprint(input: {
   watch_id: string;
   expected_fingerprint: string;
-}): Promise<{ verified: boolean; watch_id: string; fingerprint: string; state: WatchState; action_permitted: boolean }> {
+}): Promise<EntityWatchFingerprintVerifyResult> {
   return unwrap(
-    await callV1(
+    await callV1<EntityWatchFingerprintVerifyResult>(
       "/api/v1/digital_employees/watches_verify_fingerprint",
       input,
+    ),
+  );
+}
+
+export async function verifyEntityWatchFingerprint(
+  watchId: string,
+  expectedFingerprint: string,
+): Promise<EntityWatchFingerprintVerifyResult> {
+  return verifyWatchFingerprint({
+    watch_id: watchId,
+    expected_fingerprint: expectedFingerprint,
+  });
+}
+
+export async function pollEntityWatchesNow(managerId?: string): Promise<EntityWatchPollSummary> {
+  const payload: Record<string, unknown> = { force: true };
+  if (managerId && managerId.trim()) {
+    payload.manager_id = managerId.trim();
+  }
+  return unwrap(
+    await callV1<EntityWatchPollSummary>(
+      "/api/v1/digital_employees/watches_poll",
+      payload,
     ),
   );
 }
