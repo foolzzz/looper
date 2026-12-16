@@ -446,7 +446,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "digital_employees.consolidate_managers",
         "digital_employees.generate_warroom", "digital_employees.generate_meeting_brief",
         "digital_employees.blueprint_export", "digital_employees.blueprint_import",
-        "digital_employees.blueprint_rollback",
+        "digital_employees.blueprint_rollback", "digital_employees.soul_assembly",
         # Unified InboundEvent Bus & Diff-Gated Self-Learning Flywheel (DE-3): operator-only, no Manager tool.
         "inbound_bus.ingest", "inbound_bus.events_list", "inbound_bus.github_ingest",
         "learning_proposals.list", "learning_proposals.create", "learning_proposals.decide",

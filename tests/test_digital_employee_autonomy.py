@@ -454,6 +454,7 @@ def test_digital_employees_v1_operations_registered_and_read_only_guarded():
         "digital_employees.generate_warroom",
         "digital_employees.generate_meeting_brief",
         "digital_employees.blueprint_export",
+        "digital_employees.soul_assembly",
     }
     expected_write = {
         "digital_employees.playbooks_upsert",

@@ -163,6 +163,8 @@ export function DigitalEmployeeStudio({
   defaultOpen = false,
   collapsible = true,
   refreshToken = 0,
+  focusTab = null,
+  focusNonce = 0,
   onDataMutated,
 }: {
   managerId: string;
@@ -170,13 +172,22 @@ export function DigitalEmployeeStudio({
   defaultOpen?: boolean;
   collapsible?: boolean;
   refreshToken?: number;
+  focusTab?: StudioTab | null;
+  focusNonce?: number;
   onDataMutated?: () => void;
 }) {
   const id = useId();
   const { tx } = useWorkLocale();
   const [openState, setOpen] = useState(defaultOpen || !collapsible);
   const open = collapsible ? openState : true;
-  const [tab, setTab] = useState<StudioTab>("playbooks");
+  const [tab, setTab] = useState<StudioTab>(focusTab ?? "playbooks");
+
+  useEffect(() => {
+    if (focusTab) {
+      setTab(focusTab);
+      if (collapsible) setOpen(true);
+    }
+  }, [focusTab, focusNonce, collapsible]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

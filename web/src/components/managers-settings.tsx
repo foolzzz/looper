@@ -121,16 +121,20 @@ function exampleDraft(): ManagerDraft {
   };
 }
 
-function ManagerForm({
+export function ManagerForm({
   manager,
   initial,
   reload,
   onDone,
+  onCreated,
+  hideRolesLink = false,
 }: {
   manager: ManagerInfo | null;
   initial?: ManagerDraft;
   reload: Reload;
   onDone: () => void;
+  onCreated?: (managerId: string) => void;
+  hideRolesLink?: boolean;
 }) {
   const id = useId();
   const { registry } = useRegistry();
@@ -170,6 +174,7 @@ function ManagerForm({
         && !confirm("Disabling stops this Manager now, also a reply under way.")) return;
     let keyRejected = false;
     let awaitingConfirmation = false;
+    let createdId: string | null = null;
     const ok = await action.run(async () => {
       try {
         if (!fixed && draft.task_scope === "projects" && !draft.scope_project_ids.length
@@ -189,12 +194,13 @@ function ManagerForm({
         }
         if (!manager) {
           const { key, scope_project_ids, routing_aliases: _rawAliases, routing_hint: _rawHint, routing_priority: _rawPrio, ...rest } = draft;
-          await createManager({ key: key.trim(), ...rest,
+          const created = await createManager({ key: key.trim(), ...rest,
             ...(draft.task_scope === "projects" ? { scope_project_ids } : {}),
             ...(aliases.length ? { routing_aliases: aliases } : {}),
             ...(routingHint ? { routing_hint: routingHint } : {}),
             routing_priority: routingPriority,
             name, description, idle_timeout_seconds: idleTimeout });
+          createdId = created?.manager?.id || `manager-${key.trim()}`;
         } else if (fixed) {
           const changes: ManagerFields = { name, description };
           if (aliases.join(",") !== (manager.routing_aliases ?? []).join(",")) changes.routing_aliases = aliases;
@@ -246,6 +252,7 @@ function ManagerForm({
     });
     if (ok && !keyRejected && !awaitingConfirmation) {
       await reload();
+      if (createdId) onCreated?.(createdId);
       onDone();
     }
   };
@@ -318,9 +325,11 @@ function ManagerForm({
         </div>
       </div>
       {fixed ? (
-        <p className="text-xs text-muted-foreground">
-          <a href={settingsHref("roles")} className="underline">Prompt and Agent Profile: Settings → Roles</a>
-        </p>
+        !hideRolesLink && (
+          <p className="text-xs text-muted-foreground">
+            <a href={settingsHref("roles")} className="underline">Prompt and Agent Profile: Settings → Roles</a>
+          </p>
+        )
       ) : (
         <>
           <div className="space-y-1">
@@ -479,7 +488,7 @@ function templateDraft(key: string, t: TaskTemplate | ExampleTemplate | null): T
 
 const ROLES = ["planner", "worker", "reviewer"] as const;
 
-function TemplateForm({
+export function TemplateForm({
   manager,
   template,
   reload,
@@ -671,7 +680,7 @@ function TemplateForm({
   );
 }
 
-function TemplateRow({ manager, template, reload }: { manager: ManagerInfo; template: TaskTemplate; reload: Reload }) {
+export function TemplateRow({ manager, template, reload }: { manager: ManagerInfo; template: TaskTemplate; reload: Reload }) {
   const [editing, setEditing] = useState(false);
   const action = useAction();
   const remove = () => {
@@ -964,7 +973,7 @@ function skipReasonLabel(reason: string): string {
   return "未选中";
 }
 
-function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
+export function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
   const id = useId();
   const [includeExplicitOnly, setIncludeExplicitOnly] = useState(false);
   const [busy, setBusy] = useState<"preview" | "apply" | null>(null);
@@ -1151,7 +1160,7 @@ function ManagerConsolidationPanel({ reload }: { reload: Reload }) {
 }
 
 /** "New from example": the create form filled from the GitHub example; nothing is saved until Save. */
-function ExampleManager({ reload, onDone }: { reload: Reload; onDone: () => void }) {
+export function ExampleManager({ reload, onDone }: { reload: Reload; onDone: () => void }) {
   const [open, setOpen] = useState(false);
   return (
     <div>

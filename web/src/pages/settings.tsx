@@ -38,6 +38,7 @@ import {
   DEFAULT_SETTINGS_PAGE,
   SETTINGS_GROUPS,
   SETTINGS_PAGES,
+  SIDEBAR_SETTINGS_GROUPS,
   isSettingsPage,
   settingsGroupForPage,
   settingsGroupLabel,
@@ -204,7 +205,7 @@ export function SettingsPage({ sub }: { sub: string }) {
           className="space-y-2 border-b border-border pb-3"
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            {SETTINGS_GROUPS.map((group) => {
+            {(activeGroup.id === "agents" ? SETTINGS_GROUPS : SIDEBAR_SETTINGS_GROUPS).map((group) => {
               const isCurrentGroup = group.id === activeGroup.id;
               return (
                 <a
@@ -250,6 +251,30 @@ export function SettingsPage({ sub }: { sub: string }) {
             })}
           </div>
         </nav>
+        {activeGroup.id === "agents" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+            <span>
+              {tx(
+                "角色与编排（角色与模型、工作流模板、数字员工、技能与 MCP）已整合至「数字员工」主页面。",
+                "Roles & Workflows (Roles, Workflows, Digital Employees, and Skills & MCP) now live inside the Digital Employees page.",
+              )}
+            </span>
+            <a
+              href={
+                page === "roles"
+                  ? `#employee/roles${inner ? `/${inner}` : ""}`
+                  : page === "workflows"
+                    ? "#employee/workflows"
+                    : page === "catalog"
+                      ? "#employee/catalog"
+                      : "#employee"
+              }
+              className="shrink-0 font-medium text-primary underline underline-offset-2"
+            >
+              {tx("前往数字员工中心 →", "Open in Digital Employees →")}
+            </a>
+          </div>
+        )}
       </header>
 
       {page === "providers" && <><EngineSettingsSection /><ProvidersSection adding={inner === "new"} /></>}
