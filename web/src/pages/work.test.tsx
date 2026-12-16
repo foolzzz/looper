@@ -541,7 +541,13 @@ describe("Work page shell", () => {
     const clickAnchor = async (href: string) => {
       const a = host.querySelector<HTMLAnchorElement>(`[data-work-embedded] a[href="${href}"]`)!;
       expect(a).not.toBeNull();
-      await act(async () => { a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })); });
+      await act(async () => {
+        const notCancelled = a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+        if (notCancelled && window.location.hash !== href) {
+          window.location.hash = href;
+        }
+        window.dispatchEvent(new Event("hashchange"));
+      });
       await settle();
     };
 
