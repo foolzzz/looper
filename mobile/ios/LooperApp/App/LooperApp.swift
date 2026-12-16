@@ -24,13 +24,18 @@ struct LooperApp: App {
     init() {
         let tokenStore = KeychainTokenStore(service: "dev.looper.ios.device-tokens")
         let profileStore = UserDefaultsServerProfileStore()
-        _store = State(
-            initialValue: LooperStore(
-                tokenStore: tokenStore,
-                profileStore: profileStore
-            )
+        let initialStore = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore
         )
-        let lockRequired = UserDefaults.standard.bool(forKey: "looper.ios.face_id_lock")
+        var lockRequired = UserDefaults.standard.bool(forKey: "looper.ios.face_id_lock")
+        #if targetEnvironment(simulator)
+        if let simConfig = SimulatorLaunchConfig.parse(arguments: ProcessInfo.processInfo.arguments) {
+            initialStore.applySimulatorLaunchConfig(simConfig)
+            lockRequired = false
+        }
+        #endif
+        _store = State(initialValue: initialStore)
         _isUnlocked = State(initialValue: !lockRequired)
     }
 

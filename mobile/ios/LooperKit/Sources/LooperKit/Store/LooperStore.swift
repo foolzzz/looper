@@ -2164,4 +2164,46 @@ public final class LooperStore {
             health: base.health
         )
     }
+
+    #if targetEnvironment(simulator)
+    /// Applies Simulator-only loopback auto-pairing and initial tab selection from launch arguments.
+    /// Compiled strictly under `#if targetEnvironment(simulator)` so physical iOS builds have zero test-hook surface.
+    @discardableResult
+    public func applySimulatorLaunchConfig(_ config: SimulatorLaunchConfig) -> Bool {
+        if let tab = config.initialTab {
+            selectedTab = tab
+        }
+
+        guard let serverURL = config.serverURL,
+              let deviceToken = config.deviceToken,
+              !deviceToken.isEmpty else {
+            return config.initialTab != nil
+        }
+
+        let effectiveDeviceId = config.deviceId ?? "sim-device"
+        do {
+            let endpoint = try ServerEndpoint(url: serverURL, allowLoopback: true)
+            let profile = try ServerProfile(
+                name: serverURL.host ?? "Looper Simulator",
+                endpoints: [endpoint],
+                deviceId: effectiveDeviceId,
+                scope: .full
+            )
+            try tokenStore.save(token: deviceToken, forKey: profile.tokenKey)
+            resetActiveSessionState()
+            removeStaleProfiles(matchingDeviceId: profile.deviceId, keeping: profile.id)
+            servers.append(profile)
+            activeServerId = profile.id
+            resolvedEndpointByServerId[profile.id] = endpoint.url
+            persistProfiles()
+            if let tab = config.initialTab {
+                selectedTab = tab
+            }
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+    #endif
 }

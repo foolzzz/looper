@@ -19,7 +19,7 @@ struct ManagerChatView: View {
     @State private var isSteerModeActive: Bool = false
     @State private var forkStatusNotice: String?
     @State private var attachmentError: String?
-    @State private var dictationController = VoiceDictationController()
+    @State private var dictationController = SpeechDictationController()
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
@@ -277,7 +277,7 @@ struct ManagerChatView: View {
                     .padding(.horizontal, 16)
             }
 
-            VoiceDictationStatusStrip(controller: dictationController)
+            SpeechDictationStatusBanner(controller: dictationController)
 
             if store.isSendingMessage && store.activeServer?.scope.allowsWrites == true {
                 HStack(spacing: 8) {
@@ -342,7 +342,7 @@ struct ManagerChatView: View {
                     .background(LooperTheme.secondaryBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .focused($isComposerFocused)
 
-                VoiceDictationPill(
+                SpeechDictationButton(
                     controller: dictationController,
                     text: $draftText,
                     isDisabled: store.activeServer?.scope.allowsWrites == false
@@ -396,7 +396,7 @@ struct ManagerChatView: View {
     }
 
     private func sendDraft() {
-        dictationController.stopRecording()
+        dictationController.cancel()
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let attachments = stagedAttachments
@@ -410,7 +410,7 @@ struct ManagerChatView: View {
     }
 
     private func sendSteerDraft() {
-        dictationController.stopRecording()
+        dictationController.cancel()
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draftText = ""
