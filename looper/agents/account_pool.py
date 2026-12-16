@@ -417,9 +417,32 @@ def agy_token_filename(auth_slot: str) -> str:
     return AGY_UNIFIED_TOKEN_FILE if auth_slot == "unified" else AGY_LEGACY_TOKEN_FILE
 
 
-def accounts_root(runtime_root: Path | None = None) -> Path:
+_NESTED_LOCAL_SESSION_DIRS: frozenset[str] = frozenset({"manager-sessions", "explorer-homes"})
+_NESTED_ROOT_SESSION_DIRS: frozenset[str] = frozenset({"task-managers"})
+
+
+def normalize_vault_root(runtime_root: Path | None = None) -> Path:
+    """Resolve nested session roots back to the top-level Looper ``runtime_root`` where ``.local/accounts`` lives.
+
+    ``SystemPrompt.write_file`` places prompts under nested session directories for:
+    - non-main Manager sessions (``<runtime_root>/.local/manager-sessions/<digest>``),
+    - Explorer subagent runs (``<runtime_root>/.local/explorer-homes/<agent_id>``),
+    - Task Manager conversations (``<runtime_root>/task-managers/<task_id>``).
+    Runtimes that derive ``runtime_root`` from ``_local_dir(prompt_file).parent`` therefore pass
+    the nested session root rather than the top-level ``runtime_root``.
+    """
     root = (runtime_root if runtime_root is not None else instructions.runtime_root()).absolute()
-    return root / ACCOUNTS_SUBDIR
+    if root.name == ".local":
+        root = root.parent
+    if root.parent.name in _NESTED_LOCAL_SESSION_DIRS and root.parent.parent.name == ".local":
+        return root.parent.parent.parent
+    if root.parent.name in _NESTED_ROOT_SESSION_DIRS:
+        return root.parent.parent
+    return root
+
+
+def accounts_root(runtime_root: Path | None = None) -> Path:
+    return normalize_vault_root(runtime_root) / ACCOUNTS_SUBDIR
 
 
 def resolve_account_dir(runtime_root: Path, storage_relpath: str) -> Path:
@@ -449,7 +472,7 @@ def resolve_staging_dir(runtime_root: Path, runtime_type: str, account_id: str, 
         raise AccountPoolError("invalid account id for staging")
     if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
         raise AccountPoolError("invalid stage id for staging")
-    local_root = runtime_root.absolute() / ".local"
+    local_root = normalize_vault_root(runtime_root) / ".local"
     base = local_root / runtime_type / "pool-staging"
     candidate = base / account_id / stage_id
     resolved_base = Path(os.path.realpath(base))
