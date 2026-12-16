@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  FolderInput,
   MessageSquare,
   Pencil,
   Plus,
@@ -12,6 +13,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { ImportSessionDialog } from "@/components/import-session-dialog";
 import { isPlainClick } from "@/components/work-row";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -20,6 +22,7 @@ import {
   fetchManagers,
   type ChatSession,
 } from "@/lib/api";
+import { OPEN_IMPORT_SESSION_EVENT } from "@/lib/api-session-import";
 import { newManagerSessionId } from "@/lib/use-work-manager-conversation";
 import { callV1, V1Error } from "@/lib/v1";
 import { FIND_UNAVAILABLE, formatWhen, type WorkSelection } from "@/lib/work";
@@ -406,6 +409,7 @@ function sessionRowKey(item: Pick<UnifiedManagerSession, "originManagerId" | "se
 export function WorkAgentSessions({
   selection,
   activeManagerSessionId,
+  preferredProjectId = null,
   refreshToken = 0,
   finderAvailable,
   newSessionButtonRef,
@@ -416,6 +420,7 @@ export function WorkAgentSessions({
 }: {
   selection: WorkSelection;
   activeManagerSessionId?: string;
+  preferredProjectId?: string | null;
   refreshToken?: number;
   finderAvailable?: boolean;
   newSessionButtonRef?: RefObject<HTMLButtonElement | null>;
@@ -430,6 +435,7 @@ export function WorkAgentSessions({
   const [employeeBusy, setEmployeeBusy] = useState<boolean>(false);
   const [sessions, setSessions] = useState<UnifiedManagerSession[]>([]);
   const [creating, setCreating] = useState<boolean>(false);
+  const [importOpen, setImportOpen] = useState<boolean>(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState<boolean>(false);
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -437,6 +443,12 @@ export function WorkAgentSessions({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [savingRename, setSavingRename] = useState<boolean>(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onOpenImport = () => setImportOpen(true);
+    window.addEventListener(OPEN_IMPORT_SESSION_EVENT, onOpenImport);
+    return () => window.removeEventListener(OPEN_IMPORT_SESSION_EVENT, onOpenImport);
+  }, []);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -770,6 +782,15 @@ export function WorkAgentSessions({
               </button>
             )}
             <button
+              type="button"
+              aria-label="导入本机 CLI 会话"
+              title="导入本机 CLI 会话 (Claude / Codex / Agy)"
+              onClick={() => setImportOpen(true)}
+              className={HEADER_ICON_BTN}
+            >
+              <FolderInput className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
               ref={newSessionButtonRef}
               type="button"
               aria-label="新建会话"
@@ -875,6 +896,17 @@ export function WorkAgentSessions({
           </div>
         )}
       </WorkCollapsibleSection>
+      <ImportSessionDialog
+        open={importOpen}
+        preferredProjectId={preferredProjectId}
+        onClose={() => setImportOpen(false)}
+        onImported={(managerId, sessionId) => {
+          loadSessions();
+          onBeforeNavigate?.();
+          if (onSelectSession) onSelectSession(managerId, sessionId);
+          else onOpenManager(managerId);
+        }}
+      />
     </div>
   );
 }

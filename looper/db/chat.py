@@ -499,3 +499,49 @@ async def copy_session_messages(
                     row["delivery_error"],
                 )
     return len(rows)
+
+
+async def insert_imported_messages(
+    target_session_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    channel: str = "web",
+    pool: asyncpg.Pool | asyncpg.Connection | None = None,
+) -> int:
+    """Persist up to 200 chronologically ordered imported CLI transcript messages into ``chat_messages``."""
+    trimmed = messages[-200:]
+    if not trimmed:
+        return 0
+    pool = pool or get_pool()
+    prefix = uuid.uuid4().hex[:8]
+    now = datetime.now(timezone.utc)
+    async with _connection(pool) as conn:
+        own = not conn.is_in_transaction()
+        async with conn.transaction() if own else nullcontext():
+            for idx, msg in enumerate(trimmed):
+                role = msg.get("role")
+                if role not in ("user", "assistant"):
+                    continue
+                content = str(msg.get("content") or "")
+                if not content.strip():
+                    continue
+                created_at = msg.get("created_at")
+                if not isinstance(created_at, datetime):
+                    created_at = now
+                msg_id = f"imp-{prefix}-{idx}"
+                await conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        session_id, message_id, role, content, channel, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (session_id, message_id) DO NOTHING
+                    """,
+                    target_session_id,
+                    msg_id,
+                    role,
+                    content,
+                    channel,
+                    created_at,
+                )
+    return len(trimmed)
