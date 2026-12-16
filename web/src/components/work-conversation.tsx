@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AtSign, Download, Eye, FileImage, FileText, Loader2, Paperclip, Trash2, X } from "lucide-react";
 import { ChatComposer, type ComposerCopy } from "@/components/chat-composer";
 import type { ComposerMentionItem } from "@/components/composer-autocomplete";
 import { ComposerProfilePill } from "@/components/composer-profile-pill";
+import type { MarkdownArtifactRef } from "@/components/markdown";
 import { CliSessionRelayBar } from "@/components/import-session-dialog";
 import { SelectionQuoteButton } from "@/components/selection-quote-button";
 import { WorkActivityFeed, WorkMessageRow, WorkSinceAway, type WorkFeedRecord } from "@/components/work-activity-feed";
 import { Button } from "@/components/ui/button";
+import { extractArtifactsFromMessages, type ArtifactCollection } from "@/lib/artifacts";
 import {
   fetchChatMessages,
   fetchChatTargets,
@@ -119,6 +121,10 @@ export interface WorkConversationProps {
   banner?: string;
   /** Manager view only: fork a new session up to this message. */
   onForkFromMessage?: (message: WorkPaneMessage) => void;
+  /** Open a recognized artifact block in the interactive canvas split pane. */
+  onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+  /** Notifies the parent workspace whenever the conversation's extracted artifact catalog changes. */
+  onArtifactsChange?: (collection: ArtifactCollection) => void;
 }
 
 export const WORK_COMPOSER_COPY: ComposerCopy = {
@@ -602,12 +608,25 @@ export function WorkConversation(props: WorkConversationProps) {
   );
   const position = useWorkConversationViewport(identity, history === "ready" || history === "empty" || messages.length > 0);
   const jump = useJumpToLatest(position.viewport);
-  if (missing) return <p role="status" data-identity={ownerKey}>{tx(NOT_FOUND, "Task not found")}</p>;
-
-  const folded = foldStream(messages, events ?? []);
+  const folded = useMemo(() => (missing ? { messages: [] as WorkPaneMessage[], phase: "" } : foldStream(messages, events ?? [])), [missing, messages, events]);
   const shownPhase = phase || folded.phase;
   const shown = folded.messages;
   const loaded = history === "ready" || history === "empty";
+  const trackArtifacts = Boolean(!missing && (props.onOpenArtifact || props.onArtifactsChange));
+  const artifactCollection = useMemo(
+    () => (trackArtifacts ? extractArtifactsFromMessages(shown) : null),
+    [trackArtifacts, shown],
+  );
+  const lastArtifactSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!props.onArtifactsChange || !artifactCollection) return;
+    const keySig = `${ownerKey}::${artifactCollection.signature}`;
+    if (lastArtifactSigRef.current === keySig) return;
+    lastArtifactSigRef.current = keySig;
+    props.onArtifactsChange(artifactCollection);
+  }, [artifactCollection, ownerKey, props.onArtifactsChange]);
+
+  if (missing) return <p role="status" data-identity={ownerKey}>{tx(NOT_FOUND, "Task not found")}</p>;
   const managerSessionId = identity.kind === "manager" ? (identity.sessionId?.trim() ?? "") : "";
   const streamingAssistant = [...shown].reverse().find((m) => m.role === "assistant" && m.streaming);
   const awaitingFirstChunk = Boolean(
@@ -656,14 +675,25 @@ export function WorkConversation(props: WorkConversationProps) {
         )}
         {loaded && props.earlier === undefined && <p className="text-center text-xs text-muted-foreground/75">{RECENT}</p>}
         {loaded && shown.length === 0 && <p role="status" className="text-center text-sm text-muted-foreground">{EMPTY}</p>}
-        {props.task ? <WorkActivityFeed identity={identity} task={props.task} messages={shown}
-          onGateChanged={props.onGateChanged} records={props.records} dividerBefore={position.divider} />
-          : (history !== "error" || shown.length > 0) && shown.map(message => <div key={message.id} data-feed-key={`message:${message.id}`}
+        {props.task ? (
+          <WorkActivityFeed
+            identity={identity}
+            task={props.task}
+            messages={shown}
+            onGateChanged={props.onGateChanged}
+            records={props.records}
+            dividerBefore={position.divider}
+            onOpenArtifact={props.onOpenArtifact}
+            artifactsByMessage={artifactCollection?.byMessage}
+          />
+        ) : (history !== "error" || shown.length > 0) && shown.map(message => <div key={message.id} data-feed-key={`message:${message.id}`}
             data-row-time={Date.parse(message.created_at ?? "") || undefined} className="shrink-0">
             {position.divider === `message:${message.id}` && <WorkSinceAway />}
             <WorkMessageRow
               message={message}
               onFork={identity.kind === "manager" ? props.onForkFromMessage : undefined}
+              onOpenArtifact={props.onOpenArtifact}
+              messageArtifacts={artifactCollection?.byMessage.get(message.id)}
             />
           </div>)}
         </div>
@@ -914,15 +944,19 @@ export function ManagerWorkConversation(
   props: UseWorkManagerConversationOptions & {
     mentions?: ComposerMentionItem[];
     onForkFromMessage?: (message: WorkPaneMessage, sessionId: string) => void | Promise<void>;
+    onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+    onArtifactsChange?: (collection: ArtifactCollection) => void;
   } = {},
 ) {
-  const { mentions, onForkFromMessage, ...hookOptions } = props;
+  const { mentions, onForkFromMessage, onOpenArtifact, onArtifactsChange, ...hookOptions } = props;
   const conversation = useWorkManagerConversation(hookOptions);
   const currentSessionId = conversation.identity.kind === "manager" ? (conversation.identity.sessionId ?? "") : "";
   return (
     <WorkConversation
       {...conversation}
       mentions={mentions}
+      onOpenArtifact={onOpenArtifact}
+      onArtifactsChange={onArtifactsChange}
       onForkFromMessage={
         onForkFromMessage && currentSessionId
           ? (message) => void onForkFromMessage(message, currentSessionId)
@@ -933,9 +967,22 @@ export function ManagerWorkConversation(
 }
 
 /** Task-thread adapter. The Work page mounts it only while `tasks.conversations.enabled` is on. */
-export function TaskWorkConversation(props: TaskConversationInput & { mentions?: ComposerMentionItem[] }) {
-  const { mentions, ...hookOptions } = props;
-  return <WorkConversation {...useWorkTaskConversation(hookOptions)} mentions={mentions} />;
+export function TaskWorkConversation(
+  props: TaskConversationInput & {
+    mentions?: ComposerMentionItem[];
+    onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+    onArtifactsChange?: (collection: ArtifactCollection) => void;
+  },
+) {
+  const { mentions, onOpenArtifact, onArtifactsChange, ...hookOptions } = props;
+  return (
+    <WorkConversation
+      {...useWorkTaskConversation(hookOptions)}
+      mentions={mentions}
+      onOpenArtifact={onOpenArtifact}
+      onArtifactsChange={onArtifactsChange}
+    />
+  );
 }
 
 /**
@@ -948,12 +995,16 @@ export function PlannerWorkConversation({
   task,
   onGateChanged,
   missing = false,
+  onOpenArtifact,
+  onArtifactsChange,
 }: {
   taskId: string;
   detail?: WorkConversationDetail | null;
   task?: TaskDetail;
   onGateChanged?: (gate: UserGate) => void;
   missing?: boolean;
+  onOpenArtifact?: (artifact: MarkdownArtifactRef) => void;
+  onArtifactsChange?: (collection: ArtifactCollection) => void;
 }) {
   const identity: WorkIdentity = { kind: "planner", taskId };
   const taskRef = useRef(taskId);
@@ -1348,6 +1399,8 @@ export function PlannerWorkConversation({
       canSteer={view.replying && view.canSteer}
       onSteer={steer}
       onSteerUnavailable={steerUnavailable}
+      onOpenArtifact={onOpenArtifact}
+      onArtifactsChange={onArtifactsChange}
     />
   );
 }

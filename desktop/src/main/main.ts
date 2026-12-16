@@ -10,6 +10,7 @@ import {
   Tray,
   WebContentsView,
   app,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -108,6 +109,14 @@ import {
   type ShortcutSetInput,
   type ShortcutStateSnapshot,
 } from "../core/shortcut-manager";
+import {
+  type ContextSnapPayload,
+  type ContextSnapSelection,
+  type FrontmostAppSnapshot,
+  captureContextSnap,
+  formatContextSnapBlock,
+  readMacFrontmostApp,
+} from "../core/context-snap";
 
 const CHROME_HEIGHT = 36;
 const POLL_INTERVAL_MS = 15_000;
@@ -157,6 +166,8 @@ let mainWindow: BaseWindow | null = null;
 let chromeView: WebContentsView | null = null;
 let workspaceView: WebContentsView | null = null;
 let quickAskWindow: BrowserWindow | null = null;
+let pendingQuickAskFrontmostApp: FrontmostAppSnapshot | null = null;
+let quickAskOpenSeq = 0;
 let pairWindow: BrowserWindow | null = null;
 let shortcutsWindow: BrowserWindow | null = null;
 let lastShortcutsWindowClosedAt = 0;
@@ -1765,12 +1776,8 @@ function resizeQuickAskWindow(desiredHeight: number): void {
   }
 }
 
-function openQuickAskWindow(): void {
+function showOrCreateQuickAskWindow(): void {
   if (quickAskWindow && !quickAskWindow.isDestroyed()) {
-    if (quickAskWindow.isVisible()) {
-      quickAskWindow.hide();
-      return;
-    }
     positionQuickAskWindow(quickAskWindow, quickAskWindow.getBounds().height);
     quickAskWindow.show();
     quickAskWindow.focus();
@@ -1805,6 +1812,7 @@ function openQuickAskWindow(): void {
   });
 
   quickAskWindow.on("hide", () => {
+    pendingQuickAskFrontmostApp = null;
     if (quickAskWindow && !quickAskWindow.isDestroyed() && !quickAskWindow.webContents.isDestroyed()) {
       quickAskWindow.webContents.send("looper-shell:quick-ask-hidden");
     }
@@ -1815,10 +1823,39 @@ function openQuickAskWindow(): void {
     }
   });
   quickAskWindow.on("closed", () => {
+    pendingQuickAskFrontmostApp = null;
     quickAskWindow = null;
   });
 
   void quickAskWindow.loadFile(path.join(SHELL_DIR, "quick-ask.html"));
+}
+
+function openQuickAskWindow(): void {
+  if (quickAskWindow && !quickAskWindow.isDestroyed() && quickAskWindow.isVisible()) {
+    quickAskOpenSeq += 1;
+    pendingQuickAskFrontmostApp = null;
+    quickAskWindow.hide();
+    return;
+  }
+
+  const seq = ++quickAskOpenSeq;
+  if (IS_HEADLESS_MODE) {
+    pendingQuickAskFrontmostApp = null;
+    showOrCreateQuickAskWindow();
+    return;
+  }
+
+  // Capture the foreground non-Looper app once right before showing Quick Ask
+  // so macOS does not report Looper itself once the floating window takes focus.
+  // Use a tight 300ms budget so Option+Space stays snappy even if osascript lags.
+  void (async () => {
+    const frontmost = await readMacFrontmostApp({ timeoutMs: 300 });
+    if (seq !== quickAskOpenSeq) {
+      return;
+    }
+    pendingQuickAskFrontmostApp = frontmost.appName ? frontmost : null;
+    showOrCreateQuickAskWindow();
+  })();
 }
 
 function openPairDialog(): void {
@@ -2548,8 +2585,80 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle("looper-shell:open-quick-ask", () => openQuickAskWindow());
   ipcMain.handle("looper-shell:close-quick-ask", () => {
+    quickAskOpenSeq += 1;
+    pendingQuickAskFrontmostApp = null;
     if (quickAskWindow && !quickAskWindow.isDestroyed()) quickAskWindow.hide();
   });
+  ipcMain.handle("looper-shell:snap-context", async (event) => {
+    if (!isTrustedShellSender(event.sender)) {
+      throw new Error("Unauthorized sender for looper-shell:snap-context");
+    }
+    return captureContextSnap({
+      readFrontmostApp: async () => {
+        if (pendingQuickAskFrontmostApp?.appName) {
+          return pendingQuickAskFrontmostApp;
+        }
+        if (IS_HEADLESS_MODE) {
+          return { appName: null, windowTitle: null };
+        }
+        const fresh = await readMacFrontmostApp();
+        if (fresh.appName) {
+          pendingQuickAskFrontmostApp = fresh;
+        }
+        return fresh;
+      },
+      readClipboardText: async () => {
+        try {
+          return await clipboard.readText();
+        } catch {
+          return null;
+        }
+      },
+      readClipboardImage: async () => {
+        try {
+          const items = await clipboard.read();
+          for (const item of items) {
+            const imageMime = item.types.find((t) => t.toLowerCase().startsWith("image/"));
+            if (!imageMime) continue;
+            const payload = await item.getType(imageMime);
+            if (payload && typeof (payload as Blob).arrayBuffer === "function") {
+              const buf = Buffer.from(await (payload as Blob).arrayBuffer());
+              const img = nativeImage.createFromBuffer(buf);
+              if (!img || img.isEmpty()) continue;
+              const size = img.getSize();
+              if (size.width > 0 && size.height > 0) {
+                const rawSubtype =
+                  imageMime.split("/")[1]?.split(";")[0]?.trim().toUpperCase() || "PNG";
+                const format = rawSubtype === "JPEG" ? "JPG" : rawSubtype;
+                return { width: size.width, height: size.height, format };
+              }
+            }
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      },
+    });
+  });
+  ipcMain.handle(
+    "looper-shell:format-context-snap",
+    (
+      event,
+      input: {
+        snap: ContextSnapPayload | null;
+        selection: ContextSnapSelection;
+        locale?: DesktopLocale;
+      },
+    ) => {
+      if (!isTrustedShellSender(event.sender)) {
+        throw new Error("Unauthorized sender for looper-shell:format-context-snap");
+      }
+      const locale =
+        input?.locale === "zh" || input?.locale === "en" ? input.locale : currentLocale;
+      return formatContextSnapBlock(input?.snap, input?.selection, locale);
+    },
+  );
   ipcMain.handle("shortcuts:get", (event) => {
     if (!isTrustedShellSender(event.sender)) {
       throw new Error("Unauthorized sender for shortcuts:get");

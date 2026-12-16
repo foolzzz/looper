@@ -212,3 +212,42 @@ describe("remote content in agent Markdown", () => {
     expect(html).not.toContain("<a");
   });
 });
+
+describe("inline artifact canvas pill in Markdown", () => {
+  const sampleHtmlFence = '```artifact id="demo-ui" title="Demo UI" type="html"\n<div>Hello</div>\n```';
+
+  it("renders zero artifact pill markup when onOpenArtifact is omitted", () => {
+    const html = renderToStaticMarkup(<Markdown>{sampleHtmlFence}</Markdown>);
+    expect(html).not.toContain("data-open-artifact");
+    expect(html).not.toContain("Open in Canvas");
+    expect(html).not.toContain("在画布中打开");
+  });
+
+  it("renders a compact Open in Canvas (vN) pill on recognized artifact code blocks when onOpenArtifact is provided", () => {
+    const html = renderToStaticMarkup(
+      <Markdown
+        onOpenArtifact={() => {}}
+        messageArtifacts={[
+          {
+            id: "demo-ui",
+            key: "demo-ui",
+            kind: "html",
+            title: "Demo UI",
+            version: 2,
+            content: "<div>Hello</div>",
+            language: "artifact",
+            sourceKind: "fence",
+            messageId: "m2",
+            blockIndex: 0,
+            suggestedFilename: "demo-ui.html",
+          },
+        ]}
+      >
+        {sampleHtmlFence}
+      </Markdown>,
+    );
+    expect(html).toContain('data-open-artifact="demo-ui"');
+    expect(html).toContain('data-open-artifact-version="2"');
+    expect(html).toContain("(v2)");
+  });
+});

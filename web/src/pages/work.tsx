@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Archive, ChevronRight, Columns2, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
+import { Archive, ChevronRight, Columns2, Layers, Maximize2, Minimize2, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Sparkles, Terminal, Trash2, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import type { MarkdownArtifactRef } from "@/components/markdown";
+import { WorkArtifactsCanvas } from "@/components/work-artifacts-canvas";
 import { ManagerWorkConversation, PlannerWorkConversation, TaskWorkConversation, type WorkPaneMessage } from "@/components/work-conversation";
+import type { ArtifactGroup } from "@/lib/artifacts";
 import { WorkAttention } from "@/components/work-attention";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
@@ -297,6 +300,11 @@ function WorkPageContent({
   const [splitOpen, setSplitOpen] = useState(false);
   const [splitTab, setSplitTab] = useState<WorkSplitInspectorTab>("files");
   const [diffFocusPath, setDiffFocusPath] = useState<string | null>(null);
+  const [taskArtifacts, setTaskArtifacts] = useState<ArtifactGroup[]>([]);
+  const [focusedTaskArtifact, setFocusedTaskArtifact] = useState<{ id: string; version?: number } | null>(null);
+  const [managerArtifacts, setManagerArtifacts] = useState<ArtifactGroup[]>([]);
+  const [managerArtifactsOpen, setManagerArtifactsOpen] = useState(false);
+  const [focusedManagerArtifact, setFocusedManagerArtifact] = useState<{ id: string; version?: number } | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [taskResumeCommand, setTaskResumeCommand] = useState<string | null>(null);
   const [forkingSession, setForkingSession] = useState(false);
@@ -423,8 +431,15 @@ function WorkPageContent({
     setSplitOpen(persisted.open);
     setSplitTab(persisted.tab);
     setDiffFocusPath(null);
+    setTaskArtifacts([]);
+    setFocusedTaskArtifact(null);
     setTerminalOpen(false);
   }, [taskId]);
+  useEffect(() => {
+    setManagerArtifacts([]);
+    setFocusedManagerArtifact(null);
+    setManagerArtifactsOpen(false);
+  }, [activeManagerId, activeManagerSessionId]);
   useEffect(() => {
     setDrawers(stack => {
       const next = stack.filter(item => (item === "list" ? !listInFlow : !threeColumns));
@@ -1004,15 +1019,55 @@ function WorkPageContent({
       setTaskCenterTab("conversation");
     }
     window.setTimeout(() => {
-      conversation.current?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"]')?.focus();
+      conversation.current
+        ?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"], textarea[aria-label="Message"]')
+        ?.focus();
     }, 0);
   }, [taskId, globalMode, conversations, splitOpen, taskCenterTab]);
+
+  const appendToManagerComposer = useCallback((snippet: string) => {
+    if (!snippet.trim()) return;
+    const key = workConversationKey({
+      kind: "manager",
+      managerId: activeManagerId,
+      sessionId: currentManagerSessionId || activeManagerSessionId || workStorage.managerSession(activeManagerId) || "",
+    });
+    const existing = conversations.read(key).draft;
+    const separator = existing.trim() ? (snippet.includes("\n") ? "\n\n" : " ") : "";
+    conversations.patch(key, { draft: `${existing.trimEnd()}${separator}${snippet}` });
+    window.setTimeout(() => {
+      conversationColumn.current
+        ?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"], textarea[aria-label="Message"]')
+        ?.focus();
+    }, 0);
+  }, [activeManagerId, activeManagerSessionId, currentManagerSessionId, conversations]);
+
+  const handleTaskArtifactsChange = useCallback((collection: { groups: ArtifactGroup[] }) => {
+    setTaskArtifacts(collection.groups);
+  }, []);
+
+  const handleManagerArtifactsChange = useCallback((collection: { groups: ArtifactGroup[] }) => {
+    setManagerArtifacts(collection.groups);
+  }, []);
+
+  const handleOpenTaskArtifact = useCallback((artifact: MarkdownArtifactRef) => {
+    setFocusedTaskArtifact({ id: artifact.id, version: artifact.version });
+    setSplitOpen(true);
+    setSplitTab("artifacts");
+    setTaskCenterTab("conversation");
+    if (taskId) writeWorkSplitState(taskId, { open: true, tab: "artifacts" });
+  }, [taskId]);
+
+  const handleOpenManagerArtifact = useCallback((artifact: MarkdownArtifactRef) => {
+    setFocusedManagerArtifact({ id: artifact.id, version: artifact.version });
+    setManagerArtifactsOpen(true);
+  }, []);
 
   const toggleSplitMode = useCallback(() => {
     setSplitOpen((prev) => {
       if (!prev) {
         let nextTab = splitTab;
-        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
+        if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
           nextTab = taskCenterTab;
           setSplitTab(nextTab);
         }
@@ -1294,6 +1349,21 @@ function WorkPageContent({
                   >
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
                   </button>
+                  {managerArtifacts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setManagerArtifactsOpen((prev) => !prev)}
+                      aria-label={managerArtifactsOpen ? tx("关闭画布产物", "Close Artifacts canvas") : tx("打开画布产物", "Open Artifacts canvas")}
+                      title={tx(`画布产物 (${managerArtifacts.length})`, `Artifacts (${managerArtifacts.length})`)}
+                      aria-pressed={managerArtifactsOpen}
+                      className={cn(ICON_BTN, "relative", managerArtifactsOpen && ICON_BTN_ACTIVE)}
+                    >
+                      <Layers className="h-4 w-4" aria-hidden="true" />
+                      <span className="absolute -right-0.5 -top-0.5 rounded-full bg-primary px-1 text-[9px] font-semibold leading-3 text-primary-foreground tabular-nums">
+                        {managerArtifacts.length}
+                      </span>
+                    </button>
+                  )}
                   {!isFull && (
                     <button
                       type="button"
@@ -1321,6 +1391,8 @@ function WorkPageContent({
                 onSessionChange={(nextSid) => openManagerSession(activeManagerId, nextSid)}
                 onMessageActivity={bumpSessions}
                 onForkFromMessage={handleForkManagerMessage}
+                onOpenArtifact={handleOpenManagerArtifact}
+                onArtifactsChange={handleManagerArtifactsChange}
               />
             </>
           ) : selection.kind === "project" ? (() => {
@@ -1636,6 +1708,20 @@ function WorkPageContent({
                       <button
                         type="button"
                         role="tab"
+                        aria-selected={splitOpen ? splitTab === "artifacts" : taskCenterTab === "artifacts"}
+                        onClick={() => selectCenterView("artifacts")}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "artifacts" : taskCenterTab === "artifacts") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+                      >
+                        <span>{tx("画布产物", "Artifacts")}</span>
+                        {taskArtifacts.length > 0 && (
+                          <span className="rounded-full bg-primary/15 px-1.5 py-0 text-[10px] font-semibold tabular-nums text-primary">
+                            {taskArtifacts.length}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
                         aria-selected={splitOpen ? splitTab === "preview" : taskCenterTab === "preview"}
                         onClick={() => selectCenterView("preview")}
                         className={`rounded-md px-2 py-0.5 text-xs font-medium transition-colors ${(splitOpen ? splitTab === "preview" : taskCenterTab === "preview") ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
@@ -1714,9 +1800,26 @@ function WorkPageContent({
                   ) : !globalMode ? (
                     <p role="status" className="p-4">{tx("正在检查对话可用性", "Checking conversation availability…")}</p>
                   ) : globalMode === "task" ? (
-                    <TaskWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} mentions={projectMentions} />
+                    <TaskWorkConversation
+                      key={taskId}
+                      taskId={taskId}
+                      detail={selected}
+                      task={selected}
+                      onGateChanged={onGateChanged}
+                      mentions={projectMentions}
+                      onOpenArtifact={handleOpenTaskArtifact}
+                      onArtifactsChange={handleTaskArtifactsChange}
+                    />
                   ) : (
-                    <PlannerWorkConversation key={taskId} taskId={taskId} detail={selected} task={selected} onGateChanged={onGateChanged} />
+                    <PlannerWorkConversation
+                      key={taskId}
+                      taskId={taskId}
+                      detail={selected}
+                      task={selected}
+                      onGateChanged={onGateChanged}
+                      onOpenArtifact={handleOpenTaskArtifact}
+                      onArtifactsChange={handleTaskArtifactsChange}
+                    />
                   );
 
                   const renderInspector = (tab: WorkSplitInspectorTab) => {
@@ -1732,6 +1835,19 @@ function WorkPageContent({
                     }
                     if (tab === "files") {
                       return <WorkFileExplorer taskId={taskId} onReferencePath={appendToTaskComposer} />;
+                    }
+                    if (tab === "artifacts") {
+                      return (
+                        <WorkArtifactsCanvas
+                          artifacts={taskArtifacts}
+                          selectedArtifactId={focusedTaskArtifact?.id}
+                          selectedVersion={focusedTaskArtifact?.version}
+                          onSelectArtifact={(id, version) => setFocusedTaskArtifact({ id, version })}
+                          onSendRevision={appendToTaskComposer}
+                          taskId={taskId}
+                          projectId={selected?.project_id ?? null}
+                        />
+                      );
                     }
                     if (tab === "git_pr") {
                       return (
@@ -1755,6 +1871,7 @@ function WorkPageContent({
                         taskId={taskId}
                         left={conversationPane}
                         activeTab={splitTab}
+                        tabBadges={{ artifacts: taskArtifacts.length }}
                         onTabChange={(next) => {
                           setSplitTab(next);
                           if (taskId) writeWorkSplitState(taskId, { tab: next });
@@ -1767,7 +1884,7 @@ function WorkPageContent({
                       />
                     );
                   }
-                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
+                  if (taskCenterTab === "diff" || taskCenterTab === "files" || taskCenterTab === "artifacts" || taskCenterTab === "preview" || taskCenterTab === "git_pr" || taskCenterTab === "room") {
                     return renderInspector(taskCenterTab);
                   }
                   return conversationPane;
@@ -1784,6 +1901,39 @@ function WorkPageContent({
             </>
           )}
         </div>
+        {selection.kind === "manager" && managerArtifactsOpen && !isFull && (
+          <aside
+            aria-label={tx("画布产物", "Artifacts canvas")}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border bg-background xl:border-l xl:border-t-0"
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-3 py-1.5">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Layers className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                <span>{tx("画布产物", "Artifacts")}</span>
+                {managerArtifacts.length > 0 && (
+                  <span className="rounded-full bg-primary/15 px-1.5 py-0 text-[10px] font-semibold tabular-nums text-primary">
+                    {managerArtifacts.length}
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                aria-label={tx("关闭画布产物", "Close Artifacts canvas")}
+                onClick={() => setManagerArtifactsOpen(false)}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <PanelRightClose className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            <WorkArtifactsCanvas
+              artifacts={managerArtifacts}
+              selectedArtifactId={focusedManagerArtifact?.id}
+              selectedVersion={focusedManagerArtifact?.version}
+              onSelectArtifact={(id, version) => setFocusedManagerArtifact({ id, version })}
+              onSendRevision={appendToManagerComposer}
+            />
+          </aside>
+        )}
         {showAttention && <WorkAttention hidden={isFull} />}
       </div>
       {threeColumns && selected && !rightCollapsed && !isFull && (

@@ -1,4 +1,11 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type {
+  ContextSnapLocale,
+  ContextSnapPayload,
+  ContextSnapSelection,
+} from "../core/context-snap";
+
+export type { ContextSnapLocale, ContextSnapPayload, ContextSnapSelection };
 
 export interface ShellGatePreview {
   taskId: string;
@@ -194,6 +201,14 @@ contextBridge.exposeInMainWorld("looperShell", {
     ipcRenderer.invoke("looper-shell:quick-ask-gate-reply", input),
   resizeQuickAsk: (height: number): Promise<void> =>
     ipcRenderer.invoke("looper-shell:quick-ask-resize", height),
+  captureContextSnap: (): Promise<ContextSnapPayload> =>
+    ipcRenderer.invoke("looper-shell:snap-context"),
+  formatContextSnap: (
+    snap: ContextSnapPayload,
+    selection: ContextSnapSelection,
+    locale?: ContextSnapLocale,
+  ): Promise<string> =>
+    ipcRenderer.invoke("looper-shell:format-context-snap", { snap, selection, locale }),
   getPathForFile: (file: File): string => {
     try {
       return webUtils.getPathForFile(file) || "";

@@ -476,6 +476,10 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Project file browser/editor and bidirectional CLI session relay: operator-only, no Manager tool.
         "projects.files_list", "projects.file_read", "projects.file_write",
         "session_import.get_session_link", "session_import.sync_session", "session_import.prepare_cli_handoff",
+        # Smart tiered routing, no-progress advisor and failure-to-eval flywheel: operator-only, no Manager tool.
+        "eval_flywheel.capture", "eval_flywheel.list", "eval_flywheel.run_smoke",
+        "no_progress.evaluate",
+        "smart_routing.get", "smart_routing.preview", "smart_routing.update",
         # Multi-Repo Workspace Groups (W14-B): operator-only companion repo config, atomic worktrees, status & cleanup; no Manager tool.
         "workspace_groups.get", "workspace_groups.set", "workspace_groups.provision_task_worktrees",
         "workspace_groups.aggregate_status", "workspace_groups.cleanup_task_worktrees"}
