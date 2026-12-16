@@ -245,10 +245,21 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [navigateSub, route.page]);
 
+  useEffect(() => {
+    const clampRootScroll = () => {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+    };
+    clampRootScroll();
+    window.addEventListener("scroll", clampRootScroll, { passive: true });
+    return () => window.removeEventListener("scroll", clampRootScroll);
+  }, [route.page, route.sub, route.query]);
+
   // Once the session ended nothing else renders: unmounting the pages stops every poller and stream.
   if (useSessionEnded()) {
     return (
-      <div className="flex h-dvh w-screen items-center justify-center bg-background p-4">
+      <div className="relative flex h-dvh w-screen items-center justify-center overflow-hidden overscroll-none bg-background p-4">
         <SessionEndedBanner />
       </div>
     );
@@ -257,7 +268,7 @@ function App() {
   return (
     <WaitingGatesProvider>
     <LedgerProvider>
-    <div className="flex h-dvh w-screen overflow-hidden bg-[var(--surface-bg)] lg:bg-[var(--surface-shell)]">
+    <div className="relative flex h-dvh w-screen overflow-hidden overscroll-none bg-[var(--surface-bg)] lg:bg-[var(--surface-shell)]">
       {!isPopout && (
         <Sidebar
           activePage={route.page}
@@ -301,7 +312,7 @@ function App() {
       <div className={cn("flex min-w-0 flex-1 flex-col", !hideChrome && "lg:py-1.5 lg:pr-1.5")}>
       <div
         className={cn(
-          "flex min-h-0 flex-1 flex-col overflow-hidden bg-background",
+          "relative flex min-h-0 flex-1 flex-col overflow-hidden bg-background",
           !hideChrome && "lg:rounded-xl lg:border lg:border-border lg:shadow-[0_1px_3px_rgba(0,0,0,0.08)]",
         )}
       >
@@ -334,12 +345,12 @@ function App() {
             }}
           />
         )}
-        <main className="min-h-0 flex-1 overflow-hidden">
+        <main className="relative min-h-0 flex-1 overflow-hidden">
           {route.page === "dashboard" && (
-            <div className="h-full overflow-y-auto p-6"><DashboardPage /></div>
+            <div className="relative h-full overflow-y-auto overscroll-contain p-6"><DashboardPage /></div>
           )}
           {route.page === "work" && (
-            <div className="h-full">
+            <div className="relative h-full overflow-hidden">
               <WorkPage
                 sub={route.sub}
                 onNavigate={(next, replace) => navigateSub("work", next, "", replace ?? false)}
@@ -350,7 +361,7 @@ function App() {
             </div>
           )}
           {route.page === "tasks" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <TasksPage
                 sub={route.sub}
                 query={route.query}
@@ -359,7 +370,7 @@ function App() {
             </div>
           )}
           {route.page === "projects" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <ProjectPage
                 key={route.sub.split("/")[0]}
                 sub={route.sub}
@@ -368,7 +379,7 @@ function App() {
             </div>
           )}
           {route.page === "schedules" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <SchedulesPage
                 sub={route.sub}
                 query={route.query}
@@ -377,33 +388,33 @@ function App() {
             </div>
           )}
           {route.page === "messages" && (
-            <div className="h-full overflow-y-auto p-6"><MessageStreamPage query={route.query} /></div>
+            <div className="relative h-full overflow-y-auto overscroll-contain p-6"><MessageStreamPage query={route.query} /></div>
           )}
           {route.page === "ledger" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <LedgerPage query={route.query} onQuery={(q, replace) => navigateSub("ledger", "", q, replace, route.query)} />
             </div>
           )}
           {route.page === "intents" && (
-            <div className="h-full overflow-y-auto"><IntentsPage /></div>
+            <div className="relative h-full overflow-y-auto overscroll-contain"><IntentsPage /></div>
           )}
           {route.page === "memory" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <MemoryPage sub={route.sub} onNavigate={(sub) => navigateSub("memory", sub)} />
             </div>
           )}
           {route.page === "gates" && (
-            <div className="h-full overflow-y-auto p-6">
+            <div className="relative h-full overflow-y-auto overscroll-contain p-6">
               <GatesPage query={route.query} onQuery={(q) => navigateSub("gates", "", q)} />
             </div>
           )}
           {route.page === "history" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <AgentHistoryPage sub={route.sub} query={route.query} />
             </div>
           )}
           {route.page === "settings" && (
-            <div className="h-full overflow-y-auto">
+            <div className="relative h-full overflow-y-auto overscroll-contain">
               <SettingsPage sub={route.sub} />
             </div>
           )}
