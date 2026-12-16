@@ -2,6 +2,9 @@ import { useCallback, useEffect, useId, useState } from "react";
 import {
   BellOff,
   BookMarked,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Eye,
   Filter,
   GitBranch,
@@ -11,6 +14,7 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  X,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DigitalEmployeeStudio } from "@/components/digital-employee-studio";
@@ -28,9 +32,12 @@ import {
   type ManagerRosterItem,
 } from "@/components/work-agent-sessions";
 import {
+  decideLearningProposal,
   listEntityWatches,
   listLearningProposals,
   listPlaybooks,
+  type LearningProposalRecord,
+  type LearningTargetKind,
 } from "@/lib/api-digital-employees";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
@@ -64,6 +71,235 @@ function formatEmployeeLabel(item: ManagerRosterItem, locale: "zh" | "en"): stri
     return "Digital Employee";
   }
   return normalized;
+}
+
+function targetKindBadgeLabel(kind: LearningTargetKind): string {
+  switch (kind) {
+    case "playbook":
+      return "Playbook";
+    case "knowledge_note":
+      return "Memory";
+    case "routing_rule":
+      return "Rule";
+    default:
+      return String(kind);
+  }
+}
+
+function diffLineClassName(line: string, isUnifiedDiff: boolean): string {
+  if (!isUnifiedDiff) {
+    return "text-foreground/90";
+  }
+  if (line.startsWith("@@")) {
+    return "bg-muted/80 font-semibold text-muted-foreground";
+  }
+  if (line.startsWith("+++") || line.startsWith("---")) {
+    return "text-muted-foreground";
+  }
+  if (line.startsWith("+")) {
+    return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
+  }
+  if (line.startsWith("-")) {
+    return "bg-destructive/15 text-destructive";
+  }
+  return "text-foreground/85";
+}
+
+function PendingLearningProposalsBanner({
+  proposals,
+  onDecided,
+}: {
+  proposals: LearningProposalRecord[];
+  onDecided: () => Promise<void> | void;
+}) {
+  const { tx } = useWorkLocale();
+  const [expanded, setExpanded] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  if (proposals.length === 0) return null;
+
+  const handleDecision = async (proposal: LearningProposalRecord, decision: "approve" | "reject") => {
+    setBusyId(proposal.proposal_id);
+    setError("");
+    setNotice("");
+    try {
+      const res = await decideLearningProposal({
+        proposal_id: proposal.proposal_id,
+        decision,
+      });
+      if (decision === "approve") {
+        if (res.applied_playbook) {
+          setNotice(
+            tx(
+              `已批准并生效职责手册「${res.applied_playbook.slug}」（v${res.applied_playbook.version}）。`,
+              `Approved & applied Playbook "${res.applied_playbook.slug}" (v${res.applied_playbook.version}).`,
+            ),
+          );
+        } else {
+          setNotice(
+            tx(
+              `已批准学习提案「${proposal.title}」。`,
+              `Approved learning proposal "${proposal.title}".`,
+            ),
+          );
+        }
+      } else {
+        setNotice(
+          tx(
+            `已驳回学习提案「${proposal.title}」。`,
+            `Rejected learning proposal "${proposal.title}".`,
+          ),
+        );
+      }
+      await onDecided();
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Card
+      data-learning-diff-banner=""
+      className="min-w-0 space-y-3 border-amber-500/40 bg-amber-500/5 p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          data-learning-diff-toggle=""
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+          className="inline-flex min-w-0 items-center gap-2 text-left text-sm font-semibold text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {expanded ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          )}
+          <Lightbulb className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <span>
+            {tx(
+              `待确认纠偏学习提案 (${proposals.length})`,
+              `Pending Learning Proposals (${proposals.length})`,
+            )}
+          </span>
+        </button>
+        <Badge variant="warning" className="tabular-nums">
+          {tx("需人工 Diff 审阅", "Diff Review Required")}
+        </Badge>
+      </div>
+
+      {error && (
+        <p role="alert" className="break-words text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {notice}
+        </p>
+      )}
+
+      {expanded && (
+        <ul className="space-y-3">
+          {proposals.map((proposal) => {
+            const hasDiff = Boolean(proposal.proposed_diff && proposal.proposed_diff.trim().length > 0);
+            const rawPreview = hasDiff ? proposal.proposed_diff : (proposal.proposed_content || "");
+            const lines = rawPreview ? rawPreview.replace(/\r\n/g, "\n").split("\n") : [];
+            const isBusy = busyId !== null;
+            return (
+              <li
+                key={proposal.proposal_id}
+                data-learning-proposal-card={proposal.proposal_id}
+                className="space-y-2 rounded-md border border-border bg-background p-3"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-medium text-foreground">{proposal.title}</span>
+                      <Badge variant="outline" data-proposal-target-badge="">
+                        {targetKindBadgeLabel(proposal.target_kind)}
+                      </Badge>
+                      {proposal.target_ref && (
+                        <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                          {proposal.target_ref}
+                        </code>
+                      )}
+                      {proposal.base_sha256 && (
+                        <code className="text-[11px] text-muted-foreground">
+                          base: {proposal.base_sha256.slice(0, 10)}
+                        </code>
+                      )}
+                    </div>
+                    {proposal.rationale && (
+                      <p className="text-xs text-muted-foreground">{proposal.rationale}</p>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-proposal-approve={proposal.proposal_id}
+                      disabled={isBusy}
+                      onClick={() => void handleDecision(proposal, "approve")}
+                    >
+                      {busyId === proposal.proposal_id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {tx("批准生效", "Approve & Apply")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-proposal-reject={proposal.proposal_id}
+                      disabled={isBusy}
+                      onClick={() => void handleDecision(proposal, "reject")}
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      {tx("驳回", "Reject")}
+                    </Button>
+                  </div>
+                </div>
+
+                {lines.length > 0 && (
+                  <pre
+                    data-proposal-diff-viewer={proposal.proposal_id}
+                    className="max-h-56 overflow-auto rounded-md border border-border/70 bg-muted/30 p-2 font-mono text-[11px] leading-relaxed"
+                  >
+                    {lines.map((line, index) => (
+                      <span
+                        key={index}
+                        data-diff-line-kind={
+                          !hasDiff
+                            ? "preview"
+                            : line.startsWith("@@")
+                              ? "hunk"
+                              : line.startsWith("+") && !line.startsWith("+++")
+                                ? "add"
+                                : line.startsWith("-") && !line.startsWith("---")
+                                  ? "del"
+                                  : "ctx"
+                        }
+                        className={cn("block whitespace-pre-wrap px-1", diffLineClassName(line, hasDiff))}
+                      >
+                        {line || " "}
+                      </span>
+                    ))}
+                  </pre>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
 }
 
 /** Inline Event Triage governance card wired to /api/v1/triage_settings/{get,update}. */
@@ -341,6 +577,8 @@ export function DigitalEmployeeHubPage({
     activeWatches: null,
     pendingProposals: null,
   });
+  const [pendingProposalsList, setPendingProposalsList] = useState<LearningProposalRecord[]>([]);
+  const [studioRefreshToken, setStudioRefreshToken] = useState(0);
   const [delivery, setDelivery] = useState<ProactiveDeliveryView | null>(null);
   const [triage, setTriage] = useState<TriageSettingsView | null>(null);
   const [triageLoading, setTriageLoading] = useState(true);
@@ -393,11 +631,14 @@ export function DigitalEmployeeHubPage({
       listLearningProposals(managerId, signal, { limit: 100 }),
     ]);
     if (signal?.aborted) return;
+    const pendingList = propsRes.status === "fulfilled"
+      ? propsRes.value.filter((p) => p.status === "pending")
+      : [];
+    setPendingProposalsList(pendingList);
     setCounts({
       activePlaybooks: pbsRes.status === "fulfilled" ? pbsRes.value.filter((pb) => pb.enabled).length : null,
       activeWatches: wtsRes.status === "fulfilled" ? wtsRes.value.filter((w) => w.state !== "resolved").length : null,
-      pendingProposals:
-        propsRes.status === "fulfilled" ? propsRes.value.filter((p) => p.status === "pending").length : null,
+      pendingProposals: propsRes.status === "fulfilled" ? pendingList.length : null,
     });
   }, []);
 
@@ -618,14 +859,24 @@ export function DigitalEmployeeHubPage({
           {/* Active L2 Tab Content */}
           <div role="tabpanel" className="min-w-0 space-y-5">
             {activeTab === "studio" && (
-              <DigitalEmployeeStudio
-                key={selectedId}
-                managerId={selectedId}
-                managerName={selectedName}
-                defaultOpen
-                collapsible={false}
-                onDataMutated={() => void loadEmployeeCounts(selectedId)}
-              />
+              <>
+                <PendingLearningProposalsBanner
+                  proposals={pendingProposalsList}
+                  onDecided={async () => {
+                    await loadEmployeeCounts(selectedId);
+                    setStudioRefreshToken((n) => n + 1);
+                  }}
+                />
+                <DigitalEmployeeStudio
+                  key={selectedId}
+                  managerId={selectedId}
+                  managerName={selectedName}
+                  defaultOpen
+                  collapsible={false}
+                  refreshToken={studioRefreshToken}
+                  onDataMutated={() => void loadEmployeeCounts(selectedId)}
+                />
+              </>
             )}
 
             {activeTab === "governance" && (

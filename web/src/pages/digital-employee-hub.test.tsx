@@ -12,16 +12,19 @@ vi.mock("@/components/digital-employee-studio", () => ({
     managerId,
     managerName,
     defaultOpen,
+    refreshToken = 0,
   }: {
     managerId: string;
     managerName: string;
     defaultOpen?: boolean;
+    refreshToken?: number;
   }) => (
     <div
       data-mock-studio=""
       data-manager-id={managerId}
       data-manager-name={managerName}
       data-default-open={String(Boolean(defaultOpen))}
+      data-refresh-token={String(refreshToken)}
     >
       Studio:{managerId}:{managerName}
     </div>
@@ -44,6 +47,7 @@ describe("DigitalEmployeeHubPage", () => {
   let triageState: { enabled: boolean; max_turns_per_day: number };
   let deliveryEnabled: boolean;
   let requireConfirmForTriage: boolean;
+  let proposalsByManager: Record<string, Array<Record<string, unknown>>>;
 
   async function settle() {
     for (let i = 0; i < 6; i += 1) {
@@ -59,6 +63,73 @@ describe("DigitalEmployeeHubPage", () => {
     triageState = { enabled: false, max_turns_per_day: 12 };
     deliveryEnabled = true;
     requireConfirmForTriage = false;
+    proposalsByManager = {
+      manager: [
+        {
+          proposal_id: "lp-1",
+          manager_id: "manager",
+          target_kind: "playbook",
+          target_ref: "pr-review",
+          title: "Add CI check before approving PR",
+          rationale: "Avoid approving PRs while checks are still queued",
+          base_sha256: "abcdef0123456789abcdef0123456789",
+          proposed_diff:
+            "--- playbook/pr-review\n+++ playbook/pr-review\n@@ -1,2 +1,2 @@\n-1. Approve quickly.\n+1. Wait for CI green before approval.",
+          proposed_content: "1. Wait for CI green before approval.",
+          status: "pending",
+          reviewer_note: "",
+          created_at: "2026-12-16T00:00:00Z",
+          updated_at: "2026-12-16T00:00:00Z",
+        },
+        {
+          proposal_id: "lp-2",
+          manager_id: "manager",
+          target_kind: "knowledge_note",
+          target_ref: "notes/deploy.md",
+          title: "Applied note",
+          rationale: "",
+          base_sha256: "",
+          proposed_diff: "",
+          proposed_content: "",
+          status: "applied",
+          reviewer_note: "",
+          created_at: "2026-12-16T00:00:00Z",
+          updated_at: "2026-12-16T00:00:00Z",
+        },
+      ],
+      "manager-ops": [
+        {
+          proposal_id: "lp-ops-1",
+          manager_id: "manager-ops",
+          target_kind: "knowledge_note",
+          target_ref: "notes/oncall.md",
+          title: "Capture latency spike runbook",
+          rationale: "Learned from operator feedback",
+          base_sha256: "1234567890abcdef",
+          proposed_diff: "",
+          proposed_content: "Check p99 latency and upstream queue depth.",
+          status: "pending",
+          reviewer_note: "",
+          created_at: "2026-12-16T00:00:00Z",
+          updated_at: "2026-12-16T00:00:00Z",
+        },
+        {
+          proposal_id: "lp-ops-2",
+          manager_id: "manager-ops",
+          target_kind: "routing_rule",
+          target_ref: "rule-alerts",
+          title: "Route nightly noise to digest",
+          rationale: "Reduce off-hours pages",
+          base_sha256: "fedcba0987654321",
+          proposed_diff: "@@ -1 +1 @@\n-page\n+digest",
+          proposed_content: "digest",
+          status: "pending",
+          reviewer_note: "",
+          created_at: "2026-12-16T00:00:00Z",
+          updated_at: "2026-12-16T00:00:00Z",
+        },
+      ],
+    };
 
     vi.stubGlobal(
       "fetch",
@@ -112,19 +183,36 @@ describe("DigitalEmployeeHubPage", () => {
           });
         }
         if (url === "/api/v1/learning_proposals/list") {
-          const isOps = body.manager_id === "manager-ops";
+          const mgr = String(body.manager_id || "manager");
           return Response.json({
             status: "ok",
             result: {
-              proposals: isOps
-                ? [
-                    { proposal_id: "lp-ops-1", status: "pending" },
-                    { proposal_id: "lp-ops-2", status: "pending" },
-                  ]
-                : [
-                    { proposal_id: "lp-1", status: "pending" },
-                    { proposal_id: "lp-2", status: "applied" },
-                  ],
+              proposals: proposalsByManager[mgr] ?? [],
+            },
+          });
+        }
+        if (url === "/api/v1/learning_proposals/decide") {
+          const pid = String(body.proposal_id || "");
+          const decision = String(body.decision || "");
+          let updated: Record<string, unknown> | null = null;
+          for (const list of Object.values(proposalsByManager)) {
+            for (const item of list) {
+              if (item.proposal_id === pid) {
+                item.status = decision === "approve" ? "applied" : "rejected";
+                updated = { ...item };
+              }
+            }
+          }
+          return Response.json({
+            status: "ok",
+            result: {
+              proposal: updated,
+              applied_playbook:
+                decision === "approve" && updated?.target_kind === "playbook"
+                  ? { playbook_id: "pb-1", slug: String(updated.target_ref), version: 2 }
+                  : null,
+              ready_for_vault_apply: decision === "approve" && updated?.target_kind === "knowledge_note",
+              verified_base_sha256: String(updated?.base_sha256 ?? ""),
             },
           });
         }
@@ -342,5 +430,305 @@ describe("DigitalEmployeeHubPage", () => {
       host.querySelector<HTMLButtonElement>('button[data-hub-tab="studio"]')!.click();
     });
     expect(onNavigate).toHaveBeenCalledWith("", "");
+  });
+
+  it("renders prominent Learning Proposal Diff Banner above Studio with syntax diff and 1-click Approve/Reject", async () => {
+    await act(async () => {
+      root.render(<DigitalEmployeeHubPage />);
+    });
+    await settle();
+
+    const banner = host.querySelector("[data-learning-diff-banner]")!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain("待确认纠偏学习提案 (1)");
+    expect(banner.textContent).toContain("Add CI check before approving PR");
+    expect(banner.querySelector("[data-proposal-target-badge]")?.textContent).toBe("Playbook");
+    expect(banner.textContent).toContain("Avoid approving PRs while checks are still queued");
+
+    // Syntax-colored unified diff lines
+    const diffViewer = banner.querySelector('[data-proposal-diff-viewer="lp-1"]')!;
+    expect(diffViewer.querySelector('[data-diff-line-kind="add"]')?.className).toContain("bg-emerald-500/15");
+    expect(diffViewer.querySelector('[data-diff-line-kind="del"]')?.className).toContain("bg-destructive/15");
+    expect(diffViewer.querySelector('[data-diff-line-kind="hunk"]')?.className).toContain("bg-muted/80");
+
+    // Collapsible toggle hides/restores proposal list
+    const toggleBtn = banner.querySelector<HTMLButtonElement>("[data-learning-diff-toggle]")!;
+    await act(async () => { toggleBtn.click(); });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector('[data-learning-proposal-card="lp-1"]')).toBeNull();
+    await act(async () => { toggleBtn.click(); });
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector('[data-learning-proposal-card="lp-1"]')).not.toBeNull();
+
+    // 1-click Approve & Apply calls decide endpoint, refreshes counts & increments Studio refreshToken
+    const approveBtn = host.querySelector<HTMLButtonElement>('button[data-proposal-approve="lp-1"]')!;
+    await act(async () => { approveBtn.click(); });
+    await settle();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/learning_proposals/decide"
+          && c.body.proposal_id === "lp-1"
+          && c.body.decision === "approve",
+      ),
+    ).toBe(true);
+    expect(host.querySelector("[data-learning-diff-banner]")).toBeNull();
+    expect(host.querySelector('[data-hub-stat="proposals"]')?.textContent).toContain("0");
+    expect(host.querySelector("[data-mock-studio]")?.getAttribute("data-refresh-token")).toBe("1");
+
+    // Switch to manager-ops (2 pending: Memory & Rule) and test 1-click Reject
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="选择数字员工"]')!;
+    await act(async () => {
+      select.value = "manager-ops";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await settle();
+
+    const opsBanner = host.querySelector("[data-learning-diff-banner]")!;
+    expect(opsBanner.textContent).toContain("待确认纠偏学习提案 (2)");
+    const badges = [...opsBanner.querySelectorAll("[data-proposal-target-badge]")].map((el) => el.textContent);
+    expect(badges).toEqual(["Memory", "Rule"]);
+    // Empty diff falls back to proposed_content preview
+    expect(opsBanner.querySelector('[data-proposal-diff-viewer="lp-ops-1"]')?.textContent).toContain(
+      "Check p99 latency and upstream queue depth.",
+    );
+
+    const rejectBtn = host.querySelector<HTMLButtonElement>('button[data-proposal-reject="lp-ops-2"]')!;
+    await act(async () => { rejectBtn.click(); });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/learning_proposals/decide"
+          && c.body.proposal_id === "lp-ops-2"
+          && c.body.decision === "reject",
+      ),
+    ).toBe(true);
+    expect(host.querySelector('[data-hub-stat="proposals"]')?.textContent).toContain("1");
+    expect(host.querySelector('[data-learning-proposal-card="lp-ops-2"]')).toBeNull();
+  });
+});
+
+describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drifted gate guard", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let calls: CallRecord[];
+  let verifyMode: "drift" | "ok";
+  let watchListFetches: number;
+
+  async function settle() {
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    calls = [];
+    verifyMode = "drift";
+    watchListFetches = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        calls.push({ url, body });
+
+        if (url === "/api/v1/digital_employees/playbooks_list") {
+          return Response.json({ status: "ok", result: { playbooks: [] } });
+        }
+        if (url === "/api/v1/digital_employees/triggers_list") {
+          return Response.json({ status: "ok", result: { triggers: [] } });
+        }
+        if (url === "/api/v1/digital_employees/trust_list") {
+          return Response.json({ status: "ok", result: { policies: [] } });
+        }
+        if (url === "/api/v1/digital_employees/role_templates_list") {
+          return Response.json({ status: "ok", result: { templates: [] } });
+        }
+        if (url === "/api/v1/digital_employees/watches_list") {
+          watchListFetches += 1;
+          return Response.json({
+            status: "ok",
+            result: {
+              watches: [
+                {
+                  watch_id: "ew-gate-1",
+                  manager_id: "manager-ops",
+                  entity_kind: "pull_request",
+                  entity_ref: "org/repo#99",
+                  state: "waiting_gate",
+                  last_fingerprint: watchListFetches >= 2 && verifyMode === "drift" ? "newsha999" : "oldsha111",
+                  attempt_count: 1,
+                  max_attempts: 3,
+                  human_takeover: false,
+                  bot_allowlist: ["github-actions[bot]"],
+                  metadata: {},
+                  updated_at: "2026-12-16T00:00:00Z",
+                  created_at: "2026-12-16T00:00:00Z",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "/api/v1/digital_employees/watches_poll") {
+          return Response.json({
+            status: "ok",
+            result: {
+              polled: 1,
+              changed: 1,
+              resolved: 0,
+              paused: 0,
+              skipped: 0,
+              errors: 0,
+              results: [],
+            },
+          });
+        }
+        if (url === "/api/v1/digital_employees/watches_verify_fingerprint") {
+          if (verifyMode === "drift") {
+            return new Response(
+              JSON.stringify({
+                status: "error",
+                error: {
+                  code: "fingerprint_drifted",
+                  message: "fingerprint drifted for watch 'ew-gate-1': expected 'oldsha111', current is 'newsha999'",
+                },
+              }),
+              { status: 409, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return Response.json({
+            status: "ok",
+            result: {
+              verified: true,
+              watch_id: "ew-gate-1",
+              fingerprint: String(body.expected_fingerprint),
+              state: "waiting_gate",
+              action_permitted: true,
+            },
+          });
+        }
+        if (url === "/api/v1/digital_employees/watches_transition") {
+          return Response.json({
+            status: "ok",
+            result: {
+              watch: {
+                watch_id: "ew-gate-1",
+                manager_id: "manager-ops",
+                entity_kind: "pull_request",
+                entity_ref: "org/repo#99",
+                state: "acting",
+                last_fingerprint: String(body.fingerprint || "oldsha111"),
+                attempt_count: 1,
+                max_attempts: 3,
+                human_takeover: false,
+                bot_allowlist: [],
+                metadata: {},
+                updated_at: "2026-12-16T00:00:00Z",
+                created_at: "2026-12-16T00:00:00Z",
+              },
+              circuit_breaker_tripped: false,
+            },
+          });
+        }
+        throw new Error(`Unexpected studio request: ${url}`);
+      }),
+    );
+
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    window.localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("supports Quick-Start presets, Poll Now, blocks approval on 409 fingerprint_drifted, and approves when verified", async () => {
+    const { DigitalEmployeeStudio: RealStudio } = await vi.importActual<
+      typeof import("@/components/digital-employee-studio")
+    >("@/components/digital-employee-studio");
+
+    await act(async () => {
+      root.render(
+        <RealStudio managerId="manager-ops" managerName="Ops Bot" defaultOpen collapsible={false} />,
+      );
+    });
+    await settle();
+
+    // Open Watches tab
+    const watchesTab = host.querySelector<HTMLButtonElement>('button[data-studio-tab="watches"]')!;
+    await act(async () => { watchesTab.click(); });
+    await settle();
+
+    // 1-Click Watch Presets populate sensible form defaults
+    const ghPresetBtn = host.querySelector<HTMLButtonElement>('button[data-watch-preset="github_pr"]')!;
+    await act(async () => { ghPresetBtn.click(); });
+    const kindInput = host.querySelector<HTMLInputElement>('input[id$="-w-kind"]')!;
+    const refInput = host.querySelector<HTMLInputElement>('input[id$="-w-ref"]')!;
+    const botsInput = host.querySelector<HTMLInputElement>('input[id$="-w-bots"]')!;
+    expect(kindInput.value).toBe("pull_request");
+    expect(refInput.value).toBe("owner/repo#1");
+    expect(botsInput.value).toContain("github-actions[bot]");
+
+    const cliPresetBtn = host.querySelector<HTMLButtonElement>('button[data-watch-preset="command_cli"]')!;
+    await act(async () => { cliPresetBtn.click(); });
+    expect(kindInput.value).toBe("command");
+    expect(refInput.value).toBe("cmd:health-check");
+
+    // Poll Now calls POST /api/v1/digital_employees/watches_poll and displays feedback
+    const pollBtn = host.querySelector<HTMLButtonElement>("button[data-watch-poll-now]")!;
+    await act(async () => { pollBtn.click(); });
+    await settle();
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/digital_employees/watches_poll"
+          && c.body.manager_id === "manager-ops"
+          && c.body.force === true,
+      ),
+    ).toBe(true);
+    expect(host.textContent).toContain("巡检完成：共检查 1 项");
+
+    // 409 fingerprint_drifted blocks transitionEntityWatch, displays drift warning, and reloads watches
+    const fetchesBeforeDrift = watchListFetches;
+    const verifyApproveBtn = host.querySelector<HTMLButtonElement>('button[data-watch-verify-approve="ew-gate-1"]')!;
+    expect(verifyApproveBtn).not.toBeNull();
+    await act(async () => { verifyApproveBtn.click(); });
+    await settle();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/digital_employees/watches_verify_fingerprint"
+          && c.body.watch_id === "ew-gate-1",
+      ),
+    ).toBe(true);
+    expect(calls.some((c) => c.url === "/api/v1/digital_employees/watches_transition")).toBe(false);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("上游指纹已漂移，旧审批卡已失效，请重新评审");
+    expect(watchListFetches).toBeGreaterThan(fetchesBeforeDrift);
+
+    // When fingerprint matches, verify succeeds and transitions watch to acting
+    verifyMode = "ok";
+    const approveBtnAfterReload = host.querySelector<HTMLButtonElement>('button[data-watch-verify-approve="ew-gate-1"]')!;
+    await act(async () => { approveBtnAfterReload.click(); });
+    await settle();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.url === "/api/v1/digital_employees/watches_transition"
+          && c.body.watch_id === "ew-gate-1"
+          && c.body.target_state === "acting",
+      ),
+    ).toBe(true);
   });
 });
