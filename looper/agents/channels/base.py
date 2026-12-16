@@ -211,6 +211,7 @@ class DeliveryReceipt:
     failure: DeliveryFailure | None = None  # when not ``success``: why, if not SEND_FAILED
     outcome: PostOutcome | None = None
     pending: bool = False
+    attempted: bool = True
 
     @classmethod
     def uncertain(cls, channel: str, *, error: str | None = None, external_id: str | None = None) -> DeliveryReceipt:
@@ -326,8 +327,9 @@ class ChannelAdapter(ABC):
     def record_envelope_delivery(self, envelope: MessageEnvelope, receipt: DeliveryReceipt) -> None:
         from .status_line import StatusKind, status_kind
 
-        # Phase updates and empty replies can succeed without sending anything. They cannot prove recovery.
-        if receipt.failure is DeliveryFailure.NO_CHAT:
+        # Phase updates, pending outbox receipts, and short-circuited replays of already-recorded failures
+        # never attempted a live channel send and must not count as a fresh delivery outcome.
+        if receipt.pending or not receipt.attempted or receipt.failure is DeliveryFailure.NO_CHAT:
             return
         if envelope.message_type is MessageType.STATUS_UPDATE:
             if status_kind(envelope.payload) is not StatusKind.PROGRESS:

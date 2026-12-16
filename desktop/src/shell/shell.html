@@ -37,6 +37,7 @@
         padding: 0;
         height: 36px;
         overflow: hidden;
+        overscroll-behavior: none;
         background: var(--bg);
         color: var(--fg);
         font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
@@ -113,6 +114,47 @@
         font-size: 10px;
         font-family: "SF Mono", ui-monospace, monospace;
       }
+      .kbd.conflict {
+        color: var(--warn);
+      }
+      .split-group {
+        display: inline-flex;
+        align-items: center;
+        border-radius: 7px;
+        background: var(--btn-bg);
+        border: 1px solid transparent;
+        transition: border-color 140ms ease;
+      }
+      .split-group:hover {
+        border-color: var(--border);
+      }
+      .split-group button {
+        background: transparent;
+        border: none;
+        border-radius: 0;
+      }
+      .split-group .split-main {
+        border-top-left-radius: 6px;
+        border-bottom-left-radius: 6px;
+        padding: 0 7px 0 9px;
+      }
+      .split-group .split-trigger {
+        border-top-right-radius: 6px;
+        border-bottom-right-radius: 6px;
+        border-left: 1px solid var(--border);
+        padding: 0 6px;
+        color: var(--muted);
+        font-size: 10px;
+      }
+      .split-group .split-trigger:hover {
+        color: var(--fg);
+      }
+      .split-group .split-trigger.disabled-hint {
+        opacity: 0.65;
+      }
+      .split-group .split-trigger.conflict-hint {
+        color: var(--warn);
+      }
       .title-text {
         max-width: 190px;
         overflow: hidden;
@@ -133,9 +175,13 @@
         <span id="pill-quota" class="pill" style="display:none"></span>
       </div>
       <div class="group">
-        <button id="btn-quick-ask" title="Quick Ask Manager (Option+Space)">
-          Quick Ask <span class="kbd">⌥Space</span>
-        </button>
+        <div id="quick-ask-group" class="split-group">
+          <button id="btn-quick-ask" class="split-main" title="Quick Ask Manager (Option+Space)">
+            <span id="quick-ask-label">Quick Ask</span>
+            <span id="quick-ask-kbd" class="kbd">⌥Space</span>
+          </button>
+          <button id="btn-quick-ask-shortcut" class="split-trigger" title="Customize Global Shortcut" aria-label="Customize Global Shortcut">▾</button>
+        </div>
         <button id="btn-pair" title="Add or Pair Remote Looper Server">+ Server</button>
         <button id="btn-reload" title="Reload Workbench">↻</button>
         <button id="btn-service" title="Service & Diagnostics">⋯</button>
@@ -149,27 +195,97 @@
       const attentionEl = document.getElementById("pill-attention");
       const quotaEl = document.getElementById("pill-quota");
       const btnServer = document.getElementById("btn-server");
+      const quickAskGroup = document.getElementById("quick-ask-group");
       const btnQuickAsk = document.getElementById("btn-quick-ask");
+      const quickAskLabelEl = document.getElementById("quick-ask-label");
+      const quickAskKbdEl = document.getElementById("quick-ask-kbd");
+      const btnQuickAskShortcut = document.getElementById("btn-quick-ask-shortcut");
       const btnPair = document.getElementById("btn-pair");
       const btnReload = document.getElementById("btn-reload");
       const btnService = document.getElementById("btn-service");
+
+      let currentIsZh = false;
+      let latestShortcuts = null;
 
       function localizeServerName(rawName, isZh) {
         if (isZh && rawName === "Local Looper") return "本地服务";
         return rawName;
       }
 
+      function renderShortcuts() {
+        const isZh = currentIsZh;
+        quickAskLabelEl.textContent = isZh ? "快速提问" : "Quick Ask";
+
+        const s = latestShortcuts;
+        if (!s) {
+          quickAskKbdEl.style.display = "inline";
+          quickAskKbdEl.className = "kbd";
+          quickAskKbdEl.textContent = "⌥Space";
+          btnQuickAsk.title = isZh ? "快速提问管家 (Option+Space)" : "Quick Ask Manager (Option+Space)";
+          btnQuickAskShortcut.className = "split-trigger";
+          btnQuickAskShortcut.title = isZh ? "自定义全局快捷键" : "Customize Global Shortcut";
+          return;
+        }
+
+        if (!s.enabled || !s.displayLabel) {
+          quickAskKbdEl.style.display = "none";
+          quickAskKbdEl.textContent = "";
+          quickAskKbdEl.className = "kbd";
+          btnQuickAsk.title = isZh
+            ? "快速提问管家（全局快捷键已禁用，右键或点击右侧配置）"
+            : "Quick Ask Manager (Global shortcut disabled — right-click or use chevron to configure)";
+          btnQuickAskShortcut.className = "split-trigger disabled-hint";
+          btnQuickAskShortcut.title = isZh
+            ? "全局快捷键已禁用 · 点击配置"
+            : "Global shortcut disabled · Click to configure";
+          return;
+        }
+
+        quickAskKbdEl.style.display = "inline";
+        const label = s.readableLabel || s.displayLabel;
+        if (!s.registered && s.startupConflict) {
+          quickAskKbdEl.className = "kbd conflict";
+          quickAskKbdEl.textContent = `! ${s.displayLabel}`;
+          btnQuickAsk.title = isZh
+            ? `快速提问管家（快捷键 ${label} 与其他应用冲突，点击右侧修改）`
+            : `Quick Ask Manager (Shortcut ${label} conflicts with another app — click chevron to change)`;
+          btnQuickAskShortcut.className = "split-trigger conflict-hint";
+          btnQuickAskShortcut.title = isZh
+            ? `快捷键 ${label} 冲突 · 点击修改`
+            : `Shortcut ${label} conflict · Click to change`;
+          return;
+        }
+
+        quickAskKbdEl.className = "kbd";
+        quickAskKbdEl.textContent = s.displayLabel;
+        btnQuickAsk.title = isZh
+          ? `快速提问管家 (${label})`
+          : `Quick Ask Manager (${label})`;
+        btnQuickAskShortcut.className = "split-trigger";
+        btnQuickAskShortcut.title = isZh
+          ? `自定义全局快捷键（当前：${label}）`
+          : `Customize Global Shortcut (Current: ${label})`;
+      }
+
+      function openShortcutsFromGroup() {
+        const rect = quickAskGroup.getBoundingClientRect();
+        api.openShortcutsPopover({ x: Math.round(rect.right), y: Math.round(rect.bottom + 6) });
+      }
+
       function render(state) {
         if (!state) return;
         const isZh = state.locale === "zh";
+        currentIsZh = isZh;
+        if (state.shortcuts) {
+          latestShortcuts = state.shortcuts;
+        }
         document.documentElement.lang = isZh ? "zh-CN" : "en";
         if (state.resolvedTheme === "light" || state.resolvedTheme === "dark") {
           document.documentElement.dataset.theme = state.resolvedTheme;
         }
 
         btnServer.title = isZh ? "切换 Looper 服务器" : "Switch Looper server";
-        btnQuickAsk.title = isZh ? "快速提问管家 (Option+Space)" : "Quick Ask Manager (Option+Space)";
-        btnQuickAsk.innerHTML = `${isZh ? "快速提问" : "Quick Ask"} <span class="kbd">⌥Space</span>`;
+        renderShortcuts();
         btnPair.textContent = isZh ? "+ 服务器" : "+ Server";
         btnPair.title = isZh ? "添加或配对远程 Looper 服务器" : "Add or Pair Remote Looper Server";
         btnReload.title = isZh ? "重新加载工作台" : "Reload Workbench";
@@ -228,10 +344,25 @@
       });
       btnPair.addEventListener("click", () => api.openPairDialog());
       btnQuickAsk.addEventListener("click", () => api.openQuickAsk());
+      btnQuickAsk.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        openShortcutsFromGroup();
+      });
+      btnQuickAskShortcut.addEventListener("click", () => openShortcutsFromGroup());
       btnReload.addEventListener("click", () => api.reloadWorkspace());
 
       api.getState().then(render).catch(() => {});
+      api.getShortcuts().then((s) => {
+        if (s) {
+          latestShortcuts = s;
+          renderShortcuts();
+        }
+      }).catch(() => {});
       api.onStateChanged(render);
+      api.onShortcutsChanged((s) => {
+        latestShortcuts = s;
+        renderShortcuts();
+      });
     </script>
   </body>
 </html>

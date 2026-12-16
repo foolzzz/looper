@@ -75,8 +75,17 @@
   --radius-lg: 0.875rem;
 }
 
+html,
 body {
   margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+body {
   background: var(--surface-shell);
   color: var(--color-foreground);
   font-family: var(--font-sans);
@@ -88,8 +97,13 @@ body {
 }
 
 #root {
-  min-height: 100vh;
-  min-height: 100dvh;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
   display: flex;
 }
 

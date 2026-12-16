@@ -1,4 +1,4 @@
-import { ArrowUp, FileText, Plus, Square, X } from "lucide-react";
+import { ArrowUp, FileText, Loader2, Pencil, Plus, Square, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import {
   ComposerAutocomplete,
@@ -42,7 +42,7 @@ function readFileAsBase64(file: File): Promise<string> {
 
 export interface ComposerCopy {
   idle: string; replying: string; stoppable: string; full: string;
-  queued: string; edit: string; remove: string; message: string;
+  queued: string; edit: string; recallItem?: string; remove: string; message: string;
   stop: string; stopReason: string; queue: string; queueButton: string; send: string;
   replyingSteer?: (shortcut: string) => string;
   stoppableSteer?: (shortcut: string) => string;
@@ -79,6 +79,10 @@ export interface ChatComposerProps {
   copy?: ComposerCopy;
   /** Enable image clipboard paste, drag-and-drop and file picker attachments (Manager chats). */
   attachmentsEnabled?: boolean;
+  /** Optional external upload handler for task workspace attachments (file picker, paste, drag-and-drop). */
+  onUploadFiles?: (files: File[]) => void | Promise<void>;
+  /** Whether an external attachment upload is currently in progress. */
+  uploadBusy?: boolean;
   /** Opt-in Web Speech dictation button next to the composer input. Defaults to false. */
   voiceDictationEnabled?: boolean;
   /** Enable `/` slash commands and `@` mentions autocomplete popover. */
@@ -101,7 +105,8 @@ const REPLYING_STOPPABLE_PLACEHOLDER = "Replying… Enter queues, Esc stops";
 const FULL_NOTICE = "Queue is full";
 const EN_DEFAULT_COPY: ComposerCopy = {
   idle: IDLE_PLACEHOLDER, replying: REPLYING_PLACEHOLDER, stoppable: REPLYING_STOPPABLE_PLACEHOLDER,
-  full: FULL_NOTICE, queued: "Queued · sent when the reply ends", edit: "Edit", remove: "Remove queued message",
+  full: FULL_NOTICE, queued: "Queued · sent when the reply ends", edit: "Edit",
+  recallItem: "Recall queued message to edit", remove: "Remove queued message",
   message: "Message", stop: "Stop the reply (Esc)", stopReason: "Stop the reply", queue: "Queue message", queueButton: "Queue", send: "Send",
   replyingSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now`,
   stoppableSteer: (shortcut) => `Replying… Enter queues · ${shortcut} merges now, Esc stops`,
@@ -117,6 +122,7 @@ const ZH_DEFAULT_COPY: ComposerCopy = {
   full: "队列已满",
   queued: "已排队 · 回复结束后发送",
   edit: "编辑",
+  recallItem: "撤回此条到输入框编辑",
   remove: "移除排队消息",
   message: "消息",
   stop: "停止回复（Esc）",
@@ -136,9 +142,10 @@ export function ChatComposer(props: ChatComposerProps) {
   const {
     draft, onDraft, staged, onStaged, history, replying, canStop, stopRefusal,
     canSteer, onSteer, onSteerUnavailable, steerFallback = false, onSend, onStop, notice, disabled, controls,
-    attachmentsEnabled = false, voiceDictationEnabled = false, autocompleteMode, mentions = [], footerLeft,
+    attachmentsEnabled = false, onUploadFiles, uploadBusy = false, voiceDictationEnabled = false, autocompleteMode, mentions = [], footerLeft,
     sessionKey, providerId, runtimeType,
   } = props;
+  const canPickFiles = attachmentsEnabled || Boolean(onUploadFiles);
   const { locale: workLocale, explicitLocale } = useWorkLocale();
   const copyLocale = explicitLocale ?? (props.copy ? workLocale : "en");
   const defaultCopy = copyLocale === "zh" ? ZH_DEFAULT_COPY : EN_DEFAULT_COPY;
@@ -181,9 +188,13 @@ export function ChatComposer(props: ChatComposerProps) {
   }, [draft]);
 
   const addFiles = async (fileList: FileList | File[]) => {
-    if (!attachmentsEnabled || disabled) return;
+    if (!canPickFiles || disabled) return;
     const files = [...fileList];
     if (files.length === 0) return;
+    if (onUploadFiles) {
+      await onUploadFiles(files);
+      return;
+    }
     setAttachmentNotice("");
     const currentBytes = attachments.reduce((sum, item) => sum + item.size, 0);
     let runningBytes = currentBytes;
@@ -219,7 +230,7 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (!attachmentsEnabled || disabled) return;
+    if (!canPickFiles || disabled) return;
     const items = [...(e.clipboardData?.items ?? [])];
     const files = items
       .filter((item) => item.kind === "file")
@@ -241,7 +252,7 @@ export function ChatComposer(props: ChatComposerProps) {
       onDraft(next);
       return;
     }
-    if (!attachmentsEnabled) return;
+    if (!canPickFiles) return;
     const files = [...(e.dataTransfer?.files ?? [])];
     if (files.length > 0) {
       e.preventDefault();
@@ -285,6 +296,18 @@ export function ChatComposer(props: ChatComposerProps) {
     browsingRef.current = null;
     onDraft(next);
     caretAtEnd.current = true;
+    inputRef.current?.focus();
+  };
+
+  const recallQueuedItem = (index: number) => {
+    const item = staged[index];
+    if (item === undefined) return;
+    const nextStaged = staged.filter((_, j) => j !== index);
+    onStaged(nextStaged);
+    browsingRef.current = null;
+    onDraft(pullBack([item], draft));
+    caretAtEnd.current = true;
+    inputRef.current?.focus();
   };
 
   const hasSteer = !!onSteer;
@@ -463,18 +486,32 @@ export function ChatComposer(props: ChatComposerProps) {
           </div>
           <ul className="flex max-h-[30vh] flex-col gap-1 overflow-y-auto">
             {staged.map((item, i) => (
-              <li key={i} className="flex items-start gap-2">
+              <li key={i} data-queued-item={i} className="flex items-start gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-muted/50">
                 <span className="line-clamp-3 min-w-0 flex-1 whitespace-pre-wrap break-words text-sm">{item}</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-11 w-11 shrink-0"
-                  aria-label={copy.remove}
-                  onClick={() => onStaged(staged.filter((_, j) => j !== i))}
-                >
-                  <X className="h-4 w-4" aria-hidden="true" />
-                </Button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    data-recall-queued-item={i}
+                    className="h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0"
+                    aria-label={copy.recallItem ?? defaultCopy.recallItem}
+                    title={copy.recallItem ?? defaultCopy.recallItem}
+                    onClick={() => recallQueuedItem(i)}
+                  >
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-11 w-11 shrink-0"
+                    aria-label={copy.remove}
+                    onClick={() => onStaged(staged.filter((_, j) => j !== i))}
+                  >
+                    <X className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                </div>
               </li>
             ))}
           </ul>
@@ -527,7 +564,7 @@ export function ChatComposer(props: ChatComposerProps) {
         onDragOver={(e) => {
           if (disabled) return;
           const hasPath = e.dataTransfer?.types?.includes("application/x-looper-file-path");
-          if (!attachmentsEnabled && !hasPath) return;
+          if (!canPickFiles && !hasPath) return;
           e.preventDefault();
           if (!dragging) setDragging(true);
         }}
@@ -557,7 +594,7 @@ export function ChatComposer(props: ChatComposerProps) {
         />
         <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pb-2 pt-1">
           <div className="flex min-w-0 items-center gap-1.5">
-            {attachmentsEnabled && (
+            {canPickFiles && (
               <>
                 <input
                   ref={fileInputRef}
@@ -571,13 +608,17 @@ export function ChatComposer(props: ChatComposerProps) {
                 />
                 <button
                   type="button"
-                  disabled={disabled || replying}
+                  disabled={disabled || uploadBusy || (attachmentsEnabled && replying)}
                   aria-label={ctx("添加附件", "Add attachment")}
                   title={ctx("添加图片或文件（也支持 ⌘V 粘贴截图或拖放）", "Add images or files (also supports paste or drag-and-drop)")}
                   onClick={() => fileInputRef.current?.click()}
                   className="flex h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
                 >
-                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  {uploadBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                  )}
                 </button>
               </>
             )}

@@ -53,6 +53,45 @@ export interface QuickAskSendInput {
   openMainAfter?: boolean;
 }
 
+export interface ShellShortcutPreset {
+  id: string;
+  accelerator: string;
+  labelZh: string;
+  labelEn: string;
+  displayLabel: string;
+  readableLabel: string;
+}
+
+export interface ShellShortcutsState {
+  quickAskAccelerator: string | null;
+  enabled: boolean;
+  registeredAccelerator: string | null;
+  registered: boolean;
+  startupConflict: boolean;
+  displayLabel: string;
+  readableLabel: string;
+  defaultDisplayLabel: string;
+  workbenchAccelerator: string | null;
+  presets: ShellShortcutPreset[];
+  platform: string;
+}
+
+export interface ShellShortcutSetInput {
+  accelerator?: string | null;
+  enabled?: boolean;
+}
+
+export interface ShellShortcutUpdateResult {
+  ok: boolean;
+  conflict?: boolean;
+  invalid?: boolean;
+  rolledBack?: boolean;
+  error?: string;
+  errorZh?: string;
+  errorEn?: string;
+  state: ShellShortcutsState;
+}
+
 export interface ShellStatePayload {
   resolvedTheme: "dark" | "light";
   themePreference: "dark" | "light" | "system";
@@ -89,6 +128,7 @@ export interface ShellStatePayload {
   needsYouCount: number;
   waitingUserGates: ShellGatePreview[];
   waitingUserGatesTotal: number;
+  shortcuts?: ShellShortcutsState;
 }
 
 contextBridge.exposeInMainWorld("looperShell", {
@@ -163,6 +203,20 @@ contextBridge.exposeInMainWorld("looperShell", {
   },
   closeQuickAsk: (): Promise<void> => ipcRenderer.invoke("looper-shell:close-quick-ask"),
   closePairDialog: (): Promise<void> => ipcRenderer.invoke("looper-shell:close-pair-dialog"),
+  getShortcuts: (): Promise<ShellShortcutsState> => ipcRenderer.invoke("shortcuts:get"),
+  setShortcuts: (input: ShellShortcutSetInput): Promise<ShellShortcutUpdateResult> =>
+    ipcRenderer.invoke("shortcuts:set", input),
+  resetShortcuts: (): Promise<ShellShortcutUpdateResult> => ipcRenderer.invoke("shortcuts:reset"),
+  openShortcutsPopover: (anchor?: { x: number; y: number }): Promise<void> =>
+    ipcRenderer.invoke("shortcuts:open-popover", anchor),
+  closeShortcutsPopover: (): Promise<void> => ipcRenderer.invoke("shortcuts:close-popover"),
+  onShortcutsChanged: (callback: (payload: ShellShortcutsState) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: ShellShortcutsState) => {
+      callback(payload);
+    };
+    ipcRenderer.on("shortcuts:changed", listener);
+    return () => ipcRenderer.removeListener("shortcuts:changed", listener);
+  },
   onStateChanged: (callback: (payload: ShellStatePayload) => void): (() => void) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: ShellStatePayload) => {
       callback(payload);

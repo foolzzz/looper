@@ -302,7 +302,7 @@ export function WorkList({
           </button>
         </div>
       )}
-      <div ref={scroller} aria-label={tx("工作台任务", "Work tasks")} onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+      <div ref={scroller} aria-label={tx("工作台任务", "Work tasks")} onScroll={saveScroll} className="relative min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
         <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("前台协同", "Collaboration")}</div>
         <WorkAgentSessions
           selection={selection}

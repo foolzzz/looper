@@ -532,4 +532,80 @@ describe("WorkStatusBar", () => {
       act(() => popoutRoot.unmount());
     }
   });
+
+  it("renders a subtle account rotation pill in the status bar with hover detail and rotated badge in popover", async () => {
+    const accounts: ProviderPoolAccount[] = [
+      makeAccount({
+        account_id: "agy-primary",
+        runtime_type: "agy",
+        label: "AGY Main",
+        priority: 10,
+        cooldowns: [
+          {
+            quota_group: "gemini",
+            reason: "rate_limited",
+            cooldown_until: "2026-10-16T02:00:00Z",
+            until_known: true,
+            backoff_step: 1,
+          },
+        ],
+      }),
+      makeAccount({
+        account_id: "agy-backup",
+        runtime_type: "agy",
+        label: "AGY Backup",
+        priority: 20,
+        last_used_at: "2026-10-16T01:30:00Z",
+        windows: [
+          {
+            window_name: "agy_5h",
+            quota_group: "gemini",
+            status: "allowed",
+            utilization: 0.15,
+            resets_at: null,
+            window_minutes: 300,
+            source: "api",
+            observed_at: null,
+          },
+        ],
+      }),
+    ];
+    apiMocks.fetchProviderPoolAccounts.mockResolvedValue(accounts);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <WaitingGatesProvider>
+            <WorkStatusBar />
+          </WaitingGatesProvider>,
+        );
+      });
+      await flushMicrotasks();
+
+      const rotationPill = host.querySelector<HTMLButtonElement>('[data-account-rotation-pill="agy"]')!;
+      expect(rotationPill).not.toBeNull();
+      expect(rotationPill.dataset.rotationMode).toBe("rotated");
+      expect(rotationPill.textContent).toContain("AGY Backup");
+      expect(rotationPill.getAttribute("title")).toContain("AGY Main");
+      expect(rotationPill.getAttribute("title")).toContain("AGY Backup");
+
+      // Clicking the subtle rotation pill opens the existing quota popover showing rotated active badge.
+      await act(async () => rotationPill.click());
+      const dialog = host.querySelector<HTMLElement>('[data-quota-popover="agy"]')!;
+      expect(dialog).not.toBeNull();
+      expect(dialog.textContent).toContain("已轮转使用");
+
+      // Switching to EN updates tooltip and popover badge.
+      const toggleBtn = host.querySelector<HTMLButtonElement>('[data-status-locale-toggle]')!;
+      await act(async () => toggleBtn.click());
+      expect(rotationPill.getAttribute("title")).toContain("AGY Pool auto-rotated");
+      expect(dialog.textContent).toContain("Rotated active");
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
 });

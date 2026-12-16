@@ -156,7 +156,8 @@ class DirectAnswer:
         return receipt
 
     async def fail(self, error_class: ErrorClass, error: str) -> DeliveryReceipt:
-        if not self.state.get("alert_recorded"):
+        first_failure = not bool(self.state.get("alert_recorded"))
+        if first_failure:
             logger.warning("%s answer delivery failed (%s): %s", self.channel_id, error_class, error)
             await self.save(in_flight=False, terminal=error_class, error=error, alert=True)
             try:
@@ -168,7 +169,8 @@ class DirectAnswer:
             await self.save(alert_recorded=True)
         return DeliveryReceipt(self.channel, False, error=error,
                                outcome=PostOutcome.UNKNOWN if error_class == ErrorClass.UNKNOWN
-                               else PostOutcome.REJECTED)
+                               else PostOutcome.REJECTED,
+                               attempted=first_failure)
 
 
 async def outbox_answer(bus: MessageBus, envelope: MessageEnvelope, channel: str,
@@ -176,7 +178,13 @@ async def outbox_answer(bus: MessageBus, envelope: MessageEnvelope, channel: str
     """Keep the terminal receipt after the outbox row ages out."""
     state = envelope.metadata.get("answer_delivery", {})
     if (failure := state.get("outbox_failure")) is not None:
-        return DeliveryReceipt(channel, False, error=failure["error"], outcome=PostOutcome(failure["outcome"]))
+        return DeliveryReceipt(
+            channel,
+            False,
+            error=failure["error"],
+            outcome=PostOutcome(failure["outcome"]),
+            attempted=False,
+        )
     receipt = await send()
     if not receipt.success and not receipt.pending:
         await bus.checkpoint_answer(envelope, {**state, "outbox_failure": {

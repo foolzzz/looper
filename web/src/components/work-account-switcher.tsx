@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Camera,
   Check,
   CheckCircle2,
@@ -23,6 +24,7 @@ import {
   type PoolOAuthJobState,
   type ProviderPoolAccount,
 } from "@/lib/api";
+import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
 
@@ -87,6 +89,154 @@ function poolSummaryHealth(accounts: ProviderPoolAccount[], active: ProviderPool
   return "critical";
 }
 
+export type PoolRotationMode = "pinned" | "rotated" | "pooled" | "none";
+export type PoolRotationReason = "cooldown" | "unavailable" | "recent_activity" | null;
+
+export interface PoolRotationState {
+  mode: PoolRotationMode;
+  primaryAccount: ProviderPoolAccount | null;
+  activeAccount: ProviderPoolAccount | null;
+  poolSize: number;
+  readyCount: number;
+  coolingDownCount: number;
+  rotatedFromLabel: string | null;
+  rotatedReason: PoolRotationReason;
+}
+
+function sortPoolAccountsByPriority(accounts: ProviderPoolAccount[]): ProviderPoolAccount[] {
+  return [...accounts].sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    return (a.label || a.account_id).localeCompare(b.label || b.account_id);
+  });
+}
+
+function parseTimestampMs(raw: string | null): number {
+  if (!raw) return Number.NaN;
+  const ts = Date.parse(raw);
+  return Number.isFinite(ts) ? ts : Number.NaN;
+}
+
+/**
+ * Derive the currently active pooled account and whether the provider pool has
+ * rotated away from its highest-priority primary account.
+ */
+export function resolvePoolRotationState(
+  accounts: ProviderPoolAccount[],
+  pinnedAccountId: string | null = null,
+): PoolRotationState {
+  if (accounts.length === 0) {
+    return {
+      mode: "none",
+      primaryAccount: null,
+      activeAccount: null,
+      poolSize: 0,
+      readyCount: 0,
+      coolingDownCount: 0,
+      rotatedFromLabel: null,
+      rotatedReason: null,
+    };
+  }
+
+  const sorted = sortPoolAccountsByPriority(accounts);
+  const primaryAccount = sorted[0];
+  const activeRows = sorted.filter((a) => a.status === "active");
+  const readyRows = activeRows.filter((a) => a.cooldowns.length === 0);
+  const coolingDownCount = activeRows.filter((a) => a.cooldowns.length > 0).length;
+
+  if (pinnedAccountId) {
+    const pinned = sorted.find((a) => a.account_id === pinnedAccountId) ?? null;
+    if (pinned) {
+      return {
+        mode: "pinned",
+        primaryAccount,
+        activeAccount: pinned,
+        poolSize: sorted.length,
+        readyCount: readyRows.length,
+        coolingDownCount,
+        rotatedFromLabel: null,
+        rotatedReason: null,
+      };
+    }
+  }
+
+  // Prefer the most recently used ready account, else the highest-priority ready/active account.
+  let recentReady: ProviderPoolAccount | null = null;
+  let recentReadyTs = Number.NEGATIVE_INFINITY;
+  for (const acc of readyRows) {
+    const ts = parseTimestampMs(acc.last_used_at);
+    if (Number.isFinite(ts) && ts > recentReadyTs) {
+      recentReadyTs = ts;
+      recentReady = acc;
+    }
+  }
+  const activeAccount = recentReady ?? readyRows[0] ?? activeRows[0] ?? primaryAccount;
+
+  if (sorted.length >= 2 && activeAccount.account_id !== primaryAccount.account_id) {
+    const rotatedReason: PoolRotationReason =
+      primaryAccount.cooldowns.length > 0
+        ? "cooldown"
+        : primaryAccount.status !== "active"
+          ? "unavailable"
+          : "recent_activity";
+    return {
+      mode: "rotated",
+      primaryAccount,
+      activeAccount,
+      poolSize: sorted.length,
+      readyCount: readyRows.length,
+      coolingDownCount,
+      rotatedFromLabel: primaryAccount.label || primaryAccount.account_id,
+      rotatedReason,
+    };
+  }
+
+  return {
+    mode: "pooled",
+    primaryAccount,
+    activeAccount,
+    poolSize: sorted.length,
+    readyCount: readyRows.length,
+    coolingDownCount,
+    rotatedFromLabel: null,
+    rotatedReason: null,
+  };
+}
+
+export function formatPoolRotationTooltip(
+  rotation: PoolRotationState,
+  tx: (zh: string, en: string) => string,
+  runtimeLabel?: string,
+): string {
+  const active = rotation.activeAccount;
+  if (!active) return "";
+  const activeName = active.label || active.account_id;
+  const emailPart = active.email_hint ? ` (${active.email_hint})` : "";
+  const prefix = runtimeLabel ? `${runtimeLabel} ` : "";
+  if (rotation.mode === "rotated") {
+    const fromLabel = rotation.rotatedFromLabel || "";
+    const reasonText =
+      rotation.rotatedReason === "cooldown"
+        ? tx("冷却中", "cooling down")
+        : rotation.rotatedReason === "unavailable"
+          ? tx("不可用", "unavailable")
+          : tx("配额调度", "pool rotation");
+    return tx(
+      `${prefix}账号池已自动轮转：${fromLabel}（${reasonText}）→ ${activeName}${emailPart}（${rotation.readyCount}/${rotation.poolSize} 可用）`,
+      `${prefix}Pool auto-rotated: ${fromLabel} (${reasonText}) -> ${activeName}${emailPart} (${rotation.readyCount}/${rotation.poolSize} ready)`,
+    );
+  }
+  if (rotation.mode === "pinned") {
+    return tx(
+      `${prefix}会话已固定账号：${activeName}${emailPart}（池内共 ${rotation.poolSize} 个账号）`,
+      `${prefix}Session pinned to ${activeName}${emailPart} (${rotation.poolSize} pooled accounts)`,
+    );
+  }
+  return tx(
+    `${prefix}账号池当前使用：${activeName}${emailPart}（${rotation.readyCount}/${rotation.poolSize} 可用）`,
+    `${prefix}Pooled account active: ${activeName}${emailPart} (${rotation.readyCount}/${rotation.poolSize} ready)`,
+  );
+}
+
 const DOT_CLASS: Record<QuotaHealth, string> = {
   healthy: "bg-emerald-500",
   warning: "bg-amber-500",
@@ -112,6 +262,7 @@ export function WorkAccountSwitcher({
   disabled = false,
   onSwitched,
 }: WorkAccountSwitcherProps) {
+  const { tx } = useWorkLocale();
   const [accounts, setAccounts] = useState<ProviderPoolAccount[] | null>(null);
   const [pinnedAccountId, setPinnedAccountId] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -240,9 +391,19 @@ export function WorkAccountSwitcher({
 
   const effectiveProviderId = providerId || matchingAccounts[0]?.provider_id || "";
   const activePinned = matchingAccounts.find((acct) => acct.account_id === pinnedAccountId) ?? null;
+  const rotation = resolvePoolRotationState(matchingAccounts, pinnedAccountId);
   const health = poolSummaryHealth(matchingAccounts, activePinned);
-  const pillLabel = activePinned ? activePinned.label : "自动轮转";
+  const pillLabel = activePinned ? activePinned.label : tx("自动轮转", "Auto pool");
   const pillSubtitle = activePinned?.email_hint ? ` · ${activePinned.email_hint}` : "";
+  const rotationTooltip = formatPoolRotationTooltip(rotation, tx);
+  const showSubtleRotationPill = Boolean(
+    rotation.activeAccount
+    && (
+      rotation.mode === "rotated"
+      || (rotation.mode === "pooled" && (rotation.poolSize >= 2 || Boolean(rotation.activeAccount.last_used_at)))
+      || (rotation.mode === "pinned" && rotation.poolSize >= 2)
+    ),
+  );
 
   const handleSelectAccount = async (account: ProviderPoolAccount | null) => {
     if (busy) return;
@@ -360,6 +521,31 @@ export function WorkAccountSwitcher({
         )}
         <ChevronDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
       </button>
+
+      {showSubtleRotationPill && rotation.activeAccount && (
+        <button
+          type="button"
+          disabled={disabled || busy}
+          data-account-rotation-pill=""
+          data-rotation-mode={rotation.mode}
+          aria-label={rotationTooltip}
+          title={rotationTooltip}
+          onClick={() => setOpen((prev) => !prev)}
+          className={cn(
+            "inline-flex h-5 max-w-[9.5rem] items-center gap-1 rounded-full border px-2 text-[10px] font-medium transition-opacity duration-200 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+            rotation.mode === "rotated"
+              ? "border-warning/35 bg-warning/10 text-warning hover:bg-warning/15"
+              : "border-border/60 bg-muted/35 text-muted-foreground hover:bg-accent hover:text-foreground",
+          )}
+        >
+          <ArrowRightLeft className="h-2.5 w-2.5 shrink-0 opacity-80" aria-hidden="true" />
+          <span className="truncate">
+            {rotation.mode === "pinned"
+              ? tx("已固定", "Pinned")
+              : rotation.activeAccount.label || rotation.activeAccount.account_id}
+          </span>
+        </button>
+      )}
 
       {toast && (
         <span

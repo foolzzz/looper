@@ -110,6 +110,7 @@ _READ_ONLY_DENIED_OPS = frozenset({
     "digital_employees.triggers_unbind",
     "digital_employees.watches_upsert",
     "digital_employees.watches_transition",
+    "digital_employees.watches_poll",
     "digital_employees.trust_set",
     "digital_employees.trust_record_outcome",
     "digital_employees.apply_role_template",

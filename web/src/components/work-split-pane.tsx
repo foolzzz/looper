@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Columns2, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, X } from "lucide-react";
+import { Columns2, Columns3, ExternalLink, FileCode2, FolderTree, GitPullRequest, Globe, MessagesSquare, PanelLeft, X } from "lucide-react";
 import { useWorkLocale } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 export type WorkSplitInspectorTab = "diff" | "files" | "preview" | "git_pr" | "room";
+export type WorkSplitColumns = 2 | 3;
 
 export interface PersistedWorkSplitState {
   open: boolean;
   ratio: number;
   tab: WorkSplitInspectorTab;
+  columns?: WorkSplitColumns;
+  secondaryTab?: WorkSplitInspectorTab;
+  secondaryRatio?: number;
 }
 
 export type WorkSplitContext =
@@ -20,7 +24,20 @@ export type WorkSplitContext =
 const MIN_RATIO = 28;
 const MAX_RATIO = 72;
 const DEFAULT_RATIO = 50;
+const MIN_SECONDARY_RATIO = 20;
+const MAX_SECONDARY_RATIO = 42;
+const DEFAULT_SECONDARY_RATIO = 30;
+const MIN_MIDDLE_RATIO = 22;
 const VALID_TABS = new Set<WorkSplitInspectorTab>(["diff", "files", "preview", "git_pr", "room"]);
+
+export function defaultSecondaryInspectorTab(primary: WorkSplitInspectorTab): WorkSplitInspectorTab {
+  return primary === "diff" ? "files" : "diff";
+}
+
+function clampSecondaryRatio(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SECONDARY_RATIO;
+  return Math.min(MAX_SECONDARY_RATIO, Math.max(MIN_SECONDARY_RATIO, Math.round(value * 10) / 10));
+}
 
 export const WORK_SPLIT_LRU_KEY = "looper.work.split.lru.v1";
 export const WORK_SPLIT_LRU_MAX = 30;
@@ -42,13 +59,24 @@ function sanitizeSplitState(
   const fallback: PersistedWorkSplitState = { open: false, ratio: clampRatio(defaultRatio), tab: "files" };
   if (!raw || typeof raw !== "object") return fallback;
   const parsed = raw as Partial<PersistedWorkSplitState>;
-  return {
+  const tab = typeof parsed.tab === "string" && VALID_TABS.has(parsed.tab as WorkSplitInspectorTab)
+    ? (parsed.tab as WorkSplitInspectorTab)
+    : fallback.tab;
+  const base: PersistedWorkSplitState = {
     open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
     ratio: typeof parsed.ratio === "number" ? clampRatio(parsed.ratio) : fallback.ratio,
-    tab: typeof parsed.tab === "string" && VALID_TABS.has(parsed.tab as WorkSplitInspectorTab)
-      ? (parsed.tab as WorkSplitInspectorTab)
-      : fallback.tab,
+    tab,
   };
+  if (parsed.columns === 3) {
+    base.columns = 3;
+    base.secondaryTab = typeof parsed.secondaryTab === "string" && VALID_TABS.has(parsed.secondaryTab as WorkSplitInspectorTab)
+      ? (parsed.secondaryTab as WorkSplitInspectorTab)
+      : defaultSecondaryInspectorTab(tab);
+    base.secondaryRatio = typeof parsed.secondaryRatio === "number"
+      ? clampSecondaryRatio(parsed.secondaryRatio)
+      : DEFAULT_SECONDARY_RATIO;
+  }
+  return base;
 }
 
 export function workSplitStorageKey(taskId: string): string {
@@ -137,11 +165,27 @@ export function writeWorkSplitContextState(
 ): PersistedWorkSplitState {
   const key = workSplitContextKey(context);
   const current = readWorkSplitContextState(key);
+  const nextTab = patch.tab && VALID_TABS.has(patch.tab) ? patch.tab : current.tab;
+  const nextColumns: WorkSplitColumns | undefined =
+    patch.columns === 3 ? 3 : patch.columns === 2 ? undefined : current.columns;
   const next: PersistedWorkSplitState = {
     open: typeof patch.open === "boolean" ? patch.open : current.open,
     ratio: typeof patch.ratio === "number" ? clampRatio(patch.ratio) : current.ratio,
-    tab: patch.tab && VALID_TABS.has(patch.tab) ? patch.tab : current.tab,
+    tab: nextTab,
   };
+  if (nextColumns === 3) {
+    next.columns = 3;
+    next.secondaryTab = patch.secondaryTab && VALID_TABS.has(patch.secondaryTab)
+      ? patch.secondaryTab
+      : (current.secondaryTab && VALID_TABS.has(current.secondaryTab)
+        ? current.secondaryTab
+        : defaultSecondaryInspectorTab(nextTab));
+    next.secondaryRatio = typeof patch.secondaryRatio === "number"
+      ? clampSecondaryRatio(patch.secondaryRatio)
+      : (typeof current.secondaryRatio === "number"
+        ? clampSecondaryRatio(current.secondaryRatio)
+        : DEFAULT_SECONDARY_RATIO);
+  }
   if (!key) return next;
   const rest = readSplitLru().filter((entry) => entry.key !== key);
   writeSplitLru([{ key, state: next }, ...rest]);
@@ -214,12 +258,31 @@ export function WorkSplitPane({
     : (taskId ? workSplitContextKey({ kind: "task", id: taskId }) : "");
   const containerRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ startX: number; startRatio: number; width: number; pointerId: number } | null>(null);
-  const [ratio, setRatio] = useState(() => (
-    persistenceKey ? readWorkSplitContextState(persistenceKey, initialRatio).ratio : clampRatio(initialRatio)
+  const secondaryDragRef = useRef<{ startX: number; startRatio: number; width: number; pointerId: number } | null>(null);
+  const readInitial = () => (
+    persistenceKey ? readWorkSplitContextState(persistenceKey, initialRatio) : {
+      open: true,
+      ratio: clampRatio(initialRatio),
+      tab: activeTab,
+    }
+  );
+  const [ratio, setRatio] = useState(() => readInitial().ratio);
+  const [columns, setColumns] = useState<WorkSplitColumns>(() => (readInitial().columns === 3 ? 3 : 2));
+  const [secondaryTab, setSecondaryTab] = useState<WorkSplitInspectorTab>(() => (
+    readInitial().secondaryTab ?? defaultSecondaryInspectorTab(activeTab)
+  ));
+  const [secondaryRatio, setSecondaryRatio] = useState(() => (
+    readInitial().secondaryRatio ?? DEFAULT_SECONDARY_RATIO
   ));
 
   useEffect(() => {
-    setRatio(persistenceKey ? readWorkSplitContextState(persistenceKey, initialRatio).ratio : clampRatio(initialRatio));
+    const restored = persistenceKey
+      ? readWorkSplitContextState(persistenceKey, initialRatio)
+      : { open: true, ratio: clampRatio(initialRatio), tab: activeTab };
+    setRatio(restored.ratio);
+    setColumns(restored.columns === 3 ? 3 : 2);
+    setSecondaryTab(restored.secondaryTab ?? defaultSecondaryInspectorTab(activeTab));
+    setSecondaryRatio(restored.secondaryRatio ?? DEFAULT_SECONDARY_RATIO);
   }, [persistenceKey, initialRatio]);
 
   const updateRatio = useCallback((next: number) => {
@@ -227,6 +290,39 @@ export function WorkSplitPane({
     setRatio(clamped);
     if (persistenceKey) {
       writeWorkSplitContextState(persistenceKey, { ratio: clamped });
+    }
+  }, [persistenceKey]);
+
+  const updateSecondaryRatio = useCallback((next: number) => {
+    const clamped = clampSecondaryRatio(next);
+    setSecondaryRatio(clamped);
+    if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { columns: 3, secondaryRatio: clamped });
+    }
+  }, [persistenceKey]);
+
+  const handleSetColumns = useCallback((next: WorkSplitColumns) => {
+    setColumns(next);
+    if (next === 3) {
+      const nextSecondary = secondaryTab === activeTab ? defaultSecondaryInspectorTab(activeTab) : secondaryTab;
+      setSecondaryTab(nextSecondary);
+      if (persistenceKey) {
+        writeWorkSplitContextState(persistenceKey, {
+          open: true,
+          columns: 3,
+          secondaryTab: nextSecondary,
+          secondaryRatio,
+        });
+      }
+    } else if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { columns: 2 });
+    }
+  }, [activeTab, persistenceKey, secondaryRatio, secondaryTab]);
+
+  const handleSecondaryTabChange = useCallback((tab: WorkSplitInspectorTab) => {
+    setSecondaryTab(tab);
+    if (persistenceKey) {
+      writeWorkSplitContextState(persistenceKey, { columns: 3, secondaryTab: tab });
     }
   }, [persistenceKey]);
 
@@ -244,16 +340,21 @@ export function WorkSplitPane({
     onClose();
   }, [persistenceKey, onClose]);
 
+  const effectiveLeftRatio = columns === 3
+    ? Math.min(ratio, Math.max(MIN_RATIO, 100 - secondaryRatio - MIN_MIDDLE_RATIO))
+    : ratio;
+
   return (
     <div
       ref={containerRef}
       data-work-split-pane=""
-      className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row"
+      data-split-columns={String(columns)}
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex-row"
     >
       <div
         data-work-split-left=""
-        className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-none"
-        style={{ flexBasis: `${ratio}%` }}
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:flex-none"
+        style={{ flexBasis: `${effectiveLeftRatio}%` }}
       >
         {left}
       </div>
@@ -307,12 +408,16 @@ export function WorkSplitPane({
       <section
         data-work-split-right=""
         aria-label={tx("分屏检查器", "Split inspector")}
-        className="flex min-h-0 min-w-0 flex-1 flex-col border-t border-border bg-background md:border-l md:border-t-0"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-border bg-background md:border-l md:border-t-0"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-3 py-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Columns2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <div role="tablist" aria-label={tx("检查器视图", "Inspector views")} className="inline-flex rounded-md border border-border/80 bg-background/80 p-0.5">
+          <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+            {columns === 3 ? (
+              <Columns3 className="h-3.5 w-3.5 shrink-0 text-primary/80" aria-hidden="true" />
+            ) : (
+              <Columns2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            )}
+            <div role="tablist" aria-label={tx("检查器视图", "Inspector views")} className="inline-flex shrink-0 rounded-md border border-border/80 bg-background/80 p-0.5">
               {TABS.map((tab) => {
                 const Icon = tab.icon;
                 const selected = activeTab === tab.id;
@@ -338,6 +443,56 @@ export function WorkSplitPane({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            <div
+              role="group"
+              data-split-layout-presets=""
+              aria-label={tx("分栏布局预设", "Split layout presets")}
+              className="inline-flex items-center rounded-md border border-border/80 bg-background/80 p-0.5"
+            >
+              <button
+                type="button"
+                data-split-preset="1"
+                aria-pressed={false}
+                aria-label={tx("单栏模式", "Single column")}
+                title={tx("切换为单栏专注模式", "Switch to single column")}
+                onClick={handleClose}
+                className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-split-preset="2"
+                aria-pressed={columns === 2}
+                aria-label={tx("双栏分屏", "2-column split")}
+                title={tx("双栏分屏（对话 + 检查器）", "2-column split (Conversation + Inspector)")}
+                onClick={() => handleSetColumns(2)}
+                className={cn(
+                  "flex h-6 w-6 items-center justify-center rounded transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  columns === 2
+                    ? "bg-primary/15 text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-split-preset="3"
+                aria-pressed={columns === 3}
+                aria-label={tx("宽屏三栏分屏", "Wide 3-column split")}
+                title={tx("宽屏三栏分屏（≥1280px 并排展示主副检查器）", "Wide 3-column split (shows secondary inspector side-by-side at ≥1280px)")}
+                onClick={() => handleSetColumns(columns === 3 ? 2 : 3)}
+                className={cn(
+                  "flex h-6 w-6 items-center justify-center rounded transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  columns === 3
+                    ? "bg-primary/15 text-primary"
+                    : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
             <button
               type="button"
               aria-label={tx("独立窗口打开", "Pop out window")}
@@ -363,6 +518,113 @@ export function WorkSplitPane({
           {renderRight(activeTab)}
         </div>
       </section>
+
+      {columns === 3 && (
+        <>
+          <div
+            role="separator"
+            data-work-split-separator="secondary"
+            aria-orientation="vertical"
+            aria-label={tx("调整第三栏比例", "Resize third pane")}
+            aria-valuemin={MIN_SECONDARY_RATIO}
+            aria-valuemax={MAX_SECONDARY_RATIO}
+            aria-valuenow={Math.round(secondaryRatio)}
+            tabIndex={0}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              const width = containerRef.current?.getBoundingClientRect().width || 1;
+              secondaryDragRef.current = {
+                startX: event.clientX,
+                startRatio: secondaryRatio,
+                width,
+                pointerId: event.pointerId,
+              };
+              try {
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+              } catch {
+                // Pointer move still updates when pointer capture is unavailable.
+              }
+            }}
+            onPointerMove={(event) => {
+              const start = secondaryDragRef.current;
+              if (!start || event.pointerId !== start.pointerId) return;
+              const deltaPct = ((start.startX - event.clientX) / Math.max(1, start.width)) * 100;
+              updateSecondaryRatio(start.startRatio + deltaPct);
+            }}
+            onPointerUp={(event) => {
+              if (secondaryDragRef.current?.pointerId === event.pointerId) secondaryDragRef.current = null;
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                updateSecondaryRatio(secondaryRatio + 3);
+              } else if (event.key === "ArrowRight") {
+                event.preventDefault();
+                updateSecondaryRatio(secondaryRatio - 3);
+              } else if (event.key === "Home") {
+                event.preventDefault();
+                updateSecondaryRatio(MIN_SECONDARY_RATIO);
+              } else if (event.key === "End") {
+                event.preventDefault();
+                updateSecondaryRatio(MAX_SECONDARY_RATIO);
+              }
+            }}
+            className="hidden w-1.5 shrink-0 cursor-col-resize touch-none bg-border/80 transition-colors hover:bg-primary/40 focus-visible:bg-primary/50 focus-visible:outline-none xl:block"
+          />
+
+          <section
+            data-work-split-third=""
+            aria-label={tx("第三栏分屏检查器", "Secondary split inspector")}
+            className="hidden min-h-0 min-w-0 flex-none flex-col overflow-hidden border-l border-border bg-background xl:flex"
+            style={{ flexBasis: `${secondaryRatio}%` }}
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-muted/25 px-2.5 py-1.5">
+              <div
+                role="tablist"
+                aria-label={tx("副检查器视图", "Secondary inspector views")}
+                className="inline-flex min-w-0 overflow-x-auto rounded-md border border-border/80 bg-background/80 p-0.5"
+              >
+                {TABS.map((tab) => {
+                  const Icon = tab.icon;
+                  const selected = secondaryTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      data-secondary-tab={tab.id}
+                      aria-selected={selected}
+                      onClick={() => handleSecondaryTabChange(tab.id)}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium transition-colors",
+                        selected
+                          ? "bg-primary/15 text-primary"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{tx(tab.zh, tab.en)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                aria-label={tx("关闭第三栏", "Close third column")}
+                title={tx("关闭第三栏，返回双栏分屏", "Close third column and return to 2-column split")}
+                onClick={() => handleSetColumns(2)}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              {renderRight(secondaryTab)}
+            </div>
+          </section>
+        </>
+      )}
     </div>
   );
 }
