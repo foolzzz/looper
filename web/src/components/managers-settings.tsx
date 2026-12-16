@@ -43,6 +43,7 @@ import { ManagerSessions } from "@/components/manager-sessions";
 import { ManagerCleanup } from "@/components/manager-cleanup";
 import { ManagerInstalls } from "@/components/manager-installs";
 import { DigitalEmployeeStudio } from "@/components/digital-employee-studio";
+import { PromptDietWizard } from "@/components/prompt-diet-wizard";
 import { listCapabilitySets, type Binding, type CapabilitySet } from "@/lib/chat-bindings-api";
 import { MANAGER_EXAMPLE } from "@/lib/manager-example";
 import { settingsHref } from "@/lib/settings-pages";
@@ -791,6 +792,12 @@ function ManagerRow({ manager, managers, bindings, snapshot, reload }: {
           <ManagerChatBindings manager={manager} managers={managers} bindings={bindings} snapshot={snapshot} reload={reload} />
           {!manager.builtin && <ManagerSessions managerId={manager.id} />}
           <ManagerInstalls manager={manager} hasScenarios={managers.some((item) => !item.builtin)} />
+          <PromptDietWizard
+            managerId={manager.id}
+            managerName={manager.name}
+            systemPrompt={manager.system_prompt}
+            onApplied={reload}
+          />
           <DigitalEmployeeStudio managerId={manager.id} managerName={manager.name} />
         </>
       }

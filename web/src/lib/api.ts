@@ -235,6 +235,7 @@ export async function clearPoolCooldown(accountId: string, quotaGroup?: PoolQuot
 }
 
 export type PoolOAuthJobState = "pending" | "awaiting_auth" | "completed" | "failed";
+export type PoolOAuthMode = "browser" | "code";
 
 export interface PoolOAuthStartResult {
   job_id: string;
@@ -243,6 +244,7 @@ export interface PoolOAuthStartResult {
   state: PoolOAuthJobState;
   auth_url: string | null;
   message: string;
+  needs_code?: boolean;
 }
 
 export interface PoolOAuthPollResult {
@@ -252,15 +254,17 @@ export interface PoolOAuthPollResult {
   account_id: string | null;
   message: string;
   error: string | null;
+  needs_code?: boolean;
 }
 
 export async function startPoolOAuthLogin(
   providerId: string,
-  options?: { label?: string | null; priority?: number },
+  options?: { label?: string | null; priority?: number; mode?: PoolOAuthMode },
 ): Promise<PoolOAuthStartResult> {
   const body: Record<string, unknown> = { provider_id: providerId };
   if (options?.label !== undefined) body.label = options.label;
   if (options?.priority !== undefined) body.priority = options.priority;
+  if (options?.mode !== undefined) body.mode = options.mode;
   const result = await callV1<PoolOAuthStartResult>("/api/v1/provider_pool/oauth_start", body);
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
@@ -272,6 +276,18 @@ export async function pollPoolOAuthLogin(jobId: string, signal?: AbortSignal): P
     { job_id: jobId },
     { signal },
   );
+  if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
+  return result;
+}
+
+export async function submitPoolOAuthCode(
+  jobId: string,
+  code: string,
+): Promise<PoolOAuthPollResult> {
+  const result = await callV1<PoolOAuthPollResult>("/api/v1/provider_pool/oauth_submit_code", {
+    job_id: jobId,
+    code,
+  });
   if ("status" in result) throw new V1Error(202, "unavailable", result.impact);
   return result;
 }

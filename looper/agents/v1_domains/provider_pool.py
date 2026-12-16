@@ -15,7 +15,22 @@ _STATUS = {"type": "string", "enum": ["active", "paused", "signed_out"]}
 _MUTABLE_STATUS = {"type": "string", "enum": ["active", "paused"]}
 _AUTH_SLOT = {"type": "string", "enum": ["default", "legacy", "unified"]}
 _OAUTH_STATE = {"type": "string", "enum": ["pending", "awaiting_auth", "completed", "failed"]}
+_OAUTH_MODE = {"type": "string", "enum": ["browser", "code"]}
 _NON_EMPTY_STR = {"type": "string", "minLength": 1}
+
+_OAUTH_POLL_RESULT = _object(
+    {
+        "job_id": _STR,
+        "state": _OAUTH_STATE,
+        "auth_url": _NULL_STR,
+        "account_id": _NULL_STR,
+        "message": _STR,
+        "error": _NULL_STR,
+        "needs_code": _BOOL,
+    },
+    ["job_id", "state", "auth_url", "account_id", "message", "error"],
+    closed=True,
+)
 
 POOL_COOLDOWN = _object(
     {
@@ -174,7 +189,7 @@ OPERATIONS = (
         "oauth_start",
         "Start an isolated background OAuth login flow for a provider pool; operator only.",
         _object(
-            {"provider_id": _NON_EMPTY_STR, "label": _NULL_STR, "priority": _INT},
+            {"provider_id": _NON_EMPTY_STR, "label": _NULL_STR, "priority": _INT, "mode": _OAUTH_MODE},
             ["provider_id"],
             closed=True,
         ),
@@ -186,7 +201,9 @@ OPERATIONS = (
                 "state": _OAUTH_STATE,
                 "auth_url": _NULL_STR,
                 "message": _STR,
+                "needs_code": _BOOL,
             },
+            ["job_id", "provider_id", "runtime_type", "state", "auth_url", "message"],
             closed=True,
         ),
         risk="write",
@@ -197,19 +214,22 @@ OPERATIONS = (
         "oauth_poll",
         "Poll status of a background isolated OAuth login job; operator only.",
         _object({"job_id": _NON_EMPTY_STR}, ["job_id"], closed=True),
-        _object(
-            {
-                "job_id": _STR,
-                "state": _OAUTH_STATE,
-                "auth_url": _NULL_STR,
-                "account_id": _NULL_STR,
-                "message": _STR,
-                "error": _NULL_STR,
-            },
-            closed=True,
-        ),
+        _OAUTH_POLL_RESULT,
         risk="read",
         credential_write=False,
+        level=ActionLevel.INSIDE,
+    ),
+    _op(
+        "oauth_submit_code",
+        "Submit an OAuth authorization code to a waiting code-mode isolated login job; operator only.",
+        _object(
+            {"job_id": _NON_EMPTY_STR, "code": {**_NON_EMPTY_STR, "writeOnly": True}},
+            ["job_id", "code"],
+            closed=True,
+        ),
+        _OAUTH_POLL_RESULT,
+        risk="write",
+        credential_write=True,
         level=ActionLevel.INSIDE,
     ),
     _op(
@@ -317,11 +337,18 @@ async def run(server, operation, arguments, principal, headers):
                 arguments["provider_id"],
                 label=arguments.get("label"),
                 priority=int(arguments.get("priority", 100)),
+                mode=arguments.get("mode") or "browser",
                 runtime_root=runtime_root,
             )
 
         if action == "oauth_poll":
             return account_pool.poll_oauth_login(arguments["job_id"])
+
+        if action == "oauth_submit_code":
+            return await account_pool.submit_oauth_code(
+                arguments["job_id"],
+                arguments["code"],
+            )
 
         if action == "pin_session_account":
             session_key = arguments["session_key"].strip()

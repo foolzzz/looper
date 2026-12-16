@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentHistoryPage, HISTORY_ROLES, RunCard, historyHref, parseHistoryRoute, sourceName } from "@/pages/agent-history";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 import { exportLlmRequests, runProfile, type LlmRecord, type LlmRecordSummary, type LlmRequest } from "@/lib/api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -667,5 +668,93 @@ describe("run failure class", () => {
 describe("session source", () => {
   it("labels a run whose profile was chosen for the session", () => {
     expect(sourceName({ code: "session", label: null })).toContain("chosen for this session");
+  });
+});
+
+describe("AgentHistoryPage i18n", () => {
+  afterEach(() => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    vi.unstubAllGlobals();
+  });
+
+  it("renders Chinese UI in zh locale and switches reactively to English", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const summary = {
+      id: 30,
+      agent_id: "worker-1",
+      task_id: "task-1",
+      status: "completed",
+      created_at: "2026-11-01T10:00:00Z",
+      duration_ms: 15_000,
+      input_tokens: 100,
+      cache_read_tokens: 50,
+      cache_creation_tokens: 50,
+      output_tokens: 20,
+      context_tokens: 200,
+      cost_usd: 0.0123,
+      input_summary: "Prompt",
+      output_summary: "Output",
+      metadata: null,
+    } as LlmRecordSummary;
+    const full = {
+      ...summary,
+      input_text: "Prompt",
+      output_text: "Output",
+      metadata: {
+        presentation: {
+          system_prompt: { text: "System prompt body", mode: "append", sha256: "abcdef1234567890" },
+          library: { items: [], sha256: "1234567890abcdef", error: null, project_error: null },
+        },
+        llmrec: { state: "recording" },
+      },
+    } as unknown as LlmRecord;
+    const fetcher = vi.fn<typeof fetch>(async (url) =>
+      Response.json({
+        status: "ok",
+        result: String(url).endsWith("runs/list")
+          ? { records: [summary] }
+          : String(url).endsWith("runs/get")
+            ? { record: full }
+            : String(url).endsWith("llm_requests/list")
+              ? { requests: [] }
+              : { events: [] },
+      }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+      await act(async () => {
+        root.render(<AgentHistoryPage sub="" query="role=worker" />);
+      });
+      expect(host.textContent).toContain("执行者运行记录");
+      expect(host.textContent).toContain("运行记录");
+      expect(host.textContent).toContain("已完成");
+      expect(host.textContent).toContain("缓存命中 25%");
+      expect(host.textContent).toContain("上下文 200");
+      expect(host.textContent).toContain("系统提示");
+      expect(host.textContent).toContain("模型请求");
+      expect(host.textContent).toContain("导出 JSONL");
+      expect(host.textContent).toContain("任务 task-1");
+      expect(sourceName({ code: "session", label: null })).toContain("本次会话指定");
+
+      await act(async () => {
+        applyLocale("en");
+      });
+      expect(host.textContent).toContain("Worker runs");
+      expect(host.textContent).toContain("Runs");
+      expect(host.textContent).toContain("completed");
+      expect(host.textContent).toContain("cache hit 25%");
+      expect(host.textContent).toContain("ctx 200");
+      expect(host.textContent).toContain("System prompt");
+      expect(host.textContent).toContain("Model requests");
+      expect(host.textContent).toContain("Export JSONL");
+      expect(host.textContent).toContain("task task-1");
+      expect(host.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

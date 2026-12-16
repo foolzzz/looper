@@ -39,6 +39,7 @@ describe("StatusCard", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.clear();
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -152,5 +153,18 @@ describe("StatusCard", () => {
     vi.setSystemTime(new Date("2026-10-20T23:00:00Z"));
     await show();
     expect(text()).toMatch(/08:30|8:30/);
+  });
+
+  it("renders Chinese status card copy when looper.locale is zh", async () => {
+    window.localStorage.setItem("looper.locale", "zh");
+    fetchMock.mockResolvedValue(okBody(FULL));
+    await show();
+    const t = text();
+    expect(container.querySelector('section[aria-label="实时状态"]')).not.toBeNull();
+    for (const part of ["实时状态", "更新于", "数字员工", "空闲", "2 条排队", "待你处理", "3 项门禁", "下次提醒", "任务", "4 个运行中", "定时任务", "1 个运行中"]) {
+      expect(t).toContain(part);
+    }
+    expect(t).not.toContain("Waiting for you");
+    expect(t).not.toContain("As of");
   });
 });
