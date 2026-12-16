@@ -154,7 +154,7 @@ jobs:
               for run_id in sorted(run_ids):
                   if own_run_id and str(run_id) == str(own_run_id):
                       continue
-                  jobs_payload = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")
+                  jobs_payload = fetch(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
                   for job in jobs_payload.get("jobs") or []:
                       labels = job.get("labels") or []
                       if MAC_RUNNER not in labels:
