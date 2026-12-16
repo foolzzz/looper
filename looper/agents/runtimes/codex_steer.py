@@ -12,7 +12,7 @@ from typing import Any
 
 from ..claude_cli import iter_lines
 from .channel import DeliveryAttempt, DeliveryResult, RoomSteerWindow, delivery_attempt
-from .codex import CodexStream
+from .codex import GRACEFUL_INTERRUPT_TIMEOUT_SEC, CodexStream
 
 logger = logging.getLogger(__name__)
 _REQUEST_TIMEOUT_SEC = 4.0
@@ -330,6 +330,35 @@ class CodexChannel:
             error = response["error"]
             raise RuntimeError(str((error.get("message") if isinstance(error, dict) else None)
                                    or "Codex app-server rejected the steer"))
+
+    async def interrupt(self, *, timeout: float = GRACEFUL_INTERRUPT_TIMEOUT_SEC) -> bool:
+        """Send a graceful ``turn/interrupt`` JSON-RPC request guarded by ``asyncio.timeout``.
+
+        Returns True if the app-server acknowledged the interrupt without an RPC error.
+        Returns False without raising if no turn is active, the transport is closed, or
+        the timeout/transport fails so callers can cleanly fall back to process termination.
+        """
+        stdin = self._process.stdin
+        if self._ended or stdin is None or stdin.is_closing() or not self._thread_id or not self._turn_id:
+            return False
+        request_id: int | None = None
+        try:
+            async with asyncio.timeout(timeout):
+                async with self._lock:
+                    if self._ended or stdin.is_closing() or not self._thread_id or not self._turn_id:
+                        return False
+                    request_id, future = await self._request("turn/interrupt", {
+                        "threadId": self._thread_id,
+                        "turnId": self._turn_id,
+                    })
+                response = await future
+            return isinstance(response, dict) and "error" not in response
+        except (TimeoutError, OSError, RuntimeError, ConnectionError) as exc:
+            logger.debug("Codex app-server turn/interrupt failed or timed out (%s)", type(exc).__name__)
+            return False
+        finally:
+            if request_id is not None:
+                self._pending.pop(request_id, None)
 
     def end_input(self) -> None:
         assert self._process.stdin is not None

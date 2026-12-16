@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 SETTLE_TIMEOUT = 5.0
+GRACEFUL_ABORT_TIMEOUT = 1.5
 
 
 @dataclass(frozen=True, repr=False)
@@ -242,17 +243,50 @@ class RunnerSession:
                             max_requests=min(max_requests, self._descriptor.max_requests)
                             if self._descriptor else max_requests)
 
+    async def _graceful_abort(
+        self,
+        lease: Any,
+        turn: Any,
+        *,
+        timeout: float = GRACEFUL_ABORT_TIMEOUT,
+    ) -> bool:
+        """Send a bounded graceful abort/cancel RPC to the active runner session before force-closing.
+
+        Uses ``asyncio.timeout`` (never ``asyncio.wait_for``). Returns True when the abort RPC is
+        acknowledged (or the turn is already not running); returns False without raising if the
+        transport is closed, the RPC fails, or the timeout expires.
+        """
+        if lease is None or turn is None or getattr(lease.bridge, "_error", None):
+            return False
+        abort_fn = getattr(lease.bridge, "abort", None)
+        rpc_call = abort_fn if callable(abort_fn) else lease.bridge.cancel_turn
+        try:
+            async with asyncio.timeout(timeout):
+                try:
+                    await rpc_call(turn.session_id, turn.trace_id)
+                except (RpcFailure, ProtocolError) as error:
+                    if error.code != ErrorCode.NOT_RUNNING:
+                        raise
+            return True
+        except (TimeoutError, ConnectionLost, RpcFailure, ProtocolError, OSError, RuntimeError) as error:
+            logger.warning(
+                "%s: graceful runner abort timed out or failed (%s); falling back to invalidate/close",
+                self.label,
+                type(error).__name__,
+            )
+            return False
+
     async def _cancel_turn(self) -> None:
         lease, turn = self._lease, self._turn
         if lease is None or turn is None:
             return
+        aborted = await self._graceful_abort(lease, turn)
+        if not aborted:
+            if not lease.bridge._error:  # A lost generation is already owned by supervisor recovery.
+                await self.supervisor.invalidate(lease, ConnectionLost("runner cancellation did not settle"))
+            return
         try:
             async with asyncio.timeout(SETTLE_TIMEOUT):
-                try:
-                    await lease.bridge.cancel_turn(turn.session_id, turn.trace_id)
-                except (RpcFailure, ProtocolError) as error:
-                    if error.code != ErrorCode.NOT_RUNNING:
-                        raise
                 await lease.bridge.wait_settled(turn.session_id, turn.trace_id)
         except (TimeoutError, ConnectionLost, RpcFailure, ProtocolError):
             if not lease.bridge._error:  # A lost generation is already owned by supervisor recovery.
@@ -448,6 +482,8 @@ class RunnerSession:
         self._closing = True
         if self._cancel is not None:
             await self.interrupt()
+        elif self._turn is not None and self._lease is not None:
+            await self._graceful_abort(self._lease, self._turn)
         try:
             await self._close_lease()
         finally:
