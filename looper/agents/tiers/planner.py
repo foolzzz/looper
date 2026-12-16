@@ -8774,7 +8774,16 @@ class PlannerAgent:
     async def _load_agent_settings(self, plan: TaskPlan) -> AgentSettings:
         """The Planner's agent settings in the task's project, with the agent the task chose for its Planner,
         read now; the last ones read when they cannot be read (the built-in defaults before any)."""
-        agent_settings = await load_agent_settings(AgentType.PLANNER, plan.project_id or None, self._task_id)
+        has_existing_session = bool(plan.session_id)
+        prev_pool = getattr(self._agent_settings, "pool_account", None) if self._agent_settings is not None else None
+        sticky_account_id = prev_pool.account_id if (has_existing_session and prev_pool is not None) else None
+        agent_settings = await load_agent_settings(
+            AgentType.PLANNER,
+            plan.project_id or None,
+            self._task_id,
+            new_session=not has_existing_session,
+            sticky_account_id=sticky_account_id,
+        )
         if agent_settings.error is not None:
             await self._activity("error", f"Warning: {agent_settings.error}"[:500], category=db_activity.ActivityCategory.PROGRESS)
             if self._agent_settings is not None:

@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 import stat
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -454,3 +454,431 @@ def test_pool_quota_poll_agy_isolated_home_and_signed_out_detection(tmp_path: Pa
     assert res["windows"] == ["agy_gemini_models_5h"]
     assert stored_windows[0][2]["quota_group"] == "gemini"
     assert stored_windows[0][2]["utilization"] == pytest.approx(0.25)
+
+
+def test_new_session_dispatch_vetoes_above_97_percent_and_prefers_headroom(monkeypatch):
+    """Accounts above 97% active utilization never receive new sessions; <= 97% stays eligible,
+    unreset weekly windows persist beyond 20m, and lower utilization breaks equal-priority ties."""
+    account_pool.reset_locks()
+    now = datetime(2026, 12, 16, 3, 0, tzinfo=timezone.utc)
+    accounts = [
+        {
+            "account_id": "acct_high98000001",
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "high@example.com",
+            "auth_slot": "unified",
+            "status": "active",
+            "priority": 100,
+            "storage_relpath": "agy/acct_high98000001",
+            "last_used_at": now - timedelta(hours=4),
+        },
+        {
+            "account_id": "acct_edge97000002",
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "edge@example.com",
+            "auth_slot": "unified",
+            "status": "active",
+            "priority": 100,
+            "storage_relpath": "agy/acct_edge97000002",
+            "last_used_at": now - timedelta(hours=3),
+        },
+        {
+            "account_id": "acct_low15000003",
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "low@example.com",
+            "auth_slot": "unified",
+            "status": "active",
+            "priority": 100,
+            "storage_relpath": "agy/acct_low15000003",
+            "last_used_at": now - timedelta(minutes=1),
+        },
+    ]
+    # Observed 45m ago (> 20m FRESH_WINDOW_MAX_AGE) but resets_at is 2 days ahead -> MUST remain active!
+    windows = [
+        {
+            "account_id": "acct_high98000001",
+            "provider_id": "prov-agy-login",
+            "quota_group": "gemini",
+            "window_name": "agy_gemini_models_weekly",
+            "status": "warning",
+            "utilization": 0.9701,
+            "resets_at": now + timedelta(days=2),
+            "observed_at": now - timedelta(minutes=45),
+        },
+        {
+            "account_id": "acct_edge97000002",
+            "provider_id": "prov-agy-login",
+            "quota_group": "gemini",
+            "window_name": "agy_gemini_models_weekly",
+            "status": "warning",
+            "utilization": 0.97,
+            "resets_at": now + timedelta(days=2),
+            "observed_at": now - timedelta(minutes=45),
+        },
+        {
+            "account_id": "acct_low15000003",
+            "provider_id": "prov-agy-login",
+            "quota_group": "gemini",
+            "window_name": "agy_gemini_models_weekly",
+            "status": "allowed",
+            "utilization": 0.15,
+            "resets_at": now + timedelta(days=5),
+            "observed_at": now - timedelta(minutes=10),
+        },
+    ]
+
+    monkeypatch.setattr(account_pool.db_pool, "list_accounts", AsyncMock(return_value=accounts))
+    monkeypatch.setattr(account_pool.db_pool, "list_cooldowns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(account_pool.db_pool, "list_windows", AsyncMock(return_value=windows))
+    monkeypatch.setattr(account_pool.db_pool, "touch_account_used", AsyncMock())
+    monkeypatch.setattr(account_pool, "hydrate_bindings", AsyncMock())
+    monkeypatch.setattr(account_pool, "get_pinned_account", lambda *_: None)
+    monkeypatch.setattr(account_pool, "get_profile_account", lambda *_: None)
+
+    async def scenario():
+        # 1. Headroom-first tie-break picks 15% account even though it has the newest last_used_at.
+        pick = await account_pool.select_account_for_launch(
+            "prov-agy-login", "agy", "gemini-4-neon-high", now=now, touch=False, new_session=True
+        )
+        assert pick is not None and pick.account_id == "acct_low15000003"
+
+        # 2. Excluding the 15% account: 97.0% exact boundary is still allowed; 97.01% is strictly skipped.
+        pick_edge = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            exclude=("acct_low15000003",),
+            now=now,
+            touch=False,
+            new_session=True,
+        )
+        assert pick_edge is not None and pick_edge.account_id == "acct_edge97000002"
+
+        # 3. Excluding both <=97% accounts: >97% account MUST NOT be dispatched a new session (returns None).
+        pick_none = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            exclude=("acct_low15000003", "acct_edge97000002"),
+            now=now,
+            touch=False,
+            new_session=True,
+        )
+        assert pick_none is None
+
+        # 4. Even an explicit session pin to the >97% account falls through to <=97% on a new session.
+        pick_pinned_new = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            preferred_account_id="acct_high98000001",
+            now=now,
+            touch=False,
+            new_session=True,
+        )
+        assert pick_pinned_new is not None and pick_pinned_new.account_id == "acct_low15000003"
+        assert pick_pinned_new.fallback_note and "high_utilization" in pick_pinned_new.fallback_note
+
+        # 5. Sticky existing resident session at 97.01% (<100%) stays on its bound account without losing context.
+        pick_sticky = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            now=now,
+            touch=False,
+            new_session=False,
+            sticky_account_id="acct_high98000001",
+        )
+        assert pick_sticky is not None and pick_sticky.account_id == "acct_high98000001"
+        assert pick_sticky.selection_source == "sticky_session"
+
+        # 6. Once sticky account hits hard 100% exhaustion and fails over, backup account at >97% is still vetoed
+        #    because failing over to another account starts a brand-new session there!
+        windows_hard = [
+            {**windows[0], "utilization": 1.0},
+            {**windows[1], "utilization": 0.98},
+            {**windows[2], "utilization": 0.99},
+        ]
+        monkeypatch.setattr(account_pool.db_pool, "list_windows", AsyncMock(return_value=windows_hard))
+        pick_failover_blocked = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            now=now,
+            touch=False,
+            new_session=False,
+            sticky_account_id="acct_high98000001",
+        )
+        assert pick_failover_blocked is None
+
+        # 7. Once resets_at passes, the previously >97% account becomes eligible again immediately.
+        pick_after_reset = await account_pool.select_account_for_launch(
+            "prov-agy-login",
+            "agy",
+            "gemini-4-neon-high",
+            now=now + timedelta(days=3),
+            touch=False,
+            new_session=True,
+        )
+        assert pick_after_reset is not None
+
+    asyncio.run(scenario())
+
+
+def test_check_profile_settings_refuses_new_session_when_pool_or_unpooled_exceeds_97_percent(monkeypatch):
+    """When all pooled accounts exceed 97%, _check_profile_settings must set profile_error instead of
+    silently leaking to the unpooled host login; unpooled OAuth providers also refuse >97% new sessions."""
+    from dataclasses import replace as dc_replace
+    from looper.agents import agent_settings
+    from looper.agents.profile_registry import AuthKind
+
+    now = datetime(2026, 12, 16, 3, 0, tzinfo=timezone.utc)
+    provider = dc_replace(
+        agent_settings.BUILTIN_SETTINGS.profile.provider,
+        id="prov-agy-login",
+        name="Agy Login",
+        auth=AuthKind.OAUTH,
+    )
+    runtime = dc_replace(
+        agent_settings.BUILTIN_SETTINGS.profile.runtime,
+        id="rt-agy",
+        name="Agy",
+        type="agy",
+        executable="agy",
+    )
+    profile = dc_replace(
+        agent_settings.BUILTIN_SETTINGS.profile,
+        id="prof-agy",
+        name="Agy Neon",
+        provider=provider,
+        runtime=runtime,
+        model="gemini-4-neon-high",
+    )
+    base_settings = dc_replace(agent_settings.BUILTIN_SETTINGS, profile=profile, pool_account=None)
+
+    accounts = [
+        {
+            "account_id": "acct_only98000001",
+            "provider_id": "prov-agy-login",
+            "runtime_type": "agy",
+            "label": "only@example.com",
+            "auth_slot": "unified",
+            "status": "active",
+            "priority": 100,
+            "storage_relpath": "agy/acct_only98000001",
+            "last_used_at": None,
+        }
+    ]
+    windows = [
+        {
+            "account_id": "acct_only98000001",
+            "provider_id": "prov-agy-login",
+            "quota_group": "gemini",
+            "window_name": "agy_gemini_models_weekly",
+            "status": "warning",
+            "utilization": 0.98,
+            "resets_at": now + timedelta(days=1),
+            "observed_at": now - timedelta(minutes=5),
+        }
+    ]
+
+    monkeypatch.setattr(agent_settings, "profile_problem", lambda *a, **k: None)
+    monkeypatch.setattr(account_pool, "hydrate_bindings", AsyncMock())
+    monkeypatch.setattr(account_pool, "get_pinned_account", lambda *_: None)
+    monkeypatch.setattr(account_pool, "get_profile_account", lambda *_: None)
+    monkeypatch.setattr(account_pool.db_pool, "count_accounts", AsyncMock(return_value=1))
+    monkeypatch.setattr(account_pool.db_pool, "list_accounts", AsyncMock(return_value=accounts))
+    monkeypatch.setattr(account_pool.db_pool, "list_cooldowns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(account_pool.db_pool, "list_windows", AsyncMock(return_value=windows))
+
+    async def scenario():
+        # Pooled provider at 98%: new session is refused with profile_error (never silent host fallback).
+        checked = await agent_settings._check_profile_settings(
+            base_settings, agent_settings.AgentType.MANAGER, wait=True, new_session=True
+        )
+        assert checked.pool_account is None
+        assert checked.profile_error is not None
+        assert "97%" in checked.profile_error
+        assert "refusing to dispatch a new session" in checked.profile_error
+
+        # Unpooled OAuth provider at 98%: new session is also refused.
+        monkeypatch.setattr(account_pool.db_pool, "count_accounts", AsyncMock(return_value=0))
+        monkeypatch.setattr(agent_settings, "_login_problem", AsyncMock(return_value=None))
+        from looper.db import provider_limits as db_limits
+
+        monkeypatch.setattr(
+            db_limits,
+            "windows",
+            AsyncMock(
+                return_value=[
+                    {
+                        "window_name": "agy_gemini_models_weekly",
+                        "status": "warning",
+                        "utilization": 0.98,
+                        "resets_at": now + timedelta(days=1),
+                        "observed_at": now - timedelta(minutes=5),
+                    }
+                ]
+            ),
+        )
+        checked_unpooled = await agent_settings._check_profile_settings(
+            base_settings, agent_settings.AgentType.MANAGER, wait=True, new_session=True
+        )
+        assert checked_unpooled.profile_error is not None
+        assert "97%" in checked_unpooled.profile_error
+
+        # Existing session (new_session=False) on unpooled 98% (<100%) is NOT blocked mid-conversation.
+        checked_existing = await agent_settings._check_profile_settings(
+            base_settings, agent_settings.AgentType.MANAGER, wait=True, new_session=False
+        )
+        assert checked_existing.profile_error is None
+
+    asyncio.run(scenario())
+
+
+def test_mirror_primary_windows_uses_healthiest_active_pooled_account(monkeypatch):
+    """_mirror_primary_windows mirrors the minimum utilization across active non-cooling accounts
+    so a single 98% account does not false-pause background admission when a 15% sibling exists."""
+    now = datetime.now(timezone.utc)
+    accounts = [
+        {"account_id": "acct_high00000001", "provider_id": "prov-agy-login", "status": "active", "priority": 100},
+        {"account_id": "acct_low000000002", "provider_id": "prov-agy-login", "status": "active", "priority": 100},
+    ]
+    all_windows = [
+        {
+            "account_id": "acct_high00000001",
+            "provider_id": "prov-agy-login",
+            "window_name": "agy_gemini_models_weekly",
+            "quota_group": "gemini",
+            "status": "warning",
+            "utilization": 0.98,
+            "resets_at": now + timedelta(days=2),
+            "observed_at": now,
+        },
+        {
+            "account_id": "acct_low000000002",
+            "provider_id": "prov-agy-login",
+            "window_name": "agy_gemini_models_weekly",
+            "quota_group": "gemini",
+            "status": "allowed",
+            "utilization": 0.15,
+            "resets_at": now + timedelta(days=5),
+            "observed_at": now,
+        },
+    ]
+    upserted: list[tuple[str, str, dict]] = []
+
+    async def fake_upsert(pid, wname, fields):
+        upserted.append((pid, wname, dict(fields)))
+
+    monkeypatch.setattr(pool_quota.limit_signals, "enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(pool_quota.db_pool, "list_accounts", AsyncMock(return_value=accounts))
+    monkeypatch.setattr(pool_quota.db_pool, "list_windows", AsyncMock(return_value=all_windows))
+    monkeypatch.setattr(pool_quota.db_pool, "list_cooldowns", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pool_quota.db_limits, "upsert", fake_upsert)
+
+    asyncio.run(
+        pool_quota._mirror_primary_windows(
+            "prov-agy-login",
+            "acct_high00000001",
+            [("agy_gemini_models_weekly", {"quota_group": "gemini", "status": "warning", "utilization": 0.98})],
+        )
+    )
+    assert len(upserted) == 1
+    assert upserted[0][0] == "prov-agy-login"
+    assert upserted[0][1] == "agy_gemini_models_weekly"
+    assert upserted[0][2]["utilization"] == pytest.approx(0.15)
+    assert upserted[0][2]["status"] == "allowed"
+
+
+def test_pooled_codex_and_grok_session_homes_never_trigger_linked_login_fork(tmp_path: Path, monkeypatch):
+    """Pooled Codex/Grok session homes write .looper-pooled-account so startup linked_login inspection
+    never mistakes isolated pooled auth.json copies for host login forks; unpooled forks are still caught
+    and summarized; self_check reports OK when OAuth providers are fully covered by active pool accounts."""
+    from looper.agents import self_check
+    from looper.agents.runtimes import codex, codex_login, grok, grok_login, linked_login
+
+    local = tmp_path / ".local"
+    host_codex_auth = tmp_path / "host-codex-auth.json"
+    host_codex_auth.write_text('{"tokens":{"access_token":"host"}}', encoding="utf-8")
+    host_grok_auth = tmp_path / "host-grok-auth.json"
+    host_grok_auth.write_text('{"auth":{"access_token":"host"}}', encoding="utf-8")
+
+    # 1. Seed pooled Codex account and sync into codex/sessions/worker-1.
+    codex_vault = local / "accounts" / "codex" / "acct_dfc9ebf43cb8"
+    codex_vault.mkdir(parents=True)
+    (codex_vault / "auth.json").write_text('{"tokens":{"access_token":"pooled-codex"}}', encoding="utf-8")
+    codex_sel = account_pool.PoolAccountSelection(
+        account_id="acct_dfc9ebf43cb8",
+        provider_id="prov-codex-login",
+        runtime_type="codex",
+        label="codex@example.com",
+        auth_slot="default",
+        storage_relpath="codex/acct_dfc9ebf43cb8",
+    )
+    codex_pool_home = codex.write_pool_home(
+        local, f"{codex_login.CONFIG_MARKER}\nmodel = 'gpt-5'\n", "agents", pool_account=codex_sel
+    )
+    codex_session_home = local / "codex" / "sessions" / "worker-1"
+    codex._sync_home(codex_pool_home, codex_session_home)
+    assert (codex_session_home / linked_login.POOLED_HOME_MARKER).is_file()
+    assert (codex_session_home / "auth.json").is_file() and not (codex_session_home / "auth.json").is_symlink()
+
+    # inspect_homes must skip the pooled session home and keep its isolated auth.json intact.
+    assert codex_login.inspect_homes(local / "codex", host_codex_auth) == []
+    assert not (codex_session_home / "auth.json").is_symlink()
+    assert "pooled-codex" in (codex_session_home / "auth.json").read_text(encoding="utf-8")
+
+    # 2. Seed pooled Grok account and sync into grok/sessions/worker-1.
+    grok_vault = local / "accounts" / "grok" / "acct_999988887777"
+    grok_vault.mkdir(parents=True)
+    (grok_vault / "auth.json").write_text('{"auth":{"access_token":"pooled-grok"}}', encoding="utf-8")
+    grok_sel = account_pool.PoolAccountSelection(
+        account_id="acct_999988887777",
+        provider_id="prov-grok-login",
+        runtime_type="grok",
+        label="grok@example.com",
+        auth_slot="default",
+        storage_relpath="grok/acct_999988887777",
+    )
+    grok_pool_home = grok.write_pool_home(local, "model = 'grok-4'\n", "rules", pool_account=grok_sel)
+    grok_session_home = local / "grok" / "sessions" / "worker-1"
+    grok._sync_home(grok_pool_home, grok_session_home)
+    assert (grok_session_home / linked_login.POOLED_HOME_MARKER).is_file()
+    assert grok_login.inspect_homes(local / "grok", host_grok_auth) == []
+    assert not (grok_session_home / "auth.json").is_symlink()
+
+    # 3. Unpooled homes whose symlink was replaced by a regular copy are STILL detected,
+    #    and >3 problems are summarized cleanly instead of flooding the banner.
+    for idx in range(5):
+        bad_home = local / "codex" / "runs" / f"unpooled-{idx}"
+        bad_home.mkdir(parents=True)
+        (bad_home / "config.toml").write_text(f"{codex_login.CONFIG_MARKER}\n", encoding="utf-8")
+        (bad_home / "auth.json").write_text('{"tokens":{"access_token":"forked"}}', encoding="utf-8")
+    found = codex_login.inspect_homes(local / "codex", host_codex_auth)
+    assert len(found) == 5
+
+    saved_settings: dict[str, str] = {}
+
+    async def fake_put_settings(mapping):
+        saved_settings.update(mapping)
+
+    from looper.db import system_settings as db_sys
+
+    monkeypatch.setattr(db_sys, "put_settings", fake_put_settings)
+    detail = asyncio.run(linked_login.record_problems(codex_login.FORK_KEY, found))
+    assert "(+2 more homes)" in detail
+    assert detail.count("had become a copy") == 3
+
+    # 4. self_check reports OK when Codex OAuth providers are covered by active pooled accounts.
+    from looper.db import profile_registry
+
+    monkeypatch.setattr(profile_registry, "login_profile_count", AsyncMock(return_value=2))
+    monkeypatch.setattr(self_check, "_pooled_oauth_coverage", AsyncMock(return_value=(True, 1)))
+    monkeypatch.setattr(codex_login, "recorded_problem", AsyncMock(return_value={"at": "2026-12-16", "detail": "old"}))
+    chk = asyncio.run(self_check.codex_login_check())
+    assert chk.status == self_check.OK
+    assert "managed by account pool" in chk.detail

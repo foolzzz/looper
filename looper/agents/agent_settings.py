@@ -808,6 +808,7 @@ async def load_agent_settings(
     *, profile_id: str | None = None, profile_source: Layer | None = None, wait: bool = True,
     schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
     use_id: str | None = None, session_key: str | None = None,
+    new_session: bool = True, sticky_account_id: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -912,8 +913,15 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    if session_key is not None:
-        return await _check_profile_settings(settings, AgentType(role), wait=wait, session_key=session_key)
+    if session_key is not None or not new_session or sticky_account_id is not None:
+        return await _check_profile_settings(
+            settings,
+            AgentType(role),
+            wait=wait,
+            session_key=session_key,
+            new_session=new_session,
+            sticky_account_id=sticky_account_id,
+        )
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 
@@ -990,6 +998,8 @@ async def _check_profile_settings(
     *,
     wait: bool = True,
     session_key: str | None = None,
+    new_session: bool = True,
+    sticky_account_id: str | None = None,
 ) -> AgentSettings:
     problem = profile_problem(settings.profile, role)
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
@@ -1006,13 +1016,32 @@ async def _check_profile_settings(
                     provider.id,
                     runtime_type,
                     settings.profile.model,
+                    touch=wait,
                     session_key=session_key,
                     profile_id=settings.profile.id,
+                    new_session=new_session,
+                    sticky_account_id=sticky_account_id,
                 )
                 if selected is not None:
                     settings = replace(settings, pool_account=selected)
+                else:
+                    exhausted = await account_pool.pool_exhausted_problem(
+                        provider.id,
+                        runtime_type,
+                        settings.profile.model,
+                        new_session=new_session,
+                    )
+                    problem = f"Agent Profile {settings.profile.name!r} cannot run: {exhausted}"
         else:
             problem = await _login_problem(settings.profile, wait=wait)
+            if problem is None and new_session and settings.profile.provider.auth is AuthKind.OAUTH:
+                high_util = await account_pool.unpooled_new_session_problem(
+                    provider.id,
+                    runtime_type,
+                    settings.profile.model,
+                )
+                if high_util is not None:
+                    problem = f"Agent Profile {settings.profile.name!r} cannot run: {high_util}"
     if (problem is None and isinstance(settings.profile, ResolvedAgentProfile)
             and _profile_cost_source(settings.profile) is CostSource.PROVIDER_PRICE):
         from ..db import profile_registry

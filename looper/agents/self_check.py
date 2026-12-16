@@ -359,6 +359,47 @@ async def refresh_claude(previous: list[dict[str, str]], claude_bin: str = "clau
     return None
 
 
+async def _pooled_oauth_coverage(runtime_type: str, *, pool: Any = None) -> tuple[bool, int]:
+    """Return ``(all_providers_covered, active_account_count)`` for OAuth providers of ``runtime_type``.
+
+    When every OAuth provider of ``runtime_type`` used by Agent Profiles has at least one ``active``
+    account in ``provider_pool_accounts``, runs execute on isolated pooled credentials rather than
+    the host machine's single-account login file.
+    """
+    from ..db.connection import get_pool
+
+    try:
+        conn = pool or get_pool()
+        rows = await conn.fetch(
+            """
+            SELECT DISTINCT p.id AS provider_id
+            FROM agent_profiles ap
+            JOIN llm_models m ON m.id = ap.model_id
+            JOIN llm_providers p ON p.id = m.provider_id
+            WHERE p.auth = 'oauth' AND p.oauth_runtime_type = $1
+            """,
+            runtime_type,
+        )
+        provider_ids = [r["provider_id"] for r in rows]
+        if not provider_ids:
+            return False, 0
+        counts = await conn.fetch(
+            """
+            SELECT provider_id, count(*) AS cnt
+            FROM provider_pool_accounts
+            WHERE provider_id = ANY($1::text[]) AND status = 'active'
+            GROUP BY provider_id
+            """,
+            provider_ids,
+        )
+        by_provider = {r["provider_id"]: int(r["cnt"]) for r in counts}
+        if all(by_provider.get(pid, 0) > 0 for pid in provider_ids):
+            return True, sum(by_provider.values())
+        return False, sum(by_provider.values())
+    except Exception:
+        return False, 0
+
+
 async def codex_login_check() -> Check:
     """``check_codex_login`` with the server's pool, read now (``/api/v1/system/status`` asks on every poll; the probe's
     answer is reused for a while)."""
@@ -367,6 +408,10 @@ async def codex_login_check() -> Check:
 
     try:
         profiles = await profile_registry.login_profile_count("codex")
+        if profiles:
+            all_pooled, active_count = await _pooled_oauth_coverage("codex")
+            if all_pooled and active_count > 0:
+                return Check("codex_login", "Codex login", OK, f"managed by account pool ({active_count} active)")
         problem = await codex_login.recorded_problem()
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the Codex login", exc_info=True)
@@ -438,6 +483,10 @@ async def grok_login_check() -> Check:
 
     try:
         profiles = await profile_registry.login_profile_count("grok")
+        if profiles:
+            all_pooled, active_count = await _pooled_oauth_coverage("grok")
+            if all_pooled and active_count > 0:
+                return Check("grok_login", "Grok login", OK, f"managed by account pool ({active_count} active)")
         problem = await grok_login.recorded_problem()
     except Exception:
         logger.warning("cannot read whether an Agent Profile uses the Grok login", exc_info=True)
@@ -1052,8 +1101,10 @@ class _DatabaseFacts:
     schema_change_pending: bool | None = None
     codex_login_profiles: int | None = None
     codex_login_problem: dict[str, str] | None = None
+    codex_pooled_active: int = 0
     grok_login_profiles: int | None = None
     grok_login_problem: dict[str, str] | None = None
+    grok_pooled_active: int = 0
     cursor_login_profiles: int | None = None
     coco_login_profiles: int | None = None
     coco_login_problem: dict[str, str] | None = None
@@ -1089,14 +1140,17 @@ async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _Databa
             lark_enabled = False
         try:
             profiles: int | None = await login_profile_count("codex", pool=conn)
-            problem = await recorded_problem(pool=conn)
+            codex_pooled, codex_pooled_active = await _pooled_oauth_coverage("codex", pool=conn)
+            problem = None if (codex_pooled and codex_pooled_active > 0) else await recorded_problem(pool=conn)
             grok_profiles: int | None = await login_profile_count("grok", pool=conn)
-            grok_problem = await grok_login.recorded_problem(pool=conn)
+            grok_pooled, grok_pooled_active = await _pooled_oauth_coverage("grok", pool=conn)
+            grok_problem = None if (grok_pooled and grok_pooled_active > 0) else await grok_login.recorded_problem(pool=conn)
             cursor_profiles: int | None = await login_profile_count("cursor-agent", pool=conn)
             coco_profiles: int | None = await login_profile_count("coco", pool=conn)
             coco_problem = await coco_login.recorded_problem(pool=conn)
         except asyncpg.UndefinedTableError:  # a genuinely empty database
             profiles, problem, grok_profiles, grok_problem = 0, None, 0, None
+            codex_pooled, codex_pooled_active, grok_pooled, grok_pooled_active = False, 0, False, 0
             cursor_profiles = 0
             coco_profiles, coco_problem = 0, None
         claude_in_use = await claude_runtime_in_use(pool=conn)
@@ -1117,8 +1171,10 @@ async def _database_facts(dsn: str, command: OpsConfig | None = None) -> _Databa
             schema_change_pending=pending,
             codex_login_profiles=profiles,
             codex_login_problem=problem,
+            codex_pooled_active=codex_pooled_active if codex_pooled else 0,
             grok_login_profiles=grok_profiles,
             grok_login_problem=grok_problem,
+            grok_pooled_active=grok_pooled_active if grok_pooled else 0,
             cursor_login_profiles=cursor_profiles,
             coco_login_profiles=coco_profiles,
             coco_login_problem=coco_problem,
@@ -1189,9 +1245,17 @@ async def run_checks(ops: OpsConfig, *, claude_bin: str = "claude", command: boo
     from .runtimes.codex_login import probe_login
 
     claude = await asyncio.to_thread(check_claude, claude_bin, facts.claude_in_use)
-    codex = await asyncio.to_thread(check_codex_login, facts.codex_login_profiles, facts.codex_login_problem,
-                                    probe_login)
-    grok = check_grok_login(facts.grok_login_profiles, facts.grok_login_problem, grok_login.probe_login)
+    codex = (
+        Check("codex_login", "Codex login", OK, f"managed by account pool ({facts.codex_pooled_active} active)")
+        if facts.codex_login_profiles and facts.codex_pooled_active > 0
+        else await asyncio.to_thread(check_codex_login, facts.codex_login_profiles, facts.codex_login_problem,
+                                     probe_login)
+    )
+    grok = (
+        Check("grok_login", "Grok login", OK, f"managed by account pool ({facts.grok_pooled_active} active)")
+        if facts.grok_login_profiles and facts.grok_pooled_active > 0
+        else check_grok_login(facts.grok_login_profiles, facts.grok_login_problem, grok_login.probe_login)
+    )
     cursor = await asyncio.to_thread(check_cursor_login, facts.cursor_login_profiles, cursor_login.probe_login,
                                     cursor_login.user_mcp_refusal())
     coco = await asyncio.to_thread(check_coco_login, facts.coco_login_profiles, facts.coco_login_problem,

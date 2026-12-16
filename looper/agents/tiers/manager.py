@@ -3275,7 +3275,18 @@ class ManagerAgent:
             operator_thread = session.route.chat  # an operator session's profile is the one in its registry row
         if operator_thread is not None and self.agent_id == DEFAULT_MANAGER_ID:
             own = {"manager_session": False, "operator_thread": operator_thread}
-        agent_settings = await load_agent_settings(AgentType.MANAGER, manager_id=self.agent_id, wait=wait, **own)
+        has_existing_session = bool(session.session_id)
+        if not has_existing_session:
+            session.sticky_pool_account_id = None
+        sticky_account_id = session.sticky_pool_account_id if has_existing_session else None
+        agent_settings = await load_agent_settings(
+            AgentType.MANAGER,
+            manager_id=self.agent_id,
+            wait=wait,
+            new_session=not has_existing_session,
+            sticky_account_id=sticky_account_id,
+            **own,
+        )
         if agent_settings.error is not None:
             return (self._agent_settings or agent_settings) if fallback else agent_settings
         override = session.pool_account_override if session.pool_account_override is not None else getattr(self, "_pool_account_override", None)
@@ -3307,9 +3318,13 @@ class ManagerAgent:
                     preferred_account_id=pinned,
                     profile_id=agent_settings.profile.id,
                     touch=False,
+                    new_session=not has_existing_session,
+                    sticky_account_id=sticky_account_id,
                 )
                 if reselected is not None:
                     agent_settings = replace(agent_settings, pool_account=reselected)
+        if own_thread and wait and agent_settings.pool_account is not None:
+            session.sticky_pool_account_id = agent_settings.pool_account.account_id
         if own_thread:  # a view of another session must not replace the cache of the session that runs
             self._agent_settings = agent_settings
         return agent_settings

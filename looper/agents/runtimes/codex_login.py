@@ -166,9 +166,45 @@ def _inspect_start_homes(runtime_root: Path) -> list[LinkProblem]:
     return inspect_homes(codex_dir, login_file()) if codex_dir.is_dir() else []
 
 
+def _mark_legacy_pooled_homes(codex_dir: Path) -> None:
+    """Tag pre-marker pooled session homes holding a regular ``auth.json`` so startup inspection skips them."""
+    run_sessions = Path(codex_dir) / RUN_SESSIONS
+    tasks = (sorted(p for p in run_sessions.iterdir() if p.is_dir() and not p.is_symlink())
+             if run_sessions.is_dir() else [])
+    for parent in (Path(codex_dir) / "sessions", *tasks):
+        if not parent.is_dir():
+            continue
+        for home in parent.iterdir():
+            if home.name.startswith(".") or home.is_symlink() or not home.is_dir():
+                continue
+            auth = home / LOGIN_FILE
+            marker = home / linked_login.POOLED_HOME_MARKER
+            try:
+                if auth.is_file() and not auth.is_symlink() and not os.path.lexists(marker):
+                    marker.write_text("pooled\n", encoding="utf-8")
+                    os.chmod(marker, 0o600)
+            except OSError:
+                continue
+
+
 async def inspect_at_start(runtime_root: Path) -> str | None:
     """Inspect every home under ``runtime_root`` when the server starts (a run the server did not see end);
     what was recorded, or None."""
+    try:
+        from ..self_check import _pooled_oauth_coverage
+
+        all_pooled, active_count = await _pooled_oauth_coverage("codex")
+    except Exception:
+        all_pooled, active_count = False, 0
+    if all_pooled and active_count > 0:
+        codex_dir = Path(runtime_root).absolute() / ".local" / "codex"
+        if codex_dir.is_dir():
+            await asyncio.to_thread(_mark_legacy_pooled_homes, codex_dir)
+        try:
+            await clear_problem()
+        except Exception:
+            pass
+        return None
     return await linked_login.inspect_and_record(lambda: _inspect_start_homes(runtime_root), record_problems)
 
 

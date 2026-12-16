@@ -933,7 +933,9 @@ def _sync_home(source: Path, destination: Path, *, home: CodexHome = CODEX) -> N
     os.chmod(destination, 0o700)
     src_login = source / home.login.LOGIN_FILE
     login = Path(os.readlink(src_login)) if src_login.is_symlink() else None
+    marker = destination / ".looper-pooled-account"
     if login is not None:
+        marker.unlink(missing_ok=True)
         home.login.link_login(destination, login)
     elif src_login.is_file():
         from .. import account_pool
@@ -944,6 +946,7 @@ def _sync_home(source: Path, destination: Path, *, home: CodexHome = CODEX) -> N
         raw = account_pool._read_bounded_regular(src_login, account_pool.MAX_CREDENTIAL_BYTES)
         if raw:
             account_pool._atomic_write_private(dst_login, raw)
+            account_pool._atomic_write_private(marker, b"pooled\n")
     for name in (home.config, "AGENTS.md"):
         text = (source / name).read_text(encoding="utf-8")
         target = destination / name
