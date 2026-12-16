@@ -379,9 +379,17 @@ export function ImportSessionDialog({
         {error && (
           <div
             role="alert"
-            className="mx-5 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            className="mx-5 mt-3 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
           >
-            {error}
+            <span className="min-w-0 flex-1">{error}</span>
+            <button
+              type="button"
+              aria-label={tx("关闭错误提示", "Dismiss error")}
+              onClick={() => setError(null)}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 transition-opacity hover:bg-destructive/15 hover:opacity-100"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
           </div>
         )}
 
@@ -389,9 +397,17 @@ export function ImportSessionDialog({
           <div
             role="status"
             data-session-sync-notice=""
-            className="mx-5 mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+            className="mx-5 mt-3 flex items-start justify-between gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-xs text-success"
           >
-            {syncNotice}
+            <span className="min-w-0 flex-1">{syncNotice}</span>
+            <button
+              type="button"
+              aria-label={tx("关闭同步提示", "Dismiss notice")}
+              onClick={() => setSyncNotice(null)}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 transition-opacity hover:bg-success/15 hover:opacity-100"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
           </div>
         )}
 
@@ -622,17 +638,20 @@ export function CliSessionRelayBar({
   const [link, setLink] = useState<SessionLinkResult | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState("");
+  const [syncError, setSyncError] = useState("");
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<CliSessionProvider>("claude-code");
   const [handoff, setHandoff] = useState<PrepareCliHandoffResult | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [handoffError, setHandoffError] = useState("");
+  const [handoffRetryNonce, setHandoffRetryNonce] = useState(0);
   const [copiedField, setCopiedField] = useState<"command" | "prompt" | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setLink(null);
     setSyncStatus("");
+    setSyncError("");
     setPopoverOpen(false);
     setHandoff(null);
     setHandoffError("");
@@ -719,12 +738,13 @@ export function CliSessionRelayBar({
     const ctrl = new AbortController();
     void generateHandoff(selectedProvider, ctrl.signal);
     return () => ctrl.abort();
-  }, [popoverOpen, selectedProvider, generateHandoff]);
+  }, [popoverOpen, selectedProvider, handoffRetryNonce, generateHandoff]);
 
   const handleSync = useCallback(async () => {
     if (syncing || !sessionId.trim()) return;
     setSyncing(true);
     setSyncStatus("");
+    setSyncError("");
     try {
       const res = await syncImportedSession(sessionId.trim());
       setLink((prev) => (prev
@@ -742,7 +762,7 @@ export function CliSessionRelayBar({
       );
       onSynced?.();
     } catch (err: unknown) {
-      setSyncStatus(errorText(err));
+      setSyncError(errorText(err));
     } finally {
       setSyncing(false);
     }
@@ -772,10 +792,7 @@ export function CliSessionRelayBar({
       {link?.linked && link.provider && (
         <span
           data-cli-origin-badge={link.provider}
-          className={cn(
-            "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium",
-            providerBadgeStyle(link.provider),
-          )}
+          className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 font-medium text-foreground"
         >
           <span>{tx(`来自 ${link.provider_label ?? link.provider}`, `From ${link.provider_label ?? link.provider}`)}</span>
         </span>
@@ -788,7 +805,7 @@ export function CliSessionRelayBar({
           disabled={syncing}
           onClick={() => void handleSync()}
           className={cn(
-            "inline-flex h-6 items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300",
+            "inline-flex h-6 items-center gap-1 rounded-full border border-success/40 bg-success/10 px-2 font-medium text-success transition-colors hover:bg-success/20 disabled:opacity-50",
             FOCUS,
           )}
         >
@@ -797,9 +814,27 @@ export function CliSessionRelayBar({
         </button>
       )}
 
-      {syncStatus && (
+      {syncStatus && !syncError && (
         <span role="status" data-cli-sync-status="" className="text-[11px] text-muted-foreground">
           {syncStatus}
+        </span>
+      )}
+
+      {syncError && (
+        <span
+          role="alert"
+          data-cli-sync-error=""
+          className="inline-flex items-center gap-1 rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-[11px] text-destructive"
+        >
+          <span>{syncError}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭同步错误", "Dismiss sync error")}
+            onClick={() => setSyncError("")}
+            className="flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-destructive/15"
+          >
+            <X className="h-2.5 w-2.5" aria-hidden="true" />
+          </button>
         </span>
       )}
 
@@ -869,9 +904,36 @@ export function CliSessionRelayBar({
               <span>{tx("正在生成交接文件与命令…", "Preparing handoff brief and command…")}</span>
             </div>
           ) : handoffError ? (
-            <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-              {handoffError}
-            </p>
+            <div
+              role="alert"
+              data-cli-handoff-error=""
+              className="space-y-2 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-[11px] text-destructive"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <span className="min-w-0 flex-1">{handoffError}</span>
+                <button
+                  type="button"
+                  aria-label={tx("关闭错误提示", "Dismiss error")}
+                  onClick={() => setHandoffError("")}
+                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 hover:bg-destructive/15 hover:opacity-100"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-cli-handoff-retry=""
+                  onClick={() => setHandoffRetryNonce((n) => n + 1)}
+                  className="h-6 gap-1 border-destructive/30 px-2 text-[11px] text-destructive hover:bg-destructive/15"
+                >
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  <span>{tx("重试", "Retry")}</span>
+                </Button>
+              </div>
+            </div>
           ) : handoff ? (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -881,7 +943,7 @@ export function CliSessionRelayBar({
                     : tx("跨 CLI 交接", "Cross-CLI handoff")}
                 </span>
                 {!handoff.cwd_exists && (
-                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
+                  <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning">
                     {tx("目录不存在", "Directory missing")}
                   </span>
                 )}
@@ -897,7 +959,7 @@ export function CliSessionRelayBar({
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-foreground/85 hover:bg-accent"
                   >
                     {copiedField === "command" ? (
-                      <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                      <Check className="h-3 w-3 text-success" aria-hidden="true" />
                     ) : (
                       <Copy className="h-3 w-3" aria-hidden="true" />
                     )}
@@ -922,7 +984,7 @@ export function CliSessionRelayBar({
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-foreground/85 hover:bg-accent"
                   >
                     {copiedField === "prompt" ? (
-                      <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                      <Check className="h-3 w-3 text-success" aria-hidden="true" />
                     ) : (
                       <Copy className="h-3 w-3" aria-hidden="true" />
                     )}

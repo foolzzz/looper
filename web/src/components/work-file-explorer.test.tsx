@@ -641,6 +641,7 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
 
     // Tab inserts 2 spaces; Shift+Tab outdents 2 spaces.
     const textarea = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑文件内容"]')!;
+    expect(textarea.getAttribute("wrap")).toBe("off");
     textarea.selectionStart = 0;
     textarea.selectionEnd = 0;
     await act(async () => {
@@ -649,11 +650,20 @@ describe("WorkFileExplorer quick-edit with optimistic lock", () => {
     expect(textarea.value).toBe("  line1\nline2\n");
     expect(host.querySelector("[data-tab-dirty-dot]")?.textContent).toContain("●");
 
-    // Attempting to switch to other.ts while dirty prompts confirmation and cancels when declined.
+    // Attempting to switch to other.ts, exit edit mode, or refresh while dirty prompts confirmation and cancels when declined.
     const otherBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "other.ts")!;
     await act(async () => { otherBtn.click(); });
     expect(confirmMock).toHaveBeenCalledTimes(1);
     expect(host.querySelector<HTMLElement>('[data-file-tab="main.ts"]')?.dataset.active).toBe("true");
+
+    const exitEditBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "退出编辑")!;
+    await act(async () => { exitEditBtn.click(); });
+    expect(confirmMock).toHaveBeenCalledTimes(2);
+    expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑文件内容"]')).not.toBeNull();
+
+    const refreshBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "刷新")!;
+    await act(async () => { refreshBtn.click(); });
+    expect(confirmMock).toHaveBeenCalledTimes(3);
 
     // Toggle inline Preview Diff -> shows removed/added lines.
     const diffBtn = host.querySelector<HTMLButtonElement>("[data-preview-diff-toggle]")!;

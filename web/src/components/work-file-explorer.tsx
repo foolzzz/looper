@@ -918,19 +918,17 @@ export function WorkFileExplorer({
 
   const handleToggleEdit = useCallback(() => {
     if (!canEdit || !fileData) return;
-    setEditing((prev) => {
-      const next = !prev;
-      setDraftContent(fileData.content);
-      setPreviewDiff(false);
-      setSaveError("");
-      setSaveNotice("");
-      setConflictInfo(null);
-      return next;
-    });
-  }, [canEdit, fileData]);
+    if (editing && !confirmDiscardIfDirty()) return;
+    setEditing(!editing);
+    setDraftContent(fileData.content);
+    setPreviewDiff(false);
+    setSaveError("");
+    setSaveNotice("");
+    setConflictInfo(null);
+  }, [canEdit, confirmDiscardIfDirty, editing, fileData]);
 
   const handleSave = useCallback(async () => {
-    if (!canEdit || !fileData?.sha256 || saving || !isDirty || (!taskId && !projectId)) return;
+    if (!canEdit || !fileData?.sha256 || saving || !isDirty || Boolean(conflictInfo) || (!taskId && !projectId)) return;
     setSaving(true);
     setSaveError("");
     setSaveNotice("");
@@ -961,7 +959,7 @@ export function WorkFileExplorer({
     } finally {
       setSaving(false);
     }
-  }, [canEdit, fileData, saving, isDirty, taskId, projectId, draftContent, tx]);
+  }, [canEdit, conflictInfo, fileData, saving, isDirty, taskId, projectId, draftContent, tx]);
 
   const handleReloadLatest = useCallback(() => {
     setConflictInfo(null);
@@ -1127,7 +1125,10 @@ export function WorkFileExplorer({
             variant="ghost"
             size="sm"
             disabled={treeLoading}
-            onClick={() => setRevision((n) => n + 1)}
+            onClick={() => {
+              if (!confirmDiscardIfDirty()) return;
+              setRevision((n) => n + 1);
+            }}
             className="h-7 px-2 text-xs"
           >
             <RefreshCw className={cn("mr-1 h-3 w-3", treeLoading && "animate-spin")} aria-hidden="true" />
@@ -1341,7 +1342,7 @@ export function WorkFileExplorer({
                             data-tab-dirty-dot=""
                             title={tx("有未保存的改动", "Unsaved changes")}
                             aria-label={tx("未保存", "Unsaved")}
-                            className="shrink-0 text-[10px] leading-none text-amber-500"
+                            className="shrink-0 text-[10px] leading-none text-warning"
                           >
                             ●
                           </span>
@@ -1409,7 +1410,7 @@ export function WorkFileExplorer({
                         type="button"
                         data-saved-reference-btn=""
                         onClick={() => onReferencePath(`@${selectedPath}`)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300"
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-success/30 bg-success/10 px-1.5 py-0.5 text-[10px] font-medium text-success transition-colors hover:bg-success/20"
                       >
                         <AtSign className="h-2.5 w-2.5" aria-hidden="true" />
                         <span>{tx(`引用到对话 (@${selectedPath})`, `Reference (@${selectedPath})`)}</span>
@@ -1523,9 +1524,21 @@ export function WorkFileExplorer({
                 )}
 
                 {saveError && (
-                  <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
-                    {saveError}
-                  </p>
+                  <div
+                    role="alert"
+                    data-file-save-error=""
+                    className="flex items-start justify-between gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+                  >
+                    <span className="min-w-0 flex-1">{saveError}</span>
+                    <button
+                      type="button"
+                      aria-label={tx("关闭保存错误", "Dismiss save error")}
+                      onClick={() => setSaveError("")}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 hover:bg-destructive/15 hover:opacity-100"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
                 )}
 
                 <div className="min-h-0 flex-1 overflow-auto p-3">
@@ -1568,9 +1581,9 @@ export function WorkFileExplorer({
                       <div className="flex items-center justify-between border-b border-border/70 bg-muted/30 px-3 py-1 text-[11px] text-muted-foreground">
                         <span>{tx("保存前改动预览", "Changes before saving")}</span>
                         <span className="tabular-nums">
-                          <span className="text-emerald-600 dark:text-emerald-400">+{diffStats.added}</span>
+                          <span className="text-success">+{diffStats.added}</span>
                           {" / "}
-                          <span className="text-rose-600 dark:text-rose-400">-{diffStats.removed}</span>
+                          <span className="text-destructive">-{diffStats.removed}</span>
                         </span>
                       </div>
                       <div className="max-h-[60vh] overflow-auto">
@@ -1580,8 +1593,8 @@ export function WorkFileExplorer({
                             data-diff-kind={line.kind}
                             className={cn(
                               "flex items-start px-2",
-                              line.kind === "add" && "bg-emerald-500/12 text-emerald-900 dark:text-emerald-200",
-                              line.kind === "remove" && "bg-rose-500/12 text-rose-900 dark:text-rose-200",
+                              line.kind === "add" && "bg-success/15 text-success",
+                              line.kind === "remove" && "bg-destructive/15 text-destructive",
                             )}
                           >
                             <span className="w-8 shrink-0 select-none pr-2 text-right text-[10px] text-muted-foreground/65">
@@ -1617,9 +1630,11 @@ export function WorkFileExplorer({
                         ref={editorRef}
                         aria-label={tx("编辑文件内容", "Edit file content")}
                         value={draftContent}
+                        wrap="off"
                         onChange={(e) => {
                           setDraftContent(e.target.value);
                           if (saveNotice) setSaveNotice("");
+                          if (saveError) setSaveError("");
                         }}
                         onScroll={(e) => {
                           if (gutterRef.current) {
@@ -1628,7 +1643,7 @@ export function WorkFileExplorer({
                         }}
                         onKeyDown={handleEditorKeyDown}
                         spellCheck={false}
-                        className="h-full min-h-[16rem] min-w-0 flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-5 text-foreground outline-none"
+                        className="h-full min-h-[16rem] min-w-0 flex-1 resize-none overflow-x-auto whitespace-pre bg-transparent p-3 font-mono text-xs leading-5 text-foreground outline-none"
                       />
                     </div>
                   ) : isMarkdown && !rawMarkdown && fileData ? (

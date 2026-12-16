@@ -423,4 +423,93 @@ describe("CliSessionRelayBar", () => {
     expect(host.querySelector("[data-cli-origin-badge]")).toBeNull();
     expect(host.querySelector("[data-cli-handoff-trigger]")).not.toBeNull();
   });
+
+  it("renders dismissible syncError alert and retries prepareCliHandoff from handoffError banner", async () => {
+    let handoffAttempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith("/api/v1/session_import/get_session_link")) {
+          return Response.json({
+            status: "ok",
+            result: {
+              linked: true,
+              session_id: "op-err-1",
+              provider: "codex",
+              provider_label: "Codex",
+              external_id: "019b1234-5678-7abc-8def-1234567890ab",
+              cwd: "/work/alpha",
+              cwd_exists: true,
+              imported_count: 1,
+              upstream_total_count: 3,
+              has_upstream_updates: true,
+              resume_command: "codex resume 019b1234-5678-7abc-8def-1234567890ab",
+            },
+          });
+        }
+        if (String(url).endsWith("/api/v1/session_import/sync_session")) {
+          return new Response(
+            JSON.stringify({ status: "error", error: { code: "unavailable", message: "sync failed" } }),
+            { status: 500, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (String(url).endsWith("/api/v1/session_import/prepare_cli_handoff")) {
+          handoffAttempts += 1;
+          if (handoffAttempts === 1) {
+            return new Response(
+              JSON.stringify({ status: "error", error: { code: "unavailable", message: "disk busy" } }),
+              { status: 500, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return Response.json({
+            status: "ok",
+            result: {
+              session_id: "op-err-1",
+              provider: "codex",
+              provider_label: "Codex",
+              cwd: "/work/alpha",
+              cwd_exists: true,
+              command: "cd /work/alpha && codex resume 019b1234-5678-7abc-8def-1234567890ab",
+              handoff_path: "/rt/.local/cli-handoffs/op-err-1.md",
+              handoff_prompt: "Read /rt/.local/cli-handoffs/op-err-1.md",
+              is_native_resume: true,
+            },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    act(() => {
+      root.render(<CliSessionRelayBar sessionId="op-err-1" />);
+    });
+    await settle();
+
+    // Sync failure renders dedicated dismissible alert (not status).
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-cli-sync-updates]")!.click();
+    });
+    await settle();
+    const syncAlert = host.querySelector("[data-cli-sync-error]");
+    expect(syncAlert?.getAttribute("role")).toBe("alert");
+    expect(syncAlert?.textContent).toContain("sync failed");
+    await act(async () => {
+      syncAlert?.querySelector<HTMLButtonElement>("button")?.click();
+    });
+    expect(host.querySelector("[data-cli-sync-error]")).toBeNull();
+
+    // Handoff error renders Retry button and succeeds on retry.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>("[data-cli-handoff-trigger]")!.click();
+    });
+    await settle();
+    expect(host.querySelector("[data-cli-handoff-error]")?.textContent).toContain("disk busy");
+    const retryBtn = host.querySelector<HTMLButtonElement>("[data-cli-handoff-retry]")!;
+    await act(async () => {
+      retryBtn.click();
+    });
+    await settle();
+    expect(handoffAttempts).toBe(2);
+    expect(host.querySelector("[data-cli-handoff-command]")?.textContent).toContain("codex resume");
+  });
 });

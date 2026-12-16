@@ -27,7 +27,7 @@ import {
   type ProjectKnowledge,
   type TaskInfo,
 } from "@/lib/api";
-import { useLocale, type Locale } from "@/lib/i18n";
+import { useLocale, useWorkLocale, type Locale } from "@/lib/i18n";
 import { ADVISOR_LIMITS, ROOM_LIMITS, type AdvisorLimitField, type RoomLimitField } from "@/lib/room";
 import { AGENT_PROFILE } from "@/lib/settings-pages";
 import { useProjects } from "@/lib/use-projects";
@@ -695,7 +695,7 @@ function ExecutionCard({ project, onOpen }: { project: Project; onOpen: () => vo
 }
 
 function ProjectWorkspaceFilesCard({ project }: { project: Project }) {
-  const { tx } = useLocale();
+  const { tx } = useWorkLocale();
   const [expanded, setExpanded] = useState(false);
 
   return (
