@@ -902,6 +902,126 @@ describe("work conversation", () => {
     expect(input().placeholder).toBe("Replying… Enter queues");
     expect(container.querySelector("[data-steer-fallback-button]")?.textContent).toBe("Prioritize next");
   });
+
+  it("uploads, previews, references, and deletes task multimodal attachments from task conversation", async () => {
+    let attachments = [
+      {
+        attachment_id: "att_conv1",
+        filename: "error.png",
+        stored_name: "att_conv1-error.png",
+        relative_path: ".looper-attachments/att_conv1-error.png",
+        mime_type: "image/png",
+        size_bytes: 1024,
+        sha256: "a".repeat(64),
+        created_at: "2026-10-16T00:00:00Z",
+      },
+    ];
+    const uploads: Record<string, unknown>[] = [];
+    const deletes: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      if (String(url) === "/api/v1/tasks/attachments_list") {
+        return json({
+          task_id: "t-att-conv",
+          kind: "ok",
+          directory: ".looper-attachments",
+          attachments,
+          reason: null,
+        });
+      }
+      if (String(url) === "/api/v1/tasks/attachment_upload") {
+        uploads.push(body);
+        const created = {
+          attachment_id: "att_conv2",
+          filename: String(body.filename),
+          stored_name: `att_conv2-${String(body.filename)}`,
+          relative_path: `.looper-attachments/att_conv2-${String(body.filename)}`,
+          mime_type: String(body.mime_type || "image/png"),
+          size_bytes: 512,
+          sha256: "b".repeat(64),
+          created_at: "2026-10-16T00:02:00Z",
+        };
+        attachments = [...attachments, created];
+        return json({ task_id: "t-att-conv", attachment: created });
+      }
+      if (String(url) === "/api/v1/tasks/attachment_delete") {
+        deletes.push(String(body.attachment_id));
+        attachments = attachments.filter((a) => a.attachment_id !== body.attachment_id);
+        return json({ task_id: "t-att-conv", attachment_id: String(body.attachment_id), deleted: true });
+      }
+      if (String(url) === "/api/v1/tasks/file_read") {
+        return json({
+          task_id: "t-att-conv",
+          kind: "ok",
+          path: String(body.path),
+          encoding: "base64",
+          mime_type: "image/png",
+          content: "data:image/png;base64,iVBORw0KGgo=",
+          size: 1024,
+          truncated: false,
+          binary: false,
+          sha256: "a".repeat(64),
+          reason: null,
+        });
+      }
+      return json({});
+    }));
+
+    const onDraft = vi.fn();
+    await show(
+      <WorkConversation
+        identity={{ kind: "task", taskId: "t-att-conv" }}
+        canSend
+        messages={[]}
+        history="empty"
+        draft="请看截图"
+        onDraft={onDraft}
+        staged={[]}
+        onStaged={vi.fn()}
+        onSend={vi.fn()}
+      />,
+    );
+    await flush();
+
+    const strip = container.querySelector("[data-work-task-attachments]")!;
+    expect(strip).not.toBeNull();
+    expect(strip.textContent).toContain("error.png");
+    expect(strip.textContent).toContain("PNG");
+    expect(strip.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+
+    // Reference inserts @.looper-attachments/... into draft.
+    const refBtn = container.querySelector<HTMLButtonElement>('[data-reference-task-attachment="att_conv1"]')!;
+    await act(async () => { refBtn.click(); });
+    expect(onDraft).toHaveBeenCalledWith("请看截图 @.looper-attachments/att_conv1-error.png");
+
+    // Preview opens inline attachment preview card.
+    const previewBtn = container.querySelector<HTMLButtonElement>('[data-preview-task-attachment="att_conv1"]')!;
+    await act(async () => { previewBtn.click(); });
+    await flush();
+    expect(container.querySelector("[data-task-attachment-preview] img")?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+
+    // Clipboard image paste uploads to task workspace attachments API.
+    const pastedFile = new File(["img-bytes"], "pasted.png", { type: "image/png" });
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { items: [{ kind: "file", getAsFile: () => pastedFile }] },
+    });
+    await act(async () => { input().dispatchEvent(pasteEvent); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    await flush();
+
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].filename).toBe("pasted.png");
+    expect(container.querySelector('[data-work-task-attachment="att_conv2"]')).not.toBeNull();
+
+    // Delete removes attachment.
+    const delBtn = container.querySelector<HTMLButtonElement>('[data-delete-task-attachment="att_conv1"]')!;
+    await act(async () => { delBtn.click(); });
+    await flush();
+    expect(deletes).toEqual(["att_conv1"]);
+    expect(container.querySelector('[data-work-task-attachment="att_conv1"]')).toBeNull();
+  });
 });
 
 function json(result: unknown): Response {

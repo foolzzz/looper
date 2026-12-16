@@ -220,6 +220,96 @@ describe("WorkSplitPane", () => {
     expect(persisted).not.toContain("task:ctx-5");
     expect(persisted).toContain("task:ctx-6");
   });
+
+  it("toggles wide-screen 3-column split preset, persists secondary inspector state, and locks viewport overflow", async () => {
+    act(() => { applyLocale("zh"); });
+    const onClose = vi.fn();
+    await act(async () => {
+      root.render(
+        <WorkSplitPane
+          taskId="task-wide"
+          left={<div>对话栏</div>}
+          activeTab="files"
+          onTabChange={vi.fn()}
+          onClose={onClose}
+          renderRight={(t) => <div data-rendered-inspector={t}>检查器:{t}</div>}
+        />,
+      );
+    });
+
+    const pane = host.querySelector<HTMLElement>("[data-work-split-pane]")!;
+    expect(pane.dataset.splitColumns).toBe("2");
+    expect(pane.className).toContain("min-h-0");
+    expect(pane.className).toContain("min-w-0");
+    expect(pane.className).toContain("overflow-hidden");
+    expect(host.querySelector("[data-work-split-third]")).toBeNull();
+
+    // Toggle to 3-column wide-screen preset.
+    const preset3 = host.querySelector<HTMLButtonElement>('[data-split-preset="3"]')!;
+    expect(preset3.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => { preset3.click(); });
+
+    expect(pane.dataset.splitColumns).toBe("3");
+    expect(preset3.getAttribute("aria-pressed")).toBe("true");
+    const third = host.querySelector<HTMLElement>("[data-work-split-third]")!;
+    expect(third).toBeTruthy();
+    expect(third.className).toContain("min-h-0");
+    expect(third.className).toContain("min-w-0");
+    expect(third.className).toContain("overflow-hidden");
+    expect(third.className).toContain("xl:flex");
+    expect(third.textContent).toContain("检查器:diff");
+
+    // Switch secondary column tab to preview and resize secondary separator via keyboard.
+    const secondaryPreview = third.querySelector<HTMLButtonElement>('[data-secondary-tab="preview"]')!;
+    await act(async () => { secondaryPreview.click(); });
+    expect(third.textContent).toContain("检查器:preview");
+
+    const secondarySep = host.querySelector<HTMLElement>('[data-work-split-separator="secondary"]')!;
+    expect(secondarySep.getAttribute("aria-valuenow")).toBe("30");
+    await act(async () => {
+      secondarySep.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    expect(secondarySep.getAttribute("aria-valuenow")).toBe("33");
+
+    // Verify localStorage persistence & restore across remount.
+    expect(readWorkSplitState("task-wide")).toEqual({
+      open: true,
+      ratio: 50,
+      tab: "files",
+      columns: 3,
+      secondaryTab: "preview",
+      secondaryRatio: 33,
+    });
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <WorkSplitPane
+          taskId="task-wide"
+          left={<div>对话栏</div>}
+          activeTab="files"
+          onTabChange={vi.fn()}
+          onClose={onClose}
+          renderRight={(t) => <div data-rendered-inspector={t}>检查器:{t}</div>}
+        />,
+      );
+    });
+    expect(host.querySelector<HTMLElement>("[data-work-split-pane]")?.dataset.splitColumns).toBe("3");
+    expect(host.querySelector<HTMLElement>("[data-work-split-third]")?.textContent).toContain("检查器:preview");
+    expect(host.querySelector<HTMLElement>('[data-work-split-separator="secondary"]')?.getAttribute("aria-valuenow")).toBe("33");
+
+    // Switch back to 2-column preset clears 3-column state cleanly.
+    const preset2 = host.querySelector<HTMLButtonElement>('[data-split-preset="2"]')!;
+    await act(async () => { preset2.click(); });
+    expect(host.querySelector("[data-work-split-third]")).toBeNull();
+    expect(readWorkSplitState("task-wide")).toEqual({ open: true, ratio: 50, tab: "files" });
+
+    // Single-column preset calls onClose.
+    const preset1 = host.querySelector<HTMLButtonElement>('[data-split-preset="1"]')!;
+    await act(async () => { preset1.click(); });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });
 
 describe("WorkFileExplorer", () => {
