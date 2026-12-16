@@ -257,8 +257,8 @@ describe("WorkDiffViewer", () => {
           result: { task_id: "t-steer", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [makeFile()] },
         });
       }
-      if (String(url).includes("/operator_chat/steer")) {
-        return Response.json({ status: "ok", result: { steered: true } });
+      if (String(url).includes("/operator_chat/send")) {
+        return Response.json({ status: "ok", result: { correlation_id: "c-steer" } });
       }
       return Response.json({ status: "ok", result: {} });
     }));
@@ -283,11 +283,11 @@ describe("WorkDiffViewer", () => {
     await act(async () => { steerBtn.click(); });
     await settle();
 
-    const steerCall = calls.find((c) => c.url.includes("/operator_chat/steer"));
-    expect(steerCall).toBeTruthy();
-    expect(steerCall?.body.session_id).toBe("task-chat:t-steer");
-    expect(String(steerCall?.body.message)).toContain("立即修复空指针");
-    expect(calls.some((c) => c.url.includes("/operator_chat/send"))).toBe(false);
+    const sendCalls = calls.filter((c) => c.url.includes("/operator_chat/send"));
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0].body.session_id).toBe("planner-t-steer");
+    expect(sendCalls[0].body.delivery).toBe("steer");
+    expect(String(sendCalls[0].body.text)).toContain("立即修复空指针");
     expect(onSent).toHaveBeenCalledOnce();
     expect(host.querySelector('[role="status"]')?.textContent).toContain("中段纠偏");
   });
@@ -304,7 +304,7 @@ describe("WorkDiffViewer", () => {
           result: { task_id: "t-fb", kind: "ok", scope: "task_branch", truncated: false, reason: null, files: [makeFile()] },
         });
       }
-      if (String(url).includes("/operator_chat/steer")) {
+      if (String(url).includes("/operator_chat/send") && body.delivery === "steer") {
         return new Response(
           JSON.stringify({ status: "error", error: { code: "not_running", message: "Task is idle" } }),
           { status: 409 },
@@ -339,11 +339,12 @@ describe("WorkDiffViewer", () => {
     await act(async () => { steerBtn.click(); });
     await settle();
 
-    expect(calls.some((c) => c.url.includes("/operator_chat/steer"))).toBe(true);
-    const sendCall = calls.find((c) => c.url.includes("/operator_chat/send"));
-    expect(sendCall).toBeTruthy();
-    expect(sendCall?.body.session_id).toBe("task-chat:t-fb");
-    expect(String(sendCall?.body.text)).toContain("Add null check");
+    const sendCalls = calls.filter((c) => c.url.includes("/operator_chat/send"));
+    expect(sendCalls).toHaveLength(2);
+    expect(sendCalls[0].body.delivery).toBe("steer");
+    expect(sendCalls[1].body.delivery).toBeUndefined();
+    expect(sendCalls[1].body.session_id).toBe("task-chat:t-fb");
+    expect(String(sendCalls[1].body.text)).toContain("Add null check");
     expect(onSent).toHaveBeenCalledOnce();
     expect(host.querySelector('[role="status"]')?.textContent).toContain("regular chat");
   });

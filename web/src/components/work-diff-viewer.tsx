@@ -363,13 +363,7 @@ export function WorkDiffViewer({
 
       if (strategy === "steer") {
         try {
-          const steerRes = await callV1<{ steered?: boolean; correlation_id?: string }>(
-            "/api/v1/operator_chat/steer",
-            { session_id: `task-chat:${taskId}`, message: text },
-          );
-          if ("status" in steerRes) {
-            throw new V1Error(202, "unavailable", steerRes.impact);
-          }
+          await sendChat(text, sessionId, randomId(), target, { delivery: "steer" });
           setComments([]);
           setSendStatus(tx(
             "已通过中段纠偏发送评审意见，运行中智能体将立即处理。",
@@ -378,7 +372,7 @@ export function WorkDiffViewer({
           onSentToAgent?.();
           return;
         } catch {
-          // Task is idle or steer endpoint is unavailable: gracefully fall back to standard chat send.
+          // Task is idle or steer delivery is unavailable: gracefully fall back to standard chat send.
           await sendChat(text, sessionId, randomId(), target);
           setComments([]);
           setSendStatus(tx(
