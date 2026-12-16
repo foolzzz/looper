@@ -367,6 +367,98 @@
         border-color: var(--accent);
       }
 
+      /* On-Demand Context Snap Bar */
+      .context-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        min-height: 22px;
+      }
+      .ctx-trigger {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px dashed var(--border);
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .ctx-trigger:hover:not(:disabled) {
+        background: var(--btn-bg);
+        border-style: solid;
+        color: var(--fg);
+      }
+      .ctx-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 22px;
+        max-width: 230px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .ctx-chip:hover:not(:disabled) {
+        background: var(--btn-hover);
+        color: var(--fg);
+      }
+      .ctx-chip.active {
+        background: var(--chip-bg);
+        border-color: var(--chip-border);
+        color: var(--accent);
+      }
+      .ctx-chip.active:hover:not(:disabled) {
+        background: var(--chip-bg);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .ctx-chip-check {
+        font-size: 10px;
+        line-height: 1;
+        flex-shrink: 0;
+        opacity: 0.85;
+      }
+      .ctx-chip-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .ctx-empty {
+        font-size: 11px;
+        color: var(--muted);
+        padding: 0 4px;
+      }
+      .ctx-icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 22px;
+        min-width: 22px;
+        padding: 0 5px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .ctx-icon-btn:hover:not(:disabled) {
+        background: var(--btn-hover);
+        color: var(--fg);
+      }
+
       .footer {
         display: flex;
         justify-content: space-between;
@@ -519,6 +611,8 @@
         autofocus
       ></textarea>
 
+      <div id="context-bar" class="context-bar" role="region" aria-label="Context snapshot"></div>
+
       <div class="footer">
         <div class="footer-left">
           <span id="status" class="status" role="status" aria-live="polite"></span>
@@ -556,6 +650,7 @@
       const recentBox = document.getElementById("recent-box");
       const chipsEl = document.getElementById("chips");
       const inputEl = document.getElementById("prompt");
+      const contextBarEl = document.getElementById("context-bar");
       const statusEl = document.getElementById("status");
       const hintsEl = document.getElementById("hints");
       const btnWatch = document.getElementById("btn-watch");
@@ -583,6 +678,13 @@
       let activeGateKey = "";
       let gateReplyMode = "reply"; // "reply" | "reject"
       let attachments = []; // { id, filename, filePath, previewDataUrl, contentBase64, isImage }
+      let contextSnap = null;
+      let contextSnapLoading = false;
+      let contextSelection = {
+        includeApp: false,
+        includeClipboardText: false,
+        includeClipboardImage: false,
+      };
       let watchModeEnabled = false;
       let watchIntervalId = 0;
       let watchTimeoutId = 0;
@@ -692,6 +794,7 @@
         renderGateBanner();
         renderRecentMessages(latestMessages);
         renderChips();
+        renderContextBar();
       }
 
       function setStatus(text, kind) {
@@ -1130,7 +1233,228 @@
         renderChips();
       }
 
-      function composeFinalText(rawText, targetKind) {
+      function buildClipboardPreviewTooltip(snap) {
+        if (!snap || !snap.clipboardText) return "";
+        const previewLimit = 280;
+        const normalized = snap.clipboardText.trim();
+        const snippet =
+          normalized.length > previewLimit
+            ? normalized.slice(0, previewLimit).trimEnd() + "…"
+            : normalized;
+        const heading = tx(
+          `点击切换附带剪贴板文本（已自动脱敏，${snap.clipboardChars} 字${snap.clipboardTruncated ? "，已截断至 4000 字" : ""}）：`,
+          `Click to toggle clipboard text (secrets redacted, ${snap.clipboardChars} chars${snap.clipboardTruncated ? ", truncated to 4000" : ""}):`,
+        );
+        return `${heading}\n${snippet}`;
+      }
+
+      function hasActiveContextSelection() {
+        if (!contextSnap) return false;
+        return Boolean(
+          (contextSelection.includeApp && contextSnap.frontmostApp) ||
+            (contextSelection.includeClipboardText && contextSnap.clipboardText) ||
+            (contextSelection.includeClipboardImage &&
+              contextSnap.hasClipboardImage &&
+              contextSnap.clipboardImageSummary),
+        );
+      }
+
+      function resetContextSnapState() {
+        contextSnap = null;
+        contextSnapLoading = false;
+        contextSelection = {
+          includeApp: false,
+          includeClipboardText: false,
+          includeClipboardImage: false,
+        };
+        renderContextBar();
+      }
+
+      async function triggerContextSnap(isRefresh) {
+        if (contextSnapLoading || typeof api.captureContextSnap !== "function") return;
+        contextSnapLoading = true;
+        renderContextBar();
+        try {
+          const snap = await api.captureContextSnap();
+          contextSnap = snap || null;
+          if (!isRefresh) {
+            contextSelection = {
+              includeApp: false,
+              includeClipboardText: false,
+              includeClipboardImage: false,
+            };
+          } else if (contextSnap) {
+            if (!contextSnap.frontmostApp) contextSelection.includeApp = false;
+            if (!contextSnap.clipboardText) contextSelection.includeClipboardText = false;
+            if (!contextSnap.hasClipboardImage || !contextSnap.clipboardImageSummary) {
+              contextSelection.includeClipboardImage = false;
+            }
+          }
+        } catch (err) {
+          setStatus(
+            err instanceof Error ? err.message : tx("读取上下文失败", "Failed to snap context"),
+            "error",
+          );
+        } finally {
+          contextSnapLoading = false;
+          renderContextBar();
+          inputEl.focus();
+        }
+      }
+
+      function createContextChip(label, tooltip, active, onToggle) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ctx-chip" + (active ? " active" : "");
+        btn.setAttribute("role", "switch");
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+        btn.title = tooltip;
+
+        const check = document.createElement("span");
+        check.className = "ctx-chip-check";
+        check.textContent = active ? "✓" : "+";
+        btn.appendChild(check);
+
+        const labelEl = document.createElement("span");
+        labelEl.className = "ctx-chip-label";
+        labelEl.textContent = label;
+        btn.appendChild(labelEl);
+
+        btn.addEventListener("click", () => {
+          onToggle();
+          renderContextBar();
+          inputEl.focus();
+        });
+        return btn;
+      }
+
+      function renderContextBar() {
+        contextBarEl.textContent = "";
+        contextBarEl.setAttribute("aria-label", tx("上下文快照", "Context snapshot"));
+
+        if (!contextSnap) {
+          const trigger = document.createElement("button");
+          trigger.id = "btn-context-snap";
+          trigger.type = "button";
+          trigger.className = "ctx-trigger";
+          trigger.disabled = contextSnapLoading;
+          trigger.textContent = contextSnapLoading
+            ? tx("抓取上下文中…", "Snapping…")
+            : tx("+ 附带上下文", "+ Context");
+          trigger.title = tx(
+            "按需抓取当前前台应用与剪贴板上下文（自动脱敏，勾选后才会随消息发送）",
+            "Snap foreground app and clipboard on demand (secrets redacted; attached only when checked)",
+          );
+          trigger.addEventListener("click", () => void triggerContextSnap(false));
+          contextBarEl.appendChild(trigger);
+          scheduleResize();
+          return;
+        }
+
+        let chipCount = 0;
+
+        if (contextSnap.frontmostApp) {
+          chipCount += 1;
+          const appSummary = contextSnap.windowTitle
+            ? `${contextSnap.frontmostApp} — ${contextSnap.windowTitle}`
+            : contextSnap.frontmostApp;
+          contextBarEl.appendChild(
+            createContextChip(
+              tx(`前台应用: ${contextSnap.frontmostApp}`, `App: ${contextSnap.frontmostApp}`),
+              tx(`点击切换附带前台应用：${appSummary}`, `Click to toggle foreground app: ${appSummary}`),
+              contextSelection.includeApp,
+              () => {
+                contextSelection.includeApp = !contextSelection.includeApp;
+              },
+            ),
+          );
+        }
+
+        if (contextSnap.clipboardText) {
+          chipCount += 1;
+          const label = tx(
+            `剪贴板文本 (${contextSnap.clipboardChars}字${contextSnap.clipboardTruncated ? "·截断" : ""})`,
+            `Clipboard (${contextSnap.clipboardChars} chars${contextSnap.clipboardTruncated ? " · trunc" : ""})`,
+          );
+          contextBarEl.appendChild(
+            createContextChip(
+              label,
+              buildClipboardPreviewTooltip(contextSnap),
+              contextSelection.includeClipboardText,
+              () => {
+                contextSelection.includeClipboardText = !contextSelection.includeClipboardText;
+              },
+            ),
+          );
+        }
+
+        if (contextSnap.hasClipboardImage && contextSnap.clipboardImageSummary) {
+          chipCount += 1;
+          contextBarEl.appendChild(
+            createContextChip(
+              tx(
+                `剪贴板图片 (${contextSnap.clipboardImageSummary})`,
+                `Clipboard Image (${contextSnap.clipboardImageSummary})`,
+              ),
+              tx(
+                `点击切换附带剪贴板图片信息（${contextSnap.clipboardImageSummary}）；按 ⌘V 可直接粘贴原图`,
+                `Click to toggle clipboard image info (${contextSnap.clipboardImageSummary}); press ⌘V to paste image`,
+              ),
+              contextSelection.includeClipboardImage,
+              () => {
+                contextSelection.includeClipboardImage = !contextSelection.includeClipboardImage;
+              },
+            ),
+          );
+        }
+
+        if (chipCount === 0) {
+          const empty = document.createElement("span");
+          empty.className = "ctx-empty";
+          empty.textContent = tx("暂无可用前台或剪贴板上下文", "No foreground or clipboard context");
+          contextBarEl.appendChild(empty);
+        }
+
+        const refreshBtn = document.createElement("button");
+        refreshBtn.id = "btn-context-refresh";
+        refreshBtn.type = "button";
+        refreshBtn.className = "ctx-icon-btn";
+        refreshBtn.disabled = contextSnapLoading;
+        refreshBtn.textContent = "↻";
+        refreshBtn.setAttribute("aria-label", tx("刷新上下文", "Refresh context"));
+        refreshBtn.title = tx("重新抓取剪贴板与前台上下文", "Refresh context snapshot");
+        refreshBtn.addEventListener("click", () => void triggerContextSnap(true));
+        contextBarEl.appendChild(refreshBtn);
+
+        const dismissBtn = document.createElement("button");
+        dismissBtn.id = "btn-context-dismiss";
+        dismissBtn.type = "button";
+        dismissBtn.className = "ctx-icon-btn";
+        dismissBtn.textContent = "×";
+        dismissBtn.setAttribute("aria-label", tx("收起上下文", "Dismiss context"));
+        dismissBtn.title = tx("清除并收起上下文", "Clear and collapse context");
+        dismissBtn.addEventListener("click", () => {
+          resetContextSnapState();
+          inputEl.focus();
+        });
+        contextBarEl.appendChild(dismissBtn);
+
+        scheduleResize();
+      }
+
+      async function resolveSelectedContextBlock() {
+        if (!hasActiveContextSelection() || typeof api.formatContextSnap !== "function") {
+          return "";
+        }
+        try {
+          const formatted = await api.formatContextSnap(contextSnap, contextSelection, currentLocale);
+          return typeof formatted === "string" ? formatted : "";
+        } catch {
+          return "";
+        }
+      }
+
+      function composeFinalText(rawText, targetKind, contextBlock) {
         const lines = [];
         const trimmed = rawText.trim();
         if (trimmed) {
@@ -1149,6 +1473,10 @@
         }
         if (lines.length === 0 && attachments.length > 0) {
           lines.push(`Attached: ${attachments.map((a) => a.filename).join(", ")}`);
+        }
+        const cleanContext = typeof contextBlock === "string" ? contextBlock.trim() : "";
+        if (cleanContext) {
+          lines.push(cleanContext);
         }
         return lines.join("\n\n");
       }
@@ -1220,7 +1548,8 @@
         const openAfter = Boolean(options && options.openAfter);
         const watchReply = Boolean(options && options.watchReply);
         const target = getSelectedTarget();
-        const text = composeFinalText(inputEl.value, target.kind);
+        const contextBlock = await resolveSelectedContextBlock();
+        const text = composeFinalText(inputEl.value, target.kind, contextBlock);
         if (!text) return;
 
         stopWatchReply(false);
@@ -1264,6 +1593,7 @@
             inputEl.value = "";
             attachments = [];
             renderChips();
+            resetContextSnapState();
             autoGrowPrompt();
             const resolvedSessionId = res.sessionId || targetSessionId || null;
             if (res.messageId) {
@@ -1322,7 +1652,8 @@
 
       async function launchDirectTask() {
         if (busy) return;
-        const requirement = composeFinalText(inputEl.value, "task");
+        const contextBlock = await resolveSelectedContextBlock();
+        const requirement = composeFinalText(inputEl.value, "task", contextBlock);
         if (!requirement) return;
 
         stopWatchReply(false);
@@ -1337,6 +1668,7 @@
             inputEl.value = "";
             attachments = [];
             renderChips();
+            resetContextSnapState();
             autoGrowPrompt();
             setStatus(tx(`任务已创建 (${res.taskId})`, `Task created (${res.taskId})`), "ok");
             setTimeout(() => api.closeQuickAsk(), 220);
@@ -1653,6 +1985,7 @@
       api.onStateChanged(applyState);
       api.onQuickAskShown(() => {
         stopWatchReply(false);
+        resetContextSnapState();
         setStatus("");
         void refreshContext();
         setTimeout(() => inputEl.focus(), 30);
@@ -1660,6 +1993,7 @@
       if (typeof api.onQuickAskHidden === "function") {
         api.onQuickAskHidden(() => {
           stopWatchReply(false);
+          resetContextSnapState();
         });
       }
       if (typeof api.onQuickAskShortcut === "function") {
@@ -1673,6 +2007,7 @@
         });
       }
 
+      renderContextBar();
       void refreshContext();
       scheduleResize();
     </script>
