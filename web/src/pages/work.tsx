@@ -58,6 +58,7 @@ import { SettingsPage } from "@/pages/settings";
 import { MessageStreamPage } from "@/pages/message-stream";
 import { MemoryPage } from "@/pages/memory";
 import { IntentsPage } from "@/pages/intents";
+import { IncidentsPage } from "@/pages/incidents";
 import { DigitalEmployeeHubPage } from "@/pages/digital-employee-hub";
 import {
   archiveManagerSession, archiveTask, awaitingTaskWorkspace, fitWorkColumns, isArchivableTaskStatus, isMissingOperation, isUnstartedTask, markSeen, subscribeWorkActivity,
@@ -90,6 +91,7 @@ const EMBEDDED_VIEW_LABELS: Record<WorkEmbeddedViewPage, { zh: string; en: strin
   messages: { zh: "消息流", en: "Messages" },
   memory: { zh: "记忆", en: "Memory" },
   intents: { zh: "意图", en: "Intents" },
+  incidents: { zh: "故障", en: "Incidents" },
   employee: { zh: "数字员工", en: "Digital Employee" },
 };
 
@@ -1416,6 +1418,9 @@ function WorkPageContent({
                   )}
                   {selection.page === "intents" && (
                     <IntentsPage />
+                  )}
+                  {selection.page === "incidents" && (
+                    <IncidentsPage />
                   )}
                   {selection.page === "employee" && (
                     <DigitalEmployeeHubPage />

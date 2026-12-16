@@ -200,13 +200,14 @@ describe("Agent Profiles", () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it("shows a failed Coco login check with its sign-in fix", async () => {
+  it("shows a failed Coco login check in the compact banner linking to incidents", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { checks: [
       { id: "coco_login", label: "Coco login", status: "fail", detail: "not logged in", fix: "Run coco login" },
     ] } })));
     await act(async () => root.render(<ClaudeCheckBanner />));
-    expect(container.querySelector('[role="alert"]')!.textContent).toContain("Coco login: not logged in");
-    expect(container.textContent).toContain("To fix: Run coco login");
+    const alert = container.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("Coco login: not logged in");
+    expect(alert.querySelector('a[href="#work/view/incidents"]')).not.toBeNull();
     expect(container.textContent).not.toContain("then restart");
   });
 
@@ -303,7 +304,7 @@ describe("Agent Profiles", () => {
       detail: "Down for 11 minutes (not running)", fix: "Check Settings → Channels and the channel transport." }];
     await act(async () => vi.advanceTimersByTimeAsync(30000));
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Down for 11 minutes");
-    expect(container.textContent).toContain(checks[0].fix);
+    expect(container.querySelector('a[href="#work/view/incidents"]')).not.toBeNull();
     expect(container.textContent).not.toContain("Agents cannot run");
     expect(container.textContent).not.toContain("then restart");
     checks = [];
@@ -358,18 +359,17 @@ describe("Agent Profiles", () => {
     expect(option.textContent).toContain("takes only its own login");
   });
 
-  it("shows failed Cursor and TTADK checks with their own fixes", async () => {
+  it("summarizes failed Cursor and TTADK checks in a single compact alert bar", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "ok", result: { checks: [
       { id: "cursor_login", label: "Cursor login", status: "fail", detail: "Not signed in", fix: "Run cursor-agent login" },
       { id: "ttadk", label: "TTADK", status: "fail", detail: "Not available", fix: "Install ttadk" },
     ] } })));
     await act(async () => root.render(<ClaudeCheckBanner />));
     const problems = [...container.querySelectorAll('[role="alert"] p')].map((node) => node.textContent);
-    expect(problems).toHaveLength(2);
+    expect(problems).toHaveLength(1);
     expect(problems[0]).toContain("Cursor login: Not signed in");
-    expect(problems[0]).toContain("To fix: Run cursor-agent login");
-    expect(problems[1]).toContain("TTADK: Not available");
-    expect(problems[1]).toContain("To fix: Install ttadk");
+    expect(container.textContent).toContain("共 2 项");
+    expect(container.querySelector('a[href="#work/view/incidents"]')).not.toBeNull();
     expect(container.textContent).not.toContain("then restart");
   });
 

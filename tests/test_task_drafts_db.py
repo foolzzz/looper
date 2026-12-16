@@ -468,7 +468,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
         "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task",
         # Prompt Diet & Playbook Decomposer: operator-only deterministic preview, apply, snapshots & rollback; no Manager tool.
-        "prompt_diet.preview", "prompt_diet.apply", "prompt_diet.snapshots", "prompt_diet.rollback"}
+        "prompt_diet.preview", "prompt_diet.apply", "prompt_diet.snapshots", "prompt_diet.rollback",
+        # Built-in System Incidents Ledger: list, summary, acknowledge & resolve; no Manager tool.
+        "incidents.list", "incidents.summary", "incidents.acknowledge", "incidents.resolve"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
