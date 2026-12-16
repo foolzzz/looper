@@ -3,6 +3,7 @@ import {
   Bell,
   Check,
   Copy,
+  ExternalLink,
   Globe,
   Loader2,
   QrCode,
@@ -12,6 +13,7 @@ import {
   ShieldCheck,
   Smartphone,
   Trash2,
+  Usb,
   Wifi,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -24,14 +26,20 @@ import {
   configureMobilePush,
   configureRemoteAccessDirect,
   configureRemoteAccessRelay,
+  createIosUdidWatch,
   createMobilePairingCode,
+  detectUsbIosDevices,
   fetchMobileDevices,
   fetchMobilePushStatus,
   fetchRemoteAccessStatus,
   joinRemoteAccessRelay,
+  pollIosUdidWatch,
   revokeMobileDevice,
   testMobilePush,
   updateMobileDevice,
+  type IosUdidCaptured,
+  type IosUdidWatchCreate,
+  type IosUsbDetectResult,
   type MobileDevice,
   type MobileDeviceScope,
   type MobileDevicesList,
@@ -1031,6 +1039,243 @@ function RemoteAccessGuideCard() {
   );
 }
 
+function IosUdidHelperCard({
+  autoPrimaryPlaceholder,
+}: {
+  autoPrimaryPlaceholder: string;
+}) {
+  const id = useId();
+  const [urlOverride, setUrlOverride] = useState("");
+  const [watch, setWatch] = useState<IosUdidWatchCreate | null>(null);
+  const [captured, setCaptured] = useState<IosUdidCaptured | null>(null);
+  const [usbResult, setUsbResult] = useState<IosUsbDetectResult | null>(null);
+  const qrAction = useAction();
+  const usbAction = useAction();
+
+  const qrMatrix = useMemo(() => {
+    if (!watch) return null;
+    try {
+      return encodeQrMatrix(watch.help_url);
+    } catch {
+      return null;
+    }
+  }, [watch]);
+
+  useEffect(() => {
+    if (!watch || captured) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await pollIosUdidWatch(watch.watch_id);
+        if (cancelled) return;
+        if (res.captured) {
+          setCaptured(res.captured);
+        } else if (!res.active) {
+          setWatch(null);
+        }
+      } catch {
+        // Ignore transient poll errors while waiting for the iPhone callback.
+      }
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [watch, captured]);
+
+  const startQrWatch = async () => {
+    await qrAction.run(async () => {
+      setCaptured(null);
+      const created = await createIosUdidWatch({
+        public_url: urlOverride.trim() ? urlOverride.trim() : undefined,
+      });
+      setWatch(created);
+    });
+  };
+
+  const runUsbDetect = async () => {
+    await usbAction.run(async () => {
+      const detected = await detectUsbIosDevices();
+      setUsbResult(detected);
+    });
+  };
+
+  return (
+    <Card data-testid="ios-udid-helper-card">
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
+        <div className="space-y-1">
+          <CardTitle className="text-base text-foreground">
+            iOS 设备 UDID 获取助手 · iOS UDID Helper
+          </CardTitle>
+          <p className="text-xs text-muted-foreground">
+            便于 iPhone / iPad 在 Safari 访问 <code className="font-mono">/ios/udid</code> 通过临时描述文件一键读取 UDID，或直接检测本机 USB 连接的 iOS 设备（用于 Apple Developer 注册测试真机）。
+          </p>
+        </div>
+        <a
+          href="/ios/udid"
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+        >
+          <ExternalLink className="h-3.5 w-3.5" /> 打开帮助页 (/ios/udid)
+        </a>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid gap-3 md:grid-cols-[1fr_auto] md:items-end">
+          <div className="space-y-1">
+            <label htmlFor={`${id}-udid-url`} className={LABEL}>
+              手机访问地址覆盖（可选 · 推荐 HTTPS / 局域网 IP）
+            </label>
+            <Input
+              id={`${id}-udid-url`}
+              value={urlOverride}
+              onChange={(e) => setUrlOverride(e.target.value)}
+              placeholder={`自动推导: ${autoPrimaryPlaceholder}`}
+              className="font-mono text-xs"
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" onClick={() => void startQrWatch()} disabled={qrAction.busy}>
+              {qrAction.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <QrCode className="h-3.5 w-3.5" />}
+              生成扫码获取二维码
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void runUsbDetect()}
+              disabled={usbAction.busy}
+            >
+              {usbAction.busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Usb className="h-3.5 w-3.5" />}
+              检测本机 USB 设备
+            </Button>
+          </div>
+        </div>
+
+        {qrAction.error && <p role="alert" className="text-xs text-destructive">{qrAction.error}</p>}
+        {usbAction.error && <p role="alert" className="text-xs text-destructive">{usbAction.error}</p>}
+
+        {watch && (
+          <div className="rounded-lg border border-border bg-muted/20 p-4" data-testid="ios-udid-qr-panel">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+              {qrMatrix && (
+                <div className="shrink-0 rounded-md border border-border bg-white p-2.5">
+                  <svg
+                    role="img"
+                    aria-label="iOS UDID help page QR code"
+                    viewBox={`0 0 ${qrMatrix.size + 8} ${qrMatrix.size + 8}`}
+                    className="h-36 w-36"
+                    shapeRendering="crispEdges"
+                  >
+                    <rect width="100%" height="100%" fill="#ffffff" />
+                    {qrMatrix.modules.map((row, y) =>
+                      row.map((dark, x) =>
+                        dark ? <rect key={`${x}-${y}`} x={x + 4} y={y + 4} width={1} height={1} fill="#000000" /> : null,
+                      ),
+                    )}
+                  </svg>
+                </div>
+              )}
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant={captured ? "success" : "outline"}>
+                    {captured ? "已捕获设备 UDID" : "等待 iPhone Safari 扫码获取…"}
+                  </Badge>
+                  {watch.is_https ? (
+                    <Badge variant="success">HTTPS</Badge>
+                  ) : (
+                    <Badge variant="warning">HTTP</Badge>
+                  )}
+                  <Button type="button" size="sm" variant="ghost" onClick={() => setWatch(null)}>
+                    关闭
+                  </Button>
+                </div>
+
+                {watch.loopback_only && (
+                  <p role="alert" className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+                    当前服务仅监听本机回环地址（127.0.0.1），手机无法直接扫码访问。请在上方开启 LAN / Relay 远程访问，或在上方输入框填入可访问的 HTTPS 隧道地址；也可直接用数据线点击「检测本机 USB 设备」。
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="min-w-0 flex-1 break-all rounded border border-border bg-background px-2 py-1 font-mono text-[11px]">
+                    {watch.help_url}
+                  </code>
+                  <CopyButton value={watch.help_url} what="UDID help URL" />
+                </div>
+
+                <p className="text-[11px] text-muted-foreground">
+                  用 iPhone 系统相机扫码并在 Safari 中打开 → 点「一键获取本机 UDID」→ 在设置中安装临时描述文件后，UDID 会同时展示在手机并自动同步回此处（有效期 15 分钟）。
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {captured && (
+          <div
+            className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3.5 space-y-2"
+            data-testid="ios-udid-captured-result"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="success">已获取 UDID</Badge>
+                {captured.product && <Badge variant="outline">{captured.product}</Badge>}
+                {captured.version && <Badge variant="outline">iOS {captured.version}</Badge>}
+                {captured.device_name && <span className="text-xs font-medium">{captured.device_name}</span>}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <CopyButton value={captured.udid} what="iOS UDID" />
+                <CopyButton
+                  value={`${captured.device_name || captured.product || "iPhone"}\t${captured.udid}`}
+                  what="Apple Developer device line"
+                />
+              </div>
+            </div>
+            <code className="block break-all rounded border border-emerald-500/30 bg-background px-2.5 py-1.5 font-mono text-xs font-semibold">
+              {captured.udid}
+            </code>
+          </div>
+        )}
+
+        {usbResult && (
+          <div className="space-y-2" data-testid="ios-usb-detect-result">
+            {!usbResult.supported ? (
+              <p className="text-xs text-muted-foreground">
+                当前服务器运行在非 macOS 平台，USB 自动检测不可用，请使用上方二维码或 iPhone 访问 <code className="font-mono">/ios/udid</code>。
+              </p>
+            ) : usbResult.devices.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                未检测到 USB 连接的 iOS 设备。请用数据线连接 iPhone / iPad，解锁手机并在弹窗中点击「信任此电脑」后重试。
+              </p>
+            ) : (
+              <div className="divide-y divide-border rounded-md border border-border">
+                {usbResult.devices.map((dev) => (
+                  <div key={dev.udid} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                        <Smartphone className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>{dev.name}</span>
+                        {dev.os_version && <Badge variant="outline">iOS {dev.os_version}</Badge>}
+                        <Badge variant="outline">{dev.source}</Badge>
+                      </div>
+                      <code className="block break-all font-mono text-xs text-muted-foreground">{dev.udid}</code>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <CopyButton value={dev.udid} what={`${dev.name} UDID`} />
+                      <CopyButton value={`${dev.name}\t${dev.udid}`} what={`${dev.name} Apple Portal line`} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 /** Settings → Mobile Devices: Remote Access (direct & optional Relay), QR pairing, paired devices & direct APNs push. */
 export function DevicesSettingsSection() {
   const id = useId();
@@ -1102,6 +1347,7 @@ export function DevicesSettingsSection() {
   return (
     <div className="space-y-6">
       <RemoteAccessCard status={remoteAccess} onUpdated={setRemoteAccess} onRefresh={load} />
+      <IosUdidHelperCard autoPrimaryPlaceholder={autoPrimaryPlaceholder} />
 
       <Card>
         <CardHeader>

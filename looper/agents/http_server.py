@@ -38,7 +38,7 @@ from ..db.timing import ApiTiming, current_api_timing
 from .loop_watch import LoopWatch
 from ..ops_config import OpsConfig
 from . import (
-    api_v1, attention, config_imports, config_transfer, direct_tls, keeper, kept_dirs, knowledge,
+    api_v1, attention, config_imports, config_transfer, direct_tls, ios_udid, keeper, kept_dirs, knowledge,
     links, mobile_auth, mobile_push, operator_auth, overview, projects, request_guard,
     self_check, webhooks,
 )
@@ -390,6 +390,7 @@ class AgentHTTPServer:
         self._degraded = degraded
         # Mobile device pairing rate limiter and active SSE streams indexed by device_id.
         self._pairing_limiter = mobile_auth.PairingRateLimiter(clock=clock)
+        self._ios_udid = ios_udid.IosUdidRegistry(clock=clock)
         self._device_streams: dict[str, set[tuple[asyncio.Task[Any], asyncio.StreamWriter]]] = {}
         # Optional native TLS and unified direct/Relay remote access controller.
         self._tls_config = tls_config
@@ -1846,6 +1847,12 @@ class AgentHTTPServer:
         *,
         is_tls: bool = False,
     ) -> None:
+        if path == "/ios/udid" or path.startswith("/ios/udid/"):
+            await self._handle_ios_udid(
+                method, path, query, headers, body, peer_host, writer, is_tls=is_tls
+            )
+            return
+
         if path == "/api/mobile/pair/exchange":
             if method != "POST":
                 writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
@@ -1945,6 +1952,232 @@ class AgentHTTPServer:
                     if not t.done():
                         t.cancel()
                 await asyncio.gather(stream_task, disconnected, return_exceptions=True)
+            return
+
+        writer.write(_json_response(HTTP_404, {"error": "not found"}, headers=V1_HEADERS))
+        await writer.drain()
+
+    def _ios_udid_base_url(self, headers: Mapping[str, str], *, is_tls: bool) -> tuple[str, bool]:
+        forwarded_proto = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        scheme = "https" if (is_tls or forwarded_proto == "https") else "http"
+        host = headers.get("host", "").strip()
+        if not host:
+            bind = self._host.strip()
+            display_host = "127.0.0.1" if bind in ("", "0.0.0.0", "::", "[::]") else bind
+            host = f"{display_host}:{self._port}"
+        return f"{scheme}://{host}", scheme == "https"
+
+    @staticmethod
+    def _raw_response(
+        status: str,
+        content_type: str,
+        payload: bytes,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> bytes:
+        head = (
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            + _header_block(headers)
+            + "\r\n"
+        )
+        return head.encode("utf-8") + payload
+
+    async def _handle_ios_udid(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, str],
+        headers: Mapping[str, str],
+        body: bytes,
+        peer_host: str | None,
+        writer: asyncio.StreamWriter,
+        *,
+        is_tls: bool = False,
+    ) -> None:
+        registry = getattr(self, "_ios_udid", None)
+        if registry is None:
+            registry = ios_udid.IosUdidRegistry()
+            self._ios_udid = registry
+        base_url, effective_https = self._ios_udid_base_url(headers, is_tls=is_tls)
+        tls_cfg = getattr(self, "_tls_config", None)
+        has_tls_cert = bool(tls_cfg is not None and tls_cfg.cert_path is not None)
+
+        if path == "/ios/udid":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            watch_id = query.get("watch", "")
+            result_token = query.get("result", "")
+            result_record = registry.get_result(result_token) if result_token else None
+            err_msg = (
+                "查询结果已过期或无效，请重新点击下方按钮获取。"
+                if (result_token and result_record is None)
+                else ""
+            )
+            page_bytes = ios_udid.render_help_html(
+                result=result_record,
+                watch_id=watch_id,
+                watch_active=registry.has_active_watch(watch_id),
+                has_tls_cert=has_tls_cert,
+                is_https=effective_https,
+                error_message=err_msg,
+            )
+            writer.write(self._raw_response(
+                HTTP_200, "text/html; charset=utf-8", page_bytes, headers=ios_udid.UDID_PAGE_HEADERS
+            ))
+            await writer.drain()
+            return
+
+        if path == "/ios/udid/app.js":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            js_bytes = ios_udid.render_help_js()
+            writer.write(self._raw_response(
+                HTTP_200,
+                "application/javascript; charset=utf-8",
+                js_bytes,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            ))
+            await writer.drain()
+            return
+
+        if path == "/ios/udid/profile.mobileconfig":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            source = mobile_auth.client_ip_hint(headers, peer_host=peer_host)
+            allowed, retry_after = self._pairing_limiter.check_and_record(source)
+            if not allowed:
+                writer.write(_json_response(
+                    HTTP_429,
+                    {"error": "rate_limited"},
+                    headers={**V1_HEADERS, "Retry-After": str(retry_after)},
+                ))
+                await writer.drain()
+                return
+            watch_id = query.get("watch", "")
+            try:
+                _nonce, profile_bytes = registry.create_enrollment_profile(base_url, watch_id=watch_id)
+            except ios_udid.IosUdidError as exc:
+                writer.write(_json_response(HTTP_400, {"error": str(exc)}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            writer.write(self._raw_response(
+                HTTP_200,
+                "application/x-apple-aspen-config; charset=utf-8",
+                profile_bytes,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": 'attachment; filename="looper-udid.mobileconfig"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            ))
+            await writer.drain()
+            return
+
+        if path == "/ios/udid/enroll":
+            if method != "POST":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            source = mobile_auth.client_ip_hint(headers, peer_host=peer_host)
+            allowed, retry_after = self._pairing_limiter.check_and_record(source)
+            if not allowed:
+                writer.write(_json_response(
+                    HTTP_429,
+                    {"error": "rate_limited"},
+                    headers={**V1_HEADERS, "Retry-After": str(retry_after)},
+                ))
+                await writer.drain()
+                return
+            nonce = query.get("nonce", "")
+            try:
+                result_token, linked_watch = registry.complete_enrollment(nonce, body)
+            except ios_udid.IosUdidError as exc:
+                writer.write(_json_response(HTTP_400, {"error": str(exc)}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            params = {"result": result_token}
+            if linked_watch:
+                params["watch"] = linked_watch
+            # Apple iOS OTA Profile Service requires HTTP 301 Moved Permanently to hand back to Safari.
+            location = f"{base_url}/ios/udid?{urllib.parse.urlencode(params)}"
+            writer.write(self._raw_response(
+                "301 Moved Permanently",
+                "text/plain; charset=utf-8",
+                b"",
+                headers={"Location": location, "Cache-Control": "no-store"},
+            ))
+            await writer.drain()
+            return
+
+        if path == "/ios/udid/report":
+            if method != "POST":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            source = mobile_auth.client_ip_hint(headers, peer_host=peer_host)
+            allowed, retry_after = self._pairing_limiter.check_and_record(source)
+            if not allowed:
+                writer.write(_json_response(
+                    HTTP_429,
+                    {"error": "rate_limited"},
+                    headers={**V1_HEADERS, "Retry-After": str(retry_after)},
+                ))
+                await writer.drain()
+                return
+            data = self._v1_body(body)
+            if data is None:
+                writer.write(_json_response(HTTP_400, {"error": "invalid_request"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            try:
+                record = registry.report_manual_udid(
+                    str(data.get("watch_id") or ""),
+                    str(data.get("udid") or ""),
+                    device_name=str(data.get("device_name") or ""),
+                )
+            except ios_udid.IosUdidError as exc:
+                writer.write(_json_response(HTTP_400, {"error": str(exc)}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            writer.write(_json_response(HTTP_200, {"ok": True, "captured": record}, headers=V1_HEADERS))
+            await writer.drain()
+            return
+
+        if path == "/ios/udid/tls-cert.cer":
+            if method != "GET":
+                writer.write(_json_response(HTTP_405, {"error": "method not allowed"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            cert_path = tls_cfg.cert_path if tls_cfg is not None else None
+            if cert_path is None:
+                writer.write(_json_response(HTTP_404, {"error": "tls certificate not configured"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            try:
+                cert_bytes = await asyncio.to_thread(cert_path.read_bytes)
+            except OSError:
+                writer.write(_json_response(HTTP_404, {"error": "tls certificate unavailable"}, headers=V1_HEADERS))
+                await writer.drain()
+                return
+            writer.write(self._raw_response(
+                HTTP_200,
+                "application/x-x509-ca-cert",
+                cert_bytes,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": 'attachment; filename="looper-tls-cert.cer"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            ))
+            await writer.drain()
             return
 
         writer.write(_json_response(HTTP_404, {"error": "not found"}, headers=V1_HEADERS))

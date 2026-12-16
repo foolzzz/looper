@@ -892,6 +892,8 @@ AREAS: tuple[Area, ...] = (
 def access(path: str) -> Access:
     if path in SIGN_IN_PATHS:
         return Access.SIGN_IN
+    if path == "/ios/udid" or path.startswith("/ios/udid/"):
+        return Access.MOBILE
     return next((area.access for area in AREAS if path.startswith(area.prefix)), Access.DASHBOARD)
 
 

@@ -7,11 +7,14 @@ import {
   configureMobilePush,
   configureRemoteAccessDirect,
   configureRemoteAccessRelay,
+  createIosUdidWatch,
   createMobilePairingCode,
+  detectUsbIosDevices,
   fetchMobileDevices,
   fetchMobilePushStatus,
   fetchRemoteAccessStatus,
   joinRemoteAccessRelay,
+  pollIosUdidWatch,
   revokeMobileDevice,
   testMobilePush,
   updateMobileDevice,
@@ -35,6 +38,9 @@ vi.mock("@/lib/api", async (original) => ({
   configureRemoteAccessDirect: vi.fn(),
   configureRemoteAccessRelay: vi.fn(),
   joinRemoteAccessRelay: vi.fn(),
+  createIosUdidWatch: vi.fn(),
+  pollIosUdidWatch: vi.fn(),
+  detectUsbIosDevices: vi.fn(),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -318,5 +324,81 @@ describe("Mobile Devices Settings", () => {
       saveBtn.click();
     });
     expect(configureMobilePush).toHaveBeenCalled();
+  });
+
+  it("generates an iOS UDID QR watch, polls captured UDID, and detects USB-connected iOS devices", async () => {
+    vi.useFakeTimers();
+    vi.mocked(createIosUdidWatch).mockResolvedValue({
+      watch_id: "udidw_test12345678",
+      expires_at: "2026-12-16T06:00:00+00:00",
+      ttl_seconds: 900,
+      help_url: "http://127.0.0.1:8767/ios/udid?watch=udidw_test12345678",
+      base_url: "http://127.0.0.1:8767",
+      loopback_only: true,
+      is_https: false,
+      endpoints: [],
+    });
+    vi.mocked(pollIosUdidWatch).mockResolvedValue({
+      watch_id: "udidw_test12345678",
+      active: true,
+      expires_at: "2026-12-16T06:00:00+00:00",
+      captured: {
+        udid: "00008140-0011223344556677",
+        product: "iPhone17,1",
+        version: "18.2",
+        device_name: "My iPhone",
+        source: "ota_profile",
+        captured_at: "2026-12-16T05:45:00+00:00",
+        synced_to_desktop: true,
+      },
+    });
+    vi.mocked(detectUsbIosDevices).mockResolvedValue({
+      supported: true,
+      devices: [
+        {
+          udid: "00008130-00AABBCCDDEEFF11",
+          name: "Desk iPhone",
+          os_version: "18.2",
+          model: "",
+          source: "xctrace",
+        },
+      ],
+    });
+
+    await render();
+
+    const udidCard = host.querySelector('[data-testid="ios-udid-helper-card"]');
+    expect(udidCard?.textContent).toContain("/ios/udid");
+
+    const qrBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("生成扫码获取二维码"),
+    )!;
+    await act(async () => {
+      qrBtn.click();
+    });
+
+    expect(createIosUdidWatch).toHaveBeenCalledWith({ public_url: undefined });
+    const qrPanel = host.querySelector('[data-testid="ios-udid-qr-panel"]');
+    expect(qrPanel?.querySelector('svg[aria-label="iOS UDID help page QR code"]')).not.toBeNull();
+    expect(qrPanel?.textContent).toContain("127.0.0.1");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2600);
+    });
+    expect(pollIosUdidWatch).toHaveBeenCalledWith("udidw_test12345678");
+    const capturedEl = host.querySelector('[data-testid="ios-udid-captured-result"]');
+    expect(capturedEl?.textContent).toContain("00008140-0011223344556677");
+    expect(capturedEl?.textContent).toContain("iPhone17,1");
+
+    const usbBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("检测本机 USB 设备"),
+    )!;
+    await act(async () => {
+      usbBtn.click();
+    });
+    expect(detectUsbIosDevices).toHaveBeenCalled();
+    const usbEl = host.querySelector('[data-testid="ios-usb-detect-result"]');
+    expect(usbEl?.textContent).toContain("Desk iPhone");
+    expect(usbEl?.textContent).toContain("00008130-00AABBCCDDEEFF11");
   });
 });

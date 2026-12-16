@@ -140,10 +140,10 @@ export const SETTINGS_PAGES = [
     labelEn: "Mobile Devices",
     labelZh: "移动设备",
     descriptionEn:
-      "Pair native iOS/Android devices with 60-second one-time QR codes, manage per-device access scope and revocation, " +
+      "Pair native iOS/Android devices with 60-second one-time QR codes, obtain iOS device UDIDs via /ios/udid Safari profile or macOS USB detection for Apple Developer registration, manage per-device access scope and revocation, " +
       "and configure direct Apple APNs HTTP/2 push notifications.",
     descriptionZh:
-      "使用 60 秒一次性二维码配对原生 iOS/Android 设备，管理单设备访问范围与吊销，并配置 Apple APNs HTTP/2 推送通知。",
+      "使用 60 秒一次性二维码配对原生 iOS/Android 设备，内置 iOS UDID 获取帮助页（/ios/udid 描述文件扫码或 Mac USB 一键读取，用于 Apple 开发者注册测试真机），管理单设备访问范围与吊销，并配置 Apple APNs HTTP/2 推送通知。",
     icon: Smartphone,
   },
   {

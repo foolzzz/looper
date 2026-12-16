@@ -7,7 +7,7 @@ import urllib.parse
 from typing import Any
 
 from ...db import mobile_devices as db_mobile_devices
-from .. import mobile_push
+from .. import direct_tls, ios_udid, mobile_push, request_guard
 from ..api_v1 import Operation, STATUS, _BOOL, _INT, _NULL_STR, _STR, _array, _object, _summary
 from ..ops import ErrorCode, OpError
 from ..ops.service import _plain
@@ -271,6 +271,102 @@ OPERATIONS = (
         risk="write",
         operator_only=True,
     ),
+    Operation(
+        "mobile_devices.udid_watch_create",
+        "POST",
+        "/api/v1/mobile_devices/udid_watch_create",
+        _summary(
+            "Create a 15-minute iOS UDID capture watch session and reachable /ios/udid help URL for QR scanning. Operator only."
+        ),
+        "Create a 15-minute iOS UDID capture watch session and reachable /ios/udid help URL for QR scanning. Operator only.",
+        _object(
+            {
+                "public_url": {"type": "string", "maxLength": 512},
+                "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+            },
+            [],
+            closed=True,
+        ),
+        _object(
+            {
+                "watch_id": _STR,
+                "expires_at": _STR,
+                "ttl_seconds": _INT,
+                "help_url": _STR,
+                "base_url": _STR,
+                "loopback_only": _BOOL,
+                "is_https": _BOOL,
+                "endpoints": _array(ENDPOINT_SCHEMA),
+            },
+            closed=True,
+        ),
+        risk="write",
+        operator_only=True,
+    ),
+    Operation(
+        "mobile_devices.udid_watch_poll",
+        "POST",
+        "/api/v1/mobile_devices/udid_watch_poll",
+        _summary("Poll an active iOS UDID watch session for a device UDID captured from /ios/udid. Operator only."),
+        "Poll an active iOS UDID watch session for a device UDID captured from /ios/udid. Operator only.",
+        _object(
+            {"watch_id": {"type": "string", "minLength": 1, "maxLength": 96}},
+            ["watch_id"],
+            closed=True,
+        ),
+        _object(
+            {
+                "watch_id": _STR,
+                "active": _BOOL,
+                "expires_at": _NULL_STR,
+                "captured": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "udid": _STR,
+                        "product": _STR,
+                        "version": _STR,
+                        "device_name": _STR,
+                        "source": _STR,
+                        "captured_at": _STR,
+                        "synced_to_desktop": _BOOL,
+                    },
+                    "required": ["udid", "product", "version", "device_name", "source", "captured_at", "synced_to_desktop"],
+                    "additionalProperties": False,
+                },
+            },
+            closed=True,
+        ),
+        risk="read",
+        operator_only=True,
+    ),
+    Operation(
+        "mobile_devices.ios_usb_detect",
+        "POST",
+        "/api/v1/mobile_devices/ios_usb_detect",
+        _summary("Detect USB-connected iOS devices on macOS and return canonical Apple UDIDs. Operator only."),
+        "Detect USB-connected iOS devices on macOS and return canonical Apple UDIDs. Operator only.",
+        _object({}, [], closed=True),
+        _object(
+            {
+                "supported": _BOOL,
+                "devices": _array(
+                    _object(
+                        {
+                            "udid": _STR,
+                            "name": _STR,
+                            "os_version": _STR,
+                            "model": _STR,
+                            "source": _STR,
+                        },
+                        closed=True,
+                    )
+                ),
+            },
+            closed=True,
+        ),
+        risk="read",
+        operator_only=True,
+    ),
 )
 
 
@@ -444,5 +540,74 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
             runtime_root=runtime_root,
         )
         return _plain(result)
+
+    if op_id == "mobile_devices.udid_watch_create":
+        registry = getattr(server, "_ios_udid", None) if server is not None else None
+        if registry is None:
+            registry = ios_udid.IosUdidRegistry()
+            if server is not None:
+                server._ios_udid = registry
+        override_raw = arguments.get("public_url")
+        base_url = _validate_public_url(override_raw) if isinstance(override_raw, str) and override_raw.strip() else ""
+        ttl = int(arguments.get("ttl_seconds", ios_udid.DEFAULT_WATCH_TTL_SECONDS))
+        remote_access = getattr(server, "_remote_access", None) if server is not None else None
+        endpoints: list[dict[str, Any]] = []
+        if remote_access is not None:
+            snapshot = remote_access.status_snapshot()
+            endpoints = list(snapshot.get("recommended_endpoints") or [])
+        if not base_url:
+            non_loopback = [
+                ep["url"]
+                for ep in endpoints
+                if isinstance(ep.get("url"), str)
+                and not request_guard.is_loopback(urllib.parse.urlsplit(ep["url"]).hostname or "")
+            ]
+            https_preferred = [u for u in non_loopback if u.startswith("https://")]
+            if https_preferred:
+                base_url = https_preferred[0].rstrip("/")
+            elif non_loopback:
+                base_url = non_loopback[0].rstrip("/")
+            else:
+                stored = await mobile_push.load_public_url()
+                base_url = _default_server_url(server, stored).rstrip("/")
+                parsed_default = urllib.parse.urlsplit(base_url)
+                listen_host = str(getattr(server, "_host", "127.0.0.1") or "127.0.0.1") if server is not None else "127.0.0.1"
+                listen_port = int(getattr(server, "_port", 8767) or 8767) if server is not None else 8767
+                if request_guard.is_loopback(parsed_default.hostname or "") and not request_guard.is_loopback(listen_host):
+                    lan_ips = direct_tls.discover_lan_ipv4_addresses()
+                    if lan_ips:
+                        scheme = "https" if getattr(server, "_ssl_context", None) is not None else "http"
+                        base_url = f"{scheme}://{lan_ips[0]}:{listen_port}"
+        watch = registry.create_watch(ttl_seconds=ttl)
+        help_url = f"{base_url}/ios/udid?watch={urllib.parse.quote(watch['watch_id'], safe='')}"
+        parsed_base = urllib.parse.urlsplit(base_url)
+        return _plain(
+            {
+                "watch_id": watch["watch_id"],
+                "expires_at": watch["expires_at"],
+                "ttl_seconds": watch["ttl_seconds"],
+                "help_url": help_url,
+                "base_url": base_url,
+                "loopback_only": request_guard.is_loopback(parsed_base.hostname or ""),
+                "is_https": parsed_base.scheme == "https",
+                "endpoints": endpoints,
+            }
+        )
+
+    if op_id == "mobile_devices.udid_watch_poll":
+        registry = getattr(server, "_ios_udid", None) if server is not None else None
+        if registry is None:
+            return _plain(
+                {
+                    "watch_id": str(arguments["watch_id"]),
+                    "active": False,
+                    "expires_at": None,
+                    "captured": None,
+                }
+            )
+        return _plain(registry.poll_watch(arguments["watch_id"]))
+
+    if op_id == "mobile_devices.ios_usb_detect":
+        return _plain(await ios_udid.detect_usb_ios_devices())
 
     raise OpError(ErrorCode.NOT_FOUND, f"unknown operation {op_id}")
