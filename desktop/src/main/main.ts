@@ -1847,8 +1847,9 @@ function openQuickAskWindow(): void {
 
   // Capture the foreground non-Looper app once right before showing Quick Ask
   // so macOS does not report Looper itself once the floating window takes focus.
+  // Use a tight 300ms budget so Option+Space stays snappy even if osascript lags.
   void (async () => {
-    const frontmost = await readMacFrontmostApp();
+    const frontmost = await readMacFrontmostApp({ timeoutMs: 300 });
     if (seq !== quickAskOpenSeq) {
       return;
     }

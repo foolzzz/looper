@@ -69,6 +69,27 @@ describe("context-snap", () => {
 
       expect(redactSensitiveText(codeAndTrace)).toBe(codeAndTrace);
     });
+
+    it("redacts Stripe sk_live_/sk_test_ keys and does not cross newlines after Bearer", () => {
+      const livePrefix = ["sk", "live"].join("_");
+      const testPrefix = ["sk", "test"].join("_");
+      const fakeLive = `${livePrefix}_${"51AbCdEfGhIjKlMnOpQrStUv"}`;
+      const fakeTest = `${testPrefix}_${"51ZyXwVuTsRqPoNmLkJiHgFe"}`;
+      const input = [
+        `STRIPE_LIVE=${fakeLive}`,
+        `STRIPE_TEST=${fakeTest}`,
+        "Auth scheme: Bearer",
+        "nextLineIdentifier123 should remain intact",
+      ].join("\n");
+
+      const redacted = redactSensitiveText(input);
+
+      expect(redacted).toContain("STRIPE_LIVE=[REDACTED]");
+      expect(redacted).toContain("STRIPE_TEST=[REDACTED]");
+      expect(redacted).not.toContain(livePrefix);
+      expect(redacted).not.toContain(testPrefix);
+      expect(redacted).toContain("Auth scheme: Bearer\nnextLineIdentifier123 should remain intact");
+    });
   });
 
   describe("truncateClipboardText", () => {

@@ -113,9 +113,9 @@ export function redactSensitiveText(raw: string): string {
     "[REDACTED PRIVATE KEY]",
   );
 
-  // 2. HTTP Bearer tokens (preserve prose like "Bearer token" / "Bearer authentication")
+  // 2. HTTP Bearer tokens on the same line (preserve prose like "Bearer token" / "Bearer authentication")
   text = text.replace(
-    /(\bBearer\s+)([A-Za-z0-9\-._~+/=]{6,})/gi,
+    /(\bBearer[ \t]+)([A-Za-z0-9\-._~+/=]{6,})/gi,
     (fullMatch: string, prefix: string, token: string) => {
       if (BEARER_PROSE_ALLOWLIST.has(token.toLowerCase())) {
         return fullMatch;
@@ -130,7 +130,8 @@ export function redactSensitiveText(raw: string): string {
     "[REDACTED]",
   );
 
-  // 4. sk-... API keys (OpenAI / Anthropic / Stripe style)
+  // 4. sk-... and sk_live_/sk_test_ API keys (OpenAI / Anthropic / Stripe style)
+  text = text.replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]");
   text = text.replace(
     /\bsk-(?:(?:proj|ant|live|test)-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{10,})\b/g,
     (match: string) => {
