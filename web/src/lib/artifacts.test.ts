@@ -183,6 +183,48 @@ describe("sanitizeArtifactHtml & buildSandboxedSrcDoc", () => {
     expect(svgDoc).toContain(ARTIFACT_IFRAME_CSP);
     expect(svgDoc).toContain("<svg>");
   });
+
+  it("strips HTML comments and never injects CSP inside commented <head> or <html> payloads", () => {
+    const commentedHead = buildSandboxedSrcDoc({
+      kind: "html",
+      title: "Bypass Test 1",
+      content: "<!-- <head> --><div>body</div>",
+    });
+    expect(commentedHead).not.toContain("<!--");
+    expect(commentedHead).toMatch(
+      /^<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy"/,
+    );
+
+    const commentedHtml = buildSandboxedSrcDoc({
+      kind: "html",
+      title: "Bypass Test 2",
+      content: "<!-- <html> --><div>body</div>",
+    });
+    expect(commentedHtml).not.toContain("<!--");
+    expect(commentedHtml).toMatch(
+      /^<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy"/,
+    );
+
+    // Fragment mentioning <head> inside body falls through to the guaranteed wrapper shell.
+    const bodyHeadFragment = buildSandboxedSrcDoc({
+      kind: "html",
+      title: "Fragment",
+      content: "<div>literal <head> tag later</div>",
+    });
+    expect(bodyHeadFragment).toMatch(
+      /^<!DOCTYPE html>\n<html>\n<head>\n<meta http-equiv="Content-Security-Policy"/,
+    );
+
+    // Genuine full HTML document gets CSP immediately after <head>.
+    const fullDoc = buildSandboxedSrcDoc({
+      kind: "html",
+      title: "Full",
+      content: "<!DOCTYPE html><html lang='en'><head><title>Real</title></head><body><p>Hi</p></body></html>",
+    });
+    expect(fullDoc).toMatch(
+      /^<!DOCTYPE html><html lang='en'><head>\n<meta http-equiv="Content-Security-Policy"/,
+    );
+  });
 });
 
 describe("parseArtifactTable, parseArtifactCanvas, parseMermaidGraph & revision formatting", () => {

@@ -192,7 +192,7 @@ export function Markdown({
               (child) => isValidElement(child) && child.type === "tbody",
             );
             const rowCount = isValidElement<{ children?: ReactNode }>(tbody)
-              ? Children.count(tbody.props.children)
+              ? Children.toArray(tbody.props.children).filter((c) => isValidElement(c) && c.type === "tr").length
               : 0;
             const match = rowCount >= 3 ? takeTableArtifact() : null;
             if (!match) {

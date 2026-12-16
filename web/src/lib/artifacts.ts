@@ -645,6 +645,8 @@ export function computeUnifiedLineDiff(prevText: string, nextText: string): Unif
  */
 export function sanitizeArtifactHtml(raw: string): string {
   return raw
+    // Strip HTML comments so commented-out <head>/<html> tags cannot bypass CSP injection.
+    .replace(/<!--[\s\S]*?-->/g, "")
     // Remove any author-supplied CSP or refresh meta tags that could conflict with ours.
     .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?\s*(?:content-security-policy|refresh)\b[^>]*>/gi, "")
     // Remove <base> tags that could rewrite relative URLs.
@@ -748,9 +750,10 @@ export function buildSandboxedSrcDoc(
     ].join("\n");
   }
 
-  // Full HTML document: inject CSP as very first tag in <head>, and bridge before </body>.
-  if (/<head\b[^>]*>/i.test(sanitized)) {
-    let doc = sanitized.replace(/<head\b[^>]*>/i, (match) => `${match}\n${cspMeta}`);
+  // Full HTML document: anchor to document start so CSP is always the first tag inside a real <head>.
+  const headPrefixRe = /^\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>\s*<head\b[^>]*>/i;
+  if (headPrefixRe.test(sanitized)) {
+    let doc = sanitized.replace(headPrefixRe, (match) => `${match}\n${cspMeta}`);
     if (bridgeScript) {
       doc = /<\/body>/i.test(doc)
         ? doc.replace(/<\/body>/i, `${bridgeScript}\n</body>`)
@@ -759,8 +762,9 @@ export function buildSandboxedSrcDoc(
     return doc;
   }
 
-  if (/<html\b[^>]*>/i.test(sanitized)) {
-    let doc = sanitized.replace(/<html\b[^>]*>/i, (match) => `${match}\n<head>${cspMeta}${baseStyle}</head>`);
+  const htmlPrefixRe = /^\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>/i;
+  if (htmlPrefixRe.test(sanitized)) {
+    let doc = sanitized.replace(htmlPrefixRe, (match) => `${match}\n<head>${cspMeta}${baseStyle}</head>`);
     if (bridgeScript) {
       doc = /<\/body>/i.test(doc)
         ? doc.replace(/<\/body>/i, `${bridgeScript}\n</body>`)

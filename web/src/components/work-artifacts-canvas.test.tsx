@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkArtifactsCanvas } from "@/components/work-artifacts-canvas";
+import { normalizeSaveDocsPath, WorkArtifactsCanvas } from "@/components/work-artifacts-canvas";
 import { ARTIFACT_IFRAME_CSP, extractArtifactsFromMessages } from "@/lib/artifacts";
 import { applyLocale } from "@/lib/i18n";
 
@@ -428,5 +428,108 @@ describe("WorkArtifactsCanvas", () => {
     const canvasRoot = host.querySelector<HTMLElement>('[data-work-artifacts-canvas="ready"]')!;
     expect(canvasRoot.dataset.artifactId).toBe("pricing-card");
     expect(canvasRoot.dataset.artifactVersion).toBe("2");
+  });
+
+  it("hardens normalizeSaveDocsPath against traversal, absolute, drive, control-char, and empty docs/ paths", () => {
+    expect(normalizeSaveDocsPath("../x")).toBeNull();
+    expect(normalizeSaveDocsPath("docs/../secret.txt")).toBeNull();
+    expect(normalizeSaveDocsPath("/abs/x")).toBeNull();
+    expect(normalizeSaveDocsPath("\\abs\\x")).toBeNull();
+    expect(normalizeSaveDocsPath("C:\\x")).toBeNull();
+    expect(normalizeSaveDocsPath("d:/evil.html")).toBeNull();
+    expect(normalizeSaveDocsPath("docs/")).toBeNull();
+    expect(normalizeSaveDocsPath("docs")).toBeNull();
+    expect(normalizeSaveDocsPath("docs/./a.html")).toBeNull();
+    expect(normalizeSaveDocsPath("a\nb.html")).toBeNull();
+    expect(normalizeSaveDocsPath("a\0b.html")).toBeNull();
+    expect(normalizeSaveDocsPath("docs/a.html")).toBe("docs/a.html");
+    expect(normalizeSaveDocsPath("a.html")).toBe("docs/a.html");
+    expect(normalizeSaveDocsPath("sub/a.html")).toBe("docs/sub/a.html");
+  });
+
+  it("enforces pickEnabled, opaque null origin, source check, and target sanitization on iframe postMessage + highlights full code line ranges", async () => {
+    const collection = extractArtifactsFromMessages([
+      {
+        id: "m1",
+        role: "assistant",
+        content: '```html id="box" title="Box"\n<div>\n  <h1>One</h1>\n  <p>Two</p>\n  <span>Three</span>\n</div>\n```',
+      },
+    ]);
+
+    await act(async () => {
+      root.render(<WorkArtifactsCanvas artifacts={collection.groups} onSendRevision={vi.fn()} />);
+    });
+
+    const iframe = host.querySelector<HTMLIFrameElement>("iframe[data-artifact-iframe]")!;
+    const doc = iframe.getAttribute("srcdoc") ?? iframe.srcdoc ?? "";
+    const tokenMatch = doc.match(/var TOKEN="([^"]+)"/);
+    expect(tokenMatch?.[1]).toBeTruthy();
+    const token = tokenMatch![1];
+
+    // Desktop & Mobile viewport buttons have bilingual title attributes.
+    expect(host.querySelector('button[aria-label="桌面宽度"]')?.getAttribute("title")).toBe("桌面宽度");
+    expect(host.querySelector('button[aria-label="移动端宽度"]')?.getAttribute("title")).toBe("移动端宽度");
+
+    const fakeWin = {} as Window;
+    Object.defineProperty(iframe, "contentWindow", { value: fakeWin, configurable: true });
+
+    // 1. Rejected while pickEnabled is false.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: fakeWin,
+          data: { type: "looper-artifact-select", token, target: "h1#ignored" },
+        }),
+      );
+    });
+    expect(host.querySelector("[data-artifact-selected-target]")?.textContent).not.toContain("h1#ignored");
+
+    // Enable pick mode.
+    const pickBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("点选元素"))!;
+    await act(async () => { pickBtn.click(); });
+
+    // 2. Rejected when origin !== "null".
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "https://evil.example",
+          source: fakeWin,
+          data: { type: "looper-artifact-select", token, target: "h1#bad-origin" },
+        }),
+      );
+    });
+    expect(host.querySelector("[data-artifact-selected-target]")?.textContent).not.toContain("h1#bad-origin");
+
+    // 3. Accepted when pickEnabled=true, origin="null", source=iframe.contentWindow, and target is sanitized & capped at 160 chars.
+    const longTarget = `button#cta\n\t(${"x".repeat(200)})`;
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: fakeWin,
+          data: { type: "looper-artifact-select", token, target: longTarget },
+        }),
+      );
+    });
+    const selectedText = host.querySelector("[data-artifact-selected-target]")?.textContent ?? "";
+    expect(selectedText).toContain("button#cta (");
+    expect(selectedText).not.toMatch(/[\r\n\t]/);
+    const titleAttr = host.querySelector("[data-artifact-selected-target]")?.getAttribute("title") ?? "";
+    expect(titleAttr.length).toBeLessThanOrEqual(160);
+
+    // 4. Code view highlights every line in L2-L4 range.
+    const codeTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent?.includes("源码"))!;
+    await act(async () => { codeTab.click(); });
+    const l2 = host.querySelector<HTMLElement>('[data-artifact-code-line="2"]')!;
+    const l4 = host.querySelector<HTMLElement>('[data-artifact-code-line="4"]')!;
+    await act(async () => { l2.click(); });
+    await act(async () => { l4.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })); });
+    expect(host.querySelector("[data-artifact-selected-target]")?.textContent).toContain("@ L2-L4");
+    expect(host.querySelector('[data-artifact-code-line="1"]')?.getAttribute("data-selected")).toBeNull();
+    expect(host.querySelector('[data-artifact-code-line="2"]')?.getAttribute("data-selected")).toBe("true");
+    expect(host.querySelector('[data-artifact-code-line="3"]')?.getAttribute("data-selected")).toBe("true");
+    expect(host.querySelector('[data-artifact-code-line="4"]')?.getAttribute("data-selected")).toBe("true");
+    expect(host.querySelector('[data-artifact-code-line="5"]')?.getAttribute("data-selected")).toBeNull();
   });
 });

@@ -1019,7 +1019,9 @@ function WorkPageContent({
       setTaskCenterTab("conversation");
     }
     window.setTimeout(() => {
-      conversation.current?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"]')?.focus();
+      conversation.current
+        ?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"], textarea[aria-label="Message"]')
+        ?.focus();
     }, 0);
   }, [taskId, globalMode, conversations, splitOpen, taskCenterTab]);
 
@@ -1028,13 +1030,15 @@ function WorkPageContent({
     const key = workConversationKey({
       kind: "manager",
       managerId: activeManagerId,
-      sessionId: currentManagerSessionId || activeManagerSessionId,
+      sessionId: currentManagerSessionId || activeManagerSessionId || workStorage.managerSession(activeManagerId) || "",
     });
     const existing = conversations.read(key).draft;
     const separator = existing.trim() ? (snippet.includes("\n") ? "\n\n" : " ") : "";
     conversations.patch(key, { draft: `${existing.trimEnd()}${separator}${snippet}` });
     window.setTimeout(() => {
-      conversationColumn.current?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"]')?.focus();
+      conversationColumn.current
+        ?.querySelector<HTMLTextAreaElement>('textarea[aria-label="消息"], textarea[aria-label="Message"]')
+        ?.focus();
     }, 0);
   }, [activeManagerId, activeManagerSessionId, currentManagerSessionId, conversations]);
 
@@ -1510,22 +1514,7 @@ function WorkPageContent({
                   <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={heading}>{heading}</h1>
                   <TaskStatusMark status={selected.status} label={workStatusLabel(selected.status, locale)} />
                   <div className="flex shrink-0 items-center gap-0.5">
-                    {managerArtifacts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setManagerArtifactsOpen((prev) => !prev)}
-                      aria-label={managerArtifactsOpen ? tx("关闭画布产物", "Close Artifacts canvas") : tx("打开画布产物", "Open Artifacts canvas")}
-                      title={tx(`画布产物 (${managerArtifacts.length})`, `Artifacts (${managerArtifacts.length})`)}
-                      aria-pressed={managerArtifactsOpen}
-                      className={cn(ICON_BTN, "relative", managerArtifactsOpen && ICON_BTN_ACTIVE)}
-                    >
-                      <Layers className="h-4 w-4" aria-hidden="true" />
-                      <span className="absolute -right-0.5 -top-0.5 rounded-full bg-primary px-1 text-[9px] font-semibold leading-3 text-primary-foreground tabular-nums">
-                        {managerArtifacts.length}
-                      </span>
-                    </button>
-                  )}
-                  {!isFull && (
+                    {!isFull && (
                       <>
                         <button
                           type="button"
@@ -1573,22 +1562,7 @@ function WorkPageContent({
                         </button>
                       </>
                     )}
-                    {managerArtifacts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setManagerArtifactsOpen((prev) => !prev)}
-                      aria-label={managerArtifactsOpen ? tx("关闭画布产物", "Close Artifacts canvas") : tx("打开画布产物", "Open Artifacts canvas")}
-                      title={tx(`画布产物 (${managerArtifacts.length})`, `Artifacts (${managerArtifacts.length})`)}
-                      aria-pressed={managerArtifactsOpen}
-                      className={cn(ICON_BTN, "relative", managerArtifactsOpen && ICON_BTN_ACTIVE)}
-                    >
-                      <Layers className="h-4 w-4" aria-hidden="true" />
-                      <span className="absolute -right-0.5 -top-0.5 rounded-full bg-primary px-1 text-[9px] font-semibold leading-3 text-primary-foreground tabular-nums">
-                        {managerArtifacts.length}
-                      </span>
-                    </button>
-                  )}
-                  {!isFull && (threeColumns ? (
+                    {!isFull && (threeColumns ? (
                       <button
                         type="button"
                         aria-label={rightCollapsed ? tx("展开任务详情", "Show task details") : tx("收起任务详情", "Hide task details")}

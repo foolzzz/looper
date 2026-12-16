@@ -129,11 +129,29 @@ function downloadArtifactLocally(artifact: ArtifactVersion): { ok: true; filenam
   }
 }
 
-function normalizeSaveDocsPath(raw: string): string | null {
-  const cleaned = raw.trim().replace(/^\/+/, "").replace(/\\/g, "/");
-  if (!cleaned || cleaned.includes("..")) return null;
-  if (cleaned.startsWith("docs/")) return cleaned;
-  return `docs/${cleaned}`;
+export function normalizeSaveDocsPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\0\r\n]/.test(trimmed)) return null;
+  const slashed = trimmed.replace(/\\/g, "/");
+  if (slashed.startsWith("/") || /^[a-zA-Z]:/.test(slashed)) return null;
+  const parts = slashed.split("/").filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === "." || p === "..")) return null;
+  const rel = parts[0] === "docs" ? parts.slice(1) : parts;
+  if (rel.length === 0) return null;
+  return `docs/${rel.join("/")}`;
+}
+
+function isLineInSelectedTarget(lineNo: number, selectedTarget: string): boolean {
+  if (!selectedTarget) return false;
+  const single = selectedTarget.match(/^L(\d+)$/);
+  if (single) return Number(single[1]) === lineNo;
+  const range = selectedTarget.match(/^L(\d+)-L(\d+)$/);
+  if (range) {
+    const start = Number(range[1]);
+    const end = Number(range[2]);
+    return lineNo >= start && lineNo <= end;
+  }
+  return false;
 }
 
 function canvasNodeAnchor(
@@ -937,8 +955,7 @@ export function WorkArtifactsCanvas({
     }
   }, [activeVersion?.id, activeVersion?.version]);
 
-  // Sync pick mode toggle into the sandboxed iframe via postMessage.
-  useEffect(() => {
+  const syncIframePickMode = useCallback(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
     try {
@@ -948,19 +965,29 @@ export function WorkArtifactsCanvas({
     }
   }, [pickEnabled, pickToken]);
 
+  // Sync pick mode toggle into the sandboxed iframe via postMessage.
+  useEffect(() => {
+    syncIframePickMode();
+  }, [syncIframePickMode]);
+
   // Listen for element selection messages from our sandboxed iframe.
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      if (!pickEnabled) return;
+      if (event.origin !== "null") return;
       if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) return;
       const data = event.data as { type?: string; token?: string; target?: string } | null;
       if (!data || data.type !== "looper-artifact-select" || data.token !== pickToken) return;
-      if (typeof data.target === "string" && data.target.trim()) {
-        setSelectedTarget(data.target.trim());
+      if (typeof data.target === "string") {
+        const sanitizedTarget = data.target.replace(/[\r\n\t]+/g, " ").trim().slice(0, 160);
+        if (sanitizedTarget) {
+          setSelectedTarget(sanitizedTarget);
+        }
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [pickToken]);
+  }, [pickEnabled, pickToken]);
 
   const srcDoc = useMemo(() => {
     if (!activeVersion || (activeVersion.kind !== "html" && activeVersion.kind !== "svg")) return "";
@@ -1428,6 +1455,7 @@ export function WorkArtifactsCanvas({
                     type="button"
                     aria-pressed={iframeViewport === "desktop"}
                     aria-label={tx("桌面宽度", "Desktop width")}
+                    title={tx("桌面宽度", "Desktop width")}
                     onClick={() => setIframeViewport("desktop")}
                     className={cn(
                       "flex h-6 w-6 items-center justify-center rounded transition-colors",
@@ -1440,6 +1468,7 @@ export function WorkArtifactsCanvas({
                     type="button"
                     aria-pressed={iframeViewport === "mobile"}
                     aria-label={tx("移动端宽度", "Mobile width")}
+                    title={tx("移动端宽度", "Mobile width")}
                     onClick={() => setIframeViewport("mobile")}
                     className={cn(
                       "flex h-6 w-6 items-center justify-center rounded transition-colors",
@@ -1467,6 +1496,7 @@ export function WorkArtifactsCanvas({
                   title={`${activeVersion.title} (v${activeVersion.version})`}
                   sandbox="allow-scripts"
                   srcDoc={srcDoc}
+                  onLoad={syncIframePickMode}
                   className="h-full min-h-[20rem] w-full flex-1 border-0 bg-background"
                 />
               </div>
@@ -1507,11 +1537,12 @@ export function WorkArtifactsCanvas({
             <div className="min-h-0 flex-1 overflow-auto p-2 font-mono text-xs">
               {codeLines.map((line, idx) => {
                 const lineNo = idx + 1;
-                const isSelected = selectedTarget === `L${lineNo}` || selectedTarget.startsWith(`L${lineNo}-`);
+                const isSelected = isLineInSelectedTarget(lineNo, selectedTarget);
                 return (
                   <div
                     key={lineNo}
                     data-artifact-code-line={String(lineNo)}
+                    data-selected={isSelected ? "true" : undefined}
                     onClick={(e) => handleCodeLineClick(lineNo, e.shiftKey)}
                     className={cn(
                       "flex cursor-pointer items-start gap-3 rounded px-2 py-0.5 transition-colors",
