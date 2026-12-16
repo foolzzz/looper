@@ -345,7 +345,7 @@ function ProviderRow({ provider, registry, admissionEnabled }: { provider: Provi
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [quota, setQuota] = useState(false);
-  const [poolOpen, setPoolOpen] = useState(false);
+  const [poolOpen, setPoolOpen] = useState(() => provider.oauth_runtime_type === "agy");
   const [warnings, setWarnings] = useState<string[]>([]);
   const canPool = supportsLoginPool(provider.auth, provider.oauth_runtime_type);
   const toggle = useAction();

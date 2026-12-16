@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IntentRulesSettings, type IntentRuleItem } from "@/components/intent-rules-settings";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,6 +25,7 @@ describe("IntentRulesSettings", () => {
   let root: Root;
 
   beforeEach(() => {
+    window.localStorage.clear();
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -32,6 +34,7 @@ describe("IntentRulesSettings", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.clear();
     vi.unstubAllGlobals();
   });
 
@@ -131,5 +134,46 @@ describe("IntentRulesSettings", () => {
     await act(async () => delBtn.click());
     expect((previews[2].change as Record<string, unknown>).kind).toBe("rule_delete");
     expect(rules).toHaveLength(1);
+  });
+
+  it("switches headers, badges, form controls, and fallback labels between EN and ZH via locale", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      status: "ok",
+      result: {
+        generation: 1,
+        runtime_ready: true,
+        rules: [RULE_1],
+        fallback: { id: "fallback", position: 2, intent_type: "any", action: "push_for_confirmation" },
+        configurable_types: [{ key: "bug_report", name: "Bug Report", enabled: true, available_when_rules_on: true }],
+        projects: [{ id: "proj-1", name: "Demo", auto_task_daily_cap: 5, config_version: 1 }],
+        templates: [{ workflow_key: "default_review", version: 1 }],
+        settings: {
+          enabled: true,
+          intents_enabled: true,
+          delivery_enabled: true,
+          runtime_ready: true,
+          generation: 1,
+          preconditions: [{ code: "intents_enabled", ok: true }],
+        },
+      },
+    })));
+
+    await act(async () => root.render(<IntentRulesSettings />));
+    expect(container.textContent).toContain("意图规则（Intent Rules）");
+    expect(container.textContent).toContain("规则引擎已启用");
+    expect(container.textContent).toContain("默认兜底");
+
+    await act(async () => { applyLocale("en"); });
+    expect(container.textContent).toContain("Intent Rules");
+    expect(container.textContent).toContain("Rules engine enabled");
+    expect(container.textContent).toContain("Add rule");
+    expect(container.textContent).toContain("Push for confirmation");
+    expect(container.textContent).toContain("Default fallback (#2): any intent");
+    expect(container.querySelector('button[aria-label="Edit rule bug_report"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Delete rule bug_report"]')).not.toBeNull();
+
+    await act(async () => { applyLocale("zh"); });
+    expect(container.textContent).toContain("规则引擎已启用");
+    expect(container.textContent).toContain("默认兜底");
   });
 });
