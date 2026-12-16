@@ -259,6 +259,17 @@ export function WorkComputerUsePanel({
     return () => controller.abort();
   }, [capabilityDisabled, loadActionsForSession, selectedSessionId]);
 
+  useEffect(() => {
+    if (!previewScreenshot) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreviewScreenshot(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewScreenshot]);
+
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
@@ -475,7 +486,7 @@ export function WorkComputerUsePanel({
               variant={daemonStatus.accessibilityTrusted ? "default" : "outline"}
               className={cn(
                 "gap-1 text-[11px]",
-                daemonStatus.accessibilityTrusted === false && "border-amber-500/60 text-amber-700 dark:text-amber-300",
+                daemonStatus.accessibilityTrusted === false && "border-warning/60 text-warning",
               )}
             >
               {daemonStatus.accessibilityTrusted ? (
@@ -496,7 +507,7 @@ export function WorkComputerUsePanel({
               variant={daemonStatus.screenRecordingTrusted ? "default" : "outline"}
               className={cn(
                 "gap-1 text-[11px]",
-                daemonStatus.screenRecordingTrusted === false && "border-amber-500/60 text-amber-700 dark:text-amber-300",
+                daemonStatus.screenRecordingTrusted === false && "border-warning/60 text-warning",
               )}
             >
               {daemonStatus.screenRecordingTrusted ? (
@@ -517,14 +528,55 @@ export function WorkComputerUsePanel({
         )}
 
         {daemonNotice && (
-          <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">
-            {daemonNotice}
-          </p>
+          <div
+            role="status"
+            data-dismissible-notice="daemon"
+            className="flex items-start justify-between gap-2 rounded-md border border-success/40 bg-success/10 px-2.5 py-1.5 text-xs text-success"
+          >
+            <span className="min-w-0 break-words">{daemonNotice}</span>
+            <button
+              type="button"
+              aria-label={tx("关闭提示", "Dismiss")}
+              onClick={() => setDaemonNotice("")}
+              className="shrink-0 rounded p-0.5 text-current opacity-80 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         )}
-        {(daemonError || error) && (
-          <p role="alert" className="break-words text-xs text-destructive">
-            {daemonError || error}
-          </p>
+        {daemonError && (
+          <div
+            role="alert"
+            data-dismissible-error="daemon"
+            className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+          >
+            <span className="min-w-0 break-words">{daemonError}</span>
+            <button
+              type="button"
+              aria-label={tx("关闭提示", "Dismiss")}
+              onClick={() => setDaemonError("")}
+              className="shrink-0 rounded p-0.5 text-current opacity-80 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {error && (
+          <div
+            role="alert"
+            data-dismissible-error="api"
+            className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+          >
+            <span className="min-w-0 break-words">{error}</span>
+            <button
+              type="button"
+              aria-label={tx("关闭提示", "Dismiss")}
+              onClick={() => setError("")}
+              className="shrink-0 rounded p-0.5 text-current opacity-80 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         )}
       </div>
 
@@ -540,11 +592,11 @@ export function WorkComputerUsePanel({
         {totalPending > 0 && (
           <section
             aria-label={tx("待审批操控请求", "Pending Computer Use Approvals")}
-            className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3"
+            className="space-y-2 rounded-lg border border-warning/40 bg-warning/5 p-3"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
-                <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                <ShieldAlert className="h-4 w-4 text-warning" aria-hidden="true" />
                 <h4 className="text-xs font-semibold">
                   {tx(`待审批操控请求 (${totalPending})`, `Pending Approvals (${totalPending})`)}
                 </h4>

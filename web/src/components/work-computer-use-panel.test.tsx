@@ -290,7 +290,7 @@ describe("WorkComputerUsePanel", () => {
     expect(host.textContent).toContain("145 ms");
     expect(host.textContent).toContain("http://localhost:5173/#work");
 
-    // Open screenshot preview modal.
+    // Open screenshot preview modal and close via Escape key.
     const thumbBtn = host.querySelector<HTMLButtonElement>("[data-screenshot-thumb]")!;
     expect(thumbBtn).toBeTruthy();
     await act(async () => {
@@ -299,13 +299,12 @@ describe("WorkComputerUsePanel", () => {
     const dialog = host.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     expect(dialog.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
-    const closePreview = dialog.querySelector<HTMLButtonElement>('button[aria-label="关闭截图预览"]')!;
     await act(async () => {
-      closePreview.click();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(host.querySelector('[role="dialog"]')).toBeNull();
 
-    // Emergency Stop Desktop Control button calls desktopService.stop() and updates status badge.
+    // Emergency Stop Desktop Control button calls desktopService.stop(), updates status badge, and notice is dismissible.
     const stopBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("紧急停止桌面操控"))!;
     await act(async () => {
       stopBtn.click();
@@ -313,6 +312,13 @@ describe("WorkComputerUsePanel", () => {
     await settle();
     expect(stopMock).toHaveBeenCalledOnce();
     expect(host.textContent).toContain("Mode C 未启动");
+    const noticeBox = host.querySelector<HTMLElement>('[data-dismissible-notice="daemon"]')!;
+    expect(noticeBox).toBeTruthy();
+    const dismissNoticeBtn = noticeBox.querySelector<HTMLButtonElement>('button[aria-label="关闭提示"]')!;
+    await act(async () => {
+      dismissNoticeBtn.click();
+    });
+    expect(host.querySelector('[data-dismissible-notice="daemon"]')).toBeNull();
   });
 });
 

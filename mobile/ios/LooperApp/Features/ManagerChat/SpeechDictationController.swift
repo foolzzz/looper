@@ -3,6 +3,19 @@ import Foundation
 import Observation
 import Speech
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+private enum SpeechDictationL10n {
+    static var isChineseLocale: Bool {
+        Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+    }
+
+    static func tx(_ zh: String, _ en: String) -> String {
+        isChineseLocale ? zh : en
+    }
+}
 
 /// State machine for native iOS `Speech` + `AVAudioEngine` dictation in ManagerChat.
 enum SpeechDictationState: Equatable, Sendable {
@@ -15,6 +28,13 @@ enum SpeechDictationState: Equatable, Sendable {
 
     var isListening: Bool {
         self == .listening
+    }
+
+    var isDenied: Bool {
+        if case .denied = self {
+            return true
+        }
+        return false
     }
 
     var noticeMessage: String? {
@@ -110,7 +130,12 @@ final class SpeechDictationController {
 
     private func beginDictationFlow() async {
         #if targetEnvironment(simulator)
-        state = .unavailable("Speech dictation requires a physical microphone and is unavailable in iOS Simulator.")
+        state = .unavailable(
+            SpeechDictationL10n.tx(
+                "语音听写需要实体麦克风，在 iOS 模拟器中不可用。",
+                "Speech dictation requires a physical microphone and is unavailable in iOS Simulator."
+            )
+        )
         return
         #else
         state = .requestingPermission
@@ -119,24 +144,49 @@ final class SpeechDictationController {
         guard speechAuth == .authorized else {
             switch speechAuth {
             case .denied:
-                state = .denied("Speech recognition permission denied. Enable it in Settings → Privacy → Speech Recognition.")
+                state = .denied(
+                    SpeechDictationL10n.tx(
+                        "语音识别权限已被拒绝，请前往「设置 → 隐私与安全性 → 语音识别」开启。",
+                        "Speech recognition permission denied. Enable it in Settings → Privacy → Speech Recognition."
+                    )
+                )
             case .restricted:
-                state = .unavailable("Speech recognition is restricted on this device.")
+                state = .unavailable(
+                    SpeechDictationL10n.tx(
+                        "当前设备受限，无法使用语音识别。",
+                        "Speech recognition is restricted on this device."
+                    )
+                )
             default:
-                state = .denied("Speech recognition permission was not granted.")
+                state = .denied(
+                    SpeechDictationL10n.tx(
+                        "尚未授予语音识别权限。",
+                        "Speech recognition permission was not granted."
+                    )
+                )
             }
             return
         }
 
         let micAllowed = await requestMicrophonePermission()
         guard micAllowed else {
-            state = .denied("Microphone permission denied. Enable it in Settings → Privacy → Microphone.")
+            state = .denied(
+                SpeechDictationL10n.tx(
+                    "麦克风权限已被拒绝，请前往「设置 → 隐私与安全性 → 麦克风」开启。",
+                    "Microphone permission denied. Enable it in Settings → Privacy → Microphone."
+                )
+            )
             return
         }
 
         guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
               recognizer.isAvailable else {
-            state = .unavailable("Speech recognizer is currently unavailable on this device.")
+            state = .unavailable(
+                SpeechDictationL10n.tx(
+                    "当前设备语音识别服务暂不可用。",
+                    "Speech recognizer is currently unavailable on this device."
+                )
+            )
             return
         }
 
@@ -171,12 +221,22 @@ final class SpeechDictationController {
             try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
-            state = .error("Could not activate audio session: \(error.localizedDescription)")
+            state = .error(
+                SpeechDictationL10n.tx(
+                    "无法激活音频会话：\(error.localizedDescription)",
+                    "Could not activate audio session: \(error.localizedDescription)"
+                )
+            )
             return
         }
 
         guard session.isInputAvailable else {
-            state = .unavailable("No microphone input is available.")
+            state = .unavailable(
+                SpeechDictationL10n.tx(
+                    "未检测到可用的麦克风输入设备。",
+                    "No microphone input is available."
+                )
+            )
             return
         }
         #endif
@@ -185,7 +245,12 @@ final class SpeechDictationController {
         let inputNode = engine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
-            state = .unavailable("Audio input hardware format is unavailable.")
+            state = .unavailable(
+                SpeechDictationL10n.tx(
+                    "音频输入硬件格式不可用。",
+                    "Audio input hardware format is unavailable."
+                )
+            )
             return
         }
 
@@ -209,7 +274,12 @@ final class SpeechDictationController {
             try engine.start()
         } catch {
             teardownAudioAndRecognition(resetStateToIdle: false)
-            state = .error("Failed to start microphone capture: \(error.localizedDescription)")
+            state = .error(
+                SpeechDictationL10n.tx(
+                    "启动麦克风采集失败：\(error.localizedDescription)",
+                    "Failed to start microphone capture: \(error.localizedDescription)"
+                )
+            )
             return
         }
 
@@ -255,7 +325,7 @@ struct SpeechDictationButton: View {
                     .font(.footnote.weight(.semibold))
                     .symbolEffect(.pulse, isActive: controller.isListening)
                 if controller.isListening {
-                    Text("Insert")
+                    Text(SpeechDictationL10n.tx("插入", "Insert"))
                         .font(.caption2.weight(.semibold))
                 }
             }
@@ -270,7 +340,11 @@ struct SpeechDictationButton: View {
         .buttonStyle(.plain)
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.45 : 1)
-        .accessibilityLabel(controller.isListening ? "Stop dictation and insert text" : "Start speech dictation")
+        .accessibilityLabel(
+            controller.isListening
+                ? SpeechDictationL10n.tx("停止听写并插入文本", "Stop dictation and insert text")
+                : SpeechDictationL10n.tx("开始语音听写", "Start speech dictation")
+        )
         .onDisappear {
             if controller.isListening {
                 controller.cancel()
@@ -290,14 +364,14 @@ struct SpeechDictationStatusBanner: View {
                     .foregroundStyle(LooperTheme.danger)
                 Text(
                     controller.liveTranscript.isEmpty
-                        ? "Listening… tap Insert when finished"
+                        ? SpeechDictationL10n.tx("正在聆听… 完成后点按「插入」", "Listening… tap Insert when finished")
                         : controller.liveTranscript
                 )
                 .font(.caption)
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 Spacer()
-                Button("Insert") {
+                Button(SpeechDictationL10n.tx("插入", "Insert")) {
                     controller.stopAndInsert()
                 }
                 .font(.caption.weight(.semibold))
@@ -314,8 +388,20 @@ struct SpeechDictationStatusBanner: View {
                 Text(notice)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
                 Spacer()
+                #if os(iOS)
+                if controller.state.isDenied {
+                    Button(SpeechDictationL10n.tx("打开设置", "Settings")) {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                #endif
                 Button {
                     controller.dismissNotice()
                 } label: {
@@ -323,7 +409,7 @@ struct SpeechDictationStatusBanner: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss dictation notice")
+                .accessibilityLabel(SpeechDictationL10n.tx("关闭听写提示", "Dismiss dictation notice"))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)

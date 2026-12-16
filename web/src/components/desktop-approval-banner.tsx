@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Monitor, ShieldAlert } from "lucide-react";
+import { Monitor, ShieldAlert, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useWorkLocale } from "@/lib/i18n";
@@ -127,19 +127,30 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
     <section
       role="region"
       aria-label={tx("桌面控制待审批", "Pending Desktop Approvals")}
-      className="shrink-0 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm text-foreground"
+      className="shrink-0 border-b border-warning/40 bg-warning/10 px-4 py-2.5 text-sm text-foreground"
     >
       <div className="flex flex-wrap items-center gap-2 pb-1.5">
-        <Monitor className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+        <Monitor className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
         <span className="font-medium">
           {tx(`桌面控制待审批 (${totalPending})`, `Pending Desktop Approvals (${totalPending})`)}
         </span>
-        {error && (
-          <span role="alert" className="text-xs text-destructive">
-            {error}
-          </span>
-        )}
       </div>
+      {error && (
+        <div
+          role="alert"
+          className="mb-1.5 flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+        >
+          <span className="min-w-0 break-words">{error}</span>
+          <button
+            type="button"
+            aria-label={tx("关闭提示", "Dismiss")}
+            onClick={() => setError("")}
+            className="shrink-0 rounded p-0.5 text-current opacity-80 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div className="space-y-1.5">
         {grants.map((item) => (
           <div
@@ -180,7 +191,7 @@ export function DesktopApprovalBanner({ pollIntervalMs = 4000 }: { pollIntervalM
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-background/85 px-3 py-1.5"
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
               <Badge variant="outline">{tx("操作确认", "Action Confirm")}</Badge>
               <span className="truncate font-mono text-xs">{item.bundle_id}</span>
               <Badge variant="outline">{item.effect}</Badge>

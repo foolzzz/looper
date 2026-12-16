@@ -187,12 +187,7 @@ const LOGIN_BADGE_VARIANT: Record<LoginState, "outline" | "default" | "destructi
 
 /** Operator-only Mode A managed browser settings, profile allowlists, and session audit view. */
 export function BrowserSettingsSection() {
-  const { explicitLocale, tx } = useWorkLocale();
-  // Preserve legacy English defaults when locale is unset while supporting full explicit zh/en switching.
-  const txLegacyEn = useCallback(
-    (zh: string, en: string) => (explicitLocale === "zh" ? zh : en),
-    [explicitLocale],
-  );
+  const { tx } = useWorkLocale();
   const retentionId = useId();
   const allowedHostsId = useId();
   const writePolicyId = useId();
@@ -386,7 +381,9 @@ export function BrowserSettingsSection() {
   const saveSettings = async (confirmation?: V1PendingConfirmation) => {
     const parsedRetention = Number.parseInt(retentionDraft.trim(), 10);
     if (!confirmation && (!Number.isInteger(parsedRetention) || parsedRetention < 1 || parsedRetention > 3650)) {
-      setSettingsError("Retention days must be a whole number from 1 to 3650.");
+      setSettingsError(
+        tx("保留天数必须是 1 到 3650 之间的整数。", "Retention days must be a whole number from 1 to 3650."),
+      );
       return;
     }
     setSettingsBusy(true);
@@ -620,7 +617,7 @@ export function BrowserSettingsSection() {
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                   <Switch
-                    label={txLegacyEn("启用托管浏览器", "Enable managed browser")}
+                    label={tx("启用托管浏览器", "Enable managed browser")}
                     checked={enabledDraft}
                     disabled={settingsBusy || pendingSettingsConfirm !== null}
                     onChange={(checked) => {
@@ -636,7 +633,7 @@ export function BrowserSettingsSection() {
                   </div>
                 </div>
                 <Badge variant={settings.enabled ? "default" : "outline"}>
-                  {txLegacyEn(
+                  {tx(
                     `已保存：${settings.enabled ? "已开启" : "未开启"}`,
                     `Saved: ${settings.enabled ? "Enabled" : "Disabled"}`,
                   )}
@@ -746,9 +743,9 @@ export function BrowserSettingsSection() {
                   <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
                     <span className="inline-flex items-center gap-1.5 font-medium">
                       {daemonStatus?.running ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
                       ) : (
-                        <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
                       )}
                       <span>desktopService</span>
                     </span>
@@ -763,9 +760,9 @@ export function BrowserSettingsSection() {
                   <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
                     <span className="inline-flex items-center gap-1.5 font-medium">
                       {daemonStatus?.accessibilityTrusted ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
                       ) : (
-                        <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
                       )}
                       <span>{tx("辅助功能 Accessibility", "Accessibility")}</span>
                     </span>
@@ -780,9 +777,9 @@ export function BrowserSettingsSection() {
                   <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
                     <span className="inline-flex items-center gap-1.5 font-medium">
                       {daemonStatus?.screenRecordingTrusted ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
                       ) : (
-                        <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
                       )}
                       <span>{tx("屏幕录制 Screen Recording", "Screen Recording")}</span>
                     </span>
@@ -822,7 +819,7 @@ export function BrowserSettingsSection() {
                   disabled={settingsBusy || !settingsDirty || pendingSettingsConfirm !== null}
                   onClick={() => void saveSettings()}
                 >
-                  {txLegacyEn("保存浏览器设置", "Save browser settings")}
+                  {tx("保存浏览器设置", "Save browser settings")}
                 </Button>
                 {settingsSaved && (
                   <p role="status" className="text-sm text-muted-foreground">
@@ -867,7 +864,7 @@ export function BrowserSettingsSection() {
               disabled={settingsBusy}
               onClick={() => void saveSettings(pendingSettingsConfirm)}
             >
-              {settingsBusy ? tx("保存中…", "Saving…") : txLegacyEn("确认", "Confirm")}
+              {settingsBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
             </Button>
             <Button
               type="button"
@@ -886,7 +883,7 @@ export function BrowserSettingsSection() {
           <Card className="min-w-0">
             <CardHeader>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <CardTitle>{txLegacyEn("托管浏览器策略 (profile-a)", "Profile Policy (profile-a)")}</CardTitle>
+                <CardTitle>{tx("托管浏览器策略 (profile-a)", "Profile Policy (profile-a)")}</CardTitle>
                 <div className="flex flex-wrap items-center gap-2">
                   {profile && (
                     <Button
@@ -904,7 +901,7 @@ export function BrowserSettingsSection() {
                   )}
                   {profile && (
                     <Badge variant={LOGIN_BADGE_VARIANT[profile.login_state]}>
-                      {txLegacyEn(`登录状态：${profile.login_state}`, `Login: ${profile.login_state}`)}
+                      {tx(`登录状态：${profile.login_state}`, `Login: ${profile.login_state}`)}
                     </Badge>
                   )}
                 </div>
@@ -1020,14 +1017,14 @@ export function BrowserSettingsSection() {
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <Button type="button" disabled={profileBusy} onClick={() => void saveProfile()}>
-                      {txLegacyEn("保存策略配置", "Save profile policy")}
+                      {tx("保存策略配置", "Save profile policy")}
                     </Button>
                     <Button type="button" variant="outline" disabled={profileBusy} onClick={() => void markLoginComplete()}>
-                      {txLegacyEn("标记已完成登录", "Mark login complete")}
+                      {tx("标记已完成登录", "Mark login complete")}
                     </Button>
                     {profileSaved && (
                       <p role="status" className="text-sm text-muted-foreground">
-                        {txLegacyEn("策略已保存", "Profile saved")}
+                        {tx("策略已保存", "Profile saved")}
                       </p>
                     )}
                   </div>
@@ -1057,7 +1054,7 @@ export function BrowserSettingsSection() {
               <p className="whitespace-pre-wrap break-words text-sm">{pendingProfileConfirm.impact}</p>
               <div className="flex gap-2">
                 <Button type="button" disabled={profileBusy} onClick={() => void saveProfile(pendingProfileConfirm)}>
-                  {profileBusy ? tx("保存中…", "Saving…") : txLegacyEn("确认", "Confirm")}
+                  {profileBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
                 </Button>
                 <Button
                   type="button"
@@ -1073,7 +1070,7 @@ export function BrowserSettingsSection() {
 
           <Card className="min-w-0">
             <CardHeader>
-              <CardTitle>{txLegacyEn("项目浏览器权限", "Project Browser Access")}</CardTitle>
+              <CardTitle>{tx("项目浏览器权限", "Project Browser Access")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-xs text-muted-foreground">
@@ -1104,7 +1101,7 @@ export function BrowserSettingsSection() {
                         </div>
                         <div className="flex items-center gap-2">
                           <Switch
-                            label={txLegacyEn(`为 ${proj.name} 启用浏览器`, `Enable browser for ${proj.name}`)}
+                            label={tx(`为 ${proj.name} 启用浏览器`, `Enable browser for ${proj.name}`)}
                             checked={enabled}
                             disabled={projectBusy || pendingProjectConfirm !== null}
                             onChange={(checked) => void toggleProjectBrowser(proj.project_id, checked)}
@@ -1135,7 +1132,7 @@ export function BrowserSettingsSection() {
                   disabled={projectBusy}
                   onClick={() => void toggleProjectBrowser("", false, pendingProjectConfirm)}
                 >
-                  {projectBusy ? tx("保存中…", "Saving…") : txLegacyEn("确认", "Confirm")}
+                  {projectBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
                 </Button>
                 <Button
                   type="button"

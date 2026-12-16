@@ -3,10 +3,14 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { BrowserSettingsSection } from "@/components/browser-settings";
+import { applyLocale } from "@/lib/i18n";
 import { SETTINGS_PAGES, isSettingsPage } from "@/lib/settings-pages";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  window.localStorage.clear();
+  vi.unstubAllGlobals();
+});
 
 const OFF_SETTINGS = { enabled: false, user_chrome: false, desktop: false, retention_days: 7 };
 const ON_SETTINGS = { enabled: true, user_chrome: false, desktop: false, retention_days: 7 };
@@ -30,6 +34,7 @@ it("registers the browser settings page without moving vault", () => {
 });
 
 it("loads disabled state via capability settings and enables Mode A via server-side confirmation", async () => {
+  applyLocale("en");
   const calls: { url: string; method: string; body?: Record<string, unknown> }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
@@ -96,6 +101,7 @@ it("loads disabled state via capability settings and enables Mode A via server-s
 });
 
 it("confirms profile policy updates, toggles project browser access, and marks login complete", async () => {
+  applyLocale("en");
   const calls: { url: string; body?: Record<string, unknown> }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
@@ -308,7 +314,7 @@ it("loads /api/v1/browser/settings_get, toggles Mode C via settings_update, cont
       '[role="switch"][aria-label="macOS 原生桌面控制 Computer Use"]',
     )!;
     await act(async () => desktopSwitch.click());
-    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "Save browser settings")!;
+    const saveBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "保存浏览器设置")!;
     await act(async () => saveBtn.click());
     expect(calls.some((c) => c.url === "/api/v1/browser/settings_update" && c.body?.desktop === false)).toBe(true);
   } finally {
