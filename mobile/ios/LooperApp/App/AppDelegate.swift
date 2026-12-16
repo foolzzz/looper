@@ -90,15 +90,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         if case .dismiss(let entityId) = route.destination {
             let collapseId = route.collapseId
             let completion = SendableBox(completionHandler)
-            Task { [weak self] in
+            Task { @MainActor [weak self] in
                 await Self.clearNotificationsAndSyncBadge(
                     entityId: entityId,
                     collapseId: collapseId
                 )
-                await MainActor.run {
-                    self?.onPushRoute?(route)
-                    completion.value(.newData)
-                }
+                self?.onPushRoute?(route)
+                completion.value(.newData)
             }
             return
         }
@@ -135,7 +133,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 tokenStore: KeychainTokenStore(service: Self.tokenStoreService)
             )
             let collapseId = route?.collapseId
-            Task { [weak self] in
+            Task { @MainActor [weak self] in
                 let outcome = await router.execute(decision)
                 switch outcome {
                 case .executed:
@@ -149,9 +147,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                         deviceId: decision.deviceId,
                         collapseId: collapseId
                     )
-                    await MainActor.run {
-                        self?.onPushRoute?(dismissRoute)
-                    }
+                    self?.onPushRoute?(dismissRoute)
                 case .failed(let message):
                     await Self.scheduleDecisionFailureNotification(
                         decision: decision,
@@ -160,9 +156,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 case .skippedNoMatchingServer, .skippedReadOnlyDevice:
                     break
                 }
-                await MainActor.run {
-                    completion.value()
-                }
+                completion.value()
             }
             return
         }

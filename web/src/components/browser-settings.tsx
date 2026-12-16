@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useState } from "react";
+import { CheckCircle2, ShieldAlert, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,6 +11,7 @@ import type {
   PendingDesktopConfirmation,
   PendingDesktopGrant,
 } from "@/components/desktop-approval-banner";
+import { useWorkLocale } from "@/lib/i18n";
 import { callV1, confirmV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
 import { errorText } from "@/lib/use-action";
 
@@ -79,12 +81,15 @@ export interface BrowserActionView {
   seq: number;
   tool: string;
   url: string | null;
+  target?: Record<string, unknown> | null;
+  purpose?: string | null;
   kind: string;
   effect: string;
   level: string;
   decision: string;
   result: string;
   screenshots: string[];
+  duration_ms?: number | null;
   created_at: string | null;
 }
 
@@ -182,6 +187,7 @@ const LOGIN_BADGE_VARIANT: Record<LoginState, "outline" | "default" | "destructi
 
 /** Operator-only Mode A managed browser settings, profile allowlists, and session audit view. */
 export function BrowserSettingsSection() {
+  const { tx } = useWorkLocale();
   const retentionId = useId();
   const allowedHostsId = useId();
   const writePolicyId = useId();
@@ -220,6 +226,7 @@ export function BrowserSettingsSection() {
   const [profileBusy, setProfileBusy] = useState(false);
   const [profileError, setProfileError] = useState("");
   const [profileSaved, setProfileSaved] = useState(false);
+  const [localhostPresetNotice, setLocalhostPresetNotice] = useState(false);
   const [pendingProfileConfirm, setPendingProfileConfirm] = useState<V1PendingConfirmation | null>(null);
 
   const [projects, setProjects] = useState<BrowserProjectView[]>([]);
@@ -374,7 +381,9 @@ export function BrowserSettingsSection() {
   const saveSettings = async (confirmation?: V1PendingConfirmation) => {
     const parsedRetention = Number.parseInt(retentionDraft.trim(), 10);
     if (!confirmation && (!Number.isInteger(parsedRetention) || parsedRetention < 1 || parsedRetention > 3650)) {
-      setSettingsError("Retention days must be a whole number from 1 to 3650.");
+      setSettingsError(
+        tx("保留天数必须是 1 到 3650 之间的整数。", "Retention days must be a whole number from 1 to 3650."),
+      );
       return;
     }
     setSettingsBusy(true);
@@ -576,6 +585,13 @@ export function BrowserSettingsSection() {
     }
   };
 
+  const applyLocalhostSmokePreset = () => {
+    setAllowedHosts("localhost, 127.0.0.1");
+    setWritePolicy("confirm_each");
+    setProfileSaved(false);
+    setLocalhostPresetNotice(true);
+  };
+
   const settingsDirty =
     settings !== null &&
     (enabledDraft !== settings.enabled ||
@@ -587,20 +603,21 @@ export function BrowserSettingsSection() {
     <div className="min-w-0 space-y-6">
       <Card className="min-w-0">
         <CardHeader>
-          <CardTitle>Managed Browser (Mode A)</CardTitle>
+          <CardTitle>{tx("受控浏览器与桌面操控 (Mode A / B / C)", "Managed Browser & Desktop Control (Mode A / B / C)")}</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <p className="text-sm text-muted-foreground">
-            Runs an isolated Chromium profile under the server runtime root with pipe transport, password masking,
-            domain allowlists, and fail-closed action auditing. Off by default; while off, no browser tools or API
-            endpoints are exposed.
+            {tx(
+              "在服务端运行目录下启动隔离的 Chromium 托管配置（Mode A），支持域名白名单、密码脱敏与 fail-closed 动作审计；并可按需开启本机 Chrome 复用（Mode B）与 macOS 原生桌面操控（Mode C）。默认关闭，关闭时不暴露任何浏览器/桌面接口。",
+              "Runs an isolated Chromium profile under the server runtime root with pipe transport, password masking, domain allowlists, and fail-closed action auditing (Mode A), with optional local Chrome attach (Mode B) and macOS desktop control (Mode C). Off by default.",
+            )}
           </p>
           {settings ? (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                   <Switch
-                    label="Enable managed browser"
+                    label={tx("启用托管浏览器", "Enable managed browser")}
                     checked={enabledDraft}
                     disabled={settingsBusy || pendingSettingsConfirm !== null}
                     onChange={(checked) => {
@@ -609,18 +626,23 @@ export function BrowserSettingsSection() {
                     }}
                   />
                   <div>
-                    <span className="text-sm font-medium">Enable managed browser</span>
-                    <span className="ml-2 text-xs text-muted-foreground">Mode A · 托管浏览器</span>
+                    <span className="text-sm font-medium">{tx("启用托管浏览器", "Enable managed browser")}</span>
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      {tx("Mode A · 独立隔离 Chromium", "Mode A · Isolated Chromium")}
+                    </span>
                   </div>
                 </div>
                 <Badge variant={settings.enabled ? "default" : "outline"}>
-                  Saved: {settings.enabled ? "Enabled" : "Disabled"}
+                  {tx(
+                    `已保存：${settings.enabled ? "已开启" : "未开启"}`,
+                    `Saved: ${settings.enabled ? "Enabled" : "Disabled"}`,
+                  )}
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border/60 pt-3">
                 <div className="flex items-center gap-3">
                   <Switch
-                    label="接管本地 Chrome"
+                    label={tx("接管本地 Chrome", "Attach Local Chrome")}
                     checked={userChromeDraft}
                     disabled={settingsBusy || pendingSettingsConfirm !== null}
                     onChange={(checked) => {
@@ -629,18 +651,20 @@ export function BrowserSettingsSection() {
                     }}
                   />
                   <div>
-                    <span className="text-sm font-medium">接管本地 Chrome</span>
-                    <span className="ml-2 text-xs text-muted-foreground">Mode B · 复用当前登录态</span>
+                    <span className="text-sm font-medium">{tx("接管本地 Chrome", "Attach Local Chrome")}</span>
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      {tx("Mode B · 复用当前登录态", "Mode B · Reuse local Chrome session")}
+                    </span>
                   </div>
                 </div>
                 <Badge variant={settings.user_chrome ? "default" : "outline"}>
-                  {settings.user_chrome ? "已开启" : "未开启"}
+                  {settings.user_chrome ? tx("已开启", "Enabled") : tx("未开启", "Disabled")}
                 </Badge>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border/60 pt-3">
                 <div className="flex items-center gap-3">
                   <Switch
-                    label="macOS 原生桌面控制 Computer Use"
+                    label={tx("macOS 原生桌面控制 Computer Use", "macOS Native Desktop Control (Computer Use)")}
                     checked={desktopDraft}
                     disabled={settingsBusy || pendingSettingsConfirm !== null}
                     onChange={(checked) => {
@@ -649,21 +673,25 @@ export function BrowserSettingsSection() {
                     }}
                   />
                   <div>
-                    <span className="text-sm font-medium">macOS 原生桌面控制 Computer Use</span>
-                    <span className="ml-2 text-xs text-muted-foreground">Mode C · 需同时开启 Mode A</span>
+                    <span className="text-sm font-medium">
+                      {tx("macOS 原生桌面控制 Computer Use", "macOS Native Desktop Control (Computer Use)")}
+                    </span>
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      {tx("Mode C · 需同时开启 Mode A", "Mode C · Requires Mode A enabled")}
+                    </span>
                   </div>
                 </div>
                 <Badge variant={settings.desktop ? "default" : "outline"}>
-                  {settings.desktop ? "已开启" : "未开启"}
+                  {settings.desktop ? tx("已开启", "Enabled") : tx("未开启", "Disabled")}
                 </Badge>
               </div>
               {desktopServiceBridge && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/30 p-3">
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2 text-sm font-medium">
-                      <span>本地桌面控制守护进程 (looper desktop-service)</span>
+                      <span>{tx("本地桌面控制守护进程 (looper desktop-service)", "Local Desktop Service Daemon (looper desktop-service)")}</span>
                       <Badge variant={daemonStatus?.running ? "default" : "outline"}>
-                        {daemonStatus?.running ? "运行中" : "未启动"}
+                        {daemonStatus?.running ? tx("运行中", "Running") : tx("未启动", "Stopped")}
                       </Badge>
                     </div>
                     {daemonError && (
@@ -681,7 +709,7 @@ export function BrowserSettingsSection() {
                         disabled={daemonBusy}
                         onClick={() => void toggleDaemon("stop")}
                       >
-                        停止桌面服务
+                        {tx("停止桌面服务", "Stop Desktop Service")}
                       </Button>
                     ) : (
                       <Button
@@ -690,15 +718,84 @@ export function BrowserSettingsSection() {
                         disabled={daemonBusy}
                         onClick={() => void toggleDaemon("start")}
                       >
-                        启动桌面服务
+                        {tx("启动桌面服务", "Start Desktop Service")}
                       </Button>
                     )}
                   </div>
                 </div>
               )}
+              <div
+                data-mode-c-readiness-checklist=""
+                className="space-y-2 rounded-md border border-border/80 bg-muted/20 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    {tx("macOS Mode C 就绪检查清单", "macOS Mode C Readiness Checklist")}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {tx(
+                      "系统设置 → 隐私与安全性 → 辅助功能 / 屏幕录制",
+                      "System Settings → Privacy & Security → Accessibility / Screen Recording",
+                    )}
+                  </span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {daemonStatus?.running ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
+                      )}
+                      <span>desktopService</span>
+                    </span>
+                    <Badge variant={daemonStatus?.running ? "default" : "outline"}>
+                      {desktopServiceBridge
+                        ? daemonStatus?.running
+                          ? tx("运行中", "Running")
+                          : tx("未启动", "Stopped")
+                        : tx("需桌面端", "Desktop App")}
+                    </Badge>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {daemonStatus?.accessibilityTrusted ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
+                      )}
+                      <span>{tx("辅助功能 Accessibility", "Accessibility")}</span>
+                    </span>
+                    <Badge variant={daemonStatus?.accessibilityTrusted ? "default" : "outline"}>
+                      {daemonStatus?.accessibilityTrusted === true
+                        ? tx("已授权", "Trusted")
+                        : daemonStatus?.accessibilityTrusted === false
+                          ? tx("待授权", "Action Needed")
+                          : tx("待检测", "Pending")}
+                    </Badge>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded border border-border/70 bg-background/80 px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {daemonStatus?.screenRecordingTrusted ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+                      ) : (
+                        <ShieldAlert className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
+                      )}
+                      <span>{tx("屏幕录制 Screen Recording", "Screen Recording")}</span>
+                    </span>
+                    <Badge variant={daemonStatus?.screenRecordingTrusted ? "default" : "outline"}>
+                      {daemonStatus?.screenRecordingTrusted === true
+                        ? tx("已授权", "Trusted")
+                        : daemonStatus?.screenRecordingTrusted === false
+                          ? tx("待授权", "Action Needed")
+                          : tx("待检测", "Pending")}
+                    </Badge>
+                  </div>
+                </div>
+              </div>
               <div className="max-w-xs space-y-1.5">
                 <label htmlFor={retentionId} className="text-sm font-medium">
-                  Audit screenshot retention (days)
+                  {tx("审计截图保留天数", "Audit screenshot retention (days)")}
                 </label>
                 <Input
                   id={retentionId}
@@ -712,7 +809,9 @@ export function BrowserSettingsSection() {
                     setSettingsSaved(false);
                   }}
                 />
-                <p className="text-xs text-muted-foreground">Default 7 days; total audit storage is capped at 2 GiB.</p>
+                <p className="text-xs text-muted-foreground">
+                  {tx("默认保留 7 天，审计存储总上限为 2 GiB。", "Default 7 days; total audit storage is capped at 2 GiB.")}
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <Button
@@ -720,11 +819,11 @@ export function BrowserSettingsSection() {
                   disabled={settingsBusy || !settingsDirty || pendingSettingsConfirm !== null}
                   onClick={() => void saveSettings()}
                 >
-                  Save browser settings
+                  {tx("保存浏览器设置", "Save browser settings")}
                 </Button>
                 {settingsSaved && (
                   <p role="status" className="text-sm text-muted-foreground">
-                    Saved
+                    {tx("已保存", "Saved")}
                   </p>
                 )}
               </div>
@@ -732,7 +831,7 @@ export function BrowserSettingsSection() {
           ) : (
             !settingsError && (
               <p role="status" className="text-sm text-muted-foreground">
-                Loading browser settings…
+                {tx("正在加载浏览器设置…", "Loading browser settings…")}
               </p>
             )
           )}
@@ -743,7 +842,7 @@ export function BrowserSettingsSection() {
               </p>
               {!settings && (
                 <Button type="button" variant="outline" onClick={() => void loadAll()}>
-                  Retry
+                  {tx("重试", "Retry")}
                 </Button>
               )}
             </div>
@@ -753,7 +852,7 @@ export function BrowserSettingsSection() {
 
       {pendingSettingsConfirm && (
         <ConfirmDialog
-          title="Confirm browser settings"
+          title={tx("确认修改浏览器设置", "Confirm browser settings")}
           onClose={() => {
             if (!settingsBusy) setPendingSettingsConfirm(null);
           }}
@@ -765,7 +864,7 @@ export function BrowserSettingsSection() {
               disabled={settingsBusy}
               onClick={() => void saveSettings(pendingSettingsConfirm)}
             >
-              {settingsBusy ? "Saving…" : "Confirm"}
+              {settingsBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
             </Button>
             <Button
               type="button"
@@ -773,7 +872,7 @@ export function BrowserSettingsSection() {
               disabled={settingsBusy}
               onClick={() => setPendingSettingsConfirm(null)}
             >
-              Cancel
+              {tx("取消", "Cancel")}
             </Button>
           </div>
         </ConfirmDialog>
@@ -784,36 +883,61 @@ export function BrowserSettingsSection() {
           <Card className="min-w-0">
             <CardHeader>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <CardTitle>Profile Policy (profile-a)</CardTitle>
-                {profile && (
-                  <Badge variant={LOGIN_BADGE_VARIANT[profile.login_state]}>
-                    Login: {profile.login_state}
-                  </Badge>
-                )}
+                <CardTitle>{tx("托管浏览器策略 (profile-a)", "Profile Policy (profile-a)")}</CardTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  {profile && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={profileBusy}
+                      data-localhost-smoke-preset=""
+                      onClick={applyLocalhostSmokePreset}
+                      className="gap-1.5 text-xs"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{tx("一键配置 Localhost 视觉验收白名单", "1-Click Localhost Visual Smoke Preset")}</span>
+                    </Button>
+                  )}
+                  {profile && (
+                    <Badge variant={LOGIN_BADGE_VARIANT[profile.login_state]}>
+                      {tx(`登录状态：${profile.login_state}`, `Login: ${profile.login_state}`)}
+                    </Badge>
+                  )}
+                </div>
               </div>
             </CardHeader>
             <CardContent className="space-y-4">
               {profile ? (
                 <div className="space-y-4">
+                  {localhostPresetNotice && (
+                    <p role="status" className="rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-foreground">
+                      {tx(
+                        "已填入 allowed_hosts = localhost, 127.0.0.1 且 write_policy = confirm_each，点击下方保存并确认即可生效。",
+                        "Filled allowed_hosts = localhost, 127.0.0.1 and write_policy = confirm_each. Click Save below to confirm.",
+                      )}
+                    </p>
+                  )}
                   <div className="grid gap-4 md:grid-cols-2">
                     <div className="space-y-1.5">
                       <label htmlFor={allowedHostsId} className="text-sm font-medium">
-                        Allowed hosts (comma-separated)
+                        {tx("允许访问的主机白名单（逗号分隔）", "Allowed hosts (comma-separated)")}
                       </label>
                       <Input
                         id={allowedHostsId}
                         value={allowedHosts}
-                        placeholder="docs.internal.example, app.internal.example"
+                        placeholder="localhost, 127.0.0.1, app.example.test"
                         disabled={profileBusy}
                         onChange={(event) => {
                           setAllowedHosts(event.target.value);
                           setProfileSaved(false);
+                          setLocalhostPresetNotice(false);
                         }}
                       />
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor={writePolicyId} className="text-sm font-medium">
-                        Write policy
+                        {tx("写入审批策略", "Write policy")}
                       </label>
                       <select
                         id={writePolicyId}
@@ -822,22 +946,25 @@ export function BrowserSettingsSection() {
                         onChange={(event) => {
                           setWritePolicy(event.target.value as WritePolicy);
                           setProfileSaved(false);
+                          setLocalhostPresetNotice(false);
                         }}
                         className="block h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11 pointer-coarse:text-base"
                       >
-                        <option value="read_only">read_only (default)</option>
-                        <option value="confirm_each">confirm_each</option>
-                        <option value="allowlist">allowlist (submit/activate still confirm)</option>
+                        <option value="read_only">{tx("read_only（仅只读，默认）", "read_only (default)")}</option>
+                        <option value="confirm_each">{tx("confirm_each（每次写入人工确认）", "confirm_each")}</option>
+                        <option value="allowlist">
+                          {tx("allowlist（白名单内可写，提交仍确认）", "allowlist (submit/activate still confirm)")}
+                        </option>
                       </select>
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor={writeHostsId} className="text-sm font-medium">
-                        Write hosts (for allowlist policy)
+                        {tx("允许写入的主机（用于 allowlist 策略）", "Write hosts (for allowlist policy)")}
                       </label>
                       <Input
                         id={writeHostsId}
                         value={writeHosts}
-                        placeholder="app.internal.example"
+                        placeholder="app.example.test"
                         disabled={profileBusy}
                         onChange={(event) => {
                           setWriteHosts(event.target.value);
@@ -847,12 +974,12 @@ export function BrowserSettingsSection() {
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor={loginUrlId} className="text-sm font-medium">
-                        Login URL
+                        {tx("登录入口 URL", "Login URL")}
                       </label>
                       <Input
                         id={loginUrlId}
                         value={loginUrl}
-                        placeholder="https://sso.internal.example/login"
+                        placeholder="https://sso.example.test/login"
                         disabled={profileBusy}
                         onChange={(event) => {
                           setLoginUrl(event.target.value);
@@ -862,12 +989,12 @@ export function BrowserSettingsSection() {
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor={loginHostsId} className="text-sm font-medium">
-                        Login hosts (triggers login_expired)
+                        {tx("登录域（命中时触发 login_expired）", "Login hosts (triggers login_expired)")}
                       </label>
                       <Input
                         id={loginHostsId}
                         value={loginHosts}
-                        placeholder="sso.internal.example"
+                        placeholder="sso.example.test"
                         disabled={profileBusy}
                         onChange={(event) => {
                           setLoginHosts(event.target.value);
@@ -877,7 +1004,7 @@ export function BrowserSettingsSection() {
                     </div>
                     <div className="flex min-h-11 items-center gap-3 pt-5">
                       <Switch
-                        label="Allow external HTTPS reads"
+                        label={tx("允许只读访问外部 HTTPS 站点", "Allow external HTTPS reads")}
                         checked={externalWeb}
                         disabled={profileBusy}
                         onChange={(checked) => {
@@ -885,19 +1012,19 @@ export function BrowserSettingsSection() {
                           setProfileSaved(false);
                         }}
                       />
-                      <span className="text-sm">Allow external HTTPS reads</span>
+                      <span className="text-sm">{tx("允许只读访问外部 HTTPS 站点", "Allow external HTTPS reads")}</span>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <Button type="button" disabled={profileBusy} onClick={() => void saveProfile()}>
-                      Save profile policy
+                      {tx("保存策略配置", "Save profile policy")}
                     </Button>
                     <Button type="button" variant="outline" disabled={profileBusy} onClick={() => void markLoginComplete()}>
-                      Mark login complete
+                      {tx("标记已完成登录", "Mark login complete")}
                     </Button>
                     {profileSaved && (
                       <p role="status" className="text-sm text-muted-foreground">
-                        Profile saved
+                        {tx("策略已保存", "Profile saved")}
                       </p>
                     )}
                   </div>
@@ -905,7 +1032,7 @@ export function BrowserSettingsSection() {
               ) : (
                 !profileError && (
                   <p role="status" className="text-sm text-muted-foreground">
-                    Loading profile…
+                    {tx("正在加载策略配置…", "Loading profile…")}
                   </p>
                 )
               )}
@@ -919,7 +1046,7 @@ export function BrowserSettingsSection() {
 
           {pendingProfileConfirm && (
             <ConfirmDialog
-              title="Confirm profile policy change"
+              title={tx("确认修改浏览器策略", "Confirm profile policy change")}
               onClose={() => {
                 if (!profileBusy) setPendingProfileConfirm(null);
               }}
@@ -927,7 +1054,7 @@ export function BrowserSettingsSection() {
               <p className="whitespace-pre-wrap break-words text-sm">{pendingProfileConfirm.impact}</p>
               <div className="flex gap-2">
                 <Button type="button" disabled={profileBusy} onClick={() => void saveProfile(pendingProfileConfirm)}>
-                  {profileBusy ? "Saving…" : "Confirm"}
+                  {profileBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
                 </Button>
                 <Button
                   type="button"
@@ -935,7 +1062,7 @@ export function BrowserSettingsSection() {
                   disabled={profileBusy}
                   onClick={() => setPendingProfileConfirm(null)}
                 >
-                  Cancel
+                  {tx("取消", "Cancel")}
                 </Button>
               </div>
             </ConfirmDialog>
@@ -943,11 +1070,14 @@ export function BrowserSettingsSection() {
 
           <Card className="min-w-0">
             <CardHeader>
-              <CardTitle>Project Browser Access</CardTitle>
+              <CardTitle>{tx("项目浏览器权限", "Project Browser Access")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-xs text-muted-foreground">
-                Tasks inherit browser access only when initiated by the operator and enabled on their project.
+                {tx(
+                  "仅当任务由操作者发起且对应项目开启浏览器权限时，任务才会继承受控浏览器能力。",
+                  "Tasks inherit browser access only when initiated by the operator and enabled on their project.",
+                )}
               </p>
               {projectsError && (
                 <p role="alert" className="break-words text-sm text-destructive">
@@ -955,7 +1085,7 @@ export function BrowserSettingsSection() {
                 </p>
               )}
               {projects.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No projects found.</p>
+                <p className="text-sm text-muted-foreground">{tx("暂无项目。", "No projects found.")}</p>
               ) : (
                 <ul className="space-y-2">
                   {projects.map((proj) => {
@@ -971,12 +1101,14 @@ export function BrowserSettingsSection() {
                         </div>
                         <div className="flex items-center gap-2">
                           <Switch
-                            label={`Enable browser for ${proj.name}`}
+                            label={tx(`为 ${proj.name} 启用浏览器`, `Enable browser for ${proj.name}`)}
                             checked={enabled}
                             disabled={projectBusy || pendingProjectConfirm !== null}
                             onChange={(checked) => void toggleProjectBrowser(proj.project_id, checked)}
                           />
-                          <Badge variant={enabled ? "default" : "outline"}>{enabled ? "On" : "Off"}</Badge>
+                          <Badge variant={enabled ? "default" : "outline"}>
+                            {enabled ? tx("开启", "On") : tx("关闭", "Off")}
+                          </Badge>
                         </div>
                       </li>
                     );
@@ -988,7 +1120,7 @@ export function BrowserSettingsSection() {
 
           {pendingProjectConfirm && (
             <ConfirmDialog
-              title="Confirm project browser access"
+              title={tx("确认修改项目浏览器权限", "Confirm project browser access")}
               onClose={() => {
                 if (!projectBusy) setPendingProjectConfirm(null);
               }}
@@ -1000,7 +1132,7 @@ export function BrowserSettingsSection() {
                   disabled={projectBusy}
                   onClick={() => void toggleProjectBrowser("", false, pendingProjectConfirm)}
                 >
-                  {projectBusy ? "Saving…" : "Confirm"}
+                  {projectBusy ? tx("保存中…", "Saving…") : tx("确认", "Confirm")}
                 </Button>
                 <Button
                   type="button"
@@ -1008,7 +1140,7 @@ export function BrowserSettingsSection() {
                   disabled={projectBusy}
                   onClick={() => setPendingProjectConfirm(null)}
                 >
-                  Cancel
+                  {tx("取消", "Cancel")}
                 </Button>
               </div>
             </ConfirmDialog>
@@ -1017,7 +1149,7 @@ export function BrowserSettingsSection() {
           {settings.desktop && (desktopPendingGrants.length > 0 || desktopPendingConfirmations.length > 0) && (
             <Card className="min-w-0">
               <CardHeader>
-                <CardTitle>待审批桌面控制请求 (Mode C)</CardTitle>
+                <CardTitle>{tx("待审批桌面控制请求 (Mode C)", "Pending Desktop Control Requests (Mode C)")}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2">
                 {desktopPendingError && (
@@ -1028,7 +1160,7 @@ export function BrowserSettingsSection() {
                 {desktopPendingGrants.map((item) => (
                   <div key={item.grant_request_id} className="space-y-2 rounded-md border border-border p-3 text-sm">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline">应用授权</Badge>
+                      <Badge variant="outline">{tx("应用授权", "App Grant")}</Badge>
                       <span className="font-mono text-xs">{item.bundle_id}</span>
                       <Badge variant="outline">{item.scope}</Badge>
                     </div>
@@ -1039,7 +1171,7 @@ export function BrowserSettingsSection() {
                         disabled={desktopDecisionBusy !== null}
                         onClick={() => void decideDesktopGrant(item, "approve")}
                       >
-                        批准
+                        {tx("批准", "Approve")}
                       </Button>
                       <Button
                         type="button"
@@ -1048,7 +1180,7 @@ export function BrowserSettingsSection() {
                         disabled={desktopDecisionBusy !== null}
                         onClick={() => void decideDesktopGrant(item, "reject")}
                       >
-                        拒绝
+                        {tx("拒绝", "Reject")}
                       </Button>
                     </div>
                   </div>
@@ -1056,13 +1188,13 @@ export function BrowserSettingsSection() {
                 {desktopPendingConfirmations.map((item) => (
                   <div key={item.confirmation_id} className="space-y-2 rounded-md border border-border p-3 text-sm">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant="outline">操作确认</Badge>
+                      <Badge variant="outline">{tx("操作确认", "Action Confirm")}</Badge>
                       <span className="font-mono text-xs">{item.bundle_id}</span>
                       <Badge variant="outline">{item.effect}</Badge>
                       {item.role && <span className="font-mono text-xs text-muted-foreground">{item.role}</span>}
                       {item.ref && <span className="font-mono text-xs text-muted-foreground">[{item.ref}]</span>}
-                      {item.is_secure && <Badge variant="destructive">敏感输入</Badge>}
-                      {item.requires_foreground && <Badge variant="outline">需切前台</Badge>}
+                      {item.is_secure && <Badge variant="destructive">{tx("敏感输入", "Sensitive input")}</Badge>}
+                      {item.requires_foreground && <Badge variant="outline">{tx("需切前台", "Foreground required")}</Badge>}
                     </div>
                     {item.model_stated_purpose && (
                       <p className="break-words text-xs text-muted-foreground">{item.model_stated_purpose}</p>
@@ -1074,7 +1206,7 @@ export function BrowserSettingsSection() {
                         disabled={desktopDecisionBusy !== null}
                         onClick={() => void decideDesktopConfirmation(item, "approve")}
                       >
-                        批准
+                        {tx("批准", "Approve")}
                       </Button>
                       <Button
                         type="button"
@@ -1083,7 +1215,7 @@ export function BrowserSettingsSection() {
                         disabled={desktopDecisionBusy !== null}
                         onClick={() => void decideDesktopConfirmation(item, "reject")}
                       >
-                        拒绝
+                        {tx("拒绝", "Reject")}
                       </Button>
                     </div>
                   </div>
@@ -1095,7 +1227,7 @@ export function BrowserSettingsSection() {
           {pendingActions.length > 0 && (
             <Card className="min-w-0">
               <CardHeader>
-                <CardTitle>Pending Browser Write Confirmations</CardTitle>
+                <CardTitle>{tx("待审批浏览器写入操作", "Pending Browser Write Confirmations")}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2">
                 {pendingActions.map((item) => (
@@ -1113,7 +1245,7 @@ export function BrowserSettingsSection() {
                         disabled={actionDecisionBusy !== null}
                         onClick={() => void decidePendingAction(item, "approve")}
                       >
-                        Approve
+                        {tx("批准", "Approve")}
                       </Button>
                       <Button
                         type="button"
@@ -1122,7 +1254,7 @@ export function BrowserSettingsSection() {
                         disabled={actionDecisionBusy !== null}
                         onClick={() => void decidePendingAction(item, "decline")}
                       >
-                        Decline
+                        {tx("拒绝", "Decline")}
                       </Button>
                     </div>
                   </div>
@@ -1133,7 +1265,7 @@ export function BrowserSettingsSection() {
 
           <Card className="min-w-0">
             <CardHeader>
-              <CardTitle>Recent Browser Sessions</CardTitle>
+              <CardTitle>{tx("最近浏览器操控会话", "Recent Browser Sessions")}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
               {auditError && (
@@ -1142,7 +1274,9 @@ export function BrowserSettingsSection() {
                 </p>
               )}
               {sessions.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No browser sessions recorded yet.</p>
+                <p className="text-sm text-muted-foreground">
+                  {tx("暂无浏览器会话记录。", "No browser sessions recorded yet.")}
+                </p>
               ) : (
                 <ul className="space-y-2">
                   {sessions.map((session) => {
@@ -1156,7 +1290,10 @@ export function BrowserSettingsSection() {
                             <Badge variant="outline">{session.initiator}</Badge>
                             <Badge variant={session.state === "open" ? "default" : "outline"}>{session.state}</Badge>
                             <span className="text-xs text-muted-foreground">
-                              {session.actions} actions · {session.screenshots} screenshots
+                              {tx(
+                                `${session.actions} 动作 · ${session.screenshots} 截图`,
+                                `${session.actions} actions · ${session.screenshots} screenshots`,
+                              )}
                             </span>
                           </div>
                           <Button
@@ -1165,13 +1302,15 @@ export function BrowserSettingsSection() {
                             size="sm"
                             onClick={() => void toggleSessionActions(session.id)}
                           >
-                            {isOpen ? "Hide actions" : "View actions"}
+                            {isOpen ? tx("收起动作", "Hide actions") : tx("查看动作", "View actions")}
                           </Button>
                         </div>
                         {isOpen && (
                           <div className="mt-3 space-y-1 border-t border-border pt-2">
                             {actions.length === 0 ? (
-                              <p className="text-xs text-muted-foreground">No actions recorded for this session.</p>
+                              <p className="text-xs text-muted-foreground">
+                                {tx("该会话暂无操作记录。", "No actions recorded for this session.")}
+                              </p>
                             ) : (
                               actions.map((action) => (
                                 <div key={action.id} className="flex flex-wrap items-center gap-2 font-mono text-xs">
