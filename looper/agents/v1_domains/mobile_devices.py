@@ -112,6 +112,7 @@ OPERATIONS = (
                 "ttl_seconds": _INT,
                 "endpoints": _array(ENDPOINT_SCHEMA),
                 "cert_sha256": _NULL_STR,
+                "loopback_only": _BOOL,
             },
             closed=True,
         ),
@@ -417,6 +418,11 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
         stored = await mobile_push.load_public_url()
         server_name = _server_name(server)
         remote_access = getattr(server, "_remote_access", None) if server is not None else None
+        if remote_access is not None:
+            if server_url:
+                remote_access.register_allowed_public_url(server_url)
+            if stored:
+                remote_access.register_allowed_public_url(stored)
 
         # Pre-validate mode/endpoints before consuming a pairing code row in the DB.
         if remote_access is not None:
@@ -462,6 +468,7 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                     "ttl_seconds": created["ttl_seconds"],
                     "endpoints": built["endpoints"],
                     "cert_sha256": built["cert_sha256"],
+                    "loopback_only": built["loopback_only"],
                 }
             )
 
@@ -483,6 +490,7 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 "ttl_seconds": created["ttl_seconds"],
                 "endpoints": [{"url": server_url, "kind": "direct_public", "tls_pinned": False}],
                 "cert_sha256": None,
+                "loopback_only": request_guard.is_loopback(urllib.parse.urlsplit(server_url).hostname or ""),
             }
         )
 
@@ -569,6 +577,8 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                 base_url = non_loopback[0].rstrip("/")
             else:
                 stored = await mobile_push.load_public_url()
+                if remote_access is not None and stored:
+                    remote_access.register_allowed_public_url(stored)
                 base_url = _default_server_url(server, stored).rstrip("/")
                 parsed_default = urllib.parse.urlsplit(base_url)
                 listen_host = str(getattr(server, "_host", "127.0.0.1") or "127.0.0.1") if server is not None else "127.0.0.1"
@@ -578,6 +588,8 @@ async def run(server: Any, operation: Operation, arguments: dict[str, Any], prin
                     if lan_ips:
                         scheme = "https" if getattr(server, "_ssl_context", None) is not None else "http"
                         base_url = f"{scheme}://{lan_ips[0]}:{listen_port}"
+        if remote_access is not None and base_url:
+            remote_access.register_allowed_public_url(base_url)
         watch = registry.create_watch(ttl_seconds=ttl)
         help_url = f"{base_url}/ios/udid?watch={urllib.parse.quote(watch['watch_id'], safe='')}"
         parsed_base = urllib.parse.urlsplit(base_url)

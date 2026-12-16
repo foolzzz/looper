@@ -118,6 +118,7 @@ class Flags:
     host: str | None = None
     port: int | None = None
     log_level: str | None = None
+    tls_self_signed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,7 @@ class OpsConfig:
     public_url: str = ""
     allowed_hosts: tuple[str, ...] = ()  # names besides IP addresses, localhost and public_url that may reach a non-loopback bind
     trusted_proxy: bool = False  # a reverse proxy on this machine sets X-Forwarded-For itself: count its client addresses
+    tls_self_signed: bool = False  # generate and serve a local ECDSA P-256 self-signed cert under <runtime_root>/tls/
     log_level: str = "info"
     loop_stack_seconds: float = LoopWatchConfig.stack_seconds
     loop_count_seconds: float = LoopWatchConfig.count_seconds
@@ -353,6 +355,7 @@ SETTINGS = (
     _Setting("public_url", "server", "public_url", _public_url, variable="LOOPER_PUBLIC_URL"),
     _Setting("allowed_hosts", "server", "allowed_hosts", _host_names),
     _Setting("trusted_proxy", "server", "trusted_proxy", _true_or_false),
+    _Setting("tls_self_signed", "server", "tls_self_signed", _true_or_false, flag="tls_self_signed"),
     _Setting("log_level", "server", "log_level", _log_level, flag="log_level"),
     _Setting("loop_stack_seconds", "server", "loop_stack_seconds", _loop_seconds),
     _Setting("loop_count_seconds", "server", "loop_count_seconds", _loop_seconds),
@@ -623,6 +626,7 @@ def render(config: OpsConfig) -> str:
          else '# allowed_hosts = ["mac.local"]  # more names that may reach a non-loopback host (file only)'),
         "trusted_proxy = true" if config.trusted_proxy
         else "# trusted_proxy = true  # a reverse proxy on this machine appends X-Forwarded-For: sign-in limits count its clients (file only)",
+        *(["tls_self_signed = true"] if config.tls_self_signed else []),
         f"log_level = {_toml_string(config.log_level)}" if config.log_level != "info" else '# log_level = "info"',
         (f"loop_stack_seconds = {config.loop_stack_seconds}"
          if config.loop_stack_seconds != LoopWatchConfig.stack_seconds else "# loop_stack_seconds = 1.0"),

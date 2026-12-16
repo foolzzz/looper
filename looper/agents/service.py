@@ -39,6 +39,7 @@ import csv
 import fnmatch
 import hashlib
 import http.client
+import inspect
 import io
 import json
 import math
@@ -51,6 +52,7 @@ import shlex
 import signal
 import socket
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -72,7 +74,7 @@ from urllib.parse import urlsplit
 
 from .. import child_env, ops_config
 from ..ops_config import OpsConfig
-from . import degraded, operator_auth
+from . import degraded, operator_auth, server_address
 from .self_check import OK, SKIP, WARN, Check
 
 DEFAULT_LABEL = "com.looper.serve"
@@ -135,11 +137,63 @@ def _run(argv: Sequence[str], *, timeout: float = _COMMAND_TIMEOUT_SECONDS,
         raise ServiceError(f"`{' '.join(argv)}` did not finish in {timeout:.0f} s") from exc
 
 
-def _get_status(port: int, token: str | None, address: str = "127.0.0.1", *, timeout: float = 3) -> dict | None:
+def _loopback_ssl_context(runtime_root: Path | None = None) -> ssl.SSLContext:
+    """SSLContext for local loopback health probes against a TLS-enabled Looper listener."""
+    cert_path = (runtime_root / "tls" / "cert.pem") if runtime_root is not None else None
+    if cert_path is not None and cert_path.is_file():
+        try:
+            ctx = ssl.create_default_context(cafile=str(cert_path))
+            ctx.check_hostname = False
+            return ctx
+        except (OSError, ssl.SSLError):
+            pass
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _build_opener(*, tls: bool = False, runtime_root: Path | None = None) -> urllib.request.OpenerDirector:
+    handlers: list[object] = [urllib.request.ProxyHandler({})]
+    if tls:
+        handlers.append(urllib.request.HTTPSHandler(context=_loopback_ssl_context(runtime_root)))
+    return urllib.request.build_opener(*handlers)
+
+
+def _server_tls(runtime_root: Path | None, ops: OpsConfig | None = None, argv: Sequence[str] = ()) -> bool:
+    """Whether the service listener speaks TLS (from live server-address.json, else ops/unit config)."""
+    if runtime_root is not None:
+        try:
+            _host, _port, tls = server_address.read_with_tls(runtime_root)
+            return tls
+        except ValueError:
+            pass
+    if ops is not None and bool(getattr(ops, "tls_self_signed", False)):
+        return True
+    return "--tls-self-signed" in argv or "--tls-cert" in argv
+
+
+def _tls_kwargs(fn: Callable[..., object], *, tls: bool, runtime_root: Path | None) -> dict[str, object]:
+    if not tls:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, object] = {}
+    if has_varkw or "tls" in params:
+        kwargs["tls"] = True
+    if runtime_root is not None and (has_varkw or "runtime_root" in params):
+        kwargs["runtime_root"] = runtime_root
+    return kwargs
+
+
+def _get_status(port: int, token: str | None, address: str = "127.0.0.1", *, timeout: float = 3,
+                tls: bool = False, runtime_root: Path | None = None) -> dict | None:
     """``POST /api/v1/system/status``, bypassing any proxy; None when nothing answers with JSON."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    authority = f"[{address}]" if ":" in address else address
-    request = urllib.request.Request(f"http://{authority}:{port}/api/v1/system/status",
+    opener = _build_opener(tls=tls, runtime_root=runtime_root)
+    request = urllib.request.Request(f"{_base_url(address, port, tls=tls)}/api/v1/system/status",
                                     data=b"{}", headers={"Content-Type": "application/json",
                                                            **({"Authorization": f"Bearer {token}"} if token else {})})
     try:
@@ -153,14 +207,15 @@ def _get_status(port: int, token: str | None, address: str = "127.0.0.1", *, tim
             and isinstance(payload.get("result"), dict) else None)
 
 
-def _get_degraded_health(port: int, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
+def _get_degraded_health(port: int, *, address: str = "127.0.0.1", timeout: float = 3,
+                         tls: bool = False, runtime_root: Path | None = None) -> dict | None:
     """The unauthenticated liveness body when serve is degraded, or None for any other answer.
 
     The degraded liveness route needs no credential (its body carries no private data), so this works even
     when the operator token file is unavailable; a healthy server's 401 or full projection is not a degraded body.
     """
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(f"{_base_url(address, port)}{degraded.HEALTH_PATH}",
+    opener = _build_opener(tls=tls, runtime_root=runtime_root)
+    request = urllib.request.Request(f"{_base_url(address, port, tls=tls)}{degraded.HEALTH_PATH}",
                                      data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -173,10 +228,11 @@ def _get_degraded_health(port: int, *, address: str = "127.0.0.1", timeout: floa
     return payload if degraded.is_degraded_health(payload) else None
 
 
-def _get_components(port: int, token: str | None, *, address: str = "127.0.0.1", timeout: float = 3) -> dict | None:
+def _get_components(port: int, token: str | None, *, address: str = "127.0.0.1", timeout: float = 3,
+                    tls: bool = False, runtime_root: Path | None = None) -> dict | None:
     """Read the startup snapshot through the operator-authenticated v1 API."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(f"{_base_url(address, port)}/api/v1/system/components",
+    opener = _build_opener(tls=tls, runtime_root=runtime_root)
+    request = urllib.request.Request(f"{_base_url(address, port, tls=tls)}/api/v1/system/components",
                                     headers={"Authorization": f"Bearer {token}"} if token else {}, method="POST")
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -200,23 +256,27 @@ def _connect_address(host: str) -> str:
     return "127.0.0.1" if host in ("", "localhost", "0.0.0.0") else "::1" if host == "::" else host
 
 
-def _base_url(address: str, port: int) -> str:
+def _base_url(address: str, port: int, *, tls: bool = False) -> str:
     authority = f"[{address}]" if ":" in address else address
-    return f"http://{authority}:{port}"
+    scheme = "https" if tls else "http"
+    return f"{scheme}://{authority}:{port}"
 
 
 def _system_operation(port: int, token: str, name: str, arguments: dict, *,
-                      address: str = "127.0.0.1", timeout: float = 3) -> dict:
-    return _request_json(port, token, f"/api/v1/system/{name}", arguments, address=address, timeout=timeout)
+                      address: str = "127.0.0.1", timeout: float = 3,
+                      tls: bool = False, runtime_root: Path | None = None) -> dict:
+    return _request_json(port, token, f"/api/v1/system/{name}", arguments,
+                         address=address, timeout=timeout, tls=tls, runtime_root=runtime_root)
 
 
 def _request_json(port: int, token: str, path: str, arguments: dict | None = None, *,
-                  address: str = "127.0.0.1", timeout: float = 3) -> dict:
-    request = urllib.request.Request(f"{_base_url(address, port)}{path}",
+                  address: str = "127.0.0.1", timeout: float = 3,
+                  tls: bool = False, runtime_root: Path | None = None) -> dict:
+    request = urllib.request.Request(f"{_base_url(address, port, tls=tls)}{path}",
         data=json.dumps(arguments).encode() if arguments is not None else None,
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = _build_opener(tls=tls, runtime_root=runtime_root)
         with opener.open(request, timeout=timeout) as response:
             payload = json.loads(response.read())
         if isinstance(payload, dict) and payload.get("status") == "ok" and isinstance(payload.get("result"), dict):
@@ -226,14 +286,17 @@ def _request_json(port: int, token: str, path: str, arguments: dict | None = Non
     raise ServiceError(f"invalid response from {path}")
 
 
-def _get_whoami(port: int, token: str, *, address: str = "127.0.0.1", timeout: float = 3) -> dict:
-    return _request_json(port, token, "/api/v1/whoami", address=address, timeout=timeout)
+def _get_whoami(port: int, token: str, *, address: str = "127.0.0.1", timeout: float = 3,
+                tls: bool = False, runtime_root: Path | None = None) -> dict:
+    return _request_json(port, token, "/api/v1/whoami", address=address, timeout=timeout,
+                         tls=tls, runtime_root=runtime_root)
 
 
-def _get_index(port: int, token: str, *, address: str = "127.0.0.1", timeout: float = 3) -> bytes:
+def _get_index(port: int, token: str, *, address: str = "127.0.0.1", timeout: float = 3,
+               tls: bool = False, runtime_root: Path | None = None) -> bytes:
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        request = urllib.request.Request(f"{_base_url(address, port)}/index.html",
+        opener = _build_opener(tls=tls, runtime_root=runtime_root)
+        request = urllib.request.Request(f"{_base_url(address, port, tls=tls)}/index.html",
                                          headers={"Authorization": f"Bearer {token}"})
         with opener.open(request, timeout=timeout) as response:
             return response.read()
@@ -357,7 +420,7 @@ def captured_env(environ: Mapping[str, str], extra: Sequence[str] = ()) -> dict[
 
 
 def build_spec(host: Host, *, label: str, port: int | None, runtime_root: Path, config: Path,
-               extra_env: Sequence[str] = ()) -> ServiceSpec:
+               extra_env: Sequence[str] = (), tls_self_signed: bool = False) -> ServiceSpec:
     """The unit: ``looper serve`` with the ops file ``config`` and ``runtime_root``, and ``--port`` when given."""
     check_label(label)
     if port is not None and not 0 < port < 65536:
@@ -370,7 +433,8 @@ def build_spec(host: Host, *, label: str, port: int | None, runtime_root: Path, 
                            f"{config} instead")
     root = _absolute_root(host, runtime_root)
     argv = (*looper_command(host.executable), "serve", "--config", str(config), "--runtime-root", str(root),
-            *(("--port", str(port)) if port is not None else ()))
+            *(("--port", str(port)) if port is not None else ()),
+            *(("--tls-self-signed",) if tls_self_signed else ()))
     return ServiceSpec(label=label, argv=argv, working_dir=host.cwd,
                        env=tuple(captured_env(host.environ, extra_env).items()), log_path=root / LOG_RELATIVE_PATH)
 
@@ -873,7 +937,7 @@ def _last_startup_step(log_path: Path | None, offset: int) -> str | None:
 
 
 def _start_and_wait(mgr: _Manager, port: int, log_path: Path | None, timeout: float,
-                    runtime_root: Path | None, address: str = "127.0.0.1") -> Serving:
+                    runtime_root: Path | None, address: str = "127.0.0.1", *, tls: bool = False) -> Serving:
     """Start the stopped service on a free ``port`` and wait until it answers ``POST /api/v1/system/status``."""
     host = mgr.host
     if host.port_in_use(port, address):
@@ -890,7 +954,8 @@ def _start_and_wait(mgr: _Manager, port: int, log_path: Path | None, timeout: fl
     pid = None
     while True:
         token = operator_auth.read_token(runtime_root) if runtime_root is not None else None
-        status = host.get_status(port, token, address)
+        effective_tls = tls or _server_tls(runtime_root)
+        status = host.get_status(port, token, address, **_tls_kwargs(host.get_status, tls=effective_tls, runtime_root=runtime_root))
         if status is not None:
             return Serving(pid=mgr.state().pid, status=status)
         state = mgr.state()
@@ -1082,7 +1147,8 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
     if port is None:
         port, _, _ = mgr.unit_settings(explicit_port=True)
     runtime_root = _absolute_root(host, ops.runtime_root)
-    spec = build_spec(host, label=label, port=port, runtime_root=runtime_root, config=ops.path, extra_env=extra_env)
+    spec = build_spec(host, label=label, port=port, runtime_root=runtime_root, config=ops.path,
+                      extra_env=extra_env, tls_self_signed=ops.tls_self_signed)
     runtime_root.mkdir(mode=0o700, parents=True, exist_ok=True)  # private before logs/ under it (operator_auth)
     spec.log_path.parent.mkdir(parents=True, exist_ok=True)
     first_start = not os.path.lexists(operator_auth.token_path(runtime_root))
@@ -1093,7 +1159,8 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
     # The new unit can start later even if this attempt fails. Synchronize its probe first.
     # Persist only serve's explicit override; otherwise each probe reads the current ops port.
     probe_report = _install_probe(host, ops, label, runtime_root, port)
-    serving = _start_and_wait(mgr, serving_port, spec.log_path, timeout, runtime_root, address)
+    serving = _start_and_wait(mgr, serving_port, spec.log_path, timeout, runtime_root, address, tls=ops.tls_self_signed)
+    tls_active = _server_tls(runtime_root, ops, spec.argv)
     names = [name for name, _ in spec.env]
     dropped = sorted(name for name in host.environ if name.startswith(FORMER_PREFIXES) and name not in names
                      and name not in ops_config.VARIABLES and name not in ("LOOPER_RUNTIME_ROOT", "LOOPX_RUNTIME_ROOT"))
@@ -1106,7 +1173,7 @@ def install(host: Host, ops: OpsConfig, *, label: str = DEFAULT_LABEL, port: int
         f"  ops file   {ops.path} (the database URL and the other settings; no database URL is in the unit)",
         f"  env        {', '.join(names) if names else '(none)'}",
         f"  log        {spec.log_path}",
-        f"  serving    {_base_url(address, serving_port)} (pid {serving.pid or 'unknown'})",
+        f"  serving    {_base_url(address, serving_port, tls=tls_active)} (pid {serving.pid or 'unknown'})",
         f"  {probe_report}",
     ]
     lines += _sign_in_lines(host, runtime_root, first_start)
@@ -1167,9 +1234,12 @@ def restart(host: Host, *, label: str = DEFAULT_LABEL, timeout: float = DEFAULT_
     explicit_port = mgr.unit_settings(explicit_port=True)[0]
     if ops and ops.probe_notify_chat and not _probe_matches(host, label, ops, explicit_port):
         probe_report = "\n  " + _install_probe(host, ops, label, ops.runtime_root, explicit_port)
-    serving = _start_and_wait(mgr, port, log_path, timeout, runtime_root, address)
+    argv = list(mgr.unit_argv()) if mgr.unit_path.is_file() else []
+    tls_hint = _server_tls(None, ops, argv)
+    serving = _start_and_wait(mgr, port, log_path, timeout, runtime_root, address, tls=tls_hint)
+    tls_active = _server_tls(runtime_root, ops, argv)
     return (f"restarted {label}: pid {before or 'none'} -> {serving.pid or 'unknown'}, "
-            f"serving {_base_url(address, port)}{probe_report}")
+            f"serving {_base_url(address, port, tls=tls_active)}{probe_report}")
 
 
 def uninstall(host: Host, *, label: str = DEFAULT_LABEL) -> str:
@@ -1212,25 +1282,35 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
         ops = mgr.ops()
     except (ServiceError, OSError):
         ops = None
+    try:
+        argv = list(mgr.unit_argv()) if state.installed else []
+    except (ServiceError, OSError, ValueError):
+        argv = []
     address = _connect_address(ops.host if ops else "127.0.0.1")
+    tls_active = _server_tls(state.runtime_root, ops, argv)
     token = operator_auth.read_token(state.runtime_root) if state.runtime_root is not None else None
-    answer = host.get_status(state.port, token, address) if state.port else None
+    answer = (host.get_status(state.port, token, address,
+                              **_tls_kwargs(host.get_status, tls=tls_active, runtime_root=state.runtime_root))
+              if state.port else None)
     # The database-backed status API answers 503 (no JSON status) while serve is degraded; the unauthenticated
     # liveness route then carries the typed degraded body instead.
-    degraded_body = host.get_degraded_health(state.port, address=address) if state.port and answer is None else None
+    degraded_body = (host.get_degraded_health(
+        state.port, address=address,
+        **_tls_kwargs(host.get_degraded_health, tls=tls_active, runtime_root=state.runtime_root))
+        if state.port and answer is None else None)
     # Failed checks can indicate a Docker database problem even when the API still answers (exit 0).
     checks_degraded = False
     if state.port is None:
         lines.append("api        unknown port")
     elif degraded_body is not None:
         degraded_lines = degraded.describe_degraded_health(degraded_body)
-        lines.append(f"api        {_base_url(address, state.port)}{degraded.HEALTH_PATH}: {degraded_lines[0]}")
+        lines.append(f"api        {_base_url(address, state.port, tls=tls_active)}{degraded.HEALTH_PATH}: {degraded_lines[0]}")
         lines.extend(f"           {line}" for line in degraded_lines[1:])
     elif answer is None:
-        lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: no answer")
+        lines.append(f"api        {_base_url(address, state.port, tls=tls_active)}/api/v1/system/status: no answer")
     elif answer.get("status") == "unauthorized":
         path = operator_auth.token_path(state.runtime_root) if state.runtime_root is not None else "unknown"
-        lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: unauthorized "
+        lines.append(f"api        {_base_url(address, state.port, tls=tls_active)}/api/v1/system/status: unauthorized "
                      f"(the operator token in {path} was refused)")
     else:
         tasks = answer.get("tasks") or {}
@@ -1238,7 +1318,7 @@ def status(host: Host, *, label: str = DEFAULT_LABEL) -> tuple[int, str]:
         failing = [check.get("label", "?") for check in checks if check.get("status") == "fail"]
         warnings = [check.get("label", "?") for check in checks if check.get("status") == "warn"]
         checks_degraded = bool(failing)
-        lines.append(f"api        {_base_url(address, state.port)}/api/v1/system/status: {answer.get('status', '?')}, "
+        lines.append(f"api        {_base_url(address, state.port, tls=tls_active)}/api/v1/system/status: {answer.get('status', '?')}, "
                      f"{tasks.get('total', '?')} task(s), {tasks.get('running', '?')} running"
                      + (f"; check problems: {', '.join(failing)}" if failing else "")
                      + (f"; check warnings: {', '.join(warnings)}" if warnings else ""))
@@ -1979,11 +2059,14 @@ def _deploy_report(report: dict, log_path: Path | None) -> str:
     return line
 
 
-def _upgrade_drain_status(host: Host, port: int, token: str, address: str = "127.0.0.1") -> dict:
+def _upgrade_drain_status(host: Host, port: int, token: str, address: str = "127.0.0.1", *,
+                          tls: bool = False, runtime_root: Path | None = None) -> dict:
     # Retry reads only; callers still check the phase in case the controller lease expired.
     for attempt in range(3):
         try:
-            return host.system_operation(port, token, "drain_status", {}, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+            return host.system_operation(port, token, "drain_status", {}, address=address,
+                                         timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+                                         **_tls_kwargs(host.system_operation, tls=tls, runtime_root=runtime_root))
         except (ServiceError, OSError) as exc:
             cause = exc.__cause__ if isinstance(exc, ServiceError) else exc
             if isinstance(cause, urllib.error.URLError):
@@ -2162,7 +2245,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                   prepare: Callable[[], None] | None = None, address: str = "127.0.0.1",
                   online_backup: Callable[[], Path] | None = None,
                   deferred: _DeferredInstall | None = None,
-                  drain_runs: bool = False) -> str:
+                  drain_runs: bool = False,
+                  tls: bool = False) -> str:
     from ..components import Manifest
     from ..upgrade import UpgradeKind
 
@@ -2178,17 +2262,24 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
     if not token:
         raise ServiceError("the service operator token is missing")
 
+    def _tls_active() -> bool:
+        return tls or _server_tls(root)
+
     def renew() -> None:
         try:
-            _upgrade_drain_status(host, port, token, address)
+            _upgrade_drain_status(host, port, token, address, tls=_tls_active(), runtime_root=root)
         except (ServiceError, OSError):
             pass  # The old process may already have closed its listener.
 
     def port_conflict() -> ServiceError:
-        answer = host.get_status(port, token, address) or {}
+        use_tls = _tls_active()
+        answer = host.get_status(port, token, address, **_tls_kwargs(host.get_status, tls=use_tls, runtime_root=root)) or {}
         if "pid" not in answer:
             try:
-                answer = host.system_operation(port, token, "health", {}, address=address)
+                answer = host.system_operation(
+                    port, token, "health", {}, address=address,
+                    **_tls_kwargs(host.system_operation, tls=use_tls, runtime_root=root),
+                )
             except (ServiceError, OSError):
                 pass
         owner = f" (pid {answer['pid']})" if answer.get("pid") is not None else ""
@@ -2222,7 +2313,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             if turns_drain and no_force and preflight_wait > 0:
                 preflight_started = host.clock()
                 while True:
-                    status = _upgrade_drain_status(host, port, token, address)
+                    status = _upgrade_drain_status(host, port, token, address, tls=_tls_active(), runtime_root=root)
                     report["preflight_wait_seconds"] = round(host.clock() - preflight_started, 3)
                     if status.get("phase") != "serving":
                         raise ServiceError("the service is already draining; deployment stopped")
@@ -2247,7 +2338,8 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             draining = True
             status = host.system_operation(port, token, "drain", {
                 "scope": drain_scope,
-                "timeout_seconds": drain_timeout}, address=address)
+                "timeout_seconds": drain_timeout}, address=address,
+                **_tls_kwargs(host.system_operation, tls=_tls_active(), runtime_root=root))
             while True:
                 phase = status.get("phase")
                 if phase not in ("draining", "drained"):
@@ -2287,7 +2379,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                 if phase == "drained" or passed:
                     break
                 host.sleep(_POLL_SECONDS)
-                status = _upgrade_drain_status(host, port, token, address)
+                status = _upgrade_drain_status(host, port, token, address, tls=_tls_active(), runtime_root=root)
             if turns_drain:
                 from . import kept_dirs
                 kept_dirs.clear_handoff(root)
@@ -2320,7 +2412,7 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             install_finished = host.clock()
             report["install_seconds"] = round(install_finished - install_started, 3)
             start_attempted = True
-            serving = _start_and_wait(mgr, port, log_path, timeout, root, address)
+            serving = _start_and_wait(mgr, port, log_path, timeout, root, address, tls=tls)
             restart_started = True
             serving_at = host.clock()
             start_wait_seconds = max(0.0, serving_at - install_finished)
@@ -2340,7 +2432,10 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             if turns_drain:
                 adoption_deadline = host.clock() + 330
                 while True:
-                    keepers = ((host.get_status(port, token, address) or {}).get("keepers") or {})
+                    keepers = ((host.get_status(
+                        port, token, address,
+                        **_tls_kwargs(host.get_status, tls=_tls_active(), runtime_root=root),
+                    ) or {}).get("keepers") or {})
                     if keepers.get("pending") == 0 or host.clock() >= adoption_deadline:
                         break
                     host.sleep(min(_POLL_SECONDS, adoption_deadline - host.clock()))
@@ -2364,19 +2459,28 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
             expected = installer()
             report["installed_package_version"] = target.version
 
-        actual = Manifest.from_dict(host.get_components(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS))
+        actual = Manifest.from_dict(host.get_components(
+            port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+            **_tls_kwargs(host.get_components, tls=_tls_active(), runtime_root=root),
+        ))
         if target is not None:
             if actual.components != target.components or actual.adoption != target.adoption:
                 raise ServiceError("running system.components does not match the target")
             if plan.kind == UpgradeKind.WEB_ONLY:
-                index = host.get_index(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+                index = host.get_index(
+                    port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+                    **_tls_kwargs(host.get_index, tls=_tls_active(), runtime_root=root),
+                )
                 if not index or (expected and (index != expected[0] or actual.verification.get("web") != expected[1])):
                     raise ServiceError("the served dashboard does not match the installed build")
                 if expected is None and actual.verification.get("web") != target.verification.get("web"):
                     raise ServiceError("the served dashboard does not match the target wheel")
         if deferred is not None and deferred.refresh is not None:
             _refresh_editable_install(host, mgr, deferred, report)
-        whoami = host.get_whoami(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+        whoami = host.get_whoami(
+            port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+            **_tls_kwargs(host.get_whoami, tls=_tls_active(), runtime_root=root),
+        )
         report.update(status="ok", serving=True, running_code_fingerprint=actual.components["control_plane"],
                       running_version=whoami["looper_version"], web_fingerprint=actual.components["web"])
     except BaseException as exc:
@@ -2404,7 +2508,10 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     deadline = host.clock() + _STOP_WAIT_SECONDS
                     while host.pid_alive(before):
                         try:
-                            serving_pid = host.system_operation(port, token, "health", {}, address=address).get("pid")
+                            serving_pid = host.system_operation(
+                                port, token, "health", {}, address=address,
+                                **_tls_kwargs(host.system_operation, tls=_tls_active(), runtime_root=root),
+                            ).get("pid")
                         except (ServiceError, OSError):
                             serving_pid = None
                         if serving_pid == before:
@@ -2444,18 +2551,24 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                             report["rolled_back_to"] = deferred.previous
                         if restored.keep_stopped:
                             raise restored
-                    _start_and_wait(mgr, port, log_path, timeout, root, address)
+                    _start_and_wait(mgr, port, log_path, timeout, root, address, tls=tls)
             except Exception as cancel_error:
                 report["recovery_error"] = str(cancel_error)
                 if isinstance(cancel_error, ServiceStarting):
                     starting = cancel_error
             if starting is None and not getattr(exc, "keep_stopped", False):
                 try:
-                    host.system_operation(port, token, "drain_cancel", {}, address=address)
+                    host.system_operation(
+                        port, token, "drain_cancel", {}, address=address,
+                        **_tls_kwargs(host.system_operation, tls=_tls_active(), runtime_root=root),
+                    )
                 except (ServiceError, OSError) as cancel_error:
                     report["recovery_error"] = "; ".join(filter(None, (report.get("recovery_error"), str(cancel_error))))
         try:
-            answer = host.get_status(port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+            answer = host.get_status(
+                port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+                **_tls_kwargs(host.get_status, tls=_tls_active(), runtime_root=root),
+            )
             if answer is None and draining and not stop_attempted and before is not None:
                 state = mgr.state()
                 if state.running and ((state.pid is not None and state.pid != before) or not host.pid_alive(before)):
@@ -2463,7 +2576,10 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
                     deadline = host.clock() + timeout
                     while answer is None and host.clock() < deadline:
                         host.sleep(min(1.0, deadline - host.clock()))
-                        answer = host.get_status(port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+                        answer = host.get_status(
+                            port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+                            **_tls_kwargs(host.get_status, tls=_tls_active(), runtime_root=root),
+                        )
                     if answer is None and mgr.state().running and host.clock() >= deadline:
                         starting = ServiceStarting(
                             f"the service is still starting after {timeout:.0f} s; do not restart it",
@@ -2474,7 +2590,10 @@ def _execute_plan(host: Host, mgr: _Manager, *, port: int, root: Path, log_path:
         report["running_code_fingerprint"] = None
         if report["serving"]:
             try:
-                actual = Manifest.from_dict(host.get_components(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS))
+                actual = Manifest.from_dict(host.get_components(
+                    port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+                    **_tls_kwargs(host.get_components, tls=_tls_active(), runtime_root=root),
+                ))
                 report["running_code_fingerprint"] = actual.components["control_plane"]
             except Exception as fingerprint_error:
                 report["running_code_fingerprint_error"] = str(fingerprint_error)
@@ -2512,14 +2631,20 @@ def _planned_restart(host: Host, *, label: str, timeout: float, drain_timeout: f
     ops = mgr.ops()
     _refuse_exposed(ops)
     address = _connect_address(ops.host if ops else "127.0.0.1")
+    argv = list(mgr.unit_argv()) if mgr.unit_path.is_file() else []
+    tls_active = _server_tls(root, ops, argv)
     token = operator_auth.read_token(root)
     try:
-        running = Manifest.from_dict(host.get_components(port, token, address=address))
+        running = Manifest.from_dict(host.get_components(
+            port, token, address=address,
+            **_tls_kwargs(host.get_components, tls=tls_active, runtime_root=root),
+        ))
     except (ValueError, KeyError) as exc:
         raise ServiceError(str(exc)) from exc
     plan = UpgradePlan(UpgradeKind.FULL, ("Planned restart requested; no package installation.",), ())
     return _execute_plan(host, mgr, port=port, root=root, log_path=log_path, plan=plan,
-        address=address, running=running, target=None, installer=None, timeout=timeout, drain_timeout=drain_timeout, no_force=no_force)
+        address=address, running=running, target=None, installer=None, timeout=timeout, drain_timeout=drain_timeout,
+        no_force=no_force, tls=tls_active)
 
 
 def _unit_package_root(host: Host, mgr: _Manager) -> Path:
@@ -2625,8 +2750,15 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
         token = operator_auth.read_token(root)
         if not token:
             raise ServiceError("the service operator token is missing")
-        running = components.Manifest.from_dict(host.get_components(port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS))
-        status = host.get_status(port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS)
+        tls_active = _server_tls(root, ops, argv)
+        running = components.Manifest.from_dict(host.get_components(
+            port, token, address=address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+            **_tls_kwargs(host.get_components, tls=tls_active, runtime_root=root),
+        ))
+        status = host.get_status(
+            port, token, address, timeout=_UPGRADE_READ_TIMEOUT_SECONDS,
+            **_tls_kwargs(host.get_status, tls=tls_active, runtime_root=root),
+        )
         if status is None:
             raise ServiceError("cannot read the running service's status (keeper mode unknown); "
                                "nothing was drained, run looper service upgrade again")
@@ -2694,6 +2826,6 @@ def upgrade(host: Host, *, label: str = DEFAULT_LABEL, to: str | None = None, dr
                 deferred=deferred, timeout=timeout, drain_timeout=drain_timeout, turns_timeout=turns_timeout,
                 no_force=no_force, preflight_wait=preflight_wait,
                 online_backup=online_backup if backup_before_stop else None,
-                drain_runs=drain_runs)
+                drain_runs=drain_runs, tls=tls_active)
     except (ValueError, KeyError, zipfile.BadZipFile) as exc:
         raise ServiceError(str(exc)) from exc

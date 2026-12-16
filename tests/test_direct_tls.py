@@ -187,6 +187,87 @@ def test_self_signed_cert_regenerates_when_expired(tmp_path: Path) -> None:
     assert direct_tls.cert_sha256_fingerprint(new_cert) != old_fp
 
 
+def test_self_signed_cert_regenerates_when_lan_subnet_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    current_ips = ["192.168.1.50"]
+    monkeypatch.setattr(direct_tls, "discover_lan_ipv4_addresses", lambda: list(current_ips))
+
+    cert_path, _ = direct_tls.ensure_self_signed_cert(tmp_path)
+    fp_old = direct_tls.cert_sha256_fingerprint(cert_path)
+
+    # Same subnet -> reused.
+    cert_path_same, _ = direct_tls.ensure_self_signed_cert(tmp_path)
+    assert direct_tls.cert_sha256_fingerprint(cert_path_same) == fp_old
+
+    # Host moves to a new Wi-Fi subnet -> SAN missing new IP -> cert regenerates automatically.
+    current_ips[:] = ["192.168.99.42"]
+    cert_path_new, _ = direct_tls.ensure_self_signed_cert(tmp_path)
+    fp_new = direct_tls.cert_sha256_fingerprint(cert_path_new)
+    assert fp_new != fp_old
+
+    cert = x509.load_pem_x509_certificate(cert_path_new.read_bytes())
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    ip_addrs = {str(ip) for ip in san.get_values_for_type(x509.IPAddress)}
+    assert "192.168.99.42" in ip_addrs
+
+
+def test_discover_lan_ipv4_prefers_physical_en0_over_vpn_utun_and_probes_public_route_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ifconfig_out = """\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+awdl0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.250.1 netmask 0xffffff00
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380
+\tinet 10.200.5.10 --> 10.200.5.1 netmask 0xffff0000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.238 netmask 0xffffff00 broadcast 192.168.1.255
+"""
+    parsed = direct_tls._parse_ifconfig_ipv4(ifconfig_out)
+    assert parsed == [
+        ("awdl0", "192.168.250.1"),
+        ("utun4", "10.200.5.10"),
+        ("en0", "192.168.1.238"),
+    ]
+
+    probe_order: list[tuple[str, int]] = []
+
+    class FakeSocket:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self._ip = "10.200.5.10"
+
+        def connect(self, target: tuple[str, int]) -> None:
+            probe_order.append(target)
+            if target[0] == "192.0.2.1":
+                self._ip = "10.200.5.10"  # VPN default route
+            elif target[0] == "10.255.255.255":
+                self._ip = "10.200.5.10"
+            else:
+                raise OSError("unreachable")
+
+        def getsockname(self) -> tuple[str, int]:
+            return (self._ip, 0)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(direct_tls, "_discover_interface_ipv4s", lambda: parsed)
+    monkeypatch.setattr(direct_tls.socket, "socket", lambda *a, **k: FakeSocket(*a, **k))
+    monkeypatch.setattr(direct_tls.socket, "getaddrinfo", lambda *a, **k: [])
+
+    ips = direct_tls.discover_lan_ipv4_addresses()
+    # Physical en0 MUST rank first ahead of utun4 VPN 10.200.x.x, and awdl0 is excluded.
+    assert ips == ["192.168.1.238", "10.200.5.10"]
+    assert probe_order[0] == ("192.0.2.1", 80)
+    assert probe_order[1] == ("10.255.255.255", 1)
+
+    # Linux `ip -4 -o addr show up` parser also extracts physical eth/wlan interfaces cleanly.
+    ip_out = "2: eth0    inet 192.168.10.20/24 brd 192.168.10.255 scope global eth0\n3: tun0    inet 10.8.0.2/24 scope global tun0\n"
+    assert direct_tls._parse_ip_addr_ipv4(ip_out) == [("eth0", "192.168.10.20"), ("tun0", "10.8.0.2")]
+
+
 def test_prepare_tls_flag_validation(tmp_path: Path) -> None:
     assert direct_tls.prepare_tls(runtime_root=tmp_path).mode == "off"
 
@@ -275,6 +356,7 @@ def test_bonjour_command_building_and_silent_degradation() -> None:
         port=8767,
         scheme="https",
         version="2.15.80",
+        host="alice-mac.local.local",
         cert_sha256=fp,
         platform="darwin",
         which=lambda name: "/usr/bin/dns-sd" if name == "dns-sd" else None,
@@ -290,15 +372,21 @@ def test_bonjour_command_building_and_silent_degradation() -> None:
             "8767",
             "scheme=https",
             "version=2.15.80",
-            "fp=a1b2c3d4e5f60718",
+            "port=8767",
+            "host=alice-mac.local",
+            f"fp={fp}",
         ],
     )
+    # Full 64-char hex fingerprint and never ".local.local".
+    assert len(fp) == 64
+    assert "host=alice-mac.local.local" not in mac[1]
 
     linux = bonjour.build_advertise_command(
         service_name="Linux Box",
         port=8767,
         scheme="http",
         version="2.15.80",
+        host="linux-box",
         cert_sha256=None,
         platform="linux",
         which=lambda name: "/usr/bin/avahi-publish-service" if name == "avahi-publish-service" else None,
@@ -312,6 +400,8 @@ def test_bonjour_command_building_and_silent_degradation() -> None:
             "8767",
             "scheme=http",
             "version=2.15.80",
+            "port=8767",
+            "host=linux-box.local",
         ],
     )
 
@@ -324,3 +414,78 @@ def test_bonjour_command_building_and_silent_degradation() -> None:
         await broadcaster.stop()
 
     asyncio.run(check_missing())
+
+
+def test_server_address_tls_flag_and_service_https_probe(tmp_path: Path) -> None:
+    from looper.agents import server_address, service
+
+    # Plain HTTP omits "tls" in server-address.json while read_with_tls returns False.
+    http_root = tmp_path / "http-root"
+    http_root.mkdir()
+    pub_http = server_address.Publication(http_root, "127.0.0.1", 18767)
+    try:
+        raw_http = json.loads((http_root / server_address.FILE).read_text(encoding="utf-8"))
+        assert raw_http == {"host": "127.0.0.1", "port": 18767}
+        assert server_address.read(http_root) == ("127.0.0.1", 18767)
+        assert server_address.read_with_tls(http_root) == ("127.0.0.1", 18767, False)
+        assert service._server_tls(http_root) is False
+    finally:
+        pub_http.close()
+
+    # build_spec includes --tls-self-signed when enabled.
+    fake_host = service.Host(
+        system="Darwin",
+        home=tmp_path,
+        uid=501,
+        environ={"PATH": "/usr/bin:/bin"},
+        executable="/usr/bin/python3",
+        cwd=tmp_path,
+        run=lambda *_a, **_k: None,  # type: ignore[arg-type,return-value]
+    )
+    spec_tls = service.build_spec(
+        fake_host,
+        label="com.looper.test",
+        port=None,
+        runtime_root=tmp_path,
+        config=tmp_path / "ops" / "server.toml",
+        tls_self_signed=True,
+    )
+    assert "--tls-self-signed" in spec_tls.argv
+
+    # Real self-signed TLS AgentHTTPServer writes "tls": true in server-address.json and
+    # service._get_status probes it over https:// with loopback TLS context.
+    tls_root = tmp_path / "tls-root"
+    tls_root.mkdir()
+    (tls_root / "index.html").write_text("<html>dashboard</html>", encoding="utf-8")
+
+    async def scenario() -> None:
+        tls_cfg = direct_tls.prepare_tls(runtime_root=tls_root, tls_self_signed=True)
+        server = AgentHTTPServer(
+            host="127.0.0.1",
+            port=0,
+            operator_token=TOKEN,
+            static_dir=tls_root,
+            runtime_root=tls_root,
+            web_adapter=SimpleNamespace(),
+            task_router=SimpleNamespace(),
+            supervisor=SimpleNamespace(),
+            manager_ops=ManagerOps(),
+            tls_config=tls_cfg,
+        )
+        await server.start()
+        try:
+            raw_tls = json.loads((tls_root / server_address.FILE).read_text(encoding="utf-8"))
+            assert raw_tls == {"host": "127.0.0.1", "port": server._port, "tls": True}
+            assert server_address.read_with_tls(tls_root) == ("127.0.0.1", server._port, True)
+            assert service._server_tls(tls_root) is True
+
+            # Probing over plain http:// fails, whereas probing with tls=True reaches the HTTPS listener!
+            assert await asyncio.to_thread(service._get_status, server._port, TOKEN, "127.0.0.1", tls=False) is None
+            whoami = await asyncio.to_thread(
+                service._get_whoami, server._port, TOKEN, address="127.0.0.1", tls=True, runtime_root=tls_root
+            )
+            assert whoami["principal"] == "operator"
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
