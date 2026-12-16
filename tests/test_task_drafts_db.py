@@ -472,7 +472,11 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Built-in System Incidents Ledger: list, summary, acknowledge & resolve; no Manager tool.
         "incidents.list", "incidents.summary", "incidents.acknowledge", "incidents.resolve",
         # Local CLI Session Importer: discover and import local Claude Code / Codex / Agy / Pi / Grok sessions; no Manager tool.
-        "session_import.list", "session_import.import_session"}
+        "session_import.list", "session_import.import_session",
+        # Smart tiered routing, no-progress advisor and failure-to-eval flywheel: operator-only, no Manager tool.
+        "eval_flywheel.capture", "eval_flywheel.list", "eval_flywheel.run_smoke",
+        "no_progress.evaluate",
+        "smart_routing.get", "smart_routing.preview", "smart_routing.update"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)
