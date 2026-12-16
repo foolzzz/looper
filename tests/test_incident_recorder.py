@@ -166,6 +166,28 @@ def test_is_non_actionable_advisory_check_classification() -> None:
             "detail": "active warning",
         }
     )
+    # Mixed "; "-joined active + unused-profile warnings must NOT be suppressed
+    assert not incident_recorder.is_non_actionable_advisory_check(
+        {
+            "id": "runtime_profile:mixed",
+            "status": "warn",
+            "detail": (
+                "active-cli: auth token expired; "
+                "unused-cli: login missing (no active role, manager, or task uses this profile)"
+            ),
+        }
+    )
+    # Multiple "; "-joined segments where EVERY segment is an unused-profile warning are suppressed
+    assert incident_recorder.is_non_actionable_advisory_check(
+        {
+            "id": "runtime_profile:all-unused",
+            "status": "warn",
+            "detail": (
+                "unused-a: login missing (no active role, manager, or task uses this profile); "
+                "unused-b: launcher absent (no active role, manager, or task uses this profile)"
+            ),
+        }
+    )
 
 
 def test_build_incident_payload_skips_advisory_warns_and_keeps_actionable_checks() -> None:

@@ -440,14 +440,15 @@ describe("DigitalEmployeeHubPage", () => {
 
     const banner = host.querySelector("[data-learning-diff-banner]")!;
     expect(banner).not.toBeNull();
+    expect(banner.className).toContain("border-warning/40");
     expect(banner.textContent).toContain("待确认纠偏学习提案 (1)");
     expect(banner.textContent).toContain("Add CI check before approving PR");
-    expect(banner.querySelector("[data-proposal-target-badge]")?.textContent).toBe("Playbook");
+    expect(banner.querySelector("[data-proposal-target-badge]")?.textContent).toBe("职责手册");
     expect(banner.textContent).toContain("Avoid approving PRs while checks are still queued");
 
-    // Syntax-colored unified diff lines
+    // Syntax-colored unified diff lines using semantic theme tokens
     const diffViewer = banner.querySelector('[data-proposal-diff-viewer="lp-1"]')!;
-    expect(diffViewer.querySelector('[data-diff-line-kind="add"]')?.className).toContain("bg-emerald-500/15");
+    expect(diffViewer.querySelector('[data-diff-line-kind="add"]')?.className).toContain("bg-success/15 text-success");
     expect(diffViewer.querySelector('[data-diff-line-kind="del"]')?.className).toContain("bg-destructive/15");
     expect(diffViewer.querySelector('[data-diff-line-kind="hunk"]')?.className).toContain("bg-muted/80");
 
@@ -488,11 +489,23 @@ describe("DigitalEmployeeHubPage", () => {
     const opsBanner = host.querySelector("[data-learning-diff-banner]")!;
     expect(opsBanner.textContent).toContain("待确认纠偏学习提案 (2)");
     const badges = [...opsBanner.querySelectorAll("[data-proposal-target-badge]")].map((el) => el.textContent);
-    expect(badges).toEqual(["Memory", "Rule"]);
+    expect(badges).toEqual(["记忆笔记", "路由规则"]);
     // Empty diff falls back to proposed_content preview
     expect(opsBanner.querySelector('[data-proposal-diff-viewer="lp-ops-1"]')?.textContent).toContain(
       "Check p99 latency and upstream queue depth.",
     );
+
+    // Switching to EN translates target badges to Memory / Rule
+    await act(async () => {
+      applyLocale("en");
+    });
+    expect([...opsBanner.querySelectorAll("[data-proposal-target-badge]")].map((el) => el.textContent)).toEqual([
+      "Memory",
+      "Rule",
+    ]);
+    await act(async () => {
+      applyLocale("zh");
+    });
 
     const rejectBtn = host.querySelector<HTMLButtonElement>('button[data-proposal-reject="lp-ops-2"]')!;
     await act(async () => { rejectBtn.click(); });
@@ -514,7 +527,7 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
   let host: HTMLDivElement;
   let root: Root;
   let calls: CallRecord[];
-  let verifyMode: "drift" | "ok";
+  let verifyMode: "drift" | "conflict" | "ok";
   let watchListFetches: number;
 
   async function settle() {
@@ -602,6 +615,18 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
               { status: 409, headers: { "Content-Type": "application/json" } },
             );
           }
+          if (verifyMode === "conflict") {
+            return new Response(
+              JSON.stringify({
+                status: "error",
+                error: {
+                  code: "conflict",
+                  message: "invalid watch transition: 'resolved' -> 'acting'",
+                },
+              }),
+              { status: 409, headers: { "Content-Type": "application/json" } },
+            );
+          }
           return Response.json({
             status: "ok",
             result: {
@@ -669,8 +694,9 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
     await act(async () => { watchesTab.click(); });
     await settle();
 
-    // 1-Click Watch Presets populate sensible form defaults
+    // 1-Click Watch Presets populate sensible form defaults and use localized labels
     const ghPresetBtn = host.querySelector<HTMLButtonElement>('button[data-watch-preset="github_pr"]')!;
+    expect(ghPresetBtn.textContent?.trim()).toBe("GitHub PR 盯防");
     await act(async () => { ghPresetBtn.click(); });
     const kindInput = host.querySelector<HTMLInputElement>('input[id$="-w-kind"]')!;
     const refInput = host.querySelector<HTMLInputElement>('input[id$="-w-ref"]')!;
@@ -680,6 +706,7 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
     expect(botsInput.value).toContain("github-actions[bot]");
 
     const cliPresetBtn = host.querySelector<HTMLButtonElement>('button[data-watch-preset="command_cli"]')!;
+    expect(cliPresetBtn.textContent?.trim()).toBe("Command CLI 盯防");
     await act(async () => { cliPresetBtn.click(); });
     expect(kindInput.value).toBe("command");
     expect(refInput.value).toBe("cmd:health-check");
@@ -698,7 +725,7 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
     ).toBe(true);
     expect(host.textContent).toContain("巡检完成：共检查 1 项");
 
-    // 409 fingerprint_drifted blocks transitionEntityWatch, displays drift warning, and reloads watches
+    // 409 fingerprint_drifted blocks transitionEntityWatch, displays dismissible drift warning, and reloads watches
     const fetchesBeforeDrift = watchListFetches;
     const verifyApproveBtn = host.querySelector<HTMLButtonElement>('button[data-watch-verify-approve="ew-gate-1"]')!;
     expect(verifyApproveBtn).not.toBeNull();
@@ -715,6 +742,20 @@ describe("DigitalEmployeeStudio Watches presets, Poll Now & 409 fingerprint-drif
     expect(calls.some((c) => c.url === "/api/v1/digital_employees/watches_transition")).toBe(false);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("上游指纹已漂移，旧审批卡已失效，请重新评审");
     expect(watchListFetches).toBeGreaterThan(fetchesBeforeDrift);
+
+    // Dismiss error alert via close button
+    const dismissBtn = host.querySelector<HTMLButtonElement>('button[aria-label="关闭错误提示"]')!;
+    expect(dismissBtn).not.toBeNull();
+    await act(async () => { dismissBtn.click(); });
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+
+    // Generic 409 conflict (not fingerprint_drifted) surfaces server error without misreporting drift
+    verifyMode = "conflict";
+    const approveBtnForConflict = host.querySelector<HTMLButtonElement>('button[data-watch-verify-approve="ew-gate-1"]')!;
+    await act(async () => { approveBtnForConflict.click(); });
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("invalid watch transition");
+    expect(host.querySelector('[role="alert"]')?.textContent).not.toContain("上游指纹已漂移");
 
     // When fingerprint matches, verify succeeds and transitions watch to acting
     verifyMode = "ok";

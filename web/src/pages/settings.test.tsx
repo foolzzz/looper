@@ -209,5 +209,14 @@ describe("SettingsPage language switcher & grouped navigation", () => {
     act(() => clearBtn.click());
     expect(input.value).toBe("");
     expect(container.querySelector("[data-settings-filter-empty]")).toBeNull();
+
+    // Pressing Escape also clears query
+    setInputValue("gateway");
+    expect(container.querySelector('a[data-settings-search-result="gateway"]')).not.toBeNull();
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(input.value).toBe("");
+    expect(container.querySelector("[data-settings-search-result]")).toBeNull();
   });
 });

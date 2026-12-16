@@ -44,7 +44,8 @@ def is_non_actionable_advisory_check(check: Mapping[str, Any]) -> bool:
     if check.get("advisory") is True:
         return True
     detail = str(check.get("detail") or "").lower()
-    return _UNUSED_PROFILE_ADVISORY_FRAGMENT in detail
+    segments = [part.strip() for part in detail.split(";") if part.strip()]
+    return bool(segments) and all(_UNUSED_PROFILE_ADVISORY_FRAGMENT in part for part in segments)
 
 
 def _clean_token(value: str, fallback: str) -> str:

@@ -136,10 +136,16 @@ export function SettingsPage({ sub }: { sub: string }) {
               type="text"
               value={filterQuery}
               onChange={(event) => setFilterQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && filterQuery.length > 0) {
+                  event.preventDefault();
+                  setFilterQuery("");
+                }
+              }}
               placeholder={tx("搜索设置项…", "Filter settings…")}
               aria-label={tx("搜索设置项", "Filter settings")}
               data-settings-filter-input=""
-              className="h-8 w-full rounded-md border border-input bg-background pl-8 pr-8 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              className="h-8 pointer-coarse:h-11 w-full rounded-md border border-input bg-background pl-8 pr-8 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
             />
             {filterQuery.length > 0 && (
               <button

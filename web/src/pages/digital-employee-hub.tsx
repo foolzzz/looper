@@ -73,14 +73,17 @@ function formatEmployeeLabel(item: ManagerRosterItem, locale: "zh" | "en"): stri
   return normalized;
 }
 
-function targetKindBadgeLabel(kind: LearningTargetKind): string {
+function targetKindBadgeLabel(
+  kind: LearningTargetKind,
+  tx: (zh: string, en: string) => string,
+): string {
   switch (kind) {
     case "playbook":
-      return "Playbook";
+      return tx("职责手册", "Playbook");
     case "knowledge_note":
-      return "Memory";
+      return tx("记忆笔记", "Memory");
     case "routing_rule":
-      return "Rule";
+      return tx("路由规则", "Rule");
     default:
       return String(kind);
   }
@@ -97,7 +100,7 @@ function diffLineClassName(line: string, isUnifiedDiff: boolean): string {
     return "text-muted-foreground";
   }
   if (line.startsWith("+")) {
-    return "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
+    return "bg-success/15 text-success";
   }
   if (line.startsWith("-")) {
     return "bg-destructive/15 text-destructive";
@@ -164,7 +167,7 @@ function PendingLearningProposalsBanner({
   return (
     <Card
       data-learning-diff-banner=""
-      className="min-w-0 space-y-3 border-amber-500/40 bg-amber-500/5 p-4"
+      className="min-w-0 space-y-3 border-warning/40 bg-warning/5 p-4"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
@@ -175,11 +178,11 @@ function PendingLearningProposalsBanner({
           className="inline-flex min-w-0 items-center gap-2 text-left text-sm font-semibold text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           {expanded ? (
-            <ChevronDown className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <ChevronDown className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
           ) : (
-            <ChevronRight className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <ChevronRight className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
           )}
-          <Lightbulb className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+          <Lightbulb className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
           <span>
             {tx(
               `待确认纠偏学习提案 (${proposals.length})`,
@@ -193,9 +196,20 @@ function PendingLearningProposalsBanner({
       </div>
 
       {error && (
-        <p role="alert" className="break-words text-xs text-destructive">
-          {error}
-        </p>
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 break-words">{error}</span>
+          <button
+            type="button"
+            onClick={() => setError("")}
+            aria-label={tx("关闭错误提示", "Dismiss error")}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-destructive transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
       )}
       {notice && (
         <p role="status" className="text-xs text-muted-foreground">
@@ -221,7 +235,7 @@ function PendingLearningProposalsBanner({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-sm font-medium text-foreground">{proposal.title}</span>
                       <Badge variant="outline" data-proposal-target-badge="">
-                        {targetKindBadgeLabel(proposal.target_kind)}
+                        {targetKindBadgeLabel(proposal.target_kind, tx)}
                       </Badge>
                       {proposal.target_ref && (
                         <code className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
@@ -861,6 +875,7 @@ export function DigitalEmployeeHubPage({
             {activeTab === "studio" && (
               <>
                 <PendingLearningProposalsBanner
+                  key={`learning-banner:${selectedId}`}
                   proposals={pendingProposalsList}
                   onDecided={async () => {
                     await loadEmployeeCounts(selectedId);
@@ -868,7 +883,7 @@ export function DigitalEmployeeHubPage({
                   }}
                 />
                 <DigitalEmployeeStudio
-                  key={selectedId}
+                  key={`studio:${selectedId}`}
                   managerId={selectedId}
                   managerName={selectedName}
                   defaultOpen
