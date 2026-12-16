@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import {
   AlertTriangle,
   AtSign,
@@ -6,16 +6,21 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Download,
   Eye,
   FileCode2,
   FileImage,
   FileText,
   Folder,
   FolderOpen,
+  Loader2,
+  Paperclip,
   Pencil,
   RefreshCw,
   Save,
   Search,
+  Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { Markdown } from "@/components/markdown";
@@ -28,6 +33,22 @@ import {
   type TaskFileReadResponse,
   type TaskFileTreeResponse,
 } from "@/lib/api";
+import {
+  deleteTaskAttachment,
+  downloadTaskAttachment,
+  fetchTaskAttachments,
+  formatAttachmentTypeLabel,
+  getCachedAttachmentPreview,
+  isImageAttachment,
+  notifyTaskAttachmentsChanged,
+  readFileToBase64,
+  rememberAttachmentPreview,
+  subscribeTaskAttachmentsChanged,
+  TASK_ATTACHMENT_MAX_BYTES,
+  TASK_ATTACHMENT_PREVIEW_MAX_BYTES,
+  uploadTaskAttachment,
+  type TaskAttachmentRecord,
+} from "@/lib/api-task-attachments";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn, formatBytes } from "@/lib/utils";
@@ -267,6 +288,19 @@ export function WorkFileExplorer({
   const [saveError, setSaveError] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
   const [conflictInfo, setConflictInfo] = useState<{ message: string; currentSha256?: string } | null>(null);
+  const [attachments, setAttachments] = useState<TaskAttachmentRecord[]>([]);
+  const [attachmentsSupported, setAttachmentsSupported] = useState(true);
+  const [attachmentsUnavailableReason, setAttachmentsUnavailableReason] = useState<string | null>(null);
+  const [attachmentsLoading, setAttachmentsLoading] = useState(false);
+  const [attachmentsError, setAttachmentsError] = useState("");
+  const [attachmentsNotice, setAttachmentsNotice] = useState("");
+  const [attachmentsUploading, setAttachmentsUploading] = useState(false);
+  const [deletingAttachmentId, setDeletingAttachmentId] = useState<string | null>(null);
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
+  const [attachmentsRevision, setAttachmentsRevision] = useState(0);
+  const [attachmentsDragging, setAttachmentsDragging] = useState(false);
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
 
   const prevContextRef = useRef(resolvedContextKey);
   useEffect(() => {
@@ -286,6 +320,12 @@ export function WorkFileExplorer({
     setSaveError("");
     setSaveNotice("");
     setConflictInfo(null);
+    setAttachments([]);
+    setAttachmentsSupported(true);
+    setAttachmentsUnavailableReason(null);
+    setAttachmentsError("");
+    setAttachmentsNotice("");
+    setThumbnails({});
   }, [resolvedContextKey]);
 
   const persistTabs = useCallback((nextTabs: string[], nextActive: string | null) => {
@@ -357,6 +397,219 @@ export function WorkFileExplorer({
       });
     return () => { live = false; ctrl.abort(); };
   }, [taskId, revision, tx]);
+
+  useEffect(() => subscribeTaskAttachmentsChanged(taskId, () => {
+    setAttachmentsRevision((n) => n + 1);
+  }), [taskId]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let live = true;
+    setAttachmentsLoading(true);
+    setAttachmentsError("");
+    fetchTaskAttachments(taskId, ctrl.signal)
+      .then((res) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (!res || typeof res !== "object" || !Array.isArray(res.attachments)) {
+          setAttachmentsSupported(false);
+          setAttachments([]);
+          setAttachmentsLoading(false);
+          return;
+        }
+        setAttachmentsSupported(true);
+        if (res.kind === "unavailable") {
+          setAttachments([]);
+          setAttachmentsUnavailableReason(res.reason ?? "workspace_missing");
+        } else {
+          setAttachments(res.attachments);
+          setAttachmentsUnavailableReason(null);
+        }
+        setAttachmentsLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!live || ctrl.signal.aborted) return;
+        if (isMissingOperation(err) || err instanceof TypeError) {
+          setAttachmentsSupported(false);
+          setAttachments([]);
+        } else {
+          setAttachmentsError(errorText(err));
+        }
+        setAttachmentsLoading(false);
+      });
+    return () => { live = false; ctrl.abort(); };
+  }, [taskId, revision, attachmentsRevision]);
+
+  useEffect(() => {
+    const imageRecords = attachments.filter((att) => isImageAttachment(att));
+    if (imageRecords.length === 0) return;
+    const ctrl = new AbortController();
+    let live = true;
+    const cachedUpdates: Record<string, string> = {};
+    const toFetch: TaskAttachmentRecord[] = [];
+    for (const att of imageRecords) {
+      if (thumbnails[att.attachment_id]) continue;
+      const cached = getCachedAttachmentPreview(taskId, att.attachment_id);
+      if (cached && cached.dataUrl.startsWith("data:image/")) {
+        cachedUpdates[att.attachment_id] = cached.dataUrl;
+      } else if (att.size_bytes <= TASK_ATTACHMENT_PREVIEW_MAX_BYTES) {
+        toFetch.push(att);
+      }
+    }
+    if (Object.keys(cachedUpdates).length > 0) {
+      setThumbnails((prev) => ({ ...prev, ...cachedUpdates }));
+    }
+    for (const att of toFetch.slice(0, 12)) {
+      fetchTaskFileRead(taskId, att.relative_path, TASK_ATTACHMENT_PREVIEW_MAX_BYTES, ctrl.signal)
+        .then((res) => {
+          if (!live || ctrl.signal.aborted) return;
+          if (res.kind === "ok" && res.encoding === "base64" && res.content.startsWith("data:image/")) {
+            rememberAttachmentPreview(taskId, att.attachment_id, res.content, res.mime_type || att.mime_type);
+            setThumbnails((prev) => ({ ...prev, [att.attachment_id]: res.content }));
+          }
+        })
+        .catch(() => {
+          // Thumbnail fallback uses the standard image icon.
+        });
+    }
+    return () => { live = false; ctrl.abort(); };
+  }, [attachments, taskId, thumbnails]);
+
+  const handleUploadAttachments = useCallback(async (fileList: FileList | File[]) => {
+    const files = [...fileList];
+    if (files.length === 0 || attachmentsUploading) return;
+    setAttachmentsUploading(true);
+    setAttachmentsError("");
+    setAttachmentsNotice("");
+    let uploadedCount = 0;
+    const errors: string[] = [];
+    for (const file of files) {
+      const filename = file.name?.trim() || `attachment-${Date.now()}.png`;
+      if (file.size <= 0) {
+        errors.push(tx(`空文件无法上传：${filename}`, `Cannot upload empty file: ${filename}`));
+        continue;
+      }
+      if (file.size > TASK_ATTACHMENT_MAX_BYTES) {
+        errors.push(
+          tx(
+            `${filename} 超过 10 MiB 上限`,
+            `${filename} exceeds the 10 MiB limit`,
+          ),
+        );
+        continue;
+      }
+      try {
+        const contentBase64 = await readFileToBase64(file);
+        const mimeType = file.type || null;
+        const res = await uploadTaskAttachment(taskId, {
+          filename,
+          content_base64: contentBase64,
+          mime_type: mimeType,
+        });
+        const record = res.attachment;
+        const resolvedMime = record.mime_type || mimeType || "application/octet-stream";
+        const dataUrl = `data:${resolvedMime};base64,${contentBase64}`;
+        rememberAttachmentPreview(taskId, record.attachment_id, dataUrl, resolvedMime);
+        if (isImageAttachment(record)) {
+          setThumbnails((prev) => ({ ...prev, [record.attachment_id]: dataUrl }));
+        }
+        setAttachments((prev) => [...prev.filter((item) => item.attachment_id !== record.attachment_id), record]);
+        setAttachmentsSupported(true);
+        setAttachmentsUnavailableReason(null);
+        uploadedCount += 1;
+      } catch (err: unknown) {
+        errors.push(
+          isMissingOperation(err)
+            ? tx("当前服务器暂不支持任务附件上传（tasks.attachment_upload）。", "This server version does not support task attachment upload (tasks.attachment_upload).")
+            : errorText(err),
+        );
+      }
+    }
+    if (uploadedCount > 0) {
+      setAttachmentsNotice(
+        tx(`已上传 ${uploadedCount} 个附件`, `Uploaded ${uploadedCount} attachment(s)`),
+      );
+      notifyTaskAttachmentsChanged(taskId);
+      setRevision((n) => n + 1);
+    }
+    if (errors.length > 0) {
+      setAttachmentsError(errors[0]);
+    }
+    setAttachmentsUploading(false);
+  }, [attachmentsUploading, taskId, tx]);
+
+  const handleDeleteAttachment = useCallback(async (att: TaskAttachmentRecord) => {
+    if (deletingAttachmentId) return;
+    setDeletingAttachmentId(att.attachment_id);
+    setAttachmentsError("");
+    setAttachmentsNotice("");
+    try {
+      await deleteTaskAttachment(taskId, att.attachment_id);
+      setAttachments((prev) => prev.filter((item) => item.attachment_id !== att.attachment_id));
+      setThumbnails((prev) => {
+        if (!(att.attachment_id in prev)) return prev;
+        const next = { ...prev };
+        delete next[att.attachment_id];
+        return next;
+      });
+      closeFileTab(att.relative_path);
+      notifyTaskAttachmentsChanged(taskId);
+      setRevision((n) => n + 1);
+    } catch (err: unknown) {
+      setAttachmentsError(errorText(err));
+    } finally {
+      setDeletingAttachmentId(null);
+    }
+  }, [closeFileTab, deletingAttachmentId, taskId]);
+
+  const handleDownloadAttachment = useCallback(async (att: TaskAttachmentRecord) => {
+    if (downloadingAttachmentId) return;
+    setDownloadingAttachmentId(att.attachment_id);
+    setAttachmentsError("");
+    setAttachmentsNotice("");
+    try {
+      const outcome = await downloadTaskAttachment(taskId, att);
+      if (!outcome.ok) {
+        setAttachmentsNotice(
+          outcome.reason === "binary_too_large"
+            ? tx(
+                `该二进制附件暂不支持浏览器直下，请在工作区路径 ${att.relative_path} 打开。`,
+                `Direct browser download is unavailable for this binary file; inspect ${att.relative_path} in the workspace.`,
+              )
+            : tx("附件暂不可读取，请刷新后重试。", "Attachment could not be read; refresh and try again."),
+        );
+      }
+    } catch (err: unknown) {
+      setAttachmentsError(errorText(err));
+    } finally {
+      setDownloadingAttachmentId(null);
+    }
+  }, [downloadingAttachmentId, taskId, tx]);
+
+  const handleExplorerPaste = useCallback((event: ClipboardEvent<HTMLElement>) => {
+    if (!attachmentsSupported || attachmentsUnavailableReason) return;
+    const target = event.target as HTMLElement | null;
+    if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
+    const items = [...(event.clipboardData?.items ?? [])];
+    const files = items
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (files.length > 0) {
+      event.preventDefault();
+      void handleUploadAttachments(files);
+    }
+  }, [attachmentsSupported, attachmentsUnavailableReason, handleUploadAttachments]);
+
+  const handleExplorerDrop = useCallback((event: DragEvent<HTMLElement>) => {
+    setAttachmentsDragging(false);
+    if (!attachmentsSupported || attachmentsUnavailableReason) return;
+    if (event.dataTransfer?.types?.includes(FILE_PATH_DRAG_MIME)) return;
+    const files = [...(event.dataTransfer?.files ?? [])];
+    if (files.length > 0) {
+      event.preventDefault();
+      void handleUploadAttachments(files);
+    }
+  }, [attachmentsSupported, attachmentsUnavailableReason, handleUploadAttachments]);
 
   // Prune stale persisted tabs when a non-truncated tree loads so deleted files never trigger bogus reads.
   useEffect(() => {
@@ -568,8 +821,37 @@ export function WorkFileExplorer({
     }
   }, [handleSave]);
 
+  const showAttachmentsSection = attachmentsSupported && (
+    attachments.length > 0
+    || attachmentsUploading
+    || Boolean(attachmentsError)
+    || Boolean(attachmentsNotice)
+    || attachmentsDragging
+  );
+
   return (
-    <section aria-label={tx("工作区文件与产物", "Workspace files & artifacts")} className="flex h-full min-h-0 flex-1 flex-col">
+    <section
+      aria-label={tx("工作区文件与产物", "Workspace files & artifacts")}
+      onPaste={handleExplorerPaste}
+      onDragOver={(event) => {
+        if (!attachmentsSupported || attachmentsUnavailableReason) return;
+        if (event.dataTransfer?.types?.includes(FILE_PATH_DRAG_MIME)) return;
+        if (event.dataTransfer?.types?.includes("Files")) {
+          event.preventDefault();
+          if (!attachmentsDragging) setAttachmentsDragging(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setAttachmentsDragging(false);
+        }
+      }}
+      onDrop={handleExplorerDrop}
+      className={cn(
+        "flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
+        attachmentsDragging && "ring-1 ring-inset ring-primary/50",
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-muted/20 px-3 py-2 text-xs">
         <div className="relative min-w-[10rem] flex-1">
           <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -585,6 +867,43 @@ export function WorkFileExplorer({
         <div className="flex items-center gap-1.5">
           {treeData?.truncated && (
             <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-500">{tx("已达上限", "Truncated")}</span>
+          )}
+          {attachmentsSupported && (
+            <>
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                hidden
+                data-task-attachment-input=""
+                onChange={(e) => {
+                  if (e.target.files) void handleUploadAttachments(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-upload-attachment-btn=""
+                disabled={attachmentsUploading || Boolean(attachmentsUnavailableReason)}
+                aria-label={tx("上传任务附件", "Upload task attachment")}
+                title={
+                  attachmentsUnavailableReason
+                    ? tx("任务工作区不可用，暂无法上传附件", "Task workspace unavailable")
+                    : tx("上传图片、PDF 或日志到 .looper-attachments/（支持拖放或粘贴）", "Upload images, PDFs, or logs to .looper-attachments/ (also drag-drop or paste)")
+                }
+                onClick={() => attachmentInputRef.current?.click()}
+                className="h-7 px-2 text-xs"
+              >
+                {attachmentsUploading ? (
+                  <Loader2 className="mr-1 h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Upload className="mr-1 h-3 w-3" aria-hidden="true" />
+                )}
+                {attachmentsUploading ? tx("上传中…", "Uploading…") : tx("上传附件", "Upload")}
+              </Button>
+            </>
           )}
           <Button
             type="button"
@@ -620,6 +939,135 @@ export function WorkFileExplorer({
             aria-label={tx("文件目录树", "File directory tree")}
             className="max-h-48 shrink-0 overflow-y-auto border-b border-border/80 bg-muted/15 p-2 md:max-h-none md:w-56 md:border-b-0 md:border-r"
           >
+            {showAttachmentsSection && (
+              <div
+                data-task-attachments-section=""
+                className={cn(
+                  "mb-2 rounded-md border border-border/70 bg-background/60 p-1.5",
+                  attachmentsDragging && "border-primary/60 bg-primary/5",
+                )}
+              >
+                <div className="mb-1 flex items-center justify-between gap-1 px-1 text-[11px] font-medium text-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <Paperclip className="h-3 w-3 text-primary/80" aria-hidden="true" />
+                    <span>{tx("任务附件", "Task attachments")}</span>
+                    <span className="tabular-nums text-muted-foreground">({attachments.length})</span>
+                  </span>
+                  {attachmentsLoading && (
+                    <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" aria-hidden="true" />
+                  )}
+                </div>
+
+                {attachmentsDragging && (
+                  <p className="mb-1 rounded border border-dashed border-primary/50 bg-primary/5 px-2 py-1 text-center text-[11px] text-primary">
+                    {tx("松开即可上传到任务附件目录", "Drop files to upload as task attachments")}
+                  </p>
+                )}
+
+                {attachmentsError && (
+                  <p role="alert" className="mb-1 rounded bg-destructive/10 px-1.5 py-1 text-[11px] text-destructive">
+                    {attachmentsError}
+                  </p>
+                )}
+
+                {attachmentsNotice && !attachmentsError && (
+                  <p role="status" className="mb-1 rounded bg-muted/60 px-1.5 py-1 text-[11px] text-muted-foreground">
+                    {attachmentsNotice}
+                  </p>
+                )}
+
+                {attachments.length > 0 && (
+                  <ul className="space-y-1" aria-label={tx("任务附件列表", "Task attachments list")}>
+                    {attachments.map((att) => {
+                      const thumb = thumbnails[att.attachment_id];
+                      const typeLabel = formatAttachmentTypeLabel(att.mime_type, att.filename);
+                      const isDeleting = deletingAttachmentId === att.attachment_id;
+                      const isDownloading = downloadingAttachmentId === att.attachment_id;
+                      return (
+                        <li
+                          key={att.attachment_id}
+                          data-task-attachment={att.attachment_id}
+                          className="group flex items-center gap-1.5 rounded border border-border/60 bg-card/70 p-1 text-xs transition-colors hover:border-border"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openFileTab(att.relative_path)}
+                            title={tx(`预览 ${att.filename}`, `Preview ${att.filename}`)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          >
+                            {thumb ? (
+                              <img
+                                src={thumb}
+                                alt={att.filename}
+                                className="h-7 w-7 shrink-0 rounded border border-border/60 object-cover"
+                              />
+                            ) : isImageAttachment(att) ? (
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-border/60 bg-muted/40 text-muted-foreground">
+                                <FileImage className="h-3.5 w-3.5" aria-hidden="true" />
+                              </span>
+                            ) : (
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded border border-border/60 bg-muted/40 text-muted-foreground">
+                                <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                              </span>
+                            )}
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-mono text-[11px] text-foreground">{att.filename}</span>
+                              <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                                <span className="rounded bg-muted px-1 py-0 text-[9px] font-medium uppercase">{typeLabel}</span>
+                                <span className="tabular-nums">{formatBytes(att.size_bytes)}</span>
+                              </span>
+                            </span>
+                          </button>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {onReferencePath && (
+                              <button
+                                type="button"
+                                aria-label={tx(`引用附件 @${att.relative_path}`, `Reference attachment @${att.relative_path}`)}
+                                title={tx(`引用到对话 (@${att.relative_path})`, `Reference in chat (@${att.relative_path})`)}
+                                onClick={() => onReferencePath(`@${att.relative_path}`)}
+                                className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <AtSign className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isDownloading}
+                              data-download-attachment={att.attachment_id}
+                              aria-label={tx(`下载附件 ${att.filename}`, `Download attachment ${att.filename}`)}
+                              title={tx("下载附件", "Download attachment")}
+                              onClick={() => void handleDownloadAttachment(att)}
+                              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            >
+                              {isDownloading ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Download className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              data-delete-attachment={att.attachment_id}
+                              aria-label={tx(`删除附件 ${att.filename}`, `Delete attachment ${att.filename}`)}
+                              title={tx("删除附件", "Delete attachment")}
+                              onClick={() => void handleDeleteAttachment(att)}
+                              className="flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            >
+                              {isDeleting ? (
+                                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
             {visibleTree.length === 0 ? (
               <p role="status" className="p-2 text-xs text-muted-foreground">
                 {filtering

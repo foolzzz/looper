@@ -2,8 +2,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { WorkAccountSwitcher } from "@/components/work-account-switcher";
+import { resolvePoolRotationState, WorkAccountSwitcher } from "@/components/work-account-switcher";
 import * as api from "@/lib/api";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -294,5 +295,69 @@ describe("WorkAccountSwitcher", () => {
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="切换当前会话 OAuth 账号"]')!.textContent).toContain(
       "gamma@example.com",
     );
+  });
+
+  it("renders a subtle account rotation pill with hover detail when the pool rotates or uses pooled accounts", async () => {
+    const cooledPrimary: api.ProviderPoolAccount = {
+      ...SAMPLE_ACCOUNTS[0],
+      cooldowns: [
+        {
+          quota_group: "gemini",
+          reason: "rate_limited",
+          cooldown_until: "2026-10-16T01:00:00Z",
+          until_known: true,
+          backoff_step: 1,
+        },
+      ],
+    };
+    const backupActive: api.ProviderPoolAccount = {
+      ...SAMPLE_ACCOUNTS[1],
+      last_used_at: "2026-10-16T00:05:00Z",
+    };
+
+    // Pure helper verifies rotated state when primary is cooling down.
+    const rotation = resolvePoolRotationState([cooledPrimary, backupActive], null);
+    expect(rotation.mode).toBe("rotated");
+    expect(rotation.activeAccount?.account_id).toBe("acct_bbbbbbbbbbbb");
+    expect(rotation.rotatedFromLabel).toBe("主力账号 A");
+    expect(rotation.rotatedReason).toBe("cooldown");
+
+    vi.spyOn(api, "fetchProviderPoolAccounts").mockResolvedValue([cooledPrimary, backupActive]);
+    vi.spyOn(api, "getSessionPoolAccount").mockResolvedValue({
+      session_key: "manager:main",
+      account_id: null,
+    });
+
+    act(() => { applyLocale("zh"); });
+    await act(async () => {
+      root.render(
+        <WorkAccountSwitcher
+          sessionKey="manager:main"
+          providerId="prov-agy-login"
+          runtimeType="agy"
+        />,
+      );
+    });
+    await flush();
+
+    const pill = container.querySelector<HTMLButtonElement>("[data-account-rotation-pill]")!;
+    expect(pill).not.toBeNull();
+    expect(pill.dataset.rotationMode).toBe("rotated");
+    expect(pill.textContent).toContain("备用账号 B");
+    expect(pill.getAttribute("title")).toContain("主力账号 A");
+    expect(pill.getAttribute("title")).toContain("备用账号 B");
+    expect(pill.getAttribute("title")).toContain("冷却中");
+
+    // Clicking the subtle pill opens the account selector dropdown without jarring banners.
+    await act(async () => { pill.click(); });
+    await flush();
+    expect(container.querySelector('[role="listbox"]')).not.toBeNull();
+
+    // English locale renders localized hover detail.
+    act(() => { applyLocale("en"); });
+    await flush();
+    const enPill = container.querySelector<HTMLButtonElement>("[data-account-rotation-pill]")!;
+    expect(enPill.getAttribute("title")).toContain("Pool auto-rotated");
+    expect(enPill.getAttribute("title")).toContain("cooling down");
   });
 });
