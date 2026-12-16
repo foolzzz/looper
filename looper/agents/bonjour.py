@@ -4,8 +4,9 @@ Uses platform-native tools when available:
 - macOS: ``dns-sd -R <name> _looper._tcp local <port> ...``
 - Linux: ``avahi-publish-service <name> _looper._tcp <port> ...`` (or ``avahi-publish -s``)
 
-TXT records expose only ``scheme``, ``version``, and optional ``fp`` (first 16 lowercase hex
-characters of the TLS leaf SHA-256 fingerprint). Never includes tokens or secrets. Missing
+TXT records expose only ``scheme``, ``version``, ``port``, ``host`` (clean mDNS ``.local``
+hostname, never ``.local.local``), and optional ``fp`` (full 64-character lowercase hex
+SHA-256 fingerprint of the TLS leaf certificate). Never includes tokens or secrets. Missing
 OS utilities or spawn failures degrade silently with an info log so ``looper serve`` always
 starts cleanly.
 """
@@ -21,6 +22,7 @@ import sys
 from collections.abc import Callable
 
 import looper
+from . import direct_tls
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +30,39 @@ SERVICE_TYPE = "_looper._tcp"
 SERVICE_DOMAIN = "local"
 
 
-def build_txt_records(*, scheme: str, version: str | None = None, cert_sha256: str | None = None) -> list[str]:
+def _clean_mdns_host(raw: str | None) -> str | None:
+    """Return a clean ``<host>.local`` name (never ``.local.local``), or ``None`` if unavailable."""
+    if raw is None:
+        return direct_tls.local_mdns_hostname()
+    clean = raw.strip().rstrip(".").lower()
+    if not clean:
+        return None
+    while clean.endswith(".local.local"):
+        clean = clean[: -len(".local")]
+    if not clean.endswith(".local"):
+        clean = f"{clean}.local"
+    return clean
+
+
+def build_txt_records(
+    *,
+    scheme: str,
+    version: str | None = None,
+    port: int | None = None,
+    host: str | None = None,
+    cert_sha256: str | None = None,
+) -> list[str]:
     """Build non-secret Bonjour TXT key=value pairs."""
     clean_scheme = "https" if scheme == "https" else "http"
     ver = (version or looper.__version__ or "0").strip()
     records = [f"scheme={clean_scheme}", f"version={ver}"]
+    if port is not None:
+        records.append(f"port={int(port)}")
+    mdns_host = _clean_mdns_host(host)
+    if mdns_host:
+        records.append(f"host={mdns_host}")
     if cert_sha256:
-        fp = cert_sha256.strip().lower()[:16]
+        fp = cert_sha256.strip().lower()
         if fp:
             records.append(f"fp={fp}")
     return records
@@ -46,6 +74,7 @@ def build_advertise_command(
     port: int,
     scheme: str,
     version: str | None = None,
+    host: str | None = None,
     cert_sha256: str | None = None,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
@@ -55,7 +84,7 @@ def build_advertise_command(
     name = (service_name or socket.gethostname() or "looper").strip()
     if len(name) > 63:
         name = name[:63]
-    txt = build_txt_records(scheme=scheme, version=version, cert_sha256=cert_sha256)
+    txt = build_txt_records(scheme=scheme, version=version, port=port, host=host, cert_sha256=cert_sha256)
 
     if plat == "darwin":
         tool = which("dns-sd")
@@ -103,6 +132,7 @@ class BonjourBroadcaster:
         port: int,
         scheme: str,
         version: str | None = None,
+        host: str | None = None,
         cert_sha256: str | None = None,
     ) -> bool:
         """Start (or update) ``_looper._tcp`` advertising. Returns True if running."""
@@ -111,6 +141,7 @@ class BonjourBroadcaster:
             port=port,
             scheme=scheme,
             version=version,
+            host=host,
             cert_sha256=cert_sha256,
             platform=self._platform,
             which=self._which,

@@ -96,6 +96,7 @@ const SAMPLE_REMOTE_ACCESS: RemoteAccessStatus = {
     public_url: "",
     bonjour_enabled: true,
     bonjour_active: true,
+    loopback_only: false,
     advertised_urls: ["https://192.168.1.50:8767"],
   },
   relay: {
@@ -167,6 +168,7 @@ beforeEach(() => {
     ttl_seconds: 60,
     endpoints: SAMPLE_REMOTE_ACCESS.recommended_endpoints,
     cert_sha256: "a".repeat(64),
+    loopback_only: false,
   });
   vi.mocked(updateMobileDevice).mockResolvedValue({ ...SAMPLE_DEVICE, scope: "read_only" });
   vi.mocked(revokeMobileDevice).mockResolvedValue({ revoked: SAMPLE_DEVICE.device_id, closed_streams: 1 });
@@ -400,5 +402,105 @@ describe("Mobile Devices Settings", () => {
     const usbEl = host.querySelector('[data-testid="ios-usb-detect-result"]');
     expect(usbEl?.textContent).toContain("Desk iPhone");
     expect(usbEl?.textContent).toContain("00008130-00AABBCCDDEEFF11");
+  });
+
+  it("warns prominently on loopback-only QR pairing and paused Bonjour, and switches UDID endpoints via pills", async () => {
+    vi.mocked(fetchRemoteAccessStatus).mockResolvedValue({
+      ...SAMPLE_REMOTE_ACCESS,
+      direct: {
+        listen_host: "127.0.0.1",
+        listen_port: 8767,
+        tls_mode: "off",
+        cert_sha256: null,
+        allow_private_lan_http: false,
+        public_url: "",
+        bonjour_enabled: true,
+        bonjour_active: false,
+        loopback_only: true,
+        advertised_urls: ["http://127.0.0.1:8767"],
+      },
+      relay: {
+        ...SAMPLE_REMOTE_ACCESS.relay,
+        enabled: false,
+        state: "disabled",
+        public_url: "",
+      },
+      recommended_endpoints: [{ url: "http://127.0.0.1:8767", kind: "direct_lan", tls_pinned: false }],
+    });
+    vi.mocked(createMobilePairingCode).mockResolvedValue({
+      code: "pair-loopback-code-99",
+      pairing_uri: "looper://pair?url=http%3A%2F%2F127.0.0.1%3A8767&code=pair-loopback-code-99&name=local-mac&ek=direct_lan",
+      server_url: "http://127.0.0.1:8767",
+      server_name: "local-mac",
+      scope: "full",
+      label: "",
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      ttl_seconds: 60,
+      endpoints: [{ url: "http://127.0.0.1:8767", kind: "direct_lan", tls_pinned: false }],
+      cert_sha256: null,
+      loopback_only: true,
+    });
+    vi.mocked(createIosUdidWatch).mockResolvedValue({
+      watch_id: "udidw_multi999",
+      expires_at: "2026-12-16T06:00:00+00:00",
+      ttl_seconds: 900,
+      help_url: "https://192.168.1.238:8767/ios/udid?watch=udidw_multi999",
+      base_url: "https://192.168.1.238:8767",
+      loopback_only: false,
+      is_https: true,
+      endpoints: [
+        { url: "https://192.168.1.238:8767", kind: "direct_lan", tls_pinned: true },
+        { url: "https://10.200.5.10:8767", kind: "direct_lan", tls_pinned: true },
+        { url: "http://127.0.0.1:8767", kind: "direct_lan", tls_pinned: false },
+      ],
+    });
+
+    await render();
+
+    // 1. RemoteAccessCard shows inline warning when Bonjour is enabled but paused on 127.0.0.1.
+    const bonjourWarn = host.querySelector('[data-testid="bonjour-loopback-warning"]');
+    expect(bonjourWarn?.textContent).toContain("Bonjour LAN discovery is paused");
+    expect(bonjourWarn?.textContent).toContain("127.0.0.1");
+
+    // 2. PairingQrCard labels 127.0.0.1 as Local Simulator Only (NOT "LAN Direct") + renders warning box.
+    const generateBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Generate pairing QR"),
+    )!;
+    await act(async () => {
+      generateBtn.click();
+    });
+
+    const loopbackWarn = host.querySelector('[data-testid="pairing-loopback-warning"]');
+    expect(loopbackWarn?.textContent).toContain("127.0.0.1");
+    expect(loopbackWarn?.textContent).toContain("--host 0.0.0.0 --tls-self-signed");
+    const endpointsEl = host.querySelector('[data-testid="pairing-endpoints-list"]');
+    expect(endpointsEl?.textContent).toContain("Local Simulator Only");
+    expect(endpointsEl?.textContent).not.toContain("LAN Direct");
+
+    // 3. IosUdidHelperCard displays clickable endpoint pills for multiple non-loopback endpoints & switches QR URL.
+    const udidBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("生成扫码获取二维码"),
+    )!;
+    await act(async () => {
+      udidBtn.click();
+    });
+
+    const pillsContainer = host.querySelector('[data-testid="ios-udid-endpoint-pills"]');
+    expect(pillsContainer).not.toBeNull();
+    const pillButtons = [...pillsContainer!.querySelectorAll("button")];
+    expect(pillButtons.map((b) => b.textContent?.trim())).toEqual([
+      "https://192.168.1.238:8767",
+      "https://10.200.5.10:8767",
+    ]);
+    expect(host.querySelector('[data-testid="ios-udid-qr-panel"]')?.textContent).toContain(
+      "https://192.168.1.238:8767/ios/udid?watch=udidw_multi999",
+    );
+
+    await act(async () => {
+      pillButtons[1].click();
+    });
+    expect(host.querySelector('[data-testid="ios-udid-qr-panel"]')?.textContent).toContain(
+      "https://10.200.5.10:8767/ios/udid?watch=udidw_multi999",
+    );
   });
 });

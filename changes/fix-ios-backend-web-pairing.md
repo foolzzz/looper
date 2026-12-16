@@ -1,0 +1,7 @@
+### Fixed
+
+- **Mobile pairing & remote connectivity hardening**:
+  - Allow tunnel and custom reverse-proxy `public_url` override hostnames through `request_guard` when configured via `mobile_devices.pair_create`, `mobile_devices.udid_watch_create`, or saved at server startup so iPhone connections over Cloudflare Tunnel or Tailscale Serve are no longer rejected with HTTP 403.
+  - Surface `loopback_only` in `remote_access.status` and `mobile_devices.pair_create`, label loopback endpoints `Local Simulator Only` with an actionable warning in Settings -> Mobile Devices, warn when Bonjour is paused on `127.0.0.1`, and add clickable endpoint pills in the iOS UDID QR helper when multiple non-loopback endpoints exist.
+  - Return a distinct HTTP 403 `private_lan_http_disabled` error with remediation guidance for plaintext private LAN mobile requests while preserving `https_required` for public plaintext HTTP; publish `"tls": true` in `server-address.json`, support `[server] tls_self_signed = true` in `ops/server.toml`, and probe TLS listeners over `https://` in `looper service`.
+  - Add fast authenticated `GET /api/mobile/ping` for mobile endpoint probing, include explicit `ek=` endpoint kinds and self-signed host pinning in `looper://pair` URIs, emit `port`, clean `host`, and full 64-hex `fp` in Bonjour TXT records, prioritize physical LAN interfaces over VPN tunnels in `discover_lan_ipv4_addresses()`, and automatically regenerate self-signed certificates when the host's LAN subnet changes.

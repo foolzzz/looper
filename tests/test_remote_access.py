@@ -140,9 +140,11 @@ def test_build_pairing_uri_direct_only_and_dual_endpoints(tmp_path: Path) -> Non
     assert parsed.scheme == "looper" and parsed.netloc == "pair"
     assert params["url"] == ["https://192.168.1.50:8767"]
     assert params["code"] == ["code-1"]
+    assert params["ek"] == ["direct_lan"]
     assert params["fp"] == [fp]
     assert "alt" not in params
     assert direct_only["cert_sha256"] == fp
+    assert direct_only["loopback_only"] is False
     assert [ep["kind"] for ep in direct_only["endpoints"]] == ["direct_lan"]
 
     # Mode "relay" rejected when Relay is disabled.
@@ -153,18 +155,34 @@ def test_build_pairing_uri_direct_only_and_dual_endpoints(tmp_path: Path) -> Non
     ctrl._relay_enabled = True
     ctrl._relay_public_url = "https://alice-mac.example.test"
 
-    # Mode "both": Direct LAN primary + Relay alt + fp.
+    # Mode "both": Direct LAN primary + Relay alt + ek + fp.
     dual = ctrl.build_pairing_uri("code-2", mode="both")
     dual_params = urllib.parse.parse_qs(urllib.parse.urlsplit(dual["pairing_uri"]).query)
     assert dual_params["url"] == ["https://192.168.1.50:8767"]
     assert dual_params["alt"] == ["https://alice-mac.example.test"]
+    assert dual_params["ek"] == ["direct_lan,relay"]
     assert dual_params["fp"] == [fp]
     assert [ep["kind"] for ep in dual["endpoints"]] == ["direct_lan", "relay"]
+
+    # Explicit domain-based direct_public pointing at self-signed host gets ek=direct_public,relay and fp=.
+    pub_host = ctrl.build_pairing_uri("code-2b", public_url="https://alice-mac.local:8767", mode="both")
+    pub_params = urllib.parse.parse_qs(urllib.parse.urlsplit(pub_host["pairing_uri"]).query)
+    assert pub_params["ek"] == ["direct_public,relay"]
+    assert pub_params["fp"] == [fp]
+    assert pub_host["endpoints"][0]["tls_pinned"] is True
+
+    # CA-terminated reverse proxy / tunnel on default 443 does NOT get self-signed tls_pinned.
+    tunnel = ctrl.build_pairing_uri("code-2c", public_url="https://demo.trycloudflare.com", mode="direct")
+    tunnel_params = urllib.parse.parse_qs(urllib.parse.urlsplit(tunnel["pairing_uri"]).query)
+    assert tunnel_params["ek"] == ["direct_public"]
+    assert "fp" not in tunnel_params
+    assert tunnel["endpoints"][0]["tls_pinned"] is False
 
     # Mode "direct": only direct LAN + fp, no Relay alt.
     only_dir = ctrl.build_pairing_uri("code-3", mode="direct")
     dir_params = urllib.parse.parse_qs(urllib.parse.urlsplit(only_dir["pairing_uri"]).query)
     assert dir_params["url"] == ["https://192.168.1.50:8767"]
+    assert dir_params["ek"] == ["direct_lan"]
     assert "alt" not in dir_params
     assert dir_params["fp"] == [fp]
 
@@ -172,6 +190,7 @@ def test_build_pairing_uri_direct_only_and_dual_endpoints(tmp_path: Path) -> Non
     only_rly = ctrl.build_pairing_uri("code-4", mode="relay")
     rly_params = urllib.parse.parse_qs(urllib.parse.urlsplit(only_rly["pairing_uri"]).query)
     assert rly_params["url"] == ["https://alice-mac.example.test"]
+    assert rly_params["ek"] == ["relay"]
     assert "alt" not in rly_params
     assert "fp" not in rly_params
     assert only_rly["cert_sha256"] is None
@@ -262,9 +281,32 @@ def test_remote_access_v1_permissions_private_lan_gate_and_pair_create(
             assert st == 403, (path, st, err)
             assert err["error"]["details"]["reason"] == "device_read_only"
 
-        # 3. Private LAN plaintext HTTP is rejected by default (allow_private_lan_http=False).
+        # 3. Private LAN plaintext HTTP is rejected by default with distinct private_lan_http_disabled error.
         st, _, err = await _send(server, "GET /api/v1/whoami", _bearer(full_dev_token), peer="192.168.1.99")
-        assert st == 403 and err["error"]["details"]["reason"] == "https_required"
+        assert st == 403 and err["error"]["details"]["reason"] == "private_lan_http_disabled"
+        assert "Allow Private LAN HTTP" in err["error"]["message"]
+        assert "--tls-self-signed" in err["error"]["message"]
+
+        # Same distinct code + message on /api/mobile/ping and /api/mobile/pair/exchange from private LAN HTTP.
+        st, _, ping_err = await _send(server, "GET /api/mobile/ping", _bearer(full_dev_token), peer="192.168.1.99")
+        assert st == 403
+        assert ping_err["code"] == "private_lan_http_disabled"
+        assert "Allow Private LAN HTTP" in ping_err["message"]
+
+        st, _, pair_err = await _send(
+            server,
+            "POST /api/mobile/pair/exchange",
+            {},
+            json.dumps({"code": "abc", "name": "iPhone"}),
+            peer="192.168.1.99",
+        )
+        assert st == 403
+        assert pair_err["code"] == "private_lan_http_disabled"
+        assert "Allow Private LAN HTTP" in pair_err["message"]
+
+        # Public internet plaintext HTTP STILL returns https_required on /api/mobile/ping.
+        st, _, pub_ping_err = await _send(server, "GET /api/mobile/ping", _bearer(full_dev_token), peer="198.51.100.50")
+        assert st == 403 and pub_ping_err["error"] == "https_required"
 
         # 4. Operator enables allow_private_lan_http via v1 API.
         st, _, body = await _send(
@@ -275,10 +317,22 @@ def test_remote_access_v1_permissions_private_lan_gate_and_pair_create(
         )
         assert st == 200, body
         assert body["result"]["direct"]["allow_private_lan_http"] is True
+        assert body["result"]["direct"]["loopback_only"] is False
 
-        # 5. Private LAN peer with looper_dev_ is now ALLOWED; public IP is STILL 403; operator-token is STILL 401!
+        # 5. Private LAN peer with looper_dev_ is now ALLOWED; GET /api/mobile/ping returns fast 200 ok;
+        # public IP is STILL 403; operator-token is STILL 401!
         st, _, who = await _send(server, "GET /api/v1/whoami", _bearer(full_dev_token), peer="192.168.1.99")
         assert st == 200 and who["status"] == "ok"
+
+        st, _, ping_ok = await _send(server, "GET /api/mobile/ping", _bearer(full_dev_token), peer="192.168.1.99")
+        assert st == 200
+        assert ping_ok["ok"] is True
+        assert ping_ok["version"]
+        assert ping_ok["server_name"]
+
+        # Unauthorized GET /api/mobile/ping returns 401.
+        st, _, _ = await _send(server, "GET /api/mobile/ping", {}, peer="127.0.0.1")
+        assert st == 401
 
         st, _, pub_err = await _send(server, "GET /api/v1/whoami", _bearer(full_dev_token), peer="198.51.100.50")
         assert st == 403 and pub_err["error"]["details"]["reason"] == "https_required"
@@ -299,6 +353,7 @@ def test_remote_access_v1_permissions_private_lan_gate_and_pair_create(
         assert st == 200, paired
         res = paired["result"]
         assert res["cert_sha256"] == fp
+        assert res["loopback_only"] is False
         assert [ep["url"] for ep in res["endpoints"]] == [
             "https://192.168.1.50:8767",
             "https://lab-mac.example.test",
@@ -306,7 +361,110 @@ def test_remote_access_v1_permissions_private_lan_gate_and_pair_create(
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["pairing_uri"]).query)
         assert q["url"] == ["https://192.168.1.50:8767"]
         assert q["alt"] == ["https://lab-mac.example.test"]
+        assert q["ek"] == ["direct_lan,relay"]
         assert q["fp"] == [fp]
+
+    asyncio.run(scenario())
+
+
+def test_request_guard_allows_tunnel_override_hosts_and_loopback_only_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dev_token = "looper_dev_" + "t" * 40
+    saved_public_url = {"value": ""}
+
+    async def fake_lookup(token: str, *, ip_hint: str = "", pool: Any = None) -> tuple[dict[str, Any] | None, str | None]:
+        if token == dev_token:
+            return {"device_id": "dev-tunnel123456", "scope": "full", "name": "Tunnel iPhone"}, None
+        return None, "invalid"
+
+    async def fake_create_pairing_code(*, scope: str = "full", label: str = "", ttl_seconds: int = 60, pool: Any = None) -> dict[str, Any]:
+        return {
+            "code": "pair-code-tunnel-1234",
+            "scope": scope,
+            "label": label,
+            "expires_at": "2026-12-16T12:00:00Z",
+            "ttl_seconds": ttl_seconds,
+        }
+
+    async def fake_load_public_url(pool: Any = None) -> str:
+        return saved_public_url["value"]
+
+    async def fake_save_public_url(url: str, pool: Any = None) -> str:
+        saved_public_url["value"] = url.strip().rstrip("/")
+        return saved_public_url["value"]
+
+    monkeypatch.setattr(db_mobile_devices, "lookup_device_token", fake_lookup)
+    monkeypatch.setattr(db_mobile_devices, "create_pairing_code", fake_create_pairing_code)
+    monkeypatch.setattr(mobile_push, "load_public_url", fake_load_public_url)
+    monkeypatch.setattr(mobile_push, "save_public_url", fake_save_public_url)
+
+    async def scenario() -> None:
+        server = _make_server(tmp_path, host="127.0.0.1")
+
+        # Loopback-only server reports loopback_only=True in remote_access.status and pair_create.
+        st, _, status_body = await _send(server, "POST /api/v1/remote_access/status", _bearer(TOKEN), "{}")
+        assert st == 200
+        assert status_body["result"]["direct"]["loopback_only"] is True
+
+        st, _, loop_pair = await _send(server, "POST /api/v1/mobile_devices/pair_create", _bearer(TOKEN), "{}")
+        assert st == 200
+        assert loop_pair["result"]["loopback_only"] is True
+
+        # Before registering the tunnel URL, Host: my-tunnel.trycloudflare.com is blocked by request_guard (403).
+        st, _, blocked = await _send(
+            server,
+            "GET /api/mobile/ping",
+            {**_bearer(dev_token), "Host": "my-tunnel.trycloudflare.com", "X-Forwarded-Proto": "https"},
+        )
+        assert st == 403 and "is not this server" in blocked["error"]
+
+        # pair_create with public_url override registers the hostname into RemoteAccessController!
+        st, _, paired = await _send(
+            server,
+            "POST /api/v1/mobile_devices/pair_create",
+            _bearer(TOKEN),
+            json.dumps({"public_url": "https://my-tunnel.trycloudflare.com"}),
+        )
+        assert st == 200, paired
+        assert paired["result"]["loopback_only"] is False
+
+        # Now iPhone requests via Cloudflare Tunnel Host header succeed with 200 (never 403!).
+        st, _, ok_ping = await _send(
+            server,
+            "GET /api/mobile/ping",
+            {**_bearer(dev_token), "Host": "my-tunnel.trycloudflare.com", "X-Forwarded-Proto": "https"},
+        )
+        assert st == 200 and ok_ping["ok"] is True
+
+        # udid_watch_create with public_url override also registers its hostname so /ios/udid works over tunnel.
+        st, _, udid_watch = await _send(
+            server,
+            "POST /api/v1/mobile_devices/udid_watch_create",
+            _bearer(TOKEN),
+            json.dumps({"public_url": "https://udid-box.ts.net"}),
+        )
+        assert st == 200 and udid_watch["result"]["loopback_only"] is False
+        st, _, _ = await _send(
+            server,
+            "GET /api/mobile/ping",
+            {**_bearer(dev_token), "Host": "udid-box.ts.net", "X-Forwarded-Proto": "https"},
+        )
+        assert st == 200
+
+        # A freshly restarted server seeds saved mobile_push.load_public_url() at start()!
+        restarted = _make_server(tmp_path, host="127.0.0.1")
+        await restarted.start()
+        try:
+            assert "my-tunnel.trycloudflare.com" in restarted._remote_access.extra_allowed_hosts()
+            st, _, restarted_ping = await _send(
+                restarted,
+                "GET /api/mobile/ping",
+                {**_bearer(dev_token), "Host": "my-tunnel.trycloudflare.com", "X-Forwarded-Proto": "https"},
+            )
+            assert st == 200 and restarted_ping["ok"] is True
+        finally:
+            await restarted.stop()
 
     asyncio.run(scenario())
 

@@ -26,6 +26,7 @@ from ..relay.client import RelayClient, RelayClientConfig, RelayEnrollError, enr
 from ..relay.protocol import validate_slug
 from . import direct_tls
 from .bonjour import BonjourBroadcaster
+from .mobile_auth import is_private_lan_ip
 from .request_guard import ip_address, is_loopback
 
 logger = logging.getLogger(__name__)
@@ -150,6 +151,7 @@ class RemoteAccessController:
         self._relay_connect_port: int | None = None
         self._relay_extra_headers: dict[str, str] = {}
         self._relay_disconnected_since: float | None = None
+        self._extra_public_hosts: set[str] = set()
         self._started: bool = False
         self._lock = asyncio.Lock()
 
@@ -255,6 +257,15 @@ class RemoteAccessController:
         if cert_path is not None:
             self._cert_path = cert_path
 
+    def register_allowed_public_url(self, url: str | None) -> None:
+        """Allow the hostname of a user-configured public/tunnel override URL in ``request_guard``."""
+        clean = (url or "").strip()
+        if not clean:
+            return
+        parsed = urllib.parse.urlsplit(clean)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            self._extra_public_hosts.add(parsed.hostname.lower())
+
     def extra_allowed_hosts(self) -> tuple[str, ...]:
         """Dynamic Host-header names allowed by ``request_guard`` for configured endpoints / mDNS."""
         hosts: list[str] = []
@@ -263,6 +274,7 @@ class RemoteAccessController:
                 parsed = urllib.parse.urlsplit(candidate_url)
                 if parsed.hostname:
                     hosts.append(parsed.hostname.lower())
+        hosts.extend(sorted(self._extra_public_hosts))
         if not is_loopback(self._listen_host):
             mdns = direct_tls.local_mdns_hostname()
             if mdns:
@@ -384,6 +396,25 @@ class RemoteAccessController:
                 return str(snap["public_url"]).rstrip("/")
         return self._relay_public_url
 
+    def _direct_public_tls_pinned(self, url: str) -> bool:
+        """True when self-signed TLS is active and ``url`` points directly to this host's TLS listener."""
+        if self._tls_mode != "self_signed":
+            return False
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower()
+        effective_port = parsed.port if parsed.port is not None else 443
+        if effective_port == self._listen_port:
+            return True
+        mdns = direct_tls.local_mdns_hostname()
+        if mdns and host == mdns:
+            return True
+        if is_loopback(host) or is_private_lan_ip(host):
+            return True
+        listen_clean = self._listen_host.strip().strip("[]").lower()
+        return bool(listen_clean and not _is_unspecified_bind(listen_clean) and host == listen_clean)
+
     def recommended_endpoints(self) -> list[dict[str, Any]]:
         """Ordered remote endpoints: direct LAN/public first, optional Relay last."""
         endpoints: list[dict[str, Any]] = []
@@ -404,9 +435,9 @@ class RemoteAccessController:
 
         # 2. Direct Public HTTPS / reverse-proxy endpoint
         if self._direct_public_url:
-            _add(self._direct_public_url, "direct_public", False)
+            _add(self._direct_public_url, "direct_public", self._direct_public_tls_pinned(self._direct_public_url))
         elif self._dashboard_url.startswith("https://"):
-            _add(self._dashboard_url, "direct_public", False)
+            _add(self._dashboard_url, "direct_public", self._direct_public_tls_pinned(self._dashboard_url))
 
         # 3. Optional Relay fallback endpoint (only when enabled)
         if self._relay_enabled:
@@ -481,6 +512,7 @@ class RemoteAccessController:
                 "public_url": self._direct_public_url,
                 "bonjour_enabled": self._direct_bonjour_enabled,
                 "bonjour_active": self._bonjour.active,
+                "loopback_only": is_loopback(self._listen_host),
                 "advertised_urls": self.advertised_direct_urls(),
             },
             "relay": self._relay_status_snapshot(),
@@ -685,7 +717,11 @@ class RemoteAccessController:
         endpoints: list[dict[str, Any]] = []
         if explicit:
             matched = next((ep for ep in recommended if ep["url"] == explicit), None)
-            primary = matched or {"url": explicit, "kind": "direct_public", "tls_pinned": False}
+            primary = matched or {
+                "url": explicit,
+                "kind": "direct_public",
+                "tls_pinned": self._direct_public_tls_pinned(explicit),
+            }
             endpoints.append(primary)
             if mode == "both":
                 for ep in recommended:
@@ -703,12 +739,24 @@ class RemoteAccessController:
                     and not self._direct_public_url
                     and not self._relay_enabled
                 ):
-                    endpoints = [{"url": legacy, "kind": "direct_public", "tls_pinned": False}]
+                    endpoints = [
+                        {
+                            "url": legacy,
+                            "kind": "direct_public",
+                            "tls_pinned": self._direct_public_tls_pinned(legacy),
+                        }
+                    ]
             elif mode == "direct":
                 endpoints = [ep for ep in recommended if ep["kind"] in ("direct_lan", "direct_public")]
                 if not endpoints:
                     if legacy:
-                        endpoints = [{"url": legacy, "kind": "direct_public", "tls_pinned": False}]
+                        endpoints = [
+                            {
+                                "url": legacy,
+                                "kind": "direct_public",
+                                "tls_pinned": self._direct_public_tls_pinned(legacy),
+                            }
+                        ]
                     else:
                         endpoints = [
                             {
@@ -730,19 +778,22 @@ class RemoteAccessController:
         ]
         for ep in endpoints[1:]:
             params.append(("alt", ep["url"]))
+        params.append(("ek", ",".join(ep["kind"] for ep in endpoints)))
 
         include_fp: str | None = None
         if self._tls_mode == "self_signed" and self._cert_sha256 and any(ep["tls_pinned"] for ep in endpoints):
             include_fp = self._cert_sha256
             params.append(("fp", include_fp))
 
-        query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+        query = urllib.parse.urlencode(params, safe=",", quote_via=urllib.parse.quote)
+        primary_host = urllib.parse.urlsplit(primary_url).hostname or ""
         return {
             "pairing_uri": f"looper://pair?{query}",
             "server_url": primary_url,
             "server_name": resolved_name,
             "endpoints": endpoints,
             "cert_sha256": include_fp,
+            "loopback_only": is_loopback(primary_host),
             "label": label,
         }
 
