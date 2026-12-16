@@ -414,7 +414,7 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         "provider_pool.list", "provider_pool.import_host", "provider_pool.import_credential",
         "provider_pool.update", "provider_pool.remove", "provider_pool.poll_usage",
         "provider_pool.clear_cooldown",
-        "provider_pool.oauth_start", "provider_pool.oauth_poll",
+        "provider_pool.oauth_start", "provider_pool.oauth_poll", "provider_pool.oauth_submit_code",
         "provider_pool.pin_session_account", "provider_pool.get_session_account",
         "provider_pool.bind_profile_account", "provider_pool.profile_bindings",
         # Operator session forking and session rename/archive prefs: operator-only; no Manager tool.
@@ -464,7 +464,9 @@ def test_work_mode_off_freeze(monkeypatch, tmp_path):
         # Multi-Model Brainstorm Room: operator-only blind proposals, critique, synthesis & exports; no Manager tool.
         "brainstorm.list", "brainstorm.get", "brainstorm.create",
         "brainstorm.run_round1", "brainstorm.run_critique", "brainstorm.ask",
-        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task"}
+        "brainstorm.synthesize", "brainstorm.export_erd", "brainstorm.convert_task",
+        # Prompt Diet & Playbook Decomposer: operator-only deterministic preview, apply, snapshots & rollback; no Manager tool.
+        "prompt_diet.preview", "prompt_diet.apply", "prompt_diet.snapshots", "prompt_diet.rollback"}
     assert old - ids == set()
     async def check(pool):
         owner = await projects.create_project(name="Frozen project", work_dir=str(tmp_path), pool=pool)

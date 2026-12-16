@@ -24,7 +24,12 @@ def _resolve_runtime_root(raw: str | None) -> Path:
 async def _with_db(args: argparse.Namespace, fn):
     runtime_root = await asyncio.to_thread(_resolve_runtime_root, getattr(args, "runtime_root", None))
     instructions.configure_runtime_root(runtime_root)
-    loaded = ops_config.load(runtime_root=runtime_root)
+    loaded = ops_config.load(
+        ops_config.Flags(
+            runtime_root=str(runtime_root),
+            config=getattr(args, "config", None),
+        )
+    )
     dsn = loaded.database_url
     if not dsn:
         raise RuntimeError("database.url is not configured; run `looper config init-ops` first")

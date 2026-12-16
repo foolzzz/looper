@@ -428,4 +428,19 @@ describe("Managers settings", () => {
     expect(panel.textContent).toContain("归并已完成");
     expect(m.fetchManagers).toHaveBeenCalledTimes(2);
   });
+
+  it("mounts PromptDietWizard only for Managers with a system_prompt or snapshots", async () => {
+    const mockCallV1 = vi.mocked(v1.callV1);
+    mockCallV1.mockImplementation(async (path: string) => {
+      if (path === "/api/v1/manager_sessions/list") return { routing_enabled: false, sessions: [] };
+      if (path === "/api/v1/prompt_diet/snapshots") return { manager_id: "manager", snapshots: [] };
+      throw new Error("unavailable");
+    });
+
+    m.fetchManagers.mockResolvedValue([DEFAULT, manager()]);
+    await render();
+
+    expect(container.querySelector('[data-prompt-diet-wizard="manager"]')).toBeNull();
+    expect(container.querySelector('[data-prompt-diet-wizard="manager-review"]')).not.toBeNull();
+  });
 });

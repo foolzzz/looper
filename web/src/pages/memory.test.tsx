@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryPage } from "@/pages/memory";
+import { LOCALE_STORAGE_KEY, applyLocale } from "@/lib/i18n";
 import * as memory from "@/lib/memory";
 import type { MemoryCandidate, MemoryDetail, MemorySettingsView } from "@/lib/memory";
 import { V1Error } from "@/lib/v1";
@@ -64,6 +65,7 @@ async function click(el: Element | undefined) {
 }
 
 beforeEach(() => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
   items = [candidate()];
   details = { "M-0001": detail() };
   vi.mocked(memory.memorySettingsGet).mockResolvedValue(ON);
@@ -77,6 +79,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   vi.clearAllMocks();
 });
 
@@ -354,5 +357,36 @@ describe("Memory page narrow screens", () => {
     expect(list.className).toContain("max-lg:hidden");
     await click(button("返回列表"));
     expect(navigate).toHaveBeenCalledWith("");
+  });
+});
+
+describe("Memory page i18n", () => {
+  it("renders complete English UI in en locale and switches reactively between zh and en", async () => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    items = [
+      candidate({ id: "M-0002", state: "blocked", reason: "dirty_target" }),
+      candidate({ id: "M-0001", state: "pending", untrusted: true, flagged: true, hard_rule: true }),
+    ];
+    await render("M-0001");
+    expect(text()).toContain("Memory");
+    expect(text()).toContain("Pending confirmation");
+    expect(text()).toContain("Blocked & conflicts");
+    expect(text()).toContain("Confirm & write");
+    expect(text()).toContain("Vault changes");
+    expect(text()).toContain("Sources");
+    expect(text()).toContain("History");
+    expect(text()).toContain("From message");
+    expect(text()).toContain("Has instructions");
+    expect(text()).toContain("Hard rule");
+    expect(text()).not.toMatch(/[\u4e00-\u9fff]/);
+
+    await act(async () => { applyLocale("zh"); });
+    expect(text()).toContain("记忆");
+    expect(text()).toContain("待确认");
+    expect(text()).toContain("受阻与冲突");
+    expect(text()).toContain("确认写入");
+    expect(text()).toContain("写进知识库的改动");
+    expect(text()).toContain("来自消息");
+    expect(text()).toContain("硬规则");
   });
 });
