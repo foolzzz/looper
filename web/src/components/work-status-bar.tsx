@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   CheckCircle2,
   Clock,
   ExternalLink,
@@ -13,6 +14,11 @@ import {
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import {
+  formatPoolRotationTooltip,
+  resolvePoolRotationState,
+  type PoolRotationState,
+} from "@/components/work-account-switcher";
 import {
   clearPoolCooldown,
   fetchProviderPoolAccounts,
@@ -45,6 +51,7 @@ export interface RuntimeQuotaSummary {
   tone: QuotaTone;
   coolingDownCount: number;
   allSignedOut: boolean;
+  rotation: PoolRotationState;
 }
 
 export function windowRemainingPct(win: ProviderPoolWindow): number | null {
@@ -132,6 +139,8 @@ export function summarizeRuntimePools(accounts: ProviderPoolAccount[]): RuntimeQ
       tone = "healthy";
     }
 
+    const rotation = resolvePoolRotationState(sorted, null);
+
     summaries.push({
       runtime,
       label,
@@ -140,6 +149,7 @@ export function summarizeRuntimePools(accounts: ProviderPoolAccount[]): RuntimeQ
       tone,
       coolingDownCount,
       allSignedOut,
+      rotation,
     });
   }
   return summaries;
@@ -372,33 +382,69 @@ export function WorkStatusBar() {
                   ? tx("配额偏低或冷却中", "Low quota or cooling down")
                   : tx("配额健康", "Quota healthy");
 
+            const { rotation } = summary;
+            const activeAccount = rotation.activeAccount;
+            const rotationTooltip = formatPoolRotationTooltip(rotation, tx, summary.label);
+            const showRotationPill = Boolean(
+              activeAccount
+              && (
+                rotation.mode === "rotated"
+                || summary.accounts.length >= 2
+                || Boolean(activeAccount.last_used_at)
+              ),
+            );
+
             return (
-              <button
-                key={summary.runtime}
-                type="button"
-                data-quota-pill={summary.runtime}
-                data-status-tone={summary.tone}
-                aria-expanded={isOpen}
-                aria-haspopup="dialog"
-                aria-label={`${summary.label} ${pctText} · ${toneDesc}`}
-                onClick={() => {
-                  setPopoverError(null);
-                  setOpenRuntime((prev) => (prev === summary.runtime ? null : summary.runtime));
-                }}
-                className={cn(
-                  "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-md px-1.5 font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  isOpen
-                    ? "bg-muted text-foreground"
-                    : "text-foreground/85 hover:bg-accent hover:text-foreground",
+              <div key={summary.runtime} className="inline-flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  data-quota-pill={summary.runtime}
+                  data-status-tone={summary.tone}
+                  aria-expanded={isOpen}
+                  aria-haspopup="dialog"
+                  aria-label={`${summary.label} ${pctText} · ${toneDesc}`}
+                  title={rotationTooltip || `${summary.label} ${pctText} · ${toneDesc}`}
+                  onClick={() => {
+                    setPopoverError(null);
+                    setOpenRuntime((prev) => (prev === summary.runtime ? null : summary.runtime));
+                  }}
+                  className={cn(
+                    "inline-flex h-5 shrink-0 items-center gap-1.5 rounded-md px-1.5 font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    isOpen
+                      ? "bg-muted text-foreground"
+                      : "text-foreground/85 hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn("h-1.5 w-1.5 shrink-0 rounded-full", DOT_TONE_CLASS[summary.tone])}
+                  />
+                  <span>{summary.label}</span>
+                  <span className="text-muted-foreground">{pctText}</span>
+                </button>
+                {showRotationPill && activeAccount && (
+                  <button
+                    type="button"
+                    data-account-rotation-pill={summary.runtime}
+                    data-rotation-mode={rotation.mode}
+                    aria-label={rotationTooltip}
+                    title={rotationTooltip}
+                    onClick={() => {
+                      setPopoverError(null);
+                      setOpenRuntime((prev) => (prev === summary.runtime ? null : summary.runtime));
+                    }}
+                    className={cn(
+                      "inline-flex h-4 max-w-[7rem] shrink-0 items-center gap-1 rounded-full border px-1.5 text-[10px] font-medium transition-opacity duration-200 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      rotation.mode === "rotated"
+                        ? "border-warning/35 bg-warning/10 text-warning hover:bg-warning/15"
+                        : "border-border/60 bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    <ArrowRightLeft className="h-2.5 w-2.5 shrink-0 opacity-80" aria-hidden="true" />
+                    <span className="truncate">{activeAccount.label || activeAccount.account_id}</span>
+                  </button>
                 )}
-              >
-                <span
-                  aria-hidden="true"
-                  className={cn("h-1.5 w-1.5 shrink-0 rounded-full", DOT_TONE_CLASS[summary.tone])}
-                />
-                <span>{summary.label}</span>
-                <span className="text-muted-foreground">{pctText}</span>
-              </button>
+              </div>
             );
           })}
         </div>
@@ -454,6 +500,13 @@ export function WorkStatusBar() {
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate font-medium text-foreground">{displayName}</span>
+                          {activeSummary.accounts.length >= 2 && activeSummary.rotation.activeAccount?.account_id === account.account_id && (
+                            <Badge variant="outline" className="h-4 border-primary/35 bg-primary/10 px-1.5 py-0 text-[10px] leading-none text-primary">
+                              {activeSummary.rotation.mode === "rotated"
+                                ? tx("已轮转使用", "Rotated active")
+                                : tx("当前使用", "Active in pool")}
+                            </Badge>
+                          )}
                           <StatusBadge account={account} tx={tx} />
                         </div>
                         {showHint && (
