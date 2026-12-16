@@ -82,6 +82,12 @@ import {
   type TrustPolicyRecord,
   type WatchState,
 } from "@/lib/api-digital-employees";
+import {
+  MeetingBriefPanel,
+  OncallWarRoomPanel,
+  PortableBlueprintPanel,
+  StudioBanner,
+} from "@/components/digital-employee-copilot-panels";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { V1Error } from "@/lib/v1";
@@ -96,7 +102,10 @@ type StudioTab =
   | "events"
   | "learning"
   | "collab"
-  | "vault";
+  | "vault"
+  | "warroom"
+  | "brief"
+  | "blueprint";
 
 const AUTONOMY_LEVELS: AutonomyLevel[] = ["L0_suggest", "L1_confirm", "L2_act_notify", "L3_silent"];
 const STAKES_LEVELS: StakesLevel[] = ["low", "medium", "high", "critical"];
@@ -923,6 +932,9 @@ export function DigitalEmployeeStudio({
     { key: "learning", label: tx("学习提案", "Learning Proposals"), count: proposals?.length },
     { key: "collab", label: tx("协作与心跳", "Collab & Heartbeat"), count: collabs?.length },
     { key: "vault", label: tx("宿主凭据库", "Connector Vault"), count: credentials?.length },
+    { key: "warroom", label: tx("值班三诊", "Oncall War-Room") },
+    { key: "brief", label: tx("会前简报", "Pre-Meeting Brief") },
+    { key: "blueprint", label: tx("蓝图导入/导出", "Portable Blueprint") },
   ];
 
   return (
@@ -983,22 +995,25 @@ export function DigitalEmployeeStudio({
               </p>
             )}
             {error && (
-              <div
+              <StudioBanner
+                tone="error"
                 role="alert"
-                className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                dismissLabel={tx("关闭错误提示", "Dismiss error")}
+                onDismiss={() => setError("")}
               >
-                <span className="min-w-0 break-words">{error}</span>
-                <button
-                  type="button"
-                  onClick={() => setError("")}
-                  aria-label={tx("关闭错误提示", "Dismiss error")}
-                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-destructive transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
+                {error}
+              </StudioBanner>
             )}
-            {notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
+            {notice && (
+              <StudioBanner
+                tone="info"
+                role="status"
+                dismissLabel={tx("关闭状态提示", "Dismiss notice")}
+                onDismiss={() => setNotice("")}
+              >
+                {notice}
+              </StudioBanner>
+            )}
 
             {tab === "playbooks" && (
               <div className="space-y-3">
@@ -1983,6 +1998,34 @@ export function DigitalEmployeeStudio({
                   </div>
                 </form>
               </div>
+            )}
+
+            {tab === "warroom" && (
+              <OncallWarRoomPanel
+                managerId={managerId}
+                onStatus={setNotice}
+                onError={setError}
+              />
+            )}
+
+            {tab === "brief" && (
+              <MeetingBriefPanel
+                managerId={managerId}
+                onStatus={setNotice}
+                onError={setError}
+              />
+            )}
+
+            {tab === "blueprint" && (
+              <PortableBlueprintPanel
+                managerId={managerId}
+                onStatus={setNotice}
+                onError={setError}
+                onApplied={() => {
+                  void loadAll();
+                  onDataMutated?.();
+                }}
+              />
             )}
           </CardContent>
         </Card>

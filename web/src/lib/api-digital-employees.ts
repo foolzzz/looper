@@ -860,3 +860,232 @@ export async function detectRuleOfThree(input: {
     ),
   );
 }
+
+// --- W16-B: Oncall 30s Three-Diagnostics War-Room, Pre-Meeting Brief & Portable Blueprint ---
+
+export interface DegradedSourceRecord {
+  source: string;
+  reason: string;
+}
+
+export interface WarRoomRepeatPattern {
+  incident_id: string;
+  component: string;
+  dedup_key: string;
+  occurrences: number;
+  severity: string;
+  summary: string;
+}
+
+export interface WarRoomAuthenticity {
+  verdict: "confirmed_incident" | "elevated_signal" | "no_active_alerts";
+  active_incident_count: number;
+  recent_incident_count: number;
+  open_incident_count: number;
+  acknowledged_incident_count: number;
+  critical_or_error_count: number;
+  severity_breakdown: Record<string, number>;
+  source_breakdown: Record<string, number>;
+  repeat_patterns: WarRoomRepeatPattern[];
+  summary: string;
+}
+
+export interface WarRoomBlastRadius {
+  severity_tier: "P0" | "P1" | "P2" | "P3";
+  affected_projects: Array<{
+    project_id: string;
+    project_name: string;
+    failed_count: number;
+    blocked_count: number;
+  }>;
+  affected_components: string[];
+  affected_watches: Array<{
+    watch_id: string;
+    entity_kind: string;
+    entity_ref: string;
+    state: string;
+    attempt_count: number;
+    max_attempts: number;
+    human_takeover: boolean;
+  }>;
+  affected_tasks: Array<{
+    task_id: string;
+    title: string;
+    status: string;
+    project_id: string;
+    project_name: string;
+    fail_kind: string;
+    error: string;
+  }>;
+  summary: string;
+}
+
+export interface WarRoomHypothesis {
+  rank: number;
+  confidence: "high" | "medium" | "low";
+  category: string;
+  title: string;
+  evidence: string[];
+  refs: string[];
+}
+
+export interface WarRoomStopLossAction {
+  priority: "P0" | "P1" | "P2" | "P3";
+  action_type: string;
+  title: string;
+  detail: string;
+  target_ref: string;
+  requires_confirmation: boolean;
+}
+
+export interface WarRoomResult {
+  generated_at: string;
+  elapsed_ms: number;
+  budget_seconds: number;
+  partial: boolean;
+  degraded_sources: DegradedSourceRecord[];
+  manager_id: string | null;
+  project_id: string | null;
+  symptom: string;
+  lookback_hours: number;
+  authenticity: WarRoomAuthenticity;
+  blast_radius: WarRoomBlastRadius;
+  root_cause_hypotheses: WarRoomHypothesis[];
+  stop_loss_actions: WarRoomStopLossAction[];
+  markdown: string;
+}
+
+export interface MeetingBriefResult {
+  generated_at: string;
+  title: string;
+  topic: string;
+  manager_id: string | null;
+  project_id: string | null;
+  participants: string[];
+  lookback_hours: number;
+  headline: string;
+  recent_progress: string[];
+  open_risks: string[];
+  decisions_needed: string[];
+  suggested_questions: string[];
+  correlated_counts: {
+    tasks: number;
+    watches: number;
+    incidents: number;
+    ledger_items: number;
+  };
+  partial: boolean;
+  degraded_sources: DegradedSourceRecord[];
+  markdown: string;
+}
+
+export interface BlueprintRedactionSummary {
+  redacted_count: number;
+  categories: string[];
+}
+
+export interface BlueprintExportResult {
+  blueprint: Record<string, unknown>;
+  filename: string;
+  sha256: string;
+  redaction_summary: BlueprintRedactionSummary;
+}
+
+export interface BlueprintDiffItem {
+  kind: string;
+  key: string;
+  summary: string;
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface BlueprintImportResult {
+  dry_run: boolean;
+  applied: boolean;
+  target_employee_id: string;
+  schema_version: string;
+  sha256: string;
+  diff: {
+    added: BlueprintDiffItem[];
+    updated: BlueprintDiffItem[];
+    unchanged: BlueprintDiffItem[];
+  };
+  warnings: string[];
+  rollback_snapshot_id: string | null;
+}
+
+export interface BlueprintRollbackResult {
+  snapshot_id: string;
+  employee_id: string;
+  restored_playbooks: string[];
+  removed_playbooks: string[];
+  restored_trust_policies: string[];
+  restored_employee_fields: string[];
+}
+
+export async function generateWarRoom(input: {
+  manager_id?: string;
+  project_id?: string;
+  symptom?: string;
+  lookback_hours?: number;
+  timeout_seconds?: number;
+}): Promise<WarRoomResult> {
+  return unwrap(
+    await callV1<WarRoomResult>(
+      "/api/v1/digital_employees/generate_warroom",
+      input,
+    ),
+  );
+}
+
+export async function generateMeetingBrief(input: {
+  title?: string;
+  topic?: string;
+  manager_id?: string;
+  project_id?: string;
+  participants?: string[];
+  lookback_hours?: number;
+}): Promise<MeetingBriefResult> {
+  return unwrap(
+    await callV1<MeetingBriefResult>(
+      "/api/v1/digital_employees/generate_meeting_brief",
+      input,
+    ),
+  );
+}
+
+export async function exportEmployeeBlueprint(input: {
+  employee_id: string;
+}): Promise<BlueprintExportResult> {
+  return unwrap(
+    await callV1<BlueprintExportResult>(
+      "/api/v1/digital_employees/blueprint_export",
+      input,
+    ),
+  );
+}
+
+export async function importEmployeeBlueprint(input: {
+  blueprint_json: string | Record<string, unknown>;
+  target_employee_id?: string;
+  dry_run?: boolean;
+  apply_watch_templates?: boolean;
+}): Promise<BlueprintImportResult> {
+  return unwrap(
+    await callV1<BlueprintImportResult>(
+      "/api/v1/digital_employees/blueprint_import",
+      input,
+    ),
+  );
+}
+
+export async function rollbackEmployeeBlueprint(input: {
+  snapshot_id: string;
+}): Promise<BlueprintRollbackResult> {
+  return unwrap(
+    await callV1<BlueprintRollbackResult>(
+      "/api/v1/digital_employees/blueprint_rollback",
+      input,
+    ),
+  );
+}
