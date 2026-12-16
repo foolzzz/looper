@@ -299,7 +299,7 @@ describe("Settings → 模型使用", () => {
       expect(row.querySelector("[data-reset]")).toBeNull();
     }
     // The section edits through selects and buttons only; no free-text form or textarea.
-    expect(container.querySelectorAll("form, input, textarea")).toHaveLength(0);
+    expect(container.querySelectorAll("form, input:not([data-settings-filter-input]), textarea")).toHaveLength(0);
     // The operator-only row is marked statically for every viewer.
     expect(container.querySelector('[data-operator-only-notice="outbound_check"]')).not.toBeNull();
   });

@@ -13,17 +13,21 @@ is sent, so a run never silently uses another model or lacks a directory it was 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import file_io
 from ..claude_cli import iter_lines
 from .acp_channel import INIT_TIMEOUT_SEC, PROTOCOL_VERSION, SESSION_TIMEOUT_SEC
 from .channel import DeliveryResult
+
+if TYPE_CHECKING:
+    from .warm_pool import WarmAcpHandle
 
 # ACP ToolKind values. A run that must not change files may only read and search: an execute request cannot be
 # proved read-only from its display text.
@@ -104,7 +108,9 @@ class AgyChannel:
                  mcp_servers: Sequence[Mapping[str, Any]] = (), directories: Sequence[str] = (),
                  read_only: bool = False, no_tools: bool = False, run_dir: Path | None = None,
                  resume_session_id: str | None = None, fork_session: bool = False,
-                 consult_meta: Path | None = None) -> None:
+                 consult_meta: Path | None = None, warm_handle: WarmAcpHandle | None = None) -> None:
+        if warm_handle is not None and (resume_session_id is not None or consult_meta is not None):
+            raise ValueError("warm_handle is only supported for fresh sessions")
         self._process, self._cwd = process, cwd
         self._prompt_file, self._model = prompt_file, model
         self._no_tools = bool(no_tools)
@@ -116,19 +122,21 @@ class AgyChannel:
         self._resume_session_id = resume_session_id
         self._fork_session = bool(fork_session)
         self._consult_meta = consult_meta
+        self._warm_handle = warm_handle
+        self._emit_warm_start = False
         self._step = _Step.NEW
-        self._session: str | None = None
+        self._session: str | None = warm_handle.session_id if warm_handle is not None else None
         self._deadline: float | None = None
-        self._ids = 0
+        self._ids = warm_handle.requests_sent if warm_handle is not None else 0
         self._awaiting: dict[int, str] = {}
         self._prompt: list[dict[str, str]] = []
         self._startup_error: str | None = None
         self._text: list[str] = []
         self._tools: set[str] = set()
         self._denials: list[dict[str, str]] = []
-        self._can_add_directories = False
+        self._can_add_directories = warm_handle.can_add_directories if warm_handle is not None else False
         self._can_fork = False
-        self._can_load = False
+        self._can_load = warm_handle.can_load if warm_handle is not None else False
         self._login_required = False
         self._rate_limited: bool | None = None  # None: no rate-limit error; True: typed 429; False: from the text
         self._cancel_sent = False
@@ -192,6 +200,14 @@ class AgyChannel:
         except (OSError, UnicodeError, ValueError) as exc:
             self._startup_error = f"agy prompt_file is unreadable: {exc}"
             return
+        if self._warm_handle is not None:
+            try:
+                await self._begin()
+            except (OSError, RuntimeError) as exc:
+                self._startup_error = f"agy session/prompt could not be sent: {exc}"
+            else:
+                self._emit_warm_start = True
+            return
         self._deadline = asyncio.get_running_loop().time() + INIT_TIMEOUT_SEC
         try:
             # No client capability is offered: the agent edits and runs commands itself, never through us.
@@ -233,6 +249,17 @@ class AgyChannel:
                                                            "message": "agy client request denied"}})
 
     # --- What the agent reports ---
+
+    def _turn_stage(self, stage: str, *, warm_standby: bool = False) -> dict[str, Any]:
+        return {
+            "type": "system",
+            "subtype": "turn_stage",
+            "stage": stage,
+            "session_id": self._session,
+            "runtime": "agy",
+            "transport": "acp",
+            "warm_standby": warm_standby,
+        }
 
     def _assistant(self, content: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "assistant", "session_id": self._session,
@@ -336,6 +363,11 @@ class AgyChannel:
                 raise RuntimeError(self._startup_error)
             if self._step is _Step.NEW:
                 raise RuntimeError("the agy run has not started")
+            if self._emit_warm_start:
+                self._emit_warm_start = False
+                yield {"type": "system", "subtype": "init", "session_id": self._session, "runtime": "agy",
+                       "model": self._model, "cwd": self._cwd, "warm_standby": True}
+                yield self._turn_stage("prompt_dispatched", warm_standby=True)
             while self._step is not _Step.FINISHED:
                 try:
                     async with asyncio.timeout_at(self._deadline):
@@ -401,6 +433,11 @@ class AgyChannel:
                 self._cancel()
             self.end_input()
             await lines.aclose()
+            if self._warm_handle is not None and self._warm_handle.stderr_task is not None:
+                if not self._warm_handle.stderr_task.done():
+                    self._warm_handle.stderr_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await self._warm_handle.stderr_task
 
     async def _send_load(self, loop: asyncio.AbstractEventLoop) -> None:
         self._step, self._deadline = _Step.LOADING, loop.time() + SESSION_TIMEOUT_SEC
@@ -457,8 +494,10 @@ class AgyChannel:
                 await self._request("session/set_model", {"sessionId": session, "modelId": self._model})
             else:
                 await self._begin()
+                yield self._turn_stage("prompt_dispatched", warm_standby=False)
         elif method == "session/set_model":
             await self._begin()
+            yield self._turn_stage("prompt_dispatched", warm_standby=False)
         elif method == "session/prompt":
             if self._no_tools_violated:
                 raise RuntimeError("agy emitted a tool call during a no_tools run")

@@ -48,6 +48,14 @@ from typing import TYPE_CHECKING, Any
 from .. import file_io, proc_tree
 from ..run_usage import Usage, run_usage
 from .per_turn import PerTurnSession, stderr_tail
+from .warm_pool import (
+    WarmAcpHandle,
+    WarmAcpPool,
+    async_spec_fingerprint,
+    default_warm_pool,
+    spawn_warm_handle,
+    warm_pool_enabled,
+)
 
 if TYPE_CHECKING:
     from ..claude_cli import CapStop, ResidentTurn
@@ -389,6 +397,17 @@ class AcpResidentTurn:
             "transport": "acp",
         }
 
+    def turn_stage(self, stage: str, *, warm_standby: bool = False) -> dict[str, Any]:
+        return {
+            "type": "system",
+            "subtype": "turn_stage",
+            "stage": stage,
+            "session_id": self.session_id,
+            "runtime": self.runtime_name,
+            "transport": "acp",
+            "warm_standby": warm_standby,
+        }
+
     def feed(self, message: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Translate one ``session/update`` notification into internal events."""
         if message.get("method") != _UPDATE:
@@ -639,11 +658,16 @@ class AcpResidentSession:
         runtime_label: str,
         parse_resident: Callable[..., AcpResidentSpec],
         propagate_unavailable: bool = False,
+        warm_pool: WarmAcpPool | None = None,
+        use_warm_pool: bool | None = None,
     ) -> None:
         self._label = label
         self.runtime_label = runtime_label
         self._parse_resident = parse_resident
         self._propagate_unavailable = propagate_unavailable
+        self._warm_pool = warm_pool
+        self._use_warm_pool = use_warm_pool
+        self._warm_adopted = False
         self._command: list[str] = []
         self._spec: AcpResidentSpec | None = None
         self._signature: Any = None
@@ -752,6 +776,7 @@ class AcpResidentSession:
         self._ended = False
         self._active = False
         self._new_session = False
+        self._warm_adopted = False
         self._denials = []
         self._approved_tool_calls = set()
         self._totals = totals or Usage()
@@ -770,9 +795,82 @@ class AcpResidentSession:
         self._signature = None
         self._session = None
         self._ended = False
+        self._warm_adopted = False
         self._denials = []
         self._approved_tool_calls = set()
         logger.info("%s stopped its %s ACP session", self._label, self.runtime_label)
+
+    # --- Warm standby pool helpers ---
+
+    def _effective_warm_pool(self) -> WarmAcpPool | None:
+        if self._use_warm_pool is False:
+            return None
+        if self._warm_pool is not None:
+            return self._warm_pool
+        if self._use_warm_pool is True or warm_pool_enabled():
+            return default_warm_pool()
+        return None
+
+    def _has_resume_args(self) -> bool:
+        return any(arg in {"--resume", "--session", "--session-id"} for arg in self._command)
+
+    def _can_use_warm_pool(self) -> bool:
+        return (
+            self._spec is not None
+            and self._session is None
+            and self._spec.session_id is None
+            and not self._has_resume_args()
+            and self._effective_warm_pool() is not None
+        )
+
+    async def prime_warm_standby(self) -> asyncio.Task[None] | None:
+        """Schedule one non-blocking standby warm process for this fresh session spec."""
+        if not self._can_use_warm_pool():
+            return None
+        pool = self._effective_warm_pool()
+        spec = self._spec
+        if pool is None or spec is None:
+            return None
+        cwd = self._cwd
+        env = dict(self._env) if self._env is not None else None
+        fp = await async_spec_fingerprint(spec, env=env, cwd=cwd)
+        label = f"{self._label} (warm)"
+
+        async def _spawn() -> WarmAcpHandle:
+            return await spawn_warm_handle(spec, cwd=cwd, env=env, label=label, fingerprint=fp)
+
+        return pool.prime_in_background(spec, _spawn, env=env, cwd=cwd, fingerprint=fp)
+
+    async def _adopt_warm_handle(self, handle: WarmAcpHandle) -> None:
+        process = handle.process
+        self._inbox = asyncio.Queue()
+        self._process = process
+        self._session = handle.session_id
+        self._new_session = True
+        self._can_load = handle.can_load
+        self._can_add_directories = handle.can_add_directories
+        self._requests = handle.requests_sent
+        self._active = True
+        self._warm_adopted = True
+        self._tree = proc_tree.track(process, label=self._label)
+        self._tree.start_ticker()
+        assert process.stdout is not None
+        inbox = self._inbox
+        self._tasks = [
+            asyncio.create_task(self._read(process.stdout)),
+            asyncio.create_task(self._watch(process, inbox)),
+        ]
+        if handle.stderr_task is not None:
+            self._stderr = handle.stderr_task
+        elif process.stderr is not None:
+            self._stderr = asyncio.create_task(stderr_tail(process.stderr))
+        logger.info(
+            "%s adopted warm %s ACP process (pid=%s, session=%s)",
+            self._label,
+            self.runtime_label,
+            process.pid,
+            handle.session_id,
+        )
 
     # --- Process & JSON-RPC transport ---
 
@@ -1017,6 +1115,17 @@ class AcpResidentSession:
         if self._process is None or self._process.returncode is not None or not self._active:
             if self._process is None or self._process.returncode is not None:
                 await self._end_process()
+                if self._can_use_warm_pool():
+                    if self._turn_cancel is not None and self._turn_cancel.requested:
+                        raise ConnectionError("the user stopped the turn")
+                    pool = self._effective_warm_pool()
+                    assert pool is not None
+                    handle = await pool.acquire(spec, env=self._env, cwd=self._cwd)
+                    if handle is not None:
+                        await self._adopt_warm_handle(handle)
+                        if self._turn_cancel is not None and self._turn_cancel.requested:
+                            raise ConnectionError("the user stopped the turn")
+                        return
                 await self._spawn()
                 if self._turn_cancel is not None and self._turn_cancel.requested:
                     raise ConnectionError("the user stopped the turn")
@@ -1253,6 +1362,10 @@ class AcpResidentSession:
                 await self._end_process()
                 return ResidentTurn(None, 1, session_started=False)
             if isinstance(exc, _SetupFatalError):
+                if exc.extra.get("login_required"):
+                    pool = self._effective_warm_pool()
+                    if pool is not None:
+                        await pool.invalidate()
                 code = await self._lost()
                 default_error = _error_message(exc.response, exc.method, self._spec.runtime_name)
                 result = self._setup_error_event(default_error, exc.extra)
@@ -1293,6 +1406,7 @@ class AcpResidentSession:
         assert self._session is not None and self._spec is not None
         spec = self._spec
         session, new = self._session, self._new_session
+        warm_adopted, self._warm_adopted = self._warm_adopted, False
         while not self._inbox.empty():
             self._inbox.get_nowait()
         turn = AcpResidentTurn(
@@ -1379,6 +1493,9 @@ class AcpResidentSession:
                             await asyncio.to_thread(spec.on_new_session, session)
                         await on_event(turn.init(cwd=effective_cwd))
                         sent_init = True
+                    if not user_stopped and not cancel.requested:
+                        await on_event(turn.turn_stage("prompt_dispatched", warm_standby=warm_adopted))
+                        warm_adopted = False
                     while not user_stopped:
                         message = await self._inbox.get()
                         if message is None:
@@ -1527,6 +1644,10 @@ class AcpResidentSession:
             elapsed = int((time.monotonic() - started) * 1000)
             denials, self._denials = self._denials, []
             extra_error = self._classify_error(response, "session/prompt") if "error" in response else None
+            if extra_error and extra_error.get("login_required"):
+                pool = self._effective_warm_pool()
+                if pool is not None:
+                    await pool.invalidate()
             stop_reason = (
                 "cancelled"
                 if answered

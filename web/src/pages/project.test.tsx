@@ -130,4 +130,42 @@ describe("project overview task preview", () => {
     vi.unstubAllGlobals();
     window.localStorage.removeItem(LOCALE_STORAGE_KEY);
   });
+
+  it("mounts collapsible Workspace Files section lazily and loads project files when expanded", async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh");
+    vi.mocked(fetchTasks).mockResolvedValue({ tasks: [], next_before: null, counts: {}, hidden_scheduled: 0 });
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith("/api/v1/projects/files_list")) {
+        return Response.json({
+          status: "ok",
+          result: {
+            project_id: "demo",
+            kind: "ok",
+            truncated: false,
+            reason: null,
+            entries: [{ path: "README.md", kind: "file", size: 12 }],
+          },
+        });
+      }
+      return Response.json({ status: "ok", result: {} });
+    }));
+
+    await act(async () => root.render(<ProjectPage sub="demo" onNavigate={() => {}} />));
+    const toggle = container.querySelector<HTMLButtonElement>("[data-project-files-toggle]");
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+    expect(urls.some((u) => u.includes("/projects/files_list"))).toBe(false);
+
+    await act(async () => { toggle!.click(); });
+    await act(async () => { await Promise.resolve(); });
+    expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+    expect(urls.some((u) => u.includes("/projects/files_list"))).toBe(true);
+    expect(container.textContent).toContain("README.md");
+
+    vi.unstubAllGlobals();
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+  });
 });
