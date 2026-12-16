@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,6 +33,15 @@ PROVIDER_LABELS: dict[str, str] = {
     "pi": "Pi",
     "grok": "Grok",
 }
+PROVIDER_CLI_BINARIES: dict[str, str] = {
+    "claude-code": "claude",
+    "codex": "codex",
+    "agy": "agy",
+    "pi": "pi",
+    "grok": "grok",
+}
+MAX_CLI_HANDOFF_TURNS = 40
+MAX_CLI_HANDOFF_TURN_CHARS = 3_000
 
 HEAD_READ_BYTES = 64 * 1024
 TAIL_READ_BYTES = 64 * 1024
@@ -98,6 +108,7 @@ class ParsedSession:
     messages: list[ParsedMessage]
     handoff_brief: str
     last_activity_at: str
+    total_turns: int = 0
 
 
 def validate_provider(provider: str) -> str:
@@ -719,6 +730,7 @@ def parse_session_for_import(
     *,
     home_dir: Path | None = None,
     max_messages: int = MAX_IMPORT_MESSAGES,
+    include_all: bool = False,
 ) -> ParsedSession:
     """Resolve and stream-parse a local CLI session into normalized turns and a resume brief."""
     home = (home_dir or Path.home()).resolve()
@@ -775,7 +787,7 @@ def parse_session_for_import(
         raise SessionImportError("selected session contains no importable conversation messages")
 
     capped = max(1, min(int(max_messages), MAX_IMPORT_MESSAGES))
-    kept = raw_messages[-capped:]
+    kept = list(raw_messages) if include_all else raw_messages[-capped:]
     first_user = next((m.content for m in kept if m.role == "user"), "")
     title = _collapse_whitespace(explicit_title or first_user or f"{PROVIDER_LABELS[prov]} {ext_id[:8]}", max_len=80)
     cwd_exists = bool(cwd and os.path.isdir(cwd))
@@ -786,7 +798,7 @@ def parse_session_for_import(
         cwd=cwd,
         cwd_exists=cwd_exists,
         git_branch=git_branch,
-        messages=kept,
+        messages=kept[-MAX_IMPORT_MESSAGES:],
         total_turns=len(raw_messages),
     )
     return ParsedSession(
@@ -799,4 +811,161 @@ def parse_session_for_import(
         messages=kept,
         handoff_brief=handoff,
         last_activity_at=latest_dt.isoformat(),
+        total_turns=len(raw_messages),
+    )
+
+
+def native_resume_command(provider: str, external_id: str | None = None) -> str:
+    """Return the native CLI resume command for ``provider`` (and optional ``external_id``)."""
+    prov = validate_provider(provider)
+    if prov == "grok":
+        return "grok --continue"
+    if prov == "pi":
+        return "pi --continue"
+    if not external_id:
+        return PROVIDER_CLI_BINARIES[prov]
+    ext = validate_external_id(external_id)
+    quoted = shlex.quote(ext)
+    if prov == "claude-code":
+        return f"claude --resume {quoted}"
+    if prov == "codex":
+        return f"codex resume {quoted}"
+    if prov == "agy":
+        return f"agy --conversation={quoted}"
+    return PROVIDER_CLI_BINARIES[prov]
+
+
+def build_cli_handoff_command(
+    provider: str,
+    *,
+    cwd: str,
+    external_id: str | None = None,
+) -> tuple[str, bool]:
+    """Build the shell command to resume or launch ``provider`` inside ``cwd``."""
+    prov = validate_provider(provider)
+    is_native_resume = bool(external_id)
+    cli_cmd = native_resume_command(prov, external_id) if is_native_resume else PROVIDER_CLI_BINARIES[prov]
+    clean_cwd = (cwd or "").strip()
+    if clean_cwd:
+        return f"cd {shlex.quote(clean_cwd)} && {cli_cmd}", is_native_resume
+    return cli_cmd, is_native_resume
+
+
+def inspect_session_link_upstream(
+    provider: str,
+    external_id: str,
+    *,
+    fallback_cwd: str = "",
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Inspect a linked local CLI transcript off the event loop for upstream update counts."""
+    prov = validate_provider(provider)
+    ext_id = validate_external_id(external_id)
+    resume_cmd = native_resume_command(prov, ext_id)
+    try:
+        parsed = parse_session_for_import(prov, ext_id, home_dir=home_dir, include_all=True)
+        cwd = parsed.cwd or fallback_cwd
+        cwd_exists = bool(cwd and os.path.isdir(cwd))
+        return {
+            "provider": prov,
+            "provider_label": PROVIDER_LABELS[prov],
+            "external_id": ext_id,
+            "cwd": cwd,
+            "cwd_exists": cwd_exists,
+            "upstream_total_count": parsed.total_turns,
+            "resume_command": resume_cmd,
+        }
+    except (SessionImportError, OSError):
+        cwd = fallback_cwd
+        cwd_exists = bool(cwd and os.path.isdir(cwd))
+        return {
+            "provider": prov,
+            "provider_label": PROVIDER_LABELS[prov],
+            "external_id": ext_id,
+            "cwd": cwd,
+            "cwd_exists": cwd_exists,
+            "upstream_total_count": 0,
+            "resume_command": resume_cmd,
+        }
+
+
+def sanitize_session_id_for_filename(session_id: str) -> str:
+    """Return a path-safe filename stem for a Looper session ID."""
+    raw = (session_id or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).lstrip("._-")
+    cleaned = cleaned[:96]
+    if not cleaned or cleaned in (".", ".."):
+        raise SessionImportError("invalid session_id for handoff filename")
+    return cleaned
+
+
+def build_cli_handoff_markdown(
+    *,
+    session_id: str,
+    title: str | None,
+    provider: str,
+    cwd: str,
+    cwd_exists: bool,
+    messages: Sequence[Mapping[str, Any]],
+    external_id: str | None = None,
+) -> str:
+    """Render a self-contained UTF-8 Markdown handoff brief for continuing a Looper session in a local CLI."""
+    prov = validate_provider(provider)
+    label = PROVIDER_LABELS.get(prov, prov)
+    recent = list(messages[-MAX_CLI_HANDOFF_TURNS:])
+    generated_at = datetime.now(timezone.utc).isoformat()
+    cwd_status = "exists on disk" if cwd_exists else "directory not found on disk"
+
+    lines = [
+        "# Looper Session Handoff",
+        "",
+        f"- Looper Session ID: `{session_id}`",
+    ]
+    if title:
+        lines.append(f"- Session Title: {title}")
+    lines.append(f"- Target CLI: {label} (`{prov}`)")
+    if external_id:
+        lines.append(f"- Linked Upstream CLI Session: `{external_id}`")
+    lines.append(f"- Working Directory: `{cwd}` ({cwd_status})")
+    lines.append(f"- Included Turns: {len(recent)}")
+    lines.append(f"- Generated At: `{generated_at}`")
+    lines.append("")
+    lines.append("## Continuation Instructions")
+    lines.append(
+        "Review the recent conversation turns below, inspect the current workspace state, "
+        "and continue assisting from the latest user request without repeating completed steps."
+    )
+    lines.append("")
+    lines.append("## Recent Conversation Turns")
+    lines.append("")
+
+    if not recent:
+        lines.append("_No prior messages were recorded in this Looper session yet._")
+    else:
+        for idx, msg in enumerate(recent, start=1):
+            role = str(msg.get("role") or "user").strip().lower()
+            speaker = "User" if role == "user" else "Assistant"
+            body = str(msg.get("content") or "").strip()
+            if len(body) > MAX_CLI_HANDOFF_TURN_CHARS:
+                body = body[: MAX_CLI_HANDOFF_TURN_CHARS - 16].rstrip() + "\n…(truncated)"
+            created = msg.get("created_at")
+            ts_suffix = f" ({created.isoformat() if isinstance(created, datetime) else created})" if created else ""
+            lines.append(f"### Turn {idx} · {speaker}{ts_suffix}")
+            lines.append("")
+            lines.append(body or "_(empty)_")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_cli_handoff_prompt(handoff_path: str, *, cwd: str, is_native_resume: bool) -> str:
+    """Return a concise ready-to-paste prompt pointing the local CLI at ``handoff_path``."""
+    if is_native_resume:
+        return (
+            f"Read the updated Looper handoff brief at {handoff_path} to catch up on messages "
+            f"sent inside Looper, then continue working in {cwd}."
+        )
+    return (
+        f"Read the Looper session handoff brief at {handoff_path} first, verify the workspace "
+        f"in {cwd}, and continue from the latest request."
     )
