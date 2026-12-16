@@ -1120,3 +1120,136 @@ def test_pool_quota_codex_wham_and_grok_billing_polling(tmp_path: Path, monkeypa
         assert any(aid == "acct_111111111111" and st == "signed_out" for aid, st, _ in marked_statuses)
 
     asyncio.run(scenario())
+
+
+def test_nested_session_roots_resolve_top_level_account_pool_vault(tmp_path: Path):
+    """Non-main Manager, Task Manager, and Explorer nested session roots must resolve ``.local/accounts``
+    at the top-level ``runtime_root`` across Agy, Codex, and Grok runtimes."""
+    from looper.agents import account_pool
+    from looper.agents.runtimes import agy, codex, grok
+
+    runtime_root = tmp_path / "runtime"
+    manager_session_root = runtime_root / ".local" / "manager-sessions" / "e758b84f6c37"
+    explorer_session_root = runtime_root / ".local" / "explorer-homes" / "exp-001"
+    task_manager_root = runtime_root / "task-managers" / "task-abc123"
+
+    # 1. Vault root normalization for every nested session layout and top-level root.
+    assert account_pool.normalize_vault_root(runtime_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(runtime_root / ".local") == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(manager_session_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(manager_session_root / ".local") == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(explorer_session_root) == runtime_root.absolute()
+    assert account_pool.normalize_vault_root(task_manager_root) == runtime_root.absolute()
+
+    expected_vault = runtime_root.absolute() / ".local" / "accounts" / "agy" / "acct_5cb150394bf1"
+    for nested in (manager_session_root, explorer_session_root, task_manager_root):
+        assert account_pool.resolve_account_dir(nested, "agy/acct_5cb150394bf1") == expected_vault
+        staged = account_pool.resolve_staging_dir(nested, "claude-code", "acct_5cb150394bf1", "stage1")
+        assert staged == runtime_root.absolute() / ".local" / "claude-code" / "pool-staging" / "acct_5cb150394bf1" / "stage1"
+
+    # 2. Seed pooled unified Agy credential at top-level runtime_root/.local/accounts/agy/<id>.
+    agy_vault = runtime_root / ".local" / "accounts" / "agy" / "acct_5cb150394bf1"
+    agy_vault.mkdir(parents=True)
+    initial_token = json.dumps({
+        "access_token": "ya29.initial-token",
+        "refresh_token": "1//refresh-stable",
+        "expiry": "2026-12-16T04:00:00Z",
+        "token_type": "Bearer",
+    })
+    (agy_vault / account_pool.AGY_UNIFIED_TOKEN_FILE).write_text(initial_token, encoding="utf-8")
+
+    # Agy resident command with prompt_file under nested manager-sessions and task-managers roots.
+    expected_access_token = "ya29.initial-token"
+    for session_root, label in (
+        (manager_session_root, "manager.group.e758b84f6c37"),
+        (task_manager_root, "task-manager-task-abc123"),
+    ):
+        prompt_file = session_root / ".local" / "prompts" / "deadbeef.md"
+        prompt_file.parent.mkdir(parents=True, exist_ok=True)
+        prompt_file.write_text("# system prompt\n", encoding="utf-8")
+
+        spec = agy.parse_resident_command(
+            [
+                "agy",
+                "acp",
+                "--prompt-file",
+                str(prompt_file),
+                "--pool-relpath",
+                "agy/acct_5cb150394bf1",
+                "--pool-slot",
+                "unified",
+            ],
+            label=label,
+        )
+        home = spec.prepare()
+        staged_token = home / "antigravity-cli" / account_pool.AGY_UNIFIED_TOKEN_FILE
+        assert staged_token.is_file() and not staged_token.is_symlink()
+        assert json.loads(staged_token.read_text(encoding="utf-8"))["access_token"] == expected_access_token
+        assert (home / "antigravity-cli" / account_pool.AGY_UNIFIED_SESSION_FILE).is_file()
+        # Session home stays isolated inside the nested session root.
+        assert session_root.absolute() in home.parents
+
+        # Simulate Agy refreshing the OAuth access token inside the nested session dir and verify CAS write-back.
+        next_access_token = f"ya29.refreshed-{label}"
+        refreshed_token = json.dumps({
+            "access_token": next_access_token,
+            "refresh_token": "1//refresh-stable",
+            "expiry": "2026-12-16T05:00:00Z" if "group" in label else "2026-12-16T06:00:00Z",
+            "token_type": "Bearer",
+        })
+        staged_token.write_text(refreshed_token, encoding="utf-8")
+        spec.on_success_hook()
+        vault_after = json.loads((agy_vault / account_pool.AGY_UNIFIED_TOKEN_FILE).read_text(encoding="utf-8"))
+        assert vault_after["access_token"] == next_access_token
+        expected_access_token = next_access_token
+
+    # Per-run write_gemini_dir also works under nested Explorer root.
+    agy_selection = account_pool.PoolAccountSelection(
+        account_id="acct_5cb150394bf1",
+        provider_id="prov-agy-login",
+        runtime_type="agy",
+        label="user@example.com",
+        auth_slot="unified",
+        storage_relpath="agy/acct_5cb150394bf1",
+    )
+    run_home = agy.write_gemini_dir(explorer_session_root / ".local", pool_account=agy_selection)
+    assert (run_home / "antigravity-cli" / account_pool.AGY_UNIFIED_TOKEN_FILE).is_file()
+
+    # 3. Codex pooled home staging under nested manager-sessions root.
+    codex_vault = runtime_root / ".local" / "accounts" / "codex" / "acct_dfc9ebf43cb8"
+    codex_vault.mkdir(parents=True)
+    codex_auth = json.dumps({"tokens": {"access_token": "codex-tok", "refresh_token": "codex-ref"}})
+    (codex_vault / account_pool.CODEX_CREDENTIALS_FILE).write_text(codex_auth, encoding="utf-8")
+    codex_selection = account_pool.PoolAccountSelection(
+        account_id="acct_dfc9ebf43cb8",
+        provider_id="prov-codex-login",
+        runtime_type="codex",
+        label="codex@example.com",
+        auth_slot="default",
+        storage_relpath="codex/acct_dfc9ebf43cb8",
+    )
+    nested_local = manager_session_root / ".local"
+    codex_login_path = codex_selection.account_dir(nested_local.parent) / codex.CODEX.login.LOGIN_FILE
+    assert codex_login_path == codex_vault.absolute() / "auth.json"
+    codex_home = codex.write_home(nested_local, "model = 'gpt-5'\n", "agents", login=codex_login_path)
+    assert "pool-runs" in codex_home.parts
+    assert (codex_home / "auth.json").is_file() and not (codex_home / "auth.json").is_symlink()
+    assert json.loads((codex_home / "auth.json").read_text(encoding="utf-8"))["tokens"]["access_token"] == "codex-tok"
+
+    # 4. Grok pooled home staging under nested manager-sessions root.
+    grok_vault = runtime_root / ".local" / "accounts" / "grok" / "acct_999988887777"
+    grok_vault.mkdir(parents=True)
+    grok_auth = json.dumps({"auth": {"access_token": "grok-tok", "refresh_token": "grok-ref"}})
+    (grok_vault / account_pool.GROK_CREDENTIALS_FILE).write_text(grok_auth, encoding="utf-8")
+    grok_selection = account_pool.PoolAccountSelection(
+        account_id="acct_999988887777",
+        provider_id="prov-grok-login",
+        runtime_type="grok",
+        label="grok@example.com",
+        auth_slot="default",
+        storage_relpath="grok/acct_999988887777",
+    )
+    grok_home = grok.write_pool_home(nested_local, "model = 'grok-4'\n", "rules", pool_account=grok_selection)
+    assert "pool-runs" in grok_home.parts
+    assert (grok_home / "auth.json").is_file() and not (grok_home / "auth.json").is_symlink()
+    assert json.loads((grok_home / "auth.json").read_text(encoding="utf-8"))["auth"]["access_token"] == "grok-tok"
