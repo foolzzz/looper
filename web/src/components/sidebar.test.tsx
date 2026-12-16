@@ -65,11 +65,36 @@ afterEach(() => {
 describe("Sidebar global navigation", () => {
   it("slims primary nav to Work 工作台 only while keeping Settings, theme switcher, and version", async () => {
     await render();
-    const labels = [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
+    const labels = [...host.querySelectorAll("nav")[0].querySelectorAll("button")].map((b) =>
+      (b.textContent ?? "").replace(/\d+\+?$/, "").trim(),
+    );
     expect(labels).toEqual(["Work 工作台"]);
     expect(host.querySelector('section[aria-label="Projects"]')).toBeNull();
     act(() => (host.querySelectorAll("nav")[0].querySelector("button") as HTMLButtonElement).click());
     expect(onNavigate).toHaveBeenCalledWith("work");
+  });
+
+  it("shows waiting gates badge on Work 工作台 with singular/plural labels and 99+ cap", async () => {
+    await render();
+    expect(host.querySelector('[aria-label="2 gates waiting for you"]')?.textContent).toBe("2");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(1));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label="1 gate waiting for you"]')?.textContent).toBe("1");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(150));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label="150 gates waiting for you"]')?.textContent).toBe("99+");
+
+    vi.mocked(fetchGates).mockResolvedValue(gates(0));
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(host.querySelector('[aria-label*="waiting for you"]')).toBeNull();
   });
 
   it.each(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"] as const)(
@@ -159,6 +184,7 @@ describe("Sidebar 48px icon rail, Work default, and drag resize", () => {
     expect(navButtons[0].getAttribute("title")).toBe("Work 工作台");
     expect(navButtons[0].getAttribute("aria-label")).toBe("Work 工作台");
     expect(navButtons[0].querySelector("span")?.className).toContain("lg:hidden");
+    expect(navButtons[0].querySelector('[aria-label="2 gates waiting for you"]')?.className).toContain("lg:absolute");
 
     const settingsButton = host.querySelector<HTMLButtonElement>('nav[aria-label="Settings"] > button')!;
     expect(settingsButton.getAttribute("title")).toBe("Settings");
