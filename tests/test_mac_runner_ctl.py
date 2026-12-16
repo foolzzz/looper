@@ -367,6 +367,7 @@ def test_run_wrapped_creates_0700_dirs_and_execves_scrubbed_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(Path.cwd())
     install_dir = tmp_path / "install"
     cache_dir = tmp_path / "cache"
     install_dir.mkdir()
