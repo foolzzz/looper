@@ -21,7 +21,7 @@ from .. import (task_manager_alerts, task_manager_runtime, task_manager_denials,
                 task_manager_network, task_manager_project_instructions, task_manager_readback, task_manager_refs,
                 task_manager_safety, task_manager_sandbox, task_manager_settings, task_manager_tmpdir)
 from .. import git_confinement, git_jail, task_workspaces
-from ..agent_settings import Access, AgentType, Launch
+from ..agent_settings import Access, AgentType, Launch, filter_supported_kwargs
 from .. import research
 from ..claude_cli import ClaudeRunRecorder, ResidentClaude
 from ..library import EMPTY_LIBRARY
@@ -490,6 +490,7 @@ class TaskManagerAgent:
         # The project instruction files the last direct launch could not read, and the set last reported to the user.
         self.instructions_skipped: tuple[task_manager_project_instructions.Skipped, ...] = ()
         self.instructions_notified: frozenset[tuple[str, str]] = frozenset()
+        self._sticky_pool_account_id: str | None = None
 
     def _cli_environment(self, launch: Launch) -> dict[str, str]:
         """The CLI's environment, with the running direct launch's temporary directory once it has one."""
@@ -573,7 +574,21 @@ class TaskManagerAgent:
         task = await tasks.get_task(self.task_id)
         if task is None:
             raise Refused(RefuseReason.WORKSPACE, "The task no longer exists.")
-        settings = await task_manager_settings.load_task_manager_settings(task)
+        if not self.session_id:
+            self._sticky_pool_account_id = None
+        loader = task_manager_settings.load_task_manager_settings
+        settings = await loader(
+            task,
+            **filter_supported_kwargs(
+                loader,
+                {
+                    "new_session": not bool(self.session_id),
+                    "sticky_account_id": self._sticky_pool_account_id if self.session_id else None,
+                },
+            ),
+        )
+        if settings.pool_account is not None:
+            self._sticky_pool_account_id = settings.pool_account.account_id
         found = task_manager_runtime.problem(settings.profile.runtime.type)
         if found is task_manager_runtime.Problem.UNSUPPORTED:
             raise Refused(RefuseReason.RUNTIME_UNSUPPORTED,

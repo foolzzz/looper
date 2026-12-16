@@ -58,6 +58,7 @@ a Worker or Reviewer run, or a first read, uses the built-in defaults.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -89,6 +90,27 @@ if TYPE_CHECKING:
     from .runtimes.pricing import PriceSnapshot
 
 logger = logging.getLogger(__name__)
+
+
+def filter_supported_kwargs(fn: Any, optional_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return non-default ``optional_kwargs`` accepted by ``fn`` (supports legacy monkeypatched test stubs and strict mocks)."""
+    active = {
+        k: v
+        for k, v in optional_kwargs.items()
+        if not (k == "new_session" and v is True)
+        and not (k == "sticky_account_id" and v is None)
+        and not (k == "session_key" and v is None)
+        and not (k == "background" and v is False)
+    }
+    if not active:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return active
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return active
+    return {k: v for k, v in active.items() if k in params}
 
 
 # The built-in harness has three parts. Its boundaries are kept apart (``HARNESS_BOUNDARIES``): every run of a role a
@@ -808,6 +830,7 @@ async def load_agent_settings(
     *, profile_id: str | None = None, profile_source: Layer | None = None, wait: bool = True,
     schedule_id: str | None = None, static: bool = False, operator_thread: str | None = None,
     use_id: str | None = None, session_key: str | None = None,
+    new_session: bool = True, sticky_account_id: str | None = None,
 ) -> AgentSettings:
     """``role``'s settings in ``project_id`` (or outside any project) and, with ``task_id``, the profile that task
     and its Planner chose for it (with ``step_id``, the Planner's choice for that step too; with ``task_role``, a
@@ -912,8 +935,17 @@ async def load_agent_settings(
         return replace(settings, profile_error=problem)
     if static:
         return replace(settings, profile_error=profile_problem(settings.profile, AgentType(role)))
-    if session_key is not None:
-        return await _check_profile_settings(settings, AgentType(role), wait=wait, session_key=session_key)
+    extra = filter_supported_kwargs(
+        _check_profile_settings,
+        {
+            "session_key": session_key,
+            "new_session": new_session,
+            "sticky_account_id": sticky_account_id,
+            "background": schedule_id is not None,
+        },
+    )
+    if extra:
+        return await _check_profile_settings(settings, AgentType(role), wait=wait, **extra)
     return await _check_profile_settings(settings, AgentType(role), wait=wait)
 
 
@@ -990,6 +1022,9 @@ async def _check_profile_settings(
     *,
     wait: bool = True,
     session_key: str | None = None,
+    new_session: bool = True,
+    sticky_account_id: str | None = None,
+    background: bool = False,
 ) -> AgentSettings:
     problem = profile_problem(settings.profile, role)
     if problem is None and settings.profile.provider.auth is AuthKind.API_KEY:
@@ -1006,13 +1041,33 @@ async def _check_profile_settings(
                     provider.id,
                     runtime_type,
                     settings.profile.model,
+                    touch=wait,
                     session_key=session_key,
                     profile_id=settings.profile.id,
+                    new_session=new_session,
+                    sticky_account_id=sticky_account_id,
                 )
                 if selected is not None:
                     settings = replace(settings, pool_account=selected)
+                else:
+                    exhausted = await account_pool.pool_exhausted_problem(
+                        provider.id,
+                        runtime_type,
+                        settings.profile.model,
+                        new_session=new_session,
+                    )
+                    problem = f"Agent Profile {settings.profile.name!r} cannot run: {exhausted}"
         else:
             problem = await _login_problem(settings.profile, wait=wait)
+            if problem is None and new_session and settings.profile.provider.auth is AuthKind.OAUTH:
+                high_util = await account_pool.unpooled_new_session_problem(
+                    provider.id,
+                    runtime_type,
+                    settings.profile.model,
+                    background=background,
+                )
+                if high_util is not None:
+                    problem = f"Agent Profile {settings.profile.name!r} cannot run: {high_util}"
     if (problem is None and isinstance(settings.profile, ResolvedAgentProfile)
             and _profile_cost_source(settings.profile) is CostSource.PROVIDER_PRICE):
         from ..db import profile_registry

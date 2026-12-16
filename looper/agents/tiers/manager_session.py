@@ -138,8 +138,9 @@ class ManagerSession:
     last_activity: float
     turn_ended_at: float | None = None  # this session's own worker/loop end, for main's idle-check clock
     budget: BudgetTurn | None = None  # enabled turn only; retained through reply and session maintenance
-    # Per-session pooled account failover override and deferred zero-kill hot-switch marker.
+    # Per-session pooled account failover override, sticky active account, and deferred zero-kill hot-switch marker.
     pool_account_override: Any = None
+    sticky_pool_account_id: str | None = None
     account_rotation_pending: bool = False
 
     def __post_init__(self) -> None:
@@ -153,6 +154,8 @@ class ManagerSession:
         if old is not None and value != old:
             object.__setattr__(self, "background_generation", self.__dict__.get("background_generation", 0) + 1)
             object.__setattr__(self, "side_run_notes", [])
+            if value is None:
+                object.__setattr__(self, "sticky_pool_account_id", None)
             _session_replaced(self.key)
 
 

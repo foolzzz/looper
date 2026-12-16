@@ -68,7 +68,10 @@ MAX_CREDENTIAL_BYTES = 64 * 1024
 MAX_INSTALLATION_ID_BYTES = 4096
 MAX_POOL_HOPS = 3
 FRESH_WINDOW_MAX_AGE = timedelta(minutes=20)
+MAX_WINDOW_CYCLE_AGE = timedelta(days=8)
+NEW_SESSION_MAX_UTILIZATION = 0.97
 BACKOFF_MINUTES = (5, 10, 20, 40, 60)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 _GEMINI_MODEL_RE = re.compile(r"^(?:google/)?(?:gemini|gemma)-|^tab_", re.IGNORECASE)
 _THIRD_PARTY_MODEL_RE = re.compile(r"^(?:anthropic/|openai/)?(?:claude-|gpt-|o[134](?:-|$))", re.IGNORECASE)
@@ -1224,6 +1227,7 @@ def stage_codex_family_home(
             return staging_dir
         raise AccountPoolError(f"pooled {runtime_type} credential file is missing")
     _atomic_write_private(dst, cred_bytes)
+    _atomic_write_private(staging_dir / ".looper-pooled-account", b"pooled\n")
     return staging_dir
 
 
@@ -1971,6 +1975,7 @@ async def _run_oauth_login_job(
 ) -> None:
     tmp: Path | None = None
     proc: asyncio.subprocess.Process | None = None
+    terminal_state = "failed"
     try:
         tmp, cmd, env, host_install = await asyncio.to_thread(
             _prepare_isolated_oauth_dir, job.runtime_type, executable, mode=job.mode
@@ -1987,12 +1992,12 @@ async def _run_oauth_login_job(
                 cwd=str(tmp),
             )
         except FileNotFoundError:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"CLI executable for {job.runtime_type!r} was not found"
             job.message = "未找到对应的 CLI 可执行文件"
             return
         except OSError as exc:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"failed to start {job.runtime_type} login process: {exc.strerror or type(exc).__name__}"
             job.message = "启动登录进程失败"
             return
@@ -2044,13 +2049,13 @@ async def _run_oauth_login_job(
                 except TimeoutError:
                     proc.kill()
                     await proc.wait()
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"{job.runtime_type} login timed out after {int(timeout_seconds)}s"
             job.message = "OAuth 登录超时，请重试"
             return
 
         if returncode != 0:
-            job.state = "failed"
+            terminal_state = "failed"
             job.error = f"`{job.runtime_type}` login exited with status {returncode}"
             job.message = "隔离登录未成功完成"
             return
@@ -2070,22 +2075,22 @@ async def _run_oauth_login_job(
                 _write_agy_install_file, job.runtime_root, row["storage_relpath"], install_bytes
             )
         job.account_id = row["account_id"]
-        job.state = "completed"
+        terminal_state = "completed"
         job.error = None
         job.message = f"已成功导入账号「{row['label']}」"
         _schedule_post_import_poll(row["account_id"], job.runtime_root)
     except asyncio.CancelledError:
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = "oauth login job cancelled"
         job.message = "登录任务已取消"
         raise
     except AccountPoolError as exc:
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = str(exc)
         job.message = "导入凭证失败"
     except Exception as exc:
         logger.debug("background oauth login failed for %s", job.provider_id, exc_info=True)
-        job.state = "failed"
+        terminal_state = "failed"
         job.error = f"isolated oauth login failed ({type(exc).__name__})"
         job.message = "隔离登录过程中发生错误"
     finally:
@@ -2103,6 +2108,7 @@ async def _run_oauth_login_job(
         if tmp is not None:
             await asyncio.to_thread(_cleanup_isolated_dir, tmp)
             job.temp_dir = None
+        job.state = terminal_state
 
 
 async def start_oauth_login(
@@ -2237,25 +2243,88 @@ def _is_cooling_down(
     return False
 
 
-def _window_vetoes_group(
-    windows: list[dict[str, Any]], account_id: str, quota_group: str, now: datetime
+def _window_is_active_for_group(
+    row: Mapping[str, Any],
+    account_id: str | None,
+    quota_group: str,
+    now: datetime,
 ) -> bool:
+    """Return True if a stored quota window row applies to ``(account_id, quota_group)`` at ``now``.
+
+    Windows with a known future ``resets_at`` stay valid for the duration of their reset cycle
+    (bounded by ``MAX_WINDOW_CYCLE_AGE``) rather than expiring after ``FRESH_WINDOW_MAX_AGE``.
+    """
+    if account_id is not None and row.get("account_id") != account_id:
+        return False
+    group = row.get("quota_group") or "all"
+    if group != "all" and quota_group != "all" and group != quota_group:
+        return False
+    observed_at = row.get("observed_at")
+    resets_at = row.get("resets_at")
+    if resets_at is not None:
+        if resets_at <= now:
+            return False
+        if observed_at is not None and (now - observed_at) > MAX_WINDOW_CYCLE_AGE:
+            return False
+        return True
+    return observed_at is not None and (now - observed_at) <= FRESH_WINDOW_MAX_AGE
+
+
+def _account_group_utilization_summary(
+    windows: Sequence[Mapping[str, Any]],
+    account_id: str,
+    quota_group: str,
+    now: datetime,
+) -> tuple[float, bool, str | None, datetime | None]:
+    """Summarize active matching quota windows as ``(max_util, has_rejected, top_window, earliest_reset)``."""
+    max_util = 0.0
+    has_rejected = False
+    top_window: str | None = None
+    offending_resets: list[datetime] = []
     for row in windows:
-        if row["account_id"] != account_id:
+        if not _window_is_active_for_group(row, account_id, quota_group, now):
             continue
-        observed_at = row.get("observed_at")
-        if observed_at is None or (now - observed_at) > FRESH_WINDOW_MAX_AGE:
-            continue
-        group = row.get("quota_group") or "all"
-        if group != "all" and quota_group != "all" and group != quota_group:
-            continue
-        resets_at = row.get("resets_at")
-        if resets_at is not None and resets_at <= now:
-            continue
-        utilization = row.get("utilization")
-        if row.get("status") == "rejected" or (utilization is not None and float(utilization) >= 1.0):
-            return True
-    return False
+        raw_util = row.get("utilization")
+        util = float(raw_util) if raw_util is not None else 0.0
+        rejected = row.get("status") == "rejected"
+        if rejected:
+            has_rejected = True
+        if top_window is None or util > max_util or (rejected and util >= max_util):
+            max_util = max(max_util, util)
+            top_window = str(row.get("window_name") or "") or top_window
+        else:
+            max_util = max(max_util, util)
+        if (rejected or util > NEW_SESSION_MAX_UTILIZATION) and row.get("resets_at") is not None:
+            offending_resets.append(row["resets_at"])
+    earliest_reset = min(offending_resets) if offending_resets else None
+    return max_util, has_rejected, top_window, earliest_reset
+
+
+def _window_veto_reason(
+    windows: Sequence[Mapping[str, Any]],
+    account_id: str,
+    quota_group: str,
+    now: datetime,
+    *,
+    new_session: bool = True,
+) -> str | None:
+    max_util, has_rejected, _, _ = _account_group_utilization_summary(windows, account_id, quota_group, now)
+    if has_rejected or max_util >= 1.0:
+        return "quota_exhausted"
+    if new_session and max_util > NEW_SESSION_MAX_UTILIZATION:
+        return "high_utilization"
+    return None
+
+
+def _window_vetoes_group(
+    windows: Sequence[Mapping[str, Any]],
+    account_id: str,
+    quota_group: str,
+    now: datetime,
+    *,
+    new_session: bool = True,
+) -> bool:
+    return _window_veto_reason(windows, account_id, quota_group, now, new_session=new_session) is not None
 
 
 async def has_pooled_accounts(provider_id: str) -> bool:
@@ -2281,6 +2350,167 @@ async def pool_launch_problem(provider_id: str) -> str | None:
     )
 
 
+def _infer_window_quota_group(window_name: str | None) -> str:
+    lower = (window_name or "").strip().lower()
+    if "gemini" in lower:
+        return "gemini"
+    if "claude" in lower or "gpt" in lower or "3p" in lower:
+        return "3p"
+    return "all"
+
+
+async def pool_exhausted_problem(
+    provider_id: str,
+    runtime_type: str,
+    model: str | None = None,
+    *,
+    new_session: bool = True,
+    now: datetime | None = None,
+) -> str:
+    """Return a clear operator-facing reason when no pooled account can launch a session."""
+    current_time = now or datetime.now(timezone.utc)
+    quota_group = quota_group_for_model(runtime_type, model)
+    try:
+        accounts = await db_pool.list_accounts(provider_id)
+        cooldowns = await db_pool.list_cooldowns(provider_id=provider_id)
+        windows = await db_pool.list_windows(provider_id=provider_id)
+    except Exception:
+        return f"no pooled login account is currently available for provider {provider_id!r}"
+
+    active = [row for row in accounts if row["status"] == "active"]
+    if not active:
+        return (
+            f"all {len(accounts)} pooled login account(s) for provider {provider_id!r} are paused or signed out; "
+            "resume or re-import an account in Settings → LLM Providers → Accounts"
+        )
+
+    high_util_details: list[str] = []
+    reset_candidates: list[datetime] = []
+    cooling_count = 0
+    for row in active:
+        acct_id = row["account_id"]
+        if _is_cooling_down(cooldowns, acct_id, quota_group, current_time):
+            cooling_count += 1
+            for cd in cooldowns:
+                if cd["account_id"] == acct_id and cd.get("cooldown_until") and cd["cooldown_until"] > current_time:
+                    group = cd.get("quota_group") or "all"
+                    if group == "all" or quota_group == "all" or group == quota_group:
+                        reset_candidates.append(cd["cooldown_until"])
+            continue
+        max_util, has_rejected, top_win, earliest = _account_group_utilization_summary(
+            windows, acct_id, quota_group, current_time
+        )
+        if has_rejected or max_util >= 1.0 or (new_session and max_util > NEW_SESSION_MAX_UTILIZATION):
+            win_label = top_win or quota_group
+            high_util_details.append(f"{row['label']} ({win_label}: {max_util:.0%} used)")
+            if earliest is not None:
+                reset_candidates.append(earliest)
+
+    reset_note = f"; earliest reset at {min(reset_candidates).isoformat()}" if reset_candidates else ""
+    if high_util_details:
+        summary = ", ".join(high_util_details[:3])
+        if new_session:
+            return (
+                f"all {len(active)} active pooled account(s) for provider {provider_id!r} exceed the "
+                f"{NEW_SESSION_MAX_UTILIZATION:.0%} new-session usage limit or are cooling down "
+                f"({summary}{reset_note}); refusing to dispatch a new session"
+            )
+        return (
+            f"all {len(active)} active pooled account(s) for provider {provider_id!r} are quota-exhausted "
+            f"or cooling down ({summary}{reset_note})"
+        )
+    if cooling_count:
+        return (
+            f"all {len(active)} active pooled account(s) for provider {provider_id!r} are cooling down"
+            f"{reset_note}"
+        )
+    return f"no pooled login account is currently available for provider {provider_id!r}"
+
+
+async def unpooled_new_session_problem(
+    provider_id: str,
+    runtime_type: str,
+    model: str | None = None,
+    *,
+    background: bool = False,
+    now: datetime | None = None,
+) -> str | None:
+    """Refuse dispatching a new session on an unpooled OAuth provider when active usage exceeds 97%.
+
+    Respects ``engine.limit_signals.enabled`` (window rows are not read when limit signals are off),
+    and preserves ``admission`` / ``cost_guard`` (``Mode.ENFORCE``) handling for hard-rejected
+    (``>= 100%`` / ``rejected``) windows and scheduled background work.
+    """
+    try:
+        from ..db.connection import PoolNotInitializedError
+        from . import limit_signals
+
+        if not await limit_signals.enabled():
+            return None
+    except PoolNotInitializedError:
+        # Pure unit tests without an initialised DB pool mock db_limits.windows directly.
+        pass
+    except Exception:
+        return None
+
+    try:
+        from . import cost_guard as cg, cost_guard_settings
+
+        cost_guard_enforcing = cg.current().config.mode is cost_guard_settings.Mode.ENFORCE
+    except Exception:
+        cost_guard_enforcing = False
+
+    if cost_guard_enforcing and background:
+        return None
+
+    current_time = now or datetime.now(timezone.utc)
+    quota_group = quota_group_for_model(runtime_type, model)
+    try:
+        from ..db import provider_limits as db_limits
+
+        rows = await db_limits.windows(provider_id)
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    try:
+        from . import admission
+
+        admission_on = admission.enabled()
+        if admission_on and admission.probing():
+            return None
+    except Exception:
+        admission_on = False
+
+    offending: list[tuple[float, str, datetime | None, bool]] = []
+    for row in rows:
+        win_name = str(row.get("window_name") or "")
+        inferred_group = _infer_window_quota_group(win_name)
+        enriched = {"quota_group": inferred_group, **row}
+        if not _window_is_active_for_group(enriched, None, quota_group, current_time):
+            continue
+        raw_util = row.get("utilization")
+        if raw_util is None:
+            continue
+        util = float(raw_util)
+        is_hard = row.get("status") == "rejected" or util >= 1.0
+        if util > NEW_SESSION_MAX_UTILIZATION:
+            offending.append((util, win_name or quota_group, row.get("resets_at"), is_hard))
+
+    if not offending:
+        return None
+    top_util, top_name, top_reset, is_hard = max(offending, key=lambda item: item[0])
+    if (admission_on or cost_guard_enforcing) and is_hard:
+        return None
+    reset_note = f", resets at {top_reset.isoformat()}" if isinstance(top_reset, datetime) else ""
+    return (
+        f"account usage is {top_util:.0%} on {top_name} "
+        f"(> {NEW_SESSION_MAX_UTILIZATION:.0%} new-session dispatch limit{reset_note}); "
+        "refusing to dispatch a new session"
+    )
+
+
 def _account_unavailability_reason(
     row: Mapping[str, Any],
     *,
@@ -2289,6 +2519,7 @@ def _account_unavailability_reason(
     windows: list[dict[str, Any]],
     quota_group: str,
     now: datetime,
+    new_session: bool = True,
 ) -> str | None:
     acct_id = row["account_id"]
     if acct_id in excluded:
@@ -2297,9 +2528,7 @@ def _account_unavailability_reason(
         return str(row["status"])
     if _is_cooling_down(cooldowns, acct_id, quota_group, now):
         return "cooling_down"
-    if _window_vetoes_group(windows, acct_id, quota_group, now):
-        return "quota_exhausted"
-    return None
+    return _window_veto_reason(windows, acct_id, quota_group, now, new_session=new_session)
 
 
 async def select_account_for_launch(
@@ -2313,16 +2542,19 @@ async def select_account_for_launch(
     preferred_account_id: str | None = None,
     session_key: str | None = None,
     profile_id: str | None = None,
+    new_session: bool = True,
+    sticky_account_id: str | None = None,
 ) -> PoolAccountSelection | None:
     """Pick the best healthy active pooled account for ``provider_id``, or ``None`` if unpooled/exhausted.
 
     Selection precedence is strictly:
     1. ``session_pin`` (``preferred_account_id`` or durable session pin for ``session_key``)
-    2. ``profile_binding`` (durable per-Agent-Profile preferred account for ``profile_id``)
-    3. ``pool`` (automatic quota-aware priority + LRU pool selection)
+    2. ``sticky_session`` (``sticky_account_id`` for continuing an already-started resident session)
+    3. ``profile_binding`` (durable per-Agent-Profile preferred account for ``profile_id``)
+    4. ``pool`` (automatic quota-headroom-aware priority + LRU pool selection)
 
-    When a pinned or profile-bound account is unavailable (paused, signed out, cooling down, or quota-exhausted),
-    selection falls through cleanly to the next tier and records ``fallback_note`` on the returned selection.
+    When ``new_session=True`` (or when failing over to a different account than ``sticky_account_id``),
+    any account whose active utilization exceeds ``NEW_SESSION_MAX_UTILIZATION`` (97%) is vetoed.
     """
     if runtime_type not in SUPPORTED_RUNTIMES:
         return None
@@ -2343,6 +2575,7 @@ async def select_account_for_launch(
     session_pin = (preferred_account_id or "").strip() or (
         get_pinned_account(session_key) if session_key else None
     )
+    sticky_clean = (sticky_account_id or "").strip() or None
     profile_binding = get_profile_account(profile_id) if profile_id else None
 
     accounts_by_id = {row["account_id"]: row for row in accounts}
@@ -2350,7 +2583,11 @@ async def select_account_for_launch(
     seen_ids: set[str] = set()
     unavailable_notes: list[str] = []
 
-    for tier_name, tier_acct_id in (("session_pin", session_pin), ("profile_binding", profile_binding)):
+    for tier_name, tier_acct_id in (
+        ("session_pin", session_pin),
+        ("sticky_session", sticky_clean),
+        ("profile_binding", profile_binding),
+    ):
         if not tier_acct_id or tier_acct_id in seen_ids:
             continue
         row = accounts_by_id.get(tier_acct_id)
@@ -2360,14 +2597,25 @@ async def select_account_for_launch(
         seen_ids.add(tier_acct_id)
         candidates.append((row, tier_name))
 
-    for row in accounts:
-        acct_id = row["account_id"]
-        if acct_id not in seen_ids:
-            seen_ids.add(acct_id)
-            candidates.append((row, "pool"))
+    pool_rows = [row for row in accounts if row["account_id"] not in seen_ids]
+    pool_rows.sort(
+        key=lambda row: (
+            int(row.get("priority", 100)),
+            round(_account_group_utilization_summary(windows, row["account_id"], quota_group, current_time)[0], 4),
+            row.get("last_used_at") or _EPOCH_UTC,
+            row.get("created_at") or _EPOCH_UTC,
+            row["account_id"],
+        )
+    )
+    for row in pool_rows:
+        seen_ids.add(row["account_id"])
+        candidates.append((row, "pool"))
 
     for row, source in candidates:
         acct_id = row["account_id"]
+        # Continuing an already-started resident session on its own sticky account may finish up to <100%;
+        # starting any new session (including failing over to a different account) enforces <= 97%.
+        candidate_new_session = True if new_session else (acct_id != sticky_clean)
         reason = _account_unavailability_reason(
             row,
             excluded=excluded,
@@ -2375,9 +2623,10 @@ async def select_account_for_launch(
             windows=windows,
             quota_group=quota_group,
             now=current_time,
+            new_session=candidate_new_session,
         )
         if reason is not None:
-            if source in ("session_pin", "profile_binding"):
+            if source in ("session_pin", "sticky_session", "profile_binding"):
                 unavailable_notes.append(f"{source}:{row['label']}({acct_id})={reason}")
             continue
         if touch:
@@ -2466,8 +2715,10 @@ async def handle_account_failure_and_next(
                         if w.get("resets_at") is not None
                         and w["resets_at"] > current_time
                         and (w.get("quota_group") in ("all", quota_group) or quota_group == "all")
-                        and w.get("observed_at") is not None
-                        and (current_time - w["observed_at"]) <= FRESH_WINDOW_MAX_AGE
+                        and (
+                            w.get("observed_at") is None
+                            or (current_time - w["observed_at"]) <= MAX_WINDOW_CYCLE_AGE
+                        )
                     ]
                     if future_resets:
                         effective_reset = min(future_resets)

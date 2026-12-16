@@ -33,6 +33,10 @@ from pathlib import Path
 from typing import Any
 
 
+POOLED_HOME_MARKER = ".looper-pooled-account"
+MAX_RECORDED_PROBLEMS_DETAIL = 3
+
+
 class LinkState(str, enum.Enum):
     """What a home's login entry is."""
 
@@ -123,6 +127,8 @@ def inspect_homes(parents: Iterable[Path], links: Mapping[str, Path], *, is_logi
         for home in sorted(parent.iterdir()) if parent.is_dir() else []:
             if home.name.startswith(".") or home.is_symlink() or not home.is_dir():
                 continue  # a home being built, or not one of Looper's
+            if os.path.lexists(home / POOLED_HOME_MARKER):
+                continue  # isolated pooled-account home intentionally holds a private copy, not a host symlink
             for name, target in links.items():
                 try:
                     state = link_state(home, name, target)
@@ -160,7 +166,10 @@ async def record_problems(key: str, problems: list[LinkProblem]) -> str:
     """Record ``problems`` under ``key`` (the login is unavailable to runs from now on); their text."""
     from ...db import system_settings
 
-    detail = "; ".join(problem.text() for problem in problems)
+    shown = [problem.text() for problem in problems[:MAX_RECORDED_PROBLEMS_DETAIL]]
+    if len(problems) > MAX_RECORDED_PROBLEMS_DETAIL:
+        shown.append(f"(+{len(problems) - MAX_RECORDED_PROBLEMS_DETAIL} more homes)")
+    detail = "; ".join(shown)
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     await system_settings.put_settings({key: json.dumps({"detail": detail, "at": at}, ensure_ascii=False)})
     return detail

@@ -55,7 +55,7 @@ class NativeTaskManager:
         self.real_edit_bin, self.edit_dir = task_manager_edit.edit_bin, tmp_path / "stub-edit-bin"
         monkeypatch.setattr(task_manager_edit, "edit_bin", lambda environment, *, forbidden: self.edit_dir)
 
-        async def read_settings(task):
+        async def read_settings(task, **_):
             return self.settings
 
         monkeypatch.setattr(task_manager_settings, "load_task_manager_settings", read_settings)

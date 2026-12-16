@@ -751,7 +751,9 @@ def _sync_home(source: Path, home: Path) -> None:
     os.chmod(home, 0o700)
     _link_shared(home, _grok_root_of(source))
     src_login = source / grok_login.LOGIN_FILE
+    marker = home / ".looper-pooled-account"
     if src_login.is_symlink():
+        marker.unlink(missing_ok=True)
         grok_login.link_login(home, Path(os.readlink(src_login)))
     elif src_login.is_file():
         from .. import account_pool
@@ -762,6 +764,7 @@ def _sync_home(source: Path, home: Path) -> None:
         raw = account_pool._read_bounded_regular(src_login, account_pool.MAX_CREDENTIAL_BYTES)
         if raw:
             account_pool._atomic_write_private(dst_login, raw)
+            account_pool._atomic_write_private(marker, b"pooled\n")
     for name in ("config.toml", RULES_FILE, *(["agent.md"] if (source / "agent.md").is_file() else [])):
         text = (source / name).read_text(encoding="utf-8")
         target = home / name

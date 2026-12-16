@@ -381,7 +381,12 @@ async def _mirror_primary_windows(
     *,
     record_id: int | None = None,
 ) -> None:
-    """Keep legacy ``provider_limit_windows`` up to date from the top active pooled account."""
+    """Keep legacy ``provider_limit_windows`` aligned with the pool's healthiest active account per window.
+
+    Using the minimum utilization across active, non-cooling-down pooled accounts prevents
+    background admission from flapping between paused and resumed whenever LRU rotates ``active[0]``
+    between a near-limit account and a healthy sibling account.
+    """
     if not windows:
         return
     try:
@@ -389,10 +394,50 @@ async def _mirror_primary_windows(
             return
         accounts = await db_pool.list_accounts(provider_id)
         active = [row for row in accounts if row["status"] == "active"]
-        if not active or active[0]["account_id"] != account_id:
+        if not active:
             return
+        active_ids = {row["account_id"] for row in active}
+        if account_id not in active_ids:
+            return
+        now = datetime.now(timezone.utc)
+        all_windows = await db_pool.list_windows(provider_id=provider_id)
+        cooldowns = await db_pool.list_cooldowns(provider_id=provider_id)
         for name, fields in windows:
-            legacy_fields = {k: v for k, v in fields.items() if k != "quota_group"}
+            qgroup = str(fields.get("quota_group") or "all")
+            healthy_ids = {
+                aid
+                for aid in active_ids
+                if not account_pool._is_cooling_down(cooldowns, aid, qgroup, now)
+            }
+            candidate_ids = healthy_ids or active_ids
+            candidates: list[dict[str, Any]] = []
+            seen_accts: set[str] = set()
+            for row in all_windows:
+                aid = row.get("account_id")
+                if aid not in candidate_ids or row.get("window_name") != name:
+                    continue
+                if row.get("resets_at") is not None and row["resets_at"] <= now:
+                    continue
+                seen_accts.add(aid)
+                candidates.append(dict(row))
+            if account_id in candidate_ids and account_id not in seen_accts:
+                candidates.append({"account_id": account_id, "window_name": name, **fields})
+            best_source = (
+                min(
+                    candidates,
+                    key=lambda item: (
+                        1 if item.get("status") == "rejected" else 0,
+                        float(item["utilization"]) if item.get("utilization") is not None else 0.0,
+                    ),
+                )
+                if candidates
+                else fields
+            )
+            legacy_fields = {
+                k: v
+                for k, v in best_source.items()
+                if k not in ("quota_group", "account_id", "provider_id", "window_name")
+            }
             legacy_fields["record_id"] = record_id
             await db_limits.upsert(provider_id, name, legacy_fields)
     except Exception:

@@ -12,7 +12,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..db import agent_setting_layers as db_layers, chat, profile_registry as db_registry, role_configs as db_role_configs, tasks
-from .agent_settings import AgentSettings, AgentType, Layer, index_layers, load_agent_settings, resolve
+from .agent_settings import (
+    AgentSettings, AgentType, Layer, filter_supported_kwargs, index_layers, load_agent_settings, resolve,
+)
 from . import task_manager_runtime
 from .ops import ErrorCode, OpError
 from .profile_registry import AgentProfile, RegistryError, builtin_profile, check_selection, selection_lock
@@ -57,10 +59,23 @@ async def seed_defaults(pool: Any = None) -> None:
         {"role": "task_manager", "display_name": "Task Manager", "timeout_seconds": 0}], pool=pool)
 
 
-async def load_task_manager_settings(task: Mapping[str, Any]) -> AgentSettings:
+async def load_task_manager_settings(
+    task: Mapping[str, Any],
+    *,
+    new_session: bool = True,
+    sticky_account_id: str | None = None,
+) -> AgentSettings:
     """Read the independent role and task profile on every turn; never borrow a Manager's profile."""
-    return await load_agent_settings(AgentType.TASK_MANAGER, project_id=task.get("project_id"),
-                                     task_id=task["id"], manager_session=False)
+    return await load_agent_settings(
+        AgentType.TASK_MANAGER,
+        project_id=task.get("project_id"),
+        task_id=task["id"],
+        manager_session=False,
+        **filter_supported_kwargs(
+            load_agent_settings,
+            {"new_session": new_session, "sticky_account_id": sticky_account_id},
+        ),
+    )
 
 
 def _check_runtime(profile: Any) -> None:
