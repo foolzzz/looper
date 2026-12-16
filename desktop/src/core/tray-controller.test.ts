@@ -306,4 +306,50 @@ describe("tray-controller", () => {
       ),
     ).toBe(true);
   });
+
+  it("reflects custom, disabled, and shared Quick Ask shortcuts in tray menu items", () => {
+    const base = {
+      activeServer: localServer,
+      servers: [localServer],
+      reachable: true,
+      version: "2.16.0",
+      runningTasksCount: 0,
+      readyTasksCount: 0,
+      attentionTasksCount: 0,
+      attentionTotal: 0,
+      waitingUserGates: [],
+      waitingUserGatesTotal: 0,
+    };
+
+    const custom = buildTrayPresentation({
+      ...base,
+      quickAskAccelerator: "CommandOrControl+Shift+Space",
+    });
+    expect(custom.items.find((i) => i.action?.type === "open-quick-ask")?.accelerator).toBe(
+      "CommandOrControl+Shift+Space",
+    );
+    expect(custom.items.find((i) => i.action?.type === "open-workbench")?.accelerator).toBe(
+      "CommandOrControl+Shift+L",
+    );
+
+    const disabled = buildTrayPresentation({
+      ...base,
+      quickAskAccelerator: null,
+    });
+    expect(disabled.items.find((i) => i.action?.type === "open-quick-ask")?.accelerator).toBeUndefined();
+    expect(disabled.items.find((i) => i.action?.type === "open-workbench")?.accelerator).toBe(
+      "CommandOrControl+Shift+L",
+    );
+
+    const claimedWorkbench = buildTrayPresentation({
+      ...base,
+      quickAskAccelerator: "CommandOrControl+Shift+L",
+    });
+    expect(claimedWorkbench.items.find((i) => i.action?.type === "open-quick-ask")?.accelerator).toBe(
+      "CommandOrControl+Shift+L",
+    );
+    expect(
+      claimedWorkbench.items.find((i) => i.action?.type === "open-workbench")?.accelerator,
+    ).toBeUndefined();
+  });
 });
