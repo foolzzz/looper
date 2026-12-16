@@ -82,6 +82,12 @@ const KNOWN_WINDOW_LABELS: Record<string, string> = {
   agy_claude_and_gpt_models_weekly: "Claude and GPT Models Weekly",
   claude_5h: "Claude 5h",
   claude_weekly: "Claude Weekly",
+  codex_5h: "Codex 5h",
+  codex_weekly: "Codex Weekly",
+  codex_monthly: "Codex Monthly",
+  grok_5h: "Grok 5h",
+  grok_weekly: "Grok Weekly",
+  grok_monthly: "Grok Monthly",
 };
 
 const ACRONYM_TOKENS: Record<string, string> = {
@@ -95,12 +101,18 @@ const ACRONYM_TOKENS: Record<string, string> = {
 export function formatWindowName(window: ProviderPoolWindow): string {
   const key = window.window_name.trim().toLowerCase();
   if (KNOWN_WINDOW_LABELS[key]) return KNOWN_WINDOW_LABELS[key];
-  // Strip at most ONE leading runtime prefix so `agy_claude_and_gpt_models_5h`
-  // never loses its `claude` segment.
-  const stripped = window.window_name.replace(/^(?:agy|claude|codex|grok)_/i, "");
+  // Strip at most ONE leading runtime prefix unless stripping leaves only the
+  // window suffix (`5h` / `weekly` / `monthly`), so `codex_weekly` stays
+  // `Codex Weekly` and `agy_claude_and_gpt_models_5h` keeps `Claude`.
+  const candidateStripped = window.window_name.replace(/^(?:agy|claude|codex|grok)_/i, "");
+  const strippedLower = candidateStripped.trim().toLowerCase();
+  const stripped =
+    strippedLower === "5h" || strippedLower === "weekly" || strippedLower === "monthly"
+      ? window.window_name
+      : candidateStripped;
   const parts = stripped.split("_").filter(Boolean);
   const tail = parts[parts.length - 1]?.toLowerCase();
-  const hasWindowSuffix = tail === "5h" || tail === "weekly";
+  const hasWindowSuffix = tail === "5h" || tail === "weekly" || tail === "monthly";
   const bodyParts = hasWindowSuffix ? parts.slice(0, -1) : parts;
   const formatToken = (tok: string) => {
     const lower = tok.toLowerCase();
@@ -110,7 +122,7 @@ export function formatWindowName(window: ProviderPoolWindow): string {
   };
   const body = bodyParts.map(formatToken).join(" ");
   if (hasWindowSuffix) {
-    const suffix = tail === "5h" ? "5h" : "Weekly";
+    const suffix = tail === "5h" ? "5h" : tail === "monthly" ? "Monthly" : "Weekly";
     return body ? `${body} ${suffix}` : suffix;
   }
   return body || window.window_name;
@@ -392,8 +404,10 @@ export function ProviderLoginPool({
   const [copiedCli, setCopiedCli] = useState(false);
   const [oauthJob, setOauthJob] = useState<{
     jobId: string;
+    mode: PoolOAuthMode;
     state: PoolOAuthJobState;
     authUrl: string | null;
+    deviceCode: string | null;
     accountId: string | null;
     message: string;
     error: string | null;
@@ -403,6 +417,7 @@ export function ProviderLoginPool({
   const [submittingCode, setSubmittingCode] = useState(false);
   const [highlightedAccountId, setHighlightedAccountId] = useState<string | null>(null);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const [copiedDeviceCode, setCopiedDeviceCode] = useState(false);
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
   const [profileBindings, setProfileBindings] = useState<Record<string, string>>({});
   const [quotaDisplayMode, setQuotaDisplayMode] = useState<PoolQuotaDisplayMode>(readQuotaDisplayMode);
@@ -414,12 +429,17 @@ export function ProviderLoginPool({
     persistQuotaDisplayMode(mode);
   };
 
-  const isAgy =
-    runtimeType === "agy" ||
-    (!runtimeType &&
-      (providerId.toLowerCase().includes("agy") ||
-        providerName.toLowerCase().includes("agy") ||
-        (accounts ?? []).some((a) => a.runtime_type === "agy")));
+  const resolvedRuntime =
+    runtimeType ||
+    (providerId.toLowerCase().includes("agy") || providerName.toLowerCase().includes("agy")
+      ? "agy"
+      : providerId.toLowerCase().includes("codex") || providerName.toLowerCase().includes("codex")
+        ? "codex"
+        : providerId.toLowerCase().includes("grok") || providerName.toLowerCase().includes("grok")
+          ? "grok"
+          : (accounts ?? [])[0]?.runtime_type || "");
+  const isAgy = resolvedRuntime === "agy";
+  const supportsDeviceAuth = resolvedRuntime === "codex" || resolvedRuntime === "grok";
 
   const cliCommand = `looper provider-pool login --provider ${providerId}`;
 
@@ -489,8 +509,10 @@ export function ProviderLoginPool({
           if (!alive || ctrl.signal.aborted) return;
           setOauthJob({
             jobId: res.job_id,
+            mode: oauthJob.mode,
             state: res.state,
             authUrl: res.auth_url,
+            deviceCode: res.device_code ?? oauthJob.deviceCode,
             accountId: res.account_id,
             message: res.message,
             error: res.error,
@@ -541,8 +563,10 @@ export function ProviderLoginPool({
       const needsCode = Boolean(started.needs_code ?? (isAgy && mode === "code"));
       setOauthJob({
         jobId: started.job_id,
+        mode,
         state: started.state,
         authUrl: started.auth_url,
+        deviceCode: started.device_code ?? null,
         accountId: null,
         message: started.message,
         error: null,
@@ -559,7 +583,7 @@ export function ProviderLoginPool({
     if (!oauthJob || submittingCode) return;
     const cleaned = authCode.trim();
     if (!cleaned) {
-      setError("请先粘贴浏览器返回的授权码。");
+      setError(isAgy ? "请先粘贴浏览器返回的授权码。" : "请先粘贴浏览器跳转后的回调链接或授权码。");
       return;
     }
     setSubmittingCode(true);
@@ -569,8 +593,10 @@ export function ProviderLoginPool({
       setAuthCode("");
       setOauthJob({
         jobId: res.job_id,
+        mode: oauthJob.mode,
         state: res.state,
         authUrl: res.auth_url,
+        deviceCode: res.device_code ?? oauthJob.deviceCode,
         accountId: res.account_id,
         message: res.message,
         error: res.error,
@@ -597,6 +623,16 @@ export function ProviderLoginPool({
       setTimeout(() => setCopiedAuthUrl(false), 1800);
     } catch {
       setCopiedAuthUrl(false);
+    }
+  };
+
+  const handleCopyDeviceCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedDeviceCode(true);
+      setTimeout(() => setCopiedDeviceCode(false), 1800);
+    } catch {
+      setCopiedDeviceCode(false);
     }
   };
 
@@ -728,8 +764,21 @@ export function ProviderLoginPool({
                 onClick={() => handleStartOAuthLogin("browser")}
               >
                 <LogIn className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-                + OAuth 登录新账号
+                {supportsDeviceAuth ? "+ 浏览器 OAuth 登录" : "+ OAuth 登录新账号"}
               </Button>
+              {supportsDeviceAuth && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || (oauthJob !== null && oauthJob.state !== "completed" && oauthJob.state !== "failed")}
+                  onClick={() => handleStartOAuthLogin("code")}
+                  title="生成设备码，在任意浏览器打开授权页输入设备码即可完成隔离登录，无需本机回调端口"
+                >
+                  <KeyRound className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                  设备码登录 (免回调)
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -855,23 +904,48 @@ export function ProviderLoginPool({
               </Button>
             </div>
           )}
-          {oauthJob.needsCode && oauthJob.state !== "completed" && oauthJob.state !== "failed" && (
-            <form onSubmit={(e) => void handleSubmitAuthCode(e)} className="flex flex-wrap items-center gap-2 pt-1">
-              <Input
-                value={authCode}
-                onChange={(e) => setAuthCode(e.target.value)}
-                placeholder="粘贴浏览器返回的 OAuth 授权码"
-                aria-label="粘贴 OAuth 授权码"
-                spellCheck={false}
-                autoComplete="off"
-                disabled={submittingCode}
-                className="h-8 min-w-[14rem] flex-1 font-mono text-xs"
-              />
-              <Button type="submit" size="sm" disabled={submittingCode || !authCode.trim()}>
-                {submittingCode ? "提交中…" : "提交授权码"}
+          {oauthJob.deviceCode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-primary/40 bg-primary/5 px-2.5 py-1.5">
+              <div className="flex items-center gap-2">
+                <span className="text-muted-foreground">设备码:</span>
+                <code className="rounded bg-background px-2 py-0.5 font-mono text-sm font-semibold tracking-wider text-foreground">
+                  {oauthJob.deviceCode}
+                </code>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => void handleCopyDeviceCode(oauthJob.deviceCode!)}
+              >
+                <Copy className="mr-1 h-3 w-3" aria-hidden="true" />
+                {copiedDeviceCode ? "已复制" : "复制设备码"}
               </Button>
-            </form>
+            </div>
           )}
+          {oauthJob.state !== "completed" &&
+            oauthJob.state !== "failed" &&
+            (oauthJob.needsCode || (supportsDeviceAuth && oauthJob.mode === "browser" && !oauthJob.deviceCode)) && (
+              <form onSubmit={(e) => void handleSubmitAuthCode(e)} className="flex flex-wrap items-center gap-2 pt-1">
+                <Input
+                  value={authCode}
+                  onChange={(e) => setAuthCode(e.target.value)}
+                  placeholder={
+                    isAgy
+                      ? "粘贴浏览器返回的 OAuth 授权码"
+                      : "粘贴浏览器跳转后的回调链接 (如 http://127.0.0.1:1455/auth/callback?code=...) 或授权码"
+                  }
+                  aria-label={isAgy ? "粘贴 OAuth 授权码" : "粘贴回调链接或授权码"}
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={submittingCode}
+                  className="h-8 min-w-[14rem] flex-1 font-mono text-xs"
+                />
+                <Button type="submit" size="sm" disabled={submittingCode || !authCode.trim()}>
+                  {submittingCode ? "提交中…" : isAgy ? "提交授权码" : "完成回调 / 提交"}
+                </Button>
+              </form>
+            )}
           {oauthJob.error && <p className="break-words text-destructive">{oauthJob.error}</p>}
         </div>
       )}

@@ -243,6 +243,7 @@ export interface PoolOAuthStartResult {
   runtime_type: "agy" | "claude-code" | "codex" | "grok";
   state: PoolOAuthJobState;
   auth_url: string | null;
+  device_code?: string | null;
   message: string;
   needs_code?: boolean;
 }
@@ -251,6 +252,7 @@ export interface PoolOAuthPollResult {
   job_id: string;
   state: PoolOAuthJobState;
   auth_url: string | null;
+  device_code?: string | null;
   account_id: string | null;
   message: string;
   error: string | null;

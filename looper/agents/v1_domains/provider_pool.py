@@ -23,6 +23,7 @@ _OAUTH_POLL_RESULT = _object(
         "job_id": _STR,
         "state": _OAUTH_STATE,
         "auth_url": _NULL_STR,
+        "device_code": _NULL_STR,
         "account_id": _NULL_STR,
         "message": _STR,
         "error": _NULL_STR,
@@ -200,6 +201,7 @@ OPERATIONS = (
                 "runtime_type": {"type": "string", "enum": ["agy", "claude-code", "codex", "grok"]},
                 "state": _OAUTH_STATE,
                 "auth_url": _NULL_STR,
+                "device_code": _NULL_STR,
                 "message": _STR,
                 "needs_code": _BOOL,
             },
@@ -290,6 +292,7 @@ async def run(server, operation, arguments, principal, headers):
                 priority=int(arguments.get("priority", 100)),
                 runtime_root=runtime_root,
             )
+            pool_quota.schedule_poll_account(row["account_id"], runtime_root=runtime_root, force=True)
             views = await account_pool.build_account_views(account_id=row["account_id"])
             return {"account": views[0], "imported_from": imported_from}
 
@@ -301,6 +304,7 @@ async def run(server, operation, arguments, principal, headers):
                 priority=int(arguments.get("priority", 100)),
                 runtime_root=runtime_root,
             )
+            pool_quota.schedule_poll_account(row["account_id"], runtime_root=runtime_root, force=True)
             views = await account_pool.build_account_views(account_id=row["account_id"])
             return {"account": views[0]}
 
