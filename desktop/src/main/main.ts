@@ -78,6 +78,15 @@ import {
   saveWindowState,
 } from "../core/window-state";
 import {
+  MIN_POPOUT_HEIGHT,
+  MIN_POPOUT_WIDTH,
+  PopoutBoundsStore,
+  PopoutRegistry,
+  buildPopoutUrl,
+  isSameOriginPopoutUrl,
+  normalizePopoutKey,
+} from "../core/popout-window-manager";
+import {
   type WorktreeAppId,
   detectInstalledApps,
   openWorktreeInApp,
@@ -150,6 +159,10 @@ let pendingDeepLinkUri: string | null = null;
 let activeWorkspacePartitionId: string | null = null;
 
 const popOutWindows = new Set<BrowserWindow>();
+const popOutWindowById = new Map<number, BrowserWindow>();
+const popoutRegistry = new PopoutRegistry();
+const popoutBoundsSaveTimers = new Map<number, NodeJS.Timeout>();
+let popoutBoundsStore: PopoutBoundsStore | null = null;
 const configuredPartitions = new Set<string>();
 const activeServerTokens = new Map<string, string>();
 const activeServerResolvedUrls = new Map<string, string>();
@@ -957,17 +970,7 @@ function recreateWorkspaceViewForServer(server: LooperServerEntry, targetUrl: st
     },
   });
 
-  view.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        void shell.openExternal(url);
-      }
-    } catch {
-      // Ignore malformed URLs
-    }
-    return { action: "deny" };
-  });
+  view.webContents.setWindowOpenHandler(({ url }) => handleWorkspaceWindowOpen(url));
 
   workspaceView = view;
   activeWorkspacePartitionId = partitionName;
@@ -1083,8 +1086,8 @@ async function getActiveServerAuthParams() {
   };
 }
 
-function getFocusedLooperWindows(): Array<{ focused: boolean; url: string | null }> {
-  const list: Array<{ focused: boolean; url: string | null }> = [];
+function getFocusedLooperWindows(): Array<{ focused: boolean; url?: string | null; hash?: string | null }> {
+  const list: Array<{ focused: boolean; url?: string | null; hash?: string | null }> = [];
   if (mainWindow && !mainWindow.isDestroyed()) {
     const url =
       workspaceView && !workspaceView.webContents.isDestroyed()
@@ -1095,12 +1098,8 @@ function getFocusedLooperWindows(): Array<{ focused: boolean; url: string | null
       url,
     });
   }
-  for (const win of popOutWindows) {
-    if (win.isDestroyed()) continue;
-    list.push({
-      focused: win.isVisible() && win.isFocused(),
-      url: win.webContents.isDestroyed() ? null : win.webContents.getURL(),
-    });
+  for (const focusedPopout of popoutRegistry.getFocusedWindows()) {
+    list.push(focusedPopout);
   }
   return list;
 }
@@ -1327,6 +1326,277 @@ function navigateMainWindowToHash(hash?: string): void {
   void workspaceView.webContents.loadURL(`${targetOrigin}/${normalized}`);
 }
 
+function getPopoutBoundsStore(): PopoutBoundsStore {
+  if (!popoutBoundsStore) {
+    const filePath = IS_HEADLESS_MODE
+      ? path.join(os.tmpdir(), `looper-desktop-popout-bounds-${process.pid}.json`)
+      : path.join(app.getPath("userData"), "popout-bounds.json");
+    popoutBoundsStore = new PopoutBoundsStore(filePath);
+  }
+  return popoutBoundsStore;
+}
+
+function isAuthorizedWorkspaceSender(sender: Electron.WebContents): boolean {
+  if (
+    workspaceView &&
+    !workspaceView.webContents.isDestroyed() &&
+    sender.id === workspaceView.webContents.id
+  ) {
+    return true;
+  }
+  for (const win of popOutWindows) {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed() && sender.id === win.webContents.id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function handleWorkspaceWindowOpen(url: string): { action: "deny" } {
+  try {
+    const server = getActiveServer();
+    const activeOrigin = new URL(getEffectiveUrl(server)).origin;
+    const popout = isSameOriginPopoutUrl(url, activeOrigin);
+    if (popout) {
+      void openRegisteredPopoutWindow({
+        key: popout.key,
+        routeHash: popout.routeHash,
+      });
+      return { action: "deny" };
+    }
+  } catch {
+    // Fall through to external link handler
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      void shell.openExternal(url);
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return { action: "deny" };
+}
+
+function flushPopoutBoundsForWindow(windowId: number, key: string, win: BrowserWindow): void {
+  const timer = popoutBoundsSaveTimers.get(windowId);
+  if (timer) {
+    clearTimeout(timer);
+    popoutBoundsSaveTimers.delete(windowId);
+  }
+  if (IS_HEADLESS_MODE || win.isDestroyed() || win.isMinimized() || win.isMaximized()) {
+    return;
+  }
+  try {
+    const bounds = win.getBounds();
+    getPopoutBoundsStore().set(key, {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+    });
+  } catch {
+    // Non-fatal if userData is unwritable
+  }
+}
+
+function schedulePopoutBoundsSave(windowId: number, key: string, win: BrowserWindow): void {
+  if (IS_HEADLESS_MODE || win.isDestroyed() || win.isMinimized() || win.isMaximized()) {
+    return;
+  }
+  const existingTimer = popoutBoundsSaveTimers.get(windowId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+  const timer = setTimeout(() => {
+    popoutBoundsSaveTimers.delete(windowId);
+    flushPopoutBoundsForWindow(windowId, key, win);
+  }, WINDOW_STATE_SAVE_DEBOUNCE_MS);
+  popoutBoundsSaveTimers.set(windowId, timer);
+}
+
+async function openRegisteredPopoutWindow(options: {
+  key: string;
+  routeHash: string;
+  title?: string;
+}): Promise<{ ok: boolean; reused?: boolean; windowId?: number; error?: string }> {
+  try {
+    const key = normalizePopoutKey(options.key);
+    const server = getActiveServer();
+    const targetUrl = getEffectiveUrl(server);
+    const partitionName = `persist:looper-${server.id}`;
+    configureServerPartition(server, targetUrl);
+
+    const fullUrl = buildPopoutUrl(targetUrl, options.routeHash);
+    if (!fullUrl) {
+      return { ok: false, error: "Invalid or cross-origin pop-out URL" };
+    }
+    const normalizedHash = extractHashFromUrl(fullUrl) || "#work";
+
+    const existing = popoutRegistry.findByKey(key);
+    if (existing) {
+      const existingWin = popOutWindowById.get(existing.windowId);
+      if (existingWin && !existingWin.isDestroyed()) {
+        if (existingWin.isMinimized()) {
+          existingWin.restore();
+        }
+        existingWin.show();
+        existingWin.focus();
+        if (options.title?.trim()) {
+          existingWin.setTitle(options.title.trim());
+        }
+        if (existing.routeHash !== normalizedHash && !existingWin.webContents.isDestroyed()) {
+          try {
+            const currentUrl = existingWin.webContents.getURL();
+            if (currentUrl && new URL(currentUrl).origin === new URL(fullUrl).origin) {
+              await existingWin.webContents.executeJavaScript(
+                `window.location.hash = ${JSON.stringify(normalizedHash)};`,
+              );
+            } else {
+              await existingWin.loadURL(fullUrl);
+            }
+          } catch {
+            await existingWin.loadURL(fullUrl);
+          }
+          popoutRegistry.updateRouteHash(existingWin.id, normalizedHash);
+        }
+        popoutRegistry.updateVisibility(existingWin.id, true);
+        popoutRegistry.updateFocus(existingWin.id, true);
+        return { ok: true, reused: true, windowId: existingWin.id };
+      }
+      popoutRegistry.unregisterByKey(key);
+    }
+
+    const displays = screen.getAllDisplays().map((d) => d.workArea);
+    const restored = getPopoutBoundsStore().get(key, displays);
+    let width = restored.width;
+    let height = restored.height;
+    let x = restored.x;
+    let y = restored.y;
+
+    if (x === undefined || y === undefined) {
+      const cascadeOffset = (popOutWindows.size % 6) * 28;
+      const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+      width = Math.min(width, cursorDisplay.workArea.width);
+      height = Math.min(height, cursorDisplay.workArea.height);
+      const maxX = cursorDisplay.workArea.x + Math.max(0, cursorDisplay.workArea.width - width);
+      const maxY = cursorDisplay.workArea.y + Math.max(0, cursorDisplay.workArea.height - height);
+      x = Math.min(
+        maxX,
+        Math.round(
+          cursorDisplay.workArea.x + Math.max(0, (cursorDisplay.workArea.width - width) / 2) + cascadeOffset,
+        ),
+      );
+      y = Math.min(
+        maxY,
+        Math.round(
+          cursorDisplay.workArea.y + Math.max(0, (cursorDisplay.workArea.height - height) / 2) + cascadeOffset,
+        ),
+      );
+    }
+
+    const win = new BrowserWindow({
+      width,
+      height,
+      minWidth: MIN_POPOUT_WIDTH,
+      minHeight: MIN_POPOUT_HEIGHT,
+      x,
+      y,
+      backgroundColor: getShellBgColor(),
+      title: options.title?.trim() || `Looper · ${localizeServerDisplayName(server.name, currentLocale)}`,
+      titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+      webPreferences: {
+        partition: partitionName,
+        preload: PRELOAD_WORKSPACE,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    const windowId = win.id;
+    win.webContents.setWindowOpenHandler(({ url }) => handleWorkspaceWindowOpen(url));
+
+    popOutWindows.add(win);
+    popOutWindowById.set(windowId, win);
+    popoutRegistry.register({
+      windowId,
+      key,
+      routeHash: normalizedHash,
+      focused: win.isFocused(),
+      visible: win.isVisible(),
+    });
+
+    win.on("focus", () => {
+      popoutRegistry.updateFocus(windowId, true);
+    });
+    win.on("blur", () => {
+      popoutRegistry.updateFocus(windowId, false);
+    });
+    win.on("show", () => {
+      popoutRegistry.updateVisibility(windowId, true);
+    });
+    win.on("hide", () => {
+      popoutRegistry.updateVisibility(windowId, false);
+    });
+    win.on("move", () => {
+      schedulePopoutBoundsSave(windowId, key, win);
+    });
+    win.on("resize", () => {
+      schedulePopoutBoundsSave(windowId, key, win);
+    });
+    win.webContents.on("did-navigate-in-page", (_ev, navUrl) => {
+      const nextHash = extractHashFromUrl(navUrl);
+      if (nextHash) {
+        popoutRegistry.updateRouteHash(windowId, nextHash);
+      }
+    });
+    win.webContents.on("did-finish-load", () => {
+      if (!win.isDestroyed()) {
+        popoutRegistry.updateFocus(windowId, win.isFocused());
+        popoutRegistry.updateVisibility(windowId, win.isVisible());
+      }
+    });
+    win.on("close", () => {
+      flushPopoutBoundsForWindow(windowId, key, win);
+    });
+    win.on("closed", () => {
+      const pending = popoutBoundsSaveTimers.get(windowId);
+      if (pending) {
+        clearTimeout(pending);
+        popoutBoundsSaveTimers.delete(windowId);
+      }
+      popOutWindows.delete(win);
+      popOutWindowById.delete(windowId);
+      popoutRegistry.unregisterByWindowId(windowId);
+    });
+
+    if (server.kind === "local") {
+      const existingCookies = await getCookieHeaderForServer(server, targetUrl);
+      if (!existingCookies) {
+        const token = readOperatorToken(resolveRuntimeRoot());
+        if (token) {
+          try {
+            const signInUrl = await requestLocalSignInUrl(targetUrl, token);
+            await win.loadURL(signInUrl);
+            if (!win.isDestroyed()) {
+              await win.loadURL(fullUrl);
+            }
+            return { ok: true, reused: false, windowId };
+          } catch {
+            // Fall through to direct loadURL
+          }
+        }
+      }
+    }
+
+    await win.loadURL(fullUrl);
+    return { ok: true, reused: false, windowId };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function openPopOutWindow(options?: {
   hash?: string;
   title?: string;
@@ -1335,8 +1605,6 @@ async function openPopOutWindow(options?: {
     const server = getActiveServer();
     const targetUrl = getEffectiveUrl(server);
     const origin = new URL(targetUrl).origin;
-    const partitionName = `persist:looper-${server.id}`;
-    configureServerPartition(server, targetUrl);
 
     let normalizedHash = normalizeNavHash(options?.hash);
     if (!normalizedHash && workspaceView && !workspaceView.webContents.isDestroyed()) {
@@ -1350,74 +1618,16 @@ async function openPopOutWindow(options?: {
       }
     }
 
-    const fullUrl = normalizedHash ? `${origin}/${normalizedHash}` : origin;
-    const cascadeOffset = (popOutWindows.size % 6) * 28;
-    const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-    const width = Math.min(1180, cursorDisplay.workArea.width);
-    const height = Math.min(820, cursorDisplay.workArea.height);
-    const x = Math.round(
-      cursorDisplay.workArea.x + Math.max(0, (cursorDisplay.workArea.width - width) / 2) + cascadeOffset,
-    );
-    const y = Math.round(
-      cursorDisplay.workArea.y + Math.max(0, (cursorDisplay.workArea.height - height) / 2) + cascadeOffset,
-    );
-
-    const win = new BrowserWindow({
-      width,
-      height,
-      minWidth: 720,
-      minHeight: 520,
-      x,
-      y,
-      backgroundColor: getShellBgColor(),
-      title: options?.title?.trim() || `Looper · ${localizeServerDisplayName(server.name, currentLocale)}`,
-      webPreferences: {
-        partition: partitionName,
-        preload: PRELOAD_WORKSPACE,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
+    const routeHash = normalizedHash || "#work";
+    const key = options?.hash
+      ? normalizePopoutKey(routeHash.replace(/^#\/?/, "").replace(/\//g, ":"))
+      : `popout:${Date.now()}`;
+    const res = await openRegisteredPopoutWindow({
+      key,
+      routeHash,
+      title: options?.title,
     });
-
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      try {
-        const parsed = new URL(url);
-        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-          void shell.openExternal(url);
-        }
-      } catch {
-        // Ignore malformed URLs
-      }
-      return { action: "deny" };
-    });
-
-    popOutWindows.add(win);
-    win.on("closed", () => {
-      popOutWindows.delete(win);
-    });
-
-    if (server.kind === "local") {
-      const existingCookies = await getCookieHeaderForServer(server, targetUrl);
-      if (!existingCookies) {
-        const token = readOperatorToken(resolveRuntimeRoot());
-        if (token) {
-          try {
-            const signInUrl = await requestLocalSignInUrl(targetUrl, token);
-            await win.loadURL(signInUrl);
-            if (normalizedHash && !win.isDestroyed()) {
-              await win.loadURL(fullUrl);
-            }
-            return { ok: true, windowId: win.id };
-          } catch {
-            // Fall through to direct loadURL
-          }
-        }
-      }
-    }
-
-    await win.loadURL(fullUrl);
-    return { ok: true, windowId: win.id };
+    return { ok: res.ok, windowId: res.windowId, error: res.error };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -2458,6 +2668,25 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle(
+    "looper-desktop:open-popout",
+    async (
+      event,
+      payload?: { key?: string; routeHash?: string; title?: string },
+    ) => {
+      if (!isAuthorizedWorkspaceSender(event.sender)) {
+        return { ok: false, error: "Unauthorized pop-out request sender" };
+      }
+      if (!payload || typeof payload !== "object") {
+        return { ok: false, error: "Invalid pop-out payload" };
+      }
+      const key = typeof payload.key === "string" ? payload.key : "";
+      const routeHash = typeof payload.routeHash === "string" ? payload.routeHash : "";
+      const title = typeof payload.title === "string" ? payload.title : undefined;
+      return openRegisteredPopoutWindow({ key, routeHash, title });
+    },
+  );
+
   const terminalManager = new DesktopTerminalManager({
     onData: (sessionId, data) => {
       if (workspaceView && !workspaceView.webContents.isDestroyed()) {
@@ -2575,6 +2804,12 @@ app.on("open-url", (event, url) => {
 app.on("before-quit", () => {
   isQuitting = true;
   flushMainWindowState();
+  for (const entry of popoutRegistry.list()) {
+    const win = popOutWindowById.get(entry.windowId);
+    if (win) {
+      flushPopoutBoundsForWindow(entry.windowId, entry.key, win);
+    }
+  }
   clearOfflineRetry();
   if (pollTimer) {
     clearInterval(pollTimer);

@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { GateReply } from "@/components/dashboard-gates";
+import { PopoutButton } from "@/components/popout-button";
 import { LABEL, SELECT } from "@/components/registry-ui";
 import {
   fetchGates, GATES_CHANGED_EVENT, isActiveTask, type GateList, type GateListRow, type GateListState,
@@ -215,13 +216,20 @@ export function GatesPage({ query, onQuery }: { query: string; onQuery: (query: 
 
   return (
     <div className="space-y-4">
-      <div className="space-y-1">
-        <h1 className="text-xl font-semibold">{tx("待确认门禁", "User Gates")}</h1>
-        {counts && (
-          <p className="text-sm text-muted-foreground">
-            {tx(`${counts.open} 个进行中 · ${counts.waiting_user} 个待你回复`, `${counts.open} open · ${counts.waiting_user} waiting for you`)}
-          </p>
-        )}
+      <div className="flex items-start justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold">{tx("待确认门禁", "User Gates")}</h1>
+          {counts && (
+            <p className="text-sm text-muted-foreground">
+              {tx(`${counts.open} 个进行中 · ${counts.waiting_user} 个待你回复`, `${counts.open} open · ${counts.waiting_user} waiting for you`)}
+            </p>
+          )}
+        </div>
+        <PopoutButton
+          popoutKey="gates"
+          routeHash="work/view/gates"
+          title={tx("待确认门禁", "User Gates")}
+        />
       </div>
       <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
         <div role="group" aria-label={tx("门禁状态", "Gate state")} className="flex gap-1">
