@@ -112,6 +112,37 @@ Before changing `web/`, read the UI section of [docs/design.md](docs/design.md)
 and follow it. After a merged frontend change, rebuild `web/dist` for the
 local service.
 
+- **Independent UX Evaluator gate**: any pull request that modifies navigation,
+  layout, workspace chrome, settings IA, or mobile/desktop UX must pass a
+  read-only user-perspective audit (L1/L2 navigation clarity, attention
+  de-noising with low-frequency details collapsed by default, dismissible and
+  actionable alerts, and `zh`/`en` + light/dark consistency) before merge.
+- **Browser stand-in guard**: any frontend change that adds a global startup or
+  shell-level `/api/v1/*` request must update and verify
+  `tests/test_gate_pagination_browser.py` so `Installed runtime tests` stay
+  green on release pull requests.
+
+## Layered Delivery Workflow & Pipelined Releases
+
+Match ceremony to risk and keep feature development pipelined without idling on CI:
+
+- **Tier L1 (targeted fix, <= 3 files, no contract change)**: write a
+  reproducing test first, apply the minimal fix, run targeted tests plus real
+  endpoint/page smoke, and merge once CI is green with zero unresolved threads.
+- **Tier L2 (product feature, cross-stack Web/Desktop/iOS, or UX refactor)**:
+  write an implementation-grade ERD under `docs/architecture/rfcs/` first;
+  split parallel worktrees along strictly disjoint file ownership; verify every
+  client call against the exact registered server route, schema, and error
+  codes (never guess paths); pass the Independent UX Evaluator gate for UI
+  changes; and validate against the real local host or iOS Simulator.
+- **Tier L3 (schema migration, scheduler/security/isolation refactor)**: full
+  RFC/ERD review, multi-perspective code review, and isolated fresh-DB
+  `looper serve` end-to-end validation before merge.
+- **Pipelined release cadence**: feature PRs merge when `CLEAN` with zero
+  unresolved review threads and hot-upgrade the local service; release tags and
+  desktop app bundles are cut per completed wave while subsequent feature
+  worktrees continue in parallel.
+
 ## Right-Sized Changes
 
 - Treat code volume as a cost. Use the smallest change that delivers the
