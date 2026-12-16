@@ -10,6 +10,7 @@ import { ClaudeCheckBanner } from "@/components/claude-check-banner";
 import { DrainBanner } from "@/components/drain-banner";
 import { DegradedBanner } from "@/components/degraded-banner";
 import { SessionEndedBanner } from "@/components/session-ended-banner";
+import { WorkStatusBar } from "@/components/work-status-bar";
 import { intentsSettingsGet } from "@/lib/api-leads";
 import { useSessionEnded } from "@/lib/session";
 import { WaitingGatesProvider } from "@/lib/use-waiting-gates";
@@ -191,7 +192,8 @@ function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [workFullScreen, setWorkFullScreen] = useState(false);
-  const hideChrome = route.page === "work" && workFullScreen;
+  const isPopout = new URLSearchParams(window.location.search).get("popout") === "1";
+  const hideChrome = isPopout || (route.page === "work" && workFullScreen);
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -256,41 +258,43 @@ function App() {
     <WaitingGatesProvider>
     <LedgerProvider>
     <div className="flex h-dvh w-screen overflow-hidden bg-[var(--surface-bg)] lg:bg-[var(--surface-shell)]">
-      <Sidebar
-        activePage={route.page}
-        activeSettingsPage={route.page === "settings" ? (route.sub.split("/")[0] as SettingsPageId) : null}
-        activeProjectId={
-          route.page === "projects"
-            ? route.sub.split("/")[0] || null
-            : route.page === "work"
-              ? (() => {
-                  const sel = workSelection(route.sub);
-                  return sel?.kind === "project" ? sel.projectId : null;
-                })()
-              : route.page === "tasks" && !route.sub
-                ? new URLSearchParams(route.query).get("project")
-                : null
-        }
-        onNavigate={(p) => {
-          setNavOpen(false);
-          navigate(p);
-        }}
-        onOpenProject={(id) => {
-          setNavOpen(false);
-          navigateSub("projects", id);
-        }}
-        onOpenSettings={(id) => {
-          setNavOpen(false);
-          navigateSub("settings", id);
-        }}
-        onOpenCommandPalette={() => {
-          setNavOpen(false);
-          setPaletteOpen(true);
-        }}
-        open={navOpen}
-        onClose={() => setNavOpen(false)}
-        hidden={hideChrome || undefined}
-      />
+      {!isPopout && (
+        <Sidebar
+          activePage={route.page}
+          activeSettingsPage={route.page === "settings" ? (route.sub.split("/")[0] as SettingsPageId) : null}
+          activeProjectId={
+            route.page === "projects"
+              ? route.sub.split("/")[0] || null
+              : route.page === "work"
+                ? (() => {
+                    const sel = workSelection(route.sub);
+                    return sel?.kind === "project" ? sel.projectId : null;
+                  })()
+                : route.page === "tasks" && !route.sub
+                  ? new URLSearchParams(route.query).get("project")
+                  : null
+          }
+          onNavigate={(p) => {
+            setNavOpen(false);
+            navigate(p);
+          }}
+          onOpenProject={(id) => {
+            setNavOpen(false);
+            navigateSub("projects", id);
+          }}
+          onOpenSettings={(id) => {
+            setNavOpen(false);
+            navigateSub("settings", id);
+          }}
+          onOpenCommandPalette={() => {
+            setNavOpen(false);
+            setPaletteOpen(true);
+          }}
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+          hidden={hideChrome || undefined}
+        />
+      )}
       {navOpen && !hideChrome && (
         <div aria-hidden="true" onClick={() => setNavOpen(false)} className="fixed inset-0 z-30 bg-black/50 lg:hidden" />
       )}
@@ -404,6 +408,7 @@ function App() {
             </div>
           )}
         </main>
+        {!(route.page === "work" && workFullScreen) && <WorkStatusBar />}
       </div>
       </div>
       <CommandPalette
