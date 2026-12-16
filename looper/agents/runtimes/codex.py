@@ -56,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -91,7 +92,9 @@ if TYPE_CHECKING:
     from .channel import RunChannel
 
 _PROBE_TIMEOUT_SEC = 10.0
+GRACEFUL_INTERRUPT_TIMEOUT_SEC = 1.5
 STEER_MIN_VERSION = (0, 162, 0)
+logger = logging.getLogger(__name__)
 # The provider's id in the generated config, and the variable that holds its key.
 PROVIDER_ID = "looper"
 KEY_ENV = "LOOPER_PROVIDER_API_KEY"
@@ -1128,6 +1131,46 @@ def _tool_result(item: Mapping[str, Any]) -> tuple[str, bool]:
     return json.dumps({k: v for k, v in item.items() if k not in ("id", "type")}, ensure_ascii=False), failed
 
 
+# --- Graceful interrupt ---
+
+
+async def send_turn_interrupt(
+    writer: asyncio.StreamWriter | None,
+    *,
+    thread_id: str | None,
+    turn_id: str | None,
+    request_id: int | str = "interrupt-1",
+    wait_response: asyncio.Future[Any] | None = None,
+    timeout: float = GRACEFUL_INTERRUPT_TIMEOUT_SEC,
+) -> bool:
+    """Send a graceful Codex app-server ``turn/interrupt`` JSON-RPC request guarded by ``asyncio.timeout``.
+
+    Returns True when the request is sent (and accepted if ``wait_response`` is supplied). Returns False
+    without raising if there is no active turn/transport, the transport is closed, an error occurs, or
+    the timeout expires so the caller can fall back cleanly to force-terminating the process.
+    """
+    if writer is None or not thread_id or not turn_id or writer.is_closing():
+        return False
+    payload = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "turn/interrupt",
+        "params": {"threadId": thread_id, "turnId": turn_id},
+    }
+    try:
+        async with asyncio.timeout(timeout):
+            writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+            if wait_response is not None:
+                response = await wait_response
+                if isinstance(response, Mapping) and "error" in response:
+                    return False
+        return True
+    except (TimeoutError, OSError, RuntimeError, ConnectionError) as exc:
+        logger.debug("Codex graceful turn/interrupt fell back to force stop (%s)", type(exc).__name__)
+        return False
+
+
 # --- Resident sessions ---
 
 
@@ -1160,6 +1203,42 @@ class ResidentCodex(PerTurnSession):
         super().__init__(label=label)
         self.home = home
         self.runtime_label = runtime_label
+        self._interrupt_channel: Any = None
+        self._active_thread_id: str | None = None
+        self._active_turn_id: str | None = None
+
+    async def _graceful_interrupt(self, *, timeout: float = GRACEFUL_INTERRUPT_TIMEOUT_SEC) -> bool:
+        """Attempt a bounded graceful ``turn/interrupt`` RPC before force-terminating the process."""
+        channel = self._interrupt_channel
+        if channel is not None and callable(getattr(channel, "interrupt", None)):
+            try:
+                async with asyncio.timeout(timeout):
+                    return bool(await channel.interrupt(timeout=timeout))
+            except (TimeoutError, OSError, RuntimeError, ConnectionError) as exc:
+                logger.debug("%s: graceful Codex channel interrupt failed (%s)", self._label, type(exc).__name__)
+                return False
+        process = self._process
+        if process is not None and self._active_thread_id and self._active_turn_id:
+            return await send_turn_interrupt(
+                process.stdin,
+                thread_id=self._active_thread_id,
+                turn_id=self._active_turn_id,
+                timeout=timeout,
+            )
+        return False
+
+    async def interrupt(self):
+        if self._active or self._process is not None or self._interrupt_channel is not None:
+            await self._graceful_interrupt()
+        return await super().interrupt()
+
+    async def stop(self, *, kill: bool = False) -> None:
+        if self._process is not None or self._interrupt_channel is not None:
+            await self._graceful_interrupt()
+        self._active_thread_id = None
+        self._active_turn_id = None
+        self._interrupt_channel = None
+        await super().stop(kill=kill)
 
     def _split(self, command: list[str]) -> tuple[list[str], str | None, str]:
         if len(command) < 4 or command[0] != "env" or not command[1].startswith(f"{self.home.env}="):

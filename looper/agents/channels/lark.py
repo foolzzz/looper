@@ -100,7 +100,8 @@ from .lark_transport import (
 )
 from .lark_inbox import CatchupDropReason, LarkInbox, history_event
 from .lark_quote import QuoteKind, QuoteRead, QuoteRef
-from .status_line import OPEN_MAX as _STATUS_OPEN_MAX, Reactions, StatusKind, StatusLines, status_kind
+from .lark_single_card import SingleCardTracker, parse_dm_gate_decision, try_resolve_operator_dm_gate
+from .status_line import OPEN_MAX as _STATUS_OPEN_MAX, Reactions, StatusKind, StatusLines, phase_label, status_kind
 
 logger = logging.getLogger(__name__)
 
@@ -436,6 +437,7 @@ class LarkChannelAdapter(ChannelAdapter):
         manager_running: Callable[[str], bool] | None = None,
         resolve_chat: ChatResolver | None = None,
         stop_chat: Callable[..., Awaitable[Any]] | None = None,
+        single_card_streaming: bool = False,
     ) -> None:
         self._channel_type = channel_type
         self._channel_id = channel_id or builtin_channel_id(channel_type)
@@ -457,6 +459,10 @@ class LarkChannelAdapter(ChannelAdapter):
         self._verdict_runner: Any = None
         self._route_recorder: Any = None
         self._operator_id_loader: Any = None
+        self._has_planner: Callable[[str], bool] | None = None
+        self._open_gates_loader: Any = None
+        self._post_gate_message: Any = None
+        self._single_card_streaming = single_card_streaming
         self._backoff = backoff
         self._max_event_bytes = max_event_bytes
         self._oversized_seen: dict[str, None] = {}
@@ -485,6 +491,7 @@ class LarkChannelAdapter(ChannelAdapter):
         # One status message per message answered, edited in place (``status_line``), keyed by correlation id:
         # it goes where the answer goes (``_answer``).
         self._status = StatusLines(channel=self.channel_id, send=self._send_status, edit=self._edit_status)
+        self._single_cards = SingleCardTracker(channel=self.channel_id)
         self._reactions = Reactions(channel=self.channel_id, react=self._react)
         self._on_rejected = on_rejected
         self._runtime_root = runtime_root or Path.cwd()
@@ -607,6 +614,7 @@ class LarkChannelAdapter(ChannelAdapter):
         for press in tuple(self._card_tasks):
             await cancel_and_wait(press, again_after=RECANCEL_SEC)
         await self._status.stop()
+        await self._single_cards.stop()
         self._status_chat_seq.clear()
         await self._reactions.stop()
         await self._channel_outbox.stop()
@@ -852,6 +860,28 @@ class LarkChannelAdapter(ChannelAdapter):
             if not (accepted and final):
                 raise
 
+    def _use_single_card(self, envelope: MessageEnvelope) -> bool:
+        return self._cards is not None and (
+            self._single_card_streaming or bool(envelope.metadata.get("single_card"))
+        )
+
+    def _single_card_callbacks(self, resolved: _ResolvedRoute) -> tuple[Any, Any]:
+        cards = self._cards
+        assert cards is not None
+        in_thread = self._reply_in_thread(resolved) if resolved.reply_to is not None else False
+
+        async def _send_card(card: dict[str, Any]) -> str | None:
+            if resolved.reply_to is not None:
+                mid, _ = await cards.reply(resolved.reply_to, card, reply_in_thread=in_thread)
+                return mid
+            mid, _ = await cards.send(card, chat_id=resolved.chat_id)
+            return mid
+
+        async def _update_card(message_id: str, card: dict[str, Any]) -> None:
+            await cards.update(message_id, card)
+
+        return _send_card, _update_card
+
     async def _deliver(self, envelope: MessageEnvelope) -> DeliveryReceipt:
         """Show a phase on the message's status line, send task progress or a task's end notice as a message of
         its own, or send the answer to the chat the message came from and close its status line."""
@@ -889,6 +919,40 @@ class LarkChannelAdapter(ChannelAdapter):
             )
 
         if envelope.message_type is MessageType.STATUS_UPDATE:
+            use_single_card = self._use_single_card(envelope) or self._single_cards.has_active(corr_id)
+            if use_single_card and self._cards is not None:
+                status_text: str | None = None
+                if envelope.payload.get("delta"):
+                    chunk = str(envelope.payload.get("text") or "")
+                    if chunk:
+                        status_text = self._single_cards.append_delta(corr_id, chunk)
+                elif status_kind(envelope.payload) is StatusKind.PHASE:
+                    label_info = phase_label(envelope.payload)
+                    status_text = f"⏳ 处理中：{label_info[0]}" if label_info is not None else "⏳ 处理中…"
+                if status_text is not None:
+                    if resolved.from_route and corr_id not in self._correlation_chat:
+                        self._correlation_chat[corr_id] = resolved.chat_id
+                        if resolved.reply_to is not None:
+                            self._group_message[corr_id] = resolved.reply_to
+                    send_card_fn, update_card_fn = self._single_card_callbacks(resolved)
+
+                    async def _progress_fallback(final_text: str) -> str | None:
+                        receipt = await self._send_answer_body(
+                            envelope, resolved.chat_id, final_text, reply_to=resolved.reply_to,
+                            reply_in_thread=self._reply_in_thread(resolved) if resolved.reply_to is not None else False,
+                            final=True, **receipt_kwargs)
+                        if not receipt.success:
+                            raise RuntimeError(receipt.error or "fallback send failed")
+                        return receipt.external_id
+
+                    await self._single_cards.update_progress(
+                        corr_id,
+                        status_text,
+                        send_card=send_card_fn,
+                        update_card=update_card_fn,
+                        send_fallback=_progress_fallback,
+                    )
+                    return DeliveryReceipt(channel=self.channel_type, success=True)
             match status_kind(envelope.payload):
                 case StatusKind.PHASE:
                     if resolved.from_route and corr_id not in self._correlation_chat:
@@ -1004,7 +1068,43 @@ class LarkChannelAdapter(ChannelAdapter):
                 else None
             )
             await self._status.dismiss(corr_id, delete_fn)
+            if self._single_cards.has_active(corr_id):
+                await self._single_cards.dismiss(
+                    corr_id,
+                    delete_fn=(lambda mid: self._transport.delete(mid)) if hasattr(self._transport, "delete") else None,
+                )
             return DeliveryReceipt(self.channel_type, True)
+        replaced_id: str | None = None
+        if self._single_cards.has_active(corr_id):
+            if text and not cards and not in_cards and (progress is None or not progress.resumed("text")):
+                fallback_receipt: DeliveryReceipt | None = None
+
+                async def _single_card_fallback(final_text: str) -> str | None:
+                    nonlocal fallback_receipt
+                    with self._accept_reply_part(progress, "text", final=True) if progress else nullcontext():
+                        fallback_receipt = await self._send_answer_body(
+                            envelope, resolved.chat_id, final_text, reply_to=resolved.reply_to,
+                            reply_in_thread=in_thread, final=True, **receipt_kwargs)
+                    if not fallback_receipt.success:
+                        raise RuntimeError(fallback_receipt.error or "fallback send failed")
+                    return fallback_receipt.external_id
+
+                outcome = await self._single_cards.finalize(corr_id, text, send_fallback=_single_card_fallback)
+                if outcome is not None:
+                    if fallback_receipt is not None:
+                        body = fallback_receipt
+                    else:
+                        body = DeliveryReceipt(
+                            self.channel_type, outcome.success,
+                            external_id=outcome.message_id, error=outcome.error,
+                        )
+                        if outcome.success:
+                            self._note_chat_activity(resolved.chat_id)
+                    replaced_id = outcome.message_id or "__single_card__"
+                    if progress is not None and body.success:
+                        progress.sent("text")
+            else:
+                await self._single_cards.dismiss(corr_id)
         fits_single_bubble = bool(text) and _fits_single_bubble(text)
         status_entry = self._status_chat_seq.get(corr_id)
         no_intervening_activity = (
@@ -1013,7 +1113,8 @@ class LarkChannelAdapter(ChannelAdapter):
             and self._chat_activity.get(resolved.chat_id, 0) == status_entry[1]
         )
         can_replace_status = (
-            fits_single_bubble
+            replaced_id is None
+            and fits_single_bubble
             and not cards
             and not in_cards
             and is_normal_reply
@@ -1023,7 +1124,6 @@ class LarkChannelAdapter(ChannelAdapter):
             and no_intervening_activity
             and self._status.replaceable(corr_id, max_elapsed=_SHORT_TURN_REPLACE_SECONDS)
         )
-        replaced_id: str | None = None
         if can_replace_status:
 
             async def _replace_status(message_id: str) -> None:
@@ -3172,6 +3272,34 @@ class LarkChannelAdapter(ChannelAdapter):
                 logger.warning("%s: could not answer an unsupported message in %s", self.channel_id,
                                chat_id, exc_info=True)
             return True
+        if not group and not bot and parse_dm_gate_decision(text) is not None:
+            if not operator_loaded:
+                operator_id = await self._load_operator_id()
+                operator_loaded = True
+            gate_resolution = await try_resolve_operator_dm_gate(
+                text=text,
+                group=group,
+                bot=bot,
+                sender_id=sender_open_id if isinstance(sender_open_id, str) else None,
+                operator_id=operator_id,
+                channel_id=self.channel_id,
+                channel_type=self.channel_type,
+                chat_id=chat_id,
+                message_id=message_id,
+                bus=self._bus,
+                manager_id=manager_id,
+                has_planner=self._has_planner,
+                open_gates_loader=self._open_gates_loader,
+                post_gate_message=self._post_gate_message,
+            )
+            if gate_resolution.resolved:
+                try:
+                    await self._transport.send(chat_id=chat_id, text=gate_resolution.reply)
+                    self._note_chat_activity(chat_id)
+                except LarkCliError:
+                    logger.warning("%s: could not send operator DM gate confirmation in %s",
+                                   self.channel_id, chat_id, exc_info=True)
+                return True
         resolved_pool = None
         resolved_global = None
         if decision is not None and decision.global_router and not decision.explicit:
