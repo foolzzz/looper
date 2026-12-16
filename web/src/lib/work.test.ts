@@ -64,7 +64,6 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workProjectSub("p-1")).toBe("project/p-1");
     expect(workProjectSub("p-1", "knowledge/d-2")).toBe("project/p-1/knowledge/d-2");
     expect(workViewSub("tasks", "", "project=p-1")).toBe("view/tasks?project=p-1");
-    expect(workViewSub("settings", "providers")).toBe("view/settings/providers");
     expect(workViewSub("dashboard")).toBe("view/dashboard");
 
     expect(workSelection("project/p-1/skills")).toEqual({
@@ -95,7 +94,9 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workSubFromHash("#ledger?status=done")).toBe("view/ledger?status=done");
     expect(workSubFromHash("#gates?state=open")).toBe("view/gates?state=open");
     expect(workSubFromHash("#history/worker-1?task=t-1")).toBe("view/history/worker-1?task=t-1");
-    expect(workSubFromHash("#settings/roles")).toBe("view/settings/roles");
+    expect(workSubFromHash("#settings/roles")).toBeNull();
+    expect(workSubFromHash("#employee")).toBeNull();
+    expect(workSubFromHash("#employee/governance")).toBeNull();
     expect(workSubFromHash("#work/manager")).toBe("manager");
     expect(workSubFromHash("https://example.test")).toBeNull();
   });
@@ -128,13 +129,12 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workAttention({ ...base, status: "pending" })).toBe("waiting");
   });
 
-  it("maps messages, memory, intents, and employee hashes into embedded Work views", () => {
+  it("maps messages, memory, and intents hashes into embedded Work views while keeping top-level L1 pages out of Work", () => {
     expect(workSubFromHash("#messages?collection=all")).toBe("view/messages?collection=all");
     expect(workSubFromHash("#memory/cand-1")).toBe("view/memory/cand-1");
     expect(workSubFromHash("#intents")).toBe("view/intents");
-    expect(workSubFromHash("#employee")).toBe("view/employee");
-    expect(workSubFromHash("#work/view/employee")).toBe("view/employee");
-    expect(workViewSub("employee")).toBe("view/employee");
+    expect(workSubFromHash("#employee")).toBeNull();
+    expect(workSubFromHash("#settings/providers")).toBeNull();
     expect(workSelection("view/messages?collection=all")).toEqual({
       kind: "view",
       page: "messages",
@@ -150,12 +150,6 @@ describe("work route helpers and expandedProjects storage", () => {
     expect(workSelection("view/intents")).toEqual({
       kind: "view",
       page: "intents",
-      sub: "",
-      query: "",
-    });
-    expect(workSelection("view/employee")).toEqual({
-      kind: "view",
-      page: "employee",
       sub: "",
       query: "",
     });

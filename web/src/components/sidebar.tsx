@@ -16,17 +16,16 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
-import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
+import { DEFAULT_SETTINGS_PAGE, SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
-import { useWorkLocale } from "@/lib/i18n";
+import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
-import { workSelection, workSubFromHash } from "@/lib/work";
 
 /** "history" is one agent's session, or every run of one role; "projects" is one project;
- * "settings" is one of the Settings pages, from the group at the bottom. */
-export type Page = "dashboard" | "work" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
+ * "employee" is the top-level Digital Employee Hub; "settings" is one of the Settings pages. */
+export type Page = "dashboard" | "work" | "employee" | "tasks" | "ledger" | "gates" | "projects" | "schedules" | "messages" | "intents" | "memory" | "settings" | "history";
 
 export const WORK_FAMILY_PAGES = new Set<Page>(["work", "dashboard", "tasks", "ledger", "gates", "schedules", "messages", "memory", "intents"]);
 
@@ -36,6 +35,7 @@ export function isWorkFamilyPage(page: Page): boolean {
 
 const NAV_ITEMS: { page: Page; icon: React.ElementType }[] = [
   { page: "work", icon: Layers },
+  { page: "employee", icon: Sparkles },
 ];
 
 interface SidebarProps {
@@ -100,14 +100,6 @@ function persistCollapsed(next: boolean): void {
   }
 }
 
-function isEmployeeHubHash(): boolean {
-  if (typeof window === "undefined") return false;
-  const mapped = workSubFromHash(window.location.hash);
-  if (!mapped) return false;
-  const sel = workSelection(mapped);
-  return sel?.kind === "view" && sel.page === "employee";
-}
-
 function persistWidth(width: number): void {
   try {
     window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width));
@@ -132,7 +124,8 @@ export function Sidebar({
   const [dragging, setDragging] = useState(false);
   const dragRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
 
-  const collapsed = collapsedPref !== null ? collapsedPref : isWorkFamilyPage(activePage);
+  const [initialCollapsed] = useState(() => isWorkFamilyPage(activePage) || activePage === "employee");
+  const collapsed = collapsedPref !== null ? collapsedPref : initialCollapsed;
 
   const applyCollapsed = useCallback((next: boolean) => {
     setCollapsedPref(next);
@@ -168,12 +161,6 @@ export function Sidebar({
 
   const waitingGates = useWaitingGates();
   const [version, setVersion] = useState<string | null>(null);
-  const [, setHashTick] = useState(0);
-  useEffect(() => {
-    const onHash = () => setHashTick((n) => n + 1);
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
   useEffect(() => {
     let live = true;
     fetchOverview()
@@ -188,13 +175,12 @@ export function Sidebar({
 
   const workNavLabel = explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台";
   const employeeNavLabel = tx("数字员工", "Digital Employee");
-  const employeeHubActive = activePage === "work" && isEmployeeHubHash();
   const cornerBadge = collapsed
     ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
     : undefined;
 
   const isNavItemActive = (page: Page) =>
-    page === "work" ? isWorkFamilyPage(activePage) && !employeeHubActive : activePage === page;
+    page === "work" ? isWorkFamilyPage(activePage) : activePage === page;
 
   const asideStyle: CSSProperties | undefined = !collapsed
     ? ({ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties)
@@ -281,11 +267,12 @@ export function Sidebar({
         <nav className={cn("shrink-0 space-y-0.5 px-2 py-2.5", collapsed && "lg:px-1.5")}>
           {NAV_ITEMS.map(({ page, icon: Icon }) => {
             const active = isNavItemActive(page);
-            const label = workNavLabel;
+            const label = page === "employee" ? employeeNavLabel : workNavLabel;
             return (
               <button
                 key={page}
                 type="button"
+                data-sidebar-employee-hub={page === "employee" ? "" : undefined}
                 onClick={() => onNavigate(page)}
                 title={collapsed ? label : undefined}
                 aria-label={collapsed ? label : undefined}
@@ -312,32 +299,16 @@ export function Sidebar({
               </button>
             );
           })}
-          <button
-            type="button"
-            data-sidebar-employee-hub=""
-            onClick={() => {
-              window.location.hash = "#work/view/employee";
-              onClose();
-            }}
-            title={collapsed ? employeeNavLabel : undefined}
-            aria-label={collapsed ? employeeNavLabel : undefined}
-            aria-current={employeeHubActive ? "page" : undefined}
-            className={cn(
-              "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              collapsed && "relative lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
-              employeeHubActive
-                ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground")
-                : "text-muted-foreground hover:bg-accent hover:text-foreground",
-            )}
-          >
-            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span className={cn("min-w-0 truncate text-left", collapsed && "lg:hidden")}>{employeeNavLabel}</span>
-          </button>
         </nav>
 
         <div className="flex-1" aria-hidden="true" />
 
-        <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
+        <SettingsGroup
+          activePage={activeSettingsPage}
+          onOpen={onOpenSettings}
+          collapsed={collapsed}
+          explicitLocale={explicitLocale}
+        />
 
         <div className={cn("shrink-0 space-y-1.5 border-t border-border/60 px-2 py-2.5", collapsed && "lg:px-1.5")}>
           <LocaleSwitcher collapsed={collapsed} />
@@ -544,10 +515,12 @@ function SettingsGroup({
   activePage,
   onOpen,
   collapsed = false,
+  explicitLocale = null,
 }: {
   activePage: SettingsPageId | null;
   onOpen: (page: SettingsPageId) => void;
   collapsed?: boolean;
+  explicitLocale?: Locale | null;
 }) {
   const { tx } = useWorkLocale();
   const settingsLabel = tx("设置", "Settings");
@@ -571,15 +544,22 @@ function SettingsGroup({
     <nav aria-label={settingsLabel} className={cn("shrink-0 border-t border-border/60 px-2 py-2", collapsed && "lg:px-1.5")}>
       <button
         type="button"
-        onClick={toggle}
-        aria-expanded={expanded}
-        aria-controls={SETTINGS_LIST_ID}
+        onClick={() => {
+          if (collapsed) {
+            onOpen(activePage ?? DEFAULT_SETTINGS_PAGE);
+            return;
+          }
+          toggle();
+        }}
+        aria-expanded={collapsed ? undefined : expanded}
+        aria-controls={collapsed ? undefined : SETTINGS_LIST_ID}
+        aria-current={collapsed && activePage !== null ? "page" : undefined}
         title={collapsed ? settingsLabel : undefined}
         aria-label={collapsed ? settingsLabel : undefined}
         className={cn(
           "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
-          activePage !== null && !expanded
+          activePage !== null && (!expanded || collapsed)
             ? cn("bg-primary/10 text-primary", collapsed && "lg:bg-accent lg:text-foreground")
             : "text-muted-foreground hover:bg-accent hover:text-foreground",
         )}
@@ -591,17 +571,18 @@ function SettingsGroup({
           className={cn("h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90", collapsed && "lg:hidden")}
         />
       </button>
-      <ul id={SETTINGS_LIST_ID} hidden={!expanded} className="mt-0.5 space-y-0.5">
-        {SETTINGS_PAGES.map(({ id, label, icon: Icon }) => {
+      <ul id={SETTINGS_LIST_ID} hidden={!expanded} className={cn("mt-0.5 space-y-0.5", collapsed && "lg:hidden")}>
+        {SETTINGS_PAGES.map(({ id, label, labelEn, labelZh, icon: Icon }) => {
           const active = id === activePage;
+          const itemLabel = explicitLocale === "zh" ? labelZh : explicitLocale === "en" ? labelEn : label;
           return (
             <li key={id}>
               <button
                 type="button"
                 onClick={() => onOpen(id)}
                 aria-current={active ? "page" : undefined}
-                title={collapsed ? label : undefined}
-                aria-label={collapsed ? label : undefined}
+                title={collapsed ? itemLabel : undefined}
+                aria-label={collapsed ? itemLabel : undefined}
                 className={cn(
                   "flex w-full items-center gap-2.5 rounded-md py-1.5 pointer-coarse:py-3 pl-8 pr-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   collapsed && "lg:mx-auto lg:h-7 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
@@ -609,7 +590,7 @@ function SettingsGroup({
                 )}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className={cn("truncate", collapsed && "lg:hidden")}>{label}</span>
+                <span className={cn("truncate", collapsed && "lg:hidden")}>{itemLabel}</span>
               </button>
             </li>
           );

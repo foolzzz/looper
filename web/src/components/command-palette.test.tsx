@@ -429,13 +429,14 @@ describe("CommandPalette", () => {
       }),
     );
 
+    const onNavigatePage = vi.fn();
     const onOpenSettings = vi.fn();
     await act(async () => {
       root.render(
         <CommandPalette
           open
           onClose={vi.fn()}
-          onNavigatePage={vi.fn()}
+          onNavigatePage={onNavigatePage}
           onNavigateWork={vi.fn()}
           onOpenSettings={onOpenSettings}
         />,
@@ -529,13 +530,14 @@ describe("CommandPalette", () => {
       }),
     );
 
+    const onNavigatePage = vi.fn();
     const onOpenSettings = vi.fn();
     await act(async () => {
       root.render(
         <CommandPalette
           open
           onClose={vi.fn()}
-          onNavigatePage={vi.fn()}
+          onNavigatePage={onNavigatePage}
           onNavigateWork={vi.fn()}
           onOpenSettings={onOpenSettings}
         />,
@@ -566,7 +568,8 @@ describe("CommandPalette", () => {
     await act(async () => {
       releaseOpt.click();
     });
-    expect(onOpenSettings).toHaveBeenCalledWith("managers");
+    expect(onNavigatePage).toHaveBeenCalledWith("employee");
+    expect(onOpenSettings).not.toHaveBeenCalled();
   });
 
   it("degrades gracefully when pool and playbooks endpoints fail or return empty", async () => {

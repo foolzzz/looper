@@ -74,16 +74,60 @@ describe("Sidebar global navigation", () => {
     expect(onNavigate).toHaveBeenCalledWith("work");
 
     act(() => buttons[1].click());
-    expect(window.location.hash).toBe("#work/view/employee");
+    expect(onNavigate).toHaveBeenCalledWith("employee");
   });
 
-  it("highlights Digital Employee nav item instead of Work when hash is #work/view/employee", async () => {
-    activePage = "work";
-    window.history.replaceState(null, "", "#work/view/employee");
+  it("highlights Digital Employee nav item instead of Work when activePage is employee", async () => {
+    activePage = "employee";
+    window.history.replaceState(null, "", "#employee");
     await render();
     const buttons = [...host.querySelectorAll("nav")[0].querySelectorAll("button")];
     expect(buttons[0].getAttribute("aria-current")).toBeNull();
     expect(buttons[1].getAttribute("aria-current")).toBe("page");
+  });
+
+  it("keeps sidebar width stable across L1 switches and opens Settings directly from 48px rail", async () => {
+    const onOpenSettings = vi.fn();
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar
+            activePage="work"
+            activeSettingsPage={null}
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={onOpenSettings}
+            open
+            onClose={vi.fn()}
+          />
+        </WaitingGatesProvider>,
+      );
+    });
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
+
+    // Switching L1 route to settings does not jump the sidebar open from 48px to 224px.
+    await act(async () => {
+      root.render(
+        <WaitingGatesProvider>
+          <Sidebar
+            activePage="settings"
+            activeSettingsPage="providers"
+            activeProjectId={null}
+            onNavigate={onNavigate}
+            onOpenProject={vi.fn()}
+            onOpenSettings={onOpenSettings}
+            open
+            onClose={vi.fn()}
+          />
+        </WaitingGatesProvider>,
+      );
+    });
+    expect(host.querySelector("aside")?.getAttribute("data-collapsed")).toBe("true");
+    const settingsBtn = host.querySelector<HTMLButtonElement>('nav[aria-label="设置"] > button')!;
+    expect(settingsBtn.getAttribute("aria-current")).toBe("page");
+    act(() => { settingsBtn.click(); });
+    expect(onOpenSettings).toHaveBeenCalledWith("providers");
   });
 
   it("shows waiting gates badge on Work 工作台 with singular/plural labels and 99+ cap", async () => {
