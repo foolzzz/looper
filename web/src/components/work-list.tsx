@@ -1,11 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus } from "lucide-react";
+import { Archive, ChevronDown, ChevronRight, Folder, FolderOpen, Loader2, PanelLeftClose, Plus, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { LABEL } from "@/components/registry-ui";
 import { ProjectDialog } from "@/components/project-dialog";
 import { SandboxExemptBadge } from "@/components/sandbox-exempt-badge";
 import { deleteTask, fetchTasks, isActiveTask, isTaskGroup, stopTask, type Project, type TaskInfo } from "@/lib/api";
+import { useWorkLocale, type Locale } from "@/lib/i18n";
 import { waitForTaskInactive } from "@/lib/task-stop-wait";
 import { errorText } from "@/lib/use-action";
 import { useProjects } from "@/lib/use-projects";
@@ -15,14 +16,19 @@ import { WorkUserGates } from "@/components/work-user-gates";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import {
   archiveTask,
+  fetchArchivedTasks,
+  isArchivableTaskStatus,
   needsYouHeading,
   operationExists,
+  taskTitle,
+  unarchiveTask,
   unavailableCopy,
   useWorkSection,
   waitingHeading,
   waitingTotal,
   workAttention,
   workProjectSub,
+  workStatusLabel,
   workStorage,
   type WorkSelection,
   type WorkTask,
@@ -33,18 +39,18 @@ const FOCUS = "focus-visible:outline-none focus-visible:ring-1 focus-visible:rin
 const FILTER = `h-8 w-full pointer-coarse:h-11 rounded-md border border-input bg-transparent px-2 text-xs text-foreground ${FOCUS}`;
 const HEADER_ICON_BTN = `flex h-6 w-6 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45 ${FOCUS}`;
 
-const STATUSES: [string, string][] = [
-  ["", "全部状态"],
-  ["init", "待开始"],
-  ["running", "运行中"],
-  ["waiting", "等待中"],
-  ["waiting_user", "等你回复"],
-  ["awaiting_budget", "等你决定花费"],
-  ["pending", "排队中"],
-  ["completed", "已完成"],
-  ["failed", "失败"],
-  ["cancelled", "已取消"],
-  ["stopped", "已停止"],
+const STATUS_OPTIONS: { value: string; zh: string; en: string }[] = [
+  { value: "", zh: "全部状态", en: "All statuses" },
+  { value: "init", zh: "待开始", en: "Not started" },
+  { value: "running", zh: "运行中", en: "Running" },
+  { value: "waiting", zh: "等待中", en: "Waiting" },
+  { value: "waiting_user", zh: "等你回复", en: "Waiting for your reply" },
+  { value: "awaiting_budget", zh: "等你决定花费", en: "Awaiting budget decision" },
+  { value: "pending", zh: "排队中", en: "Queued" },
+  { value: "completed", zh: "已完成", en: "Completed" },
+  { value: "failed", zh: "失败", en: "Failed" },
+  { value: "cancelled", zh: "已取消", en: "Cancelled" },
+  { value: "stopped", zh: "已停止", en: "Stopped" },
 ];
 
 export function WorkList({
@@ -76,11 +82,17 @@ export function WorkList({
   onFinder: (available: boolean) => void;
   onFind: () => void;
 }) {
+  const { locale, tx } = useWorkLocale();
   const { projects, projectsRoot, error: projectsError } = useProjects();
   const open = useWorkSection<WorkTask>("open", true);
   const [projectFilter, setProjectFilter] = useState(() => workStorage.filters().project);
   const [statusFilter, setStatusFilter] = useState(() => workStorage.filters().status);
   const ended = useWorkSection<WorkTask>("ended", true, projectFilter, statusFilter);
+  const [archivedTasks, setArchivedTasks] = useState<WorkTask[]>([]);
+  const [archivedRefreshToken, setArchivedRefreshToken] = useState(0);
+  const [projectTreeRefreshToken, setProjectTreeRefreshToken] = useState(0);
+  const [restoringTaskId, setRestoringTaskId] = useState<string | null>(null);
+  const [archiveRestoreError, setArchiveRestoreError] = useState<string | null>(null);
   const [waitingOpen, setWaitingOpen] = useState(false);
   const [unstartedOpen, setUnstartedOpen] = useState(true);
   const [finder, setFinder] = useState<boolean | null>(null);
@@ -93,10 +105,21 @@ export function WorkList({
   const lastTaskRefreshRef = useRef(taskRefreshToken);
 
   useEffect(() => {
+    const ctrl = new AbortController();
+    let live = true;
+    fetchArchivedTasks(ctrl.signal).then(
+      (rows) => { if (live && !ctrl.signal.aborted) setArchivedTasks(rows); },
+      () => { if (live && !ctrl.signal.aborted) setArchivedTasks([]); },
+    );
+    return () => { live = false; ctrl.abort(); };
+  }, [taskRefreshToken, archivedRefreshToken]);
+
+  useEffect(() => {
     if (taskRefreshToken === lastTaskRefreshRef.current) return;
     lastTaskRefreshRef.current = taskRefreshToken;
     open.retry();
     ended.retry();
+    setProjectTreeRefreshToken((n) => n + 1);
   }, [taskRefreshToken, open.retry, ended.retry]);
 
   const selectedProjectId = selection.kind === "project" ? selection.projectId : "";
@@ -196,13 +219,38 @@ export function WorkList({
   };
 
   const selectedTaskId = selection.kind === "task" ? selection.taskId : "";
+  const archivedTaskIds = useMemo(() => new Set(archivedTasks.map((t) => t.task_id)), [archivedTasks]);
 
-  const handleArchiveTask = async (task: WorkTask) => {
-    await archiveTask(task.task_id);
+  const handleArchiveTaskById = useCallback(async (taskId: string) => {
+    await archiveTask(taskId);
     open.retry();
     ended.retry();
-    if (selectedTaskId === task.task_id) {
+    setArchivedRefreshToken((n) => n + 1);
+    setProjectTreeRefreshToken((n) => n + 1);
+    if (selectedTaskId === taskId) {
       onOpenManager("manager");
+    }
+  }, [open.retry, ended.retry, selectedTaskId, onOpenManager]);
+
+  const handleArchiveTask = async (task: WorkTask) => {
+    await handleArchiveTaskById(task.task_id);
+  };
+
+  const handleUnarchiveTask = async (taskId: string) => {
+    if (restoringTaskId) return;
+    setRestoringTaskId(taskId);
+    setArchiveRestoreError(null);
+    try {
+      await unarchiveTask(taskId);
+      setArchivedTasks((prev) => prev.filter((t) => t.task_id !== taskId));
+      open.retry();
+      ended.retry();
+      setArchivedRefreshToken((n) => n + 1);
+      setProjectTreeRefreshToken((n) => n + 1);
+    } catch (err) {
+      setArchiveRestoreError(errorText(err));
+    } finally {
+      setRestoringTaskId(null);
     }
   };
 
@@ -211,11 +259,13 @@ export function WorkList({
       await stopTask(task.task_id);
       const ctrl = new AbortController();
       const stopped = await waitForTaskInactive(task.task_id, ctrl.signal);
-      if (!stopped) throw new Error("等待任务停止超时，请稍后重试删除");
+      if (!stopped) throw new Error(tx("等待任务停止超时，请稍后重试删除", "Timed out waiting for task to stop; please try deleting again"));
     }
     await deleteTask(task.task_id);
     open.retry();
     ended.retry();
+    setArchivedRefreshToken((n) => n + 1);
+    setProjectTreeRefreshToken((n) => n + 1);
     if (selectedTaskId === task.task_id) {
       onOpenManager("manager");
     }
@@ -233,26 +283,27 @@ export function WorkList({
 
   const selectedInOpen = Boolean(selectedTaskId && open.items.some((task) => task.task_id === selectedTaskId));
   const selectedInEnded = Boolean(selectedTaskId && ended.items.some((task) => task.task_id === selectedTaskId));
+  const selectedInArchived = Boolean(selectedTaskId && archivedTasks.some((task) => task.task_id === selectedTaskId));
   const openDefaultExpanded = open.items.length > 0 || Boolean(open.error) || open.missing;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background">
       {onCollapseLeft && (
         <div className="flex h-9 shrink-0 items-center justify-between border-b border-border/60 px-3">
-          <span className="text-[11px] font-medium text-muted-foreground">工作台</span>
+          <span className="text-[11px] font-medium text-muted-foreground">{tx("工作台", "Work")}</span>
           <button
             type="button"
             onClick={onCollapseLeft}
-            aria-label="收起左栏"
-            title="收起左栏 (⌘\)"
+            aria-label={tx("收起左栏", "Collapse left pane")}
+            title={tx("收起左栏 (⌘\\)", "Collapse left pane (⌘\\)")}
             className={HEADER_ICON_BTN}
           >
             <PanelLeftClose className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
-      <div ref={scroller} aria-label="工作台任务" onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
-        <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">前台协同</div>
+      <div ref={scroller} aria-label={tx("工作台任务", "Work tasks")} onScroll={saveScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
+        <div className="px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("前台协同", "Collaboration")}</div>
         <WorkAgentSessions
           selection={selection}
           activeManagerSessionId={activeManagerSessionId}
@@ -271,10 +322,10 @@ export function WorkList({
           onOpenGates={onOpenGates}
         />
 
-        <div className="mt-1 border-t border-border/60 px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">后台执行</div>
+        <div className="mt-1 border-t border-border/60 px-3 pt-2 pb-0.5 text-[10px] font-semibold tracking-wider text-muted-foreground/65">{tx("后台执行", "Background")}</div>
         <WorkCollapsibleSection
           id="projects"
-          title="项目"
+          title={tx("项目", "Projects")}
           count={projects && projects.length > 0 ? projects.length : undefined}
           defaultOpen={true}
           forceOpen={selection.kind === "project"}
@@ -283,8 +334,8 @@ export function WorkList({
             <button
               type="button"
               onClick={() => setCreatingProject(true)}
-              aria-label="新建项目"
-              title="新建项目"
+              aria-label={tx("新建项目", "New project")}
+              title={tx("新建项目", "New project")}
               className={HEADER_ICON_BTN}
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -294,7 +345,7 @@ export function WorkList({
           {projects === null ? (
             projectsError && <p className="px-2 py-1 text-xs text-destructive">{projectsError}</p>
           ) : projects.length === 0 ? (
-            <p className="px-2 py-1 text-xs text-muted-foreground">暂无项目</p>
+            <p className="px-2 py-1 text-xs text-muted-foreground">{tx("暂无项目", "No projects")}</p>
           ) : (
             <div className="space-y-0.5">
               {projects.map((p) => {
@@ -307,9 +358,9 @@ export function WorkList({
                       <button
                         type="button"
                         onClick={() => toggleProjectExpanded(p.project_id)}
-                        aria-label={expanded ? "收起项目任务" : "展开项目任务"}
+                        aria-label={expanded ? tx("收起项目任务", "Collapse project tasks") : tx("展开项目任务", "Expand project tasks")}
                         aria-expanded={expanded}
-                        title={expanded ? "收起项目任务" : "展开项目任务"}
+                        title={expanded ? tx("收起项目任务", "Collapse project tasks") : tx("展开项目任务", "Expand project tasks")}
                         className={cn(
                           "flex h-6 w-5 shrink-0 pointer-coarse:h-11 pointer-coarse:w-8 items-center justify-center rounded-md text-muted-foreground/80 transition-colors hover:bg-accent/75 hover:text-foreground",
                           FOCUS,
@@ -332,7 +383,10 @@ export function WorkList({
                           }
                           navigateProject(p.project_id);
                         }}
-                        title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`}
+                        title={`${p.name}${p.work_dir ? ` — ${p.work_dir}` : ""}\n${tx(
+                          `${p.task_count} 个任务，${p.active_count} 个进行中`,
+                          `${p.task_count} ${p.task_count === 1 ? "task" : "tasks"}, ${p.active_count} active`,
+                        )}`}
                         className={cn(
                           "flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1.5 pointer-coarse:min-h-11 text-[12.5px] leading-[1.35] transition-colors",
                           isCurrentProject
@@ -350,12 +404,12 @@ export function WorkList({
                           <span className="flex shrink-0 items-center gap-1 text-[11px] tabular-nums text-primary">
                             <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
                             {p.active_count}
-                            <span className="sr-only"> active</span>
+                            <span className="sr-only">{tx(" 个进行中", " active")}</span>
                           </span>
                         ) : (
                           <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                             {p.task_count}
-                            <span className="sr-only">{p.task_count === 1 ? " task" : " tasks"}</span>
+                            <span className="sr-only">{tx(" 个任务", p.task_count === 1 ? " task" : " tasks")}</span>
                           </span>
                         )}
                       </a>
@@ -364,11 +418,14 @@ export function WorkList({
                       <ProjectTaskTree
                         project={p}
                         selectedTaskId={selectedTaskId}
+                        archivedTaskIds={archivedTaskIds}
+                        refreshToken={projectTreeRefreshToken}
                         onOpenTask={(taskId) => {
                           saveScroll();
                           workStorage.setLastProject(p.project_id);
                           onOpenTask(taskId);
                         }}
+                        onArchiveTask={handleArchiveTaskById}
                       />
                     )}
                   </div>
@@ -380,15 +437,15 @@ export function WorkList({
 
         <WorkCollapsibleSection
           id="active"
-          title="后台任务"
-          ariaLabel="进行中任务"
+          title={tx("后台任务", "Background tasks")}
+          ariaLabel={tx("进行中任务", "Active tasks")}
           ariaBusy={open.loading}
           count={open.items.length > 0 ? open.items.length : undefined}
           defaultOpen={openDefaultExpanded}
           forceOpen={selectedInOpen}
           bodyClassName="pb-1.5"
         >
-          <SectionState section="open" state={open} empty="暂无进行中任务" />
+          <SectionState section="open" state={open} empty={tx("暂无进行中任务", "No active tasks")} locale={locale} tx={tx} />
           <AttentionGroups
             tasks={open.items}
             paging={Boolean(open.next)}
@@ -397,19 +454,21 @@ export function WorkList({
             selection={selection}
             waitingOpen={waitingOpen}
             unstartedOpen={unstartedOpen}
+            locale={locale}
+            tx={tx}
             onToggleWaiting={() => setWaitingOpen((openNow) => !openNow)}
             onToggleUnstarted={() => setUnstartedOpen((openNow) => !openNow)}
             onOpenTask={openTask}
             onArchiveTask={handleArchiveTask}
             onDeleteTask={handleDeleteTask}
           />
-          {open.next && <More loading={open.loading} onClick={open.loadMore} />}
+          {open.next && <More loading={open.loading} onClick={open.loadMore} label={tx("加载更多", "Load more")} />}
         </WorkCollapsibleSection>
 
         <WorkCollapsibleSection
           id="ended"
-          title="最近完成"
-          ariaLabel="最近完成"
+          title={tx("最近完成", "Recently completed")}
+          ariaLabel={tx("最近完成", "Recently completed")}
           ariaBusy={ended.loading}
           count={ended.items.length > 0 ? ended.items.length : undefined}
           defaultOpen={false}
@@ -417,19 +476,19 @@ export function WorkList({
           bodyClassName="pb-2"
         >
           <div className="grid grid-cols-2 gap-2 px-3 pb-2 pt-1">
-            <label className={LABEL}>项目
-              <select aria-label="最近完成任务的项目" className={FILTER} value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
-                <option value="">全部项目</option>
+            <label className={LABEL}>{tx("项目", "Project")}
+              <select aria-label={tx("最近完成任务的项目", "Project filter for completed tasks")} className={FILTER} value={projectFilter} onChange={(event) => setProjectFilter(event.target.value)}>
+                <option value="">{tx("全部项目", "All projects")}</option>
                 {(projects ?? []).map((project) => <option key={project.project_id} value={project.project_id}>{project.name}</option>)}
               </select>
             </label>
-            <label className={LABEL}>状态
-              <select aria-label="最近完成任务的状态" className={FILTER} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
-                {STATUSES.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}
+            <label className={LABEL}>{tx("状态", "Status")}
+              <select aria-label={tx("最近完成任务的状态", "Status filter for completed tasks")} className={FILTER} value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+                {STATUS_OPTIONS.map((opt) => <option key={opt.value || "all"} value={opt.value}>{tx(opt.zh, opt.en)}</option>)}
               </select>
             </label>
           </div>
-          <SectionState section="ended" state={ended} empty="暂无最近完成的任务" />
+          <SectionState section="ended" state={ended} empty={tx("暂无最近完成的任务", "No recently completed tasks")} locale={locale} tx={tx} />
           {ended.items.map((task) => (
             <WorkTaskLink
               key={task.task_id}
@@ -440,8 +499,73 @@ export function WorkList({
               onDelete={handleDeleteTask}
             />
           ))}
-          {ended.next && <More loading={ended.loading} onClick={ended.loadMore} />}
+          {ended.next && <More loading={ended.loading} onClick={ended.loadMore} label={tx("加载更多", "Load more")} />}
         </WorkCollapsibleSection>
+
+        {archivedTasks.length > 0 && (
+          <WorkCollapsibleSection
+            id="archived"
+            title={tx(`已归档任务 (${archivedTasks.length})`, `Archived tasks (${archivedTasks.length})`)}
+            ariaLabel={tx("已归档任务", "Archived tasks")}
+            defaultOpen={false}
+            forceOpen={selectedInArchived}
+            bodyClassName="px-1.5 pb-2"
+          >
+            {archiveRestoreError && (
+              <p role="alert" className="px-2 pb-1 text-[11px] text-destructive [overflow-wrap:anywhere]">{archiveRestoreError}</p>
+            )}
+            <div className="space-y-0.5">
+              {archivedTasks.map((task) => {
+                const title = taskTitle(task.title, task.created_at, task.task_id, locale);
+                const current = selectedTaskId === task.task_id;
+                const restoring = restoringTaskId === task.task_id;
+                return (
+                  <div key={task.task_id} className="group flex items-center gap-1">
+                    <a
+                      href={`#work/task/${encodeURIComponent(task.task_id)}`}
+                      aria-current={current ? "page" : undefined}
+                      title={title}
+                      onClick={(event) => {
+                        if (!isPlainClick(event)) return;
+                        event.preventDefault();
+                        openTask(task);
+                      }}
+                      className={cn(
+                        "flex min-w-0 flex-1 flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left transition-colors pointer-coarse:min-h-11",
+                        current
+                          ? "bg-muted/85 font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                        FOCUS,
+                      )}
+                    >
+                      <span className="truncate text-[12px] leading-[1.35] font-medium">{title}</span>
+                      <span className="truncate text-[11px] leading-tight text-muted-foreground/85">
+                        {workStatusLabel(task.status, locale)}
+                        {task.project_name ? ` · ${task.project_name}` : ""}
+                      </span>
+                    </a>
+                    <button
+                      type="button"
+                      disabled={restoringTaskId !== null}
+                      onClick={() => void handleUnarchiveTask(task.task_id)}
+                      aria-label={tx(`恢复任务 ${title}`, `Restore task ${title}`)}
+                      title={tx("恢复任务", "Restore task")}
+                      className={cn(
+                        "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 px-1.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-45",
+                        FOCUS,
+                      )}
+                    >
+                      {restoring
+                        ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                        : <RotateCcw className="h-3 w-3" aria-hidden="true" />}
+                      <span>{tx("恢复", "Restore")}</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </WorkCollapsibleSection>
+        )}
       </div>
 
       {creatingProject && createPortal(
@@ -468,6 +592,8 @@ function AttentionGroups({
   selection,
   waitingOpen,
   unstartedOpen,
+  locale,
+  tx,
   onToggleWaiting,
   onToggleUnstarted,
   onOpenTask,
@@ -481,6 +607,8 @@ function AttentionGroups({
   selection: WorkSelection;
   waitingOpen: boolean;
   unstartedOpen: boolean;
+  locale: Locale;
+  tx: (zh: string, en: string) => string;
   onToggleWaiting: () => void;
   onToggleUnstarted: () => void;
   onOpenTask: (task: WorkTask) => void;
@@ -504,7 +632,7 @@ function AttentionGroups({
     <>
       {showNeedsYou && (
         <div data-work-group="needs_you">
-          <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging)}</h2>
+          <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{needsYouHeading(needsYouTotal, needsYou.length, paging, locale)}</h2>
           {needsYou.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
           ))}
@@ -513,7 +641,7 @@ function AttentionGroups({
       {active.length > 0 && (
         <div data-work-group="active">
           {showNeedsYou && (
-            <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">进行中</h2>
+            <h2 className="px-3 pt-1.5 text-[11px] font-medium text-muted-foreground">{tx("进行中", "In progress")}</h2>
           )}
           {active.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
@@ -531,7 +659,7 @@ function AttentionGroups({
             {unstartedExpanded
               ? <ChevronDown className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
               : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
-            <span>未启动草稿 · {unstarted.length}</span>
+            <span>{tx(`未启动草稿 · ${unstarted.length}`, `Unstarted drafts · ${unstarted.length}`)}</span>
           </button>
           {unstartedExpanded && unstarted.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
@@ -549,7 +677,7 @@ function AttentionGroups({
             {waitingExpanded
               ? <ChevronDown className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
               : <ChevronRight className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />}
-            <span>{waitingHeading(total, waiting.length, paging)}</span>
+            <span>{waitingHeading(total, waiting.length, paging, locale)}</span>
           </button>
           {waitingExpanded && waiting.map((task) => (
             <WorkTaskLink key={task.task_id} task={task} current={current(task)} onActivate={() => onOpenTask(task)} onArchive={onArchiveTask} onDelete={onDeleteTask} />
@@ -564,29 +692,33 @@ function SectionState<T>({
   section,
   state,
   empty,
+  locale,
+  tx,
 }: {
   section: "open" | "ended" | "schedules";
   state: { items: T[]; error: string | null; missing: boolean; loading: boolean; retry: () => void };
   empty: string;
+  locale: Locale;
+  tx: (zh: string, en: string) => string;
 }) {
-  if (state.missing) return <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">{unavailableCopy(section)}</p>;
+  if (state.missing) return <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">{unavailableCopy(section, locale)}</p>;
   if (state.error) {
     return (
       <div role="alert" className="space-y-1.5 px-3 py-1.5">
         <p className="text-xs text-destructive">{state.error}</p>
-        <Button type="button" variant="outline" size="sm" onClick={state.retry}>重试</Button>
+        <Button type="button" variant="outline" size="sm" onClick={state.retry}>{tx("重试", "Retry")}</Button>
       </div>
     );
   }
-  if (state.loading && state.items.length === 0) return <p className="px-3 py-1.5 text-xs text-muted-foreground">正在加载…</p>;
+  if (state.loading && state.items.length === 0) return <p className="px-3 py-1.5 text-xs text-muted-foreground">{tx("正在加载…", "Loading…")}</p>;
   if (state.items.length === 0) return <p className="px-3 py-1.5 text-xs text-muted-foreground">{empty}</p>;
   return null;
 }
 
-function More({ loading, onClick }: { loading: boolean; onClick: () => void }) {
+function More({ loading, onClick, label }: { loading: boolean; onClick: () => void; label: string }) {
   return (
     <div className="px-3 py-1.5">
-      <Button type="button" variant="outline" size="sm" disabled={loading} onClick={onClick}>加载更多</Button>
+      <Button type="button" variant="outline" size="sm" disabled={loading} onClick={onClick}>{label}</Button>
     </div>
   );
 }
@@ -626,16 +758,24 @@ function ProjectTaskStatusIndicator({ status }: { status: string }) {
 function ProjectTaskTree({
   project,
   selectedTaskId,
+  archivedTaskIds,
+  refreshToken,
   onOpenTask,
+  onArchiveTask,
 }: {
   project: Project;
   selectedTaskId: string;
+  archivedTaskIds: Set<string>;
+  refreshToken: number;
   onOpenTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string) => Promise<void>;
 }) {
+  const { tx } = useWorkLocale();
   const [items, setItems] = useState<TaskInfo[]>([]);
   const [nextBefore, setNextBefore] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [archivingTaskId, setArchivingTaskId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const seqRef = useRef(0);
@@ -658,7 +798,7 @@ function ProjectTaskTree({
         setLoading(false);
       });
     return () => { alive = false; };
-  }, [project.project_id, project.task_count, project.active_count, reloadToken]);
+  }, [project.project_id, project.task_count, project.active_count, reloadToken, refreshToken]);
 
   const loadMore = () => {
     if (!nextBefore || loadingMore) return;
@@ -689,17 +829,35 @@ function ProjectTaskTree({
       });
   };
 
-  const sorted = useMemo(() => sortProjectTreeTasks(items), [items]);
+  const handleArchive = async (taskId: string) => {
+    if (archivingTaskId) return;
+    setArchivingTaskId(taskId);
+    setError(null);
+    try {
+      await onArchiveTask(taskId);
+      setItems((prev) => prev.filter((item) => item.task_id !== taskId));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setArchivingTaskId(null);
+    }
+  };
+
+  const visibleItems = useMemo(
+    () => items.filter((item) => !archivedTaskIds.has(item.task_id)),
+    [items, archivedTaskIds],
+  );
+  const sorted = useMemo(() => sortProjectTreeTasks(visibleItems), [visibleItems]);
   const hasMore = Boolean(nextBefore);
 
   return (
     <div
       role="group"
-      aria-label={`${project.name} 的任务`}
+      aria-label={tx(`${project.name} 的任务`, `Tasks in ${project.name}`)}
       className="ml-3.5 mt-0.5 space-y-0.5 border-l border-border/60 pl-2"
     >
       {loading && items.length === 0 ? (
-        <p className="px-2 py-1 text-[11px] text-muted-foreground">正在加载任务…</p>
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">{tx("正在加载任务…", "Loading tasks…")}</p>
       ) : error && items.length === 0 ? (
         <div role="alert" className="flex items-center gap-2 px-2 py-1 text-[11px] text-destructive">
           <span className="min-w-0 flex-1 truncate">{error}</span>
@@ -708,38 +866,59 @@ function ProjectTaskTree({
             onClick={() => setReloadToken((n) => n + 1)}
             className={cn("shrink-0 text-foreground underline", FOCUS)}
           >
-            重试
+            {tx("重试", "Retry")}
           </button>
         </div>
       ) : sorted.length === 0 ? (
-        <p className="px-2 py-1 text-[11px] text-muted-foreground">暂无任务</p>
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">{tx("暂无任务", "No tasks")}</p>
       ) : (
         <>
           {sorted.map((task) => {
             const title = task.name || task.requirement || task.task_id;
             const current = selectedTaskId === task.task_id;
+            const canArchive = isArchivableTaskStatus(task.status);
+            const archiving = archivingTaskId === task.task_id;
             return (
-              <a
-                key={task.task_id}
-                href={`#work/task/${encodeURIComponent(task.task_id)}`}
-                aria-current={current ? "page" : undefined}
-                title={title}
-                onClick={(event) => {
-                  if (!isPlainClick(event)) return;
-                  event.preventDefault();
-                  onOpenTask(task.task_id);
-                }}
-                className={cn(
-                  "flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-[12px] leading-[1.35] transition-colors",
-                  current
-                    ? "bg-muted/85 font-medium text-foreground"
-                    : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
-                  FOCUS,
+              <div key={task.task_id} className="group flex items-center gap-0.5">
+                <a
+                  href={`#work/task/${encodeURIComponent(task.task_id)}`}
+                  aria-current={current ? "page" : undefined}
+                  title={title}
+                  onClick={(event) => {
+                    if (!isPlainClick(event)) return;
+                    event.preventDefault();
+                    onOpenTask(task.task_id);
+                  }}
+                  className={cn(
+                    "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-10 text-[12px] leading-[1.35] transition-colors",
+                    current
+                      ? "bg-muted/85 font-medium text-foreground"
+                      : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
+                    FOCUS,
+                  )}
+                >
+                  <ProjectTaskStatusIndicator status={task.status} />
+                  <span className="min-w-0 flex-1 truncate">{title}</span>
+                </a>
+                {canArchive && (
+                  <button
+                    type="button"
+                    disabled={archivingTaskId !== null}
+                    onClick={() => void handleArchive(task.task_id)}
+                    aria-label={tx(`归档任务 ${title}`, `Archive task ${title}`)}
+                    title={tx("归档任务", "Archive task")}
+                    className={cn(
+                      HEADER_ICON_BTN,
+                      "transition-opacity",
+                      archiving ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100",
+                    )}
+                  >
+                    {archiving
+                      ? <Loader2 className="h-3 w-3 motion-safe:animate-spin" aria-hidden="true" />
+                      : <Archive className="h-3 w-3" aria-hidden="true" />}
+                  </button>
                 )}
-              >
-                <ProjectTaskStatusIndicator status={task.status} />
-                <span className="min-w-0 flex-1 truncate">{title}</span>
-              </a>
+              </div>
             );
           })}
           {error && (
@@ -755,7 +934,7 @@ function ProjectTaskTree({
                 FOCUS,
               )}
             >
-              {loadingMore ? "加载中…" : "加载更多"}
+              {loadingMore ? tx("加载中…", "Loading…") : tx("加载更多", "Load more")}
             </button>
           )}
         </>

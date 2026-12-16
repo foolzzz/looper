@@ -21,6 +21,10 @@ export function getStoredLocale(): Locale | null {
   }
 }
 
+export function isExplicitEnglish(): boolean {
+  return getStoredLocale() === "en";
+}
+
 export function resolveLocale(stored: Locale | null = getStoredLocale()): Locale {
   if (stored === "zh" || stored === "en") {
     return stored;
@@ -45,6 +49,7 @@ export function applyLocale(next: Locale): Locale {
   }
   if (typeof document !== "undefined") {
     document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+    document.documentElement.dataset.locale = next;
   }
   if (typeof window !== "undefined") {
     try {
@@ -67,11 +72,13 @@ export function txStatic(zh: string, en: string, locale: Locale = resolveLocale(
 
 export function useLocale(): {
   locale: Locale;
+  storedLocale: Locale | null;
   isZh: boolean;
   setLocale: (next: Locale) => void;
   tx: (zh: string, en: string) => string;
 } {
-  const [locale, setLocaleState] = useState<Locale>(() => resolveLocale());
+  const [storedLocale, setStoredLocale] = useState<Locale | null>(getStoredLocale);
+  const locale = resolveLocale(storedLocale);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -86,14 +93,14 @@ export function useLocale(): {
     const onLocaleEvent = (event: Event) => {
       const detail = (event as CustomEvent<{ locale?: unknown }>).detail;
       if (isLocale(detail?.locale)) {
-        setLocaleState(detail.locale);
+        setStoredLocale(detail.locale);
       } else {
-        setLocaleState(resolveLocale());
+        setStoredLocale(getStoredLocale());
       }
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === LOCALE_STORAGE_KEY) {
-        setLocaleState(resolveLocale());
+        setStoredLocale(getStoredLocale());
       }
     };
     window.addEventListener(LOCALE_EVENT, onLocaleEvent);
@@ -105,7 +112,7 @@ export function useLocale(): {
   }, []);
 
   const setLocale = useCallback((next: Locale) => {
-    setLocaleState(next);
+    setStoredLocale(next);
     applyLocale(next);
   }, []);
 
@@ -116,8 +123,27 @@ export function useLocale(): {
 
   return {
     locale,
+    storedLocale,
     isZh: locale === "zh",
     setLocale,
     tx,
   };
+}
+
+/**
+ * Work shell & Sidebar locale hook: defaults to Chinese when `looper.locale` is unset so
+ * Chinese-first Work surfaces stay consistent and existing unit/E2E tests remain green,
+ * while explicit `EN` / `中文` choices immediately switch 100% of copy.
+ */
+export function useWorkLocale(): {
+  locale: Locale;
+  explicitLocale: Locale | null;
+  isZh: boolean;
+  setLocale: (next: Locale) => void;
+  tx: (zh: string, en: string) => string;
+} {
+  const { storedLocale, setLocale } = useLocale();
+  const locale: Locale = storedLocale === "en" ? "en" : "zh";
+  const tx = useCallback((zh: string, en: string) => (locale === "zh" ? zh : en), [locale]);
+  return { locale, explicitLocale: storedLocale, isZh: locale === "zh", setLocale, tx };
 }

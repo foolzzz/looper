@@ -17,6 +17,7 @@ import { GlobalAttentionPill } from "@/components/global-attention-pill";
 import { SignOut } from "@/components/sign-out";
 import { SETTINGS_PAGES, type SettingsPageId } from "@/lib/settings-pages";
 import { fetchOverview } from "@/lib/api";
+import { useWorkLocale } from "@/lib/i18n";
 import { useThemePreference, type ThemePreference } from "@/lib/theme";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
@@ -31,8 +32,8 @@ export function isWorkFamilyPage(page: Page): boolean {
   return WORK_FAMILY_PAGES.has(page);
 }
 
-const NAV_ITEMS: { page: Page; label: string; icon: React.ElementType }[] = [
-  { page: "work", label: "Work 工作台", icon: Layers },
+const NAV_ITEMS: { page: Page; icon: React.ElementType }[] = [
+  { page: "work", icon: Layers },
 ];
 
 interface SidebarProps {
@@ -115,6 +116,7 @@ export function Sidebar({
   onClose,
   hidden = false,
 }: SidebarProps) {
+  const { explicitLocale, tx } = useWorkLocale();
   const [collapsedPref, setCollapsedPref] = useState<boolean | null>(storedCollapsedPref);
   const [sidebarWidth, setSidebarWidth] = useState<number>(storedSidebarWidth);
   const [dragging, setDragging] = useState(false);
@@ -168,6 +170,7 @@ export function Sidebar({
     };
   }, []);
 
+  const workNavLabel = explicitLocale === "en" ? "Work" : explicitLocale === "zh" ? "工作台" : "Work 工作台";
   const cornerBadge = collapsed
     ? "lg:absolute lg:-right-0.5 lg:-top-0.5 lg:ml-0 lg:h-4 lg:min-w-4 lg:justify-center lg:px-1 lg:py-0 lg:text-[9px] lg:leading-none"
     : undefined;
@@ -217,8 +220,8 @@ export function Sidebar({
             type="button"
             data-sidebar-collapse=""
             onClick={toggleCollapsed}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            title={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
+            aria-label={collapsed ? tx("展开侧栏", "Expand sidebar") : tx("收起侧栏", "Collapse sidebar")}
+            title={collapsed ? tx("展开侧栏 (⌘B)", "Expand sidebar (⌘B)") : tx("收起侧栏 (⌘B)", "Collapse sidebar (⌘B)")}
             aria-expanded={!collapsed}
             className="hidden lg:flex h-8 w-8 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
@@ -227,7 +230,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close navigation"
+            aria-label={tx("关闭导航", "Close navigation")}
             className="-mr-1 flex h-9 w-9 shrink-0 pointer-coarse:h-11 pointer-coarse:w-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring lg:hidden"
           >
             <X className="h-4 w-4" />
@@ -239,15 +242,17 @@ export function Sidebar({
             <button
               type="button"
               onClick={onOpenCommandPalette}
-              aria-label="打开命令面板"
-              title={collapsed ? "搜索智能体、会话与任务 (⌘K)" : "搜索智能体、会话与任务"}
+              aria-label={tx("打开命令面板", "Open command palette")}
+              title={collapsed
+                ? tx("搜索智能体、会话与任务 (⌘K)", "Search agents, sessions & tasks (⌘K)")
+                : tx("搜索智能体、会话与任务", "Search agents, sessions & tasks")}
               className={cn(
                 "flex w-full items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:border-transparent lg:bg-transparent lg:px-0 lg:py-0",
               )}
             >
               <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>搜索 / 跳转…</span>
+              <span className={cn("min-w-0 flex-1 truncate text-left", collapsed && "lg:hidden")}>{tx("搜索 / 跳转…", "Search / Jump…")}</span>
               <kbd className={cn("shrink-0 rounded bg-muted/70 px-1 py-0.5 font-mono text-[10px]", collapsed && "lg:hidden")}>⌘K</kbd>
             </button>
           </div>
@@ -256,8 +261,9 @@ export function Sidebar({
         <GlobalAttentionPill collapsed={collapsed} onJumpWork={() => onNavigate("work")} />
 
         <nav className={cn("shrink-0 space-y-0.5 px-2 py-2.5", collapsed && "lg:px-1.5")}>
-          {NAV_ITEMS.map(({ page, label, icon: Icon }) => {
+          {NAV_ITEMS.map(({ page, icon: Icon }) => {
             const active = isNavItemActive(page);
+            const label = workNavLabel;
             return (
               <button
                 key={page}
@@ -295,9 +301,12 @@ export function Sidebar({
         <SettingsGroup activePage={activeSettingsPage} onOpen={onOpenSettings} collapsed={collapsed} />
 
         <div className={cn("shrink-0 space-y-1.5 border-t border-border/60 px-2 py-2.5", collapsed && "lg:px-1.5")}>
+          <LocaleSwitcher collapsed={collapsed} />
           <ThemeSwitcher collapsed={collapsed} />
           <SignOut collapsed={collapsed} />
-          <p className={cn("px-2 text-[11px] text-muted-foreground/80", collapsed && "lg:hidden")}>Looper Agent System</p>
+          <p className={cn("px-2 text-[11px] text-muted-foreground/80", collapsed && "lg:hidden")}>
+            {tx("Looper 智能体系统", "Looper Agent System")}
+          </p>
         </div>
       </aside>
 
@@ -305,7 +314,7 @@ export function Sidebar({
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整导航栏宽度"
+          aria-label={tx("调整导航栏宽度", "Resize sidebar")}
           aria-valuemin={SIDEBAR_MIN_WIDTH}
           aria-valuemax={SIDEBAR_MAX_WIDTH}
           aria-valuenow={collapsed ? SIDEBAR_RAIL_WIDTH : sidebarWidth}
@@ -366,26 +375,81 @@ export function Sidebar({
   );
 }
 
-const THEME_OPTIONS: { value: ThemePreference; label: string; icon: React.ElementType }[] = [
-  { value: "light", label: "浅色", icon: Sun },
-  { value: "dark", label: "深色", icon: Moon },
-  { value: "system", label: "自动", icon: Monitor },
+function LocaleSwitcher({ collapsed }: { collapsed: boolean }) {
+  const { locale, setLocale, tx } = useWorkLocale();
+  const nextLocale = locale === "zh" ? "en" : "zh";
+
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        data-locale-toggle=""
+        onClick={() => setLocale(nextLocale)}
+        aria-label={tx("当前语言：中文，点击切换至 English", "Language: English, click to switch to 中文")}
+        title={tx("语言：中文（点击切换 EN）", "Language: EN (click for 中文)")}
+        className="mx-auto flex h-8 w-8 items-center justify-center rounded-lg text-[11px] font-semibold text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {locale === "zh" ? "中" : "EN"}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      role="group"
+      aria-label={tx("界面语言", "Interface language")}
+      className="grid grid-cols-2 gap-0.5 rounded-lg bg-muted/60 p-0.5"
+    >
+      {([
+        { value: "zh", label: "中文" },
+        { value: "en", label: "EN" },
+      ] as const).map(({ value, label }) => {
+        const active = locale === value;
+        return (
+          <button
+            key={value}
+            type="button"
+            data-locale-option={value}
+            aria-pressed={active}
+            onClick={() => setLocale(value)}
+            className={cn(
+              "flex h-7 items-center justify-center rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              active
+                ? "bg-background text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+const THEME_OPTIONS: { value: ThemePreference; zh: string; en: string; icon: React.ElementType }[] = [
+  { value: "light", zh: "浅色", en: "Light", icon: Sun },
+  { value: "dark", zh: "深色", en: "Dark", icon: Moon },
+  { value: "system", zh: "自动", en: "Auto", icon: Monitor },
 ];
 
 function ThemeSwitcher({ collapsed }: { collapsed: boolean }) {
+  const { tx } = useWorkLocale();
   const { preference, setPreference } = useThemePreference();
 
   if (collapsed) {
     const idx = THEME_OPTIONS.findIndex((opt) => opt.value === preference);
     const current = THEME_OPTIONS[idx >= 0 ? idx : 1];
     const next = THEME_OPTIONS[(idx + 1) % THEME_OPTIONS.length];
+    const currentLabel = tx(current.zh, current.en);
+    const nextLabel = tx(next.zh, next.en);
     const Icon = current.icon;
     return (
       <button
         type="button"
         onClick={() => setPreference(next.value)}
-        aria-label={`外观主题：${current.label}，点击切换至${next.label}`}
-        title={`外观：${current.label}（点击切换）`}
+        aria-label={tx(`外观主题：${currentLabel}，点击切换至${nextLabel}`, `Theme: ${currentLabel}, click to switch to ${nextLabel}`)}
+        title={tx(`外观：${currentLabel}（点击切换）`, `Theme: ${currentLabel} (click to switch)`)}
         className="mx-auto flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       >
         <Icon className="h-4 w-4" aria-hidden="true" />
@@ -396,11 +460,12 @@ function ThemeSwitcher({ collapsed }: { collapsed: boolean }) {
   return (
     <div
       role="group"
-      aria-label="外观主题"
+      aria-label={tx("外观主题", "Appearance theme")}
       className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted/60 p-0.5"
     >
-      {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
+      {THEME_OPTIONS.map(({ value, zh, en, icon: Icon }) => {
         const active = preference === value;
+        const label = tx(zh, en);
         return (
           <button
             key={value}
@@ -445,6 +510,8 @@ function SettingsGroup({
   onOpen: (page: SettingsPageId) => void;
   collapsed?: boolean;
 }) {
+  const { tx } = useWorkLocale();
+  const settingsLabel = tx("设置", "Settings");
   const [expanded, setExpanded] = useState(() => storedOpen() ?? activePage !== null);
   const [shownFor, setShownFor] = useState(activePage);
   if (activePage !== shownFor) {
@@ -462,14 +529,14 @@ function SettingsGroup({
   };
 
   return (
-    <nav aria-label="Settings" className={cn("shrink-0 border-t border-border/60 px-2 py-2", collapsed && "lg:px-1.5")}>
+    <nav aria-label={settingsLabel} className={cn("shrink-0 border-t border-border/60 px-2 py-2", collapsed && "lg:px-1.5")}>
       <button
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
         aria-controls={SETTINGS_LIST_ID}
-        title={collapsed ? "Settings" : undefined}
-        aria-label={collapsed ? "Settings" : undefined}
+        title={collapsed ? settingsLabel : undefined}
+        aria-label={collapsed ? settingsLabel : undefined}
         className={cn(
           "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 pointer-coarse:py-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           collapsed && "lg:mx-auto lg:h-8 lg:w-8 lg:justify-center lg:px-0 lg:py-0",
@@ -479,7 +546,7 @@ function SettingsGroup({
         )}
       >
         <Sliders className="h-4 w-4 shrink-0" aria-hidden="true" />
-        <span className={cn("flex-1 text-left", collapsed && "lg:hidden")}>Settings</span>
+        <span className={cn("flex-1 text-left", collapsed && "lg:hidden")}>{settingsLabel}</span>
         <ChevronDown
           aria-hidden="true"
           className={cn("h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none", !expanded && "-rotate-90", collapsed && "lg:hidden")}

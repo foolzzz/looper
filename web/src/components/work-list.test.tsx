@@ -492,10 +492,10 @@ describe("Work list V3", () => {
     expect(calls.some((c) => c.url.includes("tasks/delete") && c.body.task_id === "t-draft")).toBe(true);
     expect(onOpenManager).toHaveBeenCalledWith("manager");
 
-    // Archive button calls /api/v1/tasks/done.
+    // Archive button prefers /api/v1/tasks/archive (falls back to /api/v1/tasks/done only on 404).
     const archiveInitBtn = unstarted.querySelector<HTMLButtonElement>('button[aria-label="归档任务 Init task"]')!;
     await click(archiveInitBtn);
-    expect(calls.some((c) => c.url.includes("tasks/done") && c.body.task_id === "t-init")).toBe(true);
+    expect(calls.some((c) => c.url.includes("tasks/archive") && c.body.task_id === "t-init")).toBe(true);
 
     // Non-draft delete uses inline confirm (no window.confirm).
     calls.length = 0;
@@ -566,5 +566,94 @@ describe("Work list V3", () => {
     await show();
     const again = host.querySelector('[aria-label="进行中任务"]')!;
     expect(again.textContent).toContain("此服务器尚不支持进行中任务。");
+  });
+
+  it("falls back to /api/v1/tasks/done when /api/v1/tasks/archive is missing, archives stopped tasks in project tree, and restores archived tasks", async () => {
+    const baseHandler = handler;
+    let archivedList: WorkTask[] = [
+      task({ task_id: "t-arch-1", title: "Archived memo", status: "stopped", group: "archived", project_name: "Beta" }),
+    ];
+    handler = (url, method, body) => {
+      if (url.includes("tasks/archived_list")) {
+        return { status: 200, body: { status: "ok", result: { items: archivedList } } };
+      }
+      if (url.includes("tasks/archive")) {
+        return { status: 404, body: { status: "error", error: { code: "not_found", message: `no POST ${url}` } } };
+      }
+      if (url.includes("tasks/unarchive")) {
+        archivedList = archivedList.filter((item) => item.task_id !== body.task_id);
+        return { status: 200, body: { status: "ok", result: { task_id: body.task_id, archived: false } } };
+      }
+      if (url.includes("tasks/page")) {
+        return {
+          status: 200,
+          body: {
+            status: "ok",
+            result: {
+              tasks: [
+                ...PROJECT_TASKS_PAGE_1,
+                {
+                  ...PROJECT_TASKS_PAGE_1[0],
+                  task_id: "pt-stopped",
+                  name: "Stopped build",
+                  requirement: "Stopped build",
+                  status: "stopped",
+                  group: "attention",
+                },
+                {
+                  ...PROJECT_TASKS_PAGE_1[0],
+                  task_id: "t-arch-1",
+                  name: "Archived memo",
+                  requirement: "Archived memo",
+                  status: "stopped",
+                  group: "archived",
+                },
+              ],
+              next_before: null,
+              counts: {},
+              hidden_scheduled: 0,
+            },
+          },
+        };
+      }
+      return baseHandler(url, method, body);
+    };
+
+    window.localStorage.setItem("looper.work.expandedProjects", JSON.stringify(["p-beta"]));
+    await show();
+
+    // Project task tree hides already-archived task IDs and shows hover archive button on stopped child task.
+    const tree = host.querySelector('[role="group"][aria-label="Beta 的任务"]')!;
+    expect(tree.querySelector('a[href="#work/task/t-arch-1"]')).toBeNull();
+    const archiveStoppedBtn = tree.querySelector<HTMLButtonElement>('button[aria-label="归档任务 Stopped build"]')!;
+    expect(archiveStoppedBtn).not.toBeNull();
+    await click(archiveStoppedBtn);
+    expect(calls.some((c) => c.url.includes("tasks/archive") && c.body.task_id === "pt-stopped")).toBe(true);
+    expect(calls.some((c) => c.url.includes("tasks/done") && c.body.task_id === "pt-stopped")).toBe(true);
+
+    // Bottom Archived tasks section is collapsed by default and supports one-click restore.
+    const archivedSection = host.querySelector('section[data-work-section="archived"]')!;
+    expect(archivedSection).not.toBeNull();
+    expect(archivedSection.getAttribute("data-open")).toBe("false");
+    expect(archivedSection.textContent).toContain("已归档任务 (1)");
+
+    await click(archivedSection.querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+    const restoreBtn = archivedSection.querySelector<HTMLButtonElement>('button[aria-label="恢复任务 Archived memo"]')!;
+    expect(restoreBtn).not.toBeNull();
+    await click(restoreBtn);
+    expect(calls.some((c) => c.url.includes("tasks/unarchive") && c.body.task_id === "t-arch-1")).toBe(true);
+    expect(host.querySelector('section[data-work-section="archived"]')).toBeNull();
+  });
+
+  it("renders pure English copy in WorkList when looper.locale is set to en", async () => {
+    window.localStorage.setItem("looper.locale", "en");
+    await show();
+    expect(host.textContent).toContain("Collaboration");
+    expect(host.textContent).toContain("Background");
+    expect(host.textContent).toContain("Projects");
+    expect(host.textContent).toContain("User Gates");
+    expect(host.textContent).toContain("Background tasks");
+    expect(host.textContent).toContain("Unstarted drafts · 1");
+    expect(host.textContent).toContain("Recently completed");
   });
 });

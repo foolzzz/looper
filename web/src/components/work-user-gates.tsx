@@ -3,6 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { WorkCollapsibleSection } from "@/components/work-collapsible-section";
 import { isPlainClick } from "@/components/work-row";
 import { fetchGates, GATES_CHANGED_EVENT, type GateListRow } from "@/lib/api";
+import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { useWaitingGates } from "@/lib/use-waiting-gates";
 import { cn } from "@/lib/utils";
@@ -20,6 +21,7 @@ export function WorkUserGates({
   onOpenTask: (taskId: string) => void;
   onOpenGates?: () => void;
 }) {
+  const { tx } = useWorkLocale();
   const waitingCount = useWaitingGates();
   const [rows, setRows] = useState<GateListRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -61,7 +63,7 @@ export function WorkUserGates({
   return (
     <WorkCollapsibleSection
       id="gates"
-      title="待确认门禁"
+      title={tx("待确认门禁", "User Gates")}
       ariaLabel="User Gates"
       count={effectiveCount > 0 ? effectiveCount : undefined}
       defaultOpen={effectiveCount > 0}
@@ -71,8 +73,8 @@ export function WorkUserGates({
           <button
             type="button"
             onClick={onOpenGates}
-            aria-label="查看全部门禁"
-            title="查看全部门禁"
+            aria-label={tx("查看全部门禁", "View all gates")}
+            title={tx("查看全部门禁", "View all gates")}
             className={HEADER_ICON_BTN}
           >
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -81,16 +83,16 @@ export function WorkUserGates({
       }
     >
       {loading && rows.length === 0 ? (
-        <p className="px-2 py-1 text-[11px] text-muted-foreground">正在加载…</p>
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">{tx("正在加载…", "Loading…")}</p>
       ) : error && rows.length === 0 ? (
         <div role="alert" className="flex items-center gap-2 px-2 py-1 text-[11px] text-destructive">
           <span className="min-w-0 flex-1 truncate">{error}</span>
           <button type="button" onClick={load} className={cn("shrink-0 text-foreground underline", FOCUS)}>
-            重试
+            {tx("重试", "Retry")}
           </button>
         </div>
       ) : rows.length === 0 ? (
-        <p className="px-2 py-1 text-[11px] text-muted-foreground">暂无待确认门禁</p>
+        <p className="px-2 py-1 text-[11px] text-muted-foreground">{tx("暂无待确认门禁", "No open user gates")}</p>
       ) : (
         <div className="space-y-0.5">
           {rows.map((row) => {
@@ -119,9 +121,11 @@ export function WorkUserGates({
                 <span className="truncate text-[12.5px] leading-[1.35] font-medium">{title}</span>
                 <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
                   <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
-                  <span className="min-w-0 truncate">{subtitle || "等待你回复"}</span>
+                  <span className="min-w-0 truncate">{subtitle || tx("等待你回复", "Waiting for your reply")}</span>
                   {row.agenda_open > 0 && (
-                    <span className="shrink-0 tabular-nums">· {row.agenda_open} 问</span>
+                    <span className="shrink-0 tabular-nums">
+                      {tx(`· ${row.agenda_open} 问`, `· ${row.agenda_open} ${row.agenda_open === 1 ? "q" : "qs"}`)}
+                    </span>
                   )}
                 </span>
               </a>

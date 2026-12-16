@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isExplicitEnglish, type Locale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { callV1, V1Error, type V1PendingConfirmation } from "@/lib/v1";
 
@@ -10,6 +11,13 @@ export const FIND_UNAVAILABLE = "此服务器尚不支持查找任务。";
 /** Both statuses keep messages in the requirement until the user explicitly starts the task. */
 export function isUnstartedTask(status: string | undefined): boolean {
   return status === "draft" || status === "init";
+}
+
+/** Non-running statuses that can be archived directly from Work surfaces. */
+export const ARCHIVABLE_TASK_STATUSES = new Set(["draft", "init", "stopped", "failed", "cancelled"]);
+
+export function isArchivableTaskStatus(status: string | undefined): boolean {
+  return Boolean(status && ARCHIVABLE_TASK_STATUSES.has(status));
 }
 
 /** `pending` is stored before the task workspace is prepared. `assigned` is not the status a start stores after that
@@ -269,6 +277,8 @@ export const workStorage = {
   managerSession: (managerId = "manager") => readStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`),
   setManagerSession: (managerId: string, sessionId: string) =>
     writeStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`, sessionId),
+  clearManagerSession: (managerId = "manager") =>
+    writeStore(localStorage, managerId === "manager" ? "looper-chat-session-id" : `looper-chat-session-id:${managerId}`, null),
   expandedProjects: (): string[] => {
     try {
       const raw = JSON.parse(readStore(localStorage, EXPANDED_PROJECTS) ?? "[]");
@@ -350,11 +360,92 @@ export async function createDraft(projectId: string): Promise<{ task_id: string;
   return done(await callV1<{ task_id: string; project_id: string }>("/api/v1/tasks/create_draft", { project_id: projectId }));
 }
 
-export async function archiveTask(taskId: string): Promise<{ task_id: string; status: string; changed: boolean; warning: string | null }> {
-  return done(await callV1<{ task_id: string; status: string; changed: boolean; warning: string | null }>("/api/v1/tasks/done", { task_id: taskId }));
+export async function archiveTask(taskId: string): Promise<{ task_id?: string; status?: string; archived?: boolean; changed?: boolean; warning?: string | null }> {
+  try {
+    return done(await callV1<{ task_id?: string; status?: string; archived?: boolean; changed?: boolean; warning?: string | null }>(
+      "/api/v1/tasks/archive",
+      { task_id: taskId },
+    ));
+  } catch (err) {
+    if (isMissingOperation(err)) {
+      return done(await callV1<{ task_id: string; status: string; changed: boolean; warning: string | null }>(
+        "/api/v1/tasks/done",
+        { task_id: taskId },
+      ));
+    }
+    throw err;
+  }
 }
 
-const WORK_STATUS: Record<string, string> = {
+export async function unarchiveTask(taskId: string): Promise<{ task_id?: string; status?: string; archived?: boolean }> {
+  return done(await callV1<{ task_id?: string; status?: string; archived?: boolean }>(
+    "/api/v1/tasks/unarchive",
+    { task_id: taskId },
+  ));
+}
+
+interface RawArchivedTaskRow {
+  task_id: string;
+  title?: string | null;
+  name?: string | null;
+  requirement?: string | null;
+  created_at?: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  status?: string;
+  group?: string;
+  last_activity_at?: string | null;
+  last_seq?: number | null;
+  waiting_gates?: number;
+  needs_you?: boolean;
+  unseen?: boolean;
+  gate_question?: string | null;
+}
+
+export async function fetchArchivedTasks(signal?: AbortSignal): Promise<WorkTask[]> {
+  try {
+    const res = done(await callV1<{ items?: RawArchivedTaskRow[]; tasks?: RawArchivedTaskRow[] }>(
+      "/api/v1/tasks/archived_list",
+      {},
+      { signal },
+    ));
+    const rows = Array.isArray(res?.items) ? res.items : Array.isArray(res?.tasks) ? res.tasks : [];
+    return rows
+      .filter((row): row is RawArchivedTaskRow => Boolean(row && typeof row.task_id === "string" && row.task_id))
+      .map((row) => ({
+        task_id: row.task_id,
+        title: row.title || row.name || row.requirement || "",
+        created_at: row.created_at,
+        project_id: row.project_id ?? null,
+        project_name: row.project_name ?? null,
+        status: row.status || "archived",
+        group: row.group || "archived",
+        last_activity_at: row.last_activity_at ?? row.created_at ?? null,
+        last_seq: typeof row.last_seq === "number" ? row.last_seq : null,
+        waiting_gates: typeof row.waiting_gates === "number" ? row.waiting_gates : 0,
+        needs_you: Boolean(row.needs_you),
+        unseen: Boolean(row.unseen),
+        gate_question: row.gate_question ?? null,
+      }));
+  } catch (err) {
+    if (isMissingOperation(err) || (err instanceof V1Error && err.status === 404)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+const NAMED_OPERATOR_SESSION_RE = /^op-[0-9a-f]{32}$/i;
+
+export async function archiveManagerSession(sessionId: string, originManagerId = "manager"): Promise<void> {
+  if (NAMED_OPERATOR_SESSION_RE.test(sessionId) && originManagerId === "manager") {
+    done(await callV1<unknown>("/api/v1/manager_sessions/archive", { session_id: sessionId }));
+    return;
+  }
+  done(await callV1<unknown>("/api/v1/operator_chat/update_session", { session_id: sessionId, state: "archived" }));
+}
+
+const WORK_STATUS_ZH: Record<string, string> = {
   draft: "草稿", init: "待开始", running: "运行中", assigned: "已分配", planning: "规划中",
   executing: "执行中", verifying: "验证中", stopping: "停止中", waiting: "等待中", pending: "排队中",
   waiting_user: "等你回复", awaiting_budget: "等你决定花费", handing_back: "交回中", completed: "已完成", failed: "失败",
@@ -364,15 +455,32 @@ const WORK_STATUS: Record<string, string> = {
   skipped_budget: "已跳过：每日预算", skipped_busy: "已跳过：管家繁忙",
 };
 
-export function workStatusLabel(status: string): string {
-  return WORK_STATUS[status] ?? status;
+const WORK_STATUS_EN: Record<string, string> = {
+  draft: "Draft", init: "Not started", running: "Running", assigned: "Assigned", planning: "Planning",
+  executing: "Executing", verifying: "Verifying", stopping: "Stopping", waiting: "Waiting", pending: "Queued",
+  waiting_user: "Waiting for your reply", awaiting_budget: "Awaiting budget decision", handing_back: "Handing back",
+  completed: "Completed", failed: "Failed", stopped: "Stopped", cancelled: "Cancelled", queued: "Queued",
+  gating: "Checking", succeeded: "Succeeded", interrupted: "Interrupted", timed_out: "Timed out",
+  skipped_overlap: "Skipped: overlap", skipped_missed: "Skipped: missed window", skipped_gate: "Skipped: nothing new",
+  gate_failed: "Check failed", skipped_budget: "Skipped: daily budget", skipped_busy: "Skipped: manager busy",
+};
+
+function defaultWorkLocale(): Locale {
+  return isExplicitEnglish() ? "en" : "zh";
 }
 
-export function formatWhen(iso: string | null): string {
+export function workStatusLabel(status: string, locale: Locale = defaultWorkLocale()): string {
+  const table = locale === "en" ? WORK_STATUS_EN : WORK_STATUS_ZH;
+  return table[status] ?? status;
+}
+
+export function formatWhen(iso: string | null, locale: Locale = defaultWorkLocale()): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleString(locale === "en" ? "en-US" : "zh-CN", {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
 }
 
 export type WorkEmbeddedViewPage =
@@ -523,12 +631,20 @@ export function waitingTotal(counts: Record<string, number> | null | undefined):
 }
 
 /** `total` is needs_you_total. Without it, a later page is not called a total. */
-export function needsYouHeading(total: number | null, loaded: number, paging: boolean): string {
+export function needsYouHeading(total: number | null, loaded: number, paging: boolean, locale: Locale = defaultWorkLocale()): string {
+  if (locale === "en") {
+    if (typeof total === "number") return `Needs your reply · ${total}`;
+    return paging ? `Needs your reply · ${loaded} loaded` : "Needs your reply";
+  }
   if (typeof total === "number") return `等你回复 · 共 ${total}`;
   return paging ? `等你回复 · 已加载 ${loaded}` : "等你回复";
 }
 
-export function waitingHeading(total: number | null, loaded: number, paging: boolean): string {
+export function waitingHeading(total: number | null, loaded: number, paging: boolean, locale: Locale = defaultWorkLocale()): string {
+  if (locale === "en") {
+    if (total !== null) return `Waiting · ${total}`;
+    return paging ? `Waiting · ${loaded} loaded` : `Waiting · ${loaded}`;
+  }
   if (total !== null) return `等待中 · ${total}`;
   return paging ? `等待中 · 已加载 ${loaded}` : `等待中 · ${loaded}`;
 }
@@ -537,8 +653,16 @@ export function waitingHeading(total: number | null, loaded: number, paging: boo
  * `failingTotal` is the schedules page's failing_total (every failing schedule, all pages).
  * Without it, the loaded pages are not a total: count schedules that have failures, and say so.
  */
-export function scheduleSummary(failingTotal: number | null, schedules: WorkSchedule[], paging: boolean): string {
+export function scheduleSummary(failingTotal: number | null, schedules: WorkSchedule[], paging: boolean, locale: Locale = defaultWorkLocale()): string {
   const running = schedules.some((item) => item.running);
+  if (locale === "en") {
+    const run = running ? " · running" : "";
+    if (typeof failingTotal === "number") return `Schedules · ${failingTotal} failing${run}`;
+    const failing = schedules.filter((item) => item.consecutive_failures > 0).length;
+    if (failing > 0) return `Schedules · ${failing} failing loaded${run}`;
+    if (paging) return `Schedules · loaded${run}`;
+    return `Schedules${run}`;
+  }
   const run = running ? " · 有任务在跑" : "";
   if (typeof failingTotal === "number") return `定时任务 · 失败共 ${failingTotal}${run}`;
   const failing = schedules.filter((item) => item.consecutive_failures > 0).length;
@@ -547,13 +671,20 @@ export function scheduleSummary(failingTotal: number | null, schedules: WorkSche
   return `定时任务${run}`;
 }
 
-export function taskTitle(title: string | null | undefined, createdAt?: string, taskId?: string): string {
+export function taskTitle(title: string | null | undefined, createdAt?: string, taskId?: string, locale: Locale = defaultWorkLocale()): string {
   if (title?.trim() && title !== taskId) return title;
-  const when = formatWhen(createdAt ?? null);
+  const when = formatWhen(createdAt ?? null, locale);
+  if (locale === "en") {
+    return when ? `Untitled task · ${when}` : "Untitled task";
+  }
   return when ? `未命名任务 · ${when}` : "未命名任务";
 }
 
-export function unavailableCopy(section: "open" | "ended" | "schedules"): string {
+export function unavailableCopy(section: "open" | "ended" | "schedules", locale: Locale = defaultWorkLocale()): string {
+  if (locale === "en") {
+    const name = section === "open" ? "active tasks" : section === "schedules" ? "schedules" : "completed tasks";
+    return `This server does not support ${name} yet.`;
+  }
   const name = section === "open" ? "进行中任务" : section === "schedules" ? "定时任务" : "已结束任务";
   return `此服务器尚不支持${name}。`;
 }

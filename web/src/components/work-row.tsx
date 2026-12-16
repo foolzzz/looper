@@ -1,32 +1,31 @@
 import { useState, type MouseEvent } from "react";
 import { Archive, Loader2, Trash2 } from "lucide-react";
+import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
 import { cn } from "@/lib/utils";
-import { taskTitle, type WorkTask } from "@/lib/work";
+import { isArchivableTaskStatus, taskTitle, workStatusLabel, type WorkTask } from "@/lib/work";
 
 const ROW = "flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-lg px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none pointer-coarse:min-h-11 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const ACTION_BTN = "flex h-6 w-6 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45";
 
-const ARCHIVABLE_STATUSES = new Set(["draft", "init", "stopped", "failed", "cancelled"]);
-
-const TASK_STATUS: Record<string, { label: string; color: string }> = {
-  draft: { label: "草稿", color: "bg-muted-foreground" },
-  init: { label: "待开始", color: "bg-muted-foreground" },
-  running: { label: "运行中", color: "bg-primary" },
-  assigned: { label: "已分配", color: "bg-primary" },
-  planning: { label: "规划中", color: "bg-primary" },
-  executing: { label: "执行中", color: "bg-primary" },
-  verifying: { label: "验证中", color: "bg-primary" },
-  stopping: { label: "停止中", color: "bg-warning" },
-  waiting: { label: "等待中", color: "bg-muted-foreground" },
-  pending: { label: "排队中", color: "bg-warning" },
-  waiting_user: { label: "等你回复", color: "bg-warning" },
-  awaiting_budget: { label: "等你决定花费", color: "bg-warning" },
-  handing_back: { label: "交回中", color: "bg-warning" },
-  completed: { label: "已完成", color: "bg-success" },
-  failed: { label: "失败", color: "bg-destructive" },
-  stopped: { label: "已停止", color: "bg-warning" },
-  cancelled: { label: "已取消", color: "bg-muted-foreground" },
+const TASK_STATUS_COLOR: Record<string, string> = {
+  draft: "bg-muted-foreground",
+  init: "bg-muted-foreground",
+  running: "bg-primary",
+  assigned: "bg-primary",
+  planning: "bg-primary",
+  executing: "bg-primary",
+  verifying: "bg-primary",
+  stopping: "bg-warning",
+  waiting: "bg-muted-foreground",
+  pending: "bg-warning",
+  waiting_user: "bg-warning",
+  awaiting_budget: "bg-warning",
+  handing_back: "bg-warning",
+  completed: "bg-success",
+  failed: "bg-destructive",
+  stopped: "bg-warning",
+  cancelled: "bg-muted-foreground",
 };
 
 export function isPlainClick(event: MouseEvent): boolean {
@@ -46,15 +45,19 @@ export function WorkTaskLink({
   onArchive?: (task: WorkTask) => Promise<void> | void;
   onDelete?: (task: WorkTask) => Promise<void> | void;
 }) {
+  const { locale, tx } = useWorkLocale();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [busy, setBusy] = useState<"archive" | "delete" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const status = task.needs_you && task.waiting_gates > 0
-    ? TASK_STATUS.waiting_user : TASK_STATUS[task.status] ?? { label: task.status, color: "bg-muted-foreground" };
+  const statusKey = task.needs_you && task.waiting_gates > 0 ? "waiting_user" : task.status;
+  const status = {
+    label: workStatusLabel(statusKey, locale),
+    color: TASK_STATUS_COLOR[statusKey] ?? "bg-muted-foreground",
+  };
   const question = task.gate_question?.trim() ?? "";
-  const title = taskTitle(task.title, task.created_at, task.task_id);
-  const canArchive = Boolean(onArchive && ARCHIVABLE_STATUSES.has(task.status));
+  const title = taskTitle(task.title, task.created_at, task.task_id, locale);
+  const canArchive = Boolean(onArchive && isArchivableTaskStatus(task.status));
   const canDelete = Boolean(onDelete);
   const hasActions = canArchive || canDelete;
 
@@ -113,7 +116,7 @@ export function WorkTaskLink({
           {task.unseen && (
             <span data-unseen="" className="inline-flex items-center gap-1 text-[11px] leading-tight text-muted-foreground">
               <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-primary" />
-              未读
+              {tx("未读", "Unread")}
             </span>
           )}
         </a>
@@ -134,7 +137,7 @@ export function WorkTaskLink({
                   onClick={() => void runDelete()}
                   className="rounded-md bg-destructive px-1.5 py-0.5 text-[11px] font-medium text-destructive-foreground hover:bg-destructive/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
                 >
-                  {busy === "delete" ? "删除中…" : "确认"}
+                  {busy === "delete" ? tx("删除中…", "Deleting…") : tx("确认", "Confirm")}
                 </button>
                 <button
                   type="button"
@@ -142,7 +145,7 @@ export function WorkTaskLink({
                   onClick={() => { setConfirmingDelete(false); setActionError(null); }}
                   className="rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-45"
                 >
-                  取消
+                  {tx("取消", "Cancel")}
                 </button>
               </>
             ) : (
@@ -152,8 +155,8 @@ export function WorkTaskLink({
                     type="button"
                     disabled={busy !== null}
                     onClick={() => void runArchive()}
-                    aria-label={`归档任务 ${title}`}
-                    title="归档任务"
+                    aria-label={tx(`归档任务 ${title}`, `Archive task ${title}`)}
+                    title={tx("归档任务", "Archive task")}
                     className={ACTION_BTN}
                   >
                     {busy === "archive"
@@ -173,8 +176,8 @@ export function WorkTaskLink({
                         setConfirmingDelete(true);
                       }
                     }}
-                    aria-label={`删除任务 ${title}`}
-                    title={task.status === "draft" ? "删除草稿" : "删除任务"}
+                    aria-label={tx(`删除任务 ${title}`, `Delete task ${title}`)}
+                    title={task.status === "draft" ? tx("删除草稿", "Delete draft") : tx("删除任务", "Delete task")}
                     className={cn(ACTION_BTN, "hover:text-destructive")}
                   >
                     {busy === "delete"
