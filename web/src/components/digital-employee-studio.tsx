@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   Activity,
   Check,
@@ -10,6 +10,7 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -39,6 +40,7 @@ import {
   listRoleTemplates,
   listTrustPolicies,
   matchPlaybooks,
+  pollEntityWatchesNow,
   recordTrustOutcome,
   respondCollabRequest,
   runLedgerHeartbeat,
@@ -51,6 +53,7 @@ import {
   upsertConnectorCredential,
   upsertEntityWatch,
   upsertPlaybook,
+  verifyEntityWatchFingerprint,
   type ActionPolicy,
   type AutonomyLevel,
   type CallerTier,
@@ -81,6 +84,7 @@ import {
 } from "@/lib/api-digital-employees";
 import { useWorkLocale } from "@/lib/i18n";
 import { errorText } from "@/lib/use-action";
+import { V1Error } from "@/lib/v1";
 
 type StudioTab =
   | "playbooks"
@@ -149,12 +153,14 @@ export function DigitalEmployeeStudio({
   managerName,
   defaultOpen = false,
   collapsible = true,
+  refreshToken = 0,
   onDataMutated,
 }: {
   managerId: string;
   managerName: string;
   defaultOpen?: boolean;
   collapsible?: boolean;
+  refreshToken?: number;
   onDataMutated?: () => void;
 }) {
   const id = useId();
@@ -205,6 +211,8 @@ export function DigitalEmployeeStudio({
   // Lazy-loaded Event Bus & Learning Proposals state
   const [events, setEvents] = useState<InboundEventLogRecord[] | null>(null);
   const [proposals, setProposals] = useState<LearningProposalRecord[] | null>(null);
+  const proposalsLoadedRef = useRef(false);
+  proposalsLoadedRef.current = proposals !== null;
   const [ruleOfThree, setRuleOfThree] = useState<RuleOfThreeResult | null>(null);
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [lpKind, setLpKind] = useState<LearningTargetKind>("playbook");
@@ -356,6 +364,18 @@ export function DigitalEmployeeStudio({
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [open, loadAll]);
+
+  useEffect(() => {
+    if (!open || refreshToken === 0) return;
+    const controller = new AbortController();
+    void (async () => {
+      await loadAll(controller.signal);
+      if (!controller.signal.aborted && proposalsLoadedRef.current) {
+        await loadProposals(controller.signal);
+      }
+    })();
+    return () => controller.abort();
+  }, [open, refreshToken, loadAll, loadProposals]);
 
   useEffect(() => {
     if (!open || tab !== "events" || events !== null) return;
@@ -511,6 +531,109 @@ export function DigitalEmployeeStudio({
       await loadAll();
       onDataMutated?.();
     });
+  };
+
+  const applyWatchPreset = (preset: "github_pr" | "command_cli") => {
+    if (preset === "github_pr") {
+      setWatchKind("pull_request");
+      setWatchRef("owner/repo#1");
+      setWatchFp("");
+      setWatchBots("github-actions[bot], dependabot[bot]");
+      setNotice(
+        tx(
+          "已填充 GitHub PR 盯防预设，请确认实体引用后点击添加盯防。",
+          "Loaded GitHub PR Watch preset. Adjust entity ref and click Add Watch.",
+        ),
+      );
+    } else {
+      setWatchKind("command");
+      setWatchRef("cmd:health-check");
+      setWatchFp("");
+      setWatchBots("");
+      setNotice(
+        tx(
+          "已填充 Command CLI 盯防预设，请确认命令引用后点击添加盯防。",
+          "Loaded Command CLI Watch preset. Adjust command ref and click Add Watch.",
+        ),
+      );
+    }
+    setError("");
+  };
+
+  const handlePollWatchesNow = async () => {
+    await runMutation(async () => {
+      const res = await pollEntityWatchesNow(managerId);
+      setNotice(
+        tx(
+          `巡检完成：共检查 ${res.polled} 项（变更 ${res.changed}，已结束 ${res.resolved}，暂停 ${res.paused}，跳过 ${res.skipped}，异常 ${res.errors}）。`,
+          `Poll complete: checked ${res.polled} watch(es) (${res.changed} changed, ${res.resolved} resolved, ${res.paused} paused, ${res.skipped} skipped, ${res.errors} errors).`,
+        ),
+      );
+      await loadAll();
+      onDataMutated?.();
+    });
+  };
+
+  const handleVerifyAndApproveWatch = async (watch: EntityWatchRecord) => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const expected = watch.last_fingerprint.trim();
+      if (!expected) {
+        setError(
+          tx(
+            "当前盯防缺少指纹，无法执行指纹核验放行。",
+            "Cannot verify gate: watch has no recorded fingerprint.",
+          ),
+        );
+        return;
+      }
+      const verified = await verifyEntityWatchFingerprint(watch.watch_id, expected);
+      if (!verified.verified || !verified.action_permitted) {
+        await loadAll();
+        setError(
+          tx(
+            "当前盯防状态不允许放行执行，请先核查实体状态。",
+            "Watch state does not permit action execution; inspect watch state first.",
+          ),
+        );
+        return;
+      }
+      await transitionEntityWatch({
+        watch_id: watch.watch_id,
+        target_state: "acting",
+        fingerprint: verified.fingerprint,
+        reason: "operator_verified_gate_approval",
+      });
+      setNotice(
+        tx(
+          `指纹 ${verified.fingerprint.slice(0, 12)} 核验通过，已放行执行。`,
+          `Fingerprint ${verified.fingerprint.slice(0, 12)} verified; gate approved and watch transitioned to acting.`,
+        ),
+      );
+      await loadAll();
+      onDataMutated?.();
+    } catch (caught) {
+      const isDrift =
+        caught instanceof V1Error
+          ? caught.code === "fingerprint_drifted"
+          : /fingerprint_drifted/i.test(String((caught as { message?: unknown })?.message ?? ""));
+      if (isDrift) {
+        await loadAll();
+        onDataMutated?.();
+        setError(
+          tx(
+            "上游指纹已漂移，旧审批卡已失效，请重新评审。",
+            "Upstream fingerprint drifted; previous approval gate is stale — please re-review.",
+          ),
+        );
+      } else {
+        setError(errorText(caught));
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleAddTrustPolicy = async (e: React.FormEvent) => {
@@ -859,7 +982,22 @@ export function DigitalEmployeeStudio({
                 {tx("正在加载数字员工状态…", "Loading studio state…")}
               </p>
             )}
-            {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              >
+                <span className="min-w-0 break-words">{error}</span>
+                <button
+                  type="button"
+                  onClick={() => setError("")}
+                  aria-label={tx("关闭错误提示", "Dismiss error")}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-destructive transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
 
             {tab === "playbooks" && (
@@ -1027,6 +1165,45 @@ export function DigitalEmployeeStudio({
 
             {tab === "watches" && (
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/20 p-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      {tx("快捷预设：", "Quick Presets:")}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-watch-preset="github_pr"
+                      disabled={busy}
+                      onClick={() => applyWatchPreset("github_pr")}
+                    >
+                      {tx("GitHub PR 盯防", "GitHub PR Watch")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-watch-preset="command_cli"
+                      disabled={busy}
+                      onClick={() => applyWatchPreset("command_cli")}
+                    >
+                      {tx("Command CLI 盯防", "Command CLI Watch")}
+                    </Button>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-watch-poll-now=""
+                    disabled={busy || loading}
+                    onClick={() => void handlePollWatchesNow()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    {tx("立即巡检", "Poll Now")}
+                  </Button>
+                </div>
+
                 {watches.length === 0 ? (
                   <p className="text-xs text-muted-foreground">
                     {tx("暂无活跃实体盯防。", "No active Entity Watches.")}
@@ -1058,6 +1235,18 @@ export function DigitalEmployeeStudio({
                           )}
                         </div>
                         <div className="flex flex-wrap gap-1">
+                          {w.state === "waiting_gate" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              data-watch-verify-approve={w.watch_id}
+                              disabled={busy}
+                              onClick={() => void handleVerifyAndApproveWatch(w)}
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                              {tx("指纹核验并放行", "Verify Fingerprint & Approve")}
+                            </Button>
+                          )}
                           {w.state !== "human_takeover_paused" && w.state !== "resolved" && (
                             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void handlePauseWatch(w.watch_id)}>
                               <Pause className="h-3.5 w-3.5" /> {tx("暂停", "Pause")}
