@@ -2745,7 +2745,7 @@ class AgentHTTPServer:
 
         if target.agent_type == "task_manager":
             return await self._deliver_task_chat(text=text, target=target, session_id=session_id,
-                                                 message_id=message_id)
+                                                 message_id=message_id, delivery=delivery)
         if target.agent_type == "planner":
             return await projects.add_task_supplement(
                 target.agent_id.removeprefix("planner-"), text, via=projects.VIA_CHAT,
@@ -2753,7 +2753,7 @@ class AgentHTTPServer:
         return await deliver(None)
 
     async def _deliver_task_chat(self, *, text: str, target: AgentAddress, session_id: str | None,
-                                 message_id: str | None) -> dict[str, Any]:
+                                 message_id: str | None, delivery: str | None = None) -> dict[str, Any]:
         """Save a task message and stream the task Manager's answer, a code command, or a status reply.
 
         ``text`` is the operator's original string. Command matching uses a trimmed copy. The same
@@ -2788,7 +2788,7 @@ class AgentHTTPServer:
             return await self._accept_task_message(
                 task_id=task_id, thread=thread, message_id=message_id, text=text, command=command,
                 route=route, status=str(task.get("status") or ""), pool=pool, adapter=adapter,
-                manager_id=manager_id)
+                manager_id=manager_id, delivery=delivery)
 
         return await self._one_task_message(task_id, message_id, text, accept)
 
@@ -2834,7 +2834,7 @@ class AgentHTTPServer:
 
     async def _accept_task_message(self, *, task_id: str, thread: str, message_id: str, text: str,
                                    command: Any, route: str | None, status: str, pool: Any,
-                                   adapter: Any, manager_id: str) -> dict[str, Any]:
+                                   adapter: Any, manager_id: str, delivery: str | None = None) -> dict[str, Any]:
         """Claim the thread and the row, then answer. A repeat of the stored text does not start another turn."""
         from ..db import task_chat as db_task_chat
         from ..db.chat import claim_thread
@@ -2873,7 +2873,8 @@ class AgentHTTPServer:
             await sink.final(ORCHESTRATED_REPLY, "refused")
         elif route == DIRECT:
             await pool.submit(task_id, text, message_id=message_id, sink=sink,
-                              history=await db_task_chat.recent(task_id, 20))
+                              history=await db_task_chat.recent(task_id, 20),
+                              **({"delivery": delivery} if delivery is not None else {}))
         else:
             raise OpError(ErrorCode.UNAVAILABLE, "the task message has no route")
         return {"correlation_id": correlation_id}

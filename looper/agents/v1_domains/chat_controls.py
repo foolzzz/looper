@@ -306,7 +306,7 @@ async def run(server, operation, arguments, principal, headers):
             "channel": current.channel, "started_at": current.received_at.isoformat(), "state": current.phase.value,
             "method": getattr(current.method, "value", current.method), "stopping": current.stop is not None,
             "can_interrupt": agent.can_interrupt or current.admission_waiting,
-            "can_steer": mid_turn_input.can_steer(agent)}}
+            "can_steer": mid_turn_input.can_steer(agent, token=current)}}
     if name == "operator_chat.stop" and task_conversations_settings.enabled():
         from ..tiers.task_manager import current_pool
         pool = current_pool()

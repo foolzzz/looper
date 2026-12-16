@@ -104,9 +104,9 @@ OPERATIONS = (
     Operation("operator_chat.send", "POST", "/api/v1/operator_chat/send", "Send a dashboard chat message.",
         "Send a dashboard chat message. Send to a Manager (default) or a running task's Planner, saving the user "
         "message once. Planner messages use the shared durable supplement dispatch. "
-        "new_session_profile_id requires /new to a Manager. delivery=steer asks to join the default Manager's "
+        "new_session_profile_id requires /new to a Manager. delivery=steer asks to join the target agent's "
         "running reply now (queue, the default, waits for its own turn); it conflicts with mid_turn_input_off when "
-        "mid-turn input is off and is invalid with attachments or for any other target. "
+        "mid-turn input is off and is invalid with attachments or unsupported targets. "
         "Returns correlation_id for reply_events; a thread owned by another Manager returns conflict with manager_id.",
         _object({"text": {"type": "string", "minLength": 1, "maxLength": 32000}, "session_id": _STR,
             "message_id": _STR, "target": CHAT_TARGET, "new_session_profile_id": _STR,

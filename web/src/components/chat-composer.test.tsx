@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatComposer } from "@/components/chat-composer";
+import { applyLocale } from "@/lib/i18n";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,6 +66,7 @@ describe("ChatComposer", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    window.localStorage.clear();
   });
 
   it("Enter while replying stages, clears the draft, shows the item; remove and Edit work", () => {
@@ -299,5 +301,49 @@ describe("ChatComposer", () => {
       vi.restoreAllMocks();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("localizes default copy via useWorkLocale and supports priority-front fallback when steer is unavailable", () => {
+    function FallbackHarness({ initDraft = "", initStaged = [] as string[] }) {
+      const [draft, setDraft] = useState(initDraft);
+      const [staged, setStaged] = useState(initStaged);
+      seen = { draft, staged };
+      return (
+        <ChatComposer
+          draft={draft}
+          onDraft={setDraft}
+          staged={staged}
+          onStaged={setStaged}
+          history={[]}
+          replying
+          canStop={false}
+          canSteer={false}
+          steerFallback
+          onSteer={onSteer as (t: string, r: { staged: string[]; draft: string }) => void}
+          onSend={onSend as (t: string) => void}
+          onStop={onStop as () => void}
+        />
+      );
+    }
+
+    // Explicit Chinese locale renders Chinese default copy and prioritizes to index 0 on Ctrl+Enter.
+    act(() => { applyLocale("zh"); });
+    act(() => root.render(<FallbackHarness initDraft="紧急补充" initStaged={["普通排队"]} />));
+    expect(input().placeholder).toBe("正在回复… 按 Enter 加入队列");
+    const zhFallbackBtn = container.querySelector<HTMLButtonElement>("[data-steer-fallback-button]")!;
+    expect(zhFallbackBtn.textContent).toBe("优先插队");
+    key("Enter", { ctrlKey: true });
+    expect(seen).toEqual({ draft: "", staged: ["紧急补充", "普通排队"] });
+    expect(container.textContent).toContain("当前运行时不支持中途插入，已置顶排队将在本轮结束后优先发送");
+
+    // Explicit English locale renders English copy and prioritizes on inline button click.
+    act(() => { applyLocale("en"); });
+    act(() => root.render(<FallbackHarness key="en" initDraft="urgent note" initStaged={["queued later"]} />));
+    expect(input().placeholder).toBe("Replying… Enter queues");
+    const enFallbackBtn = container.querySelector<HTMLButtonElement>("[data-steer-fallback-button]")!;
+    expect(enFallbackBtn.textContent).toBe("Prioritize next");
+    act(() => enFallbackBtn.click());
+    expect(seen).toEqual({ draft: "", staged: ["urgent note", "queued later"] });
+    expect(container.textContent).toContain("Runtime does not support live mid-turn steer; prioritized next in queue");
   });
 });

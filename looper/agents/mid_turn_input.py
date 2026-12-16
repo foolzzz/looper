@@ -56,11 +56,22 @@ def _delivery(envelope: MessageEnvelope) -> str | None:
     return value if value in ("queue", "steer") else None
 
 
-def can_steer(agent: ManagerAgent) -> bool:
-    """Whether a message sent with delivery=steer to this Manager may join its running turn right now."""
+def _session_for_token(agent: ManagerAgent, token: TurnToken | None) -> ManagerSession | None:
+    if token is not None:
+        sessions = getattr(agent, "_sessions", None)
+        if isinstance(sessions, dict):
+            for candidate in sessions.values():
+                running = getattr(candidate, "running_token", None)
+                if running is token or (running is not None and running.message_id == token.message_id):
+                    return candidate
     session_now = getattr(agent, "_session_now", None)
-    session = session_now() if session_now is not None else None
-    if session is None:
+    return session_now() if session_now is not None else None
+
+
+def can_steer(agent: ManagerAgent, *, token: TurnToken | None = None) -> bool:
+    """Whether a message sent with delivery=steer to this Manager may join its running turn right now."""
+    session = _session_for_token(agent, token)
+    if session is None or session.claude_runtime is None:
         return False
     return (enabled(agent.agent_id) and Capability.MID_TURN_INPUT in session.claude_runtime.capabilities
             and isinstance(session.claude, MidTurnInput))
