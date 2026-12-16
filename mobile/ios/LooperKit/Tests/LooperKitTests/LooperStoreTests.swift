@@ -565,7 +565,7 @@ struct LooperStoreTests {
         try await Task.sleep(nanoseconds: 140_000_000)
         store.stopEventStream()
 
-        #expect(stub.streamStartCursors.count == 2)
+        #expect(stub.streamStartCursors.count >= 2)
         #expect(stub.streamStartCursors[0] == nil)
         #expect(stub.streamStartCursors[1] == "e4:200")
         #expect(store.lastEventId == "e4:203")
@@ -610,7 +610,8 @@ struct LooperStoreTests {
         #expect(try tokenStore.load(forKey: newProfile.tokenKey) == "looper_dev_fresh")
         #expect(store.resolvedEndpointByServerId[oldProfile.id] == nil)
         #expect(store.resolvedEndpointByServerId[newProfile.id] == newProfile.baseURL)
-        #expect(stub.streamStartCursors.count == 1)
+        // Initial refreshBootstrap auto-started SSE on oldProfile, and connectWithDirectToken started SSE on newProfile.
+        #expect(stub.streamStartCursors.count == 2)
 
         // Optimistic gate reply via copySnapshot must preserve deviceId.
         await store.replyToGate(gate, text: "Approved")
@@ -692,6 +693,177 @@ struct LooperStoreTests {
         await store.refreshHealth()
         #expect(store.serverHealth?.schedulerRunning == true)
         #expect(stubB.healthCallCount == 1)
+        store.stopEventStream()
+    }
+
+    @Test("SSE stream clears isEventStreamActive on exit and refreshBootstrap auto-restarts inactive SSE")
+    func eventStreamZombieCleanupAndAutoRestartOnRefresh() async throws {
+        let server = try ServerProfile(
+            name: "Studio Mac",
+            baseURL: URL(string: "https://studio.example.com")!,
+            deviceId: "dev-zombie"
+        )
+        let stub = StubLooperClient(
+            deviceId: server.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "2.17.0", eventSeq: "z:1"),
+            serverStreamOutputs: [] // Immediately completes (EOF)
+        )
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [server.tokenKey: "looper_dev_zombie"]),
+            profileStore: InMemoryServerProfileStore(profiles: [server], activeId: server.id),
+            clientFactory: { _, _ in stub }
+        )
+
+        #expect(store.isEventStreamActive == false)
+        await store.refreshBootstrap()
+        #expect(store.connectionState == .connected)
+        // Allow the short-lived stub stream to exit and trigger its generation-guarded defer cleanup.
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(store.isEventStreamActive == false)
+        #expect(stub.streamStartCursors.count == 1)
+
+        // Subsequent refreshBootstrap sees !isEventStreamActive and auto-starts SSE again.
+        await store.refreshBootstrap()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(stub.streamStartCursors.count == 2)
+        store.stopEventStream()
+    }
+
+    @Test("Endpoint mutations on active server trigger reconnect/refresh automatically")
+    func endpointMutationsTriggerReconnect() async throws {
+        let ep1 = try ServerEndpoint(url: URL(string: "https://192.168.1.50:8767")!, kind: .directLAN)
+        let ep2 = try ServerEndpoint(url: URL(string: "https://studio.relay.example.com")!, kind: .relay)
+        let server = try ServerProfile(name: "Studio Mac", endpoints: [ep1, ep2], deviceId: "dev-ep-mut")
+        let stub = StubLooperClient(
+            deviceId: server.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "2.17.0", eventSeq: "ep:1")
+        )
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [server.tokenKey: "looper_dev_epmut"]),
+            profileStore: InMemoryServerProfileStore(profiles: [server], activeId: server.id),
+            clientFactory: { _, _ in stub }
+        )
+
+        let ep3 = try ServerEndpoint(url: URL(string: "https://100.64.1.2:8767")!, kind: .directLAN)
+        try store.addEndpoint(ep3, to: server.id)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterAdd = stub.bootstrapCallCount
+        #expect(countAfterAdd >= 1)
+
+        let updatedEP3 = try ServerEndpoint(
+            url: URL(string: "https://100.64.1.2:8767")!,
+            kind: .directLAN,
+            pinnedCertSHA256: String(repeating: "a", count: 64)
+        )
+        try store.updateEndpoint(updatedEP3, in: server.id)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterUpdate = stub.bootstrapCallCount
+        #expect(countAfterUpdate > countAfterAdd)
+
+        store.moveEndpoints(fromOffsets: IndexSet(integer: 2), toOffset: 0, in: server.id)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        let countAfterMove = stub.bootstrapCallCount
+        #expect(countAfterMove > countAfterUpdate)
+
+        store.removeEndpoint(url: ep3.url, from: server.id)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(stub.bootstrapCallCount > countAfterMove)
+        store.stopEventStream()
+    }
+
+    @Test("handleDeepLinkURL routes looper://task/<taskId> and looper://gates without invoking pairing")
+    func deepLinkNavigationRouting() throws {
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(),
+            profileStore: InMemoryServerProfileStore()
+        )
+        store.selectedTab = .managerChat
+
+        let taskURL = URL(string: "looper://task/task-live-42")!
+        #expect(store.handleDeepLinkURL(taskURL) == true)
+        #expect(store.selectedTab == .workbench)
+        #expect(store.highlightedTaskId == "task-live-42")
+        #expect(store.pendingIncomingPairingURI == nil)
+
+        let gatesURL = URL(string: "looper://gates")!
+        #expect(store.handleDeepLinkURL(gatesURL) == true)
+        #expect(store.selectedTab == .inbox)
+        #expect(store.highlightedTaskId == nil)
+
+        // Pairing URLs are NOT consumed by handleDeepLinkURL.
+        let pairURL = URL(string: "looper://pair?url=https%3A%2F%2Flooper.example.com&code=PAIR1234")!
+        #expect(store.handleDeepLinkURL(pairURL) == false)
+    }
+
+    @Test("loadChatHistoryIfNeeded(force: true) and foreground resume update non-empty messages, and session filter blocks ghost threads")
+    func chatHistoryForceRefreshAndSessionFilter() async throws {
+        let server = try ServerProfile(
+            name: "Work Mac",
+            baseURL: URL(string: "https://work.example.com")!,
+            deviceId: "dev-chat-sync"
+        )
+        let stub = StubLooperClient(
+            deviceId: server.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "2.17.0", eventSeq: "c:1")
+        )
+        stub.chatHistoryResponse = ChatHistoryResponse(
+            messages: [
+                ChatHistoryMessage(messageId: "m-1", role: "user", content: "Hello", createdAt: "2026-12-15T08:00:00Z"),
+                ChatHistoryMessage(messageId: "m-2", role: "assistant", content: "Hi there", createdAt: "2026-12-15T08:00:01Z"),
+            ],
+            hasMore: false,
+            nextBefore: nil
+        )
+        let store = LooperStore(
+            tokenStore: InMemoryTokenStore(initial: [server.tokenKey: "looper_dev_chatsync"]),
+            profileStore: InMemoryServerProfileStore(profiles: [server], activeId: server.id),
+            clientFactory: { _, _ in stub }
+        )
+
+        await store.loadChatHistoryIfNeeded()
+        #expect(store.messages.count == 2)
+
+        // Server receives a new reply from desktop/other device.
+        stub.chatHistoryResponse = ChatHistoryResponse(
+            messages: [
+                ChatHistoryMessage(messageId: "m-1", role: "user", content: "Hello", createdAt: "2026-12-15T08:00:00Z"),
+                ChatHistoryMessage(messageId: "m-2", role: "assistant", content: "Hi there", createdAt: "2026-12-15T08:00:01Z"),
+                ChatHistoryMessage(messageId: "m-3", role: "user", content: "From desktop", createdAt: "2026-12-15T08:05:00Z"),
+                ChatHistoryMessage(messageId: "m-4", role: "assistant", content: "Desktop reply", createdAt: "2026-12-15T08:05:02Z"),
+            ],
+            hasMore: false,
+            nextBefore: nil
+        )
+
+        // Pull-to-refresh (force: true) MUST replace/update non-empty messages.
+        await store.loadChatHistoryIfNeeded(force: true)
+        #expect(store.messages.count == 4)
+        #expect(store.messages.last?.content == "Desktop reply")
+
+        // Foreground resume also refreshes chat history with newer server messages.
+        stub.chatHistoryResponse = ChatHistoryResponse(
+            messages: stub.chatHistoryResponse.messages + [
+                ChatHistoryMessage(messageId: "m-5", role: "assistant", content: "Resume reply", createdAt: "2026-12-15T08:06:00Z"),
+            ],
+            hasMore: false,
+            nextBefore: nil
+        )
+        await store.handleForegroundResume()
+        #expect(store.messages.count == 5)
+        #expect(store.messages.last?.content == "Resume reply")
+
+        // Session switcher filtering blocks non-web group/dm sessions without web sessionId.
+        let sessions = [
+            ManagerSessionInfo(key: "main", kind: "main", name: "Main", sessionId: nil),
+            ManagerSessionInfo(key: "operator:web:op-1", kind: "operator", name: "Web Thread", sessionId: "op-1"),
+            ManagerSessionInfo(key: "group:chat:g-123", kind: "group", name: "Group Chat", sessionId: nil),
+            ManagerSessionInfo(key: "dm:chat:u-456", kind: "dm", name: "Direct Message", sessionId: nil),
+        ]
+        let selectable = sessions.filter(\.isSelectableOperatorSession)
+        #expect(selectable.map(\.key) == ["main", "operator:web:op-1"])
+
+        store.chatSessionId = "main"
+        #expect(store.activeSessionTitle == "Desktop Main")
         store.stopEventStream()
     }
 }

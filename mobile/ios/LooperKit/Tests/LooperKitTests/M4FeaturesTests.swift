@@ -113,7 +113,7 @@ struct M4FeaturesTests {
 
         let profileStore = InMemoryServerProfileStore(profiles: [workProfile, homeProfile], activeId: workProfile.id)
         let mock = MockURLSession(handlers: [
-            // 1. APPROVE_GATE routed to dev-home
+            // 1. APPROVE_GATE without agenda_item -> omits option so backend never returns HTTP 400
             { request in
                 #expect(request.url?.host == "home.example.com")
                 #expect(request.url?.path == "/api/v1/ops/gates/reply")
@@ -121,17 +121,21 @@ struct M4FeaturesTests {
                 let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
                 #expect(body?["task_id"] as? String == "t-77")
                 #expect(body?["gate"] as? String == "release-gate")
-                #expect(body?["option"] as? String == "approve")
+                #expect(body?["text"] as? String == "Approved from lock screen")
+                #expect(body?["agenda_item"] == nil)
+                #expect(body?["option"] == nil)
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     json: #"{"status":"ok","result":{"task_id":"t-77","delivered":"ok"}}"#
                 )
             },
-            // 2. REJECT_GATE routed to dev-work
+            // 2. REJECT_GATE with explicit agenda_item -> passes both agenda_item and option: "reject"
             { request in
                 #expect(request.url?.host == "looper.example.com")
                 #expect(request.url?.path == "/api/v1/ops/gates/reply")
                 let body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+                #expect(body?["text"] as? String == "Rejected from lock screen")
+                #expect(body?["agenda_item"] as? String == "q1")
                 #expect(body?["option"] as? String == "reject")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
@@ -193,10 +197,11 @@ struct M4FeaturesTests {
                     "device_id": "dev-work",
                     "event_kind": "gate_opened",
                     "entity_id": "t-78:merge-gate",
+                    "agenda_item": "q1",
                 ],
             ]
         )
-        #expect(rejectOutcome == .executed(.rejectGate(taskId: "t-78", gate: "merge-gate", deviceId: "dev-work", entityId: "t-78:merge-gate")))
+        #expect(rejectOutcome == .executed(.rejectGate(taskId: "t-78", gate: "merge-gate", deviceId: "dev-work", entityId: "t-78:merge-gate", agendaItem: "q1")))
 
         let desktopApproveOutcome = await router.handleAction(
             actionIdentifier: NotificationActionID.approveDesktopOnce,
@@ -291,7 +296,7 @@ struct M4FeaturesTests {
 
     // MARK: - 3. Provider Pool, Schedules & Webhooks Ops Monitor APIs
 
-    @Test("listProviderPool, listSchedules (with admin fallback), and listWebhooks decode /api/v1 contracts")
+    @Test("listProviderPool, listSchedules (direct schedule_admin), and listWebhooks decode /api/v1 contracts")
     func opsMonitorAPIsDecodeAndFallback() async throws {
         let (profile, store) = try makeProfileAndStore()
         let mock = MockURLSession(handlers: [
@@ -359,9 +364,9 @@ struct M4FeaturesTests {
                     """#
                 )
             },
-            // 2. schedules/list direct
+            // 2. schedule_admin/list directly (no wasted 404 probe to /api/v1/schedules/list)
             { request in
-                #expect(request.url?.path == "/api/v1/schedules/list")
+                #expect(request.url?.path == "/api/v1/schedule_admin/list")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     json: #"""
@@ -390,31 +395,7 @@ struct M4FeaturesTests {
                               "fired_at": "2026-12-15T09:00:00Z",
                               "cost_usd": 0.35
                             }
-                          }
-                        ]
-                      }
-                    }
-                    """#
-                )
-            },
-            // 3. schedules/list 404 -> schedule_admin/list fallback
-            { request in
-                #expect(request.url?.path == "/api/v1/schedules/list")
-                return MockURLSession.jsonResponse(
-                    url: request.url!,
-                    statusCode: 404,
-                    json: #"{"status":"error","error":{"code":"not_found","message":"unknown route"}}"#
-                )
-            },
-            { request in
-                #expect(request.url?.path == "/api/v1/schedule_admin/list")
-                return MockURLSession.jsonResponse(
-                    url: request.url!,
-                    json: #"""
-                    {
-                      "status": "ok",
-                      "result": {
-                        "schedules": [
+                          },
                           {
                             "schedule_id": "sch-nightly",
                             "name": "Nightly Audit",
@@ -431,7 +412,7 @@ struct M4FeaturesTests {
                     """#
                 )
             },
-            // 4. webhooks/list
+            // 3. webhooks/list
             { request in
                 #expect(request.url?.path == "/api/v1/webhooks/list")
                 return MockURLSession.jsonResponse(
@@ -470,16 +451,13 @@ struct M4FeaturesTests {
         #expect(pool[1].effectiveHealthLabel == "cooldown")
         #expect(pool[1].cooldowns.first?.backoffStep == 2)
 
-        let schedulesDirect = try await client.listSchedules()
-        #expect(schedulesDirect.count == 1)
-        #expect(schedulesDirect[0].scheduleId == "sch-morning")
-        #expect(schedulesDirect[0].lastRun?.status == "succeeded")
-
-        let schedulesFallback = try await client.listSchedules()
-        #expect(schedulesFallback.count == 1)
-        #expect(schedulesFallback[0].scheduleId == "sch-nightly")
-        #expect(schedulesFallback[0].projectName == "core")
-        #expect(schedulesFallback[0].consecutiveFailures == 2)
+        let schedules = try await client.listSchedules()
+        #expect(schedules.count == 2)
+        #expect(schedules[0].scheduleId == "sch-morning")
+        #expect(schedules[0].lastRun?.status == "succeeded")
+        #expect(schedules[1].scheduleId == "sch-nightly")
+        #expect(schedules[1].projectName == "core")
+        #expect(schedules[1].consecutiveFailures == 2)
 
         let webhooks = try await client.listWebhooks()
         #expect(webhooks.count == 1)

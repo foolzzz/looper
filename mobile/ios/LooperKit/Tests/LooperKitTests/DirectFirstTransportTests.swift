@@ -151,6 +151,7 @@ struct DirectFirstTransportTests {
         let failoverMock = MockURLSession(handlers: [
             { request in
                 #expect(request.url?.host == "relay-a.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     statusCode: 503,
@@ -159,6 +160,15 @@ struct DirectFirstTransportTests {
             },
             { request in
                 #expect(request.url?.host == "relay-b.example.com")
+                #expect(request.url?.path == "/api/mobile/ping")
+                return MockURLSession.jsonResponse(
+                    url: request.url!,
+                    json: #"{"ok":true}"#
+                )
+            },
+            { request in
+                #expect(request.url?.host == "relay-b.example.com")
+                #expect(request.url?.path == "/api/mobile/bootstrap")
                 return MockURLSession.jsonResponse(
                     url: request.url!,
                     json: #"{"status":"ok","result":{"server_version":"2.16.0","event_seq":"e1:5"}}"#
